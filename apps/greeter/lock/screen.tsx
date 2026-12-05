@@ -19,6 +19,7 @@ import GLib from "gi://GLib"
 import { run } from "@common/subprocess/run"
 import { type Gdk } from "ags/gtk4"
 import app from "ags/gtk4/app"
+import { describeAuthFailure } from "../login/auth-failure"
 import LoginCard, { type LoginCardHandle } from "../login/card"
 import {
   GREETER_WALLPAPER,
@@ -46,7 +47,9 @@ export default function LockScreen(): void {
           } catch (e: any) {
             console.error(`[lock] auth failed: ${e?.message ?? e}`)
             handle.setBusy(false)
-            handle.authFailed(String(e?.message ?? e))
+            // AstalAuth reports pam_strerror's wording, not a PAM code.
+            const failure = describeAuthFailure(String(e?.message ?? e), { lock: true })
+            handle.authFailed(failure.text, failure.detail)
           }
         })
       })

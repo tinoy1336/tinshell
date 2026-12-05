@@ -18,9 +18,11 @@
  * after a single manual mistake. The card unlocks and waits for the user.
  */
 import GLib from "gi://GLib"
+import { log } from "@common/log/logger"
 import app from "ags/gtk4/app"
 import { harness, lockMode, preview } from "../mode"
 import { writeLastUser } from "../state"
+import { describeAuthFailure } from "./auth-failure"
 import type { LoginCardHandle } from "./card"
 import type { SessionEntry } from "./sessions"
 
@@ -46,16 +48,27 @@ export function wireGreeter(
       handle.setStatus(String(msg), "info")
     })
     g.connect("error-message", (_: any, msg: any) => {
-      // Wrong password / unknown user: promptd's wrong-password treatment —
-      // error text + red mask, card stays up, WAIT for the user to retry.
+      // A PAM module's own conversation message (pam_faillock's lock sentence,
+      // pam_unix's wording). promptd's wrong-password treatment: error text +
+      // red mask, card stays up, WAIT for the user to retry.
+      const raw = String(msg)
+      log(`[greeter] pam message: ${raw}`)
+      const failure = describeAuthFailure(raw, { lock: lockMode })
       handle.setBusy(false)
-      handle.authFailed(String(msg))
+      handle.authFailed(failure.text, failure.detail)
     })
     g.connect("cancelled", (_: any, err: any) => {
+      // greetd's PAM return codes arrive here, not on error-message: AstalGreet
+      // turns a failed request into `cancelled(Error)` after a CancelSession.
       handle.setBusy(false)
-      const desc = err?.description ?? err?.message ?? ""
-      if (desc) handle.authFailed(String(desc))
-      else handle.setStatus("Authentication cancelled — try again", "info")
+      const raw = String(err?.description ?? err?.message ?? "").trim()
+      if (!raw) {
+        handle.setStatus("Authentication cancelled — try again", "info")
+        return
+      }
+      log(`[greeter] auth cancelled: ${raw}`)
+      const failure = describeAuthFailure(raw, { lock: lockMode })
+      handle.authFailed(failure.text, failure.detail)
     })
     g.connect("authenticated", () => {
       console.log(`[greeter] authenticated — starting session ${current!.session.name}`)
@@ -65,7 +78,13 @@ export function wireGreeter(
         } catch (e: any) {
           console.error(`[greeter] start_session failed: ${e?.message ?? e}`)
           handle.setBusy(false)
-          handle.setStatus(`Failed to start session: ${e?.message ?? e}`, "error")
+          // The credential was ACCEPTED here, so the card must not read as a
+          // wrong password: retyping it changes nothing, another session might.
+          handle.setStatus(
+            "Your login was accepted, but the session could not start. Pick another session.",
+            "error",
+            String(e?.message ?? e),
+          )
           return
         }
         console.log("[greeter] session started")

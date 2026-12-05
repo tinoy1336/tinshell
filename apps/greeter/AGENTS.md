@@ -349,6 +349,35 @@ The in-session LOCK mode is a SEPARATE deployment of the same app (no greetd):
   (error text + red mask, password field keeps its text, red clears on the
   first edit). NO auto-restart — retry is USER-initiated (submit re-runs
   `create_session` on the same Greeter with the refreshed `current` values).
+- **The card never prints a PAM return code.** `login/auth-failure.ts`
+  (`describeAuthFailure`) turns what greetd and PAM actually send into a line a
+  person can act on, and `auth.ts` logs the raw string either way:
+  - greetd formats every PAM failure as `<pam function>: <PamReturnCode>` in
+    Rust debug form (`greetd/src/pam/mod.rs`), plus the wrappers
+    `new auth token required: …` and `abort error: …`. Those arrive on
+    `cancelled`, NOT on `error-message`: AstalGreet turns a failed request into
+    `cancelled(Error)` (`error.description`) after a `CancelSession`.
+    `error-message` carries only a PAM **conversation** message of style error —
+    pam_faillock's "The account is locked due to N failed logins.", pam_unix's
+    "Authentication failure".
+  - AUTH_ERR / USER_UNKNOWN / MAXTRIES / PERM_DENIED and PAM's "Authentication
+    failure" wording → "Wrong username or password. Try again." (lock mode:
+    "Wrong password.").
+  - NEW_AUTHTOK_REQD / AUTHTOK_EXPIRED / ACCT_EXPIRED / CRED_EXPIRED →
+    "This password has expired. Change it from a text console, then log in."
+  - AUTHTOK_LOCK_BUSY → "This account is locked. An administrator has to unlock
+    it."; pam_faillock's own sentence is shown as written, because it carries
+    the attempt count and any unlock delay.
+  - Stack failures (SERVICE_ERR, SYSTEM_ERR, NO_MODULE_DATA, ABORT, …) read
+    "The login service is unavailable." with the RAW string on the line under
+    it: this screen is the only interface the machine has, so the evidence the
+    administrator needs must stay visible.
+  - `start_session` failing after a successful authentication is NOT a
+    credential error: the card says the login was accepted and the session
+    could not start, because retyping the password cannot help.
+  - Caps Lock comes from the last key event on the password field (GDK 4 reads
+    modifier state off an event; the pollable device getter is deprecated) and
+    is appended to the failure line while it is on.
 - **Lock mode (`TINSHELL_GREETER_MODE=lock`):** `gi://Gtk4SessionLock` (a SEPARATE
   GIR namespace from Gtk4LayerShell — session lock) + `gi://AstalAuth` `Pam`
   (static one-shot `Pam.authenticate(pw, cb)` / `authenticate_finish(res)`
@@ -457,6 +486,7 @@ greeter/
 ├── login/                 ← the greetd login product
 │   ├── window.tsx         ← fullscreen layer-shell window (namespace "greeter", wallpaper + card, Escape backstop)
 │   ├── auth.ts            ← the AstalGreet/PAM flow (multi-request Greeter, retries, handoff)
+│   ├── auth-failure.ts    ← PAM failure → the sentence the card shows (+ auth-failure.probe.ts)
 │   ├── card.tsx           ← clock + user + password + status + session picker + submit
 │   ├── sessions.tsx       ← parses /usr/share/{wayland,xsessions}/*.desktop, hides unavailable
 │   └── clock.tsx          ← clock + date; fills labels at construction AND on map, then a plain

@@ -8,6 +8,7 @@
  * (app.ts — the AstalGreet Greeter, or a preview fake) drives.
  */
 
+import Gdk from "gi://Gdk"
 import GLib from "gi://GLib"
 import { FONT_FAMILY } from "@common/css/tokens"
 import { hoverGlyph } from "@common/glyph/hover-glyph"
@@ -20,11 +21,14 @@ import Clock from "./clock"
 import SessionPicker, { type SessionEntry } from "./sessions"
 
 export interface LoginCardHandle {
-  setStatus(msg: string, kind: "info" | "error"): void
+  /** `detail` renders on its own line under `msg` — the evidence the login
+   *  path keeps on screen when the failure is not the user's to retry (a PAM
+   *  stack that cannot authenticate, or a session that will not start). */
+  setStatus(msg: string, kind: "info" | "error", detail?: string | null): void
   /** Auth failure — promptd's wrong-password treatment: show the error, the
    *  mask dots go red, focus returns to the password entry. Red clears on
    *  the first edit (changed handler). Text is NOT cleared. */
-  authFailed(msg: string): void
+  authFailed(msg: string, detail?: string | null): void
   setBusy(busy: boolean): void
   resetPassword(): void
   clearStatus(): void
@@ -45,6 +49,10 @@ export default function LoginCard(
   let statusLabel: Gtk.Label | null = null
   let submitGlyph: Gtk.DrawingArea | null = null
   let busy = false
+  // Caps Lock from the LAST key event on the password field: GDK 4 reads a
+  // modifier state off an event, not a pollable keymap (the device getter is
+  // deprecated), and the key events here are exactly the typing that failed.
+  let capsOn = false
 
   // Lock mode (opts.lock): the card authenticates the process owner. The
   // username is forced visible + prefilled read-only from $USER, and the
@@ -95,15 +103,15 @@ export default function LoginCard(
   submitGlyph = submitHover.widget
 
   const handle: LoginCardHandle = {
-    setStatus(msg, kind) {
+    setStatus(msg, kind, detail) {
       if (!statusLabel) return
-      statusLabel.label = msg
+      statusLabel.label = detail ? `${msg}\n${detail}` : msg
       statusLabel.remove_css_class("greeter-status-error")
       statusLabel.remove_css_class("greeter-status-info")
       statusLabel.add_css_class(kind === "error" ? "greeter-status-error" : "greeter-status-info")
     },
-    authFailed(msg) {
-      this.setStatus(msg, "error")
+    authFailed(msg, detail) {
+      this.setStatus(capsOn ? `${msg} — Caps Lock is on` : msg, "error", detail)
       // promptd's wrong-password state: dots + caret red, focus back on the
       // entry, text kept. Cleared on the first edit (changed handler).
       passEntry?.add_css_class("greeter-entry-error")
@@ -219,12 +227,27 @@ export default function LoginCard(
               e.connect("activate", () => submit())
               // Red error state clears on edit (promptd).
               e.connect("changed", () => e.remove_css_class("greeter-entry-error"))
+              const keys = new Gtk.EventControllerKey()
+              keys.connect("key-pressed", (_c, _k, _code, state) => {
+                capsOn = (state & Gdk.ModifierType.LOCK_MASK) !== 0
+                return false
+              })
+              e.add_controller(keys)
             }}
           />
           {eyeGlyph}
           {submitGlyph}
         </box>
-        <label class="greeter-status" label="" $={(l) => (statusLabel = l)} />
+        <label
+          class="greeter-status"
+          label=""
+          $={(l) => {
+            statusLabel = l
+            // A raw PAM string or a session error runs long; wrap it inside the
+            // card instead of widening the column.
+            l.wrap = true
+          }}
+        />
         {pickerVisible && picker.widget}
       </box>
     </box>
