@@ -106,13 +106,36 @@ say(
 
 // ── free text is never swallowed ──
 say("greetd's io failure", "connection reset", "connection reset")
+say(
+  "a multi-line PAM message",
+  "The account is locked.\n\nAsk an administrator.",
+  "The account is locked. Ask an administrator.",
+)
 say("an empty message", "", "Wrong username or password. Try again.")
 say("whitespace only", "   ", "Wrong username or password. Try again.")
+
+// ── the meaning a caller needs to keep a specific line on screen ──
+const kinds: [string, string, string][] = []
+const kindOf = (name: string, raw: string): void => {
+  kinds.push([name, describeAuthFailure(raw).kind, name.split(" → ")[1]])
+}
+kindOf("a rejected credential → credentials", "pam_authenticate: AUTH_ERR")
+kindOf("a changed-password notice → expired", "pam_authenticate: AUTHTOK_EXPIRED")
+kindOf("pam_faillock's sentence → locked", "The account is locked due to 9 failed logins.")
+kindOf("an unreadable stack → service", "pam_start: SERVICE_ERR")
+kindOf("a stray sentence → other", "connection reset")
 
 const failed = checks.filter(([, actual, expected]) => actual !== expected)
 for (const [name, actual, expected] of checks) {
   const ok = actual === expected
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : ` — got ${actual}, want ${expected}`}`)
 }
-console.log(`summary: ${checks.length - failed.length}/${checks.length} checks passed`)
-if (failed.length > 0) throw new Error(`auth-failure probe failed: ${failed.length} check(s)`)
+const failedKinds = kinds.filter(([, actual, expected]) => actual !== expected)
+for (const [name, actual, expected] of kinds) {
+  const ok = actual === expected
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${ok ? "" : ` — got ${actual}, want ${expected}`}`)
+}
+const total = checks.length + kinds.length
+const failedTotal = failed.length + failedKinds.length
+console.log(`summary: ${total - failedTotal}/${total} checks passed`)
+if (failedTotal > 0) throw new Error(`auth-failure probe failed: ${failedTotal} check(s)`)

@@ -11,9 +11,15 @@ request (new connection) after any error response.
 Behaviour mirrors greetd's real auth flow:
   create_session → auth_message(visible "Login:") → post_auth (username)
                 → auth_message(secret "Password:") → post_auth (password)
-                → password == "wrong" → error(auth_error)   [client: cancelled]
-                → otherwise            → success             [client: authenticated]
+                → terminal passwords below  → error(auth_error)  [client: cancelled]
+                → anything else            → success            [client: authenticated]
 start_session is logged, never executed.
+
+The failure strings are greetd's OWN: `"<pam function>: <PamReturnCode>"`
+(`format!("{prefix}: {rc:?}")` in greetd/src/pam/mod.rs). One password drives
+the two-message lock sequence pam_faillock really produces — an error-typed
+conversation message, then the AUTH_ERR that follows it — so the card's
+message handling is exercised over the wire it uses in production.
 
 Usage:
   python3 greetd-dummy.py > /tmp/greetd-dummy.log 2>&1 &
@@ -27,6 +33,14 @@ import struct
 SOCK = os.environ.get("GREETD_DUMMY_SOCK", "/tmp/greetd-dummy.sock")
 # The one "correct" password — anything else fails like a real login.
 PW = "789"
+# Terminal passwords → the greetd error string they produce.
+AUTH_ERRORS = {
+    "wrong": "pam_authenticate: AUTH_ERR",
+    "expired": "new auth token required: pam_chauthtok: NEW_AUTHTOK_REQD",
+    "broken": "pam_start: SERVICE_ERR",
+}
+LOCK_PW = "locked"
+LOCK_NOTICE = "The account is locked due to 9 failed logins."
 
 
 def send(conn: socket.socket, obj: dict) -> None:
@@ -83,21 +97,47 @@ def main() -> None:
                 phase = "secret"
                 send(conn, {"type": "auth_message", "auth_message_type": "secret", "auth_message": "Password:"})
             elif phase == "secret":
-                password = req.get("response", "")
-                phase = None
-                if password != PW:
+                password = req.get("response") or ""
+                if password == LOCK_PW:
+                    # pam_faillock's order: the account notice first, as an
+                    # error-typed conversation message...
+                    send(
+                        conn,
+                        {
+                            "type": "auth_message",
+                            "auth_message_type": "error",
+                            "auth_message": LOCK_NOTICE,
+                        },
+                    )
+                    phase = "locked"
+                    print(f"[dummy] LOCKED user={username!r}", flush=True)
+                elif password == PW:
+                    phase = None
+                    send(conn, {"type": "success"})
+                    print(f"[dummy] AUTH OK user={username!r}", flush=True)
+                else:
+                    phase = None
                     send(
                         conn,
                         {
                             "type": "error",
                             "error_type": "auth_error",
-                            "description": "password incorrect — try again",
+                            "description": AUTH_ERRORS.get(password, AUTH_ERRORS["wrong"]),
                         },
                     )
                     print(f"[dummy] FAILED password={password!r}", flush=True)
-                else:
-                    send(conn, {"type": "success"})
-                    print(f"[dummy] AUTH OK user={username!r}", flush=True)
+            elif phase == "locked":
+                # ...and the AUTH_ERR that follows it once the greeter
+                # acknowledges the message with post_auth(null).
+                phase = None
+                send(
+                    conn,
+                    {
+                        "type": "error",
+                        "error_type": "auth_error",
+                        "description": AUTH_ERRORS["wrong"],
+                    },
+                )
             else:
                 send(conn, {"type": "error", "error_type": "error", "description": "unexpected response"})
         elif t == "start_session":

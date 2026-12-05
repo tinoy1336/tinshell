@@ -378,6 +378,23 @@ The in-session LOCK mode is a SEPARATE deployment of the same app (no greetd):
   - Caps Lock comes from the last key event on the password field (GDK 4 reads
     modifier state off an event; the pollable device getter is deprecated) and
     is appended to the failure line while it is on.
+  - **Two lines, and always the same two**: the status area reserves the height
+    of a two-line message MEASURED from the label itself on map
+    (`card.tsx`), because the card is centred in the window — a status area that
+    grew with its text slid the username and password fields. A CSS
+    `min-height` and a bare Pango layout both get the theme's line spacing wrong
+    (measured: 34 and 36 against the real 48), and `lines = 2` does not cap an
+    EXPLICIT newline, so `auth-failure.ts` collapses each message and detail to
+    one line (`singleLine`).
+  - PAM sends a specific notice BEFORE the generic AUTH_ERR (pam_faillock's
+    "The account is locked due to 9 failed logins." arrives as a conversation
+    error, then the auth fails). `auth.ts` keeps that notice for the rest of the
+    attempt, so the retry line cannot bury it.
+  - `dev/greetd-dummy.py` answers with greetd's OWN strings
+    (`pam_authenticate: AUTH_ERR`, `new auth token required: …`,
+    `pam_start: SERVICE_ERR`) and replays pam_faillock's two-message lock
+    sequence, so the harness exercises this path over the wire it uses in
+    production.
 - **Lock mode (`TINSHELL_GREETER_MODE=lock`):** `gi://Gtk4SessionLock` (a SEPARATE
   GIR namespace from Gtk4LayerShell — session lock) + `gi://AstalAuth` `Pam`
   (static one-shot `Pam.authenticate(pw, cb)` / `authenticate_finish(res)`

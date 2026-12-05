@@ -77,12 +77,24 @@ const UNRECOGNISED = "Login failed. Try again."
 const CREDENTIAL_TEXT =
   /authentication failure|login incorrect|incorrect password|permission denied/i
 
+export type AuthFailureKind = "credentials" | "expired" | "locked" | "service" | "other"
+
 export interface AuthFailureMessage {
+  /** What the failure means. The caller keeps a specific message from being
+   *  overwritten by the generic retry line that PAM sends right after it. */
+  kind: AuthFailureKind
   /** The line the card shows. */
   text: string
   /** Evidence worth keeping on screen (a raw PAM code or sentence), or null
    *  when `text` already says everything the reader needs. */
   detail: string | null
+}
+
+/** The card caps itself at two lines, and an explicit newline inside a PAM
+ *  string defeats that cap — measured: a three-line message measures three
+ *  lines tall and moves the fields above it. Every line here is one line. */
+function singleLine(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim()
 }
 
 /** The trailing `: CODE` of a greetd PAM error, or null for free text. */
@@ -98,25 +110,28 @@ function pamCodeOf(raw: string): string | null {
 export function describeAuthFailure(raw: string, opts?: { lock?: boolean }): AuthFailureMessage {
   const trimmed = raw.trim()
   const retry = opts?.lock ? RETRY_LOCK : RETRY_LOGIN
-  if (!trimmed) return { text: retry, detail: null }
+  if (!trimmed) return { kind: "credentials", text: retry, detail: null }
 
   // greetd's wrapper for a password that must be changed before login.
-  if (/^new auth token required\b/i.test(trimmed)) return { text: EXPIRED, detail: null }
+  if (/^new auth token required\b/i.test(trimmed))
+    return { kind: "expired", text: EXPIRED, detail: null }
 
   const code = pamCodeOf(trimmed)
   if (code !== null) {
-    if (RETRY_CODES.has(code)) return { text: retry, detail: null }
-    if (EXPIRED_CODES.has(code)) return { text: EXPIRED, detail: null }
-    if (LOCKED_CODES.has(code)) return { text: LOCKED, detail: null }
-    if (SERVICE_CODES.has(code)) return { text: SERVICE, detail: trimmed }
-    return { text: UNRECOGNISED, detail: trimmed }
+    if (RETRY_CODES.has(code)) return { kind: "credentials", text: retry, detail: null }
+    if (EXPIRED_CODES.has(code)) return { kind: "expired", text: EXPIRED, detail: null }
+    if (LOCKED_CODES.has(code)) return { kind: "locked", text: LOCKED, detail: null }
+    if (SERVICE_CODES.has(code))
+      return { kind: "service", text: SERVICE, detail: singleLine(trimmed) }
+    return { kind: "other", text: UNRECOGNISED, detail: singleLine(trimmed) }
   }
 
   // Free text: a PAM module's own message, or pam_strerror from the lock path.
   // pam_faillock's sentence carries the attempt count and any unlock delay, so
   // it is shown as written.
-  if (/\blocked\b/i.test(trimmed)) return { text: trimmed, detail: null }
-  if (/expired/i.test(trimmed)) return { text: EXPIRED, detail: null }
-  if (CREDENTIAL_TEXT.test(trimmed)) return { text: retry, detail: null }
-  return { text: trimmed, detail: null }
+  if (/\blocked\b/i.test(trimmed))
+    return { kind: "locked", text: singleLine(trimmed), detail: null }
+  if (/expired/i.test(trimmed)) return { kind: "expired", text: EXPIRED, detail: null }
+  if (CREDENTIAL_TEXT.test(trimmed)) return { kind: "credentials", text: retry, detail: null }
+  return { kind: "other", text: singleLine(trimmed), detail: null }
 }

@@ -98,7 +98,10 @@ window.greeter-lock {
  * theme.ts. */
 .greeter-status {
   font-size: 13px;
-  min-height: 20px;
+  /* The height is requested from the label's OWN Pango metrics in
+   * login/card.tsx (two lines, measured after styling): the card is centred in
+   * the window, so a fixed pixel guess here would still let a message shift the
+   * fields above it. */
   margin-bottom: 12px;
 }
 

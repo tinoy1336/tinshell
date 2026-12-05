@@ -32,6 +32,11 @@ export function wireGreeter(
 ): (user: string, pass: string, session: SessionEntry) => void {
   let greeter: any = null
   let current: { user: string; password: string; session: SessionEntry } | null = null
+  // The specific line a PAM module said on this attempt (pam_faillock's lock
+  // sentence, an expiry notice). PAM follows such a message with the generic
+  // AUTH_ERR, and the generic line must not bury it — it is what tells the
+  // person the account is locked rather than the password mistyped.
+  let notice: ReturnType<typeof describeAuthFailure> | null = null
 
   function connectGreeter(Greet: any): any {
     const g = new Greet.Greeter()
@@ -54,6 +59,7 @@ export function wireGreeter(
       const raw = String(msg)
       log(`[greeter] pam message: ${raw}`)
       const failure = describeAuthFailure(raw, { lock: lockMode })
+      if (failure.kind === "locked" || failure.kind === "expired") notice = failure
       handle.setBusy(false)
       handle.authFailed(failure.text, failure.detail)
     })
@@ -68,7 +74,11 @@ export function wireGreeter(
       }
       log(`[greeter] auth cancelled: ${raw}`)
       const failure = describeAuthFailure(raw, { lock: lockMode })
-      handle.authFailed(failure.text, failure.detail)
+      // A generic credential line right after a specific PAM message keeps the
+      // specific one (see `notice`).
+      const shown = notice && failure.kind === "credentials" ? notice : failure
+      notice = null
+      handle.authFailed(shown.text, shown.detail)
     })
     g.connect("authenticated", () => {
       console.log(`[greeter] authenticated — starting session ${current!.session.name}`)
@@ -115,6 +125,7 @@ export function wireGreeter(
     // Refresh the mutable holder BEFORE any handler can fire: the closures read
     // this at call time, so a retry posts the CURRENT password.
     current = { user, password, session }
+    notice = null
     writeLastUser(user)
     if (!greeter) {
       import("gi://AstalGreet")

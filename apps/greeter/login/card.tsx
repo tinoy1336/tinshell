@@ -10,6 +10,7 @@
 
 import Gdk from "gi://Gdk"
 import GLib from "gi://GLib"
+import Pango from "gi://Pango"
 import { FONT_FAMILY } from "@common/css/tokens"
 import { hoverGlyph } from "@common/glyph/hover-glyph"
 import { passwordEye } from "@common/glyph/password-eye"
@@ -243,9 +244,27 @@ export default function LoginCard(
           label=""
           $={(l) => {
             statusLabel = l
-            // A raw PAM string or a session error runs long; wrap it inside the
-            // card instead of widening the column.
+            // The status area has a FIXED height: the card is centred in the
+            // window, so a label that grows with its message moves the fields
+            // above it. The reserve is the label's OWN measurement of a
+            // two-line sample at its own width (Pango metrics under this
+            // theme — a CSS pixel figure and a bare Pango layout both get the
+            // line spacing wrong). The sample is set and cleared inside this
+            // callback, so no frame paints it.
             l.wrap = true
+            l.lines = 2
+            l.ellipsize = Pango.EllipsizeMode.END
+            let reserved = false
+            l.connect("map", () => {
+              if (reserved) return
+              reserved = true
+              const saved = l.label
+              l.label = "Ag\nAg"
+              const width = l.get_width() > 0 ? l.get_width() : fieldWidth
+              const [, natural] = l.measure(Gtk.Orientation.VERTICAL, width)
+              l.label = saved
+              l.set_size_request(-1, natural)
+            })
           }}
         />
         {pickerVisible && picker.widget}
