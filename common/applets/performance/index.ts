@@ -1,6 +1,7 @@
 import GLib from "gi://GLib"
 import type { AppletBackend } from "@common/applets/backend"
 import type { AppletConfig } from "@common/applets/config"
+import { profileToRestore } from "@common/applets/domains/profile-restore"
 import { createStepApplet } from "@common/applets/shared/create-step-applet"
 import type { OverlapRing } from "@common/applets/shared/draw-utils"
 import { clamp01, drawDisc, drawOverlapRings, layoutBox } from "@common/applets/shared/draw-utils"
@@ -12,12 +13,23 @@ import { onCleanup } from "gnim"
 // ── Profile ↔ step mapping (step 0 = Auto) ──
 
 function readAutoMode(powerProfile: AppletBackend["powerProfile"]): boolean {
-  const am = powerProfile.autoProfileStore.get("autoProfile")
+  const am = powerProfile.profileStore.get("autoProfile")
   return am === true
 }
 
 function writeAutoMode(powerProfile: AppletBackend["powerProfile"], on: boolean): void {
-  powerProfile.autoProfileStore.set("autoProfile", on)
+  powerProfile.profileStore.set("autoProfile", on)
+}
+
+/** The profile the user last picked by hand, or null when nothing has ever
+ *  been picked (a fresh state file) — the daemon's own reading stands then. */
+function readStoredProfile(powerProfile: AppletBackend["powerProfile"]): TlpProfile | null {
+  const p = powerProfile.profileStore.get("profile")
+  return p === "performance" || p === "balanced" || p === "power-saver" ? p : null
+}
+
+function writeStoredProfile(powerProfile: AppletBackend["powerProfile"], p: TlpProfile): void {
+  powerProfile.profileStore.set("profile", p)
 }
 
 function profileToStep(p: TlpProfile): number {
@@ -177,6 +189,19 @@ export default function mount({ port, config, backend }: AppletContext): void {
         if (p !== "unknown") profile = p
         autoMode = am
         if (autoMode) startAutoPoll()
+        else {
+          // Auto is off, so the last hand-picked profile is the authority. TLP
+          // applies its own configured profile when it starts at boot, and
+          // this puts the user's pick back on top of it. A charger event still
+          // hands control back to TLP for the new power source.
+          const stored = readStoredProfile(backend.powerProfile)
+          const restore = profileToRestore(p, stored)
+          if (restore !== null) {
+            profile = restore
+            backend.powerProfile.writeProfile(restore)
+            handle.externalChange(profileToStep(restore))
+          }
+        }
         port.icon.queue_draw()
       },
     )
@@ -300,6 +325,7 @@ export default function mount({ port, config, backend }: AppletContext): void {
         writeAutoMode(backend.powerProfile, false)
         stopAutoPoll()
         profile = stepToProfile(step)
+        writeStoredProfile(backend.powerProfile, profile)
         backend.powerProfile.writeProfile(profile)
       }
     },

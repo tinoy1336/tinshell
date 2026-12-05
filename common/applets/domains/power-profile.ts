@@ -11,13 +11,19 @@ const PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
 
 // ── Persisted Auto mode ──
 
-/** The Performance applet's Auto mode (profile picked from AC state). The
- *  applet re-applies it at mount and keeps the daemon in sync while it is
- *  on. */
-export const autoProfileStore = createStateStore<"autoProfile">({
+/** The Performance applet's two durable settings: `autoProfile` (Auto mode,
+ *  the profile picked from AC state — re-applied at mount and kept in sync
+ *  while it is on) and `profile` (the last profile the user picked by hand,
+ *  re-applied at mount so a reboot starts on it instead of whatever TLP
+ *  applies from its own config). Absent `profile` means nothing was ever
+ *  picked and the daemon's own reading stands. */
+export const profileStore = createStateStore<"autoProfile" | "profile">({
   app: "power-profile",
   version: 1,
-  keys: { autoProfile: (v: unknown) => typeof v === "boolean" },
+  keys: {
+    autoProfile: (v: unknown) => typeof v === "boolean",
+    profile: (v: unknown) => v === "performance" || v === "balanced" || v === "power-saver",
+  },
 })
 
 /** Read the active power profile asynchronously via DBus (never blocks the main

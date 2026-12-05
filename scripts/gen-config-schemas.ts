@@ -251,8 +251,27 @@ async function generate(app: string): Promise<RunResult> {
   return { ok: true, warnings }
 }
 
+/** Directories under apps/ that carry a schema, up to two levels deep: apps/<app>/ and
+ *  apps/<app>/<sub>/. The second shape is a build-time consumer that lives inside an
+ *  app without being an AGS app of its own (the boot screen is one). Identity is the
+ *  path relative to apps/, so it reads "greeter/boot" in a verdict. */
+function schemaDirs(): string[] {
+  const found: string[] = []
+  for (const app of readdirSync(APPS, { withFileTypes: true })) {
+    if (!app.isDirectory()) continue
+    const base = join(APPS, app.name)
+    if (existsSync(join(base, "config.schema.ts"))) found.push(app.name)
+    for (const sub of readdirSync(base, { withFileTypes: true })) {
+      if (!sub.isDirectory()) continue
+      if (existsSync(join(base, sub.name, "config.schema.ts")))
+        found.push(`${app.name}/${sub.name}`)
+    }
+  }
+  return found.sort()
+}
+
 function appsToProcess(args: string[]): string[] {
-  const appDirs = readdirSync(APPS).filter((d) => existsSync(join(APPS, d, "config.schema.ts")))
+  const appDirs = schemaDirs()
   if (args.length === 0) return appDirs
   return appDirs.filter((d) => args.includes(d))
 }

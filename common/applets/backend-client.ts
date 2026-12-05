@@ -926,7 +926,7 @@ export function createAppletBackendClient(
       restoreInhibitState: promiseMember<void>("power", "restoreInhibitState", undefined),
     },
     powerProfile: {
-      autoProfileStore: storeMember<"autoProfile">("power-profile", "autoProfileStore"),
+      profileStore: storeMember<"autoProfile" | "profile">("power-profile", "profileStore"),
       readProfile: (): Promise<"performance" | "balanced" | "power-saver" | "unknown"> =>
         promiseMember<"performance" | "balanced" | "power-saver" | "unknown">(
           "power-profile",
