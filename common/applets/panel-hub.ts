@@ -1,9 +1,15 @@
 type CloseFn = () => void
+/** What opened the panel. A SCREEN touch leaves no cursor behind: no leave
+ *  event will ever arrive, so the open needs its own close path. A touchpad or
+ *  mouse moves the pointer, whose leave closes the panel as usual. */
+export type PanelOrigin = "pointer" | "touch"
 let currentClose: CloseFn | null = null
+let currentOrigin: PanelOrigin = "pointer"
 
-export function registerOpen(close: CloseFn) {
+export function registerOpen(close: CloseFn, origin: PanelOrigin = "pointer") {
   if (currentClose && currentClose !== close) currentClose()
   currentClose = close
+  currentOrigin = origin
   notifyOpenChange()
 }
 
@@ -52,7 +58,7 @@ export function simulateLeaveAll(): void {
 // Lets long-lived watchers (the tablet-mode watchdog) pause their polling
 // while no panel is open. Called after every registerOpen/unregisterOpen.
 
-type OpenChangeFn = (open: boolean) => void
+type OpenChangeFn = (open: boolean, origin: PanelOrigin) => void
 const openChangeCbs: OpenChangeFn[] = []
 
 export function onPanelOpenChange(cb: OpenChangeFn): () => void {
@@ -65,5 +71,5 @@ export function onPanelOpenChange(cb: OpenChangeFn): () => void {
 
 function notifyOpenChange(): void {
   const open = currentClose !== null
-  for (const cb of openChangeCbs) cb(open)
+  for (const cb of openChangeCbs) cb(open, currentOrigin)
 }

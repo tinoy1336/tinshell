@@ -126,7 +126,7 @@ interface SurfaceEntry {
    *  saw its leave handler erased, and clock/hover state latched true
    *  forever. */
   onHoverLeave: (() => void)[]
-  onPressOpen: ((x: number, y: number) => void)[]
+  onPressOpen: ((x: number, y: number, fromTouch: boolean) => void)[]
   onMap: (() => void)[]
 }
 
@@ -537,6 +537,63 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
   // genuine enter so the panel opens. Replayed stationery enters carry no
   // motion and never reach the promote branch.
   let pendingOpen: SurfaceEntry | null = null
+  // A touch tap is not a hover: after one the band reflows under the finger and
+  // re-hits whatever slid into that spot, which used to hover-open that applet
+  // (a tap on the overflow opened the LAST applet in the band). Hover-open stays
+  // disabled after a touch press until the pointer physically moves again.
+  let touchPressAt = 0
+  // An enter is delivered before a touch tap's press (5–10 ms earlier), and it is
+  // indistinguishable from a mouse arriving. Opening on it made the FIRST tap
+  // after a shell start open a panel owned by a phantom pointer, which the lift
+  // then closed instantly. The open is deferred by one tap's worth of time and a
+  // press cancels it; a real hover is 60 ms behind, which is not perceptible.
+  let enterOpenTimer: number | null = null
+  let enterOpenTarget: SurfaceEntry | null = null
+  function cancelEnterOpen(): void {
+    if (enterOpenTimer !== null) {
+      GLib.source_remove(enterOpenTimer)
+      enterOpenTimer = null
+    }
+    enterOpenTarget = null
+  }
+  function scheduleEnterOpen(t: SurfaceEntry, x: number, y: number): void {
+    cancelEnterOpen()
+    enterOpenTarget = t
+    enterOpenTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
+      enterOpenTimer = null
+      const target = enterOpenTarget
+      enterOpenTarget = null
+      if (target && target === hoverTarget && !touchHoverBlocked())
+        for (const cb of target.onEnter) cb(x, y)
+      return GLib.SOURCE_REMOVE
+    })
+  }
+  function touchHoverBlocked(): boolean {
+    // A touch's emulated pointer jumps to the finger, so ANY motion after a tap
+    // looks like a real hover to the router — motion must not re-arm hover inside
+    // this window, only time. 2500 ms covers the reveal animation and the band
+    // reflow that follows a tap; a pointer press clears it at once.
+    if (touchPressAt === 0) return false
+    return GLib.get_monotonic_time() / 1000 - touchPressAt < 2500
+  }
+
+  /** The ONE gate for every hover-driven panel open. Opening on hover is a
+   *  pointer-only affordance: a screen touch cannot hover, an enter carrying the
+   *  coordinates the pointer already rests on is a replay of our own geometry
+   *  commit rather than a crossing, and an enter right after a commit is inside
+   *  the open-suppression window. Every hover-open path goes through here. */
+  function hoverOpenAllowed(
+    x: number,
+    y: number,
+    fromTouch: boolean,
+    prev: { x: number; y: number } | null,
+  ): boolean {
+    if (fromTouch) return false
+    if (touchHoverBlocked()) return false
+    if (prev && Math.abs(x - prev.x) < 0.5 && Math.abs(y - prev.y) < 0.5) return false
+    if (openSuppressed()) return false
+    return true
+  }
   function noteGeometryCommit(): void {
     lastGeometryCommitAt = GLib.get_monotonic_time() / 1000
   }
@@ -593,6 +650,7 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
   /** Pointer is NOT over the surface (synthetic enter / out-of-bounds
    *  motion): any current hover target must see a leave. */
   function forceLeave(): void {
+    cancelEnterOpen()
     pendingOpen = null
     if (hoverTarget) {
       for (const cb of hoverTarget.onLeave) cb()
@@ -625,12 +683,18 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     return null
   }
 
-  function routeEnter(x: number, y: number): void {
+  function routeEnter(x: number, y: number, fromTouch = false): void {
     if (!inBounds(x, y)) {
       forceLeave()
       return
     }
-    const allowOpen = !openSuppressed()
+    // An enter carrying the coordinates the pointer ALREADY rests on is a
+    // replay of our own geometry commit, not a crossing: a touch tap and a band
+    // reflow under a stationary finger both produce exactly that, and acting on
+    // it opened the applet the reflow had just moved under the finger (a tap on
+    // the overflow opened the LAST applet in the band). A replay may park a
+    // target for the next real motion; it never opens on its own.
+    const allowOpen = hoverOpenAllowed(x, y, fromTouch, lastPointer)
     hoverTarget = hit(x, y)
     applyGrowSize() // hover grows the surface to full pill height immediately
     lastPointer = { x, y }
@@ -652,15 +716,20 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
       // Replayed enters are excluded (indicatorsMayLatch) or their latch is
       // deferred to the pendingOpen promotion.
       if (indicatorsMayLatch(x, y)) for (const cb of hoverTarget.onHoverEnter) cb(x, y)
-      for (const cb of allowOpen ? hoverTarget.onEnter : hoverTarget.onMotion) cb(x, y)
+      if (allowOpen) scheduleEnterOpen(hoverTarget, x, y)
+      else for (const cb of hoverTarget.onMotion) cb(x, y)
     }
   }
 
-  function routeMotion(x: number, y: number): void {
+  function routeMotion(x: number, y: number, fromTouch = false): void {
     if (!inBounds(x, y)) {
       forceLeave()
       return
     }
+    // Real pointer movement is what re-arms hover-open after a touch tap — the
+    // touch's own motion does not count, or its jump to the finger would re-arm
+    // the hover the tap is supposed to suppress.
+    const prev = lastPointer
     lastPointer = { x, y }
     lastInBoundsMotionAt = GLib.get_monotonic_time() / 1000
     const t = hit(x, y)
@@ -675,10 +744,10 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
       applyGrowSize()
       if (t) {
         for (const cb of t.onHoverEnter) cb(x, y)
-        if (!openSuppressed()) for (const cb of t.onEnter) cb(x, y)
+        for (const cb of hoverOpenAllowed(x, y, fromTouch, prev) ? t.onEnter : t.onMotion) cb(x, y)
       }
     } else if (t) {
-      if (pendingOpen === t && !openSuppressed()) {
+      if (pendingOpen === t && hoverOpenAllowed(x, y, fromTouch, prev)) {
         // Fresh in-bounds motion over the same applet corroborates a previously
         // suppressed enter — promote it to a genuine hover-open (and latch
         // indicator state if the enter itself was not fresh enough to).
@@ -693,6 +762,7 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
   }
 
   function routeLeave(): void {
+    cancelEnterOpen()
     if (DBG) print(`[surface] leave ${hoverTarget?.name ?? "null"}`)
     pendingOpen = null
     if (hoverTarget) {
@@ -708,10 +778,15 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
    *  panel's pill arrive here too — the routed handler (the applet core)
    *  no-ops when its panel is open, and the pill's own gestures own the
    *  pointer exactly as with a per-applet window. */
-  function routePress(x: number, y: number): void {
+  function routePress(x: number, y: number, fromTouch: boolean): void {
     if (!inBounds(x, y)) return // synthetic — a real press is always in-bounds
+    // A press supersedes a hover-open that has not fired yet: a tap must not open
+    // a panel as if a mouse had arrived.
+    cancelEnterOpen()
+    // A pointer press is the mouse telling us it is back: hover-open resumes.
+    touchPressAt = fromTouch ? GLib.get_monotonic_time() / 1000 : 0
     const t = hit(x, y)
-    if (t) for (const cb of t.onPressOpen) cb(x, y)
+    if (t) for (const cb of t.onPressOpen) cb(x, y, fromTouch)
   }
 
   host.connectPointer({
@@ -956,7 +1031,13 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
           if (t) {
             if (indicatorsMayLatch(lastPointer.x, lastPointer.y))
               for (const cb of t.onHoverEnter) cb(lastPointer.x, lastPointer.y)
-            if (!openSuppressed()) for (const cb of t.onEnter) cb(lastPointer.x, lastPointer.y)
+            // Same gate as every other hover path. This re-hit runs after OUR
+            // own geometry change (a reveal, a panel attach), so it carries the
+            // coordinates the pointer was already resting on: a replay, never a
+            // crossing. It was the last unguarded open path — the one that opened
+            // the applet sliding under a finger during an overflow reveal.
+            const opens = hoverOpenAllowed(lastPointer.x, lastPointer.y, false, lastPointer)
+            for (const cb of opens ? t.onEnter : t.onMotion) cb(lastPointer.x, lastPointer.y)
           }
         }
       }

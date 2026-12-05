@@ -513,7 +513,7 @@ re-arms the watchdog and re-applies the stored inhibit, so both survive it. The
 helper child itself is SHARED per request within a process (`spawnHelperStream`
 refcounts it), so a shell that also hosts the keyboard runs ONE poll loop for
 the machine switch; the domain's start latch is per process. The panel
-auto-close POLICY stays here (`startTabletPanelClose`,
+auto-close POLICY stays here (`startPanelAutoClose`,
 see Lifecycle) because its inputs and effects are host state.
 
 ## Config
@@ -567,6 +567,42 @@ reaches the session host instead of being displayed, and healed against, as a
 stale value. `set()` stays authoritative in the writing process: a monitor
 event that arrives while its own write is in flight is ignored.
 
+## Touch input — a finger is not a hovering cursor
+
+The dock's interaction model was written for a pointer: hovering opens a panel,
+the pointer leaving closes it, and "cursor inside an applet" keeps the overflow
+reveal alive. A screen touch produces none of those, and the emulated pointer GTK
+hands over for it (`Wayland Touch Logical Pointer`) cannot be told from a mouse
+by its device — only by the event type (`GDK_TOUCH_BEGIN` / `GDK_TOUCH_UPDATE`
+versus `GDK_BUTTON_PRESS` / `GDK_MOTION_NOTIFY`). The rules that follow:
+
+- **A tap is the only thing that opens a panel from a finger.** Every
+  hover-driven open path (a fresh enter, a motion crossing into another applet,
+  a parked-enter promotion, and the re-hit after the dock's own geometry change)
+  goes through one gate in `common/applets/surface/surface.ts`: no open unless a
+  real pointer moved onto the applet. Hovering re-arms after a pointer press and
+  after the touch window (`2500 ms`) expires; it is not re-armed by the touch's
+  own motion.
+- **An enter is delivered BEFORE a tap's press** (5–10 ms). Opening on it gave a
+  first tap after a shell start a panel owned by a phantom pointer that the lift
+  then closed. The enter-open is deferred by 60 ms and a press cancels it.
+- **A touch press opens with `PanelOrigin = "touch"`** (`common/applets/panel-hub`),
+  which is what arms `timing.touchCloseMs` (5000) in
+  `common/applets/panel-auto-close.ts`. A panel opened by a finger ignores leave
+  events — the lift after a tap is pointer bookkeeping, not the cursor walking
+  away — so its lifetime belongs to that timer.
+- **A finger leaves no keeper behind**: a touch press clears `pointerInside` and
+  the row's `cursorInside`, or the overflow reveal would never collapse.
+- **Move mode**: pointer drags use the absolute reconstruction in
+  `dock-row.ts` (`S = surface offset + k·margin delta`); a finger uses per-event
+  increments instead, because a touch reports motion relative to the surface it
+  is moving, and the absolute form fed its own window movement back into the
+  next step (12 px of finger travel became 330 px of dock travel).
+
+The keyboard is untouched by all of this: the band is `Keymode.NONE` except
+while a panel is open, and a layer surface that takes the keyboard takes every
+key (its Escape) — there is no selective pass-through.
+
 ## Command surface
 
 All registered PREFIXED (`["dock", …]`) — same paths in shell (`ags -i shell
@@ -593,8 +629,10 @@ request "dock …"`) and the island (`ags -i dock request "dock …"`):
 5. `mountAppletsBackend()` — bring the applet backend up (the `applets` request
    namespace, the greeter's unix socket, the tablet watchdog ingest, the
    persisted sleep inhibit).
-6. `startTabletPanelClose()` — the panel auto-close policy (host-side, over the
-   `tablet` domain the step above publishes; the latch/listener core is shared:
+6. `startPanelAutoClose()` — the panel auto-close policy (host-side, over the
+   `tablet` domain the step above publishes, plus the open ORIGIN the panel hub
+   records: a screen touch leaves no cursor, so its panel closes on a
+   `timing.touchCloseMs` timer; the latch/listener core is shared:
    `common/tablet`, `fallback: "switch-only"`; the helper child is refcounted
    per request, so it is the keyboard's one when that app is hosted here too).
 

@@ -93,24 +93,43 @@ export const POSITIONS = [
  *     the visible block and the parked icons extend past it).
  *
  * The reveal angle is represented so the resting→reveal tween is always a
- * clean 90° (right-edge uses −π ≡ π to avoid a 270° sweep).
+ * clean 90° (each angle is expressed as the representative nearest the resting
+ * one).
  */
-export function overflowCaretAngles(dg: Pick<DockGeometry, "position">): {
+export function overflowCaretAngles(dg: Pick<DockGeometry, "position" | "rowAxis" | "rowAlign">): {
   resting: number
   reveal: number
 } {
   const primary = dg.position.split("-")[0]
-  switch (primary) {
-    case "bottom":
-      return { resting: 0, reveal: Math.PI / 2 }
-    case "top":
-      return { resting: Math.PI, reveal: Math.PI / 2 }
-    case "left":
-      return { resting: Math.PI / 2, reveal: Math.PI }
-    case "right":
-      return { resting: -Math.PI / 2, reveal: -Math.PI }
-  }
-  return { resting: 0, reveal: Math.PI / 2 } // fallback: bottom-like
+  // Resting: the caret points into the screen, along the direction this edge's
+  // panels grow. 0 = caret-up, and Cairo rotates clockwise (y grows down).
+  const resting =
+    primary === "top"
+      ? Math.PI
+      : primary === "left"
+        ? Math.PI / 2
+        : primary === "right"
+          ? -Math.PI / 2
+          : 0
+  // Reveal: the parked applets fan along the ROW axis, toward the row's START for
+  // a flush-end (corner) dock and toward its END otherwise — the same rule
+  // computeOffsetsFor() uses in dock-row.ts. The caret has to point at where they
+  // appear, so a corner flip flips the angle; keying it off the edge alone (as
+  // this did) pointed a bottom-RIGHT dock's caret at the screen edge instead of
+  // at its icons.
+  const revealDir =
+    dg.rowAxis === "x"
+      ? dg.rowAlign === "end"
+        ? -Math.PI / 2 // icons fan left
+        : Math.PI / 2 // icons fan right
+      : dg.rowAlign === "end"
+        ? 0 // icons fan up
+        : Math.PI // icons fan down
+  // Express the target as the representative closest to the resting angle.
+  let reveal = revealDir
+  while (reveal - resting > Math.PI) reveal -= 2 * Math.PI
+  while (resting - reveal > Math.PI) reveal += 2 * Math.PI
+  return { resting, reveal }
 }
 
 function parts(pos: string): {

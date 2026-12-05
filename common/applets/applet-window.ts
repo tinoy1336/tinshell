@@ -54,7 +54,7 @@ export interface AppletPointerHandlers {
   onEnter?: (x: number, y: number) => void
   onLeave?: () => void
   onMotion?: (x: number, y: number) => void
-  onPressOpen?: (x: number, y: number) => void
+  onPressOpen?: (x: number, y: number, fromTouch: boolean) => void
 }
 
 /** Indicator-level hover listeners (e.g. the overflow clock). */

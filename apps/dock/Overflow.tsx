@@ -1,3 +1,4 @@
+import Gdk from "gi://Gdk"
 import GLib from "gi://GLib"
 import { easeQuadInOut } from "@common/anim/easings"
 import { type FrameRunner, runFrames } from "@common/anim/run-frames"
@@ -932,9 +933,15 @@ export default function OverflowApplet(aw: AppletWindow<DockRow>, backend: Apple
   let moveGesturesAttached = false
 
   const moveDrag = new Gtk.GestureDrag()
-  moveDrag.connect("drag-begin", () => {
+  moveDrag.connect("drag-begin", (g: any) => {
     if (DBG) print(`[move] drag-begin`)
-    row.beginMoveDrag()
+    // A finger on the screen needs the incremental drag path (dock-row.ts); the
+    // event's own device names the input, its type covers the emulated pointer.
+    const deviceSource = g.get_current_event_device?.()?.get_source?.()
+    const eventType = g.get_current_event?.()?.get_event_type?.()
+    const fromTouch =
+      eventType === Gdk.EventType.TOUCH_BEGIN || deviceSource === Gdk.InputSource.TOUCHSCREEN
+    row.beginMoveDrag(fromTouch)
   })
   moveDrag.connect("drag-update", (_g: any, ox: number, oy: number) => {
     if (DBG) print(`[move] drag-update ox=${ox} oy=${oy}`)

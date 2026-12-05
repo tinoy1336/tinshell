@@ -64,6 +64,7 @@
     },
     "moveSnap": 200,
     "tabletCloseMs": 3000,
+    "touchCloseMs": 5000,
     "workspacePoll": 30000,
     "mediaIdleMs": 300000
   },

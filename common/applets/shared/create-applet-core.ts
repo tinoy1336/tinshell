@@ -103,6 +103,12 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   let ringRunner: FrameRunner | null = null
   let closeTimer: number | null = null
   let panelOpen = false
+  // Who opened the panel being built: a finger on the screen leaves no cursor
+  // and therefore no leave event, so its panel carries its own close path.
+  let openFromTouch = false
+  // The panel currently open was opened by a finger: it has no pointer to leave
+  // it, so its lifetime belongs to the touch auto-close, not to leave events.
+  let panelFromTouch = false
   let closing = false // true while animateOut is running (mid-close)
   let closeToken = 0 // increments per close; finish() bails if stale
   let blockClose = false // true while dragging (prevents grace close)
@@ -175,9 +181,14 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
 
   // ── Motion: one controller on the window, whole-window boundary ──
 
-  function onEnter(x: number, y: number, bypassMapGuard = false): void {
-    pointerInside = true
-    if (DBG) print(`[core] onEnter ${aw.name} x=${x} y=${y}`)
+  function onEnter(x: number, y: number, bypassMapGuard = false, fromTouch = false): void {
+    // A screen touch is NOT the pointer: no cursor entered the window, and none
+    // will ever leave it. Latching pointerInside on a tap leaves the leave-grace
+    // guard permanently satisfied, so the auto-close's simulated leave would
+    // find "the pointer is still inside" and the panel would never close.
+    pointerInside = !fromTouch
+    if (DBG) print(`[core] onEnter ${aw.name} x=${x} y=${y}${fromTouch ? " (screen touch)" : ""}`)
+    openFromTouch = fromTouch
     render.cursor = { x, y, over: 1 }
     clearClose()
     // Reveal-session keepers: entering any window keeps the overflow reveal
@@ -203,6 +214,10 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     const c = render.cursor
     if (c) c.over = 0
     aw.row?.cursorLeave?.(aw.name)
+    // A finger-opened panel is not closed by a leave: the leave after a tap is
+    // pointer bookkeeping, and acting on it collapsed the overflow reveal the
+    // instant it expanded (the reveal lives and dies with that panel).
+    if (panelOpen && panelFromTouch) return
     maybeScheduleClose()
   }
 
@@ -233,6 +248,7 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     // including the overflow window itself (it is the drag handle).
     if (aw.row?.isMoveMode?.()) return
     panelOpen = true
+    panelFromTouch = openFromTouch
     panel = opts.buildPanel({ setDragActive, close: doClose })
     // Bridge the panel's growth animation to its visible height (the window-
     // size driver in render() consumes this; kept for API compatibility).
@@ -257,7 +273,7 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     // while browsing other applets. The hub calls this wrapper; the pin
     // suppresses the close. For continuous applets keepOpen is always absent,
     // so hubClose ≡ doClose.
-    registerOpen(hubClose)
+    registerOpen(hubClose, openFromTouch ? "touch" : "pointer")
     // Panel fully opened — let the applet (and the dock row) react.
     opts.onPanelOpen?.()
     // Row keeper: any open panel on a revealed (parked) window keeps the
@@ -289,6 +305,7 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     clearClose()
     if (!panelOpen) return
     panelOpen = false
+    panelFromTouch = false
 
     // Token guards finish() against stale invocation: if the panel is reopened
     // mid-close, the old animateOut's done callback sees a mismatched token and
@@ -391,10 +408,22 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     onEnter,
     onLeave,
     onMotion,
-    onPressOpen: (x: number, y: number) => {
+    onPressOpen: (x: number, y: number, fromTouch: boolean) => {
+      if (fromTouch) {
+        // A tap is not a hovering cursor: the enter that precedes it latched
+        // this window as "cursor inside", and that keeper stops the overflow
+        // reveal ever collapsing. A finger cannot keep a reveal open.
+        pointerInside = false
+        aw.row?.cursorLeave?.(aw.name)
+        // The panel may already be open before this tap — the map-enter at boot
+        // opens the overflow pill on the first shell run, and the tap then lands
+        // on a panel that believes a pointer owns it, so the lift closed it
+        // immediately. The finger owns it from here: it closes on the timer.
+        if (panelOpen) panelFromTouch = true
+      }
       if (panelOpen || closing) return
       pressOpens++
-      onEnter(x, y, true) // explicit tap: bypasses the map-enter guard
+      onEnter(x, y, true, fromTouch) // explicit tap: bypasses the map-enter guard
     },
   })
 

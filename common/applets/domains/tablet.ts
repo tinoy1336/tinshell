@@ -22,7 +22,7 @@
  * polled snapshot of the backend's subscriber). The HOST owns the policy that
  * depends on host state — the tablet-mode auto-close of an open applet panel
  * needs the panel-open state and the per-core leave evaluations, both of which
- * live in the host process: common/applets/tablet-panel-close.ts.
+ * live in the host process: common/applets/panel-auto-close.ts.
  */
 
 import GLib from "gi://GLib"
@@ -120,7 +120,7 @@ export function onTabletChange(cb: (tablet: boolean) => void): () => void {
  *  by this backend's own mount (mount.ts) so a restarted backend resumes the
  *  machine-wide ingest without a host remount; a host's request re-send is a
  *  no-op. The panel auto-close policy lives in the host
- *  (tablet-panel-close.ts) because its inputs and effects are host state. */
+ *  (panel-auto-close.ts) because its inputs and effects are host state. */
 export function startTabletWatchdog(): void {
   if (started) return
   started = true
@@ -138,7 +138,7 @@ export function setTabletOverride(v: "on" | "off" | "auto"): void {
 }
 
 /** `ags -i shell request "dock tablet get"` — introspection for debugging.
- *  The host appends its own panel-close policy state (tablet-panel-close.ts). */
+ *  The host appends its own panel-close policy state (panel-auto-close.ts). */
 export function tabletInfo(): string {
   const s = wd.state()
   return `override=${s.override} switch=${s.switch} trusted=${s.trusted} tilted=${s.tilted} tablet=${wd.effectiveTablet() ? "yes" : "no"}`

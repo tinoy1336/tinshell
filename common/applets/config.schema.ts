@@ -80,6 +80,10 @@ export const timing = obj({
   poll: mapOf(Type.Number()),
   moveSnap: Type.Number(),
   tabletCloseMs: Type.Number(),
+  // Close span for a panel a SCREEN TOUCH opened (common/applets/panel-auto-close):
+  // a finger leaves no cursor behind, so no leave event closes the panel. 0
+  // disables it.
+  touchCloseMs: Type.Number(),
   workspacePoll: Type.Number(),
   mediaIdleMs: Type.Number(),
 })

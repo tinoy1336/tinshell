@@ -165,7 +165,7 @@ export interface DockRow {
   exitMoveMode: () => void
   /** Press begins the free drag — the icon is draggable immediately on
    *  entering move mode (no arming step). */
-  beginMoveDrag: () => void
+  beginMoveDrag: (fromTouch?: boolean) => void
   /** Drag motion: window margins follow the pointer. */
   updateMoveDrag: (ox: number, oy: number) => void
   /** Release ends the drag: the window stays where it was dropped (move mode
@@ -261,6 +261,11 @@ export function createDockRow(
 
   // Move mode state.
   let moveMode = false
+  // Move-mode drag bookkeeping: which input is dragging, and (for a finger) the
+  // offset the previous event carried.
+  let moveDragFromTouch = false
+  let moveDragLastX = 0
+  let moveDragLastY = 0
   let moveDragging = false
   /** Free margins at drag begin (the reconstruction base for the drag math). */
   let moveDragBaseX = 0
@@ -1069,9 +1074,15 @@ export function createDockRow(
     }
   }
 
-  function beginMoveDrag(): void {
+  function beginMoveDrag(fromTouch = false): void {
     if (!moveMode || !overflowAw) return
     cancelMoveFly()
+    // Touch drags are tracked as INCREMENTS (see updateMoveDrag): a finger on the
+    // screen reports motion relative to the surface, so the absolute
+    // reconstruction below feeds on its own window moves and runs away.
+    moveDragFromTouch = fromTouch
+    moveDragLastX = 0
+    moveDragLastY = 0
     // Do NOT mark moveDragging here: in GTK 4.22.4 GestureDrag::drag-begin
     // fires on PRESS (no threshold), so a plain click would be treated as a
     // drag. moveDragging is set in updateMoveDrag only once the pointer
@@ -1094,6 +1105,25 @@ export function createDockRow(
       return
     }
     moveDragging = true
+    const { xKey, yKey } = freeMargins()
+    const kx = xKey === "right" ? -1 : 1
+    const ky = yKey === "bottom" ? -1 : 1
+    if (moveDragFromTouch) {
+      // A finger is followed by its per-event motion, not by an absolute
+      // position: the surface moves under the finger, so each event carries how
+      // far the finger travelled since the last one relative to the window. That
+      // converges — the window follows, the residual motion falls to zero —
+      // while the absolute reconstruction multiplies the window's own movement
+      // into the next step and sends the dock off screen.
+      const dx = Math.max(-64, Math.min(64, ox - moveDragLastX))
+      const dy = Math.max(-64, Math.min(64, oy - moveDragLastY))
+      moveDragLastX = ox
+      moveDragLastY = oy
+      setFreeMargin(xKey, getFreeMargin(xKey) + dx * kx)
+      setFreeMargin(yKey, getFreeMargin(yKey) + dy * ky)
+      if (DBG) print(`[move] updateMoveDrag TOUCH dx=${dx.toFixed(0)} dy=${dy.toFixed(0)}`)
+      return
+    }
     // GestureDrag offsets are SURFACE-LOCAL: every margin step moves the
     // window under the pointer and shifts the surface coords by the same
     // amount. Reconstruct the pointer's SCREEN travel since the drag began
@@ -1105,14 +1135,17 @@ export function createDockRow(
     // begin point. S is applied 1:1 — the item follows the cursor exactly
     // (N cursor px → N item px); any gain factor would let the drag outrun the
     // cursor.
-    const { xKey, yKey } = freeMargins()
-    const kx = xKey === "right" ? -1 : 1
-    const ky = yKey === "bottom" ? -1 : 1
     const sx = ox + kx * (getFreeMargin(xKey) - moveDragBaseX)
     const sy = oy + ky * (getFreeMargin(yKey) - moveDragBaseY)
     setFreeMargin(xKey, moveDragBaseX + sx * kx)
     setFreeMargin(yKey, moveDragBaseY + sy * ky)
-    if (DBG) print(`[move] updateMoveDrag REAL sx=${sx.toFixed(0)} sy=${sy.toFixed(0)}`)
+    if (DBG)
+      print(
+        `[move] updateMoveDrag REAL sx=${sx.toFixed(0)} sy=${sy.toFixed(0)}` +
+          ` ox=${ox.toFixed(0)} oy=${oy.toFixed(0)}` +
+          ` mdx=${(getFreeMargin(xKey) - moveDragBaseX).toFixed(0)}` +
+          ` mdy=${(getFreeMargin(yKey) - moveDragBaseY).toFixed(0)}`,
+      )
   }
 
   /** Inverse of overflowDiscCentreLive: the two free margins that place the

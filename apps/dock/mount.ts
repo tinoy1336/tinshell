@@ -22,8 +22,8 @@ import "./commands/screengrab"
 import "./commands/tablet"
 import "@common/log/debug-log" // sets the ONE sink (file /tmp/tinshell-debug.log)
 import { mountAppletsBackend } from "@common/applets/host/mount"
+import { startPanelAutoClose } from "@common/applets/panel-auto-close"
 import { cornerCancelInit, restoreFollowMouseAtStartup } from "@common/applets/panel-framework"
-import { startTabletPanelClose } from "@common/applets/tablet-panel-close"
 import { menuInit } from "@common/menus/menu-framework"
 import theme from "@common/shell/theme.css"
 import app from "ags/gtk4/app"
@@ -69,8 +69,9 @@ export function dockMount(): void {
   // The panel auto-close POLICY stays in this process: its inputs (panel open)
   // and its effect (the per-core leave evaluation) are host state, so the
   // timer arms here against the tablet state the backend publishes.
-  startTabletPanelClose({
+  startPanelAutoClose({
     tablet: dockBackend.tablet,
-    closeMs: config.timing.tabletCloseMs,
+    tabletCloseMs: config.timing.tabletCloseMs,
+    touchCloseMs: config.timing.touchCloseMs,
   })
 }
