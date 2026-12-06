@@ -361,7 +361,11 @@ substrate (the layer-shell band here vs the greeter's embedded strip).
   full-scale jump ~17 (~280 ms), and the loop stops itself once the value has
   settled. `Overflow.probe.ts` pins the policy truth table, the interval
   arithmetic and the easing's frame counts; whether the frame source actually
-  fires on a mapped widget is the live check, not a probe's.
+  fires on a mapped widget is the live check, not a probe's. Every clock element
+  paints through ONE alpha factor, the product of `clockFade` and the panel's
+  ring fill (`rf`, which retracts as the icon rides up into an open panel) — the
+  same factor the centre glyph carries — so the hands, the tick scale and the
+  dots leave in lockstep with the text instead of outlasting it.
 - **The notch value eases to its reading (`createEasedValue`).**
   The lit fraction does not snap when the reading changes — it walks there, so a
   charge step and a volume/brightness adjustment both sweep the ticks. The shape

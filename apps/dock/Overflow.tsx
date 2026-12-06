@@ -600,7 +600,13 @@ export default function OverflowApplet(aw: AppletWindow<DockRow>, backend: Apple
       const min = dialTime.minute
       const hour = dialTime.hour
       const r = size / 2
-      const fade = Math.max(0, Math.min(1, clockFade))
+      // The clock's alpha is ONE factor for every part of it: its own fade
+      // (`clockFade`, over `timing.pillAnim`) AND the panel's ring fill (`rf`),
+      // which retracts 1→0 as the icon rides up into an open panel and back as
+      // it returns. The centre glyph already carries `rf`; the hands, the ticks
+      // and the dots must carry it too, or they linger at their own strength
+      // while the text they sit under has already left.
+      const fade = Math.max(0, Math.min(1, clockFade)) * rf
       const clk = config.appearance.clock
       const mode = clk.mode ?? "analogue"
       // The two-tier scale: `appearance.clock.minorTicksPerGap` sub-ticks
@@ -798,7 +804,7 @@ export default function OverflowApplet(aw: AppletWindow<DockRow>, backend: Apple
           (painted, alpha) => {
             const c = dialTextColour(painted)
             const lines = dialTextLines(painted)
-            const a = c.alpha * rf * fade * alpha
+            const a = c.alpha * fade * alpha
             const textColour: [number, number, number, number] = recording
               ? [rc.rgb[0], rc.rgb[1], rc.rgb[2], a * (0.3 + 0.7 * attention)]
               : [c.rgb[0], c.rgb[1], c.rgb[2], a]
