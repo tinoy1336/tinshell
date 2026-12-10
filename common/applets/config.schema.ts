@@ -13,24 +13,8 @@
  */
 import { arr, enumOf, mapOf, obj, type Static, Type } from "../config/schema-build.ts"
 
-/** Dock placement + applet window metrics. */
+/** Applet window metrics. */
 export const layout = obj({
-  // Mirrors common/applets/layout.ts POSITIONS (the 12 dock placements) —
-  // invalid strings crash dockGeometry (g stays undefined).
-  position: enumOf([
-    "bottom-middle",
-    "bottom-left",
-    "bottom-right",
-    "top-middle",
-    "top-left",
-    "top-right",
-    "left-middle",
-    "left-top",
-    "left-bottom",
-    "right-middle",
-    "right-top",
-    "right-bottom",
-  ]),
   iconSize: Type.Number(),
   pillHeight: Type.Number(),
   spacing: Type.Number(),

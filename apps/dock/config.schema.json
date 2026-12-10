@@ -25,23 +25,6 @@
     "layout": {
       "type": "object",
       "properties": {
-        "position": {
-          "type": "string",
-          "enum": [
-            "bottom-middle",
-            "bottom-left",
-            "bottom-right",
-            "top-middle",
-            "top-left",
-            "top-right",
-            "left-middle",
-            "left-top",
-            "left-bottom",
-            "right-middle",
-            "right-top",
-            "right-bottom"
-          ]
-        },
         "iconSize": {
           "type": "number"
         },

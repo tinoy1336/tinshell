@@ -134,6 +134,7 @@ BUNDLED=(
   apps/clipboard/commands.probe.ts
   apps/clipboard/preview.probe.ts
   apps/dock/Overflow.probe.ts
+  apps/dock/position.probe.ts
   apps/files/navigate-path.probe.ts
   apps/launcher/sources/units.probe.ts
   apps/launcher/sources/time.probe.ts
@@ -141,6 +142,7 @@ BUNDLED=(
   apps/launcher/emoji.probe.ts
   apps/launcher/sources/bang-preview.probe.ts
   apps/media/zoom.probe.ts
+  apps/notifications/migrate.probe.ts
   apps/notes/history-store.probe.ts
   apps/launcher/row-caps.probe.ts
 )

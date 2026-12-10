@@ -110,7 +110,7 @@ different paths):
 ags list                                          # live instances
 ags -i shell request ""                           # the namespaces that instance serves
 ags -i shell request "launcher toggle"
-ags -i shell request "dock config get layout.position"
+ags -i shell request "dock debug state"
 ags -i dock request "dock toggle"                 # an island, same prefixed path
 ```
 
