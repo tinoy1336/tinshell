@@ -1787,7 +1787,11 @@ export function stepPanel(opts: DiscreteStepOpts): Panel {
   })
   drag.connect("drag-end", () => {
     if (opts.dragEnabled && !opts.dragEnabled()) {
+      // A drag cannot be honoured right now: unwind it completely, or the close
+      // guard it raised stays up for the rest of the panel's life.
+      dragging = false
       releaseDragEscape(dragWin())
+      opts.setDragActive?.(false)
       return
     }
     if (stepDragCancelled) {

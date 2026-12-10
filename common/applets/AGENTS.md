@@ -169,9 +169,21 @@ walk, the kick policy and the `tickAnim` 0 snap, with no display:
 (`provisionSlot` eager-extend / `settle` lazy-shrink), the segmented backdrop
 paint, the input region (compiled by `utils/row-region.ts` into BOTH the
 wl_surface region and the router's point test) and the geometric pointer router
-(enter/leave/motion/press by slot band, capture lock, open suppression after a
-geometry commit, pending-enter promotion). Open panels are `Gtk.Overlay`s at the
+(enter/leave/motion/press/release by slot band, capture lock, open suppression
+after a geometry commit, pending-enter promotion). Open panels are `Gtk.Overlay`s at the
 applet's slot; the icon is reparented into the panel and returns on close.
+
+**"Is the pointer over this applet" is the router's answer, never a latch.**
+`pointerOver(name)` hit-tests the last position a REAL pointer event delivered
+(entry capture geometry, so a finger's emulated pointer never counts). The
+applet core asks it for every close decision, because event history is not
+trustworthy there: while a gesture holds the sequence, motion stops at the
+widget boundary and the compositor's implicit grab keeps the pointer focus on
+the surface, so a press inside with the release outside can deliver NO leave at
+all — and a latched "cursor inside" then keeps the panel open with nothing left
+to close it. For the same reason `release` is a first-class routed event: it
+re-runs the crossing at the release point and replays a leave from that
+geometry (it never opens a panel — a release is not a hover).
 
 ## Backends and config
 

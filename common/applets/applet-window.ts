@@ -99,6 +99,12 @@ export interface AppletWindow<TRow = AppletRowLike> {
   setHiddenState: (hidden: boolean) => void
   setInputEmpty: () => void
   isHiddenState: () => boolean
+  /** Is the POINTER over this applet right now? The router's live geometry test
+   *  (a finger's emulated pointer never counts). The applet core's close
+   *  decision reads this instead of a latched "cursor inside" flag: a press
+   *  inside whose release lands outside delivers no leave, and a latch then
+   *  keeps the panel open with nothing left to close it. */
+  isPointerOver: () => boolean
   setPointerHandlers: (handlers: AppletPointerHandlers) => void
   addHoverListener: (handlers: AppletHoverHandlers) => void
   setPanelOh: (oh: number) => void
@@ -164,6 +170,9 @@ export interface AppletBindingPort {
   setPointerHandlers: (handlers: AppletPointerHandlers) => void
   addHoverListener: (handlers: AppletHoverHandlers) => void
   setPanelOh: (oh: number) => void
+  /** The host's live "pointer over this applet" answer (the shared surface's
+   *  router owns it; see AppletWindow.isPointerOver). */
+  isPointerOver: () => boolean
 }
 
 interface AppletBindingOptions {
@@ -231,6 +240,7 @@ export function createAppletBinding(opts: AppletBindingOptions): AppletWindow {
       port.setInputEmpty?.()
     },
     isHiddenState: () => hiddenState,
+    isPointerOver: () => port.isPointerOver(),
 
     setPointerHandlers: (handlers) => port.setPointerHandlers(handlers),
     addHoverListener: (handlers) => port.addHoverListener(handlers),

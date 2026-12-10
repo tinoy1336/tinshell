@@ -257,10 +257,12 @@ function handleOverflow(args: string[], res: Respond): void {
       }
       case "route": {
         // Synthetic pointer-route replay through the REAL surface routing
-        // (no compositor pointer injection). `route <enter|motion|leave> <x>
-        // <y>` — the surface router is per monitor, so a plain `route` dumps
-        // the per-surface state snapshots and an event replays on every
-        // surface.
+        // (no compositor pointer injection). `route <enter|motion|leave|
+        // press|release> <x> <y>` — the surface router is per monitor, so a
+        // plain `route` dumps the per-surface state snapshots and an event
+        // replays on every surface. `press` + `release` exercise the close path
+        // a real gesture takes (a release outside the applet is the only
+        // position sample a held sequence ever delivers).
         const evt = args[1]
         const surfaces = getDockSurfaces()
         if (!evt) {
@@ -280,14 +282,20 @@ function handleOverflow(args: string[], res: Respond): void {
           )
           return
         }
-        if (evt !== "enter" && evt !== "motion" && evt !== "leave") {
-          res("usage: debug overflow route <enter|motion|leave> <x> <y>")
+        if (
+          evt !== "enter" &&
+          evt !== "motion" &&
+          evt !== "leave" &&
+          evt !== "press" &&
+          evt !== "release"
+        ) {
+          res("usage: debug overflow route <enter|motion|leave|press|release> <x> <y>")
           return
         }
         const x = parseFloat(args[2] ?? "")
         const y = parseFloat(args[3] ?? "")
         if (Number.isNaN(x) || Number.isNaN(y)) {
-          res("usage: debug overflow route <enter|motion|leave> <x> <y>")
+          res("usage: debug overflow route <enter|motion|leave|press|release> <x> <y>")
           return
         }
         for (const s of surfaces) s.route(evt, x, y)

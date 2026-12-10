@@ -144,6 +144,7 @@ export function createSurfaceApplet<TRow extends AppletRowLike = AppletRowLike>(
     setPointerHandlers: (handlers) => surface.setPointerHandlers(name, handlers),
     addHoverListener: (handlers) => surface.addHoverListener(name, handlers),
     setPanelOh: (oh) => surface.setPanelOh(name, oh),
+    isPointerOver: () => surface.pointerOver(name),
   }
 
   // initialIntro: 0 when the appear animation plays the birth intro, 1 when

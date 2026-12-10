@@ -112,7 +112,12 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   let closing = false // true while animateOut is running (mid-close)
   let closeToken = 0 // increments per close; finish() bails if stale
   let blockClose = false // true while dragging (prevents grace close)
-  let pointerInside = false
+  /** Is the POINTER over this applet? Asked of the router, which reads the live
+   *  capture geometry against the last real pointer position — a latch here
+   *  strands the panel whenever the leave never arrives (a press inside with
+   *  the release outside delivers no crossing at all). A finger's emulated
+   *  pointer is not a hovering cursor and never counts as inside. */
+  const pointerOver = (): boolean => aw.isPointerOver()
   // motionOpens: panels opened by a pointer-motion path — no such path
   // exists (motion never opens); the counter stays at 0 and the repro hook
   // proves it. pressOpens/forceOpens = the explicit paths.
@@ -166,6 +171,12 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
 
   function setDragActive(active: boolean): void {
     blockClose = active
+    if (active) return
+    // The drag that just ended held the pointer: the boundary crossing that
+    // would have closed the panel was delivered while the guard above was up
+    // and is not sent twice. Re-evaluate now that the guard is down — the
+    // geometry test keeps a release over the pill from closing it.
+    maybeScheduleClose()
   }
 
   function refreshDraw(): void {
@@ -182,11 +193,6 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   // ── Motion: one controller on the window, whole-window boundary ──
 
   function onEnter(x: number, y: number, bypassMapGuard = false, fromTouch = false): void {
-    // A screen touch is NOT the pointer: no cursor entered the window, and none
-    // will ever leave it. Latching pointerInside on a tap leaves the leave-grace
-    // guard permanently satisfied, so the auto-close's simulated leave would
-    // find "the pointer is still inside" and the panel would never close.
-    pointerInside = !fromTouch
     if (DBG) print(`[core] onEnter ${aw.name} x=${x} y=${y}${fromTouch ? " (screen touch)" : ""}`)
     openFromTouch = fromTouch
     render.cursor = { x, y, over: 1 }
@@ -209,7 +215,6 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   }
 
   function onLeave(): void {
-    pointerInside = false
     if (DBG) print(`[core] onLeave ${aw.name}`)
     const c = render.cursor
     if (c) c.over = 0
@@ -346,30 +351,28 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   }
 
   function maybeScheduleClose(): void {
-    if (pointerInside || blockClose) return
+    if (pointerOver() || blockClose) return
     if (!panelOpen) return
     if (opts.keepOpen?.()) return
     clearClose()
     closeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, opts.config.timing.leaveGrace, () => {
       closeTimer = null
-      if (pointerInside || blockClose || !panelOpen || opts.keepOpen?.()) return GLib.SOURCE_REMOVE
+      if (pointerOver() || blockClose || !panelOpen || opts.keepOpen?.()) return GLib.SOURCE_REMOVE
       doClose()
       return GLib.SOURCE_REMOVE
     })
   }
 
   /** The leave-grace evaluation the tablet watchdog simulates on tabletCloseMs
-   *  expiry: re-run the "cursor left the window" evaluation. NOT a full onLeave
-   *  — it deliberately does NOT touch pointerInside (the real pointer state must
-   *  be preserved: a stylus still hovering the panel keeps it open, exactly like
-   *  laptop) and does NOT call row.cursorLeave (the row cascade is driven by the
+   *  expiry: re-run the "cursor left the window" evaluation with the SAME
+   *  guards a real leave has — the router's live position (a cursor over the
+   *  panel keeps it open, exactly like a laptop), a held drag, and a keepOpen
+   *  pin. It does NOT call row.cursorLeave (the row cascade is driven by the
    *  panel close: doClose → finish → setPanelOpen(false) → refreshSession, and
    *  for the overflow, onPanelClosed → endReveal → refreshSession; an
    *  unconditional cursorLeave would re-arm the overflowIdle collapse on every
    *  timer fire — a fan-out never collapses — and delete cursorInside keepers
-   *  under a real resting pointer). The guards make it faithful: real pointer
-   *  inside → no close; drag held (blockClose) → no close; keepOpen pin → no
-   *  close. */
+   *  under a real resting pointer). */
   function evaluateLeave(): void {
     maybeScheduleClose()
   }
@@ -411,15 +414,18 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     onPressOpen: (x: number, y: number, fromTouch: boolean) => {
       if (fromTouch) {
         // A tap is not a hovering cursor: the enter that precedes it latched
-        // this window as "cursor inside", and that keeper stops the overflow
+        // this window into the row's keepers, and that keeper stops the overflow
         // reveal ever collapsing. A finger cannot keep a reveal open.
-        pointerInside = false
         aw.row?.cursorLeave?.(aw.name)
         // The panel may already be open before this tap — the map-enter at boot
-        // opens the overflow pill on the first shell run, and the tap then lands
-        // on a panel that believes a pointer owns it, so the lift closed it
-        // immediately. The finger owns it from here: it closes on the timer.
-        if (panelOpen) panelFromTouch = true
+        // opens the overflow pill on the first shell run — so the finger takes
+        // ownership: the hub carries the ORIGIN the panel opened with, and it has
+        // to move with it, or the touch timer never arms and every later leave
+        // is ignored for a panel that then has no close path at all.
+        if (panelOpen) {
+          panelFromTouch = true
+          registerOpen(hubClose, "touch")
+        }
       }
       if (panelOpen || closing) return
       pressOpens++
@@ -431,20 +437,19 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   mapGuardHooks.set(aw.name, {
     name: aw.name,
     snapshot: () =>
-      `${aw.name}: pointerInside=${pointerInside} mapArmed=${mapArmed} panelOpen=${panelOpen}` +
+      `${aw.name}: pointerOver=${pointerOver()} mapArmed=${mapArmed} panelOpen=${panelOpen}` +
       ` suppressedEnters=${syntheticEnters} motionOpens=${motionOpens} pressOpens=${pressOpens} forceOpens=${forceOpens}`,
     repro: () => {
       const wasOpen = panelOpen
-      // Restore the post-map condition exactly: pointer not inside, guard
-      // unarmed (as the map handler leaves it), fresh counters.
-      pointerInside = false
+      // Restore the post-map condition exactly: guard unarmed (as the map
+      // handler leaves it), fresh counters.
       mapArmed = false
       syntheticEnters = 0
       motionOpens = 0
       pressOpens = 0
       forceOpens = 0
       onEnter(4, 4) // the synthetic map-enter, through the REAL enter handler
-      const suppressed = !panelOpen && pointerInside
+      const suppressed = !panelOpen
       onMotion(5, 5) // the user's next real mouse twitch — the hole under test
       const openedByMotion = panelOpen
       if (openedByMotion) doClose(true) // the bug: clean up the opened panel
@@ -455,7 +460,6 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
       aw.row?.cursorLeave?.(aw.name)
       // Restore steady-state arming (the real map timer's end state).
       mapArmed = true
-      pointerInside = false
       return (
         `${aw.name}: enterSuppressed=${suppressed} openedByMotion=${openedByMotion}` +
         ` suppressedEnters=${syntheticEnters} motionOpens=${motionOpens} (wasOpen=${wasOpen})`

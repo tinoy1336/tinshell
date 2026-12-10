@@ -38,6 +38,12 @@ export interface AppletSurfacePointer {
    *  touchscreen tap never moves the cursor, so nothing will ever report the
    *  pointer leaving and every touch-opened panel needs its own close path. */
   press: (x: number, y: number, fromTouch: boolean) => void
+  /** The button release, at the position it happened. A gesture holds the
+   *  pointer, so the crossing machinery may never deliver the motion beyond the
+   *  widget boundary; the release is then the only position sample left, and the
+   *  router re-runs the crossing on it (a press inside + release outside must
+   *  still produce the leave a panel closes on). */
+  release: (x: number, y: number, fromTouch: boolean) => void
 }
 
 /** Wire a substrate's pointer source: one row-level EventControllerMotion plus
@@ -73,6 +79,11 @@ export function connectSurfacePointer(target: Gtk.Widget, sink: AppletSurfacePoi
     const fromTouch =
       eventType === Gdk.EventType.TOUCH_BEGIN || source === Gdk.InputSource.TOUCHSCREEN
     sink.press(x, y, fromTouch)
+  })
+  click.connect("released", (c: any, _n: number, x: number, y: number) => {
+    // The release position is the last sample a gesture gives us: motion stops
+    // at the widget boundary while the sequence is held.
+    sink.release(x, y, isTouch(c))
   })
   target.add_controller(click)
 }

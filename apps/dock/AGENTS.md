@@ -597,6 +597,14 @@ versus `GDK_BUTTON_PRESS` / `GDK_MOTION_NOTIFY`). The rules that follow:
   away — so its lifetime belongs to that timer.
 - **A finger leaves no keeper behind**: a touch press clears `pointerInside` and
   the row's `cursorInside`, or the overflow reveal would never collapse.
+- **A press inside with the release outside still closes the panel.** The panel's
+  close is the leave-grace evaluation in `create-applet-core` (`timing.leaveGrace`),
+  and it reads the router's live `pointerOver`, not a latched flag: a gesture holds
+  the pointer, so motion stops at the widget boundary and the compositor's
+  implicit grab can leave the release as the last event delivered — no leave ever
+  arrives. `GestureClick::released` is therefore routed (`routeRelease`), which
+  re-runs the crossing at the release point, and a drag that ends clears its own
+  close guard and re-evaluates. A release is never an open.
 - **Move mode**: pointer drags use the absolute reconstruction in
   `dock-row.ts` (`S = surface offset + k·margin delta`); a finger uses per-event
   increments instead, because a touch reports motion relative to the surface it
@@ -731,7 +739,7 @@ receives there (wf-recorder treats SIGTERM/SIGINT/SIGHUP as graceful stop).
   Suppression lifts ONLY on a genuine leave→re-enter boundary crossing after
   the arming grace, or via the explicit `pressOpen` tap (touch): a
   motion-lifts-the-guard path re-opened panels on the user's next real mouse
-twitch (the synthetic enter leaves `pointerInside=true`). Never
+twitch (the synthetic enter latches the applet as hovered). Never
 re-introduce a motion-driven open. Regression hook: `ags -i shell request
 "dock debug
   overflow guard repro"` replays the synthetic post-map condition through the
