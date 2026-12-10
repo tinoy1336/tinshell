@@ -1,99 +1,110 @@
-# AGENTS.md — common/shell (the build path and the freshness gates)
+# AGENTS.md — the build path
 
-`common/shell/` holds the shell scripts the whole home is launched and BUILT
-through. The scripts in `scripts/` are the same mechanism viewed from the
-artifact side (`scripts/artifacts.sh`, `scripts/build-all.sh`,
-`scripts/check-builds.sh`) and are documented here too, because the store, the
-stamp and the gates are one contract. The artifact OVERVIEW, the source-set
-rules and the deploy gate live in the root `AGENTS.md` (§Pre-built artifacts and
-the freshness gate) — read that first; this sheet carries what the code here
-must satisfy.
+`common/shell/` holds the scripts the whole home is launched and built through.
+Read the root [`AGENTS.md`](../../AGENTS.md) first for the launch path, the
+addressing rules and the artifact model; this sheet is what the code here must
+satisfy.
 
-## The artifact store
+## Scripts
 
-An artifact's identity is its payload plus its stamp sidecar, kept in the
-artifact store. The store root is resolved in exactly ONE place:
-`bundle_store_dir` (`bundle-stamp.sh`) — `<XDG_CACHE_HOME>/tinshell-bundle`, the
-user cache by default. `run.sh` writes through it, `scripts/artifacts.sh`
-locates rows in it, and both gates read it.
+| Script | What it does |
+| --- | --- |
+| `tinshell-host.sh` | the one distributor — `start`, `warm`, `stop`, `list`, `status`, `env`. Applies the session env union and the `TINSHELL_SHELL` rule to every shape |
+| `tinshell-boot.sh` | `boot` (the shell unit's ExecStart) and `fleet` (the OnFailure path) |
+| `tinshell-mode.sh` | the preset layer over `tinshell-host`: `shell`, `island [app]`, `toggle`, status |
+| `tinshell-route.sh` | the request router, with `--no-start` for keybind handlers |
+| `route-map.conf` | `<app>=<instance>[,<instance>…]`. First entry is the production instance and the cold-start target; later entries are dev fallbacks that are tried while live and never started |
+| `run.sh` | the bundler: `ags bundle`, the guard, the cache and the stamp |
+| `bundle-guard.sh` | the build's refusal check, sourced by `run.sh` |
+| `bundle-stamp.sh` | the input set, the fingerprint and the stamp: one implementation, shared by every build path and both gates |
+| `deploy-config.sh` | the config-safe write helpers, sourced by `setup.sh` and every `install.sh` |
+| `tinshell-bus-wait.sh` | ExecStartPre waiter for a bus name to be released, parameterized by name |
+| `ensure-launcher-toggle.sh`, `ensure-launcher-emoji.sh`, `ensure-screengrab.sh`, `restart-shell.sh` | keybind wrappers, each routing to the live instance |
+| `notify-failed.sh` | the dual-channel failure notice (`notify-send` plus `hyprctl notify`) |
+| `new-app.sh` | scaffolds an app and wires the manifest and the registry |
+| `apps.json` | the app manifest |
+| `theme.css` | the generated shared stylesheet, rendered from the house palette |
 
-NEVER spell the store path anywhere else. A second spelling is a second store:
-the build fills one and the check reads the other, every artifact then reads
-stale no matter how often it is rebuilt, and the flap looks like a source
-problem. Each gate names the store it used, and `check-builds.sh` reports an
-artifact with no stamp or no payload there as `unbuilt` / `missing` rather than
-`STALE`, so a build that wrote elsewhere is named instead of guessed at.
+## The one store
 
-A built wrapper carries its store with it: `bundle_stamp_inject` exports
-`TINSHELL_BUILD_STORE` (beside `TINSHELL_BUILD_STAMP`) into every artifact it stamps, and
-the runtime report (`common/host/build-stamp.ts`, `<instance> debug build`)
-resolves the sidecar from that value instead of resolving the store a second
-time. A bundle built before the export names no store and says so; nothing
-re-derives the path from the environment at runtime.
+The artifact store root is resolved in exactly one place: `bundle_store_dir` in
+`bundle-stamp.sh` — `${XDG_CACHE_HOME:-$HOME/.cache}/tinshell-bundle`. `run.sh`
+writes through it, `scripts/artifacts.sh` locates rows in it, and both gates read
+it.
 
-## One recorded identity per artifact
+Never spell that path anywhere else. A second spelling is a second store: the
+build fills one, the gate reads the other, and every artifact then reads stale
+however often it is rebuilt while the cause looks like a source problem. A
+verdict names the store it used, so the two are distinguishable.
 
-The stamp sidecar (`build-stamp.json`) is the artifact's ONLY recorded
-identity: `fingerprint` (the sources it was built from), `sources` (that input
-list, per file — what lets a verdict NAME what moved), `payloadSha256`,
-`builtAt`, the ags version and the stamp format.
+A stamped wrapper carries its own store: `bundle_stamp_inject` exports
+`TINSHELL_BUILD_STORE` beside `TINSHELL_BUILD_STAMP`, and `<instance> debug build`
+reads the sidecar from that value instead of resolving the store again. A wrapper
+built before that export names no store and says so.
 
-`run.sh`'s cache-hit test IS the gate's own question — `bundle_stamp_verify`
-over the recorded fingerprint and the payload's sha256. It keeps no second
-fingerprint file: two recorded copies of one fact can disagree, and a build
-interrupted between writing the payload and writing the sidecar must not leave
-an artifact the cache serves as current while `npm run check:builds` calls it
-stale, with no rebuild clearing it. Tests, checks and the cache therefore
-answer one question with one implementation.
+## One recorded identity
 
-ONE INSTANT: a build captures its input list once (`bundle_inputs_capture`)
-BEFORE the bundle is produced, the fingerprint IS that capture's hash
-(`bundle_inputs_fingerprint`), and `bundle_stamp_record <artifact> <outfile>
-<stampfile> <captured-file>` writes the sidecar from that same capture plus the
-payload's own sha256 — so the recorded fingerprint, the recorded `sources` map
-and the payload hash describe one artifact, never a fingerprint from one moment
-and a source list from another. `bundle_fingerprint` (capture, then hash) is the
-same rule for a caller that does not need the list: the receipt guards and the
-gates.
+`build-stamp.json` is an artifact's only recorded identity: `fingerprint`,
+`sources` (the input list per file, which is what lets a verdict name what moved),
+`payloadSha256`, `builtAt`, the ags version and the stamp format.
 
-The capture happens BEFORE the bundle is produced (both the normal build and the
-`TINSHELL_BUNDLE_CACHE=0` bypass, and the greeter's own build path): the fingerprint
-must name the sources the build READ, so a source edited during the build leaves
-the artifact correctly marked stale instead of silently accepted.
+`run.sh`'s cache-hit test IS the gate's question — `bundle_stamp_verify` over the
+recorded fingerprint and the payload's sha256 — so there is no second fingerprint
+file to disagree with the first. A build interrupted between writing the payload
+and the sidecar leaves an artifact that is rebuilt next time, never one the cache
+calls current while the gate calls it stale.
+
+One instant: the input list is captured before the bundle is produced, the
+fingerprint is that capture's hash, and the sidecar is written from the same
+capture plus the payload's hash. A source edited during a build therefore leaves
+the artifact correctly marked stale rather than silently accepted.
 
 ## The gates
 
-`scripts/build-all.sh` (`npm run build:all`) builds every artifact through the
-ONE bundler and reports artifact → source fingerprint → destination plus the
-store it wrote to. `scripts/check-builds.sh` (`npm run check:builds`) re-derives
-each fingerprint from the current tree, names the store, and exits non-zero
-naming every changed, added and removed source; `--quiet` is the boot probe (no
-table, but the store, the per-artifact reason and the summary are still
-printed).
+`scripts/build-all.sh` builds every artifact through the one bundler and prints
+artifact → source fingerprint → destination plus the store. `scripts/check-builds.sh`
+re-derives each fingerprint, names the store, and exits non-zero naming every
+changed, added and removed source. `--quiet` is the boot probe: no table, but the
+store, the per-artifact reason and the summary still print.
 
-Nothing here may weaken a check to make a verdict green: over-invalidate, never
-under-invalidate. A false "stale" costs a rebuild, a false "fresh" ships the
-wrong code.
+A verdict is never weakened to go green. Over-invalidating costs a rebuild;
+under-invalidating ships the wrong code.
 
-## The same-run receipt (`TINSHELL_BUILD_RECEIPT`)
+## The same-run receipt
 
-`tinshell-boot.sh` mints ONE receipt file for the boot run and hands the same path to
-that run's warm and to the freshness probe, removing it when the probe is done.
-`build-all.sh` writes the artifacts it left current with the fingerprint each
-was verified against, plus the universal fingerprint of the tree it built from.
+`tinshell-boot.sh` mints one receipt file for the boot run and hands the same path
+to that run's warm and to its freshness probe, removing it when the probe is done.
+`build-all.sh` records the artifacts it left current with the fingerprint each was
+verified against, plus the universal fingerprint of the tree it built from.
 `check-builds.sh` honours the receipt only while its own universal fingerprint
-still equals that one — a source edited anywhere after the warm voids it, which
-the probe says out loud before re-deriving everything.
+still equals that one, and says so when a source edit has voided it.
 
-The scoping is the point: no receipt, no skip (a standalone `npm run
-check:builds` always re-derives), and a moved tree, no skip. What the skip
-trades on the boot path is the payload checksum for the artifacts the warm
-verified moments earlier; the probe always states how many artifacts it verified
-instead of checking, so the boot log never implies a check that did not happen.
-Measured on this home: the probe costs 1647 ms re-deriving and 568 ms on the
-receipt path.
+No receipt, no skip: a standalone `npm run check:builds` always re-derives. The
+probe always states how many artifacts it verified rather than re-derived, so the
+boot log never implies a check that did not happen.
 
-`--force` is the only route that rebuilds regardless of the stamp, and the
-`/etc/greetd` deploy stays root's (`apps/greeter/install.sh`); a stale verdict
-naming the deployed bundle is expected on a machine whose greeter sources moved
-and must never be suppressed.
+## Router contract
+
+`tinshell-route.sh` probes with the empty request, which lists the command
+namespaces, so one call answers "does this instance serve this app". A misspelled
+app name must not spawn anything: an app with no map entry is refused with
+`no live instance serves '<app>' (no route-map entry in route-map.conf)`.
+
+A cold start is `flock`-serialized on a per-instance lock file and waited on for
+up to 15 s, because a cold start that includes a bundle rebuild exceeds 6 s.
+
+The exit mapping is narrow on purpose: a reply whose first line starts with
+`error:` becomes exit 1, and every other reply keeps the CLI's own exit code.
+`--no-start` exits 2 when nothing live serves the app.
+
+## Deploy helpers
+
+Source `deploy-config.sh`; never copy one of its bodies into a script. Three
+destination classes, three implementations: `deploy_seed_config` (seeded when
+absent, preserved when present), `deploy_payload_config` (always replaced, naming
+the md5 it superseded) and `deploy_config_line` (marker-gated append, with an
+optional validator run against the merged file). The header states why a seed and
+a payload are different things rather than an asymmetry to fix.
+
+`TINSHELL_DEPLOY_OUTCOME` reports `created`, `appended`, `already-set` or
+`failed`, which is how `setup.sh` turns a root step into a skip.

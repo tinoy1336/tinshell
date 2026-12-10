@@ -1,276 +1,176 @@
-# AGENTS.md — `portal`: TINSHELL xdg-desktop-portal FileChooser backend
+# AGENTS.md — portal
 
-An on-demand TINSHELL app that implements the xdg-desktop-portal **FileChooser
-backend**. Every portal-aware app (Firefox, Chromium, VSCode/Electron,
-GTK/Qt apps going through `GtkFileChooserNative`/`QFileDialog` → portal)
-gets its Open/Save dialogs from an TINSHELL-styled GTK4 window instead of
-`xdg-desktop-portal-gtk`/`-kde`.
+The `xdg-desktop-portal` FileChooser backend. Portal-aware apps — Firefox,
+Chromium, Electron, anything going through `GtkFileChooserNative` — get their
+open and save dialogs from a tinshell-styled window instead of the reference GTK
+backend. Read the root [`AGENTS.md`](../../AGENTS.md) first.
 
-**A REAL standalone app** (own dir, own bus `io.Astal.portal`, own D-Bus
-activation) hosted in the shell preset; also runnable as the dev island
-`portal`, per the root AGENTS.md multi-app rules.
+## Identity and buses
 
-## Identity & buses
+| Thing | Value |
+| --- | --- |
+| Astal instance | in shell: inside `shell`; dev island: `portal` (`io.Astal.portal`) |
+| Backend id | `tinshell-portal`, the `.portal` filename |
+| D-Bus impl name | `org.freedesktop.impl.portal.desktop.tinshell-portal`, owned by `dbus.ts` |
+| Interface | `org.freedesktop.impl.portal.FileChooser` at `/org/freedesktop/portal/desktop` |
+| Request object | `org.freedesktop.impl.portal.Request` at the exact handle path of that call |
+| Unit | `tinshell-portal.service`, installed for development and not enabled |
+| Window | a custom `Gtk.Window` on the card substrate, app id `io.Astal.portal` |
 
-| Thing            | Value                                                                                    |
-|------------------|------------------------------------------------------------------------------------------|
-| Directory        | `portal/`                                                                                |
-| Astal instance   | in shell: inside the shell instance (`io.Astal.shell`); dev island: `portal` → bus `io.Astal.portal` (`ags -i portal request\|quit`)                          |
-| Portal backend id| `tinshell-portal` (`.portal` filename in `~/.local/share/xdg-desktop-portal/portals/`)         |
-| D-Bus impl name  | `org.freedesktop.impl.portal.desktop.tinshell-portal` (session bus, owned by `dbus.ts`)        |
-| Interface        | `org.freedesktop.impl.portal.FileChooser` at `/org/freedesktop/portal/desktop`            |
-| Request object   | `org.freedesktop.impl.portal.Request` exported at the exact `handle` object path (per call)|
-| Chooser UI       | custom `Gtk.Window` (window.tsx) built on the shared card substrate: card header (back/forward/up + the shared path bar) · body (a places rail beside an ordinary card LISTING the preview pane displaces) · status bar · actionbar (file-type dropdown · save name entry · preview toggle · Cancel/Accept). NOT `Gtk.FileChooserWidget`: that widget's 609px minimum width left no room for the pane (see the pane section) |
+The two names are separate on purpose: `io.Astal.portal` is the control surface
+for requests, and the impl name is what the portal frontend talks to.
 
-The two buses are deliberately separate: `io.Astal.portal` is the TINSHELL
-control surface (request/quit), `org.freedesktop.impl.portal.desktop.tinshell-portal`
-is the portal backend the frontend (xdg-desktop-portal) talks to.
+## Residency
 
-## Lifecycle — RESIDENT, not on-demand
+In production the portal is an eager member of the shell, so the impl name is
+owned from session start, before the frontend probes the backend at its own
+startup. The app does not quit after the last dialog.
 
-- **RESIDENT** (boot-deadlock fix): in production the portal is an EAGER
-  member of the SHELL instance, so the impl name is owned from session start —
-  before xdg-desktop-portal probes the backend at ITS startup. The
-  `tinshell-portal.service` unit template exists for dev islands and is deliberately
-  NOT enabled by setup.sh. The
-  frontend's `StartServiceByName` probe deadlocks in dbus-broker when it
-  races the D-Bus activation of a stopped unit — the broker never replies
-  even after the app owns the name (25s GDBus timeout, every gjs app's Gtk
-  init blocks meanwhile; bus1/dbus-broker#258/#304/#314 bug class).
-- There is deliberately NO session-bus activation file for the impl name.
-  "The name is momentarily unowned" is exactly the state at login while the
-  shell is still starting, so an activation file would let D-Bus spawn a
-  SECOND claimant racing the shell. dbus-broker then abandons the frontend's
-  `StartServiceByName` reply and the whole session stalls for the full 25s
-  D-Bus timeout (every Gtk app's `org.freedesktop.portal.Settings` call queues
-  behind it). With no activation file the name has exactly one possible owner,
-  so the race cannot occur and a stopped host answers a fast `ServiceUnknown`
-  instead of hanging.
-- The app does NOT self-quit after the last dialog (`dbus.ts` has no
-  `scheduleQuit`) — the impl name must stay owned for the whole session. It
-  stays resident in the shell (~86MB RSS).
-- The name is claimed BEFORE Gtk init (`dbus.ts` `ownName()` — called from
-  `mount.ts` module top-level, pre-`createApp`), so Gtk init stays fast even
-  when the frontend restarts mid-session.
-- Systemd unit + `.portal` + dbus `.service` are installed by `setup.sh`
-  (user-local install block, no root; the unit is installed for dev and left
-  DISABLED).
+Two things follow, and both are load-bearing:
 
-## Protocol (do not "fix" these)
+- The name is claimed before Gtk init — `ownName()` runs from `mount.ts` at module
+  top level — so Gtk init stays fast even when the frontend restarts mid-session.
+- There is deliberately no session-bus activation file for the impl name. "The
+  name is momentarily unowned" is exactly the state at login while the shell is
+  still starting, so an activation file lets D-Bus spawn a second claimant racing
+  the shell. dbus-broker then abandons the frontend's `StartServiceByName` reply
+  and the whole session stalls for the full 25 s D-Bus timeout, because every Gtk
+  app's `org.freedesktop.portal.Settings` call queues behind it. With no
+  activation file the name has exactly one possible owner, and a stopped host
+  answers a fast `ServiceUnknown` instead of hanging.
 
-- `OpenFile`/`SaveFile`/`SaveFiles`: in `osssa{sv}` (handle o, app_id s,
-  parent_window s, title s, options a{sv}), out `ua{sv}` (response u,
-  results a{sv}). Introspect a running backend: `busctl --user introspect
-  org.freedesktop.impl.portal.desktop.gtk /org/freedesktop/portal/desktop`.
-- **The method reply carries the result INLINE** — no backend Response
-  signal. The reply is DEFERRED until the user finishes the dialog and must
-  be sent EXACTLY ONCE per request (leaked invocation or double reply hangs
-  or crashes the calling app). `dbus.ts` holds the `Gio.DBusMethodInvocation`
-  and replies in the chooser window's response callback (`onResponse`, exactly once).
-- Request object: `org.freedesktop.impl.portal.Request`, single method
-  `Close()` (no args, no return — see
-  `/usr/share/dbus-1/interfaces/org.freedesktop.impl.portal.Request.xml`).
-  `Close()` = the app aborted → close the chooser window (response path replies
-  code 1) and unregister the object.
-- Response codes: `0` success, `1` cancelled, `2` ended some other way.
-- `results a{sv}`: `uris as` (file:// URIs) is the only strictly required
-  key in v1; nested variants are explicit `GLib.Variant` objects.
-- `parent_window` is `""` for Wayland-native apps → the dialog is a plain
-  toplevel; `modal` is best-effort on Wayland.
+Do not revert the residency or the pre-Gtk claim without re-testing a frontend
+restart.
+
+## Protocol
+
+`OpenFile`, `SaveFile` and `SaveFiles` take `osssa{sv}` — handle, app id, parent
+window, title, options — and answer `ua{sv}`: response code and results.
+
+- The method reply carries the result inline. There is no backend Response
+  signal. The reply is deferred until the dialog finishes, and it must be sent
+  exactly once per request: a leaked invocation or a second reply hangs or crashes
+  the calling app.
+- `results a{sv}` requires `uris as` (file URIs). Nested variants must be explicit
+  `GLib.Variant` objects.
+- Response codes: 0 success, 1 cancelled, 2 ended another way.
+- The request object exports one method, `Close()`, with no arguments and no
+  return. `Close()` is the caller aborting: close the chooser and let the response
+  path answer 1.
+- `parent_window` is empty for a Wayland-native caller, so the dialog is a plain
+  toplevel, and `modal` is best effort.
 
 ## Request surface
 
-| Command | Args | Reply |
-|---------|------|-------|
-| `portal ping` | — | `pong (impl name org.freedesktop.impl.portal.desktop.tinshell-portal)` |
-
-The backend speaks D-Bus, so `ping` is the whole request tree: the router
-(`tinshell-route.sh`) probes a live instance with the empty request + app-name grep,
-and the `portal=shell,portal` route-map row needs a servable node to match.
+`portal ping` answers `pong (impl name org.freedesktop.impl.portal.desktop.tinshell-portal)`.
+That is the whole tree: the backend speaks D-Bus, and the router's empty-request
+probe needs one servable node to match `portal=shell,portal`.
 
 ## Modules
 
-| File                  | Role                                                                  |
-|-----------------------|-----------------------------------------------------------------------|
-| `app.ts`              | `createApp` entry; owns `io.Astal.portal`; calls `ownName()` pre-Gtk (boot-deadlock fix) |
-| `dbus.ts`             | claims the impl bus name BEFORE Gtk init (`ownName()` + main-context pump), registers FileChooser + per-request Request objects, deferred reply (no self-quit) |
-| `window.tsx`          | the custom chooser window — built on the shared card frame (`common/card/frame`: toplevel, `io.Astal.portal` app id, 520x360 minimum, key backstop) with a card header (`common/card/header` + the shared `path bar` in its title slot), a body row of [places rail | `Gtk.Paned`(listing, preview pane)], the shared status bar and the actionbar (file-type `Gtk.DropDown` · save name entry · preview toggle · Cancel/Accept pill). The LISTING is the shared card listing (`common/card/dir-list` — the ColumnView, its name/size/modified columns and sorters, the status line, the hidden-files toggle, the navigation history) fed from the files browser's own backend (`@apps/files/fs`: `listDirAsync`/`monitorDir`/`compareEntries`/`glyphFor`/`formatBytes`/`formatDate`/`absolutePath`/`checkDir`/`freeSpace` + its `DirEntry`), so the window supplies only what is the chooser's own: the row class, the column text, the order policy (folders first), FILTER matching (glob + mime from the caller's `filters`/`current_filter`), the places rail, the save name entry, overwrite and save-many collision guards, multi-selection (through the listing's per-cell hooks) and directory selection, and the keyboard flow (Escape cancels, Enter accepts). Responds exactly once on every path, with a destroy-path backstop replying code 2 |
-| `chooser.ts`          | maps options a{sv} → window options (`parseOptions`); builds the window  |
-| `config.ts` + `.json`s| thin re-export over `createAppStore` (`common/config/app-store`; window.defaultWidth/defaultHeight, appearance.cardColour/cardAlpha/textColour/accentColour/selectionColour/hoverColour/fontSize) |
-| `style.css`           | static chooser theme — the header/actionbar/listing structure (control density, the places rail's hairline, the listing's transparent surfaces, the pane's split hairline) at `window.portal` scope. Every colour comes from `common/css/card-chrome.ts` / `card-theme.ts` / `mount.ts`'s dynamic block, assembled by `cardAppCss` (`common/card/app-css`) |
-| `run.sh`              | env exporter (Wayland session + GPU pins) + shared-bundler shim; the manual per-app entry — no session-bus activation file names this app |
-| `tinshell-portal.portal`   | backend id `tinshell-portal` (`[portal] DBusName=... Interfaces=...`)       |
-| `../systemd/tinshell-portal.service` | systemd user unit template (installed with `__HOME__` substituted) |
+| File | Role |
+| --- | --- |
+| `app.ts` | the entry; owns `io.Astal.portal` and calls `ownName()` before Gtk |
+| `dbus.ts` | claims the impl name, registers FileChooser and the per-request objects, holds the deferred reply |
+| `window.tsx` | the chooser: card header with the path bar, a places rail beside a `Gtk.Paned` of listing and preview pane, the status bar, and an actionbar with the file-type dropdown, save-name entry, preview toggle and Cancel/Accept |
+| `chooser.ts` | maps the inbound options to window options |
+| `config.ts` | the store facade: `window.defaultWidth`/`defaultHeight` and `appearance.*` |
+| `style.css` | the chooser's structure at `window.portal` scope |
+| `run.sh` | the manual per-app entry; no activation file names it |
+| `tinshell-portal.portal` | the backend id and interfaces |
 
-## Preview pane (per-window switch, shared width)
+The listing is the shared card listing (`common/card/dir-list`) fed by the files
+app's own backend (`@apps/files/fs`), so the chooser supplies only what is its
+own: the row class, the column text, the order policy, filter matching from the
+caller's `filters` and `current_filter`, the places rail, the save-name entry, the
+overwrite and save-many collision guards, multi-selection, directory selection and
+the keyboard flow.
 
-The chooser's body pairs an ordinary card LISTING with the shared media pane
-(`createMediaPane` — `common/media/pane`): a still renders inline beside the
-listing, everything the pane does not render draws a kind glyph plus an open
-action. Each dialog owns its switch (`createPreviewSession` —
-`common/media/preview`): the actionbar's eye / eye-off button flips THIS dialog,
-and the stored value in that module's own state store
-(`~/.local/state/tinshell/apps/media-preview/state.json`, never this app's config,
-OFF when nothing is stored) is only the last applied setting a NEW dialog starts
-from. In the shell the two hosts share one process and in dev the module's
-`Gio.FileMonitor` carries the stored values between the resident portal unit and
-the files island. There is no portal-side write path: the stored values are
-written through the media app's request surface
-(`media preview on|off|toggle|mode pane|full|width <px>|status`).
+The chooser does not use `Gtk.FileChooserWidget`: its 609 px minimum width leaves
+no room for the preview pane.
 
-- **The pane DISPLACES the listing.** The listing is the paned's start child and
-  the pane its end child, exactly as in the files browser, so switching the
-  preview on narrows the listing in place (columns ellipsize) and nothing moves:
-  the window keeps its size, the places rail and header stay put. Nothing here
-  grows the window.
-- **The pane always takes the SIDE slot**, whatever `mode` the preference holds:
-  a `full` pane is the body in a browser, but a dialog whose listing is hidden
-  cannot pick anything, so only the pane's width follows the shared preference.
-  A `Gtk.Paned` divider beside the listing is the user's grab handle; dragging
-  it persists the measured width into the shared preference, so the chooser and
-  the files browser keep one width between them.
-- **The pane keeps a minimum size or is closed.** The shared divider
-  (`common/media/divider`) holds a drag at `PREVIEW_MIN_WIDTH` (200px): the
-  position stops at the pane's own edge, so the pane keeps the floor's slot and
-  no sliver is left on screen. Only a drag driven below `PREVIEW_SNAP_SHUT_WIDTH`
-  (100px, half the floor) folds the pane shut — the divider moves to the far end,
-  this window's switch turns OFF, and the actionbar glyph flips to eye-off. The stored width is
-  written only from a pane that sits beside a visible listing — the chooser always
-  shows the side slot — AND only when the window could host that width, so a fold
-  forced by a small window neither overwrites the width the user chose nor becomes
-  the setting the next dialog starts from, and a fold writes no width at all.
-  Switching the preview back on re-seeds the pane at the stored width.
-  The judgement rides on the paned's `notify::position` — a drag-driven width
-  change — once the pane has been laid out: the seed's own position and the
-  paned's clamp of it arrive before the pane has been allocated, and are not a
-  drag past the floor. A RESIZE is judged by that same rule: a paned that clamps
-  a position notifies the clamp, so a window narrowed below the divider is judged
-  like a drag — the pane is left at its floor or closed, never narrower than its
-  floor — while a resize that clamps no position changes none and is not judged
-  at all (the pane takes the freed space and the stored width stands).
-- **The listing keeps its minimum against the divider too.** The shared divider
-  turns `shrink-start-child` off, so neither the seed nor a drag can push the
-  divider into the listing's allocation (that squeeze is the left shift above).
-- **The divider leaves the picker's scrollbar alone.** `GtkPaned` claims a
-  press anywhere in its handle area — the separator rect grown by 6px on every
-  side (gtkpaned.c `HANDLE_EXTRA_SIZE`, capture phase) — and the file list's
-  overlay scrollbar sits exactly at that edge, so the claim would swallow the
-  scrollbar's presses. The shared divider keeps that strip clear as a permanent
-  margin on the picker, also while the preview is off.
-- **The pane follows the listing's CURRENT selection.** The listing notifies
-  every cursor move (`onSelectionChanged`, `common/card/dir-list`) and the pane
-  re-follows there, carrying a `(path, size, mtime)` identity so an in-place
-  overwrite re-decodes and an unchanged selection does not. For a SAVE request
-  the current file is the one about to be overwritten — the overwrite preview.
-- **The pane's open action ACCEPTS the item it holds** (the same item the
-  chooser's selection names, re-read at click time so a moved selection cannot
-  accept the wrong file): the action commits the dialog instead of opening a
-  second viewer.
-- **Preview state is surface-only and window-scoped:** no MPRIS claim, no
-  playback, no pipeline for a still; every paintable goes through
-  `NullIntrinsicPaintable`; the `respond()` path, the `destroy` backstop and the
-  handle's `destroy()` all converge on one idempotent `cleanup()` that disposes
-  this dialog's preview session and the pane (decoded
-  still released) before the window goes.
+## Preview pane
 
-## Notes / gotchas
+The pane is the shared media pane, and the dialog's actionbar glyph flips this
+dialog only. The stored preference is the last applied setting a NEW dialog starts
+from; it lives in the preview module's own state store, never in this app's
+config. There is no portal-side write path — the stored values are written through
+`media preview …`.
 
-- **Boot-deadlock**: the frontend's startup `StartServiceByName`
-  probe deadlocks in dbus-broker when it races the D-Bus activation of a
-  stopped unit — no reply for the full 25s GDBus timeout even though the
-  app owns the name within ms (SystemdService AND Exec-only activation
-  both hang; resident app → probe instant). Don't revert the
-  residency/ownName design without re-testing a frontend restart.
-- gjs has no Promise overloads for Gio async — callback-only. Not used here
-  (dialog responses are GTK signals), but keep for future file ops.
-- `GLib.timeout_add` / `idle_add` take (priority, interval, fn) in girs — use
-  the 3-arg form.
-- girs drops the varargs `Gtk.Dialog.add_buttons` binding — use `add_button`
-  per button.
-- `conn.register_object` takes 5 args (method closure + nullable property
-  closures).
-- Explicit nested `GLib.Variant`s for a{sv} values; inside a tuple, the
-  a{sv} element is a plain JS object map (gjs converts).
-- **Inbound options arrive variant-wrapped, and `deep_unpack()` does not
-  unwrap them.** Unpacking the method's `(osssa{sv})` tuple yields the a{sv}
-  as a JS object whose VALUES are still `GLib.Variant` — a `typeof` check
-  against one is `"object"`, so every option silently reads as absent.
-  `chooser.ts`'s `parseOptions` unwraps each value with `.deep_unpack()`
-  (not `.unpack()`, which turns an `ay` into a keyed object instead of a
-  `Uint8Array`) before reading it. Without that step the dialog loses the
-  suggested filename, the starting folder, the active filter and the
-  `directory`/`multiple`/`modal` flags — with no error anywhere. Verify a
-  change here by calling the impl directly and checking that a SaveFile with
-  `current_name` pre-fills the Name field, and that `directory=true` gives a
-  folder picker rather than a file list.
-- **The file-type selector needs its own skin, in two pieces.** It is a
-  `GtkDropDown` whose toggle button keeps Adwaita's filled background (a bright
-  pill against the card), and its popover is a separate surface that inherits
-  nothing from the chooser — so both are styled explicitly in `mount.ts`'s
-  `extra`: `dropdown > button` is flattened onto the house tokens, and
-  `popover > contents` gets the card colour at FULL alpha. Translucent is wrong
-  there: the popover opens over the actionbar and the buttons underneath show
-  through the list.
+- The pane displaces the listing. Switching the preview on narrows the listing in
+  place and the window keeps its size.
+- The pane always takes the side slot, whatever `mode` the preference holds. A
+  dialog whose listing is hidden cannot pick anything, so only the width follows
+  the shared preference.
+- Dragging the divider persists the measured width, so the chooser and the files
+  browser keep one width between them.
+- A drag is held at `PREVIEW_MIN_WIDTH` (200 px) and only folds the pane shut
+  below `PREVIEW_SNAP_SHUT_WIDTH` (100 px). A fold writes no width.
+- The pane follows the listing's current selection, carrying a
+  `(path, size, mtime)` identity so an in-place overwrite re-decodes and an
+  unchanged selection does not.
+- The pane's open action accepts the item it holds, re-read at click time, so a
+  moved selection cannot accept the wrong file.
+- Cleanup is one idempotent path: the response, the window's destroy signal and
+  the handle's `destroy()` converge on it, so a decoded still is released once.
 
-- **`Gtk.MultiSelection` does not select on a click in this GTK** (a
-  `SingleSelection` notifies on a row click; `can_unselect` changes nothing),
-  so the chooser keeps a
-  `Gtk.SingleSelection` for the CURSOR and owns the multi-selection itself: a set
-  of picked paths, Ctrl/Shift + click handled by a CAPTURE-phase
-  `Gtk.GestureClick` on each cell (the modifier state comes from
-  `Gdk.Keyboard.get_modifier_state()` — a gesture's current-event accessor is not
-  bound), and a `chooser-picked` class for the visuals because `row:selected` is
-  painted from the model, which only ever holds the cursor. All three ride the
-  shared listing's per-cell hooks (`common/card/dir-list`'s `cells.setup` /
-  `cells.bind` / `cells.unbind`), so the pick machinery stays this app's while
-  the cell structure stays shared.
-- **Ctrl+A rides a capture-phase key controller on the listing.** GTK's list view
-  claims the chord at its own node, so the window key table never sees it; the
-  same reason the path bar's entry handles Return at the capture phase.
-- **A widget has exactly ONE parent — the preview toggle lives in the actionbar.**
-  Putting the same toggle in the header's trailing slot as well makes the second
-  `append` fail with `gtk_box_append: assertion 'gtk_widget_get_parent (child) ==
-  NULL' failed`; the widget stays where it was first added and the button silently
-  never appears in the second slot.
+## Gotchas
 
-## Integration (owned by setup.sh / root files — do not edit here)
+- Inbound options arrive variant-wrapped, and `deep_unpack()` does not unwrap them
+  recursively. Unpacking `(osssa{sv})` yields an object whose values are still
+  `GLib.Variant`, and `typeof` answers `"object"` for those, so every option
+  silently reads as absent. `parseOptions` unwraps each value with
+  `.deep_unpack()` — not `.unpack()`, which turns `ay` into a keyed object instead
+  of a `Uint8Array`. Without that step the dialog loses the suggested filename,
+  the starting folder, the active filter and the `directory`, `multiple` and
+  `modal` flags, with no error anywhere.
+- `Gtk.MultiSelection` does not select on a click in this GTK. The chooser keeps a
+  `SingleSelection` for the cursor and owns the multi-selection itself: a set of
+  picked paths, a capture-phase `Gtk.GestureClick` per cell reading the modifier
+  state from `Gdk.Keyboard.get_modifier_state()` (a gesture's current-event
+  accessor is not bound), and a `chooser-picked` class for the visuals, because
+  `row:selected` is painted from the model and the model only ever holds the
+  cursor.
+- Ctrl+A is claimed by the list view at its own node, so the window key table
+  never sees it. It rides a capture-phase key controller on the listing, the same
+  reason the path bar's entry handles Return at capture.
+- A widget has exactly one parent. The preview toggle lives in the actionbar only:
+  adding it to the header as well fails with
+  `gtk_box_append: assertion 'gtk_widget_get_parent (child) == NULL' failed` and
+  the second button silently never appears.
+- The file-type dropdown needs its own skin in two pieces. Its toggle button keeps
+  Adwaita's filled background, and its popover is a separate surface that inherits
+  nothing — so both are styled explicitly, and the popover gets the card colour at
+  full alpha, because translucent shows the actionbar buttons through the list.
+- `register_object` takes five arguments, and nested `GLib.Variant` children
+  inside a tuple must be passed as plain JS objects with explicit values, or gjs
+  throws `Invalid GVariant signature for type TUPLE`.
 
-- Root `package.json` workspaces includes `portal`.
-- `setup.sh`: chmods `portal/run.sh`, installs the `.portal` file
-  - systemd unit (user-local, no root), merges
-  `org.freedesktop.impl.portal.FileChooser=tinshell-portal` into
-  `~/.config/xdg-desktop-portal/portals.conf`, verifies the `portal-float`
-  window rule in hyprland.lua OR in the generated `~/.config/hypr/rules/`, and
-  installs the dev unit (left DISABLED).
-- `apps/portal/hypr-rules.ts` → `~/.config/hypr/rules/110-portal.lua`: `portal-float`
-  window rule (class `io.Astal.portal`, float, pinned size; rounding and border
-  belong to the session config) — regular window,
-  NO layer rule, NO keybind; the class comes from `PORTAL_APP_ID`
-  (`apps/portal/identity.ts`).
+## Integration
+
+`setup.sh` installs the `.portal` file, the unit (left disabled) and the
+`portals.conf` `[preferred]` line, and does not install an activation file.
+`apps/portal/hypr-rules.ts` renders the `portal-float` window rule: class
+`io.Astal.portal`, float, pinned size. Rounding and border belong to the session
+config, so the rule does not pin them.
 
 ## Testing
 
-- Restart the frontend once after install: `systemctl --user restart xdg-desktop-portal`.
-- Trigger: `zenity --file-selection --title="portal test"` (zenity →
-  GtkFileChooserNative → portal); save mode: `zenity --file-selection --save`.
-  With the preview on, the selected file's still renders beside the listing and
-  the LISTING narrows in place (the pane displaces it; nothing moves, nothing
-  grows). `media preview on` stores the last-applied switch — it decides what
-  the NEXT dialog opens with; an open dialog's own actionbar glyph is its switch.
-- Mode coverage worth re-running after any chooser change, each through the
-  frontend (a real caller): open with a filter
-  (`--file-filter='PNG images | *.png'` — only matching files plus folders list,
-  and the dropdown shows the filter), save (`--save --filename=<path>` — the name
-  is pre-filled; accepting an existing file asks before replacing), select-folder
-  (`--directory` — folders only, and the CURRENT folder is the answer), multiple
-  (`--multiple` — Ctrl+A or Ctrl/Shift+click, several URIs returned), Escape
-  cancels without an answer. `SaveFiles` (browsers) answers the `files aay` names
-  from the request: each is joined to the folder the dialog shows and every
-  existing one is checked before the reply. That path is verified to the backend
-  boundary (the reply carries the URIs); the caller-side `Response` signal is
-  UNICAST, so dbus-monitor cannot watch it — assert it with a subscribing client
-  (or a browser) instead.
-- Confirm our backend handled it: `journalctl --user -u tinshell-portal -f` shows
-  the start + reply; the dialog window class is `io.Astal.portal`
-  (`hyprctl clients`).
-- Debug log: `/tmp/tinshell-portal-debug.log`.
+```bash
+systemctl --user restart xdg-desktop-portal
+zenity --file-selection --title="portal test"
+zenity --file-selection --save
+zenity --file-selection --directory
+hyprctl clients | grep io.Astal.portal
+```
+
+Re-run these after any chooser change, each through the frontend: a filter
+(`--file-filter='PNG images | *.png'`), save with `--filename` (the name is
+pre-filled, and accepting an existing file asks first), select-folder, multiple
+(Ctrl+A or Ctrl/Shift click, several URIs returned), and Escape cancelling without
+an answer.
+
+`SaveFiles` answers the `files aay` names from the request, each joined to the
+folder the dialog shows, with every existing one checked before the reply. The
+caller-side `Response` signal is unicast, so `dbus-monitor` cannot watch it —
+assert it with a subscribing client or a browser.

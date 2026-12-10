@@ -1,200 +1,146 @@
-# AGENTS.md — the applet machinery
+# AGENTS.md — the applet substrate
 
-The shared applet substrate: the applets themselves, the binding they are
-mounted on, the shared row renderer, and the OS-domain contract behind them.
-**READ the repository root `AGENTS.md` FIRST** (launch path, addressing,
-`common/` rules); this file is the applet-specific spec.
+The shared applet machinery: the applets, the binding they mount on, the row
+renderer, and the OS-domain contract behind them. Read the root
+[`AGENTS.md`](../../AGENTS.md) first.
 
-Everything here is host-agnostic. Two hosts mount it — the dock's layer-shell
-band (`apps/dock`) and the greeter strip (`apps/greeter/strip`) — and they
-differ only in their SUBSTRATE port (`common/applets/surface/host.ts`), never
-in the applets, the binding or the renderer. Per-app code (a slider's UI, an
-applet's GUI, its request surface) stays in `common/applets/<key>/`.
+Two hosts mount this: the dock's layer-shell band (`apps/dock`) and the greeter
+strip (`apps/greeter/strip`). They differ only in their substrate port, never in
+the applets, the binding or the renderer. Per-applet code stays in
+`common/applets/<key>/`.
 
-## Layout
+## What owns what
 
-| Path | What it owns |
+| Path | Owns |
 | --- | --- |
-| `types.ts` | the applet contract: `AppletContext` (`port`, `hooks`, `config`, `store`, `backend`), `AppletMount`, `DrawIcon`, `Panel` / `PanelHandle`, `Dial`, the TLP/power unions |
-| `applet-window.ts` | the binding the applets see (`AppletWindow`, `AppletRowLike`, `AppletGeometry`) and the substrate-independent state machine (`createAppletBinding`) |
-| `surface/` | the shared ROW renderer: `surface.ts` (entry table, band engine, backdrop, input region, geometric router), `host.ts` (the substrate port), `applet.ts` (`createSurfaceApplet` — the ONE per-applet binding factory) |
-| `shared/` | the drawing + lifecycle machinery below |
-| `utils/` | UI-only helpers: `row-region` (capture-region owner), `appear` (birth/intro), `smoother` (value easing), `drag` (dial accumulator), `reactive`, `geo-log` |
-| `domains/` | one module per OS domain — the implementations the `AppletBackend` contract names (`battery`, `wifi`, `bluetooth`, `volume`, `power`, …). Bound in process by the dock and by the pre-login greeter; every other host proxies them (`backend-client`). `power-profile` reads the daemon's `ActiveProfile` through the gi-free mapping in `profile-name.ts` and resolves `unknown` when the daemon does not answer — never a silent `balanced` — and that reading is what arms `tlp`'s fallback: the `tlp-stat -s` subprocess (~53 programs) runs only while the primary read is `unknown`, since a healthy daemon's `PropertiesChanged` signal is the primary path. Its `profileStore` holds the applet's two durable settings: `autoProfile` (Auto mode) and `profile`, the last hand-picked profile, which the performance applet re-applies at mount so a reboot starts on the user's pick rather than on whatever TLP applied from its own config (`profile-restore.ts` owns that decision — gi-free and probed: nothing stored, an already-matching reading or an unanswered one all mean no write); a charger event still hands control back to TLP for the new power source |
-| `config.ts` / `config.schema.ts` | the applet-facing config contract + the schema slice the owning app composes (the dock's `config.schema.ts` composes this file, so the dock keeps owning the generated artifact) |
-| `backend.ts` | the `AppletBackend` type — one domain namespace per service |
-| `panel-framework.tsx`, `panel-hub.ts`, `backdrop.ts`, `layout.ts`, `panel-auto-close.ts`, `hooks.ts`, `render-state.ts` | the panel machinery, the single-open hub, the backdrop painter, dock geometry, the host-owned panel auto-close (tablet mode and screen-touch opens), the host-policy hooks, the render state |
-| `host/`, `*-protocol.ts`, `backend-client.ts` | the hostable applets backend (dock) and the transports a host that does not own it uses |
+| `types.ts` | the contract: `AppletContext` (`port`, `hooks`, `config`, `store`, `backend`), `AppletMount`, `DrawIcon`, `Panel`, `PanelHandle`, `Dial` |
+| `applet-window.ts` | the binding the applets see (`AppletWindow`, `AppletRowLike`, `AppletGeometry`) and the substrate-independent state machine `createAppletBinding` |
+| `surface/` | the shared row renderer. `surface.ts` is the entry table, band engine, backdrop paint, input region and geometric pointer router; `host.ts` is the only substrate seam; `applet.ts` is `createSurfaceApplet`, the one per-applet binding factory |
+| `shared/` | the drawing and lifecycle machinery: `create-applet-core`, the continuous and step applet factories, `draw-utils`, the battery colour and status policies, the eased value and value tick, the elapsed formatter |
+| `utils/` | UI-only helpers: `row-region` (the capture region, compiled into both the wl_surface input region and the router's point test), `appear`, `smoother`, `drag`, `reactive`, `geo-log` |
+| `domains/` | one module per OS domain. Bound in process by the dock and by the pre-login greeter; every other host reaches them through a client |
+| `host/` | the hostable backend the dock mounts: request namespace, in-process binder, transport, unix socket |
+| `backend-client.ts`, `backend-socket-client.ts`, `backend-protocol.ts`, `socket-protocol.ts` | the transports a host that does not own the backend uses |
+| `config.ts`, `config.schema.ts` | the applet config contract and the schema slice the owning app composes. This file reads no config of its own |
+| `panel-framework.tsx`, `panel-hub.ts`, `backdrop.ts`, `layout.ts`, `panel-auto-close.ts`, `hooks.ts`, `render-state.ts` | panel machinery, the single-open hub, the backdrop painter, dock geometry, tablet and touch auto-close, host-policy hooks, render state |
 
 ## An applet
 
-`common/applets/<key>/index.ts` default-exports ONE mount function —
-`export default function mount(ctx: AppletContext): void` (`AppletMount`) —
-named after the operation, aliased by each host where it needs the
-distinction (`import mountBattery from "@common/applets/battery"`). Every piece
-of per-instance state lives in the closure `mount` creates, so one module
-serves the dock and the greeter independently. A directory may hold the
-applet's own modules beside `index.ts` (`menu.tsx` for its GUI, `commands.ts`
-for its request surface, `<module>.probe.ts` for a probe).
+`common/applets/<key>/index.ts` default-exports one mount,
+`export default function mount(ctx: AppletContext): void`, and the directory name
+is the applet's config and manifest key. Every piece of per-instance state lives
+in the closure that mount creates, so one module serves the dock and the greeter
+independently.
 
-Most applets are built from a factory rather than the core directly:
+A directory may hold the applet's own modules beside `index.ts`: `menu.tsx` for
+its GUI, `commands.ts` for its request surface, and `<module>.probe.ts` for a
+probe beside the module it proves.
 
-- `createContinuousApplet(aw, opts)` — a slider applet (volume, brightness,
-  battery, workspaces): an open panel drives the icon's value through the
-  render state, the closed icon reads a smoothed `ringValue`.
-- `createStepApplet(aw, opts)` — a step-selector applet (wifi, bluetooth,
-  power, performance, lockSession, screengrab, media).
+Most applets come from a factory: `createContinuousApplet` for a slider applet
+(volume, brightness, battery, workspaces) and `createStepApplet` for a
+step-selector applet (wifi, bluetooth, power, performance, lockSession,
+screengrab, media). Both wrap `shared/create-applet-core.ts`, which owns the hover
+open, the grace close, the reopen in place, the icon↔panel reparenting, the
+single-open hub and the icon's draw.
 
-Both are thin wrappers over `shared/create-applet-core.ts`, which owns the
-hover open / grace close / reopen-in-place machine, the icon ↔ panel
-reparenting, the single-open hub, the escape bail and the icon's draw.
+The applet set of this machine, in dock order, is the `applets` default in
+`apps/dock/config.defaults.json`: performance, battery, media, volume,
+brightness, screengrab, wifi, bluetooth, workspaces, keyboard, lockSession,
+power.
 
-**The applet's draw IS the frame.** Every applet composes its icon from the
-shared Cairo primitives in `shared/draw-utils.ts` — `drawDisc`, `drawRings`,
-`drawOverlapRings`, `drawGlyph` — plus the geometry/colour helpers they share
-(`clamp01`, `layoutBox`, `compensatedAlpha`, `effectiveDiscAlpha`), all resolved
-from the applet's own config. Raw cairo is fine beside them: paths, clips and a
-`translate`/`rotate` context paint exactly where the applet sets them, and every
-`cr.save()` has its `cr.restore()`. Measuring (`cr.textExtents` before a text
-run) paints nothing.
+## The draw path
 
-## The icon's draw path
+The core installs the icon's draw function. It reads the applet's render state
+(`render-state.ts`, where an unset field stays `undefined` so each reader's
+fallback keeps its own resting value) and paints the applet's `drawIcon` straight
+into the frame, so what is on screen is the state the applet just read.
 
-`shared/create-applet-core.ts` installs the icon's draw function. It reads the
-applet's `render` state (`render-state.ts` — unset fields stay `undefined` so
-each reader's `?? fallback` keeps its own resting value: `intro`, `value`,
-`ringFill`, `skipDisc`, `textValue`, `attention`, `cursor`), resolves the draw
-arguments (the panel value while a panel is open, otherwise the smoothed
-`ringValue` for a continuous applet or 0 for a step applet) and paints the
-applet's `drawIcon` straight into the frame — the applet reads live domain
-state, so the frame it draws IS the state on screen.
+The birth intro is an alpha on the whole composition: while the intro is under 1
+the core draws into a Cairo group and paints that with the alpha, and at 1 it
+paints without the group.
 
-The birthday intro (`utils/appear.ts`, `timing.appearAnim` / `appearOutAnim`)
-is an alpha on the WHOLE composition: while `render.intro < 1` the core draws
-into a cairo group (`pushGroup` → `drawIcon` → `popGroupToSource` →
-`paintWithAlpha(intro)`, disc/rings/glyph/text uniformly, no radial sweep), and
-at 1 it paints without the group (zero overhead). The 9th `DrawIcon` parameter
-is passed 1 so the applets' per-glyph intro multiplication does not double-fade,
-and `playAppear` retracts from wherever the intro currently is.
+Cross-fades are declared, never implicit. An applet says which of its elements may
+cross-fade through `createElementFade(port, config, "<element>")` and paints that
+element through the returned fade. While a transition runs the painter is called
+twice in the same paint — the outgoing state at (1 − eased t) and the incoming one
+at eased t — so a frame carries moving values rather than a replay. `timing.fadeAnim`
+of 0 disables it, and a settled element holds no frame source. Battery, volume,
+wifi and bluetooth declare fades; every other applet paints its changes at once.
 
-An applet that owns a drawing area OUTSIDE the core (volume's no-session
-disabled disc) applies that same group alpha itself.
-
-## Element fades
-
-An applet DECLARES which of its elements may cross-fade, and nothing else in
-the applet fades. The declaration is one call,
-`createElementFade(port, config, "<element>")` (`shared/element-fade.ts`), and
-the element is then painted through the returned fade from inside the applet's
-draw:
-
-    glyphFade.paint(pickIcon(status, config), (glyph, alpha) => drawGlyph(…, alpha))
-
-The transition animates the element's OWN INPUTS: while it runs the painter is
-called twice inside the SAME ordinary paint — the outgoing state at alpha
-(1 − eased t), then the incoming state at eased t — so a frame carries moving
-values instead of a replayed recording of an earlier one. Settled (and with
-`timing.fadeAnim` 0) the painter is called once at alpha 1. Everything else in
-the applet paints once per frame at full opacity.
-
-Which changes fade is the declaration, and the third `paint` argument is its
-granularity: a transition runs only when the element's painted state AND its
-`id` both move, so an element whose painted value is also driven by an input
-that must not fade passes that input as `id` and adopts that move at once
-instead of starting a transition. A declaration that passes none fades on the
-value it paints, so every change of that value cross-fades.
-
-A move the declaration does NOT fade is adopted WITHOUT ending a transition
-that is already running: the transition animates the identity change, and the
-move only decides what its incoming side paints. The dock's charge run is the
-case that needs it — its painted state carries the lit fraction as well as the
-colour, and the lit fraction eases on its own, so a capacity step can land on
-the frame after a colour change and would otherwise paint the new colour at
-alpha 1 one frame into the fade.
-
-| applet | declared element | fades when |
-| --- | --- | --- |
-| battery | `ring` | the ring arc's painted colour changes, whatever caused it — a level crossing (`ok`/`warn`/`low`), charging starting or stopping, the charger being plugged or unplugged |
-| volume | `ring`, `glyph` | the sink class's ring colour changes; the volume glyph changes |
-| wifi | `glyph` | the signal-strength glyph changes |
-| bluetooth | `glyph` | the adapter/pairing glyph changes |
-
-Every other applet declares nothing, so a change on it (a brightness ring, the
-performance temperature text, the overflow clock's own caret/clock transition)
-paints at once, with no cross-fade frames at all — an animated READOUT's digits
-move through their own value tick instead (see below).
-
-`timing.fadeAnim` (ms, 0 = no transition) and `timing.fadeEasing` (`linear` |
-`easeOut` | `easeInOut`) are read from the LIVE config at transition start. A
-transition owns a frame source only between the change and t = 1
-(`timing.framerate`); a settled element holds no frame source and does no
-per-frame work. `fade status` is the side-effect-free probe listing every
-declaration in the process with its transition, frame and paint counters.
-
-## Animated readouts
-
-A poll-driven NUMBER an applet paints — the performance applet's temperature
-digits, the battery applet's wattage digits — is painted through a VALUE TICK
-(`shared/value-tick.ts`), which walks it from the reading it was showing to the
-new one frame by frame, so the digits count through the intermediate values
-instead of snapping. ONE tick per readout, created in the applet's mount:
-
-    const tempTick = createValueTick({
-      source: temp, read: (v) => v ?? 0, widget: port.icon,
-      config, deadband: 1, isVisible: visible,
-    })
-
-The applet paints `tempTick.peek()` with its own unit, precision and colour —
-the tick formats nothing — and `dispose()`s it on unmount. Nothing else about
-the readout changes.
-
-The walk lasts `timing.tickAnim` ms (0 = the readout paints the new reading at
-once, and no frame source is ever created) at `timing.framerate`, and it ends at
-the reading by itself: a settled tick holds no frame source and does no
-per-frame work. A walk starts only for a reading that moved by more than the
-tick's own `deadband` (in the reading's unit — °C, W) AND while the applet
-reports itself visible; the reading that starts the FIRST walk is ADOPTED rather
-than walked (the tick holds no earlier reading to walk from), and a reading the
-source reports as absent (`read` → null) neither animates nor moves the target.
-The frames themselves come from the smoother (`utils/smoother`), which every
-applet RING value still uses directly.
-
-`value-tick.probe.ts` drives the tick with a stub widget and a stub poll — the
-walk, the kick policy and the `tickAnim` 0 snap, with no display:
-`ags bundle --gtk 4 common/applets/shared/value-tick.probe.ts /tmp/p.sh && bash /tmp/p.sh`.
+A number an applet paints is walked by a value tick (`shared/value-tick.ts`), one
+per readout, created in the mount and disposed on unmount. It walks only past its
+own deadband and only while the applet reports itself visible; the first reading
+is adopted, not walked, and `timing.tickAnim` of 0 paints the new reading at once.
 
 ## Row, panels, pointer
 
-`surface/surface.ts` is the ONE row renderer: the entry table, the band engine
-(`provisionSlot` eager-extend / `settle` lazy-shrink), the segmented backdrop
-paint, the input region (compiled by `utils/row-region.ts` into BOTH the
-wl_surface region and the router's point test) and the geometric pointer router
-(enter/leave/motion/press/release by slot band, capture lock, open suppression
-after a geometry commit, pending-enter promotion). Open panels are `Gtk.Overlay`s at the
-applet's slot; the icon is reparented into the panel and returns on close.
+`surface/surface.ts` is the one row renderer: the entry table, the band engine
+(`provisionSlot` to extend, `settle` to shrink, `collapseToSlot` and
+`setBandFrozen` for move mode), the segmented backdrop, the input region and the
+geometric pointer router.
 
-**"Is the pointer over this applet" is the router's answer, never a latch.**
-`pointerOver(name)` hit-tests the last position a REAL pointer event delivered
-(entry capture geometry, so a finger's emulated pointer never counts). The
-applet core asks it for every close decision, because event history is not
-trustworthy there: while a gesture holds the sequence, motion stops at the
-widget boundary and the compositor's implicit grab keeps the pointer focus on
-the surface, so a press inside with the release outside can deliver NO leave at
-all — and a latched "cursor inside" then keeps the panel open with nothing left
-to close it. For the same reason `release` is a first-class routed event: it
-re-runs the crossing at the release point and replays a leave from that
-geometry (it never opens a panel — a release is not a hover).
+"Is the pointer over this applet" is the router's answer, never a latch. The core
+asks `pointerOver(name)` for every close decision, because a gesture holds the
+sequence: motion stops at the widget boundary and the compositor's implicit grab
+keeps the pointer focus on the surface, so a press inside with the release outside
+can deliver no leave at all — and a latched "cursor inside" then keeps the panel
+open with nothing left to close it. `release` is therefore a first-class routed
+event: it re-runs the crossing at the release point and replays a leave from that
+geometry. It never opens a panel.
 
-## Backends and config
+A panel a screen touch opened, and any panel with tablet mode on, is closed by the
+host's `startPanelAutoClose({ tablet, tabletCloseMs, touchCloseMs })`, which
+simulates a cursor-leave after `timing.tabletCloseMs` or `timing.touchCloseMs`.
+Without it a touch-opened panel has no cursor to leave it.
 
-The applets never read a bound global: the host supplies `config` (its live
-config view), `store` (the `AppletConfigSource` — the host's store) and
-`backend` (`AppletBackend`, one domain namespace per service; `volume` is the
-one OPTIONAL domain, because it is session-bound). The dock BINDS the domains in
-process and also hosts the request surface and the greeter's socket; any other
-host reaches them through `backend-client`. Host policy (park/restore,
-deactivate, attention) travels the other way through `hooks`.
+## Backends
 
-The applet config roots are authored in `config.schema.ts` here and composed by
-the owning app's schema (`apps/dock/config.schema.ts`), which stays the
-generated artifact's source. This file reads no config of its own.
+The applets never reach for a bound global. The host supplies `config`, `store`
+and `backend`. `volume` is the one optional domain, because it is session-bound:
+the greeter binds it in process for the lock screen, and a process with no session
+would report no sink rather than a reading.
+
+The dock binds the domains in process and hosts both surfaces — the `applets`
+request namespace and the `/run/tinshell/applets.sock` socket the pre-login
+greeter reads. The greeter binds the domains that need no session itself (battery,
+brightness, cpu, system, power-profile, tlp, and a deliberately narrow `fs`) and
+reads the session domains over the socket.
+
+Every argument on the request surface is `base64(JSON)`, one token each, because
+the request splits on whitespace. Every reply is one envelope,
+`{"ok":true,"value":…}` or `{"ok":false,"error":{"kind":…,"message":…}}`, and the
+kinds are `unknown-path`, `bad-arg`, `call-failed` and `no-sample`. A failed OS
+call answers the structured error, never a bare null.
+
+The socket serves the `tinshell-greeter` group. `fs` is unreachable for every
+peer, store writes and every mutator are owner-only, and a member token that does
+not resolve fails closed. The one deliberate exception is
+`brightness setScreenBrightness`, which a group peer may call because the login
+screen's own slider goes through its logind session.
+
+Process-bound state dies with the dock process: the logind inhibit fd, the D-Bus
+subscriptions and the tablet helper child. The dock's mount re-arms the tablet
+watchdog and re-applies the persisted inhibit at every start, so a dock restart
+resumes the machine-wide ingest and the sleep lock without a host remount.
+
+## Gotchas
+
+- The connection states of the socket server cannot be exercised from a probe
+  process: the read loop resumes through a promise, and importing its module graph
+  stops promise continuations draining outside the AGS application runtime, so a
+  probe answers the first line and then reads nothing. Probe the transport's
+  member resolution instead, and treat the connection states as live-only.
+- `battery-status` is the one place a sysfs status is read as a charger state:
+  `isPluggedIdle` for `Full` and `Not charging`, and `batteryAcState` returning
+  null for a status it cannot place, so a consumer of a transition never fires on a
+  firmware blip. The ring, the counter, the low-warning latch and the overflow
+  dial all ask it.
+- `battery-colour` is the one battery colour policy and the one segmentation: a
+  reading splits at the machine's charge limit into the level band, the reserved
+  span up to the limit, and the over-cap span in the charging colour.
+- The charge cap is machine-level at `/var/lib/tinshell/charge-cap`, because the
+  pre-login greeter runs as another user and cannot read the session user's state
+  dir. It is written through scoped `sudo tee` rules, and the store observes the
+  file so a cap set on the lock screen reaches the session host.
+- One applet module serving two hosts means no module-scope state. Two applets in
+  one process collide before any user notices the first one.
