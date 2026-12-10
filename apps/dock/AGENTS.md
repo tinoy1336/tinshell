@@ -67,11 +67,27 @@ runs one poll loop for the machine switch.
 | Section | Purpose |
 | --- | --- |
 | `applets` | the enabled applets in order |
-| `layout` | position, icon size, pill height, spacing, margins |
+| `layout` | icon size, pill height, spacing, margins |
 | `fonts` | family and sizes |
 | `timing` | framerate, animations, panel close timers, per-applet polls |
 | `appearance` | disc, ring, glyph, text and backdrop colours, the clock, battery ring colours, thresholds |
 | `screengrab` | directory, format, codec, quality, name template, cursor and audio, capture mode |
+
+The dock's PLACEMENT is not configuration. `layout.position` is set by dragging
+the band, so it lives in the app's runtime state store
+(`~/.local/state/tinshell/apps/dock/state.json`, keys `position` and
+`overflowMode`) beside the overflow mode: `apps/dock/state.ts` owns both, and
+`dockPosition()` is the one read. The config document is a record of durable
+preferences, and a save writes only the paths that document already carries plus
+the paths the session set — never the merged live tree, which would put every
+shipped default into the file the first time any other value is saved.
+
+A live config file whose `layout.position` predates the state store is read once
+into the store and the key is then pruned from the file (`migrateLegacyPosition`,
+called from the dock's mount). The prune exists because the schema is closed: a
+leftover key makes `dock config reload` refuse the whole file. The migration is
+idempotent — the store's own value wins, and a file with no position key is left
+untouched.
 
 `appearance.thresholds` carries the percentages the rings and warnings use, and
 `appearance.ringColours.battery` carries the charging, plugged, ok, warn, low and
@@ -80,7 +96,9 @@ idle — sysfs `Full` or `Not charging` — and a config without it falls back t
 level colour.
 
 The config's tier metadata decides whether a change rebuilds or only redraws, and
-that response is dock-side: it fires only on the dock's own subtree.
+that response is dock-side: it fires only on the dock's own subtree. A committed
+drag rebuilds through `rebuildDocks()` directly, because no config change is
+announced for it.
 
 ## Events and polls
 

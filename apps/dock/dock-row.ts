@@ -66,10 +66,9 @@ import type { AppletSurface } from "@common/applets/surface/surface"
 import { easeCubicIn } from "@common/applets/utils/appear"
 import { ignore } from "@common/log/logger"
 import { setScrimHoleProvider } from "@common/menus/menu-framework"
-import { createStateStore } from "@common/state"
 import { Astal } from "ags/gtk4"
-import { config, dock } from "./config"
-import { safeClone } from "./config-clone"
+import { config } from "./config"
+import { type DockPosition, dockState, type OverflowMode, setDockPosition } from "./state"
 
 // CYCLE-BREAK: dock-row must NOT import
 // rebuildDocks from ./Dock (./Dock imports createDockRow from HERE — a
@@ -86,8 +85,6 @@ export function setRebuildDocks(fn: () => void): void {
 
 const DBG = !!GLib.getenv("DOCK_DEBUG")
 
-type OverflowMode = "auto" | "show" | "hide"
-
 /** The applets the overflow dial reads in its readout modes: the charge scale on
  *  the rim and the value on the dial's text line come from these three, so `auto`
  *  parks them the way `hide` parks everything (see `effectiveHidden`) and the dial
@@ -98,13 +95,6 @@ const DIAL_APPLETS = new Set(["battery", "volume", "brightness"])
 function isOverflowMode(v: unknown): v is OverflowMode {
   return v === "auto" || v === "show" || v === "hide"
 }
-
-/** The dock's persisted runtime state — the row's mode. */
-export const dockState = createStateStore<"overflowMode">({
-  app: "dock",
-  version: 1,
-  keys: { overflowMode: isOverflowMode },
-})
 
 /** Single-applet band dims [w, h]: one slot wide on the row axis, the FULL
  *  pill band on the grow axis (open panels need it — the surface's grow-axis
@@ -274,9 +264,6 @@ export function createDockRow(
    *  Null until the user has dragged and released in this move session. */
   let moveSnapPos: string | null = null
   let moveTimeout: number | null = null
-  // In-flight position write from endMoveDrag — commitMove awaits it so a
-  // fast double-click rebuilds at the NEW position, not the stale one.
-  let pendingMoveWrite: Promise<boolean> | null = null
   let moveModeListener: ((active: boolean) => void) | null = null
   let panelForceOpen: (() => void) | null = null
 
@@ -1256,24 +1243,10 @@ export function createDockRow(
       )
     moveSnapPos = snap.pos
     flyTo(snap.centre)
-    // Persist "then and there": serialized through the shared config queue so
-    // a later position change can't be clobbered on disk by this in-flight
-    // write; skip the live apply only when a NEWER snap already queued its own
-    // write (pendingMoveWrite was reassigned synchronously by that endMoveDrag,
-    // so `pendingMoveWrite === write` is exactly the "still latest" test — the
-    // position latched at row build is NOT, it never changes across the
-    // session).
-    const clone = safeClone(config)
-    // snap.pos always names one of the 12 POSITIONS (nearestDockPoint loops
-    // over POSITIONS) — the cast narrows the plain-string field to the
-    // layout.position enum union from the config schema.
-    clone.layout.position = snap.pos as (typeof POSITIONS)[number]
-    const write = dock.queueWrite(clone)
-    pendingMoveWrite = write
-    void write.then((ok) => {
-      if (ok && pendingMoveWrite === write) dock.applyToLive(clone)
-      if (pendingMoveWrite === write) pendingMoveWrite = null
-    })
+    // Persist "then and there": the state store writes synchronously, so a
+    // fast double-click's rebuild reads the committed placement, never the one
+    // the row was built at.
+    setDockPosition(snap.pos as DockPosition)
     // Re-arm the auto-exit: without a double-click the dock leaves move mode
     // after timing.moveModeTimeout (applying the committed position).
     armMoveTimeout()
@@ -1282,16 +1255,12 @@ export function createDockRow(
 
   /** Double-click = exit move mode immediately. The position was already
    *  committed at release — rebuild at it if it changed, else restore in
-   *  place. A double-click with no prior drag restores without moving.
-   *  Waits for the release's queued config write to land first, so the
-   *  rebuild reads the NEW position from live config (a fast double-click
-   *  otherwise rebuilt at the stale position while the write was in flight). */
+   *  place. A double-click with no prior drag restores without moving. */
   async function commitMove(): Promise<void> {
     if (DBG) print(`[move] commitMove moveMode=${moveMode} moveSnapPos=${moveSnapPos}`)
     if (!moveMode) return
     cancelMoveFly()
     if (moveSnapPos && moveSnapPos !== dg.position) {
-      if (pendingMoveWrite) await pendingMoveWrite.catch((e) => ignore("move-mode config write", e))
       // Exit the move state + detach the move gestures BEFORE the rebuild's
       // async teardown. Without this the dying windows keep their controllers
       // attached through the reverse-appear, and an event dispatch on a dying

@@ -13,6 +13,7 @@ import { setDottedPath } from "@common/config/loader"
 import { config, dock } from "../config"
 import { safeClone } from "../config-clone"
 import { rebuildDocks, redrawAllDocks } from "../Dock"
+import { dockPosition } from "../state"
 
 // ── Registration (runs at import time) ──
 
@@ -38,7 +39,7 @@ async function handleReload(_args: string[], res: Respond): Promise<void> {
     res(`error: ${error ?? "reload failed"}${detail}`)
     return
   }
-  geo("config", { event: "reload", position: (config as any).layout?.position ?? "?" })
+  geo("config", { event: "reload", position: dockPosition() })
   rebuildDocks()
   res("reloaded")
 }
@@ -122,9 +123,16 @@ async function commitBatch(pairs: { path: string; value: any }[]): Promise<strin
   }
 
   // 3. Write. Live config mutates only after a successful file write. The
-  //    write is serialized with other writers (move-mode snap, Position)
-  //    so an earlier in-flight write can't clobber this one.
-  if (!(await dock.queueWrite(clone))) return "error: write failed"
+  //    write is serialized with other writers so an earlier in-flight write
+  //    can't clobber this one. The batch's paths are named as session sets, so
+  //    a key the file does not carry yet still lands when it was set here.
+  if (
+    !(await dock.queueWrite(
+      clone,
+      pairs.map((p) => p.path),
+    ))
+  )
+    return "error: write failed"
 
   // 4. Apply to live in place.
   dock.applyToLive(clone)
@@ -133,7 +141,7 @@ async function commitBatch(pairs: { path: string; value: any }[]): Promise<strin
   const tiers = pairs.map((p) => dock.tierOf(p.path))
   if (tiers.includes("baked")) {
     const paths = pairs.map((p) => p.path).join(", ")
-    geo("config", { event: "set-baked", paths, position: (clone as any).layout?.position ?? "?" })
+    geo("config", { event: "set-baked", paths, position: dockPosition() })
     rebuildDocks()
   } else if (tiers.includes("live")) redrawAllDocks()
   const note = tiers.includes("restart") ? " (poll intervals take effect on restart)" : ""

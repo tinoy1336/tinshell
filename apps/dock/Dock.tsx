@@ -11,6 +11,7 @@ import { DOCK_APPLET_IMPLS, DOCK_OVERFLOW } from "./applets"
 import { config } from "./config"
 import { createDockSurface } from "./DockSurface"
 import { createDockRow, type DockRow, setRebuildDocks } from "./dock-row"
+import { dockPosition } from "./state"
 
 // All live dock applet bindings across every monitor. Stored so the request
 // handler can redraw them (live config keys) or tear them down + rebuild them
@@ -64,10 +65,10 @@ export default function Dock(gdkmonitor: Gdk.Monitor) {
   const geom = (gdkmonitor as any).get_geometry?.() ?? { width: 1440, height: 900 }
   const screenW: number = geom.width
   const screenH: number = geom.height
-  const dg = dockGeometry(config.layout.position, config)
+  const dg = dockGeometry(dockPosition(), config)
   const appletNames = config.applets.filter((name) => DOCK_APPLET_IMPLS[name])
 
-  geoBanner(`Dock build pos=${config.layout.position}`)
+  geoBanner(`Dock build pos=${dg.position}`)
   // Build inside a gnim root scope so the applets' onCleanup registrations
   // attach (Scope.current is set during construction) and are disposed with
   // this dock generation. app.start's own createRoot covers the FIRST build;
@@ -104,8 +105,8 @@ export default function Dock(gdkmonitor: Gdk.Monitor) {
 }
 
 /** Redraw every dock applet. Use when only live config keys changed (colours,
- *  fonts — read per-frame). No-op for baked keys (layout.*, position, applets):
- *  those need rebuildDocks().
+ *  fonts — read per-frame). No-op for baked keys (layout.*, applets): those
+ *  need rebuildDocks(), which is also what a committed dock move runs.
  *
  * The icons are invalidated explicitly (queue_draw on the surface alone does
  * not re-run the icon DrawingAreas' draw funcs in this GTK4 setup). */

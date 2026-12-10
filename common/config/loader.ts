@@ -18,6 +18,14 @@
  * operation and the live config is left untouched (never a partial state). The
  * initial load stays lenient so a broken-but-mostly-working file still boots.
  *
+ * A SAVE WRITES WHAT THE FILE RECORDS PLUS WHAT THE SESSION SET, never the
+ * merged live tree. The live tree always carries every shipped default, so
+ * serializing it as-is writes keys the file never had the first time any other
+ * value is saved, and a tracked config then shows churn nobody chose. The
+ * write reconciles its source against the document on disk at write time
+ * (`reconcileToDocument`): a path survives when the document carries it or the
+ * session set it (`set()`, or the `setPaths` a clone-staging writer names).
+ *
  * Tiers (mechanism only — the RESPONSE is the app's job, via onConfigChanged):
  *   live     → redraw suffices (colours/fonts read per-frame).
  *   baked    → rebuild required (read once at window construction).
@@ -94,8 +102,12 @@ export interface ConfigStore {
   getDefaults(): any
   /** Atomic full-file re-read + validate. */
   reload(): Promise<ReloadResult>
-  /** Queue a serialized config.json write of `source`. */
-  queueWrite(source: any): Promise<boolean>
+  /** Queue a serialized config write of `source`, reconciled against the
+   *  document on disk: only paths the document already records, plus the paths
+   *  the session set, reach the file. `setPaths` names the paths a
+   *  clone-staging writer changed (`commitBatch`, the screengrab menu) — the
+   *  ones `set()` did not record itself. */
+  queueWrite(source: any, setPaths?: readonly string[]): Promise<boolean>
   /** Validate + mutate + persist. Returns {ok:false,error} on schema rejection
    *  (the config set handler replies "error: …"), {ok:true} on success. */
   set(path: string, value: any): { ok: boolean; error?: string }
@@ -423,14 +435,83 @@ export function createConfigStore(dir: string, livePath?: string): ConfigStore {
     return (SCHEMA?.["x-tier"] as Tier) ?? "live"
   }
 
+  // ── Write reconciliation ──
+  //
+  // A save carries the paths the document on disk records plus the paths the
+  // session set. The tracked live file is a record of deliberate choices, not
+  // a dump of every default the running build happens to ship: writing the
+  // merged tree put keys like the dock's `timing.touchCloseMs` into the file
+  // the first time any other value was saved.
+  const sessionSets = new Set<string>()
+
+  function readDocument(): { state: "absent" | "unparseable" | "ok"; value?: any } {
+    let contents: Uint8Array | null = null
+    try {
+      const [ok, bytes] = GLib.file_get_contents(CONFIG_PATH)
+      if (ok && bytes) contents = bytes
+    } catch (e) {
+      // A missing file is the normal first-run case, not a defect.
+      if (!/No such file|Failed to open file|FILE_ERROR/.test(String(e))) {
+        log(`[config] cannot read ${CONFIG_PATH}: ${e}`)
+      }
+      return { state: "absent" }
+    }
+    if (contents === null) return { state: "absent" }
+    try {
+      return { state: "ok", value: JSON.parse(new TextDecoder().decode(contents)) }
+    } catch (e) {
+      log(`[config] ${CONFIG_PATH} is not valid JSON: ${e}`)
+      return { state: "unparseable" }
+    }
+  }
+
+  /** Copy of `source` reduced to what the file may carry. `document` is the
+   *  parsed file at the same depth (undefined off the document's own tree).
+   *  Objects are rebuilt key by key the SOURCE's order, so a save that changes
+   *  nothing reproduces the previous bytes; a path the source dropped is gone
+   *  from the result, which is how a prune deletes a key. */
+  function reconcileToDocument(source: any, document: any, prefix: string): any {
+    const out: Record<string, any> = {}
+    for (const key of Object.keys(source)) {
+      const path = prefix ? `${prefix}.${key}` : key
+      const value = source[key]
+      const documented =
+        document !== null && typeof document === "object" && Object.hasOwn(document, key)
+      const touched = sessionSets.has(path)
+      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        const kept = reconcileToDocument(value, documented ? document[key] : undefined, path)
+        // A touched object is a deliberate value: it lands whole, subtree and
+        // all, even where the file records none of its children.
+        if (touched) out[key] = value
+        else if (Object.keys(kept).length > 0) out[key] = kept
+        continue
+      }
+      if (documented || touched) out[key] = value
+    }
+    return out
+  }
+
   // Serialized write chain — an earlier in-flight write must never clobber a
   // later one (two changes within the async window would otherwise leave
   // config.json stale).
   let writeChain: Promise<boolean> = Promise.resolve(true)
-  function queueWrite(source: any): Promise<boolean> {
+  function queueWrite(source: any, setPaths: readonly string[] = []): Promise<boolean> {
+    for (const path of setPaths) sessionSets.add(path)
     const p = writeChain.then(() => {
+      const document = readDocument()
+      // A corrupt file records no key set worth preserving, and an empty write
+      // would leave the app with defaults only — write the live tree so the
+      // file it replaces is the one the running build is actually using.
+      const reconciled =
+        document.state === "ok"
+          ? reconcileToDocument(source, document.value, "")
+          : document.state === "unparseable"
+            ? source
+            : reconcileToDocument(source, undefined, "")
+      // Nothing documented and nothing set: the file has nothing to record yet.
+      if (document.state === "absent" && Object.keys(reconciled).length === 0) return true
       ensureParentFile(CONFIG_PATH)
-      return writeFileAsync(CONFIG_PATH, `${JSON.stringify(source, null, 2)}\n`)
+      return writeFileAsync(CONFIG_PATH, `${JSON.stringify(reconciled, null, 2)}\n`)
     })
     // The chain arm keeps the chain alive on failure (a rejection here would
     // stall every later write); the failure itself is logged, not dropped.
@@ -507,6 +588,9 @@ export function createConfigStore(dir: string, livePath?: string): ConfigStore {
       if (err) return { ok: false, error: err }
       // setLive announces the change (content-filtered), and the write is queued
       // from the live config so the file always holds what the store holds.
+      // The path is recorded as a session set, so the save carries it even when
+      // the file never had the key.
+      sessionSets.add(path)
       setLive(path, value)
       void queueWrite(_config)
       return { ok: true }

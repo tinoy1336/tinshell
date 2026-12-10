@@ -21,7 +21,12 @@
  *  - the store's own `set()` validates, mutates and persists, and reaches the
  *    listeners with the value already visible on the mirror,
  *  - an identical re-seed announces nothing (the content filter),
- *  - through app-store, `set()` reaches the store's own listeners.
+ *  - through app-store, `set()` reaches the store's own listeners,
+ *  - a SAVE carries the paths the file on disk records plus the paths the
+ *    session set: one set changes exactly that path in the document, the
+ *    defaults the file never carried stay out of it, a set of a path the file
+ *    lacks still lands, a no-op save reproduces the same bytes, and a delete
+ *    in the staged tree is honoured by the write.
  *
  * The probe reads and writes no live config of this machine and no file inside
  * the repository: its schema, defaults and fixture app directory all live under
@@ -53,6 +58,70 @@ const join = (...parts: string[]): string => GLib.build_filenamev(parts)
 function write(path: string, text: string): void {
   GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755)
   if (!GLib.file_set_contents(path, text)) throw new Error(`cannot write ${path}`)
+}
+function readText(path: string): string {
+  const [ok, contents] = GLib.file_get_contents(path)
+  if (!ok || !contents) throw new Error(`cannot read ${path}`)
+  return new TextDecoder().decode(contents)
+}
+/** Run the main context for `ms`, so a Gio async write can finish and its
+ *  promise continuation can run. */
+function pump(ms: number): void {
+  const loop = GLib.MainLoop.new(null, false)
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+    loop.quit()
+    return GLib.SOURCE_REMOVE
+  })
+  loop.run()
+}
+/** Wait until `check` holds, bounded so a write that never lands fails the
+ *  probe instead of hanging it. */
+function waitFor(what: string, check: () => boolean): void {
+  const deadline = GLib.get_monotonic_time() + 5_000_000
+  while (!check()) {
+    if (GLib.get_monotonic_time() > deadline) throw new Error(`timed out waiting for ${what}`)
+    pump(10)
+  }
+}
+/** Await a promise from top-level script code, bounded the same way. */
+function settle<T>(promise: Promise<T>): T {
+  let value: T | undefined
+  let failure: unknown
+  let done = false
+  promise.then(
+    (v) => {
+      value = v
+      done = true
+    },
+    (e) => {
+      failure = e
+      done = true
+    },
+  )
+  waitFor("a promise to settle", () => done)
+  if (failure) throw failure
+  return value as T
+}
+/** Every leaf of a JSON document, keyed by dotted path. */
+function flatten(value: any, prefix = ""): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of Object.keys(value)) {
+    const path = prefix ? `${prefix}.${key}` : key
+    const child = value[key]
+    if (child !== null && typeof child === "object" && !Array.isArray(child)) {
+      Object.assign(out, flatten(child, path))
+    } else {
+      out[path] = child
+    }
+  }
+  return out
+}
+/** The dotted paths whose value differs between two documents. */
+function changedPaths(a: any, b: any): string[] {
+  const fa = flatten(a)
+  const fb = flatten(b)
+  const keys = [...new Set([...Object.keys(fa), ...Object.keys(fb)])].sort()
+  return keys.filter((key) => JSON.stringify(fa[key]) !== JSON.stringify(fb[key]))
 }
 function removeTree(path: string): void {
   const file = Gio.File.new_for_path(path)
@@ -218,6 +287,70 @@ check("app-store set of the value already there fires nothing", appFired, 1)
 
 check("app-store set of an unknown path is rejected", app.set("appearance.nope", "x").ok, false)
 check("and fires nothing", appFired, 1)
+
+// ── a save writes the document plus what the session set ──
+//
+// A tracked config file is a record of deliberate choices. The live tree also
+// holds every shipped default, so serializing it whole put keys into the file
+// that nobody chose; this fixture starts as a file carrying two of the four
+// defaults and proves a save leaves the untouched defaults out.
+
+const saveDir = join(ROOT, "save")
+write(join(saveDir, "config.schema.json"), JSON.stringify(SCHEMA, null, 2))
+write(join(saveDir, "config.defaults.json"), JSON.stringify(DEFAULTS, null, 2))
+const savePath = join(saveDir, "config.json")
+const FIXTURE = { appearance: { accent: "#111" }, window: { width: 800 } }
+write(savePath, `${JSON.stringify(FIXTURE, null, 2)}\n`)
+const fixtureBytes = readText(savePath)
+const saveStore = createConfigStore(saveDir)
+
+check("the documented file loads over the defaults", saveStore.get("window.width"), 800)
+check("and the live tree carries a default the file does not", saveStore.get("box.a"), 1)
+
+check("a set of a documented key reports ok", saveStore.set("window.width", 900).ok, true)
+waitFor("the first save", () => JSON.parse(readText(savePath)).window?.width === 900)
+const afterOneSet = JSON.parse(readText(savePath)) as any
+check(
+  "the save differs from the fixture by exactly the key that changed",
+  JSON.stringify(changedPaths(JSON.parse(fixtureBytes), afterOneSet)),
+  JSON.stringify(["window.width"]),
+)
+check(
+  "and the defaults the file never carried are still out",
+  JSON.stringify(Object.keys(afterOneSet).sort()),
+  JSON.stringify(["appearance", "window"]),
+)
+
+const bytesAfterSet = readText(savePath)
+check("a no-op save writes nothing new", settle(saveStore.queueWrite(saveStore.all())), true)
+check("so the bytes are identical", readText(savePath), bytesAfterSet)
+
+// A key the file does not carry yet still lands when the session sets it.
+check("a set of an undocumented path reports ok", saveStore.set("list", [7]).ok, true)
+waitFor("the save of the new key", () => JSON.parse(readText(savePath)).list?.[0] === 7)
+const afterNewKey = JSON.parse(readText(savePath)) as any
+check(
+  "the new key lands and only that key changes",
+  JSON.stringify(changedPaths(afterOneSet, afterNewKey)),
+  JSON.stringify(["list"]),
+)
+
+// A staged clone that drops a key deletes it: that is what a prune write is.
+const pruned = JSON.parse(JSON.stringify(saveStore.all()))
+delete pruned.appearance
+saveStore.applyToLive(pruned)
+settle(saveStore.queueWrite(pruned))
+const afterPrune = JSON.parse(readText(savePath)) as any
+check(
+  "a delete in the staged tree reaches the file",
+  JSON.stringify(changedPaths(afterNewKey, afterPrune)),
+  JSON.stringify(["appearance.accent"]),
+)
+check(
+  "and the file keeps only what it recorded",
+  JSON.stringify(Object.keys(afterPrune).sort()),
+  JSON.stringify(["list", "window"]),
+)
 
 // ── the scratch tree is the only thing this probe touched ──
 

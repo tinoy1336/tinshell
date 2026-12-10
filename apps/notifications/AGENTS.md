@@ -87,6 +87,15 @@ DND is a runtime mode, not configuration. It has no config key:
 `notifications config set dnd.enabled …` answers `unknown config path`. Use
 `notifications dnd set`.
 
+A key this build no longer declares is PRUNED from the live file by the app's own
+migration (`pruneRemovedKeys`, called from the app's mount): `centre.height`, and
+`appearance.bodyImageWidth`/`appearance.bodyImageHeight`. The prune is idempotent
+and writes nothing when the keys are absent. It exists because the root schema is
+closed (`additionalProperties: false`): one leftover key makes
+`notifications config reload` refuse the whole file, so a file an older build
+wrote is unreadable until the prune has run. A new key that the running code
+actually writes belongs in the schema instead.
+
 ## Gotchas
 
 - A critical notification never expires. Marking a routine message critical

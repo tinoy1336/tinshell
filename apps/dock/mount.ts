@@ -28,8 +28,9 @@ import { menuInit } from "@common/menus/menu-framework"
 import theme from "@common/shell/theme.css"
 import app from "ags/gtk4/app"
 import { dockBackend } from "./applets"
-import { config } from "./config"
+import { config, dock } from "./config"
 import Dock from "./Dock"
+import { migrateLegacyPosition } from "./state"
 import style from "./style.css"
 
 /** Config-driven CSS appended AFTER the static stylesheet (equal specificity,
@@ -50,6 +51,10 @@ export const dockCss = `${theme}\n${style}\n${dynamicCss()}`
 /** Dock: menu pre-create + per-monitor dock + corner-cancel + the applets
  *  backend. */
 export function dockMount(): void {
+  // Carry a pre-state `layout.position` into the state store and prune it from
+  // the config file BEFORE the surfaces are built, so the band comes up where
+  // it was dragged to and a later `dock config reload` sees a closed schema.
+  migrateLegacyPosition(dock)
   // Pre-create the (hidden, click-through) menu window so the wifi/bt GUI's
   // first open never maps a fresh surface at click time; build the dock per
   // monitor; pre-create the corner-cancel surface; restore follow_mouse;

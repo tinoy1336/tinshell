@@ -57,14 +57,9 @@ export function createAppStore(
       return config
     },
     set(path: string, value: any): { ok: boolean; error?: string } {
-      const err = store.checkType(path, value)
-      if (err) {
-        reject(`config set rejected: ${err}`)
-        return { ok: false, error: err }
-      }
-      store.setLive(path, value)
-      store.queueWrite(config)
-      return { ok: true }
+      const result = store.set(path, value)
+      if (!result.ok) reject(`config set rejected: ${result.error}`)
+      return result
     },
     reloadConfig(): Promise<void> {
       return store.reload().then((r) => {

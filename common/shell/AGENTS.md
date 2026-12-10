@@ -83,6 +83,31 @@ No receipt, no skip: a standalone `npm run check:builds` always re-derives. The
 probe always states how many artifacts it verified rather than re-derived, so the
 boot log never implies a check that did not happen.
 
+## App config writes
+
+The live config of an app (`common/config/loader.ts`) is a record of deliberate
+choices, not a dump of the live tree. The live tree always carries every shipped
+default, so serializing it whole writes keys the file never had the first time
+any other value is saved — the trap is a tracked config that shows churn nobody
+chose.
+
+`queueWrite(source, setPaths?)` reconciles its source against the document on
+disk at write time: a path reaches the file when the document already records
+it, or when the session set it. `set()` records its own path; a writer that
+stages a detached clone and commits it (`dock config set`, the screengrab menu)
+names the paths it changed through `setPaths`. A path the source dropped is gone
+from the result, which is how a prune deletes a key; a no-op save reproduces the
+same bytes, and a save with nothing documented and nothing set writes no file.
+
+An unparseable document is the one exception: it records no key set to preserve,
+so the live tree is written to repair it. Never add a second write path that
+stringifies the tree directly — the reconciliation is the only place that decides
+what the file carries.
+
+The loader keeps the closed schema and the defaults fallback as they are: a save
+writes less than the live tree, and the first read still merges the defaults
+under the file.
+
 ## Router contract
 
 `tinshell-route.sh` probes with the empty request, which lists the command

@@ -11,8 +11,8 @@ import { menuDebugInfo } from "@common/menus/menu-framework"
 import { Gtk } from "ags/gtk4"
 import { config } from "../config"
 import { getDockRows, getDockSurfaces, getDockWindows } from "../Dock"
-import { dockState } from "../dock-row"
 import { overflowClockHooksAll } from "../Overflow"
+import { dockState } from "../state"
 
 // debug state — dump the dock state store (path, version, every key).
 register(["dock", "debug", "state"], (_args, res) => {

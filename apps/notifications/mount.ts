@@ -20,6 +20,7 @@ import { labelButtonRowCss } from "@common/css/card-chrome"
 import theme from "@common/shell/theme.css"
 import Centre, { centreControl } from "./Centre"
 import { setControl } from "./commands"
+import { pruneRemovedKeys, store } from "./config"
 import { log } from "./log"
 import { initNotifd } from "./Notifd"
 import Popups from "./Popups"
@@ -30,6 +31,10 @@ export const notificationsCss = `${theme}\n${style}\n${labelButtonRowCss}\n${bui
 
 /** Notifications: daemon wiring (one-owner), popups overlay, control centre. */
 export function notificationsMount(): void {
+  // Prune the config keys this build no longer declares BEFORE the daemon
+  // starts, so a file an older build wrote reloads instead of being refused
+  // by the closed schema.
+  pruneRemovedKeys(store)
   // Daemon wiring (claims org.freedesktop.Notifications — one-owner rule),
   // popups overlay, control centre + dispatcher control surface.
   initNotifd()
