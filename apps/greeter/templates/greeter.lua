@@ -41,13 +41,12 @@ hl.config({
     },
     cursor = {
         no_hardware_cursors = false,
-        -- Hyprland 0.56 hides the pointer on touch by default, and this machine
-        -- folds into tablet mode where the touchpad is suspended: a touch is then
-        -- the only input it can produce, and only a POINTER MOTION event clears
-        -- the hide flag — a folded convertible never generates one, so the
-        -- pointer would stay invisible for the rest of the login.
-        hide_on_touch = false,
-        hide_on_tablet = false,
+        -- A touch or tablet mode hides the pointer, which is the point on a
+        -- convertible. It returns on the next pointer motion; in tablet mode the
+        -- touchpad is suspended, so a switch state left stuck by a spurious edge
+        -- keeps it hidden until a hinge cycle brings the touchpad back.
+        hide_on_touch = true,
+        hide_on_tablet = true,
         hide_on_key_press = false,
         inactive_timeout = 0,
     },
