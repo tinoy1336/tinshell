@@ -41,10 +41,8 @@ hl.config({
     },
     cursor = {
         no_hardware_cursors = false,
-        -- A touch or tablet mode hides the pointer, which is the point on a
-        -- convertible. It returns on the next pointer motion; in tablet mode the
-        -- touchpad is suspended, so a switch state left stuck by a spurious edge
-        -- keeps it hidden until a hinge cycle brings the touchpad back.
+        -- Enabled to match the session config: a touch or tablet mode hides the
+        -- pointer, and the next pointer motion brings it back.
         hide_on_touch = true,
         hide_on_tablet = true,
         hide_on_key_press = false,
