@@ -103,6 +103,12 @@ host's `startPanelAutoClose({ tablet, tabletCloseMs, touchCloseMs })`, which
 simulates a cursor-leave after `timing.tabletCloseMs` or `timing.touchCloseMs`.
 Without it a touch-opened panel has no cursor to leave it.
 
+A finger has no hover, so a tap on a retracting panel is the touch answer to the
+pointer's mid-close re-enter: it revives the panel in place (`reopen(true)`) and
+carries the touch origin with it, rather than falling through the "already
+closing" guard — an ignored tap left a half-closed panel that still answered
+presses as though it were open.
+
 ## Backends
 
 The applets never reach for a bound global. The host supplies `config`, `store`

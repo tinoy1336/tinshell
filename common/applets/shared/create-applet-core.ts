@@ -287,18 +287,21 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   }
 
   /** Reverse a close in-place: called when the cursor re-enters the window
-   *  while animateOut is running. Re-animates the EXISTING panel open from its
-   *  current pillGrowth — no rebuild, so the icon stays put and the panel
-   *  grows back up smoothly. */
-  function reopen(): void {
+   *  while animateOut is running, or when a finger taps the retracting panel.
+   *  Re-animates the EXISTING panel open from its current pillGrowth — no
+   *  rebuild, so the icon stays put and the panel grows back up smoothly. */
+  function reopen(fromTouch = false): void {
     if (!panel || !closing) return
     // Invalidate any in-flight close so its finish() callback bails out.
     closing = false
     closeToken++
     panelOpen = true
+    // The panel keeps the origin of whoever revived it: a finger's reopen has
+    // no hover to close it, so the touch deadline has to own it from here.
+    panelFromTouch = panelFromTouch || fromTouch
     // animateIn picks up state.pillGrowth and reverses from there.
     panel.handle.animateIn?.()
-    registerOpen(hubClose)
+    registerOpen(hubClose, panelFromTouch ? "touch" : "pointer")
   }
 
   /** The PanelHub's close callback: closes the panel UNLESS it is menu-pinned. */
@@ -425,6 +428,13 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
         if (panelOpen) {
           panelFromTouch = true
           registerOpen(hubClose, "touch")
+        }
+        // A finger landing on the retracting panel revives it in place. There
+        // is no hover to do it, so swallowing the tap left a half-closed panel
+        // that still answered presses as if it were open.
+        else if (closing) {
+          reopen(true)
+          return
         }
       }
       if (panelOpen || closing) return
