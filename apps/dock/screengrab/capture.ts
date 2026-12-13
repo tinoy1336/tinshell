@@ -321,7 +321,12 @@ export async function resolveGeometry(mode: CaptureMode): Promise<string | null>
  *  Marks the capture active first (hides the dock when the "Show dock" toggle
  *  is off) and gives the hide commit a couple of frames before grim grabs —
  *  the compositor must present the hidden dock before the capture, or the
- *  first frame still shows it. */
+ *  first frame still shows it.
+ *
+ *  The pointer is in the frame only when `screengrab.cursor` asks for it (`-c`).
+ *  A screencopy leaves the hardware cursor out otherwise; SOFTWARE cursors are
+ *  drawn into the scene and would land in every still, which is why the session
+ *  keeps the hardware cursor plane on. */
 export function takeStill(geo: string | null, file: string, onDone?: (ok: boolean) => void): void {
   const sg = config.screengrab
   ensureDir(expandTilde(sg.dir))

@@ -189,6 +189,14 @@ that go nowhere, because the Annotate and Preview actions are in-process handler
 That is why the Print key routes into the live instance hosting the screengrab
 applet rather than cold-starting a bundle.
 
+A still captures without the pointer unless `screengrab.cursor` asks for it. A
+screencopy leaves the hardware cursor out on its own; software cursors are drawn
+into the scene and land in every still, which is why the session keeps the
+hardware cursor plane on (`cursor:no_hardware_cursors = false`). With software
+cursors a region selection bakes the selection reticle in at the corner the drag
+ended on, and neither grim's `-c` nor the compositor's `cursor:invisible` can take
+it back out.
+
 ## Gotchas
 
 - The band takes keymode NONE except while a panel is open, and a layer surface
