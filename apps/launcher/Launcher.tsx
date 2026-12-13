@@ -903,9 +903,18 @@ export default function Launcher() {
    * propagates its child's full natural height (and minimum) and ignores the
    * property, so the window — which GTK sizes from its content — took the height
    * of every row at once.
+   *
+   * An EMPTY list takes `NEVER` too. A scrolled window hands its vertical
+   * scrollbar's minimum to its own minimum height, and the shared scrollbar is
+   * 2px thick, so an `AUTOMATIC` scroller with nothing to scroll added 2px under
+   * the entry row: the card's bottom padding read 8 where the top reads 6.
    */
   function applyViewport(): void {
     rowPitchPx = measureRowPitch()
+    matchesScroll?.set_policy(
+      Gtk.PolicyType.NEVER,
+      results.peek().length ? Gtk.PolicyType.AUTOMATIC : Gtk.PolicyType.NEVER,
+    )
     matchesScroll?.set_max_content_height(viewportHeightPx())
   }
 
