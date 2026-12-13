@@ -521,16 +521,19 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
   // input region (discs + stadiums) is the delivery boundary, so events only
   // arrive inside drawn geometry — the same per-applet boundary semantics an
   // applet had as its own window.
-  // Last pointer position seen in an in-bounds event (surface coords). Slot
-  // animations move applet bands UNDER a stationary pointer: the compositor
-  // re-evaluates and may deliver an enter for a band that then slides away —
-  // with no further commits there is no leave, so the routed hover target
-  // goes stale. settle() re-evaluates against this position.
+  // Last position of the REAL pointer seen in an in-bounds event (surface
+  // coords). Slot animations move applet bands UNDER a stationary pointer: the
+  // compositor re-evaluates and may deliver an enter for a band that then
+  // slides away — with no further commits there is no leave, so the routed
+  // hover target goes stale. settle() re-evaluates against this position, and
+  // so does the "is the cursor still on this applet" test the close path asks.
+  //
+  // A FINGER is not this position and never writes it: its emulated pointer
+  // jumps to the touch point and nothing ever reports it leaving, so a tap
+  // would otherwise either fake a resting cursor (keeping a finger-opened panel
+  // open forever) or erase a real one (closing a panel under a cursor that
+  // never moved). A touch sample is therefore dropped, not stored beside it.
   let lastPointer: { x: number; y: number } | null = null
-  // Did that position come from the SCREEN? A finger's emulated pointer jumps
-  // to the touch point, and nothing will ever report it leaving: it is not a
-  // hovering cursor, so it never counts as "the pointer is here".
-  let lastPointerFromTouch = false
   // GDK REPLAYS enter events with cached in-bounds coordinates after our own
   // geometry commits (band resize / margin move / panel attach) — a
   // cached-coords enter routed as a real hover RE-OPENS a panel under a
@@ -665,7 +668,6 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     cancelEnterOpen()
     pendingOpen = null
     lastPointer = null
-    lastPointerFromTouch = false
     if (hoverTarget) {
       for (const cb of hoverTarget.onLeave) cb()
       for (const cb of hoverTarget.onHoverLeave) cb()
@@ -711,8 +713,7 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     const allowOpen = hoverOpenAllowed(x, y, fromTouch, lastPointer)
     hoverTarget = hit(x, y)
     applyGrowSize() // hover grows the surface to full pill height immediately
-    lastPointer = { x, y }
-    lastPointerFromTouch = fromTouch
+    if (!fromTouch) lastPointer = { x, y }
     // A suppressed enter (after a geometry commit, the pointer arriving from
     // the gap/off-dock with no in-bounds motion behind it) must NOT be
     // orphaned to onMotion forever — park it as pending so the next real
@@ -745,8 +746,7 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     // touch's own motion does not count, or its jump to the finger would re-arm
     // the hover the tap is supposed to suppress.
     const prev = lastPointer
-    lastPointer = { x, y }
-    lastPointerFromTouch = fromTouch
+    if (!fromTouch) lastPointer = { x, y }
     lastInBoundsMotionAt = GLib.get_monotonic_time() / 1000
     const t = hit(x, y)
     if (t !== hoverTarget) {
@@ -777,8 +777,11 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     }
   }
 
-  function routeLeave(): void {
-    if (DBG) print(`[surface] leave ${hoverTarget?.name ?? "null"}`)
+  /** A crossing ended. `fromTouch` marks the one GDK emulates when a finger
+   *  lifts: the cursor never moved, so the position it left behind stands. */
+  function routeLeave(fromTouch: boolean): void {
+    if (DBG) print(`[surface] leave ${hoverTarget?.name ?? "null"}${fromTouch ? " (screen)" : ""}`)
+    if (fromTouch) return
     forceLeave()
   }
 
@@ -794,8 +797,9 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
       forceLeave()
       return
     }
-    lastPointer = { x, y }
-    lastPointerFromTouch = fromTouch
+    // A release is still a position sample, and only a real pointer's release
+    // describes where the cursor is: a finger's lift moves no cursor.
+    if (!fromTouch) lastPointer = { x, y }
     const t = hit(x, y)
     if (t === hoverTarget) {
       if (t) for (const cb of t.onMotion) cb(x, y)
@@ -816,9 +820,10 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
 
   /** The live "cursor is over this applet" test. Geometry, not event history:
    *  the panel's close path asks this instead of trusting a latch that a
-   *  swallowed leave can strand. */
+   *  swallowed leave can strand. A finger never moves the cursor, so a screen
+   *  touch neither answers this nor erases an answer a real cursor gave. */
   function pointerOver(name: string): boolean {
-    if (!lastPointer || lastPointerFromTouch) return false
+    if (!lastPointer) return false
     return hit(lastPointer.x, lastPointer.y)?.name === name
   }
 
@@ -843,6 +848,9 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     leave: routeLeave,
     press: routePress,
     release: routeRelease,
+    forgetPointer: () => {
+      lastPointer = null
+    },
   })
 
   // ── The surface's widget tree ──
@@ -1148,7 +1156,7 @@ export function createAppletSurface(opts: AppletSurfaceOptions): AppletSurface {
     route(evt, x, y) {
       if (evt === "enter") routeEnter(x, y)
       else if (evt === "motion") routeMotion(x, y)
-      else if (evt === "leave") routeLeave()
+      else if (evt === "leave") routeLeave(false)
       else if (evt === "press") routePress(x, y, false)
       else routeRelease(x, y, false)
     },

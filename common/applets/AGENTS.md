@@ -86,7 +86,17 @@ keeps the pointer focus on the surface, so a press inside with the release outsi
 can deliver no leave at all — and a latched "cursor inside" then keeps the panel
 open with nothing left to close it. `release` is therefore a first-class routed
 event: it re-runs the crossing at the release point and replays a leave from that
-geometry. It never opens a panel.
+geometry. It never opens a panel. That sample carries whether it came from the
+screen, because the close path tests it: a finger's lift is `TOUCH_END`, so a
+touch predicate that stopped at `TOUCH_UPDATE` filed the finger as a resting
+cursor and the auto-close timer could never close anything.
+
+The router drops a screen sample rather than storing it beside the cursor's.
+`pointerOver` answers from the cursor alone, so a real cursor parked on the
+applet holds a touch-opened panel open while a finger alone never does. Two rules
+make that hold when a finger drags (the drag arrives as emulated pointer events,
+classified by the device) and when the finger lifts (GDK emulates a leave, which
+the router ignores for the same reason).
 
 A panel a screen touch opened, and any panel with tablet mode on, is closed by the
 host's `startPanelAutoClose({ tablet, tabletCloseMs, touchCloseMs })`, which

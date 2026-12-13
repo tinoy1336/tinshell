@@ -32,7 +32,6 @@ import { Gtk } from "ags/gtk4"
 export interface AppletSurfacePointer {
   enter: (x: number, y: number, fromTouch: boolean) => void
   motion: (x: number, y: number, fromTouch: boolean) => void
-  leave: () => void
   /** A press inside the host's bounds — the touch tap-to-open path. `fromTouch`
    *  is true when the press came from the SCREEN rather than a pointer: a
    *  touchscreen tap never moves the cursor, so nothing will ever report the
@@ -44,6 +43,15 @@ export interface AppletSurfacePointer {
    *  router re-runs the crossing on it (a press inside + release outside must
    *  still produce the leave a panel closes on). */
   release: (x: number, y: number, fromTouch: boolean) => void
+  /** The pointer left the host's bounds. `fromTouch` marks the crossing a finger
+   *  produces: GDK emulates one from the screen's logical device when the touch
+   *  ends, and the cursor never moved, so it must not clear the cursor's
+   *  position. */
+  leave: (fromTouch: boolean) => void
+  /** Drop the recorded cursor position without ending a crossing. A screen
+   *  device's emulated pointer was recorded as the cursor's until that device
+   *  was known to be the screen's. */
+  forgetPointer: () => void
 }
 
 /** Wire a substrate's pointer source: one row-level EventControllerMotion plus
@@ -53,32 +61,50 @@ export interface AppletSurfacePointer {
  *  why the wiring is shared here and only the target differs. */
 export function connectSurfacePointer(target: Gtk.Widget, sink: AppletSurfacePointer): void {
   const motion = new Gtk.EventControllerMotion()
-  // A screen touch is delivered as a pointer on GTK's own "Wayland Touch
-  // Logical Pointer", so the DEVICE cannot tell it from a mouse. The EVENT can:
-  // GDK_TOUCH_BEGIN / GDK_TOUCH_UPDATE are the screen, GDK_BUTTON_PRESS /
-  // GDK_MOTION_NOTIFY are the pointer.
+  // ── Telling a finger from a cursor ──
+  // A screen touch reaches GTK through two doors. The touch itself is
+  // GDK_TOUCH_BEGIN / _UPDATE / _END / _CANCEL. Everything else a finger does
+  // arrives EMULATED: GDK builds a crossing and GDK_MOTION_NOTIFY from the
+  // seat's own logical touch device, which is exactly what an
+  // EventControllerMotion listens for, so the event type alone files a finger's
+  // drag as a mouse's and its point then counts as a parked cursor.
+  //
+  // The DEVICE is the reliable half: those emulated events are built from the
+  // same logical device the touch events carry, so a device that produced a
+  // touch event is the screen's for the rest of the process, whatever type its
+  // later events arrive as. A real touchscreen device is known by its source.
+  const screenDevices: Gdk.Device[] = []
+  const learn = (device: Gdk.Device | null): void => {
+    if (!device || screenDevices.includes(device)) return
+    screenDevices.push(device)
+    // Samples this device already delivered were filed as the cursor's. They are
+    // its emulated pointer, so the point it left behind is not where the cursor
+    // rests — retract it rather than leave a finger's position answering for one.
+    sink.forgetPointer()
+  }
   const isTouch = (c: any): boolean => {
+    const device: Gdk.Device | null = c?.get_current_event_device?.() ?? null
     const type = c?.get_current_event?.()?.get_event_type?.()
-    return type === Gdk.EventType.TOUCH_BEGIN || type === Gdk.EventType.TOUCH_UPDATE
+    const touchEvent =
+      type === Gdk.EventType.TOUCH_BEGIN ||
+      type === Gdk.EventType.TOUCH_UPDATE ||
+      type === Gdk.EventType.TOUCH_END ||
+      type === Gdk.EventType.TOUCH_CANCEL
+    if (touchEvent || device?.get_source?.() === Gdk.InputSource.TOUCHSCREEN) {
+      learn(device)
+      return true
+    }
+    if (device && screenDevices.includes(device)) return true
+    return false
   }
   motion.connect("enter", (c: any, x: number, y: number) => sink.enter(x, y, isTouch(c)))
   motion.connect("motion", (c: any, x: number, y: number) => sink.motion(x, y, isTouch(c)))
-  motion.connect("leave", () => sink.leave())
+  motion.connect("leave", (c: any) => sink.leave(isTouch(c)))
   target.add_controller(motion)
 
   const click = new Gtk.GestureClick()
   click.connect("pressed", (c: any, _n: number, x: number, y: number) => {
-    // A screen touch reaches GTK as a button press on its own logical pointer
-    // device (named "Wayland Touch Logical Pointer", source GDK_SOURCE_CURSOR),
-    // so the DEVICE cannot tell it apart from a mouse. The EVENT can: a touch is
-    // GDK_TOUCH_BEGIN, a pointer is GDK_BUTTON_PRESS. Both checks are kept — a
-    // substrate may hand us a real touch device instead.
-    const device = c.get_current_event_device?.()
-    const source = device?.get_source?.()
-    const eventType = c.get_current_event?.()?.get_event_type?.()
-    const fromTouch =
-      eventType === Gdk.EventType.TOUCH_BEGIN || source === Gdk.InputSource.TOUCHSCREEN
-    sink.press(x, y, fromTouch)
+    sink.press(x, y, isTouch(c))
   })
   click.connect("released", (c: any, _n: number, x: number, y: number) => {
     // The release position is the last sample a gesture gives us: motion stops

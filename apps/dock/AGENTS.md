@@ -122,8 +122,26 @@ authoritative: a monitor event that arrives during its own write is ignored.
 
 ## Touch
 
-A finger is not a hovering cursor, and the emulated pointer GTK produces for a
-touch cannot be told from a mouse by device — only by event type.
+A finger is not a hovering cursor. GTK delivers a touch through two doors: the
+touch itself as `TOUCH_BEGIN`/`_UPDATE`/`_END`/`_CANCEL`, and everything else as
+EMULATED pointer events. `EventControllerMotion` only ever emits for
+`GDK_MOTION_NOTIFY` and crossings, so a finger's enter and drag reach the router
+as a mouse's would, indistinguishable by event type.
+
+Detection therefore lives in one place, the shared pointer wiring in
+`common/applets/surface/host.ts`, and it keys on the DEVICE: the emulated events
+are built from the same logical device the touch events carry, so a device that
+produced a touch event is the screen's for the rest of the process, whatever type
+its later events arrive as, and a real touchscreen device is known by its source.
+Three consequences the router depends on:
+
+- Learning a device retracts the position samples it already delivered, because
+  they were filed as the cursor's and they are its emulated pointer.
+- A touch sample never writes the cursor's position, so a finger alone cannot
+  hold a touch-opened panel open.
+- A leave carrying `fromTouch` is ignored: GDK emulates one when the finger lifts,
+  the cursor never moved, and treating it as a departure cleared a real cursor's
+  position — which closed panels under a cursor the user had parked on them.
 
 - A tap is the only thing that opens a panel from a finger. Every hover-driven
   open path goes through one gate: no open unless a real pointer moved onto the
