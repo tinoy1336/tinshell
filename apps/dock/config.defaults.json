@@ -511,7 +511,7 @@
     "menu": {
       "width": 320,
       "maxWidth": 560,
-      "cornerRadius": 18,
+      "cornerRadius": 14,
       "rowHeight": 40,
       "fontSize": 13,
       "emojiSize": 15,

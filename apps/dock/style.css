@@ -134,7 +134,7 @@ window.dock-pill .dock-overlay-pill-overlay {
    Height is driven per-frame by set_size_request during open/close animation
    (36 → 140), same reasoning as .dock-overlay-pill-overlay above. */
 window.dock-pill .dock-overlay-pill {
-  border-radius: 18px;
+  border-radius: var(--tinshell-panel-radius);
   background: transparent;
   /* min-width/min-height: injected from config.layout.iconSize (mount.ts). */
   padding: 0;

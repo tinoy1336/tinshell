@@ -9,7 +9,7 @@
  * (rebuilt on replace), so nothing here needs to react to field changes.
  *
  * Material (config appearance.* via the dynamic CSS block): frosted
- * rgba(10,12,17,0.5) card (0.62 critical), radius 18, JetBrainsMono Nerd
+ * rgba(10,12,17,0.5) card (0.62 critical), radius 14, JetBrainsMono Nerd
  * Font (suite default), 200×100 body image radius 12, action buttons radius 12,
  * circular 22px close button. The 48px square slot exists ONLY in the centre
  * variant AND only for SENDER ARTWORK (`noti.image`): popup cards have no slot,

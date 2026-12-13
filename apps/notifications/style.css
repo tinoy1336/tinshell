@@ -121,7 +121,7 @@ window.notifications-centre .centre {
 window.notifications-centre .widget {
   margin: 4px 8px;
   padding: 8px;
-  border-radius: 18px;
+  border-radius: var(--tinshell-panel-radius);
   background: transparent;
 }
 

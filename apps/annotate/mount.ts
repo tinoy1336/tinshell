@@ -44,7 +44,7 @@ window.annotate .annotate-popover { background: transparent; border: none; box-s
 window.annotate .annotate-popover > contents {
   background: ${card};
   border: 1px solid var(--tinshell-hairline);
-  border-radius: 10px;
+  border-radius: var(--tinshell-panel-radius);
   padding: 6px;
 }
 window.annotate .annotate-popover > arrow { background: ${card}; border: none; }

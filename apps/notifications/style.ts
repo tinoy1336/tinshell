@@ -29,7 +29,7 @@ export function buildDynamicCss(): string {
   const alpha = get<number>("appearance.cardAlpha", 0.5)
   const alphaCritical = get<number>("appearance.cardAlphaCritical", 0.62)
   const criticalRgb = rgb.map((v) => Math.round(v * CRITICAL_DARKEN)).join(", ")
-  const radius = get<number>("appearance.radius", 18)
+  const radius = get<number>("appearance.radius", 14)
   const ink = get<string>("appearance.ink", INK)
   const muted = get<string>("appearance.muted", INK_MUTED)
   const accent = get<string>("appearance.accent", ACCENT)
