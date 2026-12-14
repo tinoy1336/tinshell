@@ -154,14 +154,19 @@ jobs:
           # The commits this run answers for. A branch's first push has no
           # `before`, so it answers for its head commit alone; a pull request
           # answers for everything between its base and its head. A push that
-          # rewrote history (an amend, a rebase) reports a `before` that no
-          # longer exists in the branch the runner checked out, and that answers
-          # for the head commit alone too.
+          # rewrote history (an amend, a rebase, a reset) reports a `before`
+          # that no longer exists in the branch the runner checked out, and that
+          # answers for the head commit alone too. That last case needs an
+          # explicit count: a bare `$AFTER` names every ancestor of it, so as a
+          # range it re-checks the whole history and fails a push for messages
+          # it never touched.
+          count=()
           if [ "$EVENT" = "pull_request" ]; then
             range="$PR_BASE..$AFTER"
           elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ] ||
                ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$AFTER"
+            count=(-1)
           else
             range="$BEFORE..$AFTER"
           fi
@@ -174,7 +179,7 @@ jobs:
           }
 
           # A range that does not resolve must not read as a clean run.
-          commits=$(git log --no-merges --format=%H "$range") || {
+          commits=$(git log "${count[@]}" --no-merges --format=%H "$range") || {
             printf 'the commit range %s does not resolve\n' "$range" >&2
             exit 1
           }
@@ -182,6 +187,7 @@ jobs:
           while IFS= read -r sha; do
             [ -n "$sha" ] || continue
             checked=$((checked + 1))
+            commit_status=$status
             message=$(git log -1 --format=%B "$sha")
             subject=$(git log -1 --format=%s "$sha")
             body=$(git log -1 --format=%b "$sha")
@@ -218,7 +224,8 @@ jobs:
               fail "$sha" "message names a home path"
             fi
 
-            printf 'ok   %s  %s\n' "${sha:0:8}" "$subject"
+            [ "$status" -eq "$commit_status" ] &&
+              printf 'ok   %s  %s\n' "${sha:0:8}" "$subject"
           done <<< "$commits"
 
           printf '%s commit(s) checked\n' "$checked"
