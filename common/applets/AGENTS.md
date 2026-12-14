@@ -103,9 +103,15 @@ host's `startPanelAutoClose({ tablet, tabletCloseMs, touchCloseMs })`, which
 simulates a cursor-leave after `timing.tabletCloseMs` or `timing.touchCloseMs`.
 Without it a touch-opened panel has no cursor to leave it.
 
-A finger has no hover, so a tap on a retracting panel is the touch answer to the
-pointer's mid-close re-enter: it revives the panel in place (`reopen(true)`) and
-carries the touch origin with it, rather than falling through the "already
+The span follows the finger, not the open: every touch restarts it
+(`noteTouchInteraction`), and a touch panel restarts it instead of closing when
+an option inside it is picked — both through the panel's own close request (the
+core's `panelClose`, which the applet's `onSelect` receives) and at the drag
+release that commits the selection, where the leave-grace test would otherwise
+read "the pointer is outside" because a finger's lift moves no cursor. The
+handle's `close` (a host-side close such as a menu dismissal) still closes at
+once. The same absence of hover is why a finger landing on a retracting panel
+revives it in place (`reopen(true)`) rather than falling through the "already
 closing" guard — an ignored tap left a half-closed panel that still answered
 presses as though it were open.
 

@@ -20,6 +20,7 @@ import GLib from "gi://GLib"
 import { type FrameRunner, runFrames } from "@common/anim/run-frames"
 import type { AppletWindow } from "@common/applets/applet-window"
 import type { AppletConfig } from "@common/applets/config"
+import { noteTouchInteraction } from "@common/applets/panel-auto-close"
 import { attachPanelEscape, releasePanelEscape } from "@common/applets/panel-framework"
 import {
   registerLeaveEval,
@@ -172,6 +173,13 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   function setDragActive(active: boolean): void {
     blockClose = active
     if (active) return
+    // A finger's drag release moves no cursor, so the leave-grace test below
+    // reads "the pointer is outside" and closes the panel the instant an option
+    // is picked. The touch span is a touch panel's close path: restart it.
+    if (panelFromTouch) {
+      noteTouchInteraction()
+      return
+    }
     // The drag that just ended held the pointer: the boundary crossing that
     // would have closed the panel was delivered while the guard above was up
     // and is not sent twice. Re-evaluate now that the guard is down — the
@@ -254,7 +262,7 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     if (aw.row?.isMoveMode?.()) return
     panelOpen = true
     panelFromTouch = openFromTouch
-    panel = opts.buildPanel({ setDragActive, close: doClose })
+    panel = opts.buildPanel({ setDragActive, close: panelClose })
     // Bridge the panel's growth animation to its visible height (the window-
     // size driver in render() consumes this; kept for API compatibility).
     panel.handle.onGrowth = (growth: number) => {
@@ -302,6 +310,16 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
     // animateIn picks up state.pillGrowth and reverses from there.
     panel.handle.animateIn?.()
     registerOpen(hubClose, panelFromTouch ? "touch" : "pointer")
+  }
+
+  /** The panel's close request (an option selected inside it). A pointer-opened
+   *  panel closes as it always has — the cursor leaving is its close path
+   *  anyway. A touch panel restarts its close span instead: a finger cannot
+   *  hover, so closing on select slams the panel shut the instant an option is
+   *  picked, with no way back except a tap. */
+  function panelClose(): void {
+    if (panelFromTouch && noteTouchInteraction()) return
+    doClose()
   }
 
   /** The PanelHub's close callback: closes the panel UNLESS it is menu-pinned. */
@@ -428,12 +446,17 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
         if (panelOpen) {
           panelFromTouch = true
           registerOpen(hubClose, "touch")
+          // Every touch restarts the span: the deadline follows the last thing
+          // the finger did, not the moment the panel opened.
+          noteTouchInteraction()
+          return
         }
         // A finger landing on the retracting panel revives it in place. There
         // is no hover to do it, so swallowing the tap left a half-closed panel
         // that still answered presses as if it were open.
-        else if (closing) {
+        if (closing) {
           reopen(true)
+          noteTouchInteraction()
           return
         }
       }

@@ -34,6 +34,11 @@
  * The timer RE-ARMS on expiry while a guard keeps the panel open (the tablet
  * domain reports edges, not ticks, so the repeat has to live here), and closes
  * or tablet-off cancels it.
+ *
+ * A finger interacting with the panel restarts the span through
+ * `noteTouchInteraction`, because a deadline that counts from the open would
+ * close a panel the user is still working through — a selected option included,
+ * since nothing else can reopen it once a finger is the only input.
  */
 import GLib from "gi://GLib"
 import type { AppletBackend } from "./backend"
@@ -103,6 +108,20 @@ function evaluate(): void {
   if (timerId !== null && timerDelay === delay) return
   clearTimer()
   arm(delay)
+}
+
+/** Restart the close span from now: a finger just interacted with the panel,
+ *  so the deadline counts from this touch rather than from the open (or the
+ *  option selected a moment ago). Returns true when a span applies and was
+ *  re-armed — false when the open panel has no timed close path of its own, in
+ *  which case the caller keeps its normal behaviour. */
+export function noteTouchInteraction(): boolean {
+  if (!panelOpen) return false
+  const delay = autoCloseDelay(origin, tabletOn, { tabletMs, touchMs })
+  if (delay === null) return false
+  clearTimer()
+  arm(delay)
+  return true
 }
 
 /** Wire the policy for one host (idempotent). */
