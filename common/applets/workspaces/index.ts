@@ -102,25 +102,33 @@ export default function mount({ port, hooks, config, backend }: AppletContext): 
     getState: () => false,
     getValue: () => valueFromWs(Math.max(1, active)),
     setupSubscriptions: ({ redraw, sync }) => {
+      const applyActive = (id: number): void => {
+        if (id === active) return
+        active = id
+        sync()
+        redraw()
+      }
       // Poll hyprctl for the active workspace; on change, sync() (eases the
       // closed icon's value + snaps an open panel) then redraw() (the number).
       const refresh = (): void => {
         if (port.isHiddenState()) return
-        backend.workspaces.fetchWorkspaceState((s) => {
-          if (s.active === active) return
-          active = s.active
-          sync()
-          redraw()
-        })
+        backend.workspaces.fetchWorkspaceState((s) => applyActive(s.active))
       }
       refreshPoll = refresh
       onCleanup(() => {
         refreshPoll = null
         stopPoll()
       })
-      // PRIMARY: socket2 events (instant, no hyprctl churn while idle).
-      // fetchWorkspaceState dedups (s.active === active early-return).
-      onCleanup(backend.workspaces.onWorkspaceEvents(() => refresh()))
+      // PRIMARY: socket2 events. The event line already names the workspace
+      // on a switch, so the icon updates with no hyprctl spawn; only a line
+      // carrying no numeric id falls back to the fetch.
+      onCleanup(
+        backend.workspaces.onWorkspaceEvents((id) => {
+          if (port.isHiddenState()) return
+          if (id !== null) applyActive(id)
+          else refresh()
+        }),
+      )
       // Safety net: config.timing.workspacePoll (now 30s) catches missed
       // events (socket2 hiccups, reconnect windows).
       startPoll()

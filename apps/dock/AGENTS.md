@@ -106,7 +106,9 @@ Every applet reads an event source where one exists, plus a low-frequency safety
 poll, because signal delivery across suspend and resume is not something to trust:
 MPRIS, BlueZ and NetworkManager signals for media, bluetooth and wifi, the
 Hyprland socket2 stream for workspaces, kernel uevents for battery status, the
-charge threshold and brightness.
+charge threshold and brightness. The workspace event line itself names the
+workspace id, so a switch updates the applet without spawning `hyprctl`; the
+fetch stays for a line carrying no numeric id and for the safety poll.
 
 Polling stays for what has no event source: cpu, ram, temperature, auto-profile,
 TLP drift and uptime. Battery values must never migrate to UPower:

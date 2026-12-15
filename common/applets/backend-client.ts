@@ -1062,13 +1062,13 @@ export function createAppletBackendClient(
         })
       },
       jumpToWorkspace: actionMember("workspaces", "jumpToWorkspace"),
-      onWorkspaceEvents: (fn: () => void) =>
+      onWorkspaceEvents: (fn: (id: number | null) => void) =>
         changeSignal(
           "workspaces fetchWorkspaceState",
           WORKSPACE_POLL_MS,
           () => invoke("workspaces", "fetchWorkspaceState", []),
           (v) => eventOf(v)[0] as Workspaces.WorkspaceState,
-          () => fn(),
+          (s) => fn(typeof s?.active === "number" && s.active > 0 ? s.active : null),
         ),
     },
   }

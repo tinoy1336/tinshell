@@ -51,12 +51,32 @@ export function jumpToWorkspace(id: number): void {
 const RECONNECT_MS = 5000
 const RECONNECT_MAX_MS = 30000
 
+/** The numeric workspace id a socket2 line itself names, or null when it
+ *  carries none (`workspace>>name`, `configreload>>`). Parsing the line frees
+ *  the consumer from spawning `hyprctl` on every workspace switch. */
+function eventWorkspaceId(line: string): number | null {
+  if (line.startsWith("workspace>>")) return parseWorkspaceId(line.slice("workspace>>".length))
+  if (line.startsWith("focusedmon>>")) {
+    const payload = line.slice("focusedmon>>".length)
+    const comma = payload.lastIndexOf(",")
+    return comma < 0 ? null : parseWorkspaceId(payload.slice(comma + 1))
+  }
+  return null
+}
+
+function parseWorkspaceId(raw: string): number | null {
+  if (!/^-?\d+$/.test(raw)) return null
+  const id = Number(raw)
+  return Number.isFinite(id) && id > 0 ? id : null
+}
+
 /** Subscribe to Hyprland socket2 workspace-relevant events
- *  (`workspace>>`, `focusedmon>>`). fn fires on every matching line; the
- *  consumer dedups by comparing the fetched active id. Returns an
- *  unsubscribe fn (gnim onCleanup-compatible). Reconnects with backoff
- *  while the stream is down (Hyprland restart), capped at 30s. */
-export function onWorkspaceEvents(fn: () => void): () => void {
+ *  (`workspace>>`, `focusedmon>>`, `configreload>>`). fn fires on every matching
+ *  line with the workspace id the line names, or null when the line names none
+ *  and the consumer has to fetch the active one. Returns an unsubscribe fn
+ *  (gnim onCleanup-compatible). Reconnects with backoff while the stream is
+ *  down (Hyprland restart), capped at 30s. */
+export function onWorkspaceEvents(fn: (id: number | null) => void): () => void {
   let closed = false
   let conn: Gio.SocketConnection | null = null
   let lineStream: Gio.DataInputStream | null = null
@@ -109,7 +129,7 @@ export function onWorkspaceEvents(fn: () => void): () => void {
         line.startsWith("configreload>>")
       ) {
         try {
-          fn()
+          fn(eventWorkspaceId(line))
         } catch (e) {
           print(`[workspaces] event callback threw: ${e}`)
         }
