@@ -1,0 +1,11 @@
+[package]
+name = "tinshell-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tinshell-paths = { path = "../tinshell-paths" }
+
+[lints]
+workspace = true
