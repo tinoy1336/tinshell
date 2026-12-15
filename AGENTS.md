@@ -10,9 +10,9 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 discovery is complete. Milestone 1 has the Rust workspace and the
-frozen shared interface crates in `crates/`. The deterministic pixel
-comparison harness and the first vertical slice are still in progress.
+Milestone 0 discovery is complete. Milestone 1 has the Rust workspace, the
+frozen shared interface crates and the vertical slice in `crates/`. The
+deterministic pixel comparison harness is in progress.
 
 ## Architecture
 
@@ -165,13 +165,54 @@ abstractions, and service clients.
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
 | `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, Hyprland command and event socket protocols, and systemd user unit command builders. |
+| `tinshell-slice` | Milestone 1 vertical slice: dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and the isolated Wayland host entry. |
+
+### Vertical slice
+
+`crates/tinshell-slice` proves the shared crates on one path: a dock pill layer
+surface with the clock applet, the dock menu layer surface and a floating card
+window.
+
+Deterministic PNG renders use the fixed clock reading 12:00:00, the shipped
+dock defaults and scale 2:
+
+```bash
+cargo run --offline -p tinshell-slice -- render --out /tmp/tinshell-slice-renders
+```
+
+Output files and pixel sizes:
+
+- `dock-clock-digital-stacked.png`, `dock-clock-digital-one-line.png`,
+  `dock-clock-analogue-stacked.png`, `dock-clock-clean-stacked.png`,
+  `dock-clock-transient-volume.png`, `dock-clock-hover.png` and
+  `dock-clock-active.png`, 228x280 (114x140 logical at scale 2).
+- `dock-menu-wifi-open.png` and `dock-menu-wifi-row-hover.png`, 760x840
+  (380x420 logical at scale 2).
+- `files-card-default.png`, 640x330 (320x165 logical at scale 2).
+
+`--config PATH` reads a dock config document; omitted keys keep the shipped
+defaults. `--surface all|dock|menu|card` filters the output set. `--scale N`
+changes the pixel scale while geometry stays in logical pixels.
+
+The development entry uses isolated directories and the names
+`tinshell-v2-dev-slice-dock-pill`, `tinshell-v2-dev-slice-dock-menu` and
+`io.Astal.files.v2dev.slice`:
+
+```bash
+cargo run --offline -p tinshell-slice -- run --isolated-dir /tmp/tinshell-slice-dev
+```
+
+The host entry connects to `WAYLAND_DISPLAY`, binds layer-shell and xdg-shell
+and uploads Cairo buffers through `wl_shm`. Production names require
+`run --production --allow-production` and `TINSHELL_SLICE_PRODUCTION=1`; never
+use that gate while tinshell v1 is live.
 
 Build and test commands:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all -- --check
+cargo clippy --offline --all-targets -- -D warnings
+cargo test --offline
 ```
 
 Preserve these contracts from the old system:
@@ -264,4 +305,5 @@ exact process id.
 Workspace tests cover path resolution in development and production modes,
 config merge and validation rules, state stores, IPC framing and route exit
 codes, theme token and palette checks, drawing geometry, window descriptors,
-PAM code mapping and Hyprland event parsing.
+PAM code mapping, Hyprland event parsing, and slice geometry, token pixel
+values and byte-identical PNG renders.

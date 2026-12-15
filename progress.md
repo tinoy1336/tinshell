@@ -95,14 +95,32 @@
   client traits, PAM through system libpam, Hyprland sockets and systemd unit
   command builders.
 - Added workspace unit tests for every shared crate and verified `cargo fmt
-  --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
+  --all -- --check`, `cargo clippy --offline --all-targets -- -D warnings` and
+  `cargo test --offline`.
 - Updated `AGENTS.md` with the crate layout, frozen interfaces and commands.
+- Added the milestone 1 vertical slice in `crates/tinshell-slice`: dock pill
+  with volume, workspaces and the clock applet (analogue, digital stacked,
+  digital one-line, clean, readout text and hover/active caret states), dock
+  menu panel and rows, floating card shell with header controls, status line
+  and action bar, and Cairo/Pango drawing on the shared tokens and primitives.
+- Added deterministic render-to-PNG output for ten fixed scenarios at scale 2
+  with fixed clock reading 12:00:00 and configurable dock config input.
+- Added the isolated development entry (`tinshell-v2-dev-slice-*` layer
+  namespaces and `io.Astal.files.v2dev.slice` app id); production names stay
+  behind `--production --allow-production` and
+  `TINSHELL_SLICE_PRODUCTION=1`.
+- Added a real Wayland host path using `wayland-client`, layer-shell and
+  xdg-shell with `wl_shm` buffers; the path compiles and is not started while
+  tinshell v1 is live.
+- Extended the foundation crates only where the slice needed it: a round-cap
+  line primitive in `tinshell-draw` and layer-shell anchor conversion in
+  `tinshell-window`.
+- Added 40 slice tests covering geometry, colour tokens, clock states and
+  byte-identical PNG output; the full workspace suite passes.
 
 ### In flight
 
 - Deterministic pixel comparison harness and reference capture.
-- First vertical slice proving the dock pill, one applet, a menu and a floating
-  card window.
 
 ### Blocked
 
@@ -130,6 +148,6 @@
 
 ## Next milestone
 
-Finish milestone 1: the deterministic pixel comparison harness, the production
-`GSK_RENDERER=gl` baseline comparison, and the vertical slice with the dock
-pill, one applet, a menu and a floating card window.
+Finish milestone 1: the deterministic pixel comparison harness and the
+production `GSK_RENDERER=gl` baseline comparison. The vertical slice renders
+are ready for the harness to compare.
