@@ -1,0 +1,49 @@
+{
+  "generated": true,
+  "entries": [
+    {
+      "id": "normal",
+      "app_name": "Harness",
+      "app_icon": "utilities-terminal",
+      "summary": "Build finished",
+      "body": "The fixture build completed with zero errors.",
+      "urgency": "normal",
+      "desktop_entry": "harness-fixture.desktop",
+      "category": "device",
+      "actions": [
+        { "id": "default", "label": "Open" },
+        { "id": "dismiss", "label": "Dismiss" }
+      ],
+      "image": null,
+      "timeout_ms": 15000
+    },
+    {
+      "id": "low",
+      "app_name": "Harness",
+      "app_icon": "dialog-information",
+      "summary": "Background update",
+      "body": "A low priority fixture notice.",
+      "urgency": "low",
+      "desktop_entry": null,
+      "category": null,
+      "actions": [],
+      "image": null,
+      "timeout_ms": 8000
+    },
+    {
+      "id": "critical",
+      "app_name": "Harness",
+      "app_icon": "dialog-warning",
+      "summary": "Battery low",
+      "body": "A critical fixture notice that stays until dismissed.",
+      "urgency": "critical",
+      "desktop_entry": null,
+      "category": "device",
+      "actions": [
+        { "id": "default", "label": "Open settings" }
+      ],
+      "image": null,
+      "timeout_ms": 0
+    }
+  ]
+}

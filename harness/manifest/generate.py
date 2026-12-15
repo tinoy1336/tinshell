@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+"""Build harness/manifest/scenarios.json from the scenario matrix tables.
+
+State values are merged over defaults.state at capture time. Every scenario
+names a pinned geometry and expected image path. Captured scenarios carry the
+sha256 and dimensions of the committed PNG; the rest remain scaffold entries
+until a reference capture is recorded for them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_DIR = ROOT / "harness" / "expected" / "v1"
+
+DOCK_POSITIONS = [
+    "bottom-middle",
+    "bottom-left",
+    "bottom-right",
+    "top-middle",
+    "top-left",
+    "top-right",
+    "left-middle",
+    "left-top",
+    "left-bottom",
+    "right-middle",
+    "right-top",
+    "right-bottom",
+]
+
+APPLETS = [
+    "performance",
+    "battery",
+    "media",
+    "volume",
+    "brightness",
+    "screengrab",
+    "wifi",
+    "bluetooth",
+    "workspaces",
+    "keyboard",
+    "lockSession",
+    "power",
+]
+
+CAPTURED = {
+    "dock-pill-default": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "files-card-default": ("files-window", "files", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 320, 165),
+}
+
+scenarios: list[dict] = []
+seen: set[str] = set()
+
+
+def png_info(path: Path) -> tuple[str, str]:
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    width, height = struct.unpack(">II", data[16:24])
+    return digest, f"{width}x{height}"
+
+
+def expected_for(scenario_id: str) -> dict:
+    image = f"harness/expected/v1/{scenario_id}.png"
+    if scenario_id in CAPTURED:
+        path = ROOT / image
+        if not path.exists():
+            raise SystemExit(f"captured expected image missing: {image}")
+        digest, dimensions = png_info(path)
+        return {
+            "image": image,
+            "sha256": digest,
+            "dimensions": dimensions,
+            "status": "captured",
+            "diff_tool": "pixdiff",
+            "required_differing_pixels": 0,
+        }
+    return {
+        "image": image,
+        "sha256": None,
+        "dimensions": None,
+        "status": "scaffold",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0,
+    }
+
+
+def tier_capture(tier: str) -> dict:
+    if tier == "cairo-draw":
+        return {"tool": "cairo-surface", "renderer": "cairo", "reference": "v1-cairo"}
+    if tier == "gtk-broadway-cairo":
+        return {"tool": "gtk-snapshot", "renderer": "cairo", "reference": "v1-offscreen"}
+    if tier == "gtk-wayland-gl":
+        return {"tool": "gtk-snapshot", "renderer": "gl", "reference": "v1-gl"}
+    return {"tool": "grim", "renderer": "compositor-gl", "reference": "v1-gl"}
+
+
+def add(
+    scenario_id: str,
+    title: str,
+    surface: str,
+    app: str,
+    width: int,
+    height: int,
+    *,
+    tier: str = "gtk-wayland-gl",
+    x: int = 0,
+    y: int = 0,
+    values: dict | None = None,
+    content: dict | None = None,
+    hover: str | None = None,
+    focus: str | None = None,
+    cursor: tuple[int, int] | None = None,
+    selection: dict | None = None,
+    scroll: tuple[int, int] | None = None,
+    animation: tuple[int, int] | None = None,
+    notification: str | None = None,
+    clipboard: str | None = None,
+    transition: str | None = None,
+) -> None:
+    if scenario_id in seen:
+        raise SystemExit(f"duplicate scenario id: {scenario_id}")
+    seen.add(scenario_id)
+    state: dict = {"values": values or {}}
+    if content:
+        state["content"] = content
+    if hover is not None:
+        state["hover"] = hover
+    if focus is not None:
+        state["focus"] = focus
+    if cursor is not None:
+        state["cursor"] = {"x": cursor[0], "y": cursor[1], "visible": True}
+    if selection is not None:
+        state["selection"] = selection
+    if scroll is not None:
+        state["scroll"] = {"x": scroll[0], "y": scroll[1]}
+    if animation is not None:
+        state["animation"] = {"frame": animation[0], "phase_ms": animation[1]}
+    if notification is not None or clipboard is not None:
+        state["data"] = {"notification": notification, "clipboard": clipboard}
+    if transition is not None:
+        state["transition"] = transition
+    if scenario_id in CAPTURED:
+        surface, app, tier, _, _, _, geom_w, geom_h = CAPTURED[scenario_id]
+        width, height = geom_w, geom_h
+    scenarios.append(
+        {
+            "id": scenario_id,
+            "title": title,
+            "surface": surface,
+            "app": app,
+            "tier": tier,
+            "capture": tier_capture(tier),
+            "geometry": {"width": width, "height": height, "x": x, "y": y},
+            "state": state,
+            "expected": expected_for(scenario_id),
+        }
+    )
+
+
+def add_animation_series(
+    prefix: str,
+    title: str,
+    surface: str,
+    app: str,
+    width: int,
+    height: int,
+    points: list[tuple[int, int]],
+    *,
+    tier: str = "gtk-wayland-gl",
+    values: dict | None = None,
+    transition: str | None = None,
+) -> None:
+    for frame, phase in points:
+        suffix = f"f{frame}-t{phase}ms"
+        merged = dict(values or {})
+        merged["animation_frame"] = frame
+        merged["animation_phase_ms"] = phase
+        add(
+            f"{prefix}-{suffix}",
+            f"{title} at frame {frame}, {phase} ms",
+            surface,
+            app,
+            width,
+            height,
+            tier=tier,
+            values=merged,
+            animation=(frame, phase),
+            transition=transition or prefix,
+        )
+
+
+# Reference captures recorded now.
+add(
+    "dock-pill-default",
+    "Dock pill strip with volume, brightness and workspace applets",
+    "dock-pill",
+    "dock",
+    114,
+    140,
+    tier="cairo-draw",
+    values={
+        "position": "bottom-middle",
+        "overflowMode": "auto",
+        "applets": ["volume", "brightness", "workspaces"],
+        "volume": 72,
+        "brightness": 60,
+        "workspace": 3,
+    },
+    content={"fixture": "dock-pill-default"},
+)
+add(
+    "files-card-default",
+    "Files card header, status line and action bar",
+    "files-window",
+    "files",
+    320,
+    165,
+    tier="gtk-broadway-cairo",
+    values={"window": "files", "state": "header-and-actionbar"},
+    content={"fixture": "files-card-default"},
+)
+
+# Dock pill across positions, overflow and move mode.
+for position in DOCK_POSITIONS:
+    vertical = position.startswith(("left-", "right-"))
+    width, height = (140, 480) if vertical else (480, 140)
+    add(
+        f"dock-pill-{position}-closed",
+        f"Dock pill closed at {position}",
+        "dock-pill",
+        "dock",
+        width,
+        height,
+        tier="cairo-draw",
+        values={"position": position, "overflowMode": "auto", "applets": APPLETS, "panel": None},
+    )
+    add(
+        f"dock-pill-{position}-hover",
+        f"Dock pill with volume hovered at {position}",
+        "dock-pill",
+        "dock",
+        width,
+        height,
+        tier="cairo-draw",
+        values={"position": position, "overflowMode": "auto", "applets": APPLETS},
+        hover="volume",
+    )
+    add(
+        f"dock-pill-{position}-overflow-revealed",
+        f"Dock pill overflow revealed at {position}",
+        "dock-pill",
+        "dock",
+        width,
+        height,
+        tier="cairo-draw",
+        values={"position": position, "overflowMode": "show", "reveal": "expanded", "applets": APPLETS},
+        animation=(18, 300),
+    )
+
+for mode in ["auto", "show", "hide"]:
+    for phase in [0, 150, 300]:
+        add(
+            f"dock-overflow-{mode}-collapsed-t{phase}ms",
+            f"Dock overflow {mode} collapsed at {phase} ms",
+            "dock-pill",
+            "dock",
+            480,
+            140,
+            tier="cairo-draw",
+            values={"position": "bottom-middle", "overflowMode": mode, "reveal": "collapsed", "applets": APPLETS},
+            animation=(phase // 16, phase),
+        )
+    add(
+        f"dock-overflow-{mode}-expanded",
+        f"Dock overflow {mode} expanded",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "overflowMode": mode, "reveal": "expanded", "applets": APPLETS},
+    )
+
+for state in ["idle", "handle-collapsed", "dragging-t100ms", "dragging-t200ms", "committed-snap", "snapped-resting"]:
+    add(
+        f"dock-move-{state}",
+        f"Dock move mode {state}",
+        "dock-pill",
+        "dock",
+        140,
+        480,
+        tier="cairo-draw",
+        values={"position": "left-middle", "moveMode": state, "applets": APPLETS},
+        transition="move",
+    )
+
+# Per-applet interaction states.
+for applet in APPLETS:
+    add(
+        f"applet-{applet}-resting",
+        f"{applet} applet resting",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": None},
+    )
+    add(
+        f"applet-{applet}-hover",
+        f"{applet} applet hovered",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": None},
+        hover=applet,
+        transition="hover-fade",
+    )
+    add(
+        f"applet-{applet}-pressed",
+        f"{applet} applet pressed",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": None},
+        hover=applet,
+        selection={"pressed": applet},
+    )
+    add(
+        f"applet-{applet}-panel-opening",
+        f"{applet} panel opening",
+        "dock-pill",
+        "dock",
+        480,
+        480,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": applet, "panel_phase": "opening"},
+        animation=(9, 150),
+        transition="panel-open",
+    )
+    add(
+        f"applet-{applet}-panel-open",
+        f"{applet} panel open",
+        "dock-pill",
+        "dock",
+        480,
+        480,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": applet, "panel_phase": "open"},
+    )
+    add(
+        f"applet-{applet}-panel-closing",
+        f"{applet} panel closing",
+        "dock-pill",
+        "dock",
+        480,
+        480,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": [applet], "panel": applet, "panel_phase": "closing"},
+        animation=(9, 150),
+        transition="panel-close",
+    )
+
+applet_values: dict[str, list[dict]] = {
+    "performance": [
+        {"mode": "cpu", "cpu": 20, "level": "low"},
+        {"mode": "cpu", "cpu": 60, "level": "mid"},
+        {"mode": "cpu", "cpu": 92, "level": "high"},
+        {"mode": "ram", "ram": 61},
+        {"mode": "temperature", "temp": 55, "gpu_colour": "normal"},
+        {"mode": "temperature", "temp": None, "gpu_colour": "disabled"},
+        {"mode": "profile", "profile": "auto"},
+        {"mode": "profile", "profile": "power-saver"},
+        {"mode": "profile", "profile": "balanced"},
+        {"mode": "profile", "profile": "performance"},
+        {"mode": "readout", "temp": 67, "gpu_colour": "warm", "ringFill": 0},
+    ],
+    "battery": [
+        {"status": "Charging", "percentage": 42, "wattage": 45, "charge_cap": 80, "verified_cap": True},
+        {"status": "Discharging", "percentage": 60, "wattage": 8, "level": "ok"},
+        {"status": "Discharging", "percentage": 25, "wattage": 7, "level": "warn"},
+        {"status": "Discharging", "percentage": 10, "wattage": 6, "level": "low"},
+        {"status": "Full", "percentage": 80, "wattage": 0, "level": "plugged", "charge_cap": 80, "verified_cap": True},
+        {"status": "Charging", "percentage": 90, "wattage": 30, "charge_cap": 80, "verified_cap": True, "over_cap": True},
+        {"status": "Charging", "percentage": 100, "wattage": 0, "counter": "1:02"},
+        {"status": "Discharging", "percentage": 50, "wattage": None, "level": "ok"},
+        {"status": "Discharging", "percentage": 50, "wattage": 9, "level": "ok", "ringFill": 0},
+        {"available": False, "surface": "greeter"},
+    ],
+    "media": [
+        {"playback": "Stopped", "ringFill": 1},
+        {"playback": "Playing", "progress": 0.25, "player": "chromium"},
+        {"playback": "Playing", "progress": 0.72, "player": "mpv"},
+        {"playback": "Paused", "progress": 0.5, "player": "chromium"},
+        {"playback": "Playing", "progress": 0.0, "ringFill": 0.5},
+        {"playback": "Playing", "progress": 1.0},
+        {"hover_action": "prev"},
+        {"hover_action": "next"},
+        {"panel_open": True},
+        {"idle": True},
+    ],
+    "volume": [
+        {"volume": 0, "muted": False, "kind": "speaker"},
+        {"volume": 25, "muted": False, "kind": "speaker"},
+        {"volume": 72, "muted": False, "kind": "speaker"},
+        {"volume": 80, "muted": True, "kind": "speaker"},
+        {"volume": 30, "muted": False, "kind": "headset"},
+        {"volume": 45, "muted": False, "kind": "bluetooth"},
+        {"volume": 55, "muted": False, "kind": "usb"},
+        {"volume": 50, "muted": False, "kind": "speaker", "ringFill": 0},
+        {"volume": 64, "muted": False, "kind": "speaker", "ringFill": 0, "readout": True},
+        {"available": False, "surface": "greeter"},
+    ],
+    "brightness": [
+        {"value": 0},
+        {"value": 25},
+        {"value": 60},
+        {"value": 100},
+        {"value": 50, "ringFill": 0},
+        {"value": 80, "ringFill": 0, "readout": True},
+    ],
+    "screengrab": [
+        {"state": "idle"},
+        {"state": "hover"},
+        {"state": "capture-mode-step"},
+        {"state": "still"},
+        {"state": "video"},
+        {"state": "recording", "blink": 0},
+        {"state": "recording", "blink": 600},
+        {"state": "recording", "blink": 1200},
+        {"state": "menu-open"},
+        {"state": "settings-open"},
+        {"state": "after-capture"},
+    ],
+    "wifi": [
+        {"icon": "wifiDisabled"},
+        {"icon": "wifiScanningWeak"},
+        {"icon": "wifiScanningFair"},
+        {"icon": "wifiScanningGood"},
+        {"icon": "wifiScanningStrong"},
+        {"icon": "wifiConnectedWeak", "rate": "down"},
+        {"icon": "wifiConnectedFair", "rate": "up"},
+        {"icon": "wifiConnectedGood"},
+        {"icon": "wifiConnectedStrong"},
+        {"icon": "wifiNoInternetWeak"},
+        {"icon": "wifiNoInternetFair"},
+        {"icon": "wifiNoInternetGood"},
+        {"icon": "wifiNoInternetStrong"},
+        {"icon": "wifiOff"},
+        {"icon": "wifiOn"},
+        {"icon": "wifiReconnect"},
+        {"icon": "wifiOpen"},
+        {"state": "idle"},
+    ],
+    "bluetooth": [
+        {"icon": "bluetoothDisabled"},
+        {"icon": "bluetoothIdle"},
+        {"icon": "bluetoothConnected"},
+        {"icon": "bluetoothOff"},
+        {"icon": "bluetoothOn"},
+        {"icon": "bluetoothReconnect"},
+        {"icon": "bluetoothOpen"},
+    ],
+    "workspaces": [{"workspace": n} for n in range(1, 12)]
+    + [{"tablet": True}, {"tablet": False}],
+    "keyboard": [
+        {"state": "off"},
+        {"state": "on"},
+        {"state": "tablet-on"},
+        {"state": "tablet-off"},
+        {"state": "hover"},
+    ],
+    "lockSession": [{"state": "resting"}, {"state": "hover"}, {"state": "pressed"}],
+    "power": [
+        {"state": "resting"},
+        {"state": "hover"},
+        {"icon": "sleepBlocked"},
+        {"icon": "sleepAllowed"},
+        {"state": "menu-open"},
+        {"state": "menu-hover", "action": "hibernate"},
+        {"state": "menu-hover", "action": "restart"},
+        {"state": "menu-hover", "action": "shutdown"},
+    ],
+}
+for applet, entries in applet_values.items():
+    for index, values in enumerate(entries):
+        label = values.get("icon") or values.get("mode") or values.get("state") or values.get("workspace")
+        suffix = f"{label}-{index}" if label is not None else f"variant-{index}"
+        merged = {"position": "bottom-middle", "applets": [applet]}
+        merged.update(values)
+        add(
+            f"applet-{applet}-{suffix}",
+            f"{applet} applet {suffix}",
+            "dock-pill",
+            "dock",
+            480,
+            480 if values.get("panel_open") else 140,
+            tier="cairo-draw",
+            values=merged,
+        )
+
+# Overflow clock modes and transient readouts.
+for mode, layout in [
+    ("analogue", "stacked"),
+    ("clean", "stacked"),
+    ("digital", "stacked"),
+    ("digital", "one-line"),
+]:
+    add(
+        f"dock-clock-{mode}-{layout}",
+        f"Overflow clock {mode} {layout}",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": APPLETS, "clock": {"mode": mode, "digitalLayout": layout}},
+    )
+for readout in ["cpu", "ram", "temp", "battery", "volume", "brightness", "uptime"]:
+    add(
+        f"dock-clock-transient-{readout}",
+        f"Overflow clock transient {readout} readout",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": APPLETS, "clock": {"transient": readout}},
+    )
+for mode in ["auto", "show", "hide"]:
+    add(
+        f"dock-clock-overflow-{mode}",
+        f"Overflow clock under overflow mode {mode}",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": APPLETS, "overflowMode": mode, "clock": {"mode": "digital"}},
+    )
+for phase in [0, 1000, 2000]:
+    add(
+        f"dock-clock-reappear-t{phase}ms",
+        f"Overflow clock reappear at {phase} ms",
+        "dock-pill",
+        "dock",
+        480,
+        140,
+        tier="cairo-draw",
+        values={"position": "bottom-middle", "applets": APPLETS, "clock": {"mode": "digital"}},
+        animation=(phase // 16, phase),
+    )
+
+# Dock menus, scrim, corner handle.
+dock_menus = {
+    "wifi": [
+        "open",
+        "scanning",
+        "empty",
+        "row-hover",
+        "password-entry",
+        "connected",
+        "reconnect",
+        "forget-confirm",
+    ],
+    "bluetooth": ["open", "scanning", "connected", "row-hover", "off", "reconnect"],
+    "screengrab-capture": ["open"],
+    "screengrab-settings": ["open", "row-hover", "toggle-on", "toggle-off"],
+}
+for menu, states in dock_menus.items():
+    for state in states:
+        add(
+            f"dock-menu-{menu}-{state}",
+            f"Dock {menu} menu {state}",
+            "dock-menu",
+            "dock",
+            380,
+            420,
+            values={"menu": menu, "state": state, "position": "bottom-middle"},
+            hover="row-0" if "hover" in state else None,
+            transition="menu-fade" if state == "open" else None,
+        )
+add_animation_series(
+    "dock-menu-fade",
+    "Dock menu fade",
+    "dock-menu",
+    "dock",
+    380,
+    420,
+    [(0, 0), (5, 90), (11, 180)],
+    values={"menu": "wifi", "state": "open"},
+)
+for state in ["open", "closing-t90ms"]:
+    add(
+        f"dock-menu-scrim-{state}",
+        f"Dock menu scrim {state}",
+        "dock-menu-scrim",
+        "dock",
+        1440,
+        900,
+        values={"state": state, "menu": "wifi"},
+    )
+for state in ["idle", "pressed"]:
+    add(
+        f"dock-corner-{state}",
+        f"Dock corner cancel {state}",
+        "dock-corner",
+        "dock",
+        64,
+        64,
+        values={"state": state},
+    )
+
+# Launcher states.
+launcher_states = [
+    ("empty", {"mode": "search", "query": ""}, {}),
+    ("querying", {"mode": "search", "query": "fire"}, {}),
+    ("results-apps", {"mode": "search", "query": "term", "results": "apps"}, {}),
+    ("results-files", {"mode": "search", "query": "notes", "results": "files"}, {}),
+    ("results-empty", {"mode": "search", "query": "zzzzzz"}, {}),
+    ("history", {"mode": "history"}, {}),
+    ("calculator", {"mode": "calculator", "query": "12*(3+4)"}, {}),
+    ("units", {"mode": "units", "query": "10 km in mi"}, {}),
+    ("time-parsing", {"mode": "time", "query": "3pm"}, {}),
+    ("bang-search", {"mode": "search", "query": "!w tinshell"}, {}),
+    ("bang-preview", {"mode": "search", "query": "!w tinshell", "preview": True}, {}),
+    ("url", {"mode": "search", "query": "https://example.invalid/"}, {}),
+    ("emoji-grid", {"mode": "emoji", "query": ""}, {}),
+    ("emoji-recents", {"mode": "emoji", "recents": ["cat", "rocket"]}, {}),
+    ("preview-open", {"mode": "search", "query": "tinshell", "preview": True}, {}),
+    ("preview-image", {"mode": "search", "query": "fixture-image", "preview": "image"}, {}),
+    ("keyboard-navigation", {"mode": "search", "query": "term", "selected": 2}, {}),
+    ("row-hover", {"mode": "search", "query": "term"}, {"hover": "row-1"}),
+    ("scroll-results", {"mode": "search", "query": "term"}, {"scroll": (0, 240)}),
+    ("scroll-history", {"mode": "history"}, {"scroll": (0, 180)}),
+]
+for name, values, extra in launcher_states:
+    add(
+        f"launcher-{name}",
+        f"Launcher {name}",
+        "launcher",
+        "launcher",
+        620,
+        420,
+        values=values,
+        **extra,
+    )
+for name, values, extra in launcher_states:
+    if name in {"history", "calculator", "emoji-grid", "results-empty"}:
+        add(
+            f"launcher-{name}-long-content",
+            f"Launcher {name} with long fixture content",
+            "launcher",
+            "launcher",
+            620,
+            420,
+            values={**values, "content": "long"},
+            **extra,
+        )
+
+# Notifications.
+for intent in ["low", "normal", "critical"]:
+    add(
+        f"notifications-popup-{intent}",
+        f"Notification popup {intent}",
+        "notifications-popup",
+        "notifications",
+        380,
+        110,
+        notification=intent,
+        values={"intent": intent},
+    )
+add(
+    "notifications-popup-actions-hover",
+    "Notification popup action row hovered",
+    "notifications-popup",
+    "notifications",
+    380,
+    140,
+    notification="normal",
+    hover="action-0",
+    values={"intent": "normal"},
+)
+for kind in ["normal", "critical"]:
+    add(
+        f"notifications-popup-image-{kind}",
+        f"Notification popup {kind} with image",
+        "notifications-popup",
+        "notifications",
+        380,
+        190,
+        notification=kind,
+        values={"intent": kind, "image": True},
+    )
+add(
+    "notifications-popup-stacked-two",
+    "Two notification popups stacked",
+    "notifications-popup",
+    "notifications",
+    380,
+    220,
+    notification="normal",
+    values={"stack": ["normal", "low"]},
+)
+for phase in [0, 80, 160, 240]:
+    add(
+        f"notifications-popup-entrance-t{phase}ms",
+        f"Notification popup entrance at {phase} ms",
+        "notifications-popup",
+        "notifications",
+        380,
+        110,
+        notification="normal",
+        animation=(phase // 16, phase),
+        transition="popup-in",
+    )
+for phase in [0, 80, 160]:
+    add(
+        f"notifications-popup-exit-t{phase}ms",
+        f"Notification popup exit at {phase} ms",
+        "notifications-popup",
+        "notifications",
+        380,
+        110,
+        notification="normal",
+        animation=(phase // 16, phase),
+        transition="popup-out",
+    )
+
+centre_states = [
+    ("empty", {}, {}),
+    ("populated", {"entries": ["normal", "low", "critical"]}, {}),
+    ("scrolled", {"entries": ["normal", "low", "critical"]}, {"scroll": (0, 160)}),
+    ("row-hover", {"entries": ["normal", "low", "critical"]}, {"hover": "row-1"}),
+    ("row-selected", {"entries": ["normal", "low", "critical"]}, {"selection": {"row": 1}}),
+    ("action-row", {"entries": ["normal"]}, {}),
+    ("dnd-on", {"entries": ["normal"], "dnd": True}, {}),
+    ("dnd-off", {"entries": ["normal"], "dnd": False}, {}),
+    ("clear-confirm", {"entries": ["normal", "low"], "confirm": "clear-all"}, {}),
+    ("persisted-restored", {"entries": ["normal", "critical"], "restored": True}, {}),
+    ("image-card", {"entries": ["normal"], "image": True}, {}),
+    ("grouped-app", {"entries": ["normal", "normal"], "grouped": True}, {}),
+]
+for name, values, extra in centre_states:
+    add(
+        f"notifications-centre-{name}",
+        f"Notification centre {name}",
+        "notifications-centre",
+        "notifications",
+        500,
+        600,
+        values=values,
+        **extra,
+    )
+add(
+    "notifications-centre-open-f150ms",
+    "Notification centre opening at 150 ms",
+    "notifications-centre",
+    "notifications",
+    500,
+    600,
+    values={"entries": ["normal", "low"]},
+    animation=(9, 150),
+    transition="centre-open",
+)
+
+# Clipboard.
+clipboard_states = [
+    ("empty", {}, {}),
+    ("history", {"entries": ["text-short", "text-long", "image"]}, {}),
+    ("pinned", {"entries": ["text-short", "text-long", "image"], "pinned": ["text-long"]}, {}),
+    ("image-entry", {"entries": ["image"]}, {}),
+    ("search-query", {"query": "fixture"}, {}),
+    ("search-empty", {"query": "no-match"}, {}),
+    ("preview-open", {"entries": ["text-long"], "preview": "text-long"}, {}),
+    ("preview-image", {"entries": ["image"], "preview": "image"}, {}),
+    ("row-hover", {"entries": ["text-short", "text-long"]}, {"hover": "row-0"}),
+    ("row-selected", {"entries": ["text-short", "text-long"]}, {"selection": {"row": 1}}),
+    ("persist-images-on", {"entries": ["image"], "persistImages": True}, {}),
+    ("persist-images-off", {"entries": ["image"], "persistImages": False}, {}),
+    ("delete-confirm", {"entries": ["text-long"], "confirm": "delete"}, {}),
+    ("scrolled", {"entries": ["text-short", "text-long", "image"]}, {"scroll": (0, 120)}),
+]
+for name, values, extra in clipboard_states:
+    add(
+        f"clipboard-{name}",
+        f"Clipboard picker {name}",
+        "clipboard-picker",
+        "clipboard",
+        800,
+        600,
+        values=values,
+        clipboard=values.get("preview"),
+        **extra,
+    )
+add_animation_series(
+    "clipboard-open",
+    "Clipboard picker opening",
+    "clipboard-picker",
+    "clipboard",
+    800,
+    600,
+    [(0, 0), (9, 150), (18, 300)],
+    values={"entries": ["text-short", "text-long"]},
+)
+
+# Keyboard.
+for layout in ["standard", "thumbs"]:
+    for modifier in ["none", "shift", "caps", "ctrl", "alt", "meta"]:
+        add(
+            f"keyboard-{layout}-{modifier}",
+            f"On-screen keyboard {layout} with {modifier}",
+            "keyboard-main",
+            "keyboard",
+            1440,
+            320,
+            values={"layout": layout, "modifier": modifier},
+        )
+for state, extra in [
+    ("hover", {"hover": "key-a"}),
+    ("pressed", {"selection": {"key": "a"}}),
+    ("repeat", {"values": {"layout": "standard", "repeat": True}}),
+    ("touch", {"values": {"layout": "standard", "touch": True}}),
+]:
+    add(
+        f"keyboard-{state}",
+        f"On-screen keyboard {state}",
+        "keyboard-main",
+        "keyboard",
+        1440,
+        320,
+        values=extra.get("values", {"layout": "standard"}),
+        hover=extra.get("hover"),
+        selection=extra.get("selection"),
+    )
+add_animation_series(
+    "keyboard-show",
+    "On-screen keyboard show",
+    "keyboard-main",
+    "keyboard",
+    1440,
+    320,
+    [(0, 0), (4, 75), (9, 150), (14, 225), (18, 300)],
+    values={"layout": "standard"},
+)
+add_animation_series(
+    "keyboard-hide",
+    "On-screen keyboard hide",
+    "keyboard-main",
+    "keyboard",
+    1440,
+    320,
+    [(0, 0), (4, 75), (9, 150)],
+    values={"layout": "standard"},
+)
+
+# Promptd dialogs.
+promptd_kinds = ["askpass", "approve", "input", "confirm", "choice", "form"]
+for kind in promptd_kinds:
+    add(
+        f"promptd-{kind}-default",
+        f"Promptd {kind} dialog default",
+        "promptd",
+        "promptd",
+        460,
+        260,
+        values={"kind": kind, "state": "default"},
+    )
+    add(
+        f"promptd-{kind}-typed",
+        f"Promptd {kind} dialog typed input",
+        "promptd",
+        "promptd",
+        460,
+        260,
+        values={"kind": kind, "state": "typed", "input": "fixture value"},
+        focus="input",
+    )
+    add(
+        f"promptd-{kind}-button-hover",
+        f"Promptd {kind} dialog button hovered",
+        "promptd",
+        "promptd",
+        460,
+        260,
+        values={"kind": kind, "state": "default"},
+        hover="primary-button",
+    )
+    add(
+        f"promptd-{kind}-focus-input",
+        f"Promptd {kind} dialog input focused",
+        "promptd",
+        "promptd",
+        460,
+        260,
+        values={"kind": kind, "state": "default"},
+        focus="input",
+    )
+for name, values in [
+    ("wrong-password", {"kind": "askpass", "state": "wrong-password", "error": "Wrong password"}),
+    ("attempts-remaining", {"kind": "askpass", "state": "wrong-password", "attempts": 2}),
+    ("locked-out", {"kind": "askpass", "state": "locked-out"}),
+    ("timeout-warning", {"kind": "input", "state": "timeout-warning"}),
+    ("long-body-scroll", {"kind": "approve", "state": "scroll", "scroll": True}),
+    ("button-disabled", {"kind": "confirm", "state": "disabled"}),
+    ("choice-empty", {"kind": "choice", "state": "empty"}),
+    ("form-validation-error", {"kind": "form", "state": "validation-error"}),
+]:
+    extra = {"scroll": (0, 120)} if values.get("scroll") else {}
+    add(
+        f"promptd-{name}",
+        f"Promptd {name}",
+        "promptd",
+        "promptd",
+        460,
+        300,
+        values=values,
+        **extra,
+    )
+
+# Polkit agent prompts (rendered through promptd).
+for name, values in [
+    ("approval-pending", {"state": "pending"}),
+    ("password-masked", {"state": "typed"}),
+    ("approval-error", {"state": "error"}),
+    ("approval-timeout", {"state": "timeout"}),
+    ("approval-cancelled", {"state": "cancelled"}),
+]:
+    add(
+        f"polkit-{name}",
+        f"Polkit agent {name}",
+        "polkit",
+        "polkit",
+        460,
+        260,
+        values=values,
+    )
+
+# Portal chooser.
+for name, values, extra in [
+    ("loading", {"state": "loading"}, {}),
+    ("listing", {"state": "listing"}, {}),
+    ("empty", {"state": "empty"}, {}),
+    ("selected", {"state": "listing"}, {"selection": {"row": 1}}),
+    ("row-hover", {"state": "listing"}, {"hover": "row-0"}),
+    ("accept-enabled", {"state": "listing", "filter": "*.png"}, {}),
+    ("accept-disabled", {"state": "listing", "filter": "*.png", "selected": None}, {}),
+    ("cancel-hover", {"state": "listing"}, {"hover": "cancel"}),
+    ("path-edit", {"state": "listing", "edit": True}, {"focus": "path"}),
+    ("error", {"state": "error"}, {}),
+    ("scrolled", {"state": "listing"}, {"scroll": (0, 200)}),
+]:
+    add(
+        f"portal-{name}",
+        f"Portal chooser {name}",
+        "portal",
+        "portal",
+        630,
+        420,
+        values=values,
+        **extra,
+    )
+
+# Notes, files, annotate, media.
+for name, values, extra in [
+    ("empty", {"state": "empty"}, {}),
+    ("editing", {"state": "editing", "text": "fixture note"}, {"focus": "editor"}),
+    ("markdown-preview", {"state": "markdown-preview"}, {}),
+    ("session-list", {"state": "session-list"}, {}),
+    ("history", {"state": "history"}, {}),
+    ("hover-row", {"state": "session-list"}, {"hover": "row-0"}),
+    ("window-small", {"state": "editing", "size": "250x250"}, {}),
+    ("window-large", {"state": "editing", "size": "520x420"}, {}),
+    ("scroll", {"state": "editing", "text": "long"}, {"scroll": (0, 240)}),
+]:
+    add(
+        f"notes-{name}",
+        f"Notes window {name}",
+        "notes-window",
+        "notes",
+        520 if name == "window-large" else 250,
+        420 if name == "window-large" else 250,
+        values=values,
+        **extra,
+    )
+
+for name, values, extra in [
+    ("listing", {"state": "listing"}, {}),
+    ("empty", {"state": "empty"}, {}),
+    ("loading", {"state": "loading"}, {}),
+    ("row-selected", {"state": "listing"}, {"selection": {"row": 1}}),
+    ("row-hover", {"state": "listing"}, {"hover": "row-0"}),
+    ("preview-side", {"state": "listing", "preview": "side"}, {}),
+    ("preview-full", {"state": "listing", "preview": "full"}, {}),
+    ("hidden-shown", {"state": "listing", "hidden": True}, {}),
+    ("path-edit", {"state": "listing", "edit": True}, {"focus": "path"}),
+    ("error", {"state": "error"}, {}),
+    ("scrolled", {"state": "listing"}, {"scroll": (0, 220)}),
+]:
+    add(
+        f"files-{name}",
+        f"Files window {name}",
+        "files-window",
+        "files",
+        620,
+        390,
+        values=values,
+        content={"fixture": "files-listing"},
+        **extra,
+    )
+
+for tool in ["freehand", "highlight", "arrow", "rect", "ellipse", "text"]:
+    add(
+        f"annotate-tool-{tool}",
+        f"Annotate editor with {tool} tool selected",
+        "annotate-window",
+        "annotate",
+        630,
+        450,
+        values={"tool": tool, "state": "editing"},
+        content={"fixture": "annotate-strokes"},
+    )
+for name, values, extra in [
+    ("empty", {"state": "empty"}, {}),
+    ("colour-picker", {"state": "colour-picker"}, {}),
+    ("line-width", {"state": "line-width"}, {}),
+    ("undo-disabled", {"state": "empty", "undo": False}, {}),
+    ("redo-enabled", {"state": "editing", "redo": True}, {}),
+    ("clear-confirm", {"state": "clear-confirm"}, {}),
+    ("saved", {"state": "saved"}, {}),
+    ("row-hover", {"state": "editing"}, {"hover": "save"}),
+]:
+    add(
+        f"annotate-{name}",
+        f"Annotate editor {name}",
+        "annotate-window",
+        "annotate",
+        630,
+        450,
+        values=values,
+        content={"fixture": "annotate-strokes"},
+        **extra,
+    )
+
+for name, values, extra in [
+    ("image", {"state": "image"}, {}),
+    ("video-playing", {"state": "playing"}, {}),
+    ("video-paused", {"state": "paused"}, {}),
+    ("controls-hover", {"state": "playing"}, {"hover": "controls"}),
+    ("zoom-in", {"state": "image", "zoom": 2.0}, {}),
+    ("zoom-out", {"state": "image", "zoom": 0.5}, {}),
+    ("rotated-90", {"state": "image", "rotation": 90}, {}),
+    ("fullscreen", {"state": "playing", "fullscreen": True}, {}),
+    ("loading", {"state": "loading"}, {}),
+    ("error", {"state": "error"}, {}),
+    ("audio", {"state": "audio"}, {}),
+]:
+    add(
+        f"media-{name}",
+        f"Media window {name}",
+        "media-window",
+        "media",
+        670,
+        380,
+        values=values,
+        content={"fixture": "media-sample"},
+        **extra,
+    )
+
+# Greeter login, lock, preview and strip.
+greeter_states = [
+    ("login-empty", "greeter-login", 1440, 900, {"mode": "login", "state": "empty"}, {}),
+    ("login-typing", "greeter-login", 1440, 900, {"mode": "login", "state": "typing"}, {"focus": "username"}),
+    ("login-error", "greeter-login", 1440, 900, {"mode": "login", "state": "error", "error": "Authentication failed"}, {}),
+    ("login-sessions-open", "greeter-login", 1440, 900, {"mode": "login", "state": "sessions-open"}, {}),
+    ("login-power-hover", "greeter-login", 1440, 900, {"mode": "login", "state": "power-hover"}, {"hover": "power"}),
+    ("lock-prompt", "greeter-lock", 1440, 900, {"mode": "lock", "state": "prompt"}, {}),
+    ("lock-typing", "greeter-lock", 1440, 900, {"mode": "lock", "state": "typing"}, {"focus": "password"}),
+    ("lock-error", "greeter-lock", 1440, 900, {"mode": "lock", "state": "error", "error": "Wrong password"}, {}),
+    ("lock-unlocking", "greeter-lock", 1440, 900, {"mode": "lock", "state": "unlocking"}, {"animation": (9, 150)}),
+    ("preview-login", "greeter-login", 620, 420, {"mode": "preview", "state": "login"}, {}),
+    ("preview-lock", "greeter-lock", 620, 420, {"mode": "preview", "state": "lock"}, {}),
+    ("strip-default", "greeter-strip", 480, 140, {"state": "default", "applets": APPLETS}, {}),
+    ("strip-values", "greeter-strip", 480, 140, {"state": "values", "applets": APPLETS, "values": {"volume": 40, "battery": 70, "wifi": "wifiConnectedStrong"}}, {}),
+    ("login-error-shake-f75ms", "greeter-login", 1440, 900, {"mode": "login", "state": "error"}, {"animation": (4, 75)}),
+]
+for name, surface, width, height, values, extra in greeter_states:
+    add(
+        f"greeter-{name}",
+        f"Greeter {name}",
+        surface,
+        "greeter",
+        width,
+        height,
+        values=values,
+        **extra,
+    )
+
+# Explicit sampled transitions.
+transitions = [
+    ("dock-panel-open", "dock-pill", "dock", 480, 480, [(0, 0), (4, 75), (9, 150), (14, 225), (18, 300)]),
+    ("dock-panel-close", "dock-pill", "dock", 480, 480, [(0, 0), (9, 150), (18, 300)]),
+    ("dock-hover-fade", "dock-pill", "dock", 480, 140, [(0, 0), (5, 90), (11, 180)]),
+    ("dock-overflow-reveal", "dock-pill", "dock", 480, 140, [(0, 0), (6, 100), (12, 200), (18, 300)]),
+    ("launcher-open", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)]),
+    ("launcher-close", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)]),
+    ("notification-popup-in", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160), (15, 240)]),
+    ("notification-popup-out", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160)]),
+    ("notifications-centre-open", "notifications-centre", "notifications", 500, 600, [(0, 0), (9, 150), (18, 300)]),
+    ("promptd-close", "promptd", "promptd", 460, 260, [(0, 0), (5, 90), (11, 180)]),
+]
+for name, surface, app, width, height, points in transitions:
+    add_animation_series(name, f"Transition {name}", surface, app, width, height, points)
+
+manifest = {
+    "schema_version": 1,
+    "description": "Pinned state matrix for the tinshell v2 pixel comparison harness.",
+    "defaults": {
+        "theme": {
+            "palette_revision": "2575377",
+            "theme_css": "v1:common/shell/theme.css",
+            "theme_css_sha256": "6b0820bac966359a321e5d8b820dd678f07639cdb1a89bdf66d2800fdb215d96",
+            "tokens_module": "v1:common/css/tokens.ts",
+            "tokens_module_sha256": "9f741bdbcc74c124b18ec3ed3acbbf708058630f814e3908252f386415127a99",
+        },
+        "config": {
+            "dir": "harness/fixtures/config",
+            "state_dir": "harness/fixtures/state",
+            "template": "{dir}/{app}.json",
+            "state_file": "{state_dir}/{app}.json",
+        },
+        "fonts": {
+            "family": "JetBrainsMono Nerd Font",
+            "fallback": ["JetBrainsMono Nerd Font", "monospace"],
+            "regular_file": "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            "regular_sha256": "1c680e8cde9fcf8b88a5605ce8d1fb94dd3fb15841f7ca7bf4c55664855e5611",
+            "bold_file": "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+            "bold_sha256": "e490660ad75e0b152c93b1604c2ea1a4ea675f1b8a3fe0d005b1998568f99f1f",
+            "fontconfig_file": "harness/fixtures/fonts/fonts.conf",
+            "hinting": True,
+            "hintstyle": "hintslight",
+            "autohint": False,
+            "antialias": True,
+            "lcdfilter": "lcddefault",
+            "embeddedbitmap": True,
+            "rgba": "none",
+        },
+        "display": {
+            "scale_factor": 2,
+            "output_width_px": 2880,
+            "output_height_px": 1800,
+            "logical_width": 1440,
+            "logical_height": 900,
+            "transform": 0,
+            "colour_space": "srgb",
+        },
+        "cursor": {"x": 0, "y": 0, "visible": False},
+        "clock": {
+            "fixed_iso": "2026-01-01T12:00:00Z",
+            "timezone": "UTC",
+            "monotonic_ms": 0,
+        },
+        "animation": {"frame": 0, "phase_ms": 0},
+        "environment": {
+            "tz": "UTC",
+            "lang": "C.UTF-8",
+            "locale": "C.UTF-8",
+            "gtk_theme": "adw-gtk3-dark",
+            "gtk_settings_fixture": "harness/fixtures/gtk-4.0/settings.ini",
+            "gsettings_backend": "memory",
+            "gsk_renderer": "gl",
+            "wayland_backend": "wayland",
+            "session_bus": "isolated",
+        },
+        "compositor": {
+            "blur": {"enabled": True, "size": 4, "passes": 2, "popups": True},
+            "background_colour": "#111111",
+            "rounding": 14,
+            "border_size": 1,
+            "animations": False,
+            "wallpaper": "harness/fixtures/wallpaper/gradient.ppm",
+        },
+        "fixtures": {
+            "notifications": "harness/fixtures/notifications/samples.json",
+            "clipboard": "harness/fixtures/clipboard/samples.json",
+        },
+        "gsk_renderer_comparison": {
+            "production_renderer": "GSK_RENDERER=gl (Gsk.GLRenderer)",
+            "offscreen_baseline": "Gsk.CairoRenderer",
+            "script": "harness/capture/compare-gsk.sh",
+            "status": "measured-divergent",
+            "differing_pixels": 16411,
+            "total_pixels": 52800,
+            "max_channel_delta": 82,
+        },
+        "state": {
+            "values": {},
+            "content": {"fixture": "none"},
+            "hover": None,
+            "focus": None,
+            "cursor": {"x": 0, "y": 0, "visible": False},
+            "selection": None,
+            "scroll": {"x": 0, "y": 0},
+            "animation": {"frame": 0, "phase_ms": 0},
+            "data": {"notification": None, "clipboard": None},
+            "transition": None,
+        },
+    },
+    "scenarios": scenarios,
+}
+
+out = ROOT / "harness" / "manifest" / "scenarios.json"
+out.write_text(json.dumps(manifest, indent=2) + "\n")
+print(f"wrote {out} with {len(scenarios)} scenarios")
