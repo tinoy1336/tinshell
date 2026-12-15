@@ -1,0 +1,320 @@
+//! PAM authentication through system libpam.
+//!
+//! The lock screen and greeter link this wrapper against `/usr/lib/libpam.so`.
+//! The conversation callback answers echo-off prompts with the password, echo-on
+//! prompts with the user name and text prompts with no reply.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::ptr;
+
+const PAM_SUCCESS: c_int = 0;
+const PAM_SYSTEM_ERR: c_int = 4;
+const PAM_AUTH_ERR: c_int = 7;
+const PAM_CRED_INSUFFICIENT: c_int = 8;
+const PAM_AUTHINFO_UNAVAIL: c_int = 9;
+const PAM_USER_UNKNOWN: c_int = 10;
+const PAM_MAXTRIES: c_int = 11;
+const PAM_NEW_AUTHTOK_REQD: c_int = 12;
+const PAM_ACCT_EXPIRED: c_int = 13;
+const PAM_CRED_EXPIRED: c_int = 16;
+const PAM_CONV_ERR: c_int = 19;
+const PAM_PROMPT_ECHO_OFF: c_int = 1;
+const PAM_PROMPT_ECHO_ON: c_int = 2;
+const PAM_ERROR_MSG: c_int = 3;
+const PAM_TEXT_INFO: c_int = 4;
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: c_int,
+    msg: *const c_char,
+}
+
+#[repr(C)]
+struct PamResponse {
+    resp: *mut c_char,
+    resp_retcode: c_int,
+}
+
+type ConversationFn = unsafe extern "C" fn(
+    num_msg: c_int,
+    msg: *const *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata_ptr: *mut c_void,
+) -> c_int;
+
+#[repr(C)]
+struct PamConversation {
+    conv: Option<ConversationFn>,
+    appdata_ptr: *mut c_void,
+}
+
+#[link(name = "pam")]
+unsafe extern "C" {
+    fn pam_start(
+        service_name: *const c_char,
+        user: *const c_char,
+        pam_conversation: *const PamConversation,
+        pamh: *mut *mut c_void,
+    ) -> c_int;
+    fn pam_authenticate(pamh: *mut c_void, flags: c_int) -> c_int;
+    fn pam_acct_mgmt(pamh: *mut c_void, flags: c_int) -> c_int;
+    fn pam_end(pamh: *mut c_void, pam_status: c_int) -> c_int;
+}
+
+/// Prompt styles in the PAM conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStyle {
+    EchoOff,
+    EchoOn,
+    ErrorMsg,
+    TextInfo,
+    Unknown(i32),
+}
+
+impl PromptStyle {
+    pub fn from_code(code: c_int) -> Self {
+        match code {
+            PAM_PROMPT_ECHO_OFF => PromptStyle::EchoOff,
+            PAM_PROMPT_ECHO_ON => PromptStyle::EchoOn,
+            PAM_ERROR_MSG => PromptStyle::ErrorMsg,
+            PAM_TEXT_INFO => PromptStyle::TextInfo,
+            other => PromptStyle::Unknown(other),
+        }
+    }
+
+    /// Text answer for a prompt style, or `None` for an informational prompt
+    /// or an unknown style.
+    pub fn answer(self, credentials: &PamCredentials) -> Option<&str> {
+        match self {
+            PromptStyle::EchoOff => Some(&credentials.password),
+            PromptStyle::EchoOn => Some(&credentials.username),
+            PromptStyle::ErrorMsg | PromptStyle::TextInfo | PromptStyle::Unknown(_) => None,
+        }
+    }
+}
+
+/// Credentials supplied to PAM prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PamCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+/// Classified PAM result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PamOutcome {
+    Success,
+    AuthFailed,
+    CredInsufficient,
+    AuthInfoUnavailable,
+    UserUnknown,
+    MaxTries,
+    NewAuthTokenRequired,
+    AccountExpired,
+    CredentialsExpired,
+    ConversationError,
+    SystemError,
+    Other(i32),
+}
+
+impl PamOutcome {
+    pub fn from_code(code: c_int) -> Self {
+        match code {
+            PAM_SUCCESS => PamOutcome::Success,
+            PAM_AUTH_ERR => PamOutcome::AuthFailed,
+            PAM_CRED_INSUFFICIENT => PamOutcome::CredInsufficient,
+            PAM_AUTHINFO_UNAVAIL => PamOutcome::AuthInfoUnavailable,
+            PAM_USER_UNKNOWN => PamOutcome::UserUnknown,
+            PAM_MAXTRIES => PamOutcome::MaxTries,
+            PAM_NEW_AUTHTOK_REQD => PamOutcome::NewAuthTokenRequired,
+            PAM_ACCT_EXPIRED => PamOutcome::AccountExpired,
+            PAM_CRED_EXPIRED => PamOutcome::CredentialsExpired,
+            PAM_CONV_ERR => PamOutcome::ConversationError,
+            PAM_SYSTEM_ERR => PamOutcome::SystemError,
+            other => PamOutcome::Other(other),
+        }
+    }
+
+    pub fn is_success(&self) -> bool {
+        matches!(self, PamOutcome::Success)
+    }
+}
+
+/// Authenticate a user against a PAM service and check account validity.
+pub fn authenticate(service: &str, credentials: &PamCredentials) -> PamOutcome {
+    let Ok(service_c) = CString::new(service) else {
+        return PamOutcome::SystemError;
+    };
+    let Ok(user_c) = CString::new(credentials.username.as_str()) else {
+        return PamOutcome::SystemError;
+    };
+    let mut appdata = ConversationData {
+        username: credentials.username.clone(),
+        password: credentials.password.clone(),
+    };
+    let conversation = PamConversation {
+        conv: Some(conversation_callback),
+        appdata_ptr: (&mut appdata as *mut ConversationData).cast::<c_void>(),
+    };
+    let mut handle: *mut c_void = ptr::null_mut();
+    let start_code = unsafe {
+        pam_start(
+            service_c.as_ptr(),
+            user_c.as_ptr(),
+            &conversation,
+            &mut handle,
+        )
+    };
+    if start_code != PAM_SUCCESS || handle.is_null() {
+        return PamOutcome::from_code(start_code);
+    }
+    let auth_code = unsafe { pam_authenticate(handle, 0) };
+    let outcome = if auth_code == PAM_SUCCESS {
+        let account_code = unsafe { pam_acct_mgmt(handle, 0) };
+        PamOutcome::from_code(account_code)
+    } else {
+        PamOutcome::from_code(auth_code)
+    };
+    unsafe {
+        pam_end(handle, auth_code);
+    }
+    outcome
+}
+
+struct ConversationData {
+    username: String,
+    password: String,
+}
+
+unsafe extern "C" fn conversation_callback(
+    num_msg: c_int,
+    msg: *const *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata_ptr: *mut c_void,
+) -> c_int {
+    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
+        return PAM_CONV_ERR;
+    }
+    let data = unsafe { &*(appdata_ptr as *const ConversationData) };
+    let count = num_msg as usize;
+    let array =
+        unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
+    if array.is_null() {
+        return PAM_CONV_ERR;
+    }
+    for index in 0..count {
+        let message_ptr = unsafe { *msg.add(index) };
+        if message_ptr.is_null() {
+            unsafe { free_responses(array, index) };
+            return PAM_CONV_ERR;
+        }
+        let style = PromptStyle::from_code(unsafe { (*message_ptr).msg_style });
+        let answer = match style {
+            PromptStyle::EchoOff => Some(data.password.as_str()),
+            PromptStyle::EchoOn => Some(data.username.as_str()),
+            PromptStyle::ErrorMsg | PromptStyle::TextInfo => None,
+            PromptStyle::Unknown(_) => {
+                unsafe { free_responses(array, index) };
+                return PAM_CONV_ERR;
+            }
+        };
+        let response = unsafe { &mut *array.add(index) };
+        response.resp_retcode = 0;
+        response.resp = match answer {
+            Some(text) => dup_c_string(text),
+            None => ptr::null_mut(),
+        };
+        if answer.is_some() && response.resp.is_null() {
+            unsafe { free_responses(array, index) };
+            return PAM_CONV_ERR;
+        }
+    }
+    unsafe {
+        *resp = array;
+    }
+    PAM_SUCCESS
+}
+
+fn dup_c_string(text: &str) -> *mut c_char {
+    let bytes = text.as_bytes();
+    let pointer = unsafe { libc::malloc(bytes.len() + 1) } as *mut c_char;
+    if pointer.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
+        *pointer.cast::<u8>().add(bytes.len()) = 0;
+    }
+    pointer
+}
+
+unsafe fn free_responses(array: *mut PamResponse, filled: usize) {
+    for index in 0..filled {
+        let response = unsafe { &mut *array.add(index) };
+        if !response.resp.is_null() {
+            unsafe { libc::free(response.resp.cast::<c_void>()) };
+        }
+    }
+    unsafe { libc::free(array.cast::<c_void>()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_styles_map_to_answers() {
+        let credentials = PamCredentials {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        assert_eq!(
+            PromptStyle::from_code(PAM_PROMPT_ECHO_OFF).answer(&credentials),
+            Some("secret")
+        );
+        assert_eq!(
+            PromptStyle::from_code(PAM_PROMPT_ECHO_ON).answer(&credentials),
+            Some("alice")
+        );
+        assert_eq!(
+            PromptStyle::from_code(PAM_ERROR_MSG).answer(&credentials),
+            None
+        );
+        assert_eq!(
+            PromptStyle::from_code(PAM_TEXT_INFO).answer(&credentials),
+            None
+        );
+        assert_eq!(PromptStyle::from_code(99).answer(&credentials), None);
+        assert_eq!(PromptStyle::from_code(99), PromptStyle::Unknown(99));
+    }
+
+    #[test]
+    fn pam_codes_classify_to_documented_outcomes() {
+        assert_eq!(PamOutcome::from_code(0), PamOutcome::Success);
+        assert!(PamOutcome::from_code(0).is_success());
+        assert_eq!(PamOutcome::from_code(7), PamOutcome::AuthFailed);
+        assert_eq!(PamOutcome::from_code(8), PamOutcome::CredInsufficient);
+        assert_eq!(PamOutcome::from_code(9), PamOutcome::AuthInfoUnavailable);
+        assert_eq!(PamOutcome::from_code(10), PamOutcome::UserUnknown);
+        assert_eq!(PamOutcome::from_code(11), PamOutcome::MaxTries);
+        assert_eq!(PamOutcome::from_code(12), PamOutcome::NewAuthTokenRequired);
+        assert_eq!(PamOutcome::from_code(13), PamOutcome::AccountExpired);
+        assert_eq!(PamOutcome::from_code(16), PamOutcome::CredentialsExpired);
+        assert_eq!(PamOutcome::from_code(19), PamOutcome::ConversationError);
+        assert_eq!(PamOutcome::from_code(4), PamOutcome::SystemError);
+        assert_eq!(PamOutcome::from_code(3), PamOutcome::Other(3));
+        assert!(!PamOutcome::from_code(7).is_success());
+    }
+
+    #[test]
+    fn missing_service_does_not_authenticate() {
+        let credentials = PamCredentials {
+            username: "tinshell-no-such-user".into(),
+            password: "x".into(),
+        };
+        let outcome = authenticate("tinshell-missing-service", &credentials);
+        assert!(!outcome.is_success());
+    }
+}

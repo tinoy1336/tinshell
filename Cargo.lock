@@ -582,6 +582,15 @@ name = "tinshell-fs"
 version = "0.1.0"
 
 [[package]]
+name = "tinshell-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "tinshell-log"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +602,17 @@ name = "tinshell-paths"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "tinshell-services"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-paths",
 ]
 
 [[package]]

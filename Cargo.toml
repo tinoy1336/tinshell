@@ -9,6 +9,8 @@ members = [
   "crates/tinshell-theme",
   "crates/tinshell-draw",
   "crates/tinshell-window",
+  "crates/tinshell-ipc",
+  "crates/tinshell-services",
 ]
 
 [workspace.package]
