@@ -1,0 +1,14 @@
+[package]
+name = "tinshell-draw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairo-rs.workspace = true
+pango.workspace = true
+pangocairo.workspace = true
+tinshell-theme = { path = "../tinshell-theme" }
+
+[lints]
+workspace = true

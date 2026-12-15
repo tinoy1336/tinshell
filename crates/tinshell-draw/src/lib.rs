@@ -1,0 +1,1022 @@
+//! Cairo and Pango drawing primitives for tinshell v2.
+//!
+//! Shapes, rounded rectangles, rings, gradients, opacity groups and text use
+//! the system Cairo and Pango libraries. Ring geometry follows the applet
+//! drawing helpers: rings sweep clockwise from the top, and overlapping rings
+//! split into non-overlapping bands with screen-blended colours.
+//!
+//! Frost blur is compositor side. `Frost` carries the radius and ignore-alpha
+//! values a glass surface requests, and `fill_frost` paints its translucent
+//! fill.
+
+use std::f64::consts::{PI, TAU};
+
+use cairo::{
+    Context, Error as CairoError, Format, ImageSurface, LineCap, LinearGradient, Operator,
+};
+use pango::{AttrColor, AttrList, AttrSize, EllipsizeMode, FontDescription, Layout, Weight};
+use pangocairo::functions::{create_context, show_layout};
+use tinshell_theme::{Colour, FONT_FAMILY};
+
+/// Straight alpha colour with 0..1 channels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Paint {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl Paint {
+    pub const fn new(r: f64, g: f64, b: f64, a: f64) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn from_rgb8(r: u8, g: u8, b: u8, a: f64) -> Self {
+        Self {
+            r: f64::from(r) / 255.0,
+            g: f64::from(g) / 255.0,
+            b: f64::from(b) / 255.0,
+            a,
+        }
+    }
+
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.a = alpha;
+        self
+    }
+
+    fn apply(self, cr: &Context) {
+        cr.set_source_rgba(self.r, self.g, self.b, self.a);
+    }
+}
+
+impl From<Colour> for Paint {
+    fn from(colour: Colour) -> Self {
+        let (r, g, b, a) = colour.channels();
+        Self { r, g, b, a }
+    }
+}
+
+/// Axis-aligned rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub const fn right(self) -> f64 {
+        self.x + self.width
+    }
+
+    pub const fn bottom(self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// Point in surface coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Corner radii for a rounded rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerRadii {
+    pub top_left: f64,
+    pub top_right: f64,
+    pub bottom_right: f64,
+    pub bottom_left: f64,
+}
+
+impl CornerRadii {
+    pub const fn uniform(radius: f64) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    pub const fn zero() -> Self {
+        Self::uniform(0.0)
+    }
+}
+
+/// Stroke cap style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCapStyle {
+    Butt,
+    Round,
+    Square,
+}
+
+impl LineCapStyle {
+    fn to_cairo(self) -> LineCap {
+        match self {
+            LineCapStyle::Butt => LineCap::Butt,
+            LineCapStyle::Round => LineCap::Round,
+            LineCapStyle::Square => LineCap::Square,
+        }
+    }
+}
+
+/// One colour stop in a linear gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub offset: f64,
+    pub colour: Paint,
+}
+
+impl GradientStop {
+    pub const fn new(offset: f64, colour: Paint) -> Self {
+        Self { offset, colour }
+    }
+}
+
+/// Non-overlapping ring arc segment. Angles are percentages from the top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingSpec {
+    pub start: f64,
+    pub end: f64,
+    pub colour: Paint,
+}
+
+/// Ring sharing a start angle with other rings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlapRing {
+    pub value: f64,
+    pub colour: Paint,
+    pub radius_offset: f64,
+    pub thickness: Option<f64>,
+}
+
+/// A ring radius group and its resolved segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingGroup {
+    pub radius: f64,
+    pub thickness: f64,
+    pub segments: Vec<RingSpec>,
+}
+
+/// Compositor blur request painted under a translucent glass fill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frost {
+    pub colour: Paint,
+    pub radius: f64,
+    pub ignore_alpha: f64,
+}
+
+/// Font weight for drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextStyleWeight {
+    Normal,
+    Bold,
+}
+
+/// Text style for Pango layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub family: String,
+    pub size_px: f64,
+    pub colour: Paint,
+    pub weight: TextStyleWeight,
+    pub ellipsize: bool,
+    pub wrap_width: Option<f64>,
+}
+
+impl TextStyle {
+    /// Body text style using the suite face and token.
+    pub fn new(size_px: f64, colour: impl Into<Paint>) -> Self {
+        Self {
+            family: FONT_FAMILY.to_string(),
+            size_px,
+            colour: colour.into(),
+            weight: TextStyleWeight::Normal,
+            ellipsize: false,
+            wrap_width: None,
+        }
+    }
+
+    pub fn bold(mut self) -> Self {
+        self.weight = TextStyleWeight::Bold;
+        self
+    }
+
+    pub fn ellipsized(mut self) -> Self {
+        self.ellipsize = true;
+        self
+    }
+
+    pub fn with_wrap_width(mut self, width: f64) -> Self {
+        self.wrap_width = Some(width);
+        self
+    }
+}
+
+/// Pango layout extents in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutMetrics {
+    pub logical_x: f64,
+    pub logical_y: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub ink_x: f64,
+    pub ink_y: f64,
+    pub ink_width: f64,
+    pub ink_height: f64,
+}
+
+impl LayoutMetrics {
+    /// Rounded horizontal adjustment that centres ink inside its logical box.
+    pub fn ink_center_offset_x(&self) -> f64 {
+        ((self.ink_x + self.ink_width / 2.0) - (self.logical_x + self.logical_width / 2.0)).round()
+    }
+}
+
+/// Cairo toy text extents in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphExtents {
+    pub x_bearing: f64,
+    pub y_bearing: f64,
+    pub width: f64,
+    pub height: f64,
+    pub x_advance: f64,
+    pub y_advance: f64,
+}
+
+impl From<cairo::TextExtents> for GlyphExtents {
+    fn from(extents: cairo::TextExtents) -> Self {
+        Self {
+            x_bearing: extents.x_bearing(),
+            y_bearing: extents.y_bearing(),
+            width: extents.width(),
+            height: extents.height(),
+            x_advance: extents.x_advance(),
+            y_advance: extents.y_advance(),
+        }
+    }
+}
+
+/// Clamp a value to `[0, 1]`.
+pub fn clamp01(value: f64) -> f64 {
+    value.clamp(0.0, 1.0)
+}
+
+/// Resolve a ring segment to Cairo angles, matching the v1 sweep rules.
+pub fn ring_angles(start: f64, end: f64, ring_fill: f64, base_angle: f64) -> Option<(f64, f64)> {
+    let fill = clamp01(ring_fill);
+    if fill < 0.001 {
+        return None;
+    }
+    let s = start.clamp(0.0, 100.0);
+    let e = end.clamp(s, 100.0);
+    if e <= s {
+        return None;
+    }
+    let a1 = base_angle + (TAU * s / 100.0) * fill;
+    let a2 = base_angle + (TAU * e / 100.0) * fill;
+    Some((a1, a2))
+}
+
+/// Screen-equivalent blend across colours with averaged alpha.
+pub fn blend_screen(colours: &[Paint]) -> Paint {
+    let mut r_prod = 1.0;
+    let mut g_prod = 1.0;
+    let mut b_prod = 1.0;
+    let mut alpha = 0.0;
+    for colour in colours {
+        r_prod *= 1.0 - colour.r;
+        g_prod *= 1.0 - colour.g;
+        b_prod *= 1.0 - colour.b;
+        alpha += colour.a;
+    }
+    Paint::new(
+        1.0 - r_prod,
+        1.0 - g_prod,
+        1.0 - b_prod,
+        if colours.is_empty() {
+            0.0
+        } else {
+            alpha / colours.len() as f64
+        },
+    )
+}
+
+/// Decompose overlapping rings into per-radius non-overlapping segments.
+///
+/// Groups keep first-seen radius order. Within a same-radius group, rings
+/// sort by sweep value and each band carries the blend of rings reaching it.
+pub fn overlap_ring_groups(
+    rings: &[OverlapRing],
+    radius: f64,
+    default_thickness: f64,
+) -> Vec<RingGroup> {
+    let active: Vec<&OverlapRing> = rings
+        .iter()
+        .filter(|ring| ring.value > 0.0 && ring.value <= 100.0)
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: Vec<(f64, Vec<&OverlapRing>)> = Vec::new();
+    for ring in active {
+        let group_radius = radius + ring.radius_offset;
+        if let Some((_, list)) = groups.iter_mut().find(|(r, _)| *r == group_radius) {
+            list.push(ring);
+        } else {
+            groups.push((group_radius, vec![ring]));
+        }
+    }
+    let mut result = Vec::new();
+    for (group_radius, group) in groups {
+        let thickness = group[0].thickness.unwrap_or(default_thickness);
+        if group.len() == 1 {
+            let ring = group[0];
+            result.push(RingGroup {
+                radius: group_radius,
+                thickness,
+                segments: vec![RingSpec {
+                    start: 0.0,
+                    end: ring.value,
+                    colour: ring.colour,
+                }],
+            });
+            continue;
+        }
+        let mut sorted = group.clone();
+        sorted.sort_by(|a, b| a.value.total_cmp(&b.value));
+        let mut segments = Vec::new();
+        let mut prev = 0.0;
+        for ring in &sorted {
+            if ring.value <= prev {
+                continue;
+            }
+            let contributing: Vec<Paint> = sorted
+                .iter()
+                .filter(|candidate| candidate.value >= ring.value)
+                .map(|candidate| candidate.colour)
+                .collect();
+            segments.push(RingSpec {
+                start: prev,
+                end: ring.value,
+                colour: blend_screen(&contributing),
+            });
+            prev = ring.value;
+        }
+        if !segments.is_empty() {
+            result.push(RingGroup {
+                radius: group_radius,
+                thickness,
+                segments,
+            });
+        }
+    }
+    result
+}
+
+/// Drawing context wrapper around one Cairo context.
+pub struct Canvas<'a> {
+    cr: &'a Context,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(cr: &'a Context) -> Self {
+        Self { cr }
+    }
+
+    /// Create an ARGB32 image surface and its context.
+    pub fn new_surface(width: i32, height: i32) -> Result<(ImageSurface, Context), CairoError> {
+        let surface = ImageSurface::create(Format::ARgb32, width, height)?;
+        let cr = Context::new(&surface)?;
+        Ok((surface, cr))
+    }
+
+    /// Underlying Cairo context.
+    pub fn context(&self) -> &Context {
+        self.cr
+    }
+
+    /// Fill the whole target with a colour.
+    pub fn clear(&self, colour: impl Into<Paint>) {
+        let paint = colour.into();
+        let _ = self.cr.save();
+        self.cr.set_operator(Operator::Source);
+        paint.apply(self.cr);
+        let _ = self.cr.paint();
+        let _ = self.cr.restore();
+    }
+
+    /// Fill an axis-aligned rectangle.
+    pub fn fill_rect(&self, rect: Rect, colour: impl Into<Paint>) {
+        colour.into().apply(self.cr);
+        self.cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+        let _ = self.cr.fill();
+    }
+
+    /// Stroke an axis-aligned rectangle.
+    pub fn stroke_rect(&self, rect: Rect, colour: impl Into<Paint>, line_width: f64) {
+        colour.into().apply(self.cr);
+        self.cr.set_line_width(line_width);
+        self.cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+        let _ = self.cr.stroke();
+    }
+
+    /// Append a rounded rectangle path to the current path.
+    pub fn rounded_rect_path(&self, rect: Rect, radii: CornerRadii) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let max = rect.width.min(rect.height) / 2.0;
+        let tl = radii.top_left.clamp(0.0, max);
+        let tr = radii.top_right.clamp(0.0, max);
+        let br = radii.bottom_right.clamp(0.0, max);
+        let bl = radii.bottom_left.clamp(0.0, max);
+        let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
+
+        self.cr.new_sub_path();
+        if tr > 0.0 {
+            self.cr.arc(x + w - tr, y + tr, tr, -PI / 2.0, 0.0);
+        } else {
+            self.cr.line_to(x + w, y);
+        }
+        if br > 0.0 {
+            self.cr.arc(x + w - br, y + h - br, br, 0.0, PI / 2.0);
+        } else {
+            self.cr.line_to(x + w, y + h);
+        }
+        if bl > 0.0 {
+            self.cr.arc(x + bl, y + h - bl, bl, PI / 2.0, PI);
+        } else {
+            self.cr.line_to(x, y + h);
+        }
+        if tl > 0.0 {
+            self.cr.arc(x + tl, y + tl, tl, PI, 3.0 * PI / 2.0);
+        } else {
+            self.cr.line_to(x, y);
+        }
+        self.cr.close_path();
+    }
+
+    /// Fill a rounded rectangle.
+    pub fn fill_rounded_rect(&self, rect: Rect, radii: CornerRadii, colour: impl Into<Paint>) {
+        colour.into().apply(self.cr);
+        self.cr.new_path();
+        self.rounded_rect_path(rect, radii);
+        let _ = self.cr.fill();
+    }
+
+    /// Stroke a rounded rectangle.
+    pub fn stroke_rounded_rect(
+        &self,
+        rect: Rect,
+        radii: CornerRadii,
+        colour: impl Into<Paint>,
+        line_width: f64,
+    ) {
+        colour.into().apply(self.cr);
+        self.cr.set_line_width(line_width);
+        self.cr.new_path();
+        self.rounded_rect_path(rect, radii);
+        let _ = self.cr.stroke();
+    }
+
+    /// Fill a circle.
+    pub fn fill_circle(&self, cx: f64, cy: f64, radius: f64, colour: impl Into<Paint>) {
+        colour.into().apply(self.cr);
+        self.cr.new_path();
+        self.cr.arc(cx, cy, radius, 0.0, TAU);
+        let _ = self.cr.fill();
+    }
+
+    /// Stroke a circle.
+    pub fn stroke_circle(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        colour: impl Into<Paint>,
+        line_width: f64,
+    ) {
+        colour.into().apply(self.cr);
+        self.cr.set_line_width(line_width);
+        self.cr.new_path();
+        self.cr.arc(cx, cy, radius, 0.0, TAU);
+        let _ = self.cr.stroke();
+    }
+
+    /// Stroke one arc segment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_arc(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        angle_start: f64,
+        angle_end: f64,
+        colour: impl Into<Paint>,
+        line_width: f64,
+        cap: LineCapStyle,
+    ) {
+        colour.into().apply(self.cr);
+        self.cr.set_line_width(line_width);
+        self.cr.set_line_cap(cap.to_cairo());
+        self.cr.new_path();
+        self.cr.arc(cx, cy, radius, angle_start, angle_end);
+        let _ = self.cr.stroke();
+    }
+
+    /// Fill a rectangle with a linear gradient.
+    pub fn fill_rect_linear_gradient(
+        &self,
+        rect: Rect,
+        start: Point,
+        end: Point,
+        stops: &[GradientStop],
+    ) {
+        let gradient = LinearGradient::new(start.x, start.y, end.x, end.y);
+        for stop in stops {
+            gradient.add_color_stop_rgba(
+                stop.offset,
+                stop.colour.r,
+                stop.colour.g,
+                stop.colour.b,
+                stop.colour.a,
+            );
+        }
+        let _ = self.cr.save();
+        self.cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+        self.cr.clip();
+        let _ = self.cr.set_source(&gradient);
+        let _ = self.cr.paint();
+        let _ = self.cr.restore();
+    }
+
+    /// Fill a rounded rectangle with a linear gradient.
+    pub fn fill_rounded_rect_linear_gradient(
+        &self,
+        rect: Rect,
+        radii: CornerRadii,
+        start: Point,
+        end: Point,
+        stops: &[GradientStop],
+    ) {
+        let gradient = LinearGradient::new(start.x, start.y, end.x, end.y);
+        for stop in stops {
+            gradient.add_color_stop_rgba(
+                stop.offset,
+                stop.colour.r,
+                stop.colour.g,
+                stop.colour.b,
+                stop.colour.a,
+            );
+        }
+        let _ = self.cr.save();
+        self.cr.new_path();
+        self.rounded_rect_path(rect, radii);
+        self.cr.clip();
+        let _ = self.cr.set_source(&gradient);
+        let _ = self.cr.paint();
+        let _ = self.cr.restore();
+    }
+
+    /// Draw non-overlapping ring arcs in declaration order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rings(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        thickness: f64,
+        rings: &[RingSpec],
+        ring_fill: f64,
+        cap: LineCapStyle,
+    ) {
+        if clamp01(ring_fill) < 0.001 {
+            return;
+        }
+        self.cr.set_line_width(thickness);
+        self.cr.set_line_cap(cap.to_cairo());
+        for ring in rings {
+            if let Some((a1, a2)) = ring_angles(ring.start, ring.end, ring_fill, -PI / 2.0) {
+                ring.colour.apply(self.cr);
+                self.cr.new_path();
+                self.cr.arc(cx, cy, radius, a1, a2);
+                let _ = self.cr.stroke();
+            }
+        }
+    }
+
+    /// Draw overlapping rings sharing a start angle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overlap_rings(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        thickness: f64,
+        rings: &[OverlapRing],
+        ring_fill: f64,
+        base_angle: f64,
+    ) {
+        if clamp01(ring_fill) < 0.001 {
+            return;
+        }
+        for group in overlap_ring_groups(rings, radius, thickness) {
+            self.cr.set_line_width(group.thickness);
+            self.cr.set_line_cap(LineCap::Butt);
+            for segment in &group.segments {
+                if let Some((a1, a2)) =
+                    ring_angles(segment.start, segment.end, ring_fill, base_angle)
+                {
+                    segment.colour.apply(self.cr);
+                    self.cr.new_path();
+                    self.cr.arc(cx, cy, group.radius, a1, a2);
+                    let _ = self.cr.stroke();
+                }
+            }
+        }
+    }
+
+    /// Draw a closure into an offscreen group and composite it at `alpha`.
+    pub fn paint_group(&self, alpha: f64, draw: impl FnOnce(&Canvas)) {
+        self.cr.push_group();
+        draw(&Canvas::new(self.cr));
+        let _ = self.cr.pop_group_to_source();
+        let _ = self.cr.paint_with_alpha(alpha);
+    }
+
+    /// Paint a translucent glass fill and return its blur request.
+    pub fn fill_frost(&self, rect: Rect, radii: CornerRadii, frost: &Frost) -> Frost {
+        self.fill_rounded_rect(rect, radii, frost.colour);
+        *frost
+    }
+
+    /// Draw a glyph centred with Cairo toy text metrics.
+    ///
+    /// Returns the text extents used for centring. Shadow is drawn first at
+    /// the same offset as the suite text shadow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glyph(
+        &self,
+        cx: f64,
+        cy: f64,
+        text: &str,
+        family: &str,
+        size_px: f64,
+        colour: impl Into<Paint>,
+        weight: TextStyleWeight,
+        shadow: Option<(Paint, f64)>,
+    ) -> Result<GlyphExtents, CairoError> {
+        let cairo_weight = match weight {
+            TextStyleWeight::Normal => cairo::FontWeight::Normal,
+            TextStyleWeight::Bold => cairo::FontWeight::Bold,
+        };
+        self.cr
+            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
+        self.cr.set_font_size(size_px);
+        let extents: GlyphExtents = self.cr.text_extents(text)?.into();
+        let tx = cx - extents.width / 2.0 - extents.x_bearing;
+        let ty = cy - extents.height / 2.0 - extents.y_bearing;
+        if let Some((shadow_colour, offset)) = shadow {
+            shadow_colour.apply(self.cr);
+            self.cr.new_path();
+            self.cr.move_to(tx + offset, ty + offset);
+            self.cr.show_text(text)?;
+            self.cr.new_path();
+        }
+        colour.into().apply(self.cr);
+        self.cr.move_to(tx, ty);
+        self.cr.show_text(text)?;
+        Ok(extents)
+    }
+
+    /// Build a Pango layout with attribute-sized text in pixels.
+    pub fn pango_layout(&self, text: &str, style: &TextStyle) -> Layout {
+        let context = create_context(self.cr);
+        let mut description = FontDescription::new();
+        description.set_family(&style.family);
+        match style.weight {
+            TextStyleWeight::Normal => description.set_weight(Weight::Normal),
+            TextStyleWeight::Bold => description.set_weight(Weight::Bold),
+        }
+        let layout = Layout::new(&context);
+        layout.set_font_description(Some(&description));
+        layout.set_text(text);
+        let attrs = AttrList::new();
+        let red = (style.colour.r.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let green = (style.colour.g.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let blue = (style.colour.b.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let alpha = (style.colour.a.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        attrs.insert(AttrColor::new_foreground(red, green, blue));
+        attrs.insert(pango::AttrInt::new_foreground_alpha(alpha));
+        attrs.insert(AttrSize::new_size_absolute(
+            (style.size_px * f64::from(pango::SCALE)).round() as i32,
+        ));
+        layout.set_attributes(Some(&attrs));
+        if style.ellipsize {
+            layout.set_ellipsize(EllipsizeMode::End);
+        }
+        if let Some(width) = style.wrap_width {
+            layout.set_width((width * f64::from(pango::SCALE)).round() as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+        }
+        layout
+    }
+
+    /// Measure a Pango layout extents in pixels.
+    pub fn layout_metrics(&self, layout: &Layout) -> LayoutMetrics {
+        let (ink, logical) = layout.extents();
+        let scale = f64::from(pango::SCALE);
+        LayoutMetrics {
+            logical_x: f64::from(logical.x()) / scale,
+            logical_y: f64::from(logical.y()) / scale,
+            logical_width: f64::from(logical.width()) / scale,
+            logical_height: f64::from(logical.height()) / scale,
+            ink_x: f64::from(ink.x()) / scale,
+            ink_y: f64::from(ink.y()) / scale,
+            ink_width: f64::from(ink.width()) / scale,
+            ink_height: f64::from(ink.height()) / scale,
+        }
+    }
+
+    /// Draw a Pango layout at `(x, y)` and return its metrics.
+    pub fn draw_text(&self, x: f64, y: f64, text: &str, style: &TextStyle) -> LayoutMetrics {
+        let layout = self.pango_layout(text, style);
+        let metrics = self.layout_metrics(&layout);
+        self.cr.move_to(x, y);
+        show_layout(self.cr, &layout);
+        metrics
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surface_pixel(surface: &ImageSurface, x: i32, y: i32) -> (u8, u8, u8, u8) {
+        let stride = surface.stride();
+        let mut pixel = (0, 0, 0, 0);
+        surface
+            .with_data(|data| {
+                let offset = (y * stride + x * 4) as usize;
+                pixel = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+            })
+            .unwrap();
+        pixel
+    }
+
+    #[test]
+    fn ring_angles_follow_start_end_and_fill_rules() {
+        let base = -PI / 2.0;
+        assert_eq!(ring_angles(0.0, 50.0, 0.0, base), None);
+        assert_eq!(ring_angles(0.0, 50.0, 0.0005, base), None);
+        assert_eq!(ring_angles(50.0, 50.0, 1.0, base), None);
+        assert_eq!(ring_angles(60.0, 50.0, 1.0, base), None);
+        let (a1, a2) = ring_angles(25.0, 75.0, 1.0, base).unwrap();
+        assert_eq!(a1, base + TAU * 25.0 / 100.0);
+        assert_eq!(a2, base + TAU * 75.0 / 100.0);
+        let (b1, b2) = ring_angles(-10.0, 150.0, 0.5, base).unwrap();
+        assert_eq!(b1, base);
+        assert_eq!(b2, base + TAU * 100.0 / 100.0 * 0.5);
+    }
+
+    #[test]
+    fn blend_screen_matches_screen_equivalent_formula() {
+        let a = Paint::new(0.5, 0.25, 0.0, 0.5);
+        let b = Paint::new(0.5, 0.5, 1.0, 1.0);
+        let blended = blend_screen(&[a, b]);
+        assert_eq!(blended.r, 0.75);
+        assert_eq!(blended.g, 0.625);
+        assert_eq!(blended.b, 1.0);
+        assert_eq!(blended.a, 0.75);
+    }
+
+    #[test]
+    fn overlap_groups_sort_split_and_blend_segments() {
+        let red = Paint::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Paint::new(0.0, 0.0, 1.0, 1.0);
+        let rings = [
+            OverlapRing {
+                value: 75.0,
+                colour: red,
+                radius_offset: 0.0,
+                thickness: None,
+            },
+            OverlapRing {
+                value: 25.0,
+                colour: blue,
+                radius_offset: 0.0,
+                thickness: None,
+            },
+        ];
+        let groups = overlap_ring_groups(&rings, 10.0, 2.0);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.radius, 10.0);
+        assert_eq!(group.thickness, 2.0);
+        assert_eq!(group.segments.len(), 2);
+        assert_eq!(group.segments[0].start, 0.0);
+        assert_eq!(group.segments[0].end, 25.0);
+        assert_eq!(group.segments[0].colour, blend_screen(&[red, blue]));
+        assert_eq!(group.segments[1].start, 25.0);
+        assert_eq!(group.segments[1].end, 75.0);
+        assert_eq!(group.segments[1].colour, red);
+    }
+
+    #[test]
+    fn overlap_groups_separate_radii_and_drop_inactive() {
+        let colour = Paint::new(1.0, 1.0, 1.0, 1.0);
+        let rings = [
+            OverlapRing {
+                value: 0.0,
+                colour,
+                radius_offset: 0.0,
+                thickness: None,
+            },
+            OverlapRing {
+                value: 150.0,
+                colour,
+                radius_offset: 0.0,
+                thickness: None,
+            },
+            OverlapRing {
+                value: 50.0,
+                colour,
+                radius_offset: 3.0,
+                thickness: Some(4.0),
+            },
+            OverlapRing {
+                value: 50.0,
+                colour,
+                radius_offset: 0.0,
+                thickness: None,
+            },
+        ];
+        let groups = overlap_ring_groups(&rings, 10.0, 2.0);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].radius, 13.0);
+        assert_eq!(groups[0].thickness, 4.0);
+        assert_eq!(groups[1].radius, 10.0);
+        assert_eq!(groups[1].segments.len(), 1);
+    }
+
+    #[test]
+    fn overlap_blend_single_colour_is_screen_of_one() {
+        let colour = Paint::new(0.25, 0.5, 0.75, 0.4);
+        assert_eq!(blend_screen(&[colour]), colour);
+    }
+
+    #[test]
+    fn fill_rect_sets_exact_centre_and_edge_pixels() {
+        let (surface, cr) = Canvas::new_surface(4, 4).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 1.0));
+        canvas.fill_rect(
+            Rect::new(1.0, 1.0, 2.0, 2.0),
+            Paint::from_rgb8(255, 0, 0, 1.0),
+        );
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 0, 0), (0, 0, 0, 255));
+        assert_eq!(surface_pixel(&surface, 1, 1), (255, 0, 0, 255));
+        assert_eq!(surface_pixel(&surface, 2, 2), (255, 0, 0, 255));
+        assert_eq!(surface_pixel(&surface, 3, 3), (0, 0, 0, 255));
+    }
+
+    #[test]
+    fn rounded_rect_keeps_corners_empty_and_edges_filled() {
+        let (surface, cr) = Canvas::new_surface(8, 8).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        canvas.fill_rounded_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            CornerRadii::uniform(4.0),
+            Paint::from_rgb8(0, 255, 0, 1.0),
+        );
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
+        assert_eq!(surface_pixel(&surface, 7, 0).3, 0);
+        assert_eq!(surface_pixel(&surface, 4, 4), (0, 255, 0, 255));
+        assert_eq!(surface_pixel(&surface, 4, 1), (0, 255, 0, 255));
+        assert_eq!(surface_pixel(&surface, 1, 4), (0, 255, 0, 255));
+    }
+
+    #[test]
+    fn circle_and_stroke_geometry_hits_expected_pixels() {
+        let (surface, cr) = Canvas::new_surface(16, 16).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        canvas.fill_circle(8.0, 8.0, 4.0, Paint::from_rgb8(0, 0, 255, 1.0));
+        canvas.stroke_circle(8.0, 8.0, 6.0, Paint::from_rgb8(255, 255, 255, 1.0), 2.0);
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 8, 8), (0, 0, 255, 255));
+        assert_eq!(surface_pixel(&surface, 8, 2), (255, 255, 255, 255));
+        assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
+    }
+
+    #[test]
+    fn linear_gradient_hits_endpoint_colours() {
+        let (surface, cr) = Canvas::new_surface(4, 1).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        canvas.fill_rect_linear_gradient(
+            Rect::new(0.0, 0.0, 4.0, 1.0),
+            Point::new(0.5, 0.0),
+            Point::new(3.5, 0.0),
+            &[
+                GradientStop::new(0.0, Paint::from_rgb8(255, 0, 0, 1.0)),
+                GradientStop::new(1.0, Paint::from_rgb8(0, 0, 255, 1.0)),
+            ],
+        );
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 0, 0), (255, 0, 0, 255));
+        assert_eq!(surface_pixel(&surface, 3, 0), (0, 0, 255, 255));
+    }
+
+    #[test]
+    fn opacity_group_composites_at_half_alpha() {
+        let (surface, cr) = Canvas::new_surface(2, 2).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 1.0));
+        canvas.paint_group(0.5, |group| {
+            group.fill_rect(
+                Rect::new(0.0, 0.0, 2.0, 2.0),
+                Paint::from_rgb8(255, 255, 255, 1.0),
+            );
+        });
+        surface.flush();
+        let (r, g, b, a) = surface_pixel(&surface, 1, 1);
+        assert_eq!((r, g, b, a), (128, 128, 128, 255));
+    }
+
+    #[test]
+    fn frost_fill_paints_colour_and_returns_request() {
+        let (surface, cr) = Canvas::new_surface(2, 2).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        let frost = Frost {
+            colour: Paint::from_rgb8(10, 12, 17, 1.0),
+            radius: 20.0,
+            ignore_alpha: 0.2,
+        };
+        let request = canvas.fill_frost(Rect::new(0.0, 0.0, 2.0, 2.0), CornerRadii::zero(), &frost);
+        assert_eq!(request, frost);
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 1, 1), (10, 12, 17, 255));
+    }
+
+    #[test]
+    fn pango_layout_metrics_and_ink_offset_work_for_body_text() {
+        let (_surface, cr) = Canvas::new_surface(50, 20).unwrap();
+        let canvas = Canvas::new(&cr);
+        let style = TextStyle::new(12.0, Paint::from_rgb8(230, 230, 230, 1.0));
+        let layout = canvas.pango_layout("hello", &style);
+        let metrics = canvas.layout_metrics(&layout);
+        assert!(metrics.logical_width > 0.0);
+        assert!(metrics.logical_height > 0.0);
+        assert!(metrics.ink_width > 0.0);
+        assert!(metrics.ink_center_offset_x().is_finite());
+        assert!(canvas.draw_text(0.0, 0.0, "hello", &style).logical_width > 0.0);
+    }
+
+    #[test]
+    fn round_rect_path_is_used_by_stroke_without_panicking() {
+        let (surface, cr) = Canvas::new_surface(10, 10).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        canvas.stroke_rounded_rect(
+            Rect::new(1.0, 1.0, 8.0, 8.0),
+            CornerRadii::uniform(2.0),
+            Paint::from_rgb8(255, 0, 255, 1.0),
+            1.0,
+        );
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
+        assert!(surface_pixel(&surface, 5, 1).3 > 0);
+    }
+}
