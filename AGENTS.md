@@ -11,12 +11,66 @@ tree` for the reference implementation.
 ## Current state
 
 Milestone 0 is discovery. This repository holds project documents and the
-derived checklists only. No crates exist yet. The Rust UI stack is not chosen:
-a spike in milestone 1 evaluates `iced` with `iced_layershell` and
-`exwlweventloop`, renders through `wgpu`, and checks glyphs, strokes, gradients,
-rounded shapes and opacity against the GTK/Cairo baseline. If that stack
-cannot meet the pixel comparison, evaluate `gpui` and record the decision here
-before app code starts.
+derived checklists only. No crates exist yet. The UI stack and the reference
+capture harness approach are decided below.
+
+## Architecture
+
+The UI is a custom Rust shell with no GTK dependency.
+
+- Wayland integration uses `layershellev` or `wayland-client` with
+  `wayland-protocols` for layer-shell surfaces, XDG windows and popups, input
+  panel, virtual keyboard, text input and IME. `sessionlockev` handles
+  `ext-session-lock-v1`.
+- All UI drawing uses `cairo-rs` 0.22.11 and `pangocairo` 0.22.9 against the
+  system Cairo and Pango. Layout, widgets, styles and input handling are Rust.
+- The UI stack evaluation compared the Rust Cairo/Pango path with the
+  gjs/Pango/Cairo baseline on 352,000 pixels at scale 2 and found zero
+  differing pixels. Renderers outside Cairo/Pango diverged: `tiny-skia` 0.12
+  differed on 23,468 of 80,000 pixels, and `cosmic-text` 0.19 differed on
+  17,479 of 240,000 pixels. `iced` with `iced_layershell` needs a `winit-core`
+  version pin to compile and its renderers cannot meet the pixel target.
+- `wgpu` 27.0.1 offscreen rendering works on the AMD iGPU. Use it for texture
+  caching and compositing only where the sampled result stays identical to the
+  Cairo reference. Avoid per-frame CPU rasterization for animated elements
+  where a GPU path or cached texture remains pixel-identical.
+- GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. The Rust
+  layout and style engine must reproduce the measured geometry, colours, text
+  metrics and decorations of every tinshell v1 surface.
+- The deterministic reference harness renders fixed scenarios through the old
+  Cairo/Pango path and, for full compositor checks, a headless or nested
+  compositor. `gtk4-broadwayd` offscreen snapshots are also validated for old
+  GTK widget captures. The production `GSK_RENDERER=gl` path still needs a
+  baseline comparison. Probes stay off the active workspace, use isolated
+  environment directories and distinct names, and are cleaned up by exact
+  process id.
+
+## Approved decisions
+
+- Notification popups use the shipped defaults: 15 s for normal urgency and
+  8 s for low urgency. The notification centre uses width 500 with content
+  height between 220 and 600.
+- The keyboard `enabled` default is false in tinshell v2. This is an approved
+  intentional divergence from the tinshell v1 effective default of true.
+- The greeter binds volume and power-supply events locally, and volume reports
+  no sink before login. Greeter config deployment seeds an absent file and
+  preserves an existing file. Preview mode accepts `1`, `login` and `lock`; the
+  old harness mode is replaced by the Rust test and pixel harness.
+- Polkit replies report subject kind `unix-session` from both `polkit status`
+  and `polkit register`.
+- The tinshell v2 installer runs `loginctl enable-linger` for the session user.
+- Tinshell v2 designs new CLI syntax and IPC. Every in-repo caller, including
+  scripts, keybinds, clients, probes, units and generated rules, is updated to
+  it. Installed promptd wrapper names keep their contracts for external tools.
+- The C boot splash program and its external asset contract stay. Asset
+  prerequisites are listed in `parity.md`.
+- The palette repository, revision and digest pin stay, along with the emoji
+  Unicode and CLDR inputs and the digest and drift gates.
+- The lock screen links system libpam. The polkit helper socket stays at
+  `/run/polkit/agent-helper.socket`. The `/etc/pam.d/greetd` stack, including
+  `pam_gnome_keyring`, stays unchanged.
+- No external software consumes the old applets socket line protocol. Tinshell
+  v2 replaces the wire syntax and updates every in-repo caller.
 
 ## Development isolation
 
@@ -83,7 +137,7 @@ user data is not converted.
 - `non-parity.md`: old framework and host mechanisms that are replaced, the
   replacement mechanism and the call sites that change.
 - `parity-open-questions.md`: conflicts between old docs and old code, and
-  decisions that need the user before implementation.
+  resolved decisions with evidence.
 - `progress.md`: what is done, in flight and blocked.
 
 Update `parity.md` only with a test name and evidence. Update `progress.md` at
@@ -91,20 +145,23 @@ each milestone boundary and when a blocker appears.
 
 ## Layout and interfaces
 
-No workspace layout is frozen until the stack spike chooses the UI layer. The
-interfaces that must be frozen before app work starts are the config store,
-command and IPC protocol, state directories, logging, theme tokens, drawing
-primitives, window and layer-shell abstractions, and service clients.
+The UI layer is custom Rust on Wayland and layer-shell with Cairo/Pango drawing
+and no GTK dependency. The workspace layout and the interfaces frozen before
+app work starts are the config store, command and IPC protocol, state
+directories, logging, theme tokens, drawing primitives, window and layer-shell
+abstractions, and service clients.
 
 Preserve these contracts from the old system:
 
 - Config files live at `~/.config/tinshell/<app>.json` with the same keys,
-  defaults, validation rules, tiers and seed behaviour. Each schema keeps its
+  validation rules, tiers and seed behaviour. Defaults match tinshell v1 except
+  the approved `keyboard.enabled` default of false. Each schema keeps its
   open or closed rule: the root is closed for every user app except annotate
   and notes, which are open at the root, and map objects accept unknown child
   keys. Closed schemas reject unknown keys. Saves write only keys already in
   the file plus keys the session set. The greeter keeps its config under
-  `/etc/greetd/tinshell-greeter/`.
+  `/etc/greetd/tinshell-greeter/` and deploy seeds an absent file and preserves
+  an existing one.
 - State lives under `~/.local/state/tinshell/apps/<app>/state.json`. User data
   also lives at `~/.local/share/clipboard/`, the notes storage directory,
   `~/.local/share/notes/` by default, and
@@ -115,9 +172,17 @@ Preserve these contracts from the old system:
 - One app owns each name: `org.freedesktop.Notifications`, the polkit agent
   slot, `org.freedesktop.impl.portal.desktop.tinshell-portal`, and each layer
   namespace or app id. Names that other software owns or calls stay unchanged.
-- Every app command is prefixed with the app name. Promptd client wrappers keep
-  their installed names and their fallback behaviour.
+- Every app operation carries its app prefix in the new CLI and IPC syntax.
+  Promptd client wrappers keep their installed names and their fallback
+  behaviour. All in-repo callers of the router, host and mode tools are
+  updated to the new syntax.
 - Window and layer names used by compositor rules stay unchanged.
+- The C boot splash program and its external asset contract stay. The
+  prerequisites are listed in `parity.md`.
+- The palette repository, revision and digest pin stay, along with the emoji
+  Unicode and CLDR inputs and the digest and drift gates. The lock screen links
+  system libpam. The `/etc/pam.d/greetd` stack, including `pam_gnome_keyring`,
+  and the polkit helper socket path stay unchanged.
 - Lazy apps keep the 60 s unload grace, per-owner loaded-set memory, exclusive
   restore claim and failure drop behaviour. Loaded-set files and restore claims
   are internal framework files with tinshell v2 equivalents under distinct
@@ -169,7 +234,9 @@ Rendered work also runs the pixel comparison harness against the old renderer
 and the feature tests for the affected app or applet. Compare raw pixels and
 accept zero differing pixels. Do not use model vision as pass or fail
 evidence. Run script and installation checks in the new repository before
-claiming an integration works.
+claiming an integration works. Reference captures use isolated environment
+directories and distinct names, stay off the active workspace and clean up by
+exact process id.
 
 Milestone 0 has no code, so its verification is document review against the
 old tree and the cleanliness of this repository.

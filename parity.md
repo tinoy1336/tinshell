@@ -18,22 +18,27 @@ config, state and data files are read in place at switchover; internal
 framework files are replaced with tinshell v2 equivalents under distinct
 development names.
 
+The UI stack is custom Rust on Wayland and layer-shell with `cairo-rs` and
+`pangocairo` drawing and no GTK dependency. The deterministic pixel harness
+compares every rendered scenario with the tinshell v1 reference using the rules
+in `AGENTS.md`.
+
 ## Surfaces, apps and modes
 
 | Item | Required behaviour | Status |
 | --- | --- | --- |
 | Dock layer window | One window per monitor, band height equal to `layout.pillHeight`, applet row, backdrop pill, input region, panel overlays, placement edges and margins, move mode, touch and tablet handling. | not-started |
 | Launcher window | Layer window with query entry, result list, preview row, emoji grid, centred vertical placement, scroll handover, insertion path and clipboard restore. | not-started |
-| Notification popup overlay | Full-screen overlay whose input region is the card column; newest-first stack, urgency tiers, DnD and inhibitor suppression, critical visibility, card actions, swipe and close, artwork and body markup. | not-started |
-| Notification centre | History list, grouping, clear, inhibitors control, scroll cap at `centre.maxHeight`, keymode exclusive while open, blur and close behaviour. | not-started |
+| Notification popup overlay | Full-screen overlay whose input region is the card column; newest-first stack, urgency tiers, default popup timeouts of 15 s normal and 8 s low, critical visibility, DnD and inhibitor suppression, card actions, swipe and close, artwork and body markup. | not-started |
+| Notification centre | Width 500 with content height between 220 and 600 following content; history list, grouping, clear, inhibitors control, scroll cap at `centre.maxHeight`, keymode exclusive while open, blur and close behaviour. | not-started |
 | Notification daemon | Own `org.freedesktop.Notifications`, ignore client timeout, resolve and forget entries, history memory, action handlers, persistence of unresolved entries in gsettings. | not-started |
 | Keyboard window | `keyboard-main` layer window, standard and thumbs layouts, key scale, repeat, modifiers, shift and caps state, show modes, touch and tablet behaviour, key injection through ydotool. | not-started |
-| Keyboard gate | `keyboard.enabled` read at startup; disabled mode registers only the stub reply and imports no keyboard code. | not-started |
+| Keyboard gate | `keyboard.enabled` read at startup; default is false in tinshell v2 as an approved divergence from the tinshell v1 effective default of true; disabled mode registers only the stub reply and imports no keyboard code. | not-started |
 | Clipboard capture loop | Resident capture gated on `clipboard.capture`, `wl-paste` probes with timeout, flavour selection order, GIF before PNG, own-echo 500 ms filter, content hash duplicate promotion, image and thumbnail storage. | not-started |
 | Clipboard picker | Searchable history, pinned rows, pin and delete controls, preview route, persist-images toggle, Escape and outside-click dismissal, keyboard bindings in capture phase. | not-started |
 | Promptd dialog | Single reused centred layer window; ask, approve, input, confirm, choice and form kinds; focus on map; Return and Escape; path autofill; scrolling lists; spinner and lock during validation; cancel and error handling. | not-started |
 | Promptd sudo approval | `cacheValid` handling, local `sudo -n -v` fallback, password validation with `sudo -S -k -v`, red mask and error message, three attempts then `auth-failed`, 0600 password file with newline. | not-started |
-| Polkit agent | Register and unregister on system bus, unix-session subject with active graphical session id, held `BeginAuthentication` reply, PAM helper socket conversation, cancel and failure replies, one auth at a time, no password logging. | not-started |
+| Polkit agent | Register and unregister on system bus, `unix-session` subject with active graphical session id from both status and register replies, held `BeginAuthentication` reply, PAM helper socket conversation at `/run/polkit/agent-helper.socket`, cancel and failure replies, one auth at a time, no password logging. | not-started |
 | Portal FileChooser | Own impl name, `OpenFile`, `SaveFile` and `SaveFiles` with deferred inline reply, Request `Close`, option unpacking, shared card listing, places rail, preview pane, multi-select, save-name and overwrite guards, `SaveFiles` collision check. | not-started |
 | Portal `.portal` and `portals.conf` | Install backend id `tinshell-portal`, prefer `FileChooser=tinshell-portal` without clobbering other keys, no session-bus activation file for the impl name. | not-started |
 | Notes windows | One frameless window per note, auto-save debounce, Ctrl+S save target, Ctrl+Shift+S save-as, Ctrl+Shift+T reopen, Ctrl+Z and Ctrl+Y history, title rules, storage cap prune by real mtime, session restore with geometry and workspace. | not-started |
@@ -41,12 +46,12 @@ development names.
 | Files browser windows | Multi-window browser with per-window navigation, listing generation and cancellable loads, directory monitors, sorting, hidden filter, view columns, path bar, preview pane, mkdir, rename, trash, reveal, open-with-default. | not-started |
 | Annotate windows | One window per open image, image decode, canvas zoom and pan, tool selection, strokes, text, colour history, popovers, save to suffix, copy to clipboard, multi-window registry, close teardown. | not-started |
 | Media windows | One window per media item or ring, viewer with zoom and animated GIF/WebP frames, playbin3 transport with audio and video, playlist, MPRIS player, status and debug reads, cascade titles, close teardown. | not-started |
-| Greeter login | Greetd login screen in its own compositor, user and session selection, last-user persistence, PAM submit and retry, error message mapping, caps lock warning, handoff script on success, session environment through `start_session`. | not-started |
-| Greeter lock | In-session session lock through ext-session-lock protocol, PAM authentication of process owner, no greetd or handoff, no last-user state file, same card UI and applet strip. | not-started |
-| Greeter preview | Windowed prototype for login and lock cards with the real applet strip, no greetd, PAM or session lock. | not-started |
-| Greeter applet strip | Shared applet renderer on an embedded row, local domains for pre-session readings, socket reads for session domains, charge cap shared with session, logind power actions. | not-started |
+| Greeter login | Greetd login screen in its own compositor, user and session selection, last-user persistence, PAM submit and retry through the unchanged `/etc/pam.d/greetd` stack including `pam_gnome_keyring`, error message mapping, caps lock warning, handoff script on success, session environment through `start_session`. | not-started |
+| Greeter lock | In-session session lock through ext-session-lock protocol, PAM authentication of process owner through system libpam, unchanged PAM stack, no greetd or handoff, no last-user state file, same card UI and applet strip. | not-started |
+| Greeter preview | Windowed prototype for login and lock cards with the real applet strip, no greetd, PAM or session lock. Preview development mode accepts `1`, `login` and `lock`; the old harness mode is replaced by the Rust test and pixel harness. | not-started |
+| Greeter applet strip | Shared applet renderer on an embedded row, local domains for pre-session readings including volume and power-supply events, volume reports no sink before login, socket reads for session domains, charge cap shared with session, logind power actions. | not-started |
 | Session-transition overlay | Full-screen scrim for lock and logout transitions, compositor blur and no animation, held until the next surface paints. | not-started |
-| Boot screen | Initramfs passphrase screen: static program, committed images, fade steps and timing, LUKS ask-password integration, frame restore, mark reveal, fallback to text prompt. | not-started |
+| Boot screen | Initramfs passphrase screen: retained C program, external asset contract and prerequisites, committed images, fade steps and timing, LUKS ask-password integration, frame restore, mark reveal, fallback to text prompt. | not-started |
 | Desktop entries | Four entries installed with tree path substitution, mime types and `xdg-mime` defaults, markdown only for notes, directory only for files, no mime type for annotate, concrete media types. | not-started |
 | Launcher sources and bangs | App, path, URL, time, units, calculator, bangs, emoji sources; query dispatch rules; cancellation of pending async work; about 60 bangs; emoji mode, recents and ranking. | not-started |
 
@@ -72,14 +77,15 @@ development names.
 | Applet: lockSession | Sleep inhibit toggle with logind fd and restore, notifications toggle, lock, logout actions, step menu rows. | not-started |
 | Applet: power | Uptime disc readout, sleep, hibernate, restart and shutdown step selector, logind confirmation and denial handling. | not-started |
 | Applet backend domains | Battery, bluetooth, brightness, CPU, fs, media window, MPRIS, network, power, power profile, power-supply events, screengrab, screengrab naming, system, tablet, TLP, volume, wifi and workspaces domains with the same members and error envelope. | not-started |
-| Applet backend socket | Unix socket `/run/tinshell/applets.sock` in `/run/tinshell` mode 2750, group `tinshell-greeter`, line protocol with ids and hello version, owner-only mutators and stores, member token resolution, group exception for brightness write. | not-started |
+| Applet backend socket | Unix socket `/run/tinshell/applets.sock` in `/run/tinshell` mode 2750, group `tinshell-greeter`, new tinshell v2 typed framing in place of the old line protocol, request ids and hello version equivalent, owner-only mutators and stores, member token resolution, group exception for brightness write, every in-repo caller updated. | not-started |
 
 ## Commands
 
-Every path is registered in the old request registry. The Rust IPC protocol
-will be designed fresh, but each operation, its arguments, reply data and error
-behaviour must exist. Status applies to the equivalent Rust command and its
-tests.
+Every path is registered in the old request registry. Tinshell v2 designs new
+CLI syntax and IPC. Every in-repo caller, including scripts, keybinds,
+clients, probes, unit files and generated rules, is updated to it. Each
+operation, its arguments, reply data and error behaviour must exist. Status
+applies to the equivalent tinshell v2 command and its tests.
 
 ### App commands
 
@@ -735,6 +741,9 @@ carries them.
 | `showMode` | not-started |
 | `autoTextApps` | not-started |
 
+`enabled` defaults to false in tinshell v2. This is an approved intentional
+divergence from the tinshell v1 effective default of true.
+
 ### launcher
 
 | Key | Status |
@@ -845,6 +854,10 @@ carries them.
 | `timing.transitionMs` | not-started |
 | `timing.collapseMs` | not-started |
 
+`popup.timeout` defaults to 15 and `popup.timeoutLow` to 8. `centre.width` is
+500, and the centre height follows content between `centre.minHeight` 220 and
+`centre.maxHeight` 600.
+
 ### portal
 
 | Key | Status |
@@ -907,7 +920,7 @@ unparseable state file loads as an empty state.
 | `$XDG_RUNTIME_DIR/tinshell/lazy-loaded.json` | Production shell loaded-set memory: `{loaded: string[], failCounts: Record<string, number>}`. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
 | `$XDG_RUNTIME_DIR/tinshell/lazy-loaded-<instance>.json` | Per-instance loaded-set memory for other resident instances, same JSON shape. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
 | `$XDG_RUNTIME_DIR/tinshell/restore-claim-<app>` | Exclusive restore claim JSON `{instance, pid}`; created exclusively, reclaimed when the pid is dead and released on unload. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
-| `/run/tinshell/applets.sock` | Applets backend unix socket, one line per request and reply, group `tinshell-greeter`, mode 0660; `/run/tinshell` is mode 2750 owned by the session user with group `tinshell-greeter`. | not-started |
+| `/run/tinshell/applets.sock` | Applets backend unix socket with new tinshell v2 typed framing, one request and reply per connection, group `tinshell-greeter`, mode 0660; `/run/tinshell` is mode 2750 owned by the session user with group `tinshell-greeter`. The old line protocol is replaced and no external software consumes it. | not-started |
 | `/tmp/tinshell-crashes.log` | Tee target for instance stderr, appended and re-emitted to stderr; value overridable by `TINSHELL_CRASH_LOG`. | not-started |
 | `/tmp/tinshell-route-<first>.lock` | Flock file for router cold start, keyed by the first app in the request. | not-started |
 | `/tmp/tinshell-<app>-debug.log` | Per-app text debug logs for annotate, files, media, notes, polkit and portal; dock, notifications, keyboard, clipboard and launcher append to `/tmp/tinshell-debug.log`. | not-started |
@@ -926,11 +939,11 @@ unparseable state file loads as an empty state.
 | Greeter lock bundle | Self-contained lock bundle in `dist/` with stamp sidecar. | not-started |
 | Deployed greeter config | Live seed, defaults, schema, dock trio, handoff script and PAM file under `/etc/greetd/` and `/etc/pam.d/greetd`. | not-started |
 | Greeter compositor files | `/etc/greetd/config.toml`, `/etc/greetd/greeter.lua` and `greeter-handoff.sh` deployed. | not-started |
-| Boot splash artifacts | Static splash program, raw mark, field, bullet and frame pixels, dracut module, units, drop-ins, initramfs, unified kernel image, GRUB font and menu. | not-started |
-| Config schemas | A generated schema artifact exists for each app and for the boot screen and matches its source and defaults. | not-started |
-| Emoji data table | Generated emoji entries, names and keywords matching the committed Unicode and CLDR source. | not-started |
-| Theme stylesheet carrier | `common/shell/theme.css` rendered from the pinned palette, with record matching the pinned revision and digest. | not-started |
-| Token module carrier | `common/css/tokens.ts` rendered from the same palette and record. | not-started |
+| Boot splash artifacts | Retained C splash program, its dracut module, units and drop-ins, raw mark, field, bullet and frame pixels, initramfs, unified kernel image, GRUB font and menu. External asset prerequisites are listed below. | not-started |
+| Config schemas | User app schemas and defaults are embedded in Rust config types. Greeter live config files keep their paths and keys; old generated greeter schema artifacts need not ship. The retained C boot splash keeps its build-time config defaults and schema inputs under `/usr/local/src/tinshell-splash/`. | not-started |
+| Emoji data table | Emoji entries, names and keywords generated from the pinned Unicode `emoji-test.txt` and CLDR inputs, with the digest and drift gates kept. | not-started |
+| Theme stylesheet carrier | Theme stylesheet carrier rendered from the pinned palette repository and revision, keeping exact colour and geometry token values, the record and the digest and drift gates. | not-started |
+| Token module carrier | Token module carrier rendered from the same pinned palette and revision, keeping exact token values, the record and the digest and drift gates. | not-started |
 | Hyprland rule fragments | Ordered fragments `00-placeholder.lua`, `05-shell.lua`, `10-dock.lua`, `20-launcher.lua`, `30-notifications.lua`, `40-keyboard.lua`, `50-clipboard.lua`, `60-promptd.lua`, `70-session.lua`, `80-notes.lua`, `90-files.lua`, `100-media.lua`, `110-portal.lua`, `120-annotate.lua` generated from identity and rule data. | not-started |
 | Installed desktop entries | Four rendered `.desktop` files under `~/.local/share/applications` and mime associations. | not-started |
 | Installed systemd units | Seven rendered user units under `~/.config/systemd/user` plus manifest dev units; only shell and warm enabled. | not-started |
@@ -942,7 +955,31 @@ unparseable state file loads as an empty state.
 | Promptd client wrappers | Installed names `prompt`, `zenity`, `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass`, `sudo-approve-password-cat` linked into `~/.local/bin`. | not-started |
 | Portal backend files | Installed `.portal` file and `portals.conf` preference line. | not-started |
 
+## Boot splash asset prerequisites
+
+The C boot splash program and its external asset contract stay in tinshell v2.
+A fresh machine must provide these inputs:
+
+- `/usr/local/src/tinshell-splash/mark.svg`: distribution mark SVG.
+- `/efi/grub/bgrt-splash.bmp`: firmware frame bitmap.
+- `/boot/grub/themes/house/theme.txt`: GRUB theme.
+- The invoking user's colourway palette configuration.
+- `/run/systemd/ask-password` at boot: systemd ask-password socket directory.
+
+The build-time config inputs
+`/usr/local/src/tinshell-splash/config.defaults.json` and
+`/usr/local/src/tinshell-splash/config.schema.json` stay available to the C
+program. These assets are not shipped in the tinshell v1 tree or the tinshell
+v2 repository. The installer and boot refresh keep the dracut module, units,
+drop-ins, initramfs, unified kernel image and GRUB menu flow.
+
 ## Machine integration
+
+The host, mode and router commands use new tinshell v2 CLI syntax and IPC.
+Every in-repo caller, including scripts, keybinds, desktop actions, promptd
+clients, probes, unit files and generated rules, is updated to it. Operations,
+routing order, fallback paths, timing and exit-code meanings stay as listed.
+Installed promptd wrapper names keep their contracts for external tools.
 
 | Integration | Required behaviour | Status |
 | --- | --- | --- |
@@ -954,11 +991,11 @@ unparseable state file loads as an empty state.
 | Duplicate host guard | Refuse an app served by a live instance with exit 2, `--if-absent` no-op success, retire single-app shims for larger sets. | not-started |
 | Instance launch | Transient user unit `tinshell-<name>`, restart on failure, env union, crash log tee, extra argv forwarding, health probe. | not-started |
 | Instance stop and list | Stop sends instance quit then unit stop and reset-failed; list and status show live instances and served apps. | not-started |
-| Router | App to live instance routing in map order then live scan, cold start via lock and 15 s wait, `--no-start` exit 2, error prefix exit 1, envelope pass-through. | not-started |
+| Router | New CLI syntax and IPC; app to live instance routing in map order then live scan, cold start via lock and 15 s wait, equivalent `--no-start` exit 2, error prefix exit 1, envelope pass-through, and every in-repo caller updated. | not-started |
 | Mode tool | Status table, shell, island, island app and toggle commands with probes and up checks. | not-started |
 | Boot orchestrator | Warm, spawn foreground shell, 45 s probe window, healthy wait and exit propagation, unhealthy fallback fleet and exit 0. | not-started |
 | Fallback fleet | Shutdown-safe per-app units, manifest unit dispatch vs transient unit, no-double-spawn guard, restart exhaustion path after one probe window. | not-started |
-| Boot warm service | Oneshot warm of every artifact at boot; requires user linger. | not-started |
+| Boot warm service | Oneshot warm of every artifact at boot; the installer runs `loginctl enable-linger` for the session user so the service runs at login. | not-started |
 | Router map | `dock`, `launcher`, `notifications`, `keyboard`, `clipboard`, `promptd`, `polkit`, `notes`, `files`, `media`, `annotate` and `portal` entries with shell first and island fallback; `applets` live-scan only. | not-started |
 | Keybind handlers | Print, SUPER+Space, SUPER+period, SUPER+TAB, SUPER+SHIFT+V, SUPER+N, SUPER+SHIFT+N, SUPER+SHIFT+B and workspace 10 and 11 focus and move binds. | not-started |
 | Hyprland socket and rules | Hyprland socket2 workspace events, client queries, dispatchers, runtime window rules for notes and annotate, static cascade rules for media, layer blur rules and no-animation rules. | not-started |
@@ -972,7 +1009,8 @@ unparseable state file loads as an empty state.
 | Applet OS sources | Sysfs and proc for battery, CPU, RAM, temperature, brightness, uptime, GPU state; NetworkManager D-Bus; BlueZ D-Bus; UPower power profiles; TLP; logind inhibit and power actions; MPRIS; WirePlumber sink; tablet helper reading `EVIOCGSW`; uevents for power supply and backlight. | not-started |
 | External tools | grim, slurp, wf-recorder, wl-paste, wl-copy, qalc, notify-send, hyprctl, systemctl, systemd-run, loginctl, brightnessctl, ydotool, wtype, yad fallback, zenity fallback, sudo, python3 tablet helper and awww. | not-started |
 | Machine bootstrap | Idempotent installer installing packages, font check, scripts, desktop entries, units, portal files, root settings, greeter files and boot splash files with the same ordering rules. | not-started |
-| Dev tool coverage | Behavioural coverage from the 56 old probe files moves into Rust tests and the pixel harness. | not-started |
+| Dev tool coverage | Behavioural coverage from the 56 old probe files moves into Rust tests and the deterministic pixel harness. | not-started |
+| Reference capture harness | Headless or nested compositor capture and `gtk4-broadwayd` offscreen snapshots render tinshell v1 scenarios with fixed inputs; production `GSK_RENDERER=gl` baseline comparison is required before acceptance; probes stay off the active workspace, use isolated environment directories and distinct names, and clean up by exact process id. | not-started |
 
 ## Edge case tests
 
@@ -997,12 +1035,14 @@ old specs and the matching code paths.
 | Clipboard duplicate promotion | Exact content hash match moves the existing row to the front and drops the new blob; no trimming or normalisation. | not-started |
 | Clipboard capture echo | A capture within 500 ms of the previous selection is dropped. | not-started |
 | Notification expiry tiers | Normal popup expires at `popup.timeout`, low at `popup.timeoutLow`, critical never expires; DnD allows critical through; open centre suppresses all popups. | not-started |
+| Notification defaults and centre geometry | Popup defaults are 15 s normal and 8 s low. The centre is 500 wide with content height between 220 and 600. | not-started |
 | Notification action handler | In-process notification action invokes the registered handler rather than a dead sender round trip. | not-started |
 | Notification list keying | Adding a notification updates only the new row and keeps other cards and textures stable. | not-started |
 | Promptd password validation | Wrong password keeps window open with red mask; three attempts close with `auth-failed` and attempt count; successful validation locks window with spinner and resets state on next placement. | not-started |
 | Promptd approve cache | Caller-provided `cacheValid` chooses cache mode; absent value uses local `sudo -n -v`; cache mode hides password and commits directly. | not-started |
 | Promptd cancel reply | Cancel returns `error: cancelled` or the approve cancel object with exit code still reused by callers checking prefix. | not-started |
 | Polkit session resolution | Registered session is active graphical session from `loginctl show-user` fallback, never first `list-sessions` row. | not-started |
+| Polkit subject reply | Both `polkit status` and `polkit register` report subject kind `unix-session`. | not-started |
 | Polkit held reply | `BeginAuthentication` reply is held until PAM outcome; cancel or failure answers once with the matching polkit error. | not-started |
 | Portal deferred reply | Reply sent exactly once per request; `Close()` answers cancelled; SaveFiles checks collisions before reply. | not-started |
 | Portal option unwrap | Variant-wrapped options unpack deeply, preserving suggested name, folder, filters, directory, multiple and modal flags. | not-started |
@@ -1017,6 +1057,10 @@ old specs and the matching code paths.
 | Media cascade titles | Window title stays `media` or `media-N` and matches cascade rule; artwork natural size does not resize the window. | not-started |
 | Annotate open registry | Every open maps one window and registers one editor; every close path restores registry and window list; invalid path mounts nothing. | not-started |
 | Greeter auth failure text | Refused credentials, expired password, locked account, stack failure, session start failure and caps lock map to their documented messages; retry is a new submit. | not-started |
+| Greeter local domains | Volume and power-supply events bind locally in the greeter; volume reports no sink before login. | not-started |
+| Greeter config deploy | An absent `/etc/greetd/tinshell-greeter/config.json` seeds from defaults; an existing file stays unchanged unless forced. | not-started |
+| Greeter preview modes | Preview development mode accepts `1`, `login` and `lock`; no harness mode remains and the Rust test harness replaces it. | not-started |
+| Greeter PAM and lock | Lock authenticates through system libpam against the unchanged `/etc/pam.d/greetd` stack including `pam_gnome_keyring`; polkit keeps `/run/polkit/agent-helper.socket`. | not-started |
 | Greeter session env | `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` come from greeter `start_session` call, not profile. | not-started |
 | Boot splash fallback | Missing or failed splash falls through to systemd console agent; masked splash unit starts text prompt fallback; frame and mark placement match config. | not-started |
 | Dock touch open | Finger tap opens panel with touch origin; hover enter waits 60 ms and a press cancels it; touch sample never updates cursor position; emulated leave ignored. | not-started |
@@ -1028,6 +1072,13 @@ old specs and the matching code paths.
 | Applets socket permissions | Group peer reads allowed domains, `fs` user files and stores are denied, mutators are owner-only except brightness write, unresolved member fails closed. | not-started |
 | Hyprland rule generation | Duplicate normalized keybind is a hard failure; fragments written atomically; wildcard require has placeholder; sizes read live config with defaults fallback. | not-started |
 | Palette gate | Drift exits 1, render failure exits 2, pinned palette mismatch fails; rendered carriers match hash and record. | not-started |
+| Emoji data gate | Emoji entries, names and keywords match the pinned Unicode and CLDR inputs; input drift fails the check. | not-started |
+| Keyboard default disabled | Tinshell v2 config defaults set `keyboard.enabled` to false and the keyboard gate starts disabled. | not-started |
+| Installer linger | The installer runs `loginctl enable-linger` for the session user so the boot warm service runs at login. | not-started |
+| Boot splash prerequisites | The retained C boot splash locates its external mark, frame, theme, palette and ask-password inputs and reports missing prerequisites instead of falling through silently. | not-started |
+| Applet socket new framing | The applets socket accepts only the tinshell v2 framing, denies unauthenticated and wrong-member access, keeps owner-only mutators, and every in-repo caller uses the new client. | not-started |
+| New CLI call sites | Every script, keybind, desktop action, promptd client, probe, unit and generated rule invokes the new router, host and mode CLI syntax and handles its replies and exit codes. | not-started |
+| Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer match the gjs/Pango/Cairo baseline with zero differing pixels. | not-started |
 | Path gate | No tracked file names the checkout location; stale allowlist entry reported. | not-started |
 | Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | not-started |
 | Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | not-started |
