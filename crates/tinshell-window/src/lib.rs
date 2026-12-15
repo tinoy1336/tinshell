@@ -464,7 +464,7 @@ pub enum InputPanelPurpose {
     OnScreenKeyboard,
 }
 
-/// Input-panel seam descriptor.
+/// Input-panel descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputPanelSpec {
     pub purpose: InputPanelPurpose,
@@ -482,7 +482,7 @@ impl InputPanelSpec {
     }
 }
 
-/// Session-lock seam descriptor for `ext-session-lock-v1`.
+/// Session-lock descriptor for `ext-session-lock-v1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLockSpec {
     pub app_id: String,

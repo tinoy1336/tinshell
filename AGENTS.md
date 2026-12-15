@@ -10,9 +10,9 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 is discovery. This repository holds project documents and the
-derived checklists only. No crates exist yet. The UI stack and the reference
-capture harness approach are decided below.
+Milestone 0 discovery is complete. Milestone 1 has the Rust workspace and the
+frozen shared interface crates in `crates/`. The deterministic pixel
+comparison harness and the first vertical slice are still in progress.
 
 ## Architecture
 
@@ -151,6 +151,29 @@ app work starts are the config store, command and IPC protocol, state
 directories, logging, theme tokens, drawing primitives, window and layer-shell
 abstractions, and service clients.
 
+### Workspace crates
+
+| Crate | Contract |
+| --- | --- |
+| `tinshell-paths` | XDG path resolution for config, state, data, cache, runtime and machine paths. Production paths match tinshell v1; `TINSHELL_DEV=1` refuses live paths and requires isolated XDG directories or `TINSHELL_*` overrides. Internal runtime files use `v2-` names while developing. |
+| `tinshell-fs` | Atomic file replacement through a temporary file in the same directory and a rename. |
+| `tinshell-config` | Schema-driven config store: draft-07 subset, closed and open roots, tier lookup, lenient initial load, atomic reload validation, save reconciliation against the file on disk, dotted paths and CLI coercion. |
+| `tinshell-state` | Versioned per-app `state.json` store with key validators, dropping invalid values on load and rejecting invalid values on set. |
+| `tinshell-theme` | Token values and palette parsing: derives every colour and geometry token from the pinned palette document, checks carrier records and pin digests, and maps drift, pin mismatch and render failure to exit codes 1 and 2. |
+| `tinshell-draw` | Cairo and Pango primitives: rectangles, rounded rectangles, circles, arcs, linear gradients, opacity groups, frost fills, ring geometry, toy-text glyph centring and Pango layout metrics. |
+| `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input regions, floating size rules, session-lock and input-panel descriptors. |
+| `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
+| `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
+| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, Hyprland command and event socket protocols, and systemd user unit command builders. |
+
+Build and test commands:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
 Preserve these contracts from the old system:
 
 - Config files live at `~/.config/tinshell/<app>.json` with the same keys,
@@ -222,11 +245,11 @@ include a date, home path, hostname, credential or how the problem was found.
 
 ## Verification
 
-Once crates exist, every change runs:
+Every change runs:
 
 ```bash
 cargo fmt --check
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
@@ -238,5 +261,7 @@ claiming an integration works. Reference captures use isolated environment
 directories and distinct names, stay off the active workspace and clean up by
 exact process id.
 
-Milestone 0 has no code, so its verification is document review against the
-old tree and the cleanliness of this repository.
+Workspace tests cover path resolution in development and production modes,
+config merge and validation rules, state stores, IPC framing and route exit
+codes, theme token and palette checks, drawing geometry, window descriptors,
+PAM code mapping and Hyprland event parsing.

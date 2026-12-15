@@ -60,8 +60,55 @@
 
 - No user blockers remain.
 - No technical blockers. Milestone 1 still needs the production
-  `GSK_RENDERER=gl` baseline comparison, the deterministic harness
-  implementation and the shared interface freeze.
+  `GSK_RENDERER=gl` baseline comparison and the deterministic harness.
+
+## Milestone 1: foundations
+
+### Done
+
+- Created the Cargo workspace at the repository root with ten shared crates:
+  `tinshell-paths`, `tinshell-fs`, `tinshell-config`, `tinshell-state`,
+  `tinshell-theme`, `tinshell-draw`, `tinshell-window`, `tinshell-log`,
+  `tinshell-ipc` and `tinshell-services`.
+- Froze the path resolution contract: production paths match tinshell v1,
+  development mode refuses live paths and requires isolated XDG directories or
+  `TINSHELL_*` overrides, and internal runtime files use `v2-` names while
+  developing.
+- Froze the config store contract: schema validation, closed and open roots,
+  tiers, lenient initial load, atomic reload, save reconciliation and dotted
+  path coercion.
+- Froze the state store contract: versioned `state.json`, validators on load
+  and set, and atomic writes.
+- Froze the theme contract: palette parsing, token derivation, carrier record
+  checks, pin digest checks and gate exit codes.
+- Froze the drawing contract on system Cairo and Pango: shapes, rounded
+  rectangles, gradients, opacity groups, frost fills, ring geometry, glyph
+  centring and Pango layout metrics.
+- Froze the window contract: production and development layer namespaces and
+  app ids, layer-surface descriptors, input regions, sizing rules,
+  session-lock and input-panel descriptors.
+- Froze the logging contract: tagged lines, stderr, file and tee sinks.
+- Froze the command and IPC contract: length-prefixed JSON frames, request and
+  reply types, structured error categories, exit-code rules, typed applets
+  frames and envelopes, route map parsing and routing outcomes.
+- Froze the service interfaces: D-Bus names, notification, portal and polkit
+  client traits, PAM through system libpam, Hyprland sockets and systemd unit
+  command builders.
+- Added workspace unit tests for every shared crate and verified `cargo fmt
+  --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`.
+- Updated `AGENTS.md` with the crate layout, frozen interfaces and commands.
+
+### In flight
+
+- Deterministic pixel comparison harness and reference capture.
+- First vertical slice proving the dock pill, one applet, a menu and a floating
+  card window.
+
+### Blocked
+
+- No user blockers.
+- The production `GSK_RENDERER=gl` baseline comparison is still needed before
+  accepting rendered surfaces.
 
 ## Milestone plan
 
@@ -83,6 +130,6 @@
 
 ## Next milestone
 
-Milestone 1 starts with the deterministic pixel comparison harness, the
-production `GSK_RENDERER=gl` baseline comparison, the workspace layout and the
-shared interface freeze. No crate exists yet.
+Finish milestone 1: the deterministic pixel comparison harness, the production
+`GSK_RENDERER=gl` baseline comparison, and the vertical slice with the dock
+pill, one applet, a menu and a floating card window.
