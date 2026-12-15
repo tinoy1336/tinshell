@@ -1,8 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
+  "crates/tinshell-fs",
   "crates/tinshell-paths",
   "crates/tinshell-log",
+  "crates/tinshell-config",
+  "crates/tinshell-state",
+  "crates/tinshell-theme",
 ]
 
 [workspace.package]
