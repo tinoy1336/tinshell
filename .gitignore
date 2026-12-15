@@ -1,0 +1,15 @@
+# Rust build output.
+/target/
+**/target/
+**/*.rs.bk
+
+# Editor and tool state.
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local caches and temporary output.
+.cache/
+tmp/
+*.log
