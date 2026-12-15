@@ -14,6 +14,7 @@ pub use wayland_protocols::ext::session_lock::v1::client as session_lock_protoco
 pub use wayland_protocols_wlr::layer_shell::v1::client as layer_shell_protocol;
 
 use layer_shell_protocol::zwlr_layer_shell_v1::Layer as WlrLayer;
+use layer_shell_protocol::zwlr_layer_surface_v1::Anchor as WlrAnchor;
 use layer_shell_protocol::zwlr_layer_surface_v1::KeyboardInteractivity as WlrKeyboard;
 
 /// Layer-shell namespaces owned by shell windows.
@@ -202,6 +203,24 @@ impl Anchors {
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// Layer-shell anchor bits for the wire request.
+    pub fn to_wlr(self) -> WlrAnchor {
+        let mut anchor = WlrAnchor::empty();
+        if self.contains(Self::TOP) {
+            anchor |= WlrAnchor::Top;
+        }
+        if self.contains(Self::BOTTOM) {
+            anchor |= WlrAnchor::Bottom;
+        }
+        if self.contains(Self::LEFT) {
+            anchor |= WlrAnchor::Left;
+        }
+        if self.contains(Self::RIGHT) {
+            anchor |= WlrAnchor::Right;
+        }
+        anchor
     }
 }
 
@@ -644,6 +663,11 @@ mod tests {
         assert_eq!(spec.keyboard.to_wlr(), WlrKeyboard::None);
         assert!(spec.anchors.contains(Anchors::TOP));
         assert!(!spec.anchors.contains(Anchors::BOTTOM));
+        let wlr = spec.anchors.to_wlr();
+        assert!(wlr.contains(WlrAnchor::Top));
+        assert!(wlr.contains(WlrAnchor::Left));
+        assert!(!wlr.contains(WlrAnchor::Right));
+        assert_eq!(Anchors::FULLSCREEN.to_wlr().bits(), 15);
         assert_eq!(Anchors::FULLSCREEN.bits(), 15);
         assert_eq!(spec.margins, Margins::all(8));
         assert_eq!(spec.exclusive_zone, 48);

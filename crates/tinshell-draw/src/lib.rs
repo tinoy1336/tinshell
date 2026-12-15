@@ -546,6 +546,24 @@ impl<'a> Canvas<'a> {
         let _ = self.cr.stroke();
     }
 
+    /// Stroke one straight line segment.
+    pub fn stroke_line(
+        &self,
+        from: Point,
+        to: Point,
+        colour: impl Into<Paint>,
+        line_width: f64,
+        cap: LineCapStyle,
+    ) {
+        colour.into().apply(self.cr);
+        self.cr.set_line_width(line_width);
+        self.cr.set_line_cap(cap.to_cairo());
+        self.cr.new_path();
+        self.cr.move_to(from.x, from.y);
+        self.cr.line_to(to.x, to.y);
+        let _ = self.cr.stroke();
+    }
+
     /// Fill a rectangle with a linear gradient.
     pub fn fill_rect_linear_gradient(
         &self,
@@ -937,6 +955,24 @@ mod tests {
         assert_eq!(surface_pixel(&surface, 8, 8), (0, 0, 255, 255));
         assert_eq!(surface_pixel(&surface, 8, 2), (255, 255, 255, 255));
         assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
+    }
+
+    #[test]
+    fn round_cap_line_covers_endpoint_and_middle() {
+        let (surface, cr) = Canvas::new_surface(20, 20).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::from_rgb8(0, 0, 0, 0.0));
+        canvas.stroke_line(
+            Point::new(4.0, 10.0),
+            Point::new(16.0, 10.0),
+            Paint::from_rgb8(255, 0, 0, 1.0),
+            2.0,
+            LineCapStyle::Round,
+        );
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 10, 10), (255, 0, 0, 255));
+        assert!(surface_pixel(&surface, 3, 10).3 > 0);
+        assert_eq!(surface_pixel(&surface, 10, 14).3, 0);
     }
 
     #[test]
