@@ -616,6 +616,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-slice"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "pango",
+ "pangocairo",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-draw",
+ "tinshell-paths",
+ "tinshell-theme",
+ "tinshell-window",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "tinshell-state"
 version = "0.1.0"
 dependencies = [

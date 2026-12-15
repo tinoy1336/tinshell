@@ -11,6 +11,7 @@ members = [
   "crates/tinshell-window",
   "crates/tinshell-ipc",
   "crates/tinshell-services",
+  "crates/tinshell-slice",
 ]
 
 [workspace.package]
@@ -24,7 +25,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 thiserror = "2.0"
 libc = "0.2"
 sha2 = "0.10"
-cairo-rs = "0.22.11"
+cairo-rs = { version = "0.22.11", features = ["png"] }
 pangocairo = "0.22.9"
 pango = "0.22.9"
 wayland-client = "0.31"
