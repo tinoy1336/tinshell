@@ -59,6 +59,12 @@ export function createEasedValue(initial: number | null): EasedValue {
     },
     behind: (reading) => seeded && Math.abs(reading - value) >= EASE_EPSILON,
     advance: (reading) => {
+      // A non-finite reading is no reading: keep the last good value and report
+      // settled, so a bad sample cannot trap a caller's frame loop forever.
+      if (!Number.isFinite(reading)) {
+        moving = false
+        return false
+      }
       if (!seeded) {
         seeded = true
         value = reading
