@@ -1,8 +1,8 @@
 # Open questions
 
-Each entry records a conflict between the old documentation and the old code,
-or a decision that needs the user before the affected behaviour is implemented.
-Evidence uses paths relative to the old tree.
+Each entry records a conflict between the tinshell v1 documentation and code, or
+a decision that needs the user before the affected tinshell v2 behaviour is
+implemented. Evidence uses paths relative to the tinshell v1 tree.
 
 ## Q1: Notification popup default timeouts
 
@@ -10,8 +10,10 @@ Evidence uses paths relative to the old tree.
   `popup.timeoutLow` = 5. `apps/notifications/config.defaults.json:4-5` ships
   `"timeout": 15` and `"timeoutLow": 8`. `apps/notifications/config.schema.ts`
   places both under the baked `popup` tier.
-- Decision needed: Should the Rust defaults use the shipped config values
-  (15 and 8), or the AGENTS table values (10 and 5)?
+- Options: use the shipped values (15 and 8) and fix the AGENTS table, or use
+  the AGENTS values (10 and 5) and change the shipped defaults.
+- Recommendation: use the shipped 15 and 8 values, because the running daemon
+  reads `config.defaults.json`.
 
 ## Q2: Notification centre geometry
 
@@ -19,21 +21,24 @@ Evidence uses paths relative to the old tree.
   layer surface. `apps/notifications/AGENTS.md:80-82` and
   `apps/notifications/config.defaults.json:11-13` instead make the height
   follow content between `centre.minHeight` 220 and `centre.maxHeight` 600,
-  with fixed width 500. The old schema removed `centre.height`
+  with fixed width 500. The schema removed `centre.height`
   (`apps/notifications/AGENTS.md:91`).
-- Decision needed: Confirm the centre uses width 500 and content height
-  bounded by 220 to 600, not a fixed 500×600 window.
+- Options: content height bounded by 220 to 600 at width 500, or a fixed
+  500×600 window.
+- Recommendation: content height bounded by 220 to 600 at width 500, matching
+  the defaults, schema and detail lines.
 
 ## Q3: Keyboard enabled default
 
 - Evidence: `apps/keyboard/AGENTS.md:22-23` says the default is `true` and the
-  app schema default is `false`. `apps/keyboard/config.schema.ts:37` declares
+  app's schema default is `false`. `apps/keyboard/config.schema.ts:37` declares
   `enabled: Type.Boolean()` with no default, and
   `apps/keyboard/config.defaults.json:29` sets `"enabled": true`. The schema
   generator prunes `default` (`scripts/gen-config-schemas.ts:39-50`).
-- Decision needed: Confirm the effective default is `true` from
-  `config.defaults.json` and that the documented "schema default false" is
-  removed rather than ported.
+- Options: effective default `true` from `config.defaults.json`, or default
+  `false`.
+- Recommendation: keep `true` and delete the documented "schema default false"
+  claim rather than porting it.
 
 ## Q4: Greeter local applet domains
 
@@ -45,9 +50,11 @@ Evidence uses paths relative to the old tree.
   `volume` in process for the lock screen, while `apps/greeter/AGENTS.md` does
   not mention volume at all. Pre-login volume reports no sink
   (`apps/greeter/strip/backend.ts:22-28`).
-- Decision needed: Confirm the Rust greeter binds volume and power-supply
-  events locally for lock, reports no sink pre-login, and reads only MPRIS and
-  media window over the socket.
+- Options: bind volume and power-supply events locally in the greeter with the
+  documented pre-login no-sink state, or keep the narrower documented domain
+  list.
+- Recommendation: bind both locally as the code does, keep the no-sink state
+  pre-login, and update the greeter spec.
 
 ## Q5: Greeter config seed versus state comment
 
@@ -55,140 +62,152 @@ Evidence uses paths relative to the old tree.
   `config.json` with defaults each time. `apps/greeter/install.sh:20-25,84,176`
   uses `deploy_seed_config`, which seeds only when absent and preserves an
   existing file unless `--force` is passed (`common/shell/deploy-config.sh`).
-- Decision needed: Confirm the seed-and-preserve behaviour is the required one
-  and the state comment is stale.
+- Options: seed on first deploy and preserve after, or overwrite with defaults
+  on every deploy.
+- Recommendation: seed and preserve, matching `install.sh` and the greeter
+  deployment table; delete the stale state comment.
 
 ## Q6: Polkit reply subject kind
 
 - Evidence: `apps/polkit/AGENTS.md:31-32` says the subject kind is
   `unix-session` with a `session-id` detail and the old `session` kind is
   rejected. `apps/polkit/commands.ts:23-24` reports
-  `subject=unix-session:<id>` in `polkit status`, but line 31 reports
-  `registered (subject=session:<id>)` from `polkit register`.
-- Decision needed: Choose the single reply wording the Rust `polkit register`
-  and `polkit status` commands return; preserve the old messages or unify them
-  on `unix-session`?
+  `subject=unix-session:<id>` in `polkit status`, but `apps/polkit/commands.ts:31`
+  reports `registered (subject=session:<id>)` from `polkit register`.
+- Options: preserve both old messages as written, or unify both commands on
+  `unix-session` (or on the old `session` spelling).
+- Recommendation: unify both on `unix-session` and update any tests that match
+  the reply text.
 
 ## Q7: User linger for the boot warm service
 
 - Evidence: `AGENTS.md:225-229` says `tinshell-shell.service` and
   `tinshell-warm.service` rely on the user manager, and that
   `tinshell-warm.service` needs `loginctl enable-linger`. `setup.sh` installs
-  and enables the unit at lines 362-381 but never runs `loginctl
-  enable-linger` (no occurrence in the file).
-- Decision needed: Should the new installer enable linger itself or leave it
-  as a documented manual step?
+  and enables the unit at lines 362-381 but never runs
+  `loginctl enable-linger` (no occurrence in the file).
+- Options: have the installer run `loginctl enable-linger` for the session user
+  and document it, or keep it a manual documented step and report it as missing.
+- Recommendation: have the installer enable linger, so the warm service works
+  at boot as documented.
 
 ## Q8: Greeter preview and harness modes
 
 - Evidence: `apps/greeter/AGENTS.md:8-16` lists login, lock and preview modes.
-  `apps/greeter/mode.ts:7-11` defines a fourth dev mode,
-  `TINSHELL_GREETER_HARNESS=1`, against `dev/greetd-dummy.py`. `mode.ts:22-26`
-  accepts `TINSHELL_GREETER_PREVIEW=1`, while `preview.sh` only accepts the
-  arguments `login` and `lock`.
-- Decision needed: Is the harness mode part of the required product parity or
-  replaced developer tooling? Should `TINSHELL_GREETER_PREVIEW=1` remain
-  accepted?
+  `apps/greeter/mode.ts:7-29` defines a fourth development mode,
+  `TINSHELL_GREETER_HARNESS=1`, against `dev/greetd-dummy.py`, and accepts
+  `TINSHELL_GREETER_PREVIEW=1|login|lock`; `apps/greeter/preview.sh` only
+  accepts the arguments `login` and `lock` and sets
+  `TINSHELL_GREETER_PREVIEW=$MODE`.
+- Options: keep preview as a development tool and replace the harness and
+  dummy greetd server with the tinshell v2 test harness, or carry both
+  development modes into tinshell v2 as product features. Decide whether
+  `TINSHELL_GREETER_PREVIEW=1` stays accepted.
+- Recommendation: keep the preview tool and accept both `1` and `login` for it,
+  and replace the harness with the Rust test harness.
 
-## Q9: Rust UI stack choice
+## Q10: External CLI compatibility at switchover
 
-- Evidence: The milestone brief requires a spike before committing the stack,
-  starting with `iced` plus `iced_layershell` or `exwlshelleventloop` on
-  `wgpu`, then `gpui` if needed. No Rust source exists yet.
-- Decision needed: Record the spike result and stack choice in `AGENTS.md`
-  before any app or service crate starts. The spike must prove identical
-  glyph, stroke, gradient, rounded-shape and opacity rasterization against the
-  GTK/Cairo baseline.
-
-## Q10: External CLI and IPC compatibility
-
-- Evidence: The milestone brief lists the AGS bus, `ags request` and `ags list`,
-  instance addressing and the route script CLI syntax as replaced, while also
-  saying every command reply, exit code and state format is designed fresh and
-  all call sites are updated. The old tree exposes `tinshell-route`, `tinshell-host`,
-  `tinshell-mode`, promptd client wrappers such as `zenity` and `prompt`, and
-  `io.Astal.<instance>` names that external scripts could call.
-- Decision needed: Which interfaces outside this repository must remain
-  compatible: the `tinshell-route` command line, the `tinshell-host` and
-  `tinshell-mode` command lines, the promptd wrapper names and their yad or
-  zenity fallback semantics, or only the installed desktop and system names?
-  Should the new router CLI accept a new syntax or keep the old one?
-
-## Q11: Migration of existing user data
-
-- Evidence: Old state and data live in `~/.config/tinshell/<app>.json`,
-  `~/.local/state/tinshell/apps/<app>/state.json`, `~/.local/share/clipboard/`,
-  `~/.local/share/notes/` and `/var/lib/tinshell/`. The brief asks for the same
-  config locations, schema semantics and user state, and also allows fresh
-  state formats with updated call sites.
-- Decision needed: Must the Rust shell read the existing old files in place
-  with the same JSON fields and migrate nothing, or may it convert to new
-  formats on first start? If it converts, must clipboard history, pins, note
-  sessions, edit histories, dock and keyboard state, greeter last user and
-  machine charge-cap files survive the first start?
+- Development isolation is decided: dev and test instances use isolated XDG
+  directories or explicit `TINSHELL_*` path overrides, distinct IPC names,
+  D-Bus names, layer namespaces and app ids, and never touch live tinshell v1
+  files.
+- Evidence: `common/shell/tinshell-route.sh:13-36`,
+  `common/shell/tinshell-host.sh:13-29` and `common/shell/tinshell-mode.sh:1-30`
+  document the installed command lines and exit rules. `setup.sh:229-285`
+  installs those three commands plus the promptd wrappers `prompt`, `zenity`,
+  `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass` and
+  `sudo-approve-password-cat`. The tinshell v1 router and tools also accept
+  `ags -i <instance> request`, which tinshell v2 replaces.
+- Options: (a) keep the installed command names and documented arguments,
+  replies, fallback behaviour and exit codes for the three router and host
+  commands and the promptd wrapper names, while replacing the old AGS request
+  syntax with the tinshell v2 IPC client; or (b) design new command-line syntax
+  for those tools and update every call site in this repository.
+- Recommendation: option (a). Keep the installed CLI names, their subcommands
+  and their promptd fallback contracts so keybinds, scripts and other software
+  keep working; replace only the internal transport and `ags` invocations.
 
 ## Q12: Boot splash and machine assets
 
-- Evidence: `apps/greeter/boot/AGENTS.md` describes a C program,
-  `tinshell-boot-refresh`, dracut module, two units and dracut drop-ins.
+- Evidence: `apps/greeter/boot/AGENTS.md:1-35` describes a C program,
+  `tinshell-boot-refresh`, a dracut module, two units and dracut drop-ins.
   `apps/greeter/boot/tinshell-boot-refresh:70-97,183-214` reads the mark from
   `/usr/local/src/tinshell-splash/mark.svg`, the frame from
-  `/efi/grub/bgrt-splash.bmp`, the theme from `/boot/grub/themes/house/theme.txt`
-  and the palette from the invoking user's colourway configuration. Those
-  assets are not in the old tree.
-- Decision needed: Should the boot screen stay the C program with the same
-  assets, or be rewritten in Rust? Should the new installer still rebuild
-  initramfs, unified kernel image and GRUB menu, and where do the mark, frame,
-  theme and palette assets come from on a fresh machine?
+  `/efi/grub/bgrt-splash.bmp`, the theme from
+  `/boot/grub/themes/house/theme.txt` and the palette from the invoking user's
+  colourway configuration. Those assets are not in the tinshell v1 tree.
+- Options: keep the C program and the same external assets, or rewrite the
+  splash in Rust; state where the mark, frame, theme and palette come from on a
+  fresh machine, and whether the installer still rebuilds initramfs, the
+  unified kernel image and the GRUB menu.
+- Recommendation: keep the C program and its asset contract for the rewrite
+  milestone, and record the external asset prerequisites for a fresh machine.
 
 ## Q13: Palette and emoji data sources
 
-- Evidence: `scripts/palette/pin.json` pins the external package
+- Evidence: `scripts/palette/pin.json:1-13` pins the external package
   `@tinoy/colourway` 0.1.0 and a palette file in the dotfiles repository at
-  revision `2575377` with sha256 `15322952c371949710ae4648cc4e1feb64c5ff750451bc8f85113e1aa3b2127a`.
-  `scripts/check-palette.mjs` resolves that palette from `COLOURWAY_PALETTE` or
-  the standard config location. `scripts/gen-emoji.ts` needs a Unicode
-  `emoji-test.txt` source and optional CLDR annotations; the committed
-  `common/emoji/data.ts` is generated from them.
-- Decision needed: Should the new repo keep the same palette pin, renderer
-  source and emoji Unicode/CLDR source, or vendor the resulting palette tokens
-  and emoji table so builds do not depend on those external files? Does the
-  style check still need to fail on palette drift?
-
-## Q14: Deployed greeter config schema artifacts
-
-- Evidence: `apps/greeter/install.sh:84-95` installs
-  `/etc/greetd/tinshell-greeter/config.defaults.json`,
-  `config.schema.json` and the dock trio. The old app's loader consumes those
-  JSON files. The non-parity list allows replacing the generated schema
-  mechanism while keeping config file locations and semantics.
-- Decision needed: Must the Rust deploy keep installing `config.defaults.json`
-  and `config.schema.json` under `/etc/greetd/tinshell-greeter/` for
-  compatibility, or may the greeter embed its schema and install only the live
-  config and defaults it actually reads?
+  revision `2575377` with sha256
+  `15322952c371949710ae4648cc4e1feb64c5ff750451bc8f85113e1aa3b2127a`.
+  `scripts/check-palette.mjs:22-32` resolves that palette from
+  `COLOURWAY_PALETTE` or the standard configuration location.
+  `scripts/gen-emoji.ts:1-34` needs a Unicode `emoji-test.txt` source and
+  optional CLDR annotations; the committed `common/emoji/data.ts` is generated
+  from them.
+- Options: keep the same palette pin, renderer source and emoji
+  Unicode/CLDR sources at build time, or vendor the resulting palette tokens
+  and emoji table so builds need no external files. Decide whether the check
+  still fails on palette drift.
+- Recommendation: keep the pinned external palette and emoji inputs, keep the
+  digest gate, and vendor only if offline builds are required.
 
 ## Q15: PAM and polkit helper dependencies
 
 - Evidence: `apps/polkit/AGENTS.md:37-56` says polkit 127 requires the
   `polkit-agent-helper-1` socket at `/run/polkit/agent-helper.socket` for PAM
-  and that the setuid helper is not installed. `apps/greeter/AGENTS.md:107-140`
-  says the lock uses `AstalAuth.Pam`, while login authenticates through greetd
-  and the deployed `/etc/pam.d/greetd` file, including `pam_gnome_keyring`.
-- Decision needed: May the Rust shell link a PAM library directly for the lock
-  screen and keep the helper socket conversation for polkit, or is a different
-  PAM integration required? Must the deployed PAM stack and gnome-keyring lines
-  stay unchanged?
+  and that the setuid helper is not installed. `apps/greeter/AGENTS.md:13-15`
+  says the lock uses `Gtk4SessionLock` and `AstalAuth.Pam`, while login
+  authenticates through greetd and the deployed `/etc/pam.d/greetd` file
+  (`apps/greeter/AGENTS.md:107-140`), including `pam_gnome_keyring`.
+- Options: link a PAM library directly for the lock screen and keep the helper
+  socket conversation for polkit, or use a different PAM integration. Decide
+  whether the deployed PAM stack and gnome-keyring lines stay unchanged.
+- Recommendation: link PAM for the lock screen, keep the polkit helper socket
+  conversation, and keep the deployed PAM stack unchanged.
 
-## Q16: Applet socket and D-Bus external consumers
+## Q16: External consumers of the applets socket and request protocol
 
-- Evidence: `common/applets/AGENTS.md:112-119,134-140` gives the applets backend
-  a unix socket at `/run/tinshell/applets.sock` with a line protocol and
-  owner-only mutator rules. `common/shell/route-map.conf` has no `applets`
-  entry. The old D-Bus names `org.freedesktop.Notifications`,
-  `org.freedesktop.impl.portal.desktop.tinshell-portal`,
-  `org.mpris.MediaPlayer2.player` and `org.freedesktop.PolicyKit1.AuthenticationAgent`
-  are used by other software.
-- Decision needed: Confirm that D-Bus names, the socket path and the group
-  permission rules stay, while the socket wire syntax may change together with
-  the greeter client. Are there consumers outside this repo that speak the old
-  `applets` request or socket protocol directly?
+- Socket path, group, directory permissions and the installed D-Bus names stay
+  at switchover. The socket wire syntax and the `applets` request framing are
+  internal IPC and are replaced in tinshell v2 with both ends updated. Dev
+  instances use distinct socket names under the isolated runtime directory.
+- Evidence: `common/applets/AGENTS.md:112-140` describes the
+  `/run/tinshell/applets.sock` line protocol, the `tinshell-greeter` group and
+  owner-only mutators. `common/applets/socket-protocol.ts:1-70` defines
+  `TINSHELL_APPLETS_SOCKET` as the socket path override and version 1 of the
+  protocol. `common/shell/route-map.conf` has no `applets` entry.
+- Question: does any software outside this repository speak the old applets
+  socket line protocol or the `applets` request syntax directly? If yes, name it
+  and include it in the call-site update.
+- Recommendation: confirm there is no external consumer and replace the wire
+  syntax together with the greeter client.
+
+## Resolved questions
+
+- Q9: Rust UI stack choice. No user decision is needed. Milestone 1 runs the
+  spike described in `AGENTS.md` and records the stack decision there before
+  app code starts.
+- Q11: Migration of existing user data. Resolved by project decision:
+  user-facing config keys, state and data formats stay compatible so tinshell
+  v2 reads existing files in place after switchover; migrate only where the
+  mechanism genuinely changes. Internal framework files (lazy loaded sets,
+  restore claims, stamps and caches, IPC runtime files) are not user data and
+  get tinshell v2 equivalents under distinct development names.
+- Q14: Deployed greeter config schema artifacts. Resolved by project decision:
+  live greeter config files keep their paths and keys
+  (`/etc/greetd/tinshell-greeter/config.json` and
+  `/etc/greetd/tinshell-greeter/dock/config.json`). The generated
+  `config.defaults.json` and `config.schema.json` files belong to the replaced
+  schema mechanism, so tinshell v2 embeds its schema and defaults and does not
+  need to ship the old JSON schema files.

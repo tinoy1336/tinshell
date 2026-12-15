@@ -1,14 +1,22 @@
 # Parity checklist
 
-This checklist covers the behaviour of the old TypeScript tree that the Rust
-shell must provide. Each row has a status. Start every row at `not-started`;
-change it only with the feature test name and, for rendered items, the pixel
-comparison result. Status values are `not-started`, `in-progress`, `done` and
-`blocked`.
+This checklist covers the behaviour of tinshell v1 that tinshell v2 must
+provide. Each row has a status. Start every row at `not-started`; change it only
+with the feature test name and, for rendered items, the pixel comparison
+result. Status values are `not-started`, `in-progress`, `done` and `blocked`.
 
-The old tree is the reference. Open conflicts found while deriving this list
-are recorded in `parity-open-questions.md`. Replaced framework mechanisms are
-listed in `non-parity.md`.
+tinshell v1 is the reference. Open conflicts found while deriving this list are
+recorded in `parity-open-questions.md`. Replaced framework mechanisms are listed
+in `non-parity.md`.
+
+Development and test instances of tinshell v2 run with isolated XDG config,
+state, data, runtime and cache directories, or explicit `TINSHELL_*` path
+overrides, and with distinct IPC names, D-Bus names, layer namespaces and app
+ids. They never read or write live tinshell v1 files or machine-global paths.
+Only the final switchover uses the installed paths and names. User-facing
+config, state and data files are read in place at switchover; internal
+framework files are replaced with tinshell v2 equivalents under distinct
+development names.
 
 ## Surfaces, apps and modes
 
@@ -307,14 +315,16 @@ Arguments travel base64-encoded JSON and replies use the `{ok,value}` or
 
 ## Config keys
 
-Each row is a key in the app's config file. The old defaults tree carries the
-value and the old schema carries the type, enum, bounds and tier. Rust must
-preserve the key path, type, bounds, default, tier and closed-schema rule.
-Open map groups such as `timing.poll`, `appearance.thresholds` and the
-`ringColours`, `performanceTempColours` and `batteryWattColours` maps keep
-their shipped child keys and accept arbitrary child keys where the schema is
-an open map. Keys generated only by a session write are not listed unless a
-shipped default carries them.
+Each row is a key in the app's config file. The tinshell v1 defaults tree
+carries the value and the schema carries the type, enum, bounds and tier.
+tinshell v2 preserves the key path, type, bounds, default, tier and open or
+closed schema rule. The root schema is closed for every user app except
+annotate and notes, which are open at the root. Open map groups such as
+`timing.poll`, `appearance.thresholds` and the `ringColours`,
+`performanceTempColours` and `batteryWattColours` maps keep their shipped child
+keys and accept arbitrary child keys where the schema is an open map. Keys
+generated only by a session write are not listed unless a shipped default
+carries them.
 
 | Key | Status |
 | --- | --- |
@@ -856,43 +866,55 @@ No config keys; the closed empty schema rejects every write.
 
 ## State and data files
 
+All config files are JSON objects. Every `state.json` below is a JSON object with
+`version: 1` and the named keys. Values are validated on set and on load, and
+invalid values are dropped. Writes are synchronous and atomic. A missing or
+unparseable state file loads as an empty state.
+
 | File | Format and owner | Status |
 | --- | --- | --- |
-| `~/.config/tinshell/<app>.json` | Live config for each app with schema; dock, launcher, notifications, keyboard, clipboard, promptd, portal, notes, files, annotate, media and greeter. | not-started |
-| `~/.local/state/tinshell/apps/dock/state.json` | Version 1; `position` (12 valid placements, default `top-right`) and `overflowMode` (`auto`, `show`, `hide`). | not-started |
-| `~/.local/state/tinshell/apps/keyboard/state.json` | Version 1; `layout` (`standard` or `thumbs`). | not-started |
-| `~/.local/state/tinshell/apps/files/state.json` | Version 1; `showHidden` boolean. | not-started |
-| `~/.local/state/tinshell/apps/annotate/state.json` | Version 1; `colours` array of up to six hex colours, most recent first. | not-started |
-| `~/.local/state/tinshell/apps/notes/state.json` | Version 1; `notes` session entries, `closed` stack with geometry, `named` save targets. | not-started |
-| `~/.local/state/tinshell/apps/notes/history-<pathKey>.json` | Per-note edit chain with owner instance and pid, cursor, baseline and steps; pruned to 300 files. | not-started |
-| `~/.local/state/tinshell/apps/notifications/state.json` | Version 1; `dndEnabled` boolean. | not-started |
-| `~/.local/state/tinshell/apps/emoji/state.json` | Version 1; `emoji` map of glyph to count and last timestamp. | not-started |
-| `~/.local/state/tinshell/apps/media-preview/state.json` | Version 1; `enabled`, `mode` (`pane` or `full`), `width` at least 200. | not-started |
+| `~/.config/tinshell/annotate.json`, `~/.config/tinshell/clipboard.json`, `~/.config/tinshell/dock.json`, `~/.config/tinshell/files.json`, `~/.config/tinshell/keyboard.json`, `~/.config/tinshell/launcher.json`, `~/.config/tinshell/media.json`, `~/.config/tinshell/notes.json`, `~/.config/tinshell/notifications.json`, `~/.config/tinshell/portal.json`, `~/.config/tinshell/promptd.json` | Live user config, one JSON object per app, merged over the app's shipped defaults and schema. The root schema is closed except for annotate and notes, which are open at the root; map sections stay open. Saves write only keys already in the file plus keys the session set. promptd has an empty closed schema and rejects every write. | not-started |
+| `/etc/greetd/tinshell-greeter/config.json` | Greeter live config, seeded from `config.defaults.json` on first deploy and preserved when present. JSON object with the greeter config keys; never written by the greeter. | not-started |
+| `/etc/greetd/tinshell-greeter/dock/config.json` | Mirror of `~/.config/tinshell/dock.json` refreshed at greeter deploy when the live file is readable. JSON object with the dock config keys. | not-started |
+| `/etc/greetd/tinshell-greeter/config.defaults.json`, `/etc/greetd/tinshell-greeter/config.schema.json`, `/etc/greetd/tinshell-greeter/dock/config.defaults.json`, `/etc/greetd/tinshell-greeter/dock/config.schema.json` | Deployed copies of the greeter and dock defaults and generated schemas. JSON defaults and JSON schema. tinshell v2 replaces the generated schema artifact mechanism and reads the live config files in place; see `non-parity.md` and the resolved question Q14. | not-started |
+| `/usr/local/src/tinshell-splash/config.defaults.json`, `/usr/local/src/tinshell-splash/config.schema.json` | Deployed boot splash build-time defaults and generated schema. JSON; every key is baked at image build time and no live boot config file exists. | not-started |
+| `/usr/local/src/tinshell-splash/mark.svg`, `/efi/grub/bgrt-splash.bmp`, `/boot/grub/themes/house/theme.txt`, `/run/systemd/ask-password` | Boot splash external inputs and request directory: distribution mark, firmware frame, GRUB theme and the systemd ask-password socket directory read during boot. The image assets are not shipped in tinshell v1. See question Q12. | not-started |
+| `~/.local/state/tinshell/apps/dock/state.json` | Version 1; `position` one of `bottom-middle`, `bottom-left`, `bottom-right`, `top-middle`, `top-left`, `top-right`, `left-middle`, `left-top`, `left-bottom`, `right-middle`, `right-top`, `right-bottom` (default `top-right`) and `overflowMode` (`auto`, `show`, `hide`). Legacy `layout.position` config key migrates into `position` and is pruned. | not-started |
+| `~/.local/state/tinshell/apps/keyboard/state.json` | Version 1; `layout` is a name from the shipped layout set (`standard` or `thumbs`). Legacy `layout` config key migrates into the store and is pruned. | not-started |
+| `~/.local/state/tinshell/apps/files/state.json` | Version 1; `showHidden` boolean. Legacy `view.showHidden` config key migrates into the store; `view.showHidden` and `view.iconStyle` are pruned. | not-started |
+| `~/.local/state/tinshell/apps/annotate/state.json` | Version 1; `colours` array of up to six hex colour strings, most recent first. Empty history is seeded from `tools.colours`. | not-started |
+| `~/.local/state/tinshell/apps/notes/state.json` | Version 1; `notes` array of `{path, ws, x, y, w, h}` open-note entries; `closed` array of bare path strings or `{path, geometry?: {x, y, w, h}}`; `named` object mapping note path to save-target string. | not-started |
+| `~/.local/state/tinshell/apps/notes/history-<pathKey>.json` | Per-note edit chain: `{v: 1, path, base, steps: [{o, d, i, cb, ca, t}], at, folded, cursor, owner: {instance, pid}, updated}`. `pathKey` is a 12-hex FNV-1a digest of the note path. Files are pruned to 300 by mtime; a live owner pid makes the chain read-only. Bounds: 400 steps, 256 KiB log, 3000 chars per step and 256 KiB note snapshot. | not-started |
+| `~/.local/state/tinshell/apps/notifications/state.json` | Version 1; `dndEnabled` boolean. Legacy `dnd.enabled` config key migrates into the store and is pruned. | not-started |
+| `~/.local/state/tinshell/apps/emoji/state.json` | Version 1; `emoji` map of glyph to `{count, last}` with `last` in epoch milliseconds. | not-started |
+| `~/.local/state/tinshell/apps/media-preview/state.json` | Version 1; `enabled` boolean (default false), `mode` (`pane` or `full`, default `pane`), `width` integer at least 200 (default 260). | not-started |
 | `~/.local/state/tinshell/apps/battery/state.json` | Version 1; `lowBatteryWarned` boolean. | not-started |
-| `~/.local/state/tinshell/apps/power-profile/state.json` | Version 1; `autoProfile` boolean and `profile`. | not-started |
+| `~/.local/state/tinshell/apps/power-profile/state.json` | Version 1; `autoProfile` boolean and `profile` (`performance`, `balanced` or `power-saver`). | not-started |
 | `~/.local/state/tinshell/apps/power/state.json` | Version 1; `sleepInhibit` boolean. | not-started |
 | `~/.local/state/tinshell/apps/bluetooth/state.json` | Version 1; `bluetoothEnabled` boolean. | not-started |
-| `/var/lib/tinshell/charge-cap` | Machine-level JSON store with key `chargeThreshold`; world-readable, written through scoped sudo tee rules. | not-started |
-| `/var/lib/tinshell/plugged-since` | Machine-level JSON with `version` and `pluggedSince`; world-readable, session user writes through sudo tee. | not-started |
-| `~/.local/share/clipboard/history.jsonl` | One JSON entry per line, newest first: `id`, `ts`, `mime`, `text` or `imagePath`, `imageExt`, `hash`. | not-started |
+| `/var/lib/tinshell/charge-cap` | Machine-level JSON with `version: 1` and `chargeThreshold` percent; world-readable, written through scoped sudo tee rules. | not-started |
+| `/var/lib/tinshell/plugged-since` | Machine-level JSON with `version: 1` and `pluggedSince` epoch seconds; world-readable, session user writes through sudo tee. | not-started |
+| `~/.local/share/clipboard/history.jsonl` | One JSON entry per line, newest first: `{id, ts, mime: "text"|"image", text?, imagePath?, imageExt?: "png"|"gif", hash?}`. `id` is a base-36 timestamp and `hash` is the payload MD5. | not-started |
 | `~/.local/share/clipboard/img/<id>.png` or `.gif` | Image payload blobs. | not-started |
 | `~/.local/share/clipboard/thumbs/<id>.png` | Cached 96 px thumbnails. | not-started |
 | `~/.local/share/clipboard/pinned.json` | JSON array of pinned entry ids. | not-started |
-| `~/.local/share/notes/*.md` | Default note storage directory from `storage.dir`; capped by oldest mtime. | not-started |
+| `~/.local/share/notes/*.md` | Default note storage directory from `storage.dir`; capped at `storage.maxFiles` by oldest mtime. | not-started |
 | `~/Notes/` | Default export directory from `export.defaultDir`. | not-started |
-| `/etc/greetd/tinshell-greeter/config.json` | Seeded live greeter config; preserved when present. | not-started |
-| `/etc/greetd/tinshell-greeter/last-user` | Last submitted username, one line; greeter user owns the file. | not-started |
-| `/etc/greetd/tinshell-greeter/dock/config.json` | Mirror of the session dock config trio for the greeter strip. | not-started |
+| `~/.local/share/tinshell/local-index/wordnet-3.0/manifest.json`, `keys.idx`, `rows.dat` | Local index directory: JSON manifest (format `tinshell-local-index`, format version 2, entry count, file sizes and sha256, dataset descriptor) plus little-endian key and row files with magic headers and uint32 offset tables. | not-started |
+| `/etc/greetd/tinshell-greeter/last-user` | Last submitted username, one line with trailing newline; greeter user owns the file; `TINSHELL_GREETER_STATE_FILE` overrides the path for tests. | not-started |
+| `/etc/greetd/config.toml`, `/etc/greetd/greeter.lua`, `/etc/pam.d/greetd` | Deployed greetd, greeter compositor and PAM configuration. TOML, Lua and PAM stack text, always replaced from the templates with the superseded md5 reported. | not-started |
 | `/etc/greetd/tinshell-greeter/wallpaper.png` | Greeter compositor wallpaper asset read by `greeter.lua`. | not-started |
-| `$XDG_RUNTIME_DIR/tinshell/lazy-loaded.json` | Shell loaded-set memory: `loaded` list and `failCounts`. | not-started |
-| `$XDG_RUNTIME_DIR/tinshell/lazy-loaded-<instance>.json` | Per-instance loaded-set memory for other resident instances. | not-started |
-| `$XDG_RUNTIME_DIR/tinshell/restore-claim-<app>` | Exclusive restore claim with `instance` and `pid`. | not-started |
-| `/run/tinshell/applets.sock` | Applets backend socket, group `tinshell-greeter`, mode 0660, directory 2750. | not-started |
-| `/tmp/tinshell-crashes.log` | Tee target for instance stderr; value overridable by `TINSHELL_CRASH_LOG`. | not-started |
-| `/tmp/tinshell-route-<first>.lock` | Flock file for router cold start. | not-started |
-| `/tmp/tinshell-<app>-debug.log` | Per-app debug logs for annotate, files, media, notes, polkit and portal. | not-started |
-| `~/.local/state/amdgpu-crashes.log` and `amdgpu-devcoredumps/` | Output of the amdgpu watchdog service. | not-started |
-| `gsettings io.astal.notifd` | Persistent unresolved notification records written by the old daemon. | not-started |
+| `$XDG_RUNTIME_DIR/tinshell/lazy-loaded.json` | Production shell loaded-set memory: `{loaded: string[], failCounts: Record<string, number>}`. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
+| `$XDG_RUNTIME_DIR/tinshell/lazy-loaded-<instance>.json` | Per-instance loaded-set memory for other resident instances, same JSON shape. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
+| `$XDG_RUNTIME_DIR/tinshell/restore-claim-<app>` | Exclusive restore claim JSON `{instance, pid}`; created exclusively, reclaimed when the pid is dead and released on unload. Internal framework file with a tinshell v2 equivalent under a distinct development name. | not-started |
+| `/run/tinshell/applets.sock` | Applets backend unix socket, one line per request and reply, group `tinshell-greeter`, mode 0660; `/run/tinshell` is mode 2750 owned by the session user with group `tinshell-greeter`. | not-started |
+| `/tmp/tinshell-crashes.log` | Tee target for instance stderr, appended and re-emitted to stderr; value overridable by `TINSHELL_CRASH_LOG`. | not-started |
+| `/tmp/tinshell-route-<first>.lock` | Flock file for router cold start, keyed by the first app in the request. | not-started |
+| `/tmp/tinshell-<app>-debug.log` | Per-app text debug logs for annotate, files, media, notes, polkit and portal; dock, notifications, keyboard, clipboard and launcher append to `/tmp/tinshell-debug.log`. | not-started |
+| `~/.local/state/tinshell/frame-runs.tsv` | Frame cadence measurements, one TSV row per run with header `ts_iso window seconds frames fps mean_ms p50_ms p95_ms worst_ms missed_60hz missed_30hz`. | not-started |
+| `/tmp/greeter-compositor.log`, `/tmp/greeter-awww.log` | Greeter compositor and wallpaper daemon output logs written by the greeter templates. | not-started |
+| `~/.local/state/amdgpu-crashes.log` and `~/.local/state/amdgpu-devcoredumps/` | Watchdog log lines and `devcoredump-<timestamp>.bin` files from the amdgpu monitor service. | not-started |
+| `gsettings io.astal.notifd` | Persistent unresolved notification records in the `notifications` key, written by the tinshell v1 Astal daemon. | not-started |
 
 ## Generated artifacts
 
@@ -913,6 +935,8 @@ No config keys; the closed empty schema rejects every write.
 | Installed desktop entries | Four rendered `.desktop` files under `~/.local/share/applications` and mime associations. | not-started |
 | Installed systemd units | Seven rendered user units under `~/.config/systemd/user` plus manifest dev units; only shell and warm enabled. | not-started |
 | Applets tmpfiles entry | `/etc/tmpfiles.d/tinshell-applets.conf` created and applied, `/run/tinshell` owned by session user with group `tinshell-greeter`. | not-started |
+| Development isolation | Development and test instances run with isolated XDG config, state, data, runtime and cache directories or explicit `TINSHELL_*` path overrides, use distinct IPC names, D-Bus names, layer namespaces and app ids, and never read or write live tinshell v1 files or machine-global paths. Only final switchover uses the installed paths and names. | not-started |
+| Switchover data compatibility | Existing tinshell v1 user config, state and data files are read in place with the same paths, keys and formats. Internal framework files are replaced with tinshell v2 equivalents under distinct development names. | not-started |
 | Hyprland session-log redirect | `/usr/local/lib/hyprland-session-redirect.sh` and pacman hook installed and applied to the wayland session entry. | not-started |
 | Machine root files | `input` group membership, `asus_nb_wmi tablet_mode_sw=2`, charge-threshold udev rule, charge-cap and plugged-since files, scoped sudoers rules. | not-started |
 | Promptd client wrappers | Installed names `prompt`, `zenity`, `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass`, `sudo-approve-password-cat` linked into `~/.local/bin`. | not-started |
@@ -1005,3 +1029,5 @@ old specs and the matching code paths.
 | Hyprland rule generation | Duplicate normalized keybind is a hard failure; fragments written atomically; wildcard require has placeholder; sizes read live config with defaults fallback. | not-started |
 | Palette gate | Drift exits 1, render failure exits 2, pinned palette mismatch fails; rendered carriers match hash and record. | not-started |
 | Path gate | No tracked file names the checkout location; stale allowlist entry reported. | not-started |
+| Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | not-started |
+| Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | not-started |

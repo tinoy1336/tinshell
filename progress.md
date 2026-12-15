@@ -12,6 +12,11 @@
 - Wrote the repository contract, parity checklist, non-parity list and open
   questions in the new repository root.
 - Created the new repository and initialized Git with a Rust build ignore file.
+- Applied the project decisions: the project is tinshell v2, the reference tree
+  is tinshell v1, development instances use isolated XDG directories and
+  distinct names, and user config, state and data formats stay compatible at
+  switchover.
+- Audited the config and state inventory for exact paths and formats.
 
 ### In flight
 
@@ -19,11 +24,13 @@
 
 ### Blocked
 
-- Rust UI stack selection waits for the milestone 1 spike.
-- Q10, Q11, Q12, Q13, Q14 and Q15 need user decisions before the affected
-  interfaces, data migration, boot screen and build dependencies are frozen.
-- Q1 to Q6, Q8 and Q9 need confirmation of old docs versus old code before
+- Rust UI stack selection waits for the milestone 1 spike (recorded in
+  `AGENTS.md`, not an open question).
+- Q10, Q12, Q13, Q15 and Q16 need user decisions before the affected
+  interfaces, boot screen, build dependencies and socket protocol are frozen.
+- Q1 to Q8 need confirmation of tinshell v1 documentation versus code before
   those behaviours are implemented.
+- Q11 and Q14 are resolved by the switchover data compatibility decision.
 
 ## Next milestone
 

@@ -1,10 +1,17 @@
 # Non-parity list
 
-These are framework and host mechanisms from the old tree that the Rust rewrite
+These are framework and host mechanisms from tinshell v1 that tinshell v2
 replaces rather than carries over. The resulting user-visible behaviour,
 command operations, config file locations and keys, state contents, external
 names and rendered output must still match `parity.md`. Replacements marked
 `stack spike` depend on the milestone 1 UI stack decision.
+
+User-facing config keys, state files and data formats stay compatible at
+switchover, so tinshell v2 reads existing user files in place. Their paths and
+formats are listed in `parity.md`. Internal framework files are replaced with
+tinshell v2 equivalents. While live tinshell v1 runs beside a development
+instance, those files use distinct development names under isolated
+configuration, state, data, runtime and cache directories.
 
 | Old mechanism | Replacement | Call sites to update |
 | --- | --- | --- |
@@ -27,6 +34,7 @@ names and rendered output must still match `parity.md`. Replacements marked
 | Node-based dev harness: `apps/greeter/dev/*`, `greetd-dummy.py`, `preview.sh` Node assumptions, probe launch wrappers and test-only debug hooks | Rust test harness, fake greetd session server and the pixel comparison harness; keep the greeter preview mode behaviour where the open question requires it | Greeter dev scripts, docs, test commands |
 | Applet request framing `base64(JSON)` tokens, `common/applets/backend-protocol.ts`, `socket-protocol.ts`, the `/run/tinshell/applets.sock` line protocol and transport module scan | New typed IPC messages and socket framing, still cross-user for the greeter with the same socket path, directory permissions, group, envelope error categories and member access rules; the exact wire syntax changes with both ends updated | Applets backend server, backend client, socket client, greeter strip, dock action code, transport and socket tests, docs |
 | AGS signal, timer, GLib/Gio asynchronous binding wrappers and Gnim cleanup helpers | Rust event-loop primitives chosen with the stack; behaviour such as timer clamping, main-context ordering, file monitors, cancellable async work and teardown order is preserved in Rust tests | Every app and shared module that uses timers, file monitors, subprocesses or signal subscriptions |
+| Live tinshell v1 paths, names and internal runtime files used by development runs (config, state, data, runtime directories, D-Bus names, layer namespaces, app ids, lazy loaded sets, restore claims, stamps, caches, IPC runtime files) | Development and test instances use isolated `XDG_*` directories or explicit `TINSHELL_*` path overrides, distinct IPC, D-Bus, layer namespace and app id names, and tinshell v2 internal files under distinct development names; only final switchover uses the installed paths and names | Development launcher, test harness, boot script, greeter deploy and contributor docs |
 
 ## Not replaced
 
@@ -36,8 +44,8 @@ These remain part of the product contract and stay in `parity.md`:
   and their results, the boot orchestrator behaviour, fallback fleet and lazy
   restore rules.
 - The config file locations and keys, state file locations and data contents,
-  clipboard storage layout, note storage and history data, greeter deployed
-  config paths and last-user file.
+  clipboard storage layout, note storage and history data, local index data,
+  greeter deployed config paths and last-user file, read in place at switchover.
 - The external D-Bus names, layer namespaces, app ids, MPRIS name, portal
   backend id, polkit agent interface, PAM stack, greetd socket protocol and
   desktop entry ids.
