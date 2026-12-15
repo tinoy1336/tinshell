@@ -149,6 +149,25 @@ export function createAppletCore(aw: AppletWindow, opts: AppletCoreOpts): Applet
   function startRingAnim(): void {
     const getValue = opts.getValue
     if (!getValue) return
+    const reading = getValue()
+    // Already on (or within the snap threshold of) the reading: land it now
+    // instead of arming a frame loop whose first frame would only snap it.
+    if (!ring.behind(reading)) {
+      clearRingAnim()
+      const was = ring.value
+      ring.advance(reading)
+      if (ring.value !== was) icon.queue_draw()
+      return
+    }
+    // An icon in an unmapped window can show no sweep, and a tick callback on
+    // it never fires — the runner would sit registered for as long as the
+    // applet stays parked. Land the reading so the next map paints it.
+    if (!icon.get_mapped()) {
+      clearRingAnim()
+      ring.adopt(reading)
+      icon.queue_draw()
+      return
+    }
     clearRingAnim()
     ringRunner = runFrames(
       icon,
