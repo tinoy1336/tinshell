@@ -1,9 +1,172 @@
-//! mpris applet backend domain.
+//! MPRIS player state and transport actions.
 
-use serde_json::Value;
-use tinshell_ipc::applets::AppletError;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Domain, pending, unknown};
+use serde_json::{Map, Value, json};
+use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+
+use super::fs::run_bounded;
+use super::{Domain, unknown};
+
+pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// Player entry used to choose the active player.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerEntry {
+    pub unique: String,
+    pub name: String,
+    pub playing: bool,
+    pub position_us: i64,
+    pub length_us: i64,
+    pub title: String,
+    pub artist: String,
+    pub last_seen_us: i64,
+}
+
+/// Snapshot published to applet consumers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MprisState {
+    pub playing: bool,
+    pub no_player: bool,
+    pub position_us: i64,
+    pub length_us: i64,
+    pub player: String,
+    pub title: String,
+    pub artist: String,
+    pub sampled_at_us: i64,
+}
+
+impl MprisState {
+    pub fn to_json(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("playing".to_string(), json!(self.playing));
+        object.insert("noPlayer".to_string(), json!(self.no_player));
+        object.insert("positionUs".to_string(), json!(self.position_us));
+        object.insert("lengthUs".to_string(), json!(self.length_us));
+        object.insert("player".to_string(), json!(self.player));
+        object.insert("title".to_string(), json!(self.title));
+        object.insert("artist".to_string(), json!(self.artist));
+        object.insert("sampledAtUs".to_string(), json!(self.sampled_at_us));
+        Value::Object(object)
+    }
+}
+
+/// State reported when no MPRIS player owns a bus name.
+pub fn no_player_state(sampled_at_us: i64) -> MprisState {
+    MprisState {
+        playing: false,
+        no_player: true,
+        position_us: 0,
+        length_us: 0,
+        player: String::new(),
+        title: String::new(),
+        artist: String::new(),
+        sampled_at_us,
+    }
+}
+
+/// Bus-name suffix for an MPRIS player.
+pub fn player_suffix(well_known: &str) -> &str {
+    well_known.strip_prefix(MPRIS_PREFIX).unwrap_or(well_known)
+}
+
+/// Active player: the most recent playing entry, else the most recent seen.
+pub fn select_active_player(players: &[PlayerEntry]) -> Option<&PlayerEntry> {
+    let mut active: Option<&PlayerEntry> = None;
+    let mut seen: Option<&PlayerEntry> = None;
+    for entry in players {
+        if entry.playing && active.is_none_or(|current| entry.last_seen_us > current.last_seen_us) {
+            active = Some(entry);
+        }
+        if seen.is_none_or(|current| entry.last_seen_us > current.last_seen_us) {
+            seen = Some(entry);
+        }
+    }
+    active.or(seen)
+}
+
+/// Build the snapshot from the current player list.
+pub fn state_from_players(players: &[PlayerEntry], sampled_at_us: i64) -> MprisState {
+    let Some(entry) = select_active_player(players) else {
+        return no_player_state(sampled_at_us);
+    };
+    MprisState {
+        playing: entry.playing,
+        no_player: players.is_empty(),
+        position_us: entry.position_us,
+        length_us: entry.length_us,
+        player: entry.name.clone(),
+        title: entry.title.clone(),
+        artist: entry.artist.clone(),
+        sampled_at_us,
+    }
+}
+
+/// Parse one line of playerctl metadata format output.
+pub fn parse_playerctl_line(line: &str, seen_order: i64) -> Option<PlayerEntry> {
+    let fields: Vec<&str> = line.split('\u{1f}').collect();
+    if fields.len() < 6 {
+        return None;
+    }
+    let name = fields[0].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let status = fields[1].trim();
+    let position_us = fields[2].trim().parse::<i64>().unwrap_or(0);
+    let length_us = fields[3].trim().parse::<i64>().unwrap_or(0);
+    Some(PlayerEntry {
+        unique: format!("{MPRIS_PREFIX}{name}"),
+        name: name.to_string(),
+        playing: status == "Playing",
+        position_us: position_us.max(0),
+        length_us: length_us.max(0),
+        title: fields[4].to_string(),
+        artist: fields[5].to_string(),
+        last_seen_us: seen_order,
+    })
+}
+
+fn now_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+fn read_players() -> Vec<PlayerEntry> {
+    let format = "{{playerName}}\u{1f}{{status}}\u{1f}{{position}}\u{1f}{{mpris:length}}\u{1f}{{xesam:title}}\u{1f}{{xesam:artist}}";
+    let args = ["--all-players", "metadata", "--format", format];
+    let Ok(output) = run_bounded("playerctl", &args, 1000) else {
+        return Vec::new();
+    };
+    if !output.success || output.stdout.is_empty() {
+        return Vec::new();
+    }
+    let mut players = Vec::new();
+    for (index, line) in output.stdout.lines().enumerate() {
+        if let Some(entry) = parse_playerctl_line(line, index as i64 + 1) {
+            players.push(entry);
+        }
+    }
+    players
+}
+
+fn command_name(member: &str) -> &'static str {
+    match member {
+        "playPause" => "play-pause",
+        "next" => "next",
+        "previous" => "previous",
+        _ => "",
+    }
+}
+
+fn bad_arg(message: &str) -> AppletError {
+    AppletError {
+        kind: AppletErrorKind::BadArg,
+        message: message.to_string(),
+    }
+}
 
 pub struct MprisDomain;
 
@@ -16,10 +179,121 @@ impl Domain for MprisDomain {
         &["mprisState", "playPause", "next", "previous"]
     }
 
-    fn call(&mut self, member: &str, _args: &[Value]) -> Result<Value, AppletError> {
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("mpris", member);
         }
-        pending(&format!("mpris.{member}"))
+        match member {
+            "mprisState" => {
+                if args.first().is_some_and(|value| !value.is_null()) {
+                    return Err(bad_arg("mprisState takes no arguments"));
+                }
+                let players = read_players();
+                let state = state_from_players(&players, now_us());
+                Ok(json!({"event": [state.to_json()]}))
+            }
+            "playPause" | "next" | "previous" => {
+                if args.first().is_some_and(|value| !value.is_null()) {
+                    return Err(bad_arg("transport action takes no arguments"));
+                }
+                let command = command_name(member);
+                let _ = run_bounded("playerctl", &[command], 1000);
+                Ok(Value::Null)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn entry(name: &str, playing: bool, seen: i64) -> PlayerEntry {
+        PlayerEntry {
+            unique: format!("{MPRIS_PREFIX}{name}"),
+            name: name.to_string(),
+            playing,
+            position_us: 10,
+            length_us: 100,
+            title: format!("{name} title"),
+            artist: "artist".to_string(),
+            last_seen_us: seen,
+        }
+    }
+
+    #[test]
+    fn active_player_prefers_latest_playing_then_latest_seen() {
+        let players = vec![
+            entry("a", true, 1),
+            entry("b", true, 3),
+            entry("c", false, 5),
+        ];
+        let active = select_active_player(&players).unwrap();
+        assert_eq!(active.name, "b");
+        let paused = vec![entry("a", false, 1), entry("c", false, 5)];
+        assert_eq!(select_active_player(&paused).unwrap().name, "c");
+        assert!(select_active_player(&[]).is_none());
+    }
+
+    #[test]
+    fn state_json_has_camel_case_fields_and_no_player_shape() {
+        let empty = no_player_state(42);
+        assert_eq!(
+            empty.to_json(),
+            json!({
+                "playing": false,
+                "noPlayer": true,
+                "positionUs": 0,
+                "lengthUs": 0,
+                "player": "",
+                "title": "",
+                "artist": "",
+                "sampledAtUs": 42
+            })
+        );
+        let state = state_from_players(&[entry("spotify", true, 1)], 99);
+        assert!(!state.no_player);
+        assert_eq!(state.player, "spotify");
+        assert_eq!(state.title, "spotify title");
+        assert_eq!(state.position_us, 10);
+        assert_eq!(state.length_us, 100);
+    }
+
+    #[test]
+    fn player_suffix_and_playerctl_line_parsing() {
+        assert_eq!(player_suffix("org.mpris.MediaPlayer2.chromium"), "chromium");
+        assert_eq!(player_suffix("chromium"), "chromium");
+        let line = "spotify\u{1f}Playing\u{1f}123\u{1f}456\u{1f}Title\u{1f}Artist One, Artist Two";
+        let parsed = parse_playerctl_line(line, 4).unwrap();
+        assert_eq!(parsed.name, "spotify");
+        assert!(parsed.playing);
+        assert_eq!(parsed.position_us, 123);
+        assert_eq!(parsed.length_us, 456);
+        assert_eq!(parsed.title, "Title");
+        assert_eq!(parsed.artist, "Artist One, Artist Two");
+        assert_eq!(parsed.last_seen_us, 4);
+        assert!(parse_playerctl_line("missing", 1).is_none());
+        assert!(parse_playerctl_line("\u{1f}\u{1f}0\u{1f}0\u{1f}t\u{1f}a", 1).is_none());
+    }
+
+    #[test]
+    fn domain_rejects_arguments_and_unknown_members() {
+        let mut domain = MprisDomain;
+        assert_eq!(
+            domain.call("mprisState", &[json!(1)]).unwrap_err().kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("next", &[json!("x")]).unwrap_err().kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("nope", &[]).unwrap_err().kind,
+            AppletErrorKind::UnknownPath
+        );
+        assert_eq!(command_name("playPause"), "play-pause");
+        assert_eq!(command_name("previous"), "previous");
     }
 }

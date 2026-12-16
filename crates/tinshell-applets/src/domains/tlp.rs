@@ -1,9 +1,69 @@
-//! tlp applet backend domain.
+//! TLP profile fallback domain.
 
-use serde_json::Value;
-use tinshell_ipc::applets::AppletError;
+use serde_json::{Value, json};
+use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
-use super::{Domain, pending, unknown};
+use super::fs::run_bounded;
+use super::power_profile::{Profile, read_profile_value};
+use super::{Domain, unknown};
+
+/// Parse `tlp-stat -s` output into a profile when a line names one.
+pub fn parse_tlp_stat(text: &str) -> Option<Profile> {
+    if text.contains("performance") {
+        return Some(Profile::Performance);
+    }
+    if text.contains("power-saver") || text.contains("powersave") {
+        return Some(Profile::PowerSaver);
+    }
+    if text.contains("balanced") {
+        return Some(Profile::Balanced);
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("Mode:") else {
+            continue;
+        };
+        let mode = rest.trim().to_lowercase();
+        if mode.contains("performance") {
+            return Some(Profile::Performance);
+        }
+        if mode.contains("power") {
+            return Some(Profile::PowerSaver);
+        }
+        if mode.contains("balanced") || mode.contains("default") {
+            return Some(Profile::Balanced);
+        }
+    }
+    None
+}
+
+/// Colour key for a profile: red for performance, green for power-saver, else none.
+pub fn tlp_profile_colour(profile: &str) -> &'static str {
+    match profile {
+        "performance" => "red",
+        "power-saver" => "green",
+        _ => "none",
+    }
+}
+
+/// Read the active profile, falling back to `tlp-stat -s` when the daemon is silent.
+pub fn read_tlp_profile() -> Profile {
+    let primary = read_profile_value();
+    if primary != Profile::Unknown {
+        return primary;
+    }
+    match run_bounded("tlp-stat", &["-s"], 1500) {
+        Ok(output) if output.success => parse_tlp_stat(&output.stdout).unwrap_or(Profile::Balanced),
+        _ => Profile::Balanced,
+    }
+}
+
+fn bad_arg(message: &str) -> AppletError {
+    AppletError {
+        kind: AppletErrorKind::BadArg,
+        message: message.to_string(),
+    }
+}
 
 pub struct TlpDomain;
 
@@ -16,10 +76,90 @@ impl Domain for TlpDomain {
         &["tlpProfile", "tlpProfileColour"]
     }
 
-    fn call(&mut self, member: &str, _args: &[Value]) -> Result<Value, AppletError> {
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("tlp", member);
         }
-        pending(&format!("tlp.{member}"))
+        match member {
+            "tlpProfile" => {
+                if let Some(first) = args.first()
+                    && !first.is_null()
+                    && first.as_f64().is_none()
+                {
+                    return Err(bad_arg("poll interval must be a number"));
+                }
+                Ok(json!(read_tlp_profile().as_str()))
+            }
+            "tlpProfileColour" => {
+                let profile = args
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad_arg("tlpProfileColour expects a profile name"))?;
+                Ok(json!(tlp_profile_colour(profile)))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tlp_stat_parsing_matches_the_documented_order() {
+        assert_eq!(
+            parse_tlp_stat("Mode = performance\n"),
+            Some(Profile::Performance)
+        );
+        assert_eq!(
+            parse_tlp_stat("power-saver selected"),
+            Some(Profile::PowerSaver)
+        );
+        assert_eq!(parse_tlp_stat("powersave"), Some(Profile::PowerSaver));
+        assert_eq!(parse_tlp_stat("balanced"), Some(Profile::Balanced));
+        assert_eq!(parse_tlp_stat("Mode: power"), Some(Profile::PowerSaver));
+        assert_eq!(parse_tlp_stat("Mode: default"), Some(Profile::Balanced));
+        assert_eq!(parse_tlp_stat("Mode: balanced"), Some(Profile::Balanced));
+        assert_eq!(
+            parse_tlp_stat("Mode: performance"),
+            Some(Profile::Performance)
+        );
+        assert_eq!(parse_tlp_stat("nothing here"), None);
+        assert_eq!(
+            parse_tlp_stat("performance balanced"),
+            Some(Profile::Performance)
+        );
+    }
+
+    #[test]
+    fn colour_mapping_returns_known_buckets() {
+        assert_eq!(tlp_profile_colour("performance"), "red");
+        assert_eq!(tlp_profile_colour("power-saver"), "green");
+        assert_eq!(tlp_profile_colour("balanced"), "none");
+        assert_eq!(tlp_profile_colour("unknown"), "none");
+    }
+
+    #[test]
+    fn domain_answers_colour_and_validates_arguments() {
+        let mut domain = TlpDomain;
+        assert_eq!(
+            domain
+                .call("tlpProfileColour", &[json!("performance")])
+                .unwrap(),
+            json!("red")
+        );
+        assert_eq!(
+            domain.call("tlpProfileColour", &[]).unwrap_err().kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("tlpProfile", &[json!("bad")]).unwrap_err().kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("nope", &[]).unwrap_err().kind,
+            AppletErrorKind::UnknownPath
+        );
     }
 }
