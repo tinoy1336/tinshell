@@ -949,8 +949,8 @@ unparseable state file loads as an empty state.
 | Boot splash artifacts | Retained C splash program in `scripts/boot-splash/tinshell-splash.c`, refresh script `scripts/boot-splash/tinshell-boot-refresh`, its dracut module, units and drop-ins, raw mark, field, bullet and frame pixels, initramfs, unified kernel image, GRUB font and menu. External asset prerequisites are listed below. | in-progress |
 | Config schemas | User app schemas and defaults are embedded in Rust config types. Greeter live config files keep their paths and keys; old generated greeter schema artifacts need not ship. The retained C boot splash keeps its build-time config defaults and schema inputs under `/usr/local/src/tinshell-splash/`. | not-started |
 | Emoji data table | Emoji entries, names and keywords generated from the pinned Unicode `emoji-test.txt` and CLDR inputs, with the digest and drift gates kept. | not-started |
-| Theme stylesheet carrier | Theme stylesheet carrier rendered from the pinned palette repository and revision, keeping exact colour and geometry token values, the record and the digest and drift gates. | not-started |
-| Token module carrier | Token module carrier rendered from the same pinned palette and revision, keeping exact token values, the record and the digest and drift gates. | not-started |
+| Theme stylesheet carrier | Theme stylesheet carrier rendered from the pinned palette repository and revision, keeping exact colour and geometry token values, the record and the digest and drift gates. | in-progress |
+| Token module carrier | Token module carrier rendered from the same pinned palette and revision, keeping exact token values, the record and the digest and drift gates. | in-progress |
 | Hyprland rule fragments | Ordered fragments `00-placeholder.lua`, `005-shell.lua`, `010-dock.lua`, `020-launcher.lua`, `030-notifications.lua`, `040-keyboard.lua`, `050-clipboard.lua`, `060-promptd.lua`, `070-session.lua`, `080-notes.lua`, `090-files.lua`, `100-media.lua`, `110-portal.lua`, `120-annotate.lua` generated from identity and rule data. | not-started |
 | Installed desktop entries | Four rendered `.desktop` files under `~/.local/share/applications` and mime associations. | not-started |
 | Installed systemd units | Seven rendered user units under `~/.config/systemd/user` plus manifest dev units; only shell and warm enabled. | not-started |
@@ -999,10 +999,10 @@ Installed promptd wrapper names keep their contracts for external tools.
 
 | Integration | Required behaviour | Status |
 | --- | --- | --- |
-| Shell host shape | One process hosting dock, launcher, notifications, keyboard, clipboard, promptd, portal and polkit plus lazy registrations for notes, files, annotate and media. | not-started |
+| Shell host shape | One process hosting dock, launcher, notifications, keyboard, clipboard, promptd, portal and polkit plus lazy registrations for notes, files, annotate and media. | in-progress |
 | Island host shape | One process per app for development, with its own IPC name and unit, managed by the mode tool. | not-started |
 | Combined host shape | Arbitrary comma-separated app set hosted by one instance with sorted instance name and all namespaces. | not-started |
-| Lazy app lifecycle | Load on first naming request, 60 s unload grace after last window, mount and teardown hooks, persistent CSS provider, failure handling. | not-started |
+| Lazy app lifecycle | Load on first naming request, 60 s unload grace after last window, mount and teardown hooks, persistent CSS provider, failure handling. | in-progress |
 | Lazy restore | Per-owner loaded set, durable `notes` session signal, exclusive claim, dead-pid reclaim, unload release, two-failure drop, island file-absent rule. | not-started |
 | Duplicate host guard | Refuse an app served by a live instance with exit 2, `--if-absent` no-op success, retire single-app shims for larger sets. | not-started |
 | Instance launch | Transient user unit `tinshell-<name>`, restart on failure, env union, crash log tee, extra argv forwarding, health probe. | not-started |
@@ -1088,7 +1088,7 @@ old specs and the matching code paths.
 | Battery low warning | Warning latch raises notification on descent past threshold and resets; fully charged counter resumes from machine stamp. | not-started |
 | Applets socket permissions | Group peer reads allowed domains, `fs` user files and stores are denied, mutators are owner-only except brightness write, unresolved member fails closed. | not-started |
 | Hyprland rule generation | Duplicate normalized keybind is a hard failure; fragments written atomically; wildcard require has placeholder; sizes read live config with defaults fallback. | not-started |
-| Palette gate | Drift exits 1, render failure exits 2, pinned palette mismatch fails; rendered carriers match hash and record. | not-started |
+| Palette gate | Drift exits 1, render failure exits 2, pinned palette mismatch fails; rendered carriers match hash and record. | in-progress |
 | Emoji data gate | Emoji entries, names and keywords match the pinned Unicode and CLDR inputs; input drift fails the check. | not-started |
 | Keyboard default disabled | Tinshell v2 config defaults set `keyboard.enabled` to false and the keyboard gate starts disabled. | not-started |
 | Installer linger | The installer runs `loginctl enable-linger` for the session user so the boot warm service runs at login. | not-started |
@@ -1096,7 +1096,7 @@ old specs and the matching code paths.
 | Applet socket new framing | The applets socket accepts only the tinshell v2 framing, denies unauthenticated and wrong-member access, keeps owner-only mutators, and every in-repo caller uses the new client. | not-started |
 | New CLI call sites | Every script, keybind, desktop action, promptd client, probe, unit and generated rule invokes the new router, host and mode CLI syntax and handles its replies and exit codes. | not-started |
 | Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer match the GTK Cairo renderer capture baseline with zero differing pixels and no tolerances; the production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference. | not-started |
-| Path gate | No tracked file names the checkout location; stale allowlist entry reported. | not-started |
+| Path gate | No tracked file names the checkout location; stale allowlist entry reported. | in-progress |
 | Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | not-started |
 | Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | not-started |
 
@@ -1197,9 +1197,9 @@ output, a zero-diff pixel result.
   `register_config_commands` with `config all` for all four lazy apps.
 - `tinshell_media::classify` owns the extension predicate. Annotate, files and
   portal import it instead of defining another table.
-- The shared preview preference remains in the `media-preview` state store.
-  Files and media read it from `tinshell_portal::preview` until a shared
-  relocation is assigned; do not add a second store.
+- The shared preview preference lives in `tinshell_services::media_preview`.
+  Files and media read it from that store. Portal still carries its own copy
+  and is due to adopt the shared store.
 - Greeter dock config resolution prefers the live dock config once that file is
   readable and otherwise uses the deployed dock directory under
   `paths.greeter_dir`; neither present omits the strip.
@@ -1223,4 +1223,5 @@ rules, palette and emoji commands, and the launcher bang call sites.
 | Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports no hits in scripts, units, desktop entries, setup or docs; remaining hits are in crate sources and tests awaiting updates. | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports no hits in scripts, units, desktop entries, setup, docs or the owned crates; 9 remaining hits stay in jane-owned notifications, portal and ui and in unowned `tinshell-state`. | in-progress |
+| Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations in notes, files, annotate, media, dock and keyboard | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI test `host_service_box_attaches_window_bindings_events_and_render`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate. Gaps: clipboard and portal have no window application implementation; portal still duplicates the media-preview store; jane-owned path gate hits remain. | in-progress |

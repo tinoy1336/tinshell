@@ -14,8 +14,10 @@ Milestone 0 discovery, milestone 1 foundations, the milestone 2 app scaffolds
 and the milestone 3 lazy app and greeter scaffolds are complete. Milestone 4
 adds the machine integration scripts, units, generators, gates, reversible
 install helpers and the ported C boot splash source and refresh script. The
-runtime binaries required by those scripts are listed below and still need
-implementations in the workspace.
+runtime binaries required by those scripts live in `crates/tinshell-cli`. The
+host and greeter binaries present app windows through `tinshell_app::bridge`,
+and the palette binary writes both token carriers under
+`crates/tinshell-cli/assets/palette/`.
 
 ## Architecture
 
@@ -183,7 +185,7 @@ abstractions, and service clients.
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
 | `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, and systemd user unit command builders. |
 | `tinshell-slice` | Milestone 1 vertical slice: dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and the isolated Wayland host entry. |
-| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the new IPC protocol, shared `config get|set|reload|all` handlers, IPC listener and request bridge, deployment identity and paths, and Wayland layer-shell and XDG card window hosting through `tinshell-window`. |
+| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the new IPC protocol, shared `config get|set|reload|all` handlers, IPC listener and request bridge, deployment identity and paths, Wayland layer-shell, XDG card and session-lock window hosting through `tinshell-window`, and the `bridge` window attach and present API. |
 | `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing, buttons, rows, scrolling lists, menus, text input editing, popup placement and deterministic headless PNG rendering. |
 | `tinshell-dock` | Dock app scaffold: dock config schema and defaults, persisted `position` and `overflowMode` state, dock command routes, applet backend host and applets namespace registration. |
 | `tinshell-applets` | Applet contract, one module file per applet in `src/applets/`, one OS-domain file per domain in `src/domains/`, backend dispatch and applets socket frame handler. |
@@ -213,11 +215,19 @@ abstractions, and service clients.
   client request to the app loop through a reply channel. `TimerQueue` is the
   deterministic timer model with the uint32 millisecond clamp.
 - `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
-  `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1` and `xdg_wm_base`, and hosts
-  layer and XDG windows from `WindowSpec`. `create_window`, `present`,
-  `set_input_region`, `set_keyboard_mode`, `set_visible` and `destroy_window`
-  cover map, input region, keyboard mode and teardown. `WindowEvent` reports
-  configure and close events.
+  `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base` and
+  `ext_session_lock_manager_v1`, and hosts layer, XDG and session-lock windows
+  from `WindowSpec`. `create_window`, `present`, `set_input_region`,
+  `set_keyboard_mode`, `set_visible` and `destroy_window` cover map, input
+  region, keyboard mode and teardown. `WindowEvent` reports configure and close
+  events.
+- `bridge` owns `WindowBinding`, the `WindowApplication` trait, the
+  `WindowPresenter` trait and `WindowBridge`. The bridge creates host windows
+  from an app's bindings, applies input regions, routes window events by stable
+  key, presents dirty rendered frames and forwards output updates. `Runtime`
+  implements `WindowPresenter`. Notes, files, annotate, media, dock, keyboard
+  and greeter implement `WindowApplication`; notes, files, annotate and media
+  expose last-window unload signals.
 - `CommandRegistry<S>` registers longest-prefix command routes with a function
   pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
@@ -391,8 +401,9 @@ Ownership rules for parallel work:
   (greetd config, compositor config, handoff script, PAM file) are replaced on
   deploy. Greeter dock configuration prefers the live dock file and falls back
   to the deployed dock directory; neither present omits the strip.
-- The shared preview preference remains in the `media-preview` state store. Do
-  not add a second store for it.
+- The shared preview preference lives in `tinshell_services::media_preview`.
+  Files and media use that store; portal still carries its own copy and is due
+  to adopt the shared one. Do not add a third store for it.
 
 ## Milestone 4 machine integration
 
@@ -427,6 +438,21 @@ stderr on both foreground and transient-unit spawns. The removed AGS variables
 replacement; Cargo build artifacts replace the bundle cache. `GSK_RENDERER` is
 GTK-specific and is not set by the v2 host. No bus-name wait script is needed:
 the instance socket and the duplicate-host guard replace it.
+
+### Host window bridge and palette carriers
+
+`crates/tinshell-app/src/bridge.rs` defines `WindowBinding`, `WindowApplication`,
+`WindowPresenter`, `WindowBridge` and `event_window`. Apps declare live windows
+as bindings keyed by stable strings. `WindowBridge::sync` creates and destroys
+host windows, `handle_event` routes configure, close, focus, pointer, touch and
+key events by key, `present_dirty` renders changed configured windows, and
+`output_event` forwards output updates. `tinshell-host` owns one bridge per
+mounted service; `tinshell-greeter` drives a bridge in its present entry.
+
+`tinshell-palette` writes `theme.css`, `tokens.rs`, `theme.record.json` and
+`tokens.record.json` under `crates/tinshell-cli/assets/palette/`, or under
+`TINSHELL_PALETTE_CARRIER_DIR` when set. Check mode verifies the carriers
+against the pinned palette-derived theme; write mode replaces them.
 
 ### Script layout
 

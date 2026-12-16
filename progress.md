@@ -297,19 +297,50 @@ test suite.
   `scripts/check-paths.py` (53 hits in 18 crate files, none in owned script, unit,
   desktop, setup or doc paths).
 
+- Added `tinshell-app::bridge`: `WindowBinding`, `WindowApplication`,
+  `WindowPresenter`, `WindowBridge` and `event_window`. The bridge creates,
+  destroys, routes events, applies input regions, renders dirty configured
+  windows and forwards output updates. `Runtime` implements the presenter.
+- Connected window applications for dock, keyboard, notes, files, annotate, media
+  and greeter; `tinshell-host` owns one bridge per mounted service and
+  `tinshell-greeter` drives a bridge in its present entry. The host and greeter
+  connect to Wayland when available and keep serving IPC headless otherwise.
+- Added `ext-session-lock-v1` hosting in `tinshell-app::host` for greeter lock
+  windows, including lock-surface configure events and drop unlock.
+- Added last-window unload signals for files, annotate and media, passed to the
+  host idle unload timer; notes already exposed its unload, lazy mount and
+  unmount hooks and they stay wired.
+- Adopted `tinshell_services::media_preview` in `tinshell-files`; portal still
+  carries its own duplicate preview store and is owned by another worker.
+- Implemented palette write mode in `tinshell-cli`: `write` renders
+  `theme.css`, `tokens.rs` and both carrier records under
+  `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
+  `check` verifies records, output hashes and rendered content. Added committed
+  carriers generated from the shipped token values.
+- Fixed every path gate hit in the owned crates, scripts and docs. Nine hits
+  remain in jane-owned notifications, portal and ui and in unowned
+  `tinshell-state`; their exact file and line list is in the milestone 4
+  report.
+- Added tests for bridge sync, event routing, close/teardown, input regions,
+  output updates, host service window callbacks, palette write/check round trip,
+  and last-window unload signals in files, annotate and media.
+- Verified owned crates with `cargo fmt --check`, targeted `cargo clippy
+  --all-targets --no-deps -- -D warnings`, `cargo test` and
+  `cargo check --offline --workspace --all-targets`; ran
+  `scripts/check-scripts.sh`, `scripts/tests/run.sh` and `scripts/check-paths.py`.
+
 ### In flight
 
-- Pending binary integration for the milestone 4 CLI contracts: `tinshell-host`,
-  `tinshell-mode`, `tinshell-route`, `tinshell-boot`, `tinshell-greeter`,
-  `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` are not yet
-  implemented in the workspace crates. The palette and emoji gates exit 2 until
-  their binaries exist.
-- The launcher bangs in `crates/tinshell-launcher` still name old tree script
-  paths and need updating to the new scripts or installed commands.
-- `scripts/check-paths.py` reports remaining path hits in crate sources and
-  tests; those crates await their owning work packages.
-- Live compositor verification and a real install path are not exercised by the
-  scaffold tests; they stay deferred until the binaries exist.
+- Remaining host gaps: clipboard and portal have no `WindowApplication`
+  implementation, portal still duplicates the media-preview store, and the
+  launcher bangs still need their new script call sites updated.
+- `cargo clippy --workspace --all-targets -- -D warnings` currently fails in
+  jane-owned `tinshell-notifications` (`too_many_arguments` in the notification
+  renderer); all owned crates pass targeted clippy.
+- Remaining path gate hits: 9 lines across `tinshell-notifications`,
+  `tinshell-portal`, `tinshell-ui` and `tinshell-state`.
+- Live compositor verification and a real install path stay deferred until the
+  machine checks can run without touching the installed production shell.
 
 ### Blocked
 

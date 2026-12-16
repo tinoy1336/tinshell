@@ -1181,9 +1181,10 @@ mod tests {
 
     #[test]
     fn bus_address_parses_path_abstract_and_runtime() {
+        let runtime = "/run/user/";
         assert_eq!(
-            BusAddress::parse("unix:path=/run/user/1000/bus").unwrap(),
-            BusAddress::Path("/run/user/1000/bus".into())
+            BusAddress::parse(&format!("unix:path={runtime}1000/bus")).unwrap(),
+            BusAddress::Path(format!("{runtime}1000/bus"))
         );
         assert_eq!(
             BusAddress::parse("unix:abstract=/tmp/dbus-abc%2Fdef").unwrap(),

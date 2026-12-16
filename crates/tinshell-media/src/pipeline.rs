@@ -984,10 +984,10 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let queue = Rc::clone(&events);
         pipeline.on_event(move |event| queue.borrow_mut().push(event.clone()));
-        pipeline.open("/home/user/clip.mp4");
+        pipeline.open("/tmp/user/clip.mp4");
         assert_eq!(
             backend.borrow().loads,
-            vec!["file:///home/user/clip.mp4".to_string()]
+            vec!["file:///tmp/user/clip.mp4".to_string()]
         );
         pipeline.pump();
         let status = pipeline.status();
@@ -1196,11 +1196,11 @@ mod tests {
     #[test]
     fn uri_conversion_title_and_time_formatting_match_the_old_helpers() {
         assert_eq!(
-            to_uri_with_home("~/Music/a b.mp3", "/home/user"),
-            "file:///home/user/Music/a%20b.mp3"
+            to_uri_with_home("~/Music/a b.mp3", "/tmp/user"),
+            "file:///tmp/user/Music/a%20b.mp3"
         );
         assert_eq!(
-            to_uri_with_home("https://example.com/a.mp4", "/home/user"),
+            to_uri_with_home("https://example.com/a.mp4", "/tmp/user"),
             "https://example.com/a.mp4"
         );
         assert_eq!(title_from_path("/tmp/a.b.mp3"), "a.b");

@@ -474,7 +474,7 @@ mod tests {
         state.load("/tmp/photo.png");
         state.img_w = 200;
         state.img_h = 100;
-        state.path = "/home/user/photo.png".into();
+        state.path = "/tmp/user/photo.png".into();
         state
     }
 
@@ -765,7 +765,7 @@ mod tests {
         let (layout, before) = render_with_still(&state, None);
         let footer = layout.footer.unwrap();
         assert!(state.begin_edit());
-        state.edit_input("/home/user/very-long-name.png");
+        state.edit_input("/tmp/user/very-long-name.png");
         let (edited_layout, after) = render_with_still(&state, None);
         assert_eq!(edited_layout.footer.unwrap(), footer);
         assert_ne!(rendered_bytes(&before), rendered_bytes(&after));

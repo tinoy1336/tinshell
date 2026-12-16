@@ -248,13 +248,13 @@ mod tests {
     fn dock_live_path_prefers_explicit_override_then_invoking_home() {
         let env = MapEnv::new().with("TINSHELL_DOCK_CONFIG", "/tmp/custom-dock.json");
         assert_eq!(
-            resolve_dock_live_path(&env, Some(Path::new("/home/alice"))).as_deref(),
+            resolve_dock_live_path(&env, Some(Path::new("/tmp/alice"))).as_deref(),
             Some(Path::new("/tmp/custom-dock.json"))
         );
         let empty = MapEnv::new();
         assert_eq!(
-            resolve_dock_live_path(&empty, Some(Path::new("/home/alice"))).as_deref(),
-            Some(Path::new("/home/alice/.config/tinshell/dock.json"))
+            resolve_dock_live_path(&empty, Some(Path::new("/tmp/alice"))).as_deref(),
+            Some(Path::new("/tmp/alice/.config/tinshell/dock.json"))
         );
         assert!(resolve_dock_live_path(&empty, None).is_none());
     }

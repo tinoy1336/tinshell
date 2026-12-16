@@ -1099,22 +1099,22 @@ mod tests {
     #[test]
     fn path_helpers_expand_tilde_uris_and_parents() {
         let fake_cwd = "/work";
-        assert_eq!(absolute_path("~/a/../b", "/home/t"), "/home/t/b");
+        assert_eq!(absolute_path("~/a/../b", "/tmp/t"), "/tmp/t/b");
         assert_eq!(
-            canonicalize_filename("/home/t/./a//b/..", fake_cwd),
-            "/home/t/a"
+            canonicalize_filename("/tmp/t/./a//b/..", fake_cwd),
+            "/tmp/t/a"
         );
         assert_eq!(canonicalize_filename("/../..", fake_cwd), "/");
-        assert_eq!(expand_tilde("~/x", "/home/t"), "/home/t/x");
-        assert_eq!(expand_tilde("~", "/home/t"), "/home/t");
+        assert_eq!(expand_tilde("~/x", "/tmp/t"), "/tmp/t/x");
+        assert_eq!(expand_tilde("~", "/tmp/t"), "/tmp/t");
         assert_eq!(
-            absolute_path("file:///home/t/My%20File.txt", "/home/t"),
-            "/home/t/My File.txt"
+            absolute_path("file:///tmp/t/My%20File.txt", "/tmp/t"),
+            "/tmp/t/My File.txt"
         );
         assert_eq!(dirname("/"), "/");
-        assert_eq!(dirname("/home/t"), "/home");
-        assert_eq!(dirname("/home/t/"), "/home");
-        assert_eq!(basename("/home/t/notes.txt"), "notes.txt");
+        assert_eq!(dirname("/tmp/t"), "/tmp");
+        assert_eq!(dirname("/tmp/t/"), "/tmp");
+        assert_eq!(basename("/tmp/t/notes.txt"), "notes.txt");
         assert_eq!(basename("/"), "/");
         assert_eq!(join("/", "x"), "/x");
         assert_eq!(join("/tmp", "x"), "/tmp/x");

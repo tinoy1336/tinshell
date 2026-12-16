@@ -144,13 +144,13 @@ mod tests {
 
     #[test]
     fn expand_path_trims_tilde_and_normalizes_relative_segments() {
-        let home = Path::new("/home/tester");
+        let home = Path::new("/tmp/tester");
         let cwd = Path::new("/work/dir");
-        assert_eq!(expand_path("  ", home, cwd), PathBuf::from("/home/tester"));
-        assert_eq!(expand_path("~", home, cwd), PathBuf::from("/home/tester"));
+        assert_eq!(expand_path("  ", home, cwd), PathBuf::from("/tmp/tester"));
+        assert_eq!(expand_path("~", home, cwd), PathBuf::from("/tmp/tester"));
         assert_eq!(
             expand_path("~/shots/a.png", home, cwd),
-            PathBuf::from("/home/tester/shots/a.png")
+            PathBuf::from("/tmp/tester/shots/a.png")
         );
         assert_eq!(
             expand_path("shot.png", home, cwd),

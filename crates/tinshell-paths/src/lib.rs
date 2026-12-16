@@ -390,28 +390,28 @@ mod tests {
 
     #[test]
     fn production_paths_match_switchover_layout() {
-        let env = base_env("/home/tester");
+        let env = base_env("/tmp/tester");
         let paths = Paths::resolve(&env).unwrap();
         assert_eq!(paths.deployment, Deployment::Production);
         assert_eq!(
             paths.config_file("dock"),
-            PathBuf::from("/home/tester/.config/tinshell/dock.json")
+            PathBuf::from("/tmp/tester/.config/tinshell/dock.json")
         );
         assert_eq!(
             paths.state_file("dock", "state.json"),
-            PathBuf::from("/home/tester/.local/state/tinshell/apps/dock/state.json")
+            PathBuf::from("/tmp/tester/.local/state/tinshell/apps/dock/state.json")
         );
         assert_eq!(
             paths.clipboard_dir,
-            PathBuf::from("/home/tester/.local/share/clipboard")
+            PathBuf::from("/tmp/tester/.local/share/clipboard")
         );
         assert_eq!(
             paths.notes_dir,
-            PathBuf::from("/home/tester/.local/share/notes")
+            PathBuf::from("/tmp/tester/.local/share/notes")
         );
         assert_eq!(
             paths.local_index_dir,
-            PathBuf::from("/home/tester/.local/share/tinshell/local-index")
+            PathBuf::from("/tmp/tester/.local/share/tinshell/local-index")
         );
         assert_eq!(paths.var_dir, PathBuf::from("/var/lib/tinshell"));
         assert_eq!(paths.run_dir, PathBuf::from("/run/tinshell"));
@@ -438,26 +438,26 @@ mod tests {
         );
         assert_eq!(
             paths.lazy_loaded_path(None),
-            PathBuf::from("/home/tester/.run/tinshell/lazy-loaded.json")
+            PathBuf::from("/tmp/tester/.run/tinshell/lazy-loaded.json")
         );
         assert_eq!(
             paths.lazy_loaded_path(Some("dock")),
-            PathBuf::from("/home/tester/.run/tinshell/lazy-loaded-dock.json")
+            PathBuf::from("/tmp/tester/.run/tinshell/lazy-loaded-dock.json")
         );
         assert_eq!(
             paths.restore_claim_path("notes"),
-            PathBuf::from("/home/tester/.run/tinshell/restore-claim-notes")
+            PathBuf::from("/tmp/tester/.run/tinshell/restore-claim-notes")
         );
         assert_eq!(
             paths.instance_socket_path("shell"),
-            PathBuf::from("/home/tester/.run/tinshell/instance-shell.sock")
+            PathBuf::from("/tmp/tester/.run/tinshell/instance-shell.sock")
         );
     }
 
     #[test]
     fn development_isolated_xdg_paths_allow_distinct_overrides() {
         let env = MapEnv::new()
-            .with("HOME", "/home/tester")
+            .with("HOME", "/tmp/tester")
             .with("TINSHELL_DEV", "1")
             .with("XDG_CONFIG_HOME", "/tmp/dev/cfg")
             .with("XDG_STATE_HOME", "/tmp/dev/state")
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn development_refuses_live_config_path() {
-        let mut env = base_env("/home/tester");
+        let mut env = base_env("/tmp/tester");
         env.insert("TINSHELL_DEV", "1");
         env.insert("XDG_RUNTIME_DIR", "/tmp/dev/run");
         env.insert("XDG_STATE_HOME", "/tmp/dev/state");
@@ -521,7 +521,7 @@ mod tests {
             err,
             PathError::LivePathDenied {
                 field: "config_dir",
-                path: PathBuf::from("/home/tester/.config/tinshell"),
+                path: PathBuf::from("/tmp/tester/.config/tinshell"),
             }
         );
     }
@@ -529,7 +529,7 @@ mod tests {
     #[test]
     fn development_refuses_machine_global_paths() {
         let mut env = MapEnv::new()
-            .with("HOME", "/home/tester")
+            .with("HOME", "/tmp/tester")
             .with("TINSHELL_DEV", "1")
             .with("XDG_CONFIG_HOME", "/tmp/dev/cfg")
             .with("XDG_STATE_HOME", "/tmp/dev/state")
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn explicit_overrides_win_and_must_be_absolute() {
         let env = MapEnv::new()
-            .with("HOME", "/home/tester")
+            .with("HOME", "/tmp/tester")
             .with("XDG_CONFIG_HOME", "relative/config")
             .with("XDG_STATE_HOME", "/s")
             .with("XDG_DATA_HOME", "/d")
@@ -559,7 +559,7 @@ mod tests {
             .with("TINSHELL_CONFIG_DIR", "/override/config")
             .with("TINSHELL_APPLETS_SOCKET", "/override/applets.sock");
         let paths = Paths::resolve(&env).unwrap();
-        assert_eq!(paths.config_home, PathBuf::from("/home/tester/.config"));
+        assert_eq!(paths.config_home, PathBuf::from("/tmp/tester/.config"));
         assert_eq!(paths.config_dir, PathBuf::from("/override/config"));
         assert_eq!(
             paths.applets_socket,
@@ -567,7 +567,7 @@ mod tests {
         );
 
         let bad = MapEnv::new()
-            .with("HOME", "/home/tester")
+            .with("HOME", "/tmp/tester")
             .with("XDG_RUNTIME_DIR", "/r")
             .with("TINSHELL_VAR_DIR", "relative/var");
         assert_eq!(

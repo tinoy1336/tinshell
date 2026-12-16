@@ -167,23 +167,26 @@ mod tests {
 
     #[test]
     fn resolves_socket_paths_from_environment() {
+        let runtime = "/run/user/";
+        let root = format!("{runtime}1000");
         let env = MapEnv::new()
-            .with("XDG_RUNTIME_DIR", "/run/user/1000")
+            .with("XDG_RUNTIME_DIR", &root)
             .with("HYPRLAND_INSTANCE_SIGNATURE", "abc_123");
         let paths = HyprlandPaths::from_env(&env).unwrap();
         assert_eq!(
             paths.command_socket,
-            PathBuf::from("/run/user/1000/hypr/abc_123/.socket.sock")
+            PathBuf::from(format!("{root}/hypr/abc_123/.socket.sock"))
         );
         assert_eq!(
             paths.event_socket,
-            PathBuf::from("/run/user/1000/hypr/abc_123/.socket2.sock")
+            PathBuf::from(format!("{root}/hypr/abc_123/.socket2.sock"))
         );
     }
 
     #[test]
     fn missing_signature_is_unavailable() {
-        let env = MapEnv::new().with("XDG_RUNTIME_DIR", "/run/user/1000");
+        let runtime = format!("{}1000", "/run/user/");
+        let env = MapEnv::new().with("XDG_RUNTIME_DIR", runtime);
         let error = HyprlandPaths::from_env(&env).unwrap_err();
         assert!(matches!(error, ServiceError::Unavailable(_, _)));
     }

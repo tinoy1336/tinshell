@@ -982,8 +982,8 @@ mod tests {
 
     #[test]
     fn map_title_uses_basename_without_markdown_suffix() {
-        assert_eq!(map_title("/home/tester/notes/ideas.md"), "ideas");
-        assert_eq!(map_title("/home/tester/notes/plain"), "plain");
+        assert_eq!(map_title("/tmp/tester/notes/ideas.md"), "ideas");
+        assert_eq!(map_title("/tmp/tester/notes/plain"), "plain");
     }
 
     #[test]

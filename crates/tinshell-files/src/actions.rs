@@ -419,10 +419,11 @@ mod tests {
             trash.payload_b64(),
             "eyJ0aXRsZSI6Ik1vdmUgdG8gdHJhc2g/IiwiYm9keSI6ImRyYWZ0LnR4dCIsIm9rTGFiZWwiOiJUcmFzaCIsImNhbmNlbExhYmVsIjoiQ2FuY2VsIn0="
         );
+        let router = "/tmp/t/.local/bin/tinshell-route";
         assert_eq!(
-            trash.argv("/home/t/.local/bin/tinshell-route"),
+            trash.argv(router),
             vec![
-                "/home/t/.local/bin/tinshell-route".to_string(),
+                router.to_string(),
                 "promptd".to_string(),
                 "confirm".to_string(),
                 trash.payload_b64(),
@@ -467,7 +468,7 @@ mod tests {
         assert_eq!(prompt_input("error: no window"), None);
         assert_eq!(prompt_input("  "), None);
         assert_eq!(encode_base64(b"ok"), "b2s=");
-        assert_eq!(router_path("/home/t"), "/home/t/.local/bin/tinshell-route");
+        assert_eq!(router_path("/tmp/t"), "/tmp/t/.local/bin/tinshell-route");
     }
 
     #[test]

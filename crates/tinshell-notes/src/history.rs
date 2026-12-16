@@ -561,11 +561,11 @@ mod tests {
     #[test]
     fn path_key_is_twelve_hex_digits() {
         let _ = owner();
-        let key = path_key("/home/tester/notes/ideas.md");
+        let key = path_key("/tmp/tester/notes/ideas.md");
         assert_eq!(key.len(), 12);
         assert!(key.chars().all(|ch| ch.is_ascii_hexdigit()));
-        assert_eq!(key, path_key("/home/tester/notes/ideas.md"));
-        assert_ne!(key, path_key("/home/tester/notes/other.md"));
+        assert_eq!(key, path_key("/tmp/tester/notes/ideas.md"));
+        assert_ne!(key, path_key("/tmp/tester/notes/other.md"));
     }
 
     #[test]
