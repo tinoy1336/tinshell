@@ -1,13 +1,41 @@
-//! Notes app state and mount entry.
+//! Notes app state, window registry, restore entry and host hooks.
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
+    register_config_commands,
+};
 use tinshell_config::ConfigStore;
+use tinshell_paths::Paths;
+use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::{Key, Modifiers};
+use tinshell_window::{WindowAppId, WindowSpec};
 
 use crate::commands;
 use crate::config;
-use crate::notes::NoteRegistry;
-use crate::session::SessionTracker;
-use crate::state::NotesState;
+use crate::editor::{
+    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NotePrompter, RoutePrompter,
+    SaveAsOutcome,
+};
+use crate::history_store;
+use crate::notes::{ColdStart, NoteRegistry, OpenNote, file_basename};
+use crate::session::{HyprlandBridge, SessionTracker, SystemHyprland};
+use crate::state::{NotesState, OpenNoteEntry};
+use crate::store;
+use crate::style::{NOTE_MIN_HEIGHT, NOTE_MIN_WIDTH};
+
+/// How a note window is being closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseMode {
+    User,
+    Unmount,
+}
+
+/// One live note window and its frame descriptor.
+pub struct OpenWindow {
+    pub path: String,
+    pub editor: NoteEditor,
+    pub frame: CardFrame,
+}
 
 /// One notes instance: config, session state and open-note registry.
 pub struct NotesApp {
@@ -16,25 +44,44 @@ pub struct NotesApp {
     pub state: NotesState,
     pub session: SessionTracker,
     pub notes: NoteRegistry,
+    pub windows: Vec<OpenWindow>,
+    pub cold_start: ColdStart,
+    pub hypr: Box<dyn HyprlandBridge>,
+    pub prompter: Box<dyn NotePrompter>,
+    pub quit_when_empty: bool,
+    pub quit_requested: bool,
+    unload_requested: bool,
+    now: u64,
 }
 
 impl NotesApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
-        if !args.is_empty() {
-            return Err(AppError::Config(format!(
-                "notes accepts no startup arguments: {}",
-                args.join(" ")
-            )));
-        }
         let config = config::open(&env.paths);
         let state = NotesState::for_paths(&env.paths);
-        Ok(Self {
+        let prompter = RoutePrompter::new(env.paths.home.clone());
+        let mut app = Self {
             env,
             config,
             state,
             session: SessionTracker::new(),
             notes: NoteRegistry::new(),
-        })
+            windows: Vec::new(),
+            cold_start: ColdStart::new(),
+            hypr: Box::new(SystemHyprland::default()),
+            prompter: Box::new(prompter),
+            quit_when_empty: false,
+            quit_requested: false,
+            unload_requested: false,
+            now: 0,
+        };
+        let action = args.first().map(String::as_str);
+        let name = args.get(1).map(String::as_str);
+        if action == Some("open") && name.is_some_and(|value| !value.is_empty()) {
+            let _ = app.open_note_by_name(name.unwrap_or_default(), 0);
+        } else {
+            app.cold_start.arm(0);
+        }
+        Ok(app)
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -44,20 +91,518 @@ impl NotesApp {
         registry
     }
 
-    /// True when session state records open notes for restore.
+    /// Attach deadline and tick callbacks to the shared service loop.
+    pub fn host_hooks() -> ServiceHooks<Self> {
+        ServiceHooks::new()
+            .with_deadline(|app: &Self| app.next_deadline())
+            .with_tick(|app, now_ms| {
+                app.tick(now_ms);
+            })
+    }
+
+    /// Wrap the app in the shared service loop.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        service.set_hooks(Self::host_hooks());
+        Ok(service)
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now = now_ms;
+    }
+
+    pub fn set_hyprland(&mut self, hypr: Box<dyn HyprlandBridge>) {
+        self.hypr = hypr;
+    }
+
+    pub fn set_prompter(&mut self, prompter: Box<dyn NotePrompter>) {
+        self.prompter = prompter;
+    }
+
+    pub fn app_id(&self) -> String {
+        self.env.identity.app_id(WindowAppId::Notes)
+    }
+
+    /// True when session state records an existing note for restore.
     pub fn restore_signal(&self) -> bool {
         self.state.restore_signal()
     }
 
-    /// Lazy mount hook placeholder for resident hosts.
+    /// Lazy mount hook: restore recorded notes at their saved placement.
     pub fn mount_lazy(&mut self) -> Result<(), String> {
+        self.restore_once(self.now);
         Ok(())
     }
 
-    /// Lazy unmount hook: close every open note and clear in-process state.
+    /// Restore recorded notes once. Focus-free and gated until geometry lands.
+    pub fn restore_once(&mut self, now_ms: u64) {
+        let enabled = config::session_enabled(&self.config);
+        let plan = self
+            .session
+            .restore_begin(&mut self.state, self.hypr.as_mut(), enabled);
+        if plan.entries.is_empty() {
+            return;
+        }
+        for entry in &plan.entries {
+            self.open_note_silent(&entry.path, now_ms);
+        }
+        let poll_ms = config::session_poll_ms(&self.config);
+        self.session.restore_started(now_ms, poll_ms);
+    }
+
+    /// Earliest pending app deadline in monotonic milliseconds.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut next = self.cold_start.deadline();
+        for window in &self.windows {
+            if let Some(deadline) = window.editor.save_deadline() {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        for deadline in [
+            self.session.poll_deadline(),
+            self.session.write_deadline(),
+            self.session.failsafe_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
+        next
+    }
+
+    /// Drive timers: cold-start default, auto-saves, polls and reveal failsafe.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now = now_ms;
+        if self.cold_start.tick(now_ms) {
+            self.open_blank_note(now_ms);
+        }
+        for window in &mut self.windows {
+            let before = window.editor.title().to_string();
+            let _ = window.editor.tick(now_ms, &mut self.state, &self.config);
+            if window.editor.title() != before {
+                window.frame.set_title(window.editor.title().to_string());
+            }
+        }
+        let titles: Vec<(String, String)> = self
+            .windows
+            .iter()
+            .map(|window| (window.path.clone(), window.editor.title().to_string()))
+            .collect();
+        for (path, title) in titles {
+            self.session.update_title(&path, &title);
+        }
+        let app_id = self.app_id();
+        let poll_ms = config::session_poll_ms(&self.config);
+        let session_tick = self.session.tick(
+            now_ms,
+            &mut self.state,
+            self.hypr.as_mut(),
+            &app_id,
+            poll_ms,
+        );
+        for path in session_tick.revealed {
+            self.reveal_note(&path, now_ms);
+        }
+    }
+
+    /// Flush every open note synchronously and stop its auto-save timer.
+    pub fn flush_all(&mut self, now_ms: u64) {
+        for window in &mut self.windows {
+            window.editor.flush(&mut self.state, now_ms);
+        }
+    }
+
+    /// Lazy unmount hook: flush, close every window without dropping session
+    /// entries, then reset in-process session state.
     pub fn unmount_lazy(&mut self) {
+        let paths: Vec<String> = self
+            .windows
+            .iter()
+            .map(|window| window.path.clone())
+            .collect();
+        for path in paths {
+            self.close_window(&path, CloseMode::Unmount, self.now);
+        }
+        self.windows.clear();
         self.notes.clear();
-        self.session.reset();
+        self.cold_start.reset();
+        self.flush_all(self.now);
+        self.session.flush(&mut self.state, self.hypr.as_mut());
+        self.session
+            .reset_session(&mut self.state, self.hypr.as_mut());
+    }
+
+    /// True when a closed note asked the host to arm the idle unload timer.
+    pub fn take_unload_request(&mut self) -> bool {
+        std::mem::take(&mut self.unload_requested)
+    }
+
+    /// True when an island asks its process to quit after the last close.
+    pub fn take_quit_request(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
+    }
+
+    /// Window descriptor for one open note.
+    pub fn window_spec_for(&self, path: &str) -> Option<WindowSpec> {
+        let window = self.windows.iter().find(|window| window.path == path)?;
+        Some(
+            window
+                .frame
+                .window_spec(self.env.identity.window_identity(), WindowAppId::Notes),
+        )
+    }
+
+    pub fn is_open(&self, path: &str) -> bool {
+        self.windows
+            .iter()
+            .any(|window| window.path == path && !window.editor.is_torn())
+    }
+
+    fn window_index(&self, path: &str) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|window| window.path == path && !window.editor.is_torn())
+    }
+
+    fn build_window(
+        &mut self,
+        name: &str,
+        contents: &str,
+        path: &str,
+        options: EditorOptions,
+        now_ms: u64,
+    ) -> OpenWindow {
+        let instance = self.env.identity.instance().to_string();
+        let editor = NoteEditor::create(
+            &self.env.paths,
+            &self.config,
+            &self.state,
+            &instance,
+            path,
+            name,
+            contents,
+            options,
+            now_ms,
+        );
+        let (width, height) = config::window_size(&self.config);
+        let frame = CardFrame::new(
+            CardFrameSpec::new("notes", editor.title(), width, height)
+                .min_size(NOTE_MIN_WIDTH, NOTE_MIN_HEIGHT),
+        );
+        OpenWindow {
+            path: path.to_string(),
+            editor,
+            frame,
+        }
+    }
+
+    fn register_window(&mut self, window: OpenWindow, now_ms: u64) {
+        let path = window.path.clone();
+        let title = window.editor.title().to_string();
+        self.notes.insert(OpenNote {
+            path: path.clone(),
+            geometry: None,
+        });
+        self.session
+            .track_window(&path, title, &mut self.state, now_ms);
+        self.windows.push(window);
+    }
+
+    pub fn present_note(&mut self, path: &str) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
+            window.frame.present();
+        }
+    }
+
+    pub fn focus_note(&mut self, path: &str) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
+            window.editor.focus_text();
+        }
+    }
+
+    fn reveal_note(&mut self, path: &str, now_ms: u64) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
+            window.editor.reveal(now_ms);
+        }
+    }
+
+    /// Cancel the deferred cold-start default.
+    pub fn cancel_cold_start_default(&mut self) {
+        self.cold_start.resolve();
+    }
+
+    /// Open a brand-new empty note, focused; the closed stack is ignored.
+    pub fn open_fresh_note(&mut self, now_ms: u64) {
+        self.cancel_cold_start_default();
+        self.open_blank_note(now_ms);
+    }
+
+    fn open_blank_note(&mut self, now_ms: u64) {
+        let name = store::new_note_name(store::now_ms());
+        let path = store::storage_dir(&self.env.paths, &self.config).join(&name);
+        let path_string = path.to_string_lossy().into_owned();
+        let window = self.build_window(&name, "", &path_string, EditorOptions::default(), now_ms);
+        self.register_window(window, now_ms);
+        self.present_note(&path_string);
+        self.focus_note(&path_string);
+    }
+
+    /// Reopen the newest closed note, or open a blank note when none remain.
+    pub fn reopen_or_blank_note(&mut self, now_ms: u64) {
+        self.cancel_cold_start_default();
+        if !self.reopen_last_closed(now_ms) {
+            self.open_blank_note(now_ms);
+        }
+    }
+
+    /// Create or focus a note by name or path.
+    pub fn open_note_by_name(&mut self, name_or_path: &str, now_ms: u64) -> Result<(), String> {
+        let Some(path) = store::resolve_note_path(&self.env.paths, &self.config, name_or_path)
+        else {
+            return Err("empty note name".to_string());
+        };
+        let path_string = path.to_string_lossy().into_owned();
+        self.cancel_cold_start_default();
+        if self.window_index(&path_string).is_some() {
+            self.present_note(&path_string);
+            return Ok(());
+        }
+        let name = file_basename(&path_string);
+        let contents = store::read_note(&path);
+        let window = self.build_window(
+            &name,
+            &contents,
+            &path_string,
+            EditorOptions::default(),
+            now_ms,
+        );
+        self.register_window(window, now_ms);
+        self.present_note(&path_string);
+        self.focus_note(&path_string);
+        Ok(())
+    }
+
+    /// Reopen a note without focusing it (session restore).
+    pub fn open_note_silent(&mut self, name_or_path: &str, now_ms: u64) {
+        let Some(path) = store::resolve_note_path(&self.env.paths, &self.config, name_or_path)
+        else {
+            return;
+        };
+        let path_string = path.to_string_lossy().into_owned();
+        if self.window_index(&path_string).is_some() {
+            return;
+        }
+        let name = file_basename(&path_string);
+        let contents = store::read_note(&path);
+        let window = self.build_window(
+            &name,
+            &contents,
+            &path_string,
+            EditorOptions {
+                grab_focus: false,
+                restoring: true,
+            },
+            now_ms,
+        );
+        self.register_window(window, now_ms);
+        self.present_note(&path_string);
+    }
+
+    /// Close an open note by name or path. The file stays on disk.
+    pub fn close_note(&mut self, name_or_path: &str, now_ms: u64) -> Result<(), String> {
+        let Some(path) = store::resolve_note_path(&self.env.paths, &self.config, name_or_path)
+        else {
+            return Err("empty note name".to_string());
+        };
+        let path_string = path.to_string_lossy().into_owned();
+        if self.window_index(&path_string).is_none() {
+            return Err(format!("not open: {name_or_path}"));
+        }
+        self.close_window(&path_string, CloseMode::User, now_ms);
+        Ok(())
+    }
+
+    /// Single close path: teardown, registry drop, session bookkeeping, destroy.
+    pub fn close_window(&mut self, path: &str, mode: CloseMode, now_ms: u64) {
+        let Some(index) = self.window_index(path) else {
+            return;
+        };
+        if self.windows[index].editor.is_torn() {
+            return;
+        }
+        self.windows[index].editor.teardown(&mut self.state, now_ms);
+        let mut window = self.windows.remove(index);
+        window.frame.destroy();
+        self.notes.remove(path);
+        match mode {
+            CloseMode::User => {
+                let geometry =
+                    self.session
+                        .untrack_window(path, &mut self.state, self.hypr.as_mut(), now_ms);
+                self.session
+                    .record_closed(path, geometry.as_ref(), &mut self.state);
+                history_store::prune_history_files(&self.env.paths);
+                if self.windows.is_empty() {
+                    self.unload_requested = true;
+                }
+            }
+            CloseMode::Unmount => {}
+        }
+        if self.windows.is_empty() && self.quit_when_empty {
+            self.quit_requested = true;
+        }
+    }
+
+    /// Drop a window destroyed outside the close path, without recording it
+    /// in the closed stack.
+    pub fn destroy_backstop(&mut self, path: &str, now_ms: u64) {
+        let Some(index) = self.window_index(path) else {
+            return;
+        };
+        let mut window = self.windows.remove(index);
+        window.frame.destroy();
+        self.notes.remove(path);
+        let _ = self
+            .session
+            .untrack_window(path, &mut self.state, self.hypr.as_mut(), now_ms);
+        if self.windows.is_empty() {
+            self.unload_requested = true;
+            if self.quit_when_empty {
+                self.quit_requested = true;
+            }
+        }
+    }
+
+    /// Pop the newest restorable closed note and focus it.
+    pub fn reopen_last_closed(&mut self, now_ms: u64) -> bool {
+        let Some(path) = self
+            .session
+            .reopen_last_closed(&mut self.state, self.hypr.as_mut())
+        else {
+            return false;
+        };
+        let _ = self.open_note_by_name(&path, now_ms);
+        self.present_note(&path);
+        self.focus_note(&path);
+        true
+    }
+
+    /// Names of note files in the storage directory, sorted.
+    pub fn note_names(&self) -> Vec<String> {
+        store::list_notes(&store::storage_dir(&self.env.paths, &self.config))
+    }
+
+    /// Edit chains of open notes as compact JSON, or the no-notes text.
+    pub fn history_dump(&self) -> String {
+        if self.windows.is_empty() {
+            return "no open notes".to_string();
+        }
+        let infos: Vec<HistoryInfo> = self
+            .windows
+            .iter()
+            .map(|window| window.editor.history_info())
+            .collect();
+        serde_json::to_string(&infos).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Session debug JSON.
+    pub fn session_debug_state(&self) -> String {
+        self.session.debug_state()
+    }
+
+    /// Route one key press into an open note and run its chord actions.
+    pub fn handle_note_key(
+        &mut self,
+        path: &str,
+        key: Key,
+        modifiers: Modifiers,
+        now_ms: u64,
+    ) -> NoteKeyAction {
+        let Some(index) = self.window_index(path) else {
+            return NoteKeyAction::Ignored;
+        };
+        let action = self.windows[index]
+            .editor
+            .handle_key(key, modifiers, now_ms);
+        let title = self.windows[index].editor.title().to_string();
+        if self.windows[index].frame.title() != title {
+            self.windows[index].frame.set_title(title.clone());
+            self.session.update_title(path, &title);
+        }
+        match action {
+            NoteKeyAction::SaveAs => {
+                let _ = self.save_as_for(path, now_ms);
+            }
+            NoteKeyAction::Reopen => {
+                self.reopen_last_closed(now_ms);
+            }
+            _ => {}
+        }
+        action
+    }
+
+    /// Run the save-as prompt for one open note.
+    pub fn save_as_for(&mut self, path: &str, now_ms: u64) -> SaveAsOutcome {
+        let Some(index) = self.window_index(path) else {
+            return SaveAsOutcome::Skipped;
+        };
+        self.windows[index].editor.save_as_with(
+            &mut self.state,
+            &self.config,
+            self.prompter.as_mut(),
+            now_ms,
+        )
+    }
+
+    /// Flush pending edits and settle history when a note loses focus.
+    pub fn focus_lost(&mut self, path: &str, now_ms: u64) {
+        let Some(index) = self.window_index(path) else {
+            return;
+        };
+        let before = self.windows[index].editor.title().to_string();
+        self.windows[index]
+            .editor
+            .focus_lost(now_ms, &mut self.state, &self.config);
+        if self.windows[index].editor.title() != before {
+            let title = self.windows[index].editor.title().to_string();
+            self.windows[index].frame.set_title(title);
+        }
+    }
+
+    /// Metadata for an open window's editor.
+    pub fn editor_for(&self, path: &str) -> Option<&NoteEditor> {
+        self.windows
+            .iter()
+            .find(|window| window.path == path)
+            .map(|window| &window.editor)
+    }
+
+    pub fn editor_for_mut(&mut self, path: &str) -> Option<&mut NoteEditor> {
+        self.windows
+            .iter_mut()
+            .find(|window| window.path == path)
+            .map(|window| &mut window.editor)
+    }
+
+    /// Paths used by this instance.
+    pub fn paths(&self) -> &Paths {
+        &self.env.paths
+    }
+
+    /// Save targets for tests and debug views.
+    pub fn named_targets(&self) -> Vec<(String, String)> {
+        self.state.named_pairs()
+    }
+
+    /// Open-note entries currently tracked by the session.
+    pub fn session_entries(&self) -> Vec<OpenNoteEntry> {
+        self.session.entries()
     }
 }
 

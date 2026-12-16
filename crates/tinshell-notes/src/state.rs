@@ -143,6 +143,11 @@ impl NotesState {
     }
 
     pub fn named(&self) -> BTreeMap<String, String> {
+        self.named_pairs().into_iter().collect()
+    }
+
+    /// Save targets in file order, oldest first.
+    pub fn named_pairs(&self) -> Vec<(String, String)> {
         self.store
             .get("named")
             .and_then(Value::as_object)
@@ -167,13 +172,42 @@ impl NotesState {
     }
 
     pub fn set_named(&mut self, named: &BTreeMap<String, String>) -> bool {
-        let value = serde_json::to_value(named).unwrap_or_else(|_| json!({}));
-        self.store.set("named", value)
+        let pairs: Vec<(String, String)> = named
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        self.set_named_pairs(&pairs)
     }
 
-    /// True when the state file records open notes for restore.
+    /// Persist save targets in the given map order.
+    pub fn set_named_pairs(&mut self, pairs: &[(String, String)]) -> bool {
+        let mut map = serde_json::Map::new();
+        for (key, value) in pairs {
+            map.insert(key.clone(), Value::String(value.clone()));
+        }
+        self.store.set("named", Value::Object(map))
+    }
+
+    /// True when the state file on disk records an open note whose file still
+    /// exists. Reads the canonical file directly so the lazy restore predicate
+    /// sees durable state even before the app loads it.
     pub fn restore_signal(&self) -> bool {
-        !self.notes().is_empty()
+        let Ok(raw) = std::fs::read_to_string(self.store.path()) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        parsed
+            .get("notes")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| !path.is_empty() && Path::new(path).exists())
+                })
+            })
     }
 }
 
@@ -219,8 +253,10 @@ mod tests {
         let dir = scratch("roundtrip");
         let mut state = state_at(&dir);
         assert!(!state.restore_signal());
+        let note_file = dir.join("a.md");
+        std::fs::write(&note_file, "x").unwrap();
         let entry = OpenNoteEntry {
-            path: "/tmp/a.md".into(),
+            path: note_file.to_string_lossy().into_owned(),
             ws: 1.0,
             x: 10.0,
             y: 20.0,
@@ -240,8 +276,9 @@ mod tests {
                 }),
             },
         ]));
+        let note_path = note_file.to_string_lossy().into_owned();
         assert!(state.set_named(&BTreeMap::from([(
-            "/tmp/a.md".into(),
+            note_path.clone(),
             "/tmp/export.md".into(),
         )])));
         let mut reloaded = state_at(&dir);
@@ -252,8 +289,86 @@ mod tests {
         assert_eq!(reloaded.closed()[0].geometry(), None);
         assert_eq!(reloaded.closed()[1].path(), "/tmp/new.md");
         assert_eq!(
-            reloaded.named().get("/tmp/a.md").map(String::as_str),
+            reloaded
+                .named()
+                .get(&note_file.to_string_lossy().into_owned())
+                .map(String::as_str),
             Some("/tmp/export.md")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_closed_paths_validate_and_invalid_geometry_drops_closed_key() {
+        let dir = scratch("legacy-closed");
+        let mut state = state_at(&dir);
+        let path = state.path().to_path_buf();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"closed":["/tmp/legacy.md",{"path":"/tmp/new.md","geometry":{"x":1,"y":2,"w":3,"h":4}}]}"#,
+        )
+        .unwrap();
+        state.reload();
+        let closed = state.closed();
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[0], ClosedNote::Path("/tmp/legacy.md".into()));
+        assert_eq!(
+            closed[1].geometry(),
+            Some(NoteGeometry {
+                x: 1.0,
+                y: 2.0,
+                w: 3.0,
+                h: 4.0
+            })
+        );
+        std::fs::write(
+            &path,
+            r#"{"version":1,"closed":[{"path":"/tmp/bad.md","geometry":{"x":1}}]}"#,
+        )
+        .unwrap();
+        state.reload();
+        assert!(state.closed().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_signal_requires_an_existing_note_and_order_is_preserved() {
+        let dir = scratch("restore-signal-order");
+        let mut state = state_at(&dir);
+        let existing = dir.join("exists.md");
+        std::fs::write(&existing, "x").unwrap();
+        let missing = dir.join("missing.md");
+        state.set_notes(&[OpenNoteEntry {
+            path: missing.to_string_lossy().into_owned(),
+            ws: 1.0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }]);
+        assert!(!state.restore_signal());
+        state.set_notes(&[OpenNoteEntry {
+            path: existing.to_string_lossy().into_owned(),
+            ws: 1.0,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }]);
+        assert!(state.restore_signal());
+        state.set_named_pairs(&[
+            ("/z.md".into(), "/out/z.md".into()),
+            ("/a.md".into(), "/out/a.md".into()),
+        ]);
+        let mut reloaded = state_at(&dir);
+        reloaded.reload();
+        assert_eq!(
+            reloaded.named_pairs(),
+            vec![
+                ("/z.md".to_string(), "/out/z.md".to_string()),
+                ("/a.md".to_string(), "/out/a.md".to_string())
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }

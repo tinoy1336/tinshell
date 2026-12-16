@@ -1,20 +1,38 @@
-//! Notes app: note windows, session state, edit history and command routes.
+//! Notes app: note windows, session state, edit history, rendering and commands.
 
 pub mod app;
 pub mod commands;
 pub mod config;
+pub mod editor;
 pub mod history;
 pub mod history_store;
 pub mod notes;
+pub mod render;
 pub mod session;
 pub mod state;
+pub mod store;
 pub mod style;
 pub mod window;
 
-pub use app::NotesApp;
+pub use app::{CloseMode, NotesApp, OpenWindow};
 pub use config::{defaults, open, schema};
-pub use notes::NoteRegistry;
-pub use session::SessionTracker;
+pub use editor::{
+    EditorOptions, HistoryInfo, NoteEditor, NoteKeyAction, NotePrompter, NullPrompter,
+    RoutePrompter, SaveAsOutcome, SaveAsPrompt,
+};
+pub use history::{
+    HistoryOrigin, HistoryOwner, HistoryReplay, HistoryStatus, HistoryStep, MAX_LOG_BYTES,
+    MAX_STEP_CHARS, MAX_STEPS, MAX_TEXT_CHARS, NoteHistory,
+};
+pub use notes::{COLD_START_GRACE_MS, ColdStart, NoteRegistry};
+pub use render::{
+    NoteRenderGeometry, NoteRenderInput, note_geometry, render_editor_png, render_note,
+    render_note_png,
+};
+pub use session::{
+    HyprClient, HyprlandBridge, MapPlacement, SessionTick, SessionTracker, SystemHyprland,
+    map_rule_code,
+};
 pub use state::{ClosedNote, NoteGeometry, NotesState, OpenNoteEntry, STATE_APP};
 pub use style::NotesStyle;
 pub use window::NoteWindowSpec;

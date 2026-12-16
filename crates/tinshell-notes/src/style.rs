@@ -1,17 +1,34 @@
-//! Notes window colours and text size read from config.
+//! Notes window colours, typography, padding and card tokens.
 
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
+use tinshell_ui::UiStyle;
 use tinshell_ui::card::parse_colour;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Compositor blur radius requested by the note card.
+pub const NOTE_BLUR_RADIUS: f64 = 20.0;
+/// Note window corner radius from the compositor rule and theme token.
+pub const NOTE_PANEL_RADIUS: f64 = 14.0;
+/// Minimum note window width.
+pub const NOTE_MIN_WIDTH: f64 = 220.0;
+/// Minimum note window height.
+pub const NOTE_MIN_HEIGHT: f64 = 160.0;
+/// Fade-in duration after a restored note is revealed.
+pub const NOTE_REVEAL_FADE_MS: f64 = 150.0;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NotesStyle {
     pub card: Paint,
     pub text: Paint,
     pub caret: Paint,
     pub selection: Paint,
+    pub scrollbar_thumb: Paint,
+    pub font_family: String,
     pub font_size: f64,
+    pub padding: f64,
+    pub panel_radius: f64,
+    pub blur: f64,
 }
 
 impl Default for NotesStyle {
@@ -21,7 +38,12 @@ impl Default for NotesStyle {
             text: Paint::from_rgb8(230, 230, 230, 1.0),
             caret: Paint::from_rgb8(138, 181, 247, 1.0),
             selection: Paint::from_rgb8(138, 181, 247, 0.45),
+            scrollbar_thumb: Paint::from_rgb8(255, 255, 255, 0.22),
+            font_family: UiStyle::builtin().font_family,
             font_size: 16.0,
+            padding: 8.0,
+            panel_radius: NOTE_PANEL_RADIUS,
+            blur: NOTE_BLUR_RADIUS,
         }
     }
 }
@@ -53,13 +75,25 @@ impl NotesStyle {
             .get("appearance.fontSize")
             .and_then(Value::as_f64)
             .unwrap_or(16.0);
+        let padding = store
+            .get("window.padding")
+            .and_then(Value::as_f64)
+            .unwrap_or(8.0)
+            .max(0.0);
         Self {
             card: parse_colour(card_colour, card_alpha).unwrap_or(fallback.card),
             text: parse_colour(text_colour, 1.0).unwrap_or(fallback.text),
             caret: parse_colour(caret_colour, 1.0).unwrap_or(fallback.caret),
             selection: parse_colour(selection_colour, 0.45).unwrap_or(fallback.selection),
             font_size,
+            padding,
+            ..fallback
         }
+    }
+
+    /// Selected-text paint for a selection range.
+    pub fn selection_paint(&self) -> Paint {
+        self.selection
     }
 }
 
@@ -78,6 +112,10 @@ mod tests {
         assert_eq!(style.text, Paint::from_rgb8(230, 230, 230, 1.0));
         assert_eq!(style.caret, Paint::from_rgb8(138, 181, 247, 1.0));
         assert_eq!(style.font_size, 16.0);
+        assert_eq!(style.padding, 8.0);
         assert!((style.card.a - 0.5).abs() < 1e-12);
+        assert_eq!(style.panel_radius, 14.0);
+        assert_eq!(style.blur, 20.0);
+        assert_eq!(style.scrollbar_thumb, Paint::from_rgb8(255, 255, 255, 0.22));
     }
 }

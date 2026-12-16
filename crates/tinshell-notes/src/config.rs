@@ -20,6 +20,56 @@ pub fn open(paths: &Paths) -> ConfigStore {
     ConfigStore::for_app(paths, APP, schema(), defaults())
 }
 
+/// Configured default window size.
+pub fn window_size(store: &ConfigStore) -> (f64, f64) {
+    let width = store
+        .get("window.width")
+        .and_then(Value::as_f64)
+        .unwrap_or(250.0);
+    let height = store
+        .get("window.height")
+        .and_then(Value::as_f64)
+        .unwrap_or(250.0);
+    (width, height)
+}
+
+/// Configured content inset in logical pixels.
+pub fn window_padding(store: &ConfigStore) -> f64 {
+    store
+        .get("window.padding")
+        .and_then(Value::as_f64)
+        .unwrap_or(8.0)
+        .max(0.0)
+}
+
+/// Auto-save throttle interval in milliseconds.
+pub fn save_debounce_ms(store: &ConfigStore) -> u64 {
+    store
+        .get("timing.saveDebounceMs")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value.floor() as u64)
+        .unwrap_or(400)
+}
+
+/// Whether session restore is enabled.
+pub fn session_enabled(store: &ConfigStore) -> bool {
+    store
+        .get("session.enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Session poll cadence in milliseconds, floored at 250.
+pub fn session_poll_ms(store: &ConfigStore) -> u64 {
+    store
+        .get("session.pollMs")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map(|value| value.floor().max(250.0) as u64)
+        .unwrap_or(2000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

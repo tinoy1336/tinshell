@@ -1,0 +1,1188 @@
+//! Note editor model: buffer, title, history, auto-save, save-as and teardown.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use tinshell_config::ConfigStore;
+use tinshell_paths::Paths;
+use tinshell_ui::{Key, Modifiers, TextBuffer};
+
+use crate::config;
+use crate::history::{
+    HistoryOrigin, HistoryOwner, HistoryStep, NoteHistory, record as record_step,
+    redo as redo_step, undo as undo_step,
+};
+use crate::history_store;
+use crate::session::{SessionTracker, run_bounded};
+use crate::state::NotesState;
+use crate::store;
+
+/// Save-as prompt payload passed to the promptd input dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SaveAsPrompt {
+    pub mode: String,
+    pub title: String,
+    pub body: String,
+    pub placeholder: String,
+}
+
+impl SaveAsPrompt {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// Prompt and notification boundary for save-as.
+pub trait NotePrompter {
+    fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String>;
+    fn notify_saved(&mut self, target: &str);
+}
+
+/// Default prompter that routes through `tinshell-route` and `notify-send`.
+pub struct RoutePrompter {
+    home: PathBuf,
+    route_timeout: Duration,
+}
+
+impl RoutePrompter {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self {
+            home: home.into(),
+            route_timeout: Duration::from_secs(600),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.route_timeout = timeout;
+        self
+    }
+}
+
+impl Default for RoutePrompter {
+    fn default() -> Self {
+        Self::new(
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl NotePrompter for RoutePrompter {
+    fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String> {
+        let encoded = base64_encode(prompt.to_json().as_bytes());
+        let installed = self.home.join(".local/bin/tinshell-route");
+        let program = if installed.exists() {
+            installed.to_string_lossy().into_owned()
+        } else {
+            "tinshell-route".to_string()
+        };
+        let output = run_bounded(
+            &program,
+            &["promptd", "input", &encoded],
+            self.route_timeout,
+        )
+        .ok()?;
+        if output.status != Some(0) {
+            return None;
+        }
+        let out = String::from_utf8_lossy(&output.stdout).to_string();
+        let trimmed = out.trim();
+        if trimmed.is_empty() || trimmed.starts_with("error:") {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn notify_saved(&mut self, target: &str) {
+        let _ = run_bounded(
+            "notify-send",
+            &["-a", "notes", "-i", "text-x-generic", "note saved", target],
+            Duration::from_secs(2),
+        );
+    }
+}
+
+/// A prompter that always cancels; used when no prompt channel is attached.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullPrompter;
+
+impl NotePrompter for NullPrompter {
+    fn ask_input(&mut self, _prompt: &SaveAsPrompt) -> Option<String> {
+        None
+    }
+
+    fn notify_saved(&mut self, _target: &str) {}
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Construction options for one note window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorOptions {
+    pub grab_focus: bool,
+    pub restoring: bool,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self {
+            grab_focus: true,
+            restoring: false,
+        }
+    }
+}
+
+/// What a Ctrl chord asked the app to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteKeyAction {
+    Ignored,
+    Handled,
+    SaveAs,
+    Reopen,
+}
+
+/// Outcome of running the save-as prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveAsOutcome {
+    Skipped,
+    Cancelled,
+    Failed,
+    Saved(String),
+}
+
+/// `notes history` row for one open note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryInfo {
+    pub path: String,
+    pub steps: usize,
+    pub at: usize,
+    pub folded: usize,
+    pub read_only: bool,
+}
+
+/// One live note editor.
+pub struct NoteEditor {
+    paths: Paths,
+    instance: String,
+    path: String,
+    base_name: String,
+    title: String,
+    buffer: TextBuffer,
+    history: NoteHistory,
+    history_writable: bool,
+    last_text: String,
+    last_caret: usize,
+    applying: bool,
+    torn: bool,
+    saving: bool,
+    restoring: bool,
+    reveal_started_ms: Option<u64>,
+    focused: bool,
+    save_deadline: Option<u64>,
+    debounce_ms: u64,
+    named_path: Option<String>,
+    scroll_offset: f64,
+}
+
+impl NoteEditor {
+    /// Create one editor, load its history, reconcile with disk and write the
+    /// initial contents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        paths: &Paths,
+        store: &ConfigStore,
+        state: &NotesState,
+        instance: &str,
+        path: &str,
+        name: &str,
+        contents: &str,
+        options: EditorOptions,
+        now_ms: u64,
+    ) -> Self {
+        let _ = store::ensure_dir(&store::storage_dir(paths, store));
+        let base_name = name.strip_suffix(".md").unwrap_or(name).to_string();
+        let loaded = history_store::load_for_note(paths, instance, path, contents, now_ms);
+        let loaded_info = loaded.history;
+        let history_writable = !loaded.read_only;
+        let mut buffer = TextBuffer::with_text(contents);
+        buffer.set_cursor(0);
+        let named_path = SessionTracker::named_target_for(state, path);
+        let title = base_name.clone();
+        let _ = store::write_note_sync(Path::new(path), contents);
+        Self {
+            paths: paths.clone(),
+            instance: instance.to_string(),
+            path: path.to_string(),
+            base_name,
+            title,
+            buffer,
+            history: loaded_info,
+            history_writable,
+            last_text: contents.to_string(),
+            last_caret: 0,
+            applying: false,
+            torn: false,
+            saving: false,
+            restoring: options.restoring,
+            reveal_started_ms: None,
+            focused: false,
+            save_deadline: None,
+            debounce_ms: config::save_debounce_ms(store),
+            named_path,
+            scroll_offset: 0.0,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn base_name(&self) -> &str {
+        &self.base_name
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn text(&self) -> &str {
+        self.buffer.text()
+    }
+
+    pub fn buffer(&self) -> &TextBuffer {
+        &self.buffer
+    }
+
+    pub fn buffer_mut(&mut self) -> &mut TextBuffer {
+        &mut self.buffer
+    }
+
+    pub fn history(&self) -> &NoteHistory {
+        &self.history
+    }
+
+    pub fn history_writable(&self) -> bool {
+        self.history_writable
+    }
+
+    pub fn is_torn(&self) -> bool {
+        self.torn
+    }
+
+    pub fn is_restoring(&self) -> bool {
+        self.restoring
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn save_deadline(&self) -> Option<u64> {
+        self.save_deadline
+    }
+
+    pub fn named_path(&self) -> Option<&str> {
+        self.named_path.as_deref()
+    }
+
+    pub fn scroll_offset(&self) -> f64 {
+        self.scroll_offset
+    }
+
+    pub fn set_scroll_offset(&mut self, offset: f64) {
+        self.scroll_offset = offset.max(0.0);
+    }
+
+    pub fn scroll_by(&mut self, delta: f64, content_height: f64, viewport_height: f64) {
+        let max = (content_height - viewport_height).max(0.0);
+        self.scroll_offset = (self.scroll_offset + delta).clamp(0.0, max);
+    }
+
+    pub fn focus_text(&mut self) {
+        self.focused = true;
+    }
+
+    pub fn blur_text(&mut self) {
+        self.focused = false;
+    }
+
+    /// Reveal a restored note, starting the pad fade-in.
+    pub fn reveal(&mut self, now_ms: u64) {
+        if self.restoring {
+            self.restoring = false;
+            self.reveal_started_ms = Some(now_ms);
+        }
+    }
+
+    /// Text opacity for the restore fade: 0 while gated, 1 when settled.
+    pub fn pad_opacity(&self, now_ms: u64) -> f64 {
+        if self.restoring {
+            return 0.0;
+        }
+        let Some(started) = self.reveal_started_ms else {
+            return 1.0;
+        };
+        let elapsed = now_ms.saturating_sub(started) as f64;
+        if elapsed >= crate::style::NOTE_REVEAL_FADE_MS {
+            return 1.0;
+        }
+        let t = (elapsed / crate::style::NOTE_REVEAL_FADE_MS).clamp(0.0, 1.0);
+        css_ease_out(t)
+    }
+
+    fn update_title(&mut self) {
+        let first_line = first_line(self.buffer.text());
+        let base = if first_line.is_empty() {
+            self.base_name.clone()
+        } else {
+            first_line
+        };
+        self.title = slice_utf16(&base, 48);
+    }
+
+    fn arm_save_timer(&mut self, now_ms: u64) {
+        if self.save_deadline.is_none() {
+            self.save_deadline = Some(now_ms.saturating_add(self.debounce_ms));
+        }
+    }
+
+    fn on_user_edit(&mut self, now_ms: u64) {
+        self.update_title();
+        let prev = self.last_text.clone();
+        let next = self.buffer.text().to_string();
+        let caret = self.buffer.cursor();
+        self.history = record_step(
+            &self.history,
+            &prev,
+            &next,
+            self.last_caret,
+            caret,
+            now_ms,
+            HistoryOrigin::User,
+        );
+        self.last_text = next;
+        self.last_caret = caret;
+    }
+
+    /// Handle one key press, applying note chords and buffer editing.
+    pub fn handle_key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> NoteKeyAction {
+        if self.torn {
+            return NoteKeyAction::Ignored;
+        }
+        if modifiers.ctrl
+            && let Key::Character(ch) = key
+        {
+            match ch {
+                's' | 'S' => {
+                    if modifiers.shift {
+                        return NoteKeyAction::SaveAs;
+                    }
+                    self.save_named();
+                    return NoteKeyAction::Handled;
+                }
+                't' | 'T' if modifiers.shift => return NoteKeyAction::Reopen,
+                'z' | 'Z' => {
+                    if modifiers.shift {
+                        self.redo(now_ms);
+                    } else {
+                        self.undo(now_ms);
+                    }
+                    return NoteKeyAction::Handled;
+                }
+                'y' | 'Y' => {
+                    self.redo(now_ms);
+                    return NoteKeyAction::Handled;
+                }
+                _ => {}
+            }
+        }
+        let before = self.buffer.text().to_string();
+        let changed = self.buffer.handle_key(&key, &modifiers);
+        if !changed {
+            return NoteKeyAction::Ignored;
+        }
+        if self.buffer.text() != before {
+            self.on_user_edit(now_ms);
+            self.arm_save_timer(now_ms);
+        }
+        NoteKeyAction::Handled
+    }
+
+    fn apply_replay(&mut self, text: &str, cursor: usize, now_ms: u64) {
+        self.applying = true;
+        let mut buffer = TextBuffer::with_text(text);
+        let clamped = cursor.min(buffer.char_count());
+        buffer.set_cursor(clamped);
+        self.buffer = buffer;
+        self.update_title();
+        self.last_text = text.to_string();
+        self.last_caret = clamped;
+        self.applying = false;
+        self.arm_save_timer(now_ms);
+    }
+
+    /// Undo one edit from the chain; false when nothing was reverted.
+    pub fn undo(&mut self, now_ms: u64) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(replay) = undo_step(&self.history, self.buffer.text()) else {
+            return false;
+        };
+        self.history = replay.history;
+        self.apply_replay(&replay.text, replay.cursor, now_ms);
+        true
+    }
+
+    /// Redo one edit from the chain; false when nothing was replayed.
+    pub fn redo(&mut self, now_ms: u64) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(replay) = redo_step(&self.history, self.buffer.text()) else {
+            return false;
+        };
+        self.history = replay.history;
+        self.apply_replay(&replay.text, replay.cursor, now_ms);
+        true
+    }
+
+    /// Persist the history chain with this process as owner.
+    pub fn persist_history_now(&mut self, state: &mut NotesState, now_ms: u64) {
+        let _ = state;
+        if !self.history_writable {
+            return;
+        }
+        self.history.cursor = self.buffer.cursor();
+        self.history.owner = history_store::current_owner(&self.instance);
+        self.history.updated = (store::now_ms().max(0) / 1000) as u64;
+        let _ = now_ms;
+        let _ = history_store::save_for_note(&self.paths, &self.history);
+    }
+
+    /// Persist the chain unless the window has been torn down.
+    pub fn persist_history(&mut self, state: &mut NotesState, now_ms: u64) {
+        if self.torn {
+            return;
+        }
+        self.persist_history_now(state, now_ms);
+    }
+
+    fn settle_history(&mut self, state: &mut NotesState, now_ms: u64) {
+        if self.torn {
+            return;
+        }
+        self.persist_history(state, now_ms);
+        self.history = history_store::reconcile(
+            &self.history,
+            &self.path,
+            &store::read_note(Path::new(&self.path)),
+        );
+    }
+
+    /// Advance the throttled auto-save timer. Returns true when a write ran.
+    pub fn tick(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(deadline) = self.save_deadline else {
+            return false;
+        };
+        if deadline > now_ms {
+            return false;
+        }
+        self.save_deadline = None;
+        let contents = self.buffer.text().to_string();
+        let ok = store::write_note_async(&self.paths, store, Path::new(&self.path), &contents);
+        if ok {
+            self.persist_history_now(state, now_ms);
+        }
+        ok
+    }
+
+    /// Flush pending edits and history on focus loss.
+    pub fn focus_lost(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) {
+        self.focused = false;
+        if self.torn {
+            return;
+        }
+        if self.save_deadline.take().is_some() {
+            let contents = self.buffer.text().to_string();
+            let ok = store::write_note_async(&self.paths, store, Path::new(&self.path), &contents);
+            if ok {
+                self.settle_history(state, now_ms);
+            }
+        } else {
+            self.settle_history(state, now_ms);
+        }
+    }
+
+    fn flush_now(&mut self, state: &mut NotesState, now_ms: u64) {
+        self.save_deadline = None;
+        let contents = self.buffer.text().to_string();
+        let _ = store::write_note_sync(Path::new(&self.path), &contents);
+        self.persist_history_now(state, now_ms);
+    }
+
+    /// Flush unless the window has been torn down.
+    pub fn flush(&mut self, state: &mut NotesState, now_ms: u64) {
+        if self.torn {
+            return;
+        }
+        self.flush_now(state, now_ms);
+    }
+
+    /// Flush and latch teardown; later operations write nothing.
+    pub fn teardown(&mut self, state: &mut NotesState, now_ms: u64) {
+        if self.torn {
+            return;
+        }
+        self.torn = true;
+        self.flush_now(state, now_ms);
+    }
+
+    /// Ctrl+S: write the named save target, if one exists.
+    pub fn save_named(&mut self) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(named) = self.named_path.clone() else {
+            return false;
+        };
+        store::write_note_sync(Path::new(&named), self.buffer.text())
+    }
+
+    /// Prompt payload for save-as.
+    pub fn save_as_prompt(&self, store: &ConfigStore) -> SaveAsPrompt {
+        let first = first_line(self.buffer.text());
+        let default_path = store::save_as_default_path(&self.paths, store, &first, &self.base_name);
+        SaveAsPrompt {
+            mode: "text".to_string(),
+            title: "save note as file".to_string(),
+            body: "Write this note to a markdown file.".to_string(),
+            placeholder: default_path.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Run the save-as prompt, write the target, remember it and notify.
+    pub fn save_as_with(
+        &mut self,
+        state: &mut NotesState,
+        store: &ConfigStore,
+        prompter: &mut dyn NotePrompter,
+        _now_ms: u64,
+    ) -> SaveAsOutcome {
+        if self.saving {
+            return SaveAsOutcome::Skipped;
+        }
+        self.saving = true;
+        let prompt = self.save_as_prompt(store);
+        let answer = prompter.ask_input(&prompt);
+        let outcome = (|| {
+            let answer = answer?;
+            let out = answer.trim();
+            if out.is_empty() || out.starts_with("error:") {
+                return Some(SaveAsOutcome::Cancelled);
+            }
+            if self.torn {
+                return Some(SaveAsOutcome::Cancelled);
+            }
+            let target = store::expand_tilde(out, &self.paths.home);
+            if let Some(parent) = Path::new(&target)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                let _ = store::ensure_dir(parent);
+            }
+            let contents = self.buffer.text().to_string();
+            if !store::write_note_async(&self.paths, store, Path::new(&target), &contents) {
+                return Some(SaveAsOutcome::Failed);
+            }
+            self.named_path = Some(target.clone());
+            let _ = SessionTracker::set_named_target(state, &self.path, &target);
+            prompter.notify_saved(&target);
+            Some(SaveAsOutcome::Saved(target))
+        })()
+        .unwrap_or(SaveAsOutcome::Cancelled);
+        self.saving = false;
+        outcome
+    }
+
+    /// Edit history summary for the `notes history` command.
+    pub fn history_info(&self) -> HistoryInfo {
+        HistoryInfo {
+            path: self.path.clone(),
+            steps: self.history.steps.len(),
+            at: self.history.at,
+            folded: self.history.folded,
+            read_only: !self.history_writable,
+        }
+    }
+
+    /// True while a save-as prompt is running.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// Configured auto-save delay used by this editor.
+    pub fn debounce_ms(&self) -> u64 {
+        self.debounce_ms
+    }
+
+    /// Current history chain, for tests and debug views.
+    pub fn history_steps(&self) -> &[HistoryStep] {
+        &self.history.steps
+    }
+
+    /// Current owner stamped on the chain.
+    pub fn history_owner(&self) -> &HistoryOwner {
+        &self.history.owner
+    }
+}
+
+/// First line of the note text, trimmed.
+pub fn first_line(text: &str) -> String {
+    let line = match text.find('\n') {
+        Some(index) => &text[..index],
+        None => text,
+    };
+    line.trim().to_string()
+}
+
+fn slice_utf16(text: &str, max_units: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(max_units).collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn css_ease_out(t: f64) -> f64 {
+    // CSS ease-out is cubic-bezier(0, 0, 0.58, 1).
+    let x: f64 = t.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let mut low: f64 = 0.0;
+    let mut high: f64 = 1.0;
+    for _ in 0..24 {
+        let mid = (low + high) / 2.0;
+        let x_at = 3.0 * (1.0 - mid).powi(2) * mid * 0.0
+            + 3.0 * (1.0 - mid) * mid * mid * 0.58
+            + mid.powi(3);
+        if x_at < x {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let u = (low + high) / 2.0;
+    3.0 * (1.0 - u).powi(2) * u * 0.0 + 3.0 * (1.0 - u) * u * u * 1.0 + u.powi(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::HistoryStatus;
+
+    struct Scratch {
+        dir: PathBuf,
+        paths: Paths,
+        store: ConfigStore,
+        state: NotesState,
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-editor-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = tinshell_paths::MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
+        let paths = Paths::resolve(&env).unwrap();
+        let store = crate::config::open(&paths);
+        let state = NotesState::for_paths(&paths);
+        Scratch {
+            dir,
+            paths,
+            store,
+            state,
+        }
+    }
+
+    fn editor_at(scratch: &Scratch, name: &str, contents: &str) -> NoteEditor {
+        let path = store::storage_dir(&scratch.paths, &scratch.store).join(name);
+        NoteEditor::create(
+            &scratch.paths,
+            &scratch.store,
+            &scratch.state,
+            "notes-test",
+            &path.to_string_lossy(),
+            name,
+            contents,
+            EditorOptions::default(),
+            1000,
+        )
+    }
+
+    #[test]
+    fn title_uses_first_trimmed_line_or_basename_and_slices_to_48() {
+        let scratch = scratch("title");
+        let mut editor = editor_at(&scratch, "ideas.md", "initial body");
+        assert_eq!(editor.base_name(), "ideas");
+        assert_eq!(editor.title(), "ideas");
+        let ctrl = Modifiers::default();
+        editor.handle_key(Key::End, ctrl, 1000);
+        editor.handle_key(Key::Character('!'), ctrl, 1000);
+        assert_eq!(editor.title(), "initial body!");
+        let mut other = editor_at(&scratch, "blank.md", "");
+        assert_eq!(other.title(), "blank");
+        other.handle_key(Key::Character(' '), Modifiers::default(), 1000);
+        other.handle_key(Key::Character('h'), Modifiers::default(), 1000);
+        other.handle_key(Key::Character('i'), Modifiers::default(), 1000);
+        assert_eq!(other.title(), "hi");
+        let long = "a".repeat(60);
+        let mut third = editor_at(&scratch, "long.md", &long);
+        third.handle_key(Key::Character('x'), Modifiers::default(), 1000);
+        assert_eq!(third.title().chars().count(), 48);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn typing_tracks_history_and_throttled_save_writes_content_and_chain() {
+        let mut scratch = scratch("edit");
+        let mut editor = editor_at(&scratch, "note.md", "");
+        let mods = Modifiers::default();
+        assert_eq!(
+            editor.handle_key(Key::Character('a'), mods, 1000),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.save_deadline(), Some(1400));
+        assert_eq!(
+            editor.handle_key(Key::Character('b'), mods, 1100),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(
+            editor.save_deadline(),
+            Some(1400),
+            "throttle timer is not restarted"
+        );
+        assert_eq!(editor.history().steps.len(), 1, "typing coalesces");
+        assert_eq!(editor.history().steps[0].i, "ab");
+        assert!(!editor.tick(1399, &mut scratch.state, &scratch.store));
+        assert!(editor.tick(1400, &mut scratch.state, &scratch.store));
+        let path = PathBuf::from(editor.path());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ab");
+        let history = history_store::history_path_for(&scratch.paths, editor.path());
+        assert!(history.exists());
+        let raw = std::fs::read_to_string(&history).unwrap();
+        let parsed = crate::history::parse_history(&raw).unwrap();
+        assert_eq!(parsed.at, 1);
+        assert_eq!(parsed.owner.instance, "notes-test");
+        assert!(parsed.updated > 0);
+        assert!(!editor.tick(2000, &mut scratch.state, &scratch.store));
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn key_chords_undo_redo_save_named_and_reopen() {
+        let mut scratch = scratch("chords");
+        let mut editor = editor_at(&scratch, "chords.md", "");
+        let mods = Modifiers::default();
+        editor.handle_key(Key::Character('a'), mods, 1000);
+        assert!(editor.tick(1400, &mut scratch.state, &scratch.store));
+        editor.handle_key(Key::End, mods, 1500);
+        editor.handle_key(Key::Character('b'), mods, 2000);
+        assert_eq!(editor.save_deadline(), Some(2400));
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.handle_key(Key::Character('z'), ctrl, 2100),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "a");
+        assert_eq!(editor.save_deadline(), Some(2400));
+        assert_eq!(
+            editor.handle_key(Key::Character('y'), ctrl, 2200),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "ab");
+        assert_eq!(
+            editor.handle_key(Key::Character('z'), ctrl, 2300),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "a");
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.handle_key(Key::Character('Z'), ctrl_shift, 2400),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "ab");
+        let ctrl_shift_t = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.handle_key(Key::Character('T'), ctrl_shift_t, 2500),
+            NoteKeyAction::Reopen
+        );
+        assert_eq!(
+            editor.handle_key(Key::Character('S'), ctrl_shift_t, 2600),
+            NoteKeyAction::SaveAs
+        );
+        assert!(
+            !editor.save_named(),
+            "Ctrl+S is inert before save-as names a file"
+        );
+        let named = scratch.dir.join("named.md");
+        editor.named_path = Some(named.to_string_lossy().into_owned());
+        assert!(editor.handle_key(Key::Character('s'), ctrl, 2700) == NoteKeyAction::Handled);
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "ab");
+        editor.teardown(&mut scratch.state, 2800);
+        assert!(editor.is_torn());
+        assert_eq!(
+            editor.handle_key(Key::Character('c'), mods, 2900),
+            NoteKeyAction::Ignored
+        );
+        assert!(!editor.undo(3000));
+        assert!(!editor.tick(9999, &mut scratch.state, &scratch.store));
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn teardown_is_idempotent_flushes_and_latches() {
+        let mut scratch = scratch("teardown");
+        let mut editor = editor_at(&scratch, "close.md", "");
+        editor.handle_key(Key::Character('x'), Modifiers::default(), 1000);
+        assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), "");
+        editor.teardown(&mut scratch.state, 1100);
+        assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), "x");
+        let history = history_store::history_path_for(&scratch.paths, editor.path());
+        let first_mtime = std::fs::metadata(&history).unwrap().modified().unwrap();
+        editor.teardown(&mut scratch.state, 1200);
+        assert_eq!(
+            std::fs::metadata(&history).unwrap().modified().unwrap(),
+            first_mtime
+        );
+        editor.teardown(&mut scratch.state, 1300);
+        assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn focus_lost_flushes_pending_edit_and_reconciles_external_change() {
+        let mut scratch = scratch("focus");
+        let mut editor = editor_at(&scratch, "focus.md", "");
+        editor.handle_key(Key::Character('a'), Modifiers::default(), 1000);
+        editor.focus_lost(1100, &mut scratch.state, &scratch.store);
+        assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), "a");
+        assert!(editor.save_deadline().is_none());
+        std::fs::write(editor.path(), "outside").unwrap();
+        editor.focus_lost(1200, &mut scratch.state, &scratch.store);
+        assert_eq!(editor.history().base, "outside");
+        assert!(editor.history().steps.is_empty());
+        assert_eq!(editor.history().folded, 1);
+        assert!(!editor.undo(1500));
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn save_as_cancels_ignores_errors_writes_remembers_and_notifies() {
+        struct Fake {
+            answer: Option<String>,
+            notified: Vec<String>,
+        }
+        impl NotePrompter for Fake {
+            fn ask_input(&mut self, _prompt: &SaveAsPrompt) -> Option<String> {
+                self.answer.clone()
+            }
+            fn notify_saved(&mut self, target: &str) {
+                self.notified.push(target.to_string());
+            }
+        }
+        let mut scratch = scratch("saveas");
+        let mut editor = editor_at(&scratch, "save.md", "hello");
+        let mut fake = Fake {
+            answer: None,
+            notified: Vec::new(),
+        };
+        assert_eq!(
+            editor.save_as_with(&mut scratch.state, &scratch.store, &mut fake, 1000),
+            SaveAsOutcome::Cancelled
+        );
+        fake.answer = Some("error: cancelled".into());
+        assert_eq!(
+            editor.save_as_with(&mut scratch.state, &scratch.store, &mut fake, 1000),
+            SaveAsOutcome::Cancelled
+        );
+        let target = scratch.dir.join("export/out.md");
+        fake.answer = Some(target.to_string_lossy().into_owned());
+        let outcome = editor.save_as_with(&mut scratch.state, &scratch.store, &mut fake, 1000);
+        assert_eq!(
+            outcome,
+            SaveAsOutcome::Saved(target.to_string_lossy().into_owned())
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
+        assert_eq!(fake.notified, vec![target.to_string_lossy().into_owned()]);
+        assert_eq!(
+            SessionTracker::named_target_for(&scratch.state, editor.path()).as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        let prompt = editor.save_as_prompt(&scratch.store);
+        assert_eq!(prompt.title, "save note as file");
+        assert_eq!(prompt.body, "Write this note to a markdown file.");
+        assert!(prompt.placeholder.ends_with("/home/Notes/hello.md"));
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn restore_gate_reveals_with_fade_opacity() {
+        let scratch = scratch("gate");
+        let path = store::storage_dir(&scratch.paths, &scratch.store).join("gate.md");
+        let mut editor = NoteEditor::create(
+            &scratch.paths,
+            &scratch.store,
+            &scratch.state,
+            "notes-test",
+            &path.to_string_lossy(),
+            "gate.md",
+            "x",
+            EditorOptions {
+                grab_focus: false,
+                restoring: true,
+            },
+            1000,
+        );
+        assert!(editor.is_restoring());
+        assert_eq!(editor.pad_opacity(1000), 0.0);
+        editor.reveal(2000);
+        assert!(!editor.is_restoring());
+        assert!((editor.pad_opacity(2000) - 0.0).abs() < 1e-9);
+        let mid = editor.pad_opacity(2075);
+        assert!(mid > 0.5 && mid < 1.0);
+        assert_eq!(editor.pad_opacity(2150), 1.0);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn markdown_text_edits_selection_undo_redo_and_save_stay_plain_text() {
+        let mut scratch = scratch("markdown");
+        let title_line = "# Heading";
+        let contents = format!("{title_line}\n\n- item one\n- item two\n");
+        let mut editor = editor_at(&scratch, "markdown.md", &contents);
+        assert_eq!(
+            editor.title(),
+            "markdown",
+            "initial map title is always the basename"
+        );
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            editor.handle_key(Key::Character('a'), ctrl, 1000),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(
+            editor.buffer().selection(),
+            Some((0, contents.chars().count()))
+        );
+        assert_eq!(
+            editor.handle_key(Key::Character('x'), Modifiers::default(), 1100),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "x");
+        assert_eq!(editor.title(), "x");
+        editor.teardown(&mut scratch.state, 1200);
+        assert_eq!(std::fs::read_to_string(editor.path()).unwrap(), "x");
+        let history = history_store::history_path_for(&scratch.paths, editor.path());
+        let chain =
+            crate::history::parse_history(&std::fs::read_to_string(history).unwrap()).unwrap();
+        assert_eq!(crate::history::reconstruct(&chain), "x");
+        assert_eq!(chain.steps.len(), 1);
+        assert_eq!(chain.steps[0].d, contents);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn multiline_navigation_typing_and_unicode_history_round_trip() {
+        let mut scratch = scratch("multiline");
+        let mut editor = editor_at(&scratch, "lines.md", "alpha\nbeta");
+        let mods = Modifiers::default();
+        editor.handle_key(Key::Down, mods, 1000);
+        editor.handle_key(Key::End, mods, 1000);
+        editor.handle_key(Key::Character('!'), mods, 1000);
+        editor.handle_key(Key::Enter, mods, 1000);
+        for ch in "caf\u{e9}".chars() {
+            editor.handle_key(Key::Character(ch), mods, 1000);
+        }
+        assert_eq!(editor.text(), "alpha\nbeta!\ncaf\u{e9}");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert!(editor.undo(1100));
+        assert_eq!(editor.text(), "alpha\nbeta!");
+        assert!(editor.redo(1200));
+        assert_eq!(editor.text(), "alpha\nbeta!\ncaf\u{e9}");
+        editor.teardown(&mut scratch.state, 1300);
+        let history = history_store::history_path_for(&scratch.paths, editor.path());
+        let chain =
+            crate::history::parse_history(&std::fs::read_to_string(history).unwrap()).unwrap();
+        assert_eq!(
+            crate::history::reconstruct(&chain),
+            "alpha\nbeta!\ncaf\u{e9}"
+        );
+        let _ = ctrl;
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn read_only_foreign_history_is_used_for_undo_but_never_written() {
+        let mut scratch = scratch("readonly");
+        let path = store::storage_dir(&scratch.paths, &scratch.store).join("shared.md");
+        let path_string = path.to_string_lossy().into_owned();
+        let owner = HistoryOwner {
+            instance: "other".into(),
+            pid: 1,
+        };
+        let mut foreign = NoteHistory {
+            v: crate::history::HISTORY_VERSION,
+            path: path_string.clone(),
+            base: "hello".into(),
+            steps: Vec::new(),
+            at: 0,
+            folded: 0,
+            cursor: 0,
+            owner,
+            updated: 7,
+        };
+        foreign = crate::history::record(
+            &foreign,
+            "hello",
+            "hello!",
+            5,
+            6,
+            1000,
+            crate::history::HistoryOrigin::User,
+        );
+        let history_path = history_store::history_path_for(&scratch.paths, &path_string);
+        std::fs::create_dir_all(history_path.parent().unwrap()).unwrap();
+        std::fs::write(&history_path, crate::history::serialize(&foreign)).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "hello!").unwrap();
+        let mut editor = NoteEditor::create(
+            &scratch.paths,
+            &scratch.store,
+            &scratch.state,
+            "notes-test",
+            &path_string,
+            "shared.md",
+            "hello!",
+            EditorOptions::default(),
+            1000,
+        );
+        assert!(!editor.history_writable());
+        assert!(editor.history_info().read_only);
+        assert!(editor.undo(1100));
+        assert_eq!(editor.text(), "hello");
+        assert!(editor.tick(5000, &mut scratch.state, &scratch.store));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+        assert_eq!(
+            crate::history::parse_history(&std::fs::read_to_string(&history_path).unwrap()),
+            Some(foreign)
+        );
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn save_as_write_failure_keeps_named_target_and_does_not_notify() {
+        struct Fake {
+            answer: Option<String>,
+            notified: Vec<String>,
+        }
+        impl NotePrompter for Fake {
+            fn ask_input(&mut self, _prompt: &SaveAsPrompt) -> Option<String> {
+                self.answer.clone()
+            }
+            fn notify_saved(&mut self, target: &str) {
+                self.notified.push(target.to_string());
+            }
+        }
+        let mut scratch = scratch("saveas-fail");
+        let mut editor = editor_at(&scratch, "fail.md", "text");
+        let existing_dir = scratch.dir.join("target-dir");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let mut prompt = Fake {
+            answer: Some(existing_dir.to_string_lossy().into_owned()),
+            notified: Vec::new(),
+        };
+        let outcome = editor.save_as_with(&mut scratch.state, &scratch.store, &mut prompt, 1000);
+        assert_eq!(outcome, SaveAsOutcome::Failed);
+        assert!(editor.named_path().is_none());
+        assert!(prompt.notified.is_empty());
+        assert!(SessionTracker::named_target_for(&scratch.state, editor.path()).is_none());
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn encode_prompt_and_chain_status_helpers_are_consistent() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        let _ = HistoryStatus::Loaded;
+        assert_eq!(css_ease_out(0.0), 0.0);
+        assert_eq!(css_ease_out(1.0), 1.0);
+    }
+}
