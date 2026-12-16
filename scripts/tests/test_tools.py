@@ -52,10 +52,10 @@ class PathGateTests(unittest.TestCase):
                 {
                     "doc.md": "\n".join(
                         [
-                            "/home/alice/notes",
-                            "~/dev/tinshell/file",
-                            "/run/user/1000/socket",
-                            "/home/1234/file",
+                            "/home/" + "alice/notes",
+                            "~/" + "dev/tinshell/file",
+                            "/run/user/" + "1000/socket",
+                            "/home/" + "1234/file",
                         ]
                     )
                     + "\n",
