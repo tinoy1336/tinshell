@@ -1,0 +1,209 @@
+//! Renders deterministic promptd scenario PNGs from the pinned fixtures.
+
+use std::path::PathBuf;
+
+use tinshell_promptd::dialog::{
+    ApproveCommand, ApprovePayload, ChoicePayload, ConfirmPayload, FormField, FormPayload,
+    InputMode, PromptRequest,
+};
+use tinshell_promptd::render::render_dialog_png;
+use tinshell_promptd::state::{DialogState, NoteLine};
+
+const FIXED_NOW_MS: u64 = 1_767_268_800_000;
+
+fn new_state() -> DialogState {
+    DialogState::with_home(PathBuf::from("/tmp/fixture"))
+}
+
+fn ask(mode: InputMode, title: &str, body: &str) -> DialogState {
+    let mut state = new_state();
+    state
+        .open_ask(
+            PromptRequest {
+                mode,
+                title: title.to_string(),
+                body: Some(body.to_string()),
+                placeholder: None,
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("ask dialog opens");
+    state
+}
+
+fn approve(cache_valid: bool) -> DialogState {
+    let mut state = new_state();
+    let payload = if cache_valid {
+        ApprovePayload {
+            title: Some("Approve as root?".into()),
+            commands: vec![ApproveCommand {
+                command: "pacman -Syu".into(),
+                justification: Some("Update installed packages".into()),
+            }],
+            justification: Some("Allow this request to run as root?".into()),
+            error: None,
+            cache_valid: Some(true),
+        }
+    } else {
+        ApprovePayload {
+            title: Some("Approve as root?".into()),
+            commands: vec![
+                ApproveCommand {
+                    command: "pacman -Syu".into(),
+                    justification: Some("Update installed packages".into()),
+                },
+                ApproveCommand {
+                    command: "systemctl restart sshd".into(),
+                    justification: None,
+                },
+            ],
+            justification: Some("Allow this request to run as root?".into()),
+            error: None,
+            cache_valid: Some(false),
+        }
+    };
+    state
+        .open_approve(payload, FIXED_NOW_MS)
+        .expect("approve dialog opens");
+    state
+}
+
+fn scenarios() -> Vec<(String, DialogState)> {
+    let mut states: Vec<(String, DialogState)> = Vec::new();
+
+    states.push((
+        "promptd-askpass-default".into(),
+        ask(
+            InputMode::Masked,
+            "Password required",
+            "Enter the password.",
+        ),
+    ));
+    let mut typed = ask(
+        InputMode::Masked,
+        "Password required",
+        "Enter the password.",
+    );
+    typed.entry.set_text("fixture-password");
+    states.push(("promptd-askpass-typed".into(), typed));
+
+    states.push((
+        "promptd-input-default".into(),
+        ask(InputMode::Text, "Input", "Enter a value."),
+    ));
+    let mut typed = ask(InputMode::Text, "Input", "Enter a value.");
+    typed.entry.set_text("fixture value");
+    states.push(("promptd-input-typed".into(), typed));
+
+    let mut wrong = ask(InputMode::Masked, "Password required", "Wrong password");
+    wrong.entry.set_text("wrong-password");
+    wrong.entry_red_error = true;
+    states.push(("promptd-wrong-password".into(), wrong));
+
+    let mut approve_default = approve(false);
+    approve_default.entry.set_text("fixture-password");
+    states.push(("promptd-approve-default".into(), approve_default));
+    states.push(("promptd-approve-cached".into(), approve(true)));
+
+    let mut confirm = new_state();
+    confirm
+        .open_confirm(
+            ConfirmPayload {
+                title: "Confirm action".into(),
+                body: Some("Run the fixture action?".into()),
+                ok_label: Some("Run".into()),
+                cancel_label: Some("Cancel".into()),
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("confirm dialog opens");
+    states.push(("promptd-confirm-default".into(), confirm));
+
+    let mut choice = new_state();
+    choice
+        .open_choice(
+            ChoicePayload {
+                title: "Choose an option".into(),
+                body: Some("Pick one fixture item.".into()),
+                options: vec![
+                    "First option".into(),
+                    "Second option".into(),
+                    "Third option".into(),
+                ],
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("choice dialog opens");
+    states.push(("promptd-choice-default".into(), choice));
+
+    let mut form = new_state();
+    form.open_form(
+        FormPayload {
+            title: "Edit values".into(),
+            body: Some("Fill in the fixture fields.".into()),
+            fields: vec![
+                FormField {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    masked: false,
+                },
+                FormField {
+                    key: "secret".into(),
+                    label: "Secret".into(),
+                    masked: true,
+                },
+                FormField {
+                    key: "path".into(),
+                    label: "Path".into(),
+                    masked: false,
+                },
+            ],
+        },
+        FIXED_NOW_MS,
+    )
+    .expect("form dialog opens");
+    form.form_fields[0].input.set_text("fixture note");
+    form.form_fields[1].input.set_text("fixture secret");
+    form.form_fields[2].input.set_text("/tmp/fixture/note.txt");
+    states.push(("promptd-form-default".into(), form));
+
+    let auth_title = "Authentication required";
+    let auth_body = "A program wants to change system settings. Authenticate to continue.";
+    states.push((
+        "polkit-approval-pending".into(),
+        ask(InputMode::Masked, auth_title, auth_body),
+    ));
+    let mut masked = ask(InputMode::Masked, auth_title, auth_body);
+    masked.entry.set_text("fixture-password");
+    states.push(("polkit-password-masked".into(), masked));
+    let mut error = ask(InputMode::Masked, auth_title, auth_body);
+    error.entry.set_text("wrong-password");
+    error.entry_red_error = true;
+    error.note = Some(NoteLine {
+        text: "Authentication failed — try again".into(),
+        warn: true,
+    });
+    states.push(("polkit-approval-error".into(), error));
+
+    states
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = PathBuf::from("/tmp/pix2-scratch/renders");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--out" {
+            out = PathBuf::from(args.next().ok_or("--out requires a directory argument")?);
+        } else {
+            return Err(format!("unknown argument: {arg}").into());
+        }
+    }
+    std::fs::create_dir_all(&out)?;
+    for (name, state) in scenarios() {
+        let png = render_dialog_png(&state, 2.0)?;
+        let path = out.join(format!("{name}.png"));
+        std::fs::write(&path, png)?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
