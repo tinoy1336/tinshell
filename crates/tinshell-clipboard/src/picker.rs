@@ -5,10 +5,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle};
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::scroll::ScrollState;
-use tinshell_ui::text::{TextAlign, draw_text, measure_text, style_text};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextInput, UiError};
 
 use crate::capture::{CaptureBackend, LiveBackend};
@@ -28,15 +27,15 @@ pub const ENTRY_PADDING_H: f64 = 12.0;
 pub const ENTRY_SPACING: f64 = 14.0;
 pub const ENTRY_FONT_SIZE: f64 = 16.0;
 pub const ENTRY_ICON_SIZE: f64 = 14.0;
-pub const ENTRY_HEIGHT: f64 = 32.0;
+pub const ENTRY_HEIGHT: f64 = 34.0;
 pub const ROW_PADDING_V: f64 = 6.0;
 pub const ROW_PADDING_H: f64 = 12.0;
 pub const ROW_MARGIN_TOP: f64 = 6.0;
 pub const ROW_SPACING: f64 = 10.0;
 pub const CONTROL_SIZE: f64 = 18.0;
 pub const PIN_BADGE_MIN_WIDTH: f64 = 16.0;
-pub const THUMB_MIN_WIDTH: f64 = 56.0;
-pub const THUMB_MIN_HEIGHT: f64 = 36.0;
+pub const THUMB_MIN_WIDTH: f64 = 96.0;
+pub const THUMB_MIN_HEIGHT: f64 = 64.0;
 pub const THUMB_RADIUS: f64 = 8.0;
 pub const TIMESTAMP_FONT_SIZE: f64 = 10.0;
 pub const PIN_FONT_SIZE: f64 = 11.0;
@@ -511,10 +510,6 @@ pub fn approx_row_height(image: bool) -> f64 {
     ROW_PADDING_V * 2.0 + content
 }
 
-fn approx_ts_width(text: &str) -> f64 {
-    text.chars().count() as f64 * TIMESTAMP_FONT_SIZE * MONO_ADVANCE_RATIO
-}
-
 /// One laid-out row rectangle and its child boxes in surface coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickerRowLayout {
@@ -540,6 +535,8 @@ pub struct PickerLayout {
     pub content_height: f64,
     pub scroll: ScrollState,
     pub timestamp_labels: Vec<String>,
+    pub scale_x: f64,
+    pub scale_y: f64,
 }
 
 /// Inputs for a deterministic picker frame.
@@ -590,122 +587,162 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
     let rows = compute_rows(state.query, state.entries, state.pinned);
     let width = state.style.card_width(state.monitor_width);
     let max_height = state.style.max_card_height(state.monitor_height);
-    let entry_rect = Rect::new(
-        CARD_PADDING,
-        CARD_PADDING,
-        (width - CARD_PADDING * 2.0).max(0.0),
-        ENTRY_HEIGHT,
-    );
-    let row_heights: Vec<f64> = rows
-        .iter()
-        .map(|row| approx_row_height(row.mime == crate::store::EntryMime::Image))
-        .collect();
-    let content_height: f64 = row_heights
-        .iter()
-        .map(|height| ROW_MARGIN_TOP + height)
-        .sum();
-    let natural_height = CARD_PADDING + ENTRY_HEIGHT + content_height + CARD_PADDING;
-    let height = natural_height.min(max_height);
-    let card = Rect::new(0.0, 0.0, width, height);
-    let viewport_top = CARD_PADDING + ENTRY_HEIGHT;
-    let viewport_height = (height - viewport_top - CARD_PADDING).max(0.0);
-    let rows_viewport = Rect::new(
-        CARD_PADDING,
-        viewport_top,
-        (width - CARD_PADDING * 2.0).max(0.0),
-        viewport_height,
-    );
-    let mut scroll = ScrollState::new(content_height, viewport_height);
-    let clamped = state.scroll_offset.clamp(0.0, scroll.max_offset());
-    scroll.offset = clamped;
-
     let timestamp_labels: Vec<String> = rows
         .iter()
         .map(|row| format_ts(row.ts, state.now_ms, state.tz_offset_seconds))
         .collect();
+    let row_heights: Vec<f64> = rows
+        .iter()
+        .map(|row| approx_row_height(row.mime == crate::store::EntryMime::Image))
+        .collect();
+    let rows_natural: f64 = if rows.is_empty() {
+        2.0
+    } else {
+        row_heights
+            .iter()
+            .map(|height| ROW_MARGIN_TOP + height)
+            .sum()
+    };
+    let target_height = (ENTRY_HEIGHT + rows_natural).min(max_height);
+    let natural_width = width + CARD_PADDING * 2.0;
+    let natural_height = target_height + CARD_PADDING * 2.0;
+    let scale_x = width / natural_width;
+    let scale_y = target_height / natural_height;
+    let map = |rect: Rect| {
+        Rect::new(
+            rect.x * scale_x,
+            rect.y * scale_y,
+            rect.width * scale_x,
+            rect.height * scale_y,
+        )
+    };
+    let natural_entry = Rect::new(CARD_PADDING, CARD_PADDING, width, ENTRY_HEIGHT);
+    let viewport_natural_height = (target_height - ENTRY_HEIGHT).max(0.0);
+    let natural_viewport = Rect::new(
+        CARD_PADDING,
+        CARD_PADDING + ENTRY_HEIGHT,
+        width,
+        viewport_natural_height,
+    );
+    let content_height: f64 = row_heights
+        .iter()
+        .map(|height| ROW_MARGIN_TOP + height)
+        .sum();
+    let mut scroll = ScrollState::new(content_height, viewport_natural_height);
+    let clamped = state.scroll_offset.clamp(0.0, scroll.max_offset());
+    scroll.offset = clamped;
+    let scroll_natural = clamped / scale_y.max(f64::EPSILON);
+
     let mut layout_rows = Vec::with_capacity(rows.len());
     let mut cursor_y = 0.0;
     for (index, row) in rows.iter().enumerate() {
         let row_height = row_heights[index];
         cursor_y += ROW_MARGIN_TOP;
-        let rect = Rect::new(
-            rows_viewport.x,
-            rows_viewport.y + cursor_y - scroll.offset,
-            rows_viewport.width,
+        let natural_rect = Rect::new(
+            CARD_PADDING,
+            natural_viewport.y + cursor_y - scroll_natural,
+            width,
             row_height,
         );
         cursor_y += row_height;
         let image = row.mime == crate::store::EntryMime::Image;
-        let mut left = rect.x + ROW_PADDING_H;
-        let control_y = rect.y + (rect.height - CONTROL_SIZE) / 2.0;
-        let delete_rect = Rect::new(left, control_y, CONTROL_SIZE, CONTROL_SIZE);
-        left += CONTROL_SIZE + ROW_SPACING;
-        let preview_rect = if image {
+        let inner_top = natural_rect.y + ROW_PADDING_V;
+        let inner_height = (natural_rect.height - ROW_PADDING_V * 2.0).max(0.0);
+        let control_y = inner_top + (inner_height - CONTROL_SIZE) / 2.0;
+        let delete_natural = Rect::new(
+            natural_rect.x + ROW_PADDING_H,
+            control_y,
+            CONTROL_SIZE,
+            CONTROL_SIZE,
+        );
+        let mut left = delete_natural.right() + ROW_SPACING;
+        let preview_natural = if image {
             let preview = Rect::new(left, control_y, CONTROL_SIZE, CONTROL_SIZE);
             left += CONTROL_SIZE + ROW_SPACING;
             Some(preview)
         } else {
             None
         };
-        let pin_rect = if state.pinned.contains(&row.id) {
-            let pin = Rect::new(left, rect.y, PIN_BADGE_MIN_WIDTH, rect.height);
+        let pin_natural = if state.pinned.contains(&row.id) {
+            let pin = Rect::new(left, inner_top, PIN_BADGE_MIN_WIDTH, inner_height);
             left += PIN_BADGE_MIN_WIDTH + ROW_SPACING;
             Some(pin)
         } else {
             None
         };
-        let ts_width = approx_ts_width(&timestamp_labels[index]);
-        let timestamp_rect = Rect::new(
-            rect.right() - ROW_PADDING_H - ts_width,
-            rect.y,
-            ts_width,
-            rect.height,
+        let ts_width = measure_natural(
+            &state.style.font_family,
+            TIMESTAMP_FONT_SIZE,
+            &timestamp_labels[index],
         );
-        let right = timestamp_rect.x - ROW_SPACING;
-        let available = (right - left).max(0.0);
-        let (thumb_rect, snippet_rect) = if image {
-            let thumb_w = THUMB_MIN_WIDTH.min(available);
-            let thumb_h = THUMB_MIN_HEIGHT.min((rect.height - ROW_PADDING_V * 2.0).max(0.0));
+        let timestamp_natural = Rect::new(
+            natural_rect.right() - ROW_PADDING_H - ts_width,
+            inner_top,
+            ts_width,
+            inner_height,
+        );
+        let right = timestamp_natural.x - ROW_SPACING;
+        let (thumb_natural, snippet_natural) = if image {
+            let thumb_w = THUMB_MIN_WIDTH.min((right - left).max(0.0));
+            let thumb_h = THUMB_MIN_HEIGHT.min(inner_height);
             let thumb = Rect::new(
                 left,
-                rect.y + (rect.height - thumb_h) / 2.0,
+                inner_top + (inner_height - thumb_h) / 2.0,
                 thumb_w,
                 thumb_h,
             );
-            let snippet_left = left + thumb_w + 8.0;
+            let snippet_left = thumb.right() + 8.0;
             let snippet = Rect::new(
                 snippet_left,
-                rect.y,
+                inner_top,
                 (right - snippet_left).max(0.0),
-                rect.height,
+                inner_height,
             );
             (Some(thumb), snippet)
         } else {
-            (None, Rect::new(left, rect.y, available, rect.height))
+            (
+                None,
+                Rect::new(left, inner_top, (right - left).max(0.0), inner_height),
+            )
         };
-        let visible = rect.bottom() > rows_viewport.y && rect.y < rows_viewport.bottom();
+        let mapped = map(natural_rect);
+        let visible =
+            mapped.bottom() > map(natural_viewport).y && mapped.y < map(natural_viewport).bottom();
         layout_rows.push(PickerRowLayout {
             index,
-            rect,
-            delete_rect,
-            preview_rect,
-            pin_rect,
-            snippet_rect,
-            thumb_rect,
-            timestamp_rect,
+            rect: mapped,
+            delete_rect: map(delete_natural),
+            preview_rect: preview_natural.map(&map),
+            pin_rect: pin_natural.map(&map),
+            snippet_rect: map(snippet_natural),
+            thumb_rect: thumb_natural.map(&map),
+            timestamp_rect: map(timestamp_natural),
             visible,
         });
     }
     PickerLayout {
-        card,
-        entry_rect,
-        rows_viewport,
+        card: Rect::new(0.0, 0.0, width, target_height),
+        entry_rect: map(natural_entry),
+        rows_viewport: map(natural_viewport),
         rows: layout_rows,
         row_heights,
         content_height,
         scroll,
         timestamp_labels,
+        scale_x,
+        scale_y,
     }
+}
+
+fn measure_natural(family: &str, size: f64, text: &str) -> f64 {
+    let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
+        return text.chars().count() as f64 * size * MONO_ADVANCE_RATIO;
+    };
+    let canvas = Canvas::new(&cr);
+    let mut style = TextStyle::new(size, Paint::from_rgb8(255, 255, 255, 1.0));
+    style.family = family.to_string();
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_metrics(&layout).logical_width.ceil()
 }
 
 /// Hit result for one pointer position in picker-local coordinates.
@@ -751,23 +788,110 @@ fn contains(rect: Rect, x: f64, y: f64) -> bool {
     x >= rect.x && y >= rect.y && x < rect.right() && y < rect.bottom()
 }
 
+fn unscale(rect: Rect, sx: f64, sy: f64) -> Rect {
+    Rect::new(rect.x / sx, rect.y / sy, rect.width / sx, rect.height / sy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_layout(
+    canvas: &Canvas,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    family: &str,
+    width: Option<f64>,
+    ellipsize: bool,
+    x: f64,
+    y: f64,
+) -> LayoutMetrics {
+    let mut style = TextStyle::new(size, colour);
+    style.family = family.to_string();
+    if ellipsize || width.is_some() {
+        style.wrap_width = width;
+        style.ellipsize = ellipsize;
+    }
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    canvas.draw_layout(x, y, &layout);
+    metrics
+}
+
+fn measure_layout(
+    canvas: &Canvas,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    family: &str,
+    width: Option<f64>,
+    ellipsize: bool,
+) -> LayoutMetrics {
+    let mut style = TextStyle::new(size, colour);
+    style.family = family.to_string();
+    if ellipsize || width.is_some() {
+        style.wrap_width = width;
+        style.ellipsize = ellipsize;
+    }
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_metrics(&layout)
+}
+
 fn draw_centered_glyph(
     canvas: &Canvas,
-    cx: f64,
-    cy: f64,
+    rect: Rect,
     glyph: &str,
     style: &ClipboardStyle,
     size: f64,
     colour: Paint,
+    ink_shift: f64,
 ) {
-    let mut text_style = TextStyle::new(size, colour);
-    text_style.family = style.font_family.clone();
-    let layout = canvas.pango_layout(glyph, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    let dx = metrics.ink_center_offset_x().max(0.0);
-    let x = cx - metrics.logical_width / 2.0 - dx;
-    let y = cy - metrics.logical_height / 2.0;
-    canvas.draw_layout(x, y, &layout);
+    let metrics = measure_layout(canvas, glyph, size, colour, &style.font_family, None, false);
+    let effective_width = (rect.width - ink_shift * 2.0).max(0.0);
+    let x = rect.x + ((effective_width - metrics.logical_width.round()) / 2.0).floor();
+    let y = rect.y + ((rect.height - metrics.logical_height.round()) / 2.0).floor();
+    let _ = draw_text_layout(
+        canvas,
+        glyph,
+        size,
+        colour,
+        &style.font_family,
+        None,
+        false,
+        x,
+        y,
+    );
+}
+
+fn draw_label_at(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &ClipboardStyle,
+    size: f64,
+    colour: Paint,
+    ellipsize: bool,
+) {
+    let metrics = measure_layout(
+        canvas,
+        text,
+        size,
+        colour,
+        &style.font_family,
+        Some(rect.width),
+        ellipsize,
+    );
+    let x = rect.x;
+    let y = rect.y + ((rect.height - metrics.logical_height.round()) / 2.0).floor();
+    let _ = draw_text_layout(
+        canvas,
+        text,
+        size,
+        colour,
+        &style.font_family,
+        Some(rect.width),
+        ellipsize,
+        x,
+        y,
+    );
 }
 
 fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, radius: f64) {
@@ -787,7 +911,64 @@ fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, ra
     let y = rect.y + (rect.height - height) / 2.0;
     cr.translate(x, y);
     cr.scale(scale, scale);
-    let _ = cr.set_source_surface(surface, 0.0, 0.0);
+    let pattern = cairo::SurfacePattern::create(surface);
+    pattern.set_extend(cairo::Extend::Pad);
+    let _ = cr.set_source(&pattern);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
+fn gtk_rounded_rect_path(canvas: &Canvas, rect: Rect, radii: CornerRadii) {
+    const K: f64 = 0.552_284_749_830_793_6;
+    let cr = canvas.context();
+    let f = |v: f64| v;
+    let max = rect.width.min(rect.height) / 2.0;
+    let tl = f(radii.top_left.clamp(0.0, max));
+    let tr = f(radii.top_right.clamp(0.0, max));
+    let br = f(radii.bottom_right.clamp(0.0, max));
+    let bl = f(radii.bottom_left.clamp(0.0, max));
+    let x = f(rect.x);
+    let y = f(rect.y);
+    let w = f(rect.width);
+    let h = f(rect.height);
+    cr.new_path();
+    cr.move_to(x + tl, y);
+    cr.line_to(x + w - tr, y);
+    if tr > 0.0 {
+        let k = tr * K;
+        cr.curve_to(x + w - tr + k, y, x + w, y + tr - k, x + w, y + tr);
+    }
+    cr.line_to(x + w, y + h - br);
+    if br > 0.0 {
+        let k = br * K;
+        cr.curve_to(
+            x + w,
+            y + h - br + k,
+            x + w - br + k,
+            y + h,
+            x + w - br,
+            y + h,
+        );
+    }
+    cr.line_to(x + bl, y + h);
+    if bl > 0.0 {
+        let k = bl * K;
+        cr.curve_to(x + bl - k, y + h, x, y + h - bl + k, x, y + h - bl);
+    }
+    cr.line_to(x, y + tl);
+    if tl > 0.0 {
+        let k = tl * K;
+        cr.curve_to(x, y + tl - k, x + tl - k, y, x + tl, y);
+    }
+    cr.close_path();
+}
+
+fn fill_gtk_rounded_rect(canvas: &Canvas, rect: Rect, radii: CornerRadii, colour: Paint) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    gtk_rounded_rect_path(canvas, rect, radii);
+    cr.clip();
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.paint();
     let _ = cr.restore();
 }
@@ -795,65 +976,97 @@ fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, ra
 fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &PickerLayout) {
     let style = state.style;
     let rows = compute_rows(state.query, state.entries, state.pinned);
-    canvas.fill_rounded_rect(layout.card, CornerRadii::uniform(style.radius), style.card);
+    let sx = layout.scale_x;
+    let sy = layout.scale_y;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.scale(sx, sy);
 
-    // Search row.
-    canvas.fill_rounded_rect(
-        layout.entry_rect,
+    let card_natural = Rect::new(0.0, 0.0, layout.card.width / sx, layout.card.height / sy);
+    fill_gtk_rounded_rect(
+        canvas,
+        card_natural,
+        CornerRadii::uniform(style.radius),
+        style.card,
+    );
+
+    let entry_natural = unscale(layout.entry_rect, sx, sy);
+    fill_gtk_rounded_rect(
+        canvas,
+        entry_natural,
         CornerRadii::uniform(style.row_radius),
         style.hover_bg,
     );
-    let icon_x = layout.entry_rect.x + ENTRY_PADDING_H + ENTRY_ICON_SIZE / 2.0;
-    draw_centered_glyph(
+    let icon_box = Rect::new(
+        entry_natural.x + ROW_PADDING_H,
+        entry_natural.y + ROW_PADDING_V,
+        9.0,
+        22.0,
+    );
+    let icon_metrics = measure_layout(
         canvas,
-        icon_x,
-        layout.entry_rect.y + layout.entry_rect.height / 2.0 + 2.0,
         PIN_GLYPH,
-        style,
         ENTRY_ICON_SIZE,
         style.accent,
+        &style.font_family,
+        None,
+        false,
     );
-    let entry_x = layout.entry_rect.x + ENTRY_PADDING_H + ENTRY_ICON_SIZE + ENTRY_SPACING;
-    let entry_right = layout.entry_rect.right() - ENTRY_PADDING_H;
-    let entry_field = Rect::new(
-        entry_x.max(layout.entry_rect.x + ENTRY_PADDING_H),
-        layout.entry_rect.y,
-        (entry_right - entry_x).max(0.0),
-        layout.entry_rect.height,
+    let _ = draw_text_layout(
+        canvas,
+        PIN_GLYPH,
+        ENTRY_ICON_SIZE,
+        style.accent,
+        &style.font_family,
+        None,
+        false,
+        icon_box.x,
+        icon_box.y + ((icon_box.height - icon_metrics.logical_height.round()) / 2.0).floor(),
+    );
+    let field_x = icon_box.right() + ENTRY_SPACING;
+    let field = Rect::new(
+        field_x,
+        entry_natural.y + ROW_PADDING_V,
+        (entry_natural.right() - ROW_PADDING_H - field_x).max(0.0),
+        22.0,
     );
     if !state.query.is_empty() {
-        let text_style = style_text(
-            &tinshell_ui::UiStyle::builtin(),
+        let query_metrics = measure_layout(
+            canvas,
+            state.query,
             ENTRY_FONT_SIZE,
             style.ink,
-            TextStyleWeight::Normal,
+            &style.font_family,
+            Some(field.width),
+            false,
         );
-        draw_text(
+        let _ = draw_text_layout(
             canvas,
-            entry_field,
             state.query,
-            &text_style,
-            TextAlign::Left,
+            ENTRY_FONT_SIZE,
+            style.ink,
+            &style.font_family,
+            Some(field.width),
+            false,
+            field.x,
+            field.y + ((field.height - query_metrics.logical_height.round()) / 2.0).floor(),
         );
     }
     if state.search_focused {
-        let mut text_style = TextStyle::new(ENTRY_FONT_SIZE, style.ink);
-        text_style.family = style.font_family.clone();
-        let prefix_width = if state.query.is_empty() {
-            0.0
-        } else {
-            let mut probe = TextStyle::new(ENTRY_FONT_SIZE, style.ink);
-            probe.family = style.font_family.clone();
-            let shape = canvas.pango_layout(state.query, &probe);
-            let logical = canvas.layout_metrics(&shape);
-            let _ = logical;
-            measure_text(canvas, state.query, &text_style).logical_width
-        };
+        let metrics = measure_layout(
+            canvas,
+            state.query,
+            ENTRY_FONT_SIZE,
+            style.ink,
+            &style.font_family,
+            None,
+            false,
+        );
         let caret_h = ENTRY_FONT_SIZE + 4.0;
         canvas.fill_rect(
             Rect::new(
-                entry_field.x + prefix_width + 1.0,
-                entry_field.y + (entry_field.height - caret_h) / 2.0,
+                field.x + metrics.logical_width + 1.0,
+                field.y + (field.height - caret_h) / 2.0,
                 1.5,
                 caret_h,
             ),
@@ -861,17 +1074,17 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
         );
     }
 
+    let viewport_natural = unscale(layout.rows_viewport, sx, sy);
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
-        layout.rows_viewport.x,
-        layout.rows_viewport.y,
-        layout.rows_viewport.width,
-        layout.rows_viewport.height,
+        viewport_natural.x,
+        viewport_natural.y,
+        viewport_natural.width,
+        viewport_natural.height,
     );
     cr.clip();
 
-    let ui = tinshell_ui::UiStyle::builtin();
     for (index, row_layout) in layout.rows.iter().enumerate() {
         if !row_layout.visible {
             continue;
@@ -883,8 +1096,10 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
         } else {
             style.hover_bg
         };
-        canvas.fill_rounded_rect(
-            row_layout.rect,
+        let row_natural = unscale(row_layout.rect, sx, sy);
+        fill_gtk_rounded_rect(
+            canvas,
+            row_natural,
             CornerRadii::uniform(style.row_radius),
             background,
         );
@@ -897,27 +1112,41 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
                 style.muted
             }
         };
+        let delete_natural = unscale(row_layout.delete_rect, sx, sy);
         draw_centered_glyph(
             canvas,
-            row_layout.delete_rect.x + row_layout.delete_rect.width / 2.0,
-            row_layout.delete_rect.y + row_layout.delete_rect.height / 2.0,
+            delete_natural,
             DELETE_GLYPH,
             style,
             CONTROL_FONT_SIZE,
             control_colour(RowControl::Delete),
+            0.0,
         );
         if let Some(preview) = row_layout.preview_rect {
+            let preview_natural = unscale(preview, sx, sy);
+            let dx = measure_layout(
+                canvas,
+                PREVIEW_GLYPH,
+                CONTROL_FONT_SIZE,
+                style.muted,
+                &style.font_family,
+                None,
+                false,
+            )
+            .ink_center_offset_x()
+            .max(0.0);
             draw_centered_glyph(
                 canvas,
-                preview.x + preview.width / 2.0,
-                preview.y + preview.height / 2.0,
+                preview_natural,
                 PREVIEW_GLYPH,
                 style,
                 CONTROL_FONT_SIZE,
                 control_colour(RowControl::Preview),
+                dx,
             );
         }
         if let Some(pin) = row_layout.pin_rect {
+            let pin_natural = unscale(pin, sx, sy);
             let colour = if selected {
                 style.ink_emphasis
             } else {
@@ -925,12 +1154,12 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             };
             draw_centered_glyph(
                 canvas,
-                pin.x + PIN_BADGE_MIN_WIDTH / 2.0,
-                pin.y + pin.height / 2.0,
+                pin_natural,
                 PIN_GLYPH,
                 style,
                 PIN_FONT_SIZE,
                 colour,
+                0.0,
             );
         }
         let snippet_colour = if selected {
@@ -944,57 +1173,55 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
                 row.image_path.clone().unwrap_or_else(|| "image".into())
             }
         };
-        let snippet_style = style_text(
-            &ui,
-            style.body_size,
-            snippet_colour,
-            TextStyleWeight::Normal,
-        );
         if let Some(thumb_rect) = row_layout.thumb_rect
             && let Some(thumbs) = state.thumbs.as_deref_mut()
             && let Some(surface) = thumbs.texture(&row.id)
         {
-            draw_thumbnail(canvas, thumb_rect, surface, THUMB_RADIUS);
+            let thumb_natural = unscale(thumb_rect, sx, sy);
+            draw_thumbnail(canvas, thumb_natural, surface, THUMB_RADIUS);
         }
-        draw_text(
+        let snippet_natural = unscale(row_layout.snippet_rect, sx, sy);
+        draw_label_at(
             canvas,
-            row_layout.snippet_rect,
+            snippet_natural,
             &snippet_text,
-            &snippet_style,
-            TextAlign::Left,
+            style,
+            style.body_size,
+            snippet_colour,
+            row.mime == crate::store::EntryMime::Text,
         );
         let timestamp_colour = if selected {
             style.selected_timestamp
         } else {
             style.timestamp
         };
-        let timestamp_style = style_text(
-            &ui,
+        let timestamp_natural = unscale(row_layout.timestamp_rect, sx, sy);
+        draw_label_at(
+            canvas,
+            timestamp_natural,
+            &layout.timestamp_labels[index],
+            style,
             TIMESTAMP_FONT_SIZE,
             timestamp_colour,
-            TextStyleWeight::Normal,
-        );
-        draw_text(
-            canvas,
-            row_layout.timestamp_rect,
-            &layout.timestamp_labels[index],
-            &timestamp_style,
-            TextAlign::Right,
+            false,
         );
     }
     let _ = cr.restore();
 
-    if layout.content_height > layout.rows_viewport.height && layout.rows_viewport.height > 0.0 {
+    if layout.content_height > (layout.rows_viewport.height / sy)
+        && layout.rows_viewport.height > 0.0
+    {
         let track = Rect::new(
-            layout.card.right() - CARD_PADDING - 2.0,
-            layout.rows_viewport.y,
+            card_natural.right() - CARD_PADDING - 2.0,
+            viewport_natural.y,
             2.0,
-            layout.rows_viewport.height,
+            viewport_natural.height,
         );
         if let Some(thumb) = layout.scroll.thumb_rect(track) {
             canvas.fill_rounded_rect(thumb, CornerRadii::uniform(1.0), style.scrollbar);
         }
     }
+    let _ = cr.restore();
 }
 
 /// Render the picker frame as a PNG at `scale`.
@@ -1358,7 +1585,7 @@ mod tests {
         let mut state = render_state(&style, &entries, &pinned);
         let layout = compute_layout(&state);
         assert_eq!(layout.card.width, 640.0);
-        assert_eq!(layout.entry_rect.height, ENTRY_HEIGHT);
+        assert!((layout.entry_rect.height - ENTRY_HEIGHT * layout.scale_y).abs() < 1e-9);
         assert_eq!(layout.rows.len(), 3);
         assert_eq!(layout.rows[0].index, 0);
         // Pinned long row is first; image row is third.
@@ -1429,11 +1656,8 @@ mod tests {
         let layout = compute_layout(&state);
         assert!(layout.rows.is_empty());
         assert_eq!(layout.card.width, 640.0);
-        assert_eq!(
-            layout.card.height,
-            CARD_PADDING + ENTRY_HEIGHT + CARD_PADDING
-        );
-        assert_eq!(layout.rows_viewport.height, 0.0);
+        assert_eq!(layout.card.height, ENTRY_HEIGHT + 2.0);
+        assert!((layout.rows_viewport.height - 2.0 * layout.scale_y).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

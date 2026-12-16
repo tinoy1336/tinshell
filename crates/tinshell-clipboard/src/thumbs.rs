@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
 
-use cairo::{Context, Format, ImageSurface};
+use cairo::{Format, ImageSurface};
 
 use crate::store::{ClipboardEntry, ClipboardStore, ImageExt};
 
@@ -45,23 +45,47 @@ pub fn scale_surface(
         return Err(ThumbError::Decode("empty image surface".to_string()));
     }
     let longest = width.max(height);
-    let scale = (f64::from(max_px) / f64::from(longest)).min(1.0);
+    let scale = f64::from(max_px) / f64::from(longest);
     let target_w = ((f64::from(width) * scale).round() as i32).max(1);
     let target_h = ((f64::from(height) * scale).round() as i32).max(1);
+    let src_stride = source.stride() as usize;
+    let mut src_bytes = Vec::new();
+    let _ = source.with_data(|data| src_bytes.extend_from_slice(data));
     let surface = ImageSurface::create(Format::ARgb32, target_w, target_h)
         .map_err(|error| ThumbError::Decode(error.to_string()))?;
-    {
-        let cr = Context::new(&surface).map_err(|error| ThumbError::Decode(error.to_string()))?;
-        cr.scale(
-            f64::from(target_w) / f64::from(width),
-            f64::from(target_h) / f64::from(height),
-        );
-        cr.set_source_surface(source, 0.0, 0.0)
-            .map_err(|error| ThumbError::Decode(error.to_string()))?;
-        let _ = cr.paint();
+    let dst_stride = surface.stride() as usize;
+    let mut dst = vec![0u8; dst_stride * target_h as usize];
+    let sx_ratio = f64::from(width) / f64::from(target_w);
+    let sy_ratio = f64::from(height) / f64::from(target_h);
+    for ty in 0..target_h {
+        let sy = ((f64::from(ty) + 0.5) * sy_ratio - 0.5).clamp(0.0, f64::from(height - 1));
+        let y0 = sy.floor() as i32;
+        let y1 = (y0 + 1).min(height - 1);
+        let fy = sy - f64::from(y0);
+        for tx in 0..target_w {
+            let sx = ((f64::from(tx) + 0.5) * sx_ratio - 0.5).clamp(0.0, f64::from(width - 1));
+            let x0 = sx.floor() as i32;
+            let x1 = (x0 + 1).min(width - 1);
+            let fx = sx - f64::from(x0);
+            let mut channels = [0u8; 4];
+            for (channel, out) in channels.iter_mut().enumerate() {
+                let sample = |px: i32, py: i32| -> f64 {
+                    let offset = py as usize * src_stride + px as usize * 4 + channel;
+                    f64::from(src_bytes[offset])
+                };
+                let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
+                let bottom = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
+                *out = (top * (1.0 - fy) + bottom * fy) as u8;
+            }
+            let dst_offset = ty as usize * dst_stride + tx as usize * 4;
+            dst[dst_offset..dst_offset + 4].copy_from_slice(&channels);
+        }
     }
-    surface.flush();
-    Ok((surface, target_w, target_h))
+    let out =
+        ImageSurface::create_for_data(dst, Format::ARgb32, target_w, target_h, dst_stride as i32)
+            .map_err(|error| ThumbError::Decode(error.to_string()))?;
+    out.flush();
+    Ok((out, target_w, target_h))
 }
 
 /// Decode `source`, scale it to the thumbnail cap and write it as PNG to `out`.
@@ -168,7 +192,7 @@ impl ThumbnailStore {
 fn write_fixture_png(path: &Path, width: i32, height: i32, colour: tinshell_draw::Paint) {
     let surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
     {
-        let cr = Context::new(&surface).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
         let canvas = tinshell_draw::Canvas::new(&cr);
         canvas.fill_rect(
             tinshell_draw::Rect::new(0.0, 0.0, width as f64, height as f64),
@@ -223,18 +247,18 @@ mod tests {
         let mut thumbs = ThumbnailStore::new(store);
         assert!(thumbs.ensure_thumb("gif1", ImageExt::Gif));
         assert!(thumbs.has_thumb("gif1"));
-        assert_eq!(thumbs.texture("gif1").unwrap().width(), 1);
+        assert_eq!(thumbs.texture("gif1").unwrap().width(), 96);
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn small_image_keeps_natural_size() {
+    fn small_image_scales_up_to_the_thumbnail_box() {
         let dir = scratch("small");
         let src = dir.join("small.png");
         let out = dir.join("small-thumb.png");
         write_fixture_png(&src, 40, 20, Paint::from_rgb8(200, 100, 50, 1.0));
         let (w, h) = build_thumbnail(&src, &out).unwrap();
-        assert_eq!((w, h), (40, 20));
+        assert_eq!((w, h), (96, 48));
         let _ = fs::remove_dir_all(dir);
     }
 

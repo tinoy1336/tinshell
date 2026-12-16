@@ -139,7 +139,7 @@ impl ClipboardStyle {
                 .unwrap_or_else(|| Paint::from_rgb8(255, 255, 255, 0.10)),
             focus_bg: parse_css_colour(&focus_bg).unwrap_or(fallback_focus),
             pin_badge: Paint::from_rgb8(166, 166, 166, 0.6),
-            timestamp: Paint::from_rgb8(166, 166, 166, 0.45),
+            timestamp: Paint::from_rgb8(166, 166, 166, 1.0),
             selected_timestamp: Paint::from_rgb8(255, 255, 255, 0.7),
             scrollbar: Paint::from(theme.scrollbar_thumb),
             width_fraction: get_f64(config, "window.width", 0.5).clamp(0.05, 1.0),
