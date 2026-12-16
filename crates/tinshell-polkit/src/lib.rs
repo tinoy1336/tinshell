@@ -1,8 +1,15 @@
-//! Polkit authentication agent app scaffold.
+//! Polkit authentication agent.
 
 pub mod agent;
 pub mod app;
 pub mod commands;
+pub mod dbus;
+pub mod helper;
+pub mod log;
+pub mod prompt;
+pub mod protocol;
+pub mod service;
+pub mod session;
 
-pub use agent::AgentState;
+pub use agent::{AgentError, AgentState, AuthOutcome, AuthorityClient};
 pub use app::PolkitApp;
