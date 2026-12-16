@@ -1232,6 +1232,20 @@ impl DockRow {
             .collect()
     }
 
+    /// Earliest pending row timer, in milliseconds.
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        let fly_end = self.fly_to.map(|_| self.fly_start_ms + self.fly_dur_ms);
+        [
+            self.collapse_deadline_ms,
+            self.move_exit_deadline_ms,
+            fly_end,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| value.is_finite())
+        .min_by(|a, b| a.total_cmp(b))
+    }
+
     pub fn debug_snap_info(&self) -> String {
         let current = self.overflow_disc_centre_live();
         let mut lines = vec![format!("live=({:.0},{:.0})", current.0, current.1)];

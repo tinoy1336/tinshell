@@ -118,6 +118,10 @@ impl PanelAutoClose {
         self.timer_delay_ms
     }
 
+    pub fn deadline_ms(&self) -> Option<f64> {
+        self.deadline_ms
+    }
+
     pub fn fired(&self) -> u32 {
         self.fired
     }
@@ -281,6 +285,7 @@ pub struct SurfaceRouter {
     pub enter_open_target: Option<(String, f64, f64)>,
     pub enter_open_deadline_ms: Option<f64>,
     pub now_ms: f64,
+    pub focused: bool,
 }
 
 impl SurfaceRouter {
@@ -303,6 +308,7 @@ impl SurfaceRouter {
             enter_open_target: None,
             enter_open_deadline_ms: None,
             now_ms: 0.0,
+            focused: false,
         }
     }
 
@@ -778,6 +784,20 @@ impl SurfaceRouter {
             }
         }
         events
+    }
+
+    /// Record window focus and drop a pending enter-open when focus leaves.
+    pub fn route_focus(&mut self, focused: bool, now_ms: f64) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        self.focused = focused;
+        if !focused {
+            self.cancel_enter_open();
+        }
+        Vec::new()
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.enter_open_deadline_ms
     }
 
     pub fn route_state_debug(&self, row: &DockRow, config: &DockConfig) -> String {

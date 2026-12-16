@@ -1,9 +1,10 @@
 //! Dock app state and mount entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, OutputId, OutputInfo, Service, ServiceError,
+    WindowId, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::Rect;
@@ -11,10 +12,11 @@ use tinshell_window::LayerSurfaceSpec;
 
 use tinshell_applets::{Applet, Backend};
 
-use crate::clock::{ClockState, DialTime};
+use crate::clock::{ClockState, ClockTimeline, DialTime};
 use crate::commands;
 use crate::config::{self, DockConfig};
 use crate::fade::{FADE_MS, Fade};
+use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
 use crate::panels::{content_height, menu_panel_rect};
@@ -110,6 +112,15 @@ pub struct DockApp {
     pub screen_size: (f64, f64),
     pub fade: Fade,
     pub quit_requested: bool,
+    pub clock_timeline: ClockTimeline,
+    pub clock_deadline_ms: Option<u64>,
+    pub host_now_ms: u64,
+    pub windows: BTreeMap<WindowId, DockWindowRole>,
+    pub configured_windows: BTreeSet<WindowId>,
+    pub focused_window: Option<WindowId>,
+    pub outputs: BTreeMap<OutputId, OutputInfo>,
+    pub selected_output: Option<OutputId>,
+    pub output_origin: (i32, i32),
 }
 
 impl DockApp {
@@ -167,13 +178,26 @@ impl DockApp {
             screen_size,
             fade: Fade::fade_in(0.0, 0.0, FADE_MS),
             quit_requested: false,
+            clock_timeline: ClockTimeline::new(DialTime::fixed(0, 0, 0)),
+            clock_deadline_ms: Some(0),
+            host_now_ms: 0,
+            windows: BTreeMap::new(),
+            configured_windows: BTreeSet::new(),
+            focused_window: None,
+            outputs: BTreeMap::new(),
+            selected_output: None,
+            output_origin: (0, 0),
         })
     }
 
-    /// Wrap the dock state in the shared app service loop.
+    /// Wrap the dock state in the shared app service loop with its host hooks.
     pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
         let registry = self.register_commands();
-        Service::new(self, registry)
+        let mut service = Service::new(self, registry)?;
+        let outputs = service.runtime.outputs();
+        service.state.apply_outputs(&outputs);
+        service.set_hooks(Self::host_hooks());
+        Ok(service)
     }
 
     /// Layer-surface descriptors for the current dock generation.
@@ -266,7 +290,11 @@ impl DockApp {
 
     /// Stamp a new wall-clock reading into the dock clock.
     pub fn stamp_clock(&mut self, time: DialTime) {
-        self.clock = ClockState::resting(time);
+        self.clock_timeline.stamp(time);
+        let mut state = self.clock_timeline.sample();
+        state.panel_toggled = self.clock.panel_toggled;
+        state.cursor_in_overflow = self.clock.cursor_in_overflow;
+        self.clock = state;
     }
 
     /// Row offset of a named applet on the current placement, if present.

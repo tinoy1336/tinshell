@@ -304,6 +304,20 @@ impl ClockTimeline {
         self.reappear_at_ms.is_some()
     }
 
+    /// Earliest pending clock transition, in monotonic milliseconds.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let tween_end = self
+            .tween
+            .as_ref()
+            .map(|tween| tween.start_ms + tween.dur_ms);
+        [tween_end, self.reappear_at_ms, self.readout_until_ms]
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .min_by(|a, b| a.total_cmp(b))
+            .map(|value| value.max(0.0) as u64)
+    }
+
     /// Put a value readout on the dial text line for the hold span.
     pub fn show_readout(
         &mut self,

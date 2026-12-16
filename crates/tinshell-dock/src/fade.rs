@@ -62,6 +62,11 @@ impl Fade {
     pub fn target(&self) -> f64 {
         self.to
     }
+
+    /// Deadline for the next frame while the fade is still running.
+    pub fn deadline_ms(&self) -> Option<f64> {
+        (!self.done).then_some(self.start_ms + self.duration_ms)
+    }
 }
 
 #[cfg(test)]
