@@ -13,8 +13,10 @@ pub mod state;
 pub mod system;
 pub mod ui;
 
-pub use app::PromptdApp;
-pub use backend::{PromptBackend, UnavailableBackend};
+pub use app::{DialogCommandKind, PromptdApp};
+pub use backend::{
+    BackendStep, LivePromptBackend, PromptAnswer, PromptBackend, UnavailableBackend,
+};
 pub use config::{defaults, open, schema};
 pub use dialog::{
     ApproveCommand, ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormField,

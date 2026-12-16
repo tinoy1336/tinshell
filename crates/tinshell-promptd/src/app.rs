@@ -1,17 +1,42 @@
-//! Promptd app state and mount entry.
+//! Promptd app state, deferred command replies and host loop hooks.
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, CommandResponder, CommandResult, ConfigApp, Service,
+    ServiceError, ServiceHooks, WindowEvent, register_config_commands,
+};
 use tinshell_config::ConfigStore;
+use tinshell_ipc::{ErrorKind, Reply};
 
-use crate::backend::{PromptBackend, UnavailableBackend};
+use crate::backend::{BackendStep, LivePromptBackend, PromptAnswer, PromptBackend};
 use crate::commands;
 use crate::config;
+use crate::dialog::form_values_to_json;
+use crate::state::{DialogState, PromptFailure};
+
+/// Command family that owns one pending responder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogCommandKind {
+    Askpass,
+    Input,
+    Approve,
+    Confirm,
+    Choice,
+    Form,
+}
+
+/// Dialog command waiting for a late reply.
+pub struct PendingReply {
+    pub kind: DialogCommandKind,
+    pub responder: CommandResponder,
+}
 
 /// One promptd instance with its reused dialog frontend.
 pub struct PromptdApp {
     pub env: AppEnv,
     pub config: ConfigStore,
     pub backend: Box<dyn PromptBackend>,
+    pub now_ms: u64,
+    pub pending_reply: Option<PendingReply>,
 }
 
 impl PromptdApp {
@@ -22,15 +47,20 @@ impl PromptdApp {
                 args.join(" ")
             )));
         }
+        let home = env.paths.home.clone();
+        let backend = LivePromptBackend::new(home, std::env::temp_dir());
         Ok(Self {
             config: config::open(&env.paths),
             env,
-            backend: Box::new(UnavailableBackend),
+            backend: Box::new(backend),
+            now_ms: 0,
+            pending_reply: None,
         })
     }
 
     /// Replace the dialog frontend.
     pub fn set_backend(&mut self, backend: impl PromptBackend + 'static) {
+        self.pending_reply = None;
         self.backend = Box::new(backend);
     }
 
@@ -39,6 +69,116 @@ impl PromptdApp {
         commands::register(&mut registry);
         register_config_commands(&mut registry, true);
         registry
+    }
+
+    /// Attach deadline and tick callbacks to the shared service loop.
+    pub fn host_hooks() -> ServiceHooks<Self> {
+        ServiceHooks::new()
+            .with_deadline(|app: &Self| app.backend.next_deadline_ms())
+            .with_tick(|app, now_ms| app.tick(now_ms))
+    }
+
+    /// Wrap the app in the shared service loop.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        service.set_hooks(Self::host_hooks());
+        Ok(service)
+    }
+
+    /// Live dialog state when the attached backend owns a window.
+    pub fn dialog_state(&self) -> Option<&DialogState> {
+        self.backend.window_state()
+    }
+
+    pub fn dialog_state_mut(&mut self) -> Option<&mut DialogState> {
+        self.backend.window_state_mut()
+    }
+
+    /// Store a pending responder or answer immediately.
+    pub fn start_command(
+        &mut self,
+        kind: DialogCommandKind,
+        result: Result<BackendStep, PromptFailure>,
+        responder: CommandResponder,
+    ) -> CommandResult {
+        if self.pending_reply.is_some() {
+            return CommandResult::Reply(commands::failure_reply(PromptFailure::Busy));
+        }
+        match result {
+            Ok(BackendStep::Ready(answer)) => CommandResult::Reply(answer_reply(kind, answer)),
+            Ok(BackendStep::Pending) => {
+                self.pending_reply = Some(PendingReply { kind, responder });
+                CommandResult::Deferred
+            }
+            Err(failure) => CommandResult::Reply(commands::failure_reply(failure)),
+        }
+    }
+
+    fn finish_pending(&mut self, answer: Result<PromptAnswer, PromptFailure>) {
+        let Some(pending) = self.pending_reply.take() else {
+            return;
+        };
+        let reply = match answer {
+            Ok(answer) => answer_reply(pending.kind, answer),
+            Err(failure) => commands::failure_reply(failure),
+        };
+        let _ = pending.responder.respond_reply(reply);
+    }
+
+    /// Deliver any late backend answer to its waiting responder.
+    pub fn drain_backend(&mut self) {
+        while let Some(answer) = self.backend.take_answer() {
+            self.finish_pending(answer);
+        }
+    }
+
+    /// Advance dialog timers and reply when the dialog settles.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.backend.set_now_ms(now_ms);
+        if let Err(error) = self.backend.tick(now_ms) {
+            self.finish_pending(Err(error));
+        }
+        self.drain_backend();
+    }
+
+    /// Route one window event into the live dialog and drain any answer.
+    pub fn handle_window_event(&mut self, event: &WindowEvent, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        self.backend.set_now_ms(now_ms);
+        let changed = self.backend.handle_window_event(event, now_ms);
+        self.drain_backend();
+        changed
+    }
+
+    /// Cancel the open dialog and notify its waiting caller.
+    pub fn cancel_dialog(&mut self) {
+        self.backend.cancel();
+        self.drain_backend();
+    }
+}
+
+fn answer_reply(kind: DialogCommandKind, answer: PromptAnswer) -> Reply {
+    match (kind, answer) {
+        (DialogCommandKind::Askpass | DialogCommandKind::Input, PromptAnswer::Text(text)) => {
+            Reply::text(text)
+        }
+        (DialogCommandKind::Approve, PromptAnswer::Approved(result)) => {
+            match serde_json::to_value(&result) {
+                Ok(value) => Reply::json(value),
+                Err(error) => Reply::error(ErrorKind::Internal, error.to_string()),
+            }
+        }
+        (DialogCommandKind::Confirm, PromptAnswer::Confirmed) => Reply::text("ok"),
+        (DialogCommandKind::Choice, PromptAnswer::Choice(option)) => Reply::text(option),
+        (DialogCommandKind::Form, PromptAnswer::Form(values)) => {
+            Reply::json(form_values_to_json(&values))
+        }
+        _ => Reply::error(
+            ErrorKind::Internal,
+            "dialog returned an answer for a different command",
+        ),
     }
 }
 

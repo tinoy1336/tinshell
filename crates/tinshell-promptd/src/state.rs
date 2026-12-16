@@ -319,6 +319,18 @@ impl DialogState {
         self.pending_probe
     }
 
+    /// Earliest active dialog timer, in milliseconds.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        [
+            self.validation_deadline,
+            self.probe_deadline,
+            self.cache_watch_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -1272,6 +1284,23 @@ impl DialogController {
     pub fn cancel(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
         let step = self.state.cancel(now_ms);
         self.drive(step, now_ms)
+    }
+
+    pub fn pointer_move(&mut self, point: tinshell_draw::Point) {
+        self.state.pointer_move(point);
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.state.pointer_leave();
+    }
+
+    pub fn click(&mut self, point: tinshell_draw::Point, now_ms: u64) -> Result<(), PromptFailure> {
+        let step = self.state.click(point, now_ms);
+        self.drive(step, now_ms)
+    }
+
+    pub fn scroll(&mut self, point: tinshell_draw::Point, dy: f64) -> bool {
+        self.state.scroll(point, dy)
     }
 
     pub fn key(

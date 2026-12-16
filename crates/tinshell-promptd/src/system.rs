@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tinshell_services::pam::{self, PamCredentials, PamOutcome};
+use tinshell_services::pam::{self, PamCredentials, PamReport};
 
 /// Validation lock timeout in milliseconds.
 pub const VALIDATION_TIMEOUT_MS: u64 = 8000;
@@ -132,14 +132,14 @@ impl PasswordValidator for PamPasswordValidator {
             .name("promptd-pam".to_string())
             .spawn(move || {
                 let credentials = PamCredentials { username, password };
-                let outcome = pam::authenticate(&service, &credentials);
-                let _ = sender.send(outcome);
+                let report = pam::authenticate_detailed(&service, &credentials);
+                let _ = sender.send(report);
             });
         if spawned.is_err() {
             return ValidationResult::failure("PAM backend unavailable: worker spawn failed");
         }
         match receiver.recv_timeout(Duration::from_millis(VALIDATION_TIMEOUT_MS)) {
-            Ok(outcome) => outcome_to_result(outcome),
+            Ok(report) => report_to_result(report),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 ValidationResult::failure(VALIDATION_TIMEOUT_ERROR)
             }
@@ -161,27 +161,11 @@ fn current_username() -> Option<String> {
         })
 }
 
-fn outcome_to_result(outcome: PamOutcome) -> ValidationResult {
-    if outcome.is_success() {
+fn report_to_result(report: PamReport) -> ValidationResult {
+    if report.outcome.is_success() {
         return ValidationResult::success();
     }
-    let message = match outcome {
-        PamOutcome::AuthFailed => "Authentication failure",
-        PamOutcome::CredInsufficient => "Authentication information insufficient",
-        PamOutcome::AuthInfoUnavailable => {
-            "Authentication service cannot retrieve authentication info"
-        }
-        PamOutcome::UserUnknown => "User not known to the underlying authentication module",
-        PamOutcome::MaxTries => "Maximum tries exceeded",
-        PamOutcome::NewAuthTokenRequired => "New authentication token required",
-        PamOutcome::AccountExpired => "User account has expired",
-        PamOutcome::CredentialsExpired => "User credentials have expired",
-        PamOutcome::ConversationError => "Conversation error",
-        PamOutcome::SystemError => "System error",
-        PamOutcome::Other(code) => return ValidationResult::failure(format!("PAM error {code}")),
-        PamOutcome::Success => "Authentication failure",
-    };
-    ValidationResult::failure(message)
+    ValidationResult::failure(report.message)
 }
 
 static PASSWORD_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -234,6 +218,7 @@ pub fn write_password_file(dir: &Path, password: &str) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+    use tinshell_services::pam::PamOutcome;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -279,16 +264,27 @@ mod tests {
     }
 
     #[test]
-    fn pam_outcomes_map_to_error_text() {
-        assert!(outcome_to_result(PamOutcome::Success).ok);
-        assert_eq!(
-            outcome_to_result(PamOutcome::AuthFailed).error,
-            "Authentication failure"
+    fn pam_report_keeps_libpam_error_text() {
+        assert!(
+            report_to_result(PamReport {
+                outcome: PamOutcome::Success,
+                code: 0,
+                message: "Success".into(),
+            })
+            .ok
         );
-        assert!(!outcome_to_result(PamOutcome::SystemError).ok);
-        assert_eq!(
-            outcome_to_result(PamOutcome::Other(42)).error,
-            "PAM error 42"
-        );
+        let failed = report_to_result(PamReport {
+            outcome: PamOutcome::AuthFailed,
+            code: 7,
+            message: "Authentication failure".into(),
+        });
+        assert!(!failed.ok);
+        assert_eq!(failed.error, "Authentication failure");
+        let unknown = report_to_result(PamReport {
+            outcome: PamOutcome::Other(42),
+            code: 42,
+            message: "custom libpam text".into(),
+        });
+        assert_eq!(unknown.error, "custom libpam text");
     }
 }

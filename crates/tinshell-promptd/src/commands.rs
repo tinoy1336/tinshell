@@ -1,12 +1,12 @@
 //! Promptd command routes.
 
-use tinshell_app::CommandRegistry;
+use tinshell_app::{CommandRegistry, CommandResponder, CommandResult};
 use tinshell_ipc::{ErrorKind, Reply};
 
-use crate::app::PromptdApp;
+use crate::app::{DialogCommandKind, PromptdApp};
 use crate::dialog::{
-    InputMode, PromptRequest, decode_askpass_prompt, decode_json_token, form_values_to_json,
-    parse_approve, parse_choice, parse_confirm, parse_form, parse_input,
+    InputMode, PromptRequest, decode_askpass_prompt, decode_json_token, parse_approve,
+    parse_choice, parse_confirm, parse_form, parse_input,
 };
 use crate::state::PromptFailure;
 
@@ -28,16 +28,16 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
 
 pub fn register(registry: &mut CommandRegistry<PromptdApp>) {
     registry.register(&["ping"], tinshell_app::commands::ping);
-    registry.register(&["askpass"], askpass);
-    registry.register(&["approve"], approve);
-    registry.register(&["input"], input);
-    registry.register(&["confirm"], confirm);
-    registry.register(&["choice"], choice);
-    registry.register(&["form"], form);
+    registry.register_deferred(&["askpass"], askpass);
+    registry.register_deferred(&["approve"], approve);
+    registry.register_deferred(&["input"], input);
+    registry.register_deferred(&["confirm"], confirm);
+    registry.register_deferred(&["choice"], choice);
+    registry.register_deferred(&["form"], form);
     registry.register(&["close"], close);
 }
 
-fn failure_reply(failure: PromptFailure) -> Reply {
+pub(crate) fn failure_reply(failure: PromptFailure) -> Reply {
     match failure {
         PromptFailure::Busy => Reply::error(ErrorKind::Busy, failure.to_string()),
         PromptFailure::Cancelled => Reply::error(ErrorKind::Cancelled, "cancelled"),
@@ -56,10 +56,10 @@ fn payload_error(error: crate::dialog::PayloadError) -> Reply {
     }
 }
 
-fn askpass(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn askpass(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let prompt = match decode_askpass_prompt(args.first().map(String::as_str)) {
         Ok(prompt) => prompt,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let request = PromptRequest {
         mode: InputMode::Masked,
@@ -67,116 +67,104 @@ fn askpass(app: &mut PromptdApp, args: &[String]) -> Reply {
         body: Some(prompt),
         placeholder: None,
     };
-    match app.backend.ask(request) {
-        Ok(password) => Reply::text(password),
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.ask(request);
+    app.start_command(DialogCommandKind::Askpass, result, responder)
 }
 
-fn approve(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn approve(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let value = match decode_json_token(args.first().map(String::as_str), "approve") {
         Ok(value) => value,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let payload = match parse_approve(&value) {
         Ok(payload) => payload,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
-    match app.backend.approve(payload) {
-        Ok(result) => match serde_json::to_value(&result) {
-            Ok(value) => Reply::json(value),
-            Err(error) => Reply::error(ErrorKind::Internal, error.to_string()),
-        },
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.approve(payload);
+    app.start_command(DialogCommandKind::Approve, result, responder)
 }
 
-fn input(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn input(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let value = match decode_json_token(args.first().map(String::as_str), "input") {
         Ok(value) => value,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let payload = match parse_input(&value) {
         Ok(payload) => payload,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
-    match app.backend.ask(payload) {
-        Ok(text) => Reply::text(text),
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.ask(payload);
+    app.start_command(DialogCommandKind::Input, result, responder)
 }
 
-fn confirm(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn confirm(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let value = match decode_json_token(args.first().map(String::as_str), "confirm") {
         Ok(value) => value,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let payload = match parse_confirm(&value) {
         Ok(payload) => payload,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
-    match app.backend.confirm(payload) {
-        Ok(()) => Reply::text("ok"),
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.confirm(payload);
+    app.start_command(DialogCommandKind::Confirm, result, responder)
 }
 
-fn choice(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn choice(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let value = match decode_json_token(args.first().map(String::as_str), "choice") {
         Ok(value) => value,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let payload = match parse_choice(&value) {
         Ok(payload) => payload,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
-    match app.backend.choice(payload) {
-        Ok(option) => Reply::text(option),
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.choice(payload);
+    app.start_command(DialogCommandKind::Choice, result, responder)
 }
 
-fn form(app: &mut PromptdApp, args: &[String]) -> Reply {
+fn form(app: &mut PromptdApp, args: &[String], responder: CommandResponder) -> CommandResult {
     let value = match decode_json_token(args.first().map(String::as_str), "form") {
         Ok(value) => value,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
     let payload = match parse_form(&value) {
         Ok(payload) => payload,
-        Err(error) => return payload_error(error),
+        Err(error) => return CommandResult::Reply(payload_error(error)),
     };
-    match app.backend.form(payload) {
-        Ok(values) => Reply::json(form_values_to_json(&values)),
-        Err(PromptFailure::Cancelled) => Reply::error(ErrorKind::Cancelled, "cancelled"),
-        Err(error) => failure_reply(error),
-    }
+    let result = app.backend.form(payload);
+    app.start_command(DialogCommandKind::Form, result, responder)
 }
 
 fn close(app: &mut PromptdApp, _args: &[String]) -> Reply {
-    app.backend.cancel();
+    app.cancel_dialog();
     Reply::text("closed")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::PromptBackend;
+    use crate::backend::{
+        BackendStep, LivePromptBackend, PromptAnswer, PromptBackend, UnavailableBackend,
+    };
     use crate::base64;
     use crate::dialog::{
         ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload,
     };
+    use crate::state::DialogState;
+    use crate::system::{PasswordValidator, SudoProbe, ValidationResult};
     use serde_json::json;
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use tinshell_app::{AppEnv, AppIdentity, KeyModifiers, Service, WindowEvent, WindowId};
+    use tinshell_ipc::{Call, Reply};
     use tinshell_paths::{MapEnv, Paths};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+    static SOCKET_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Debug, Default)]
     struct Calls {
@@ -211,29 +199,39 @@ mod tests {
     }
 
     impl PromptBackend for FakeBackend {
-        fn ask(&mut self, request: PromptRequest) -> Result<String, PromptFailure> {
+        fn ask(&mut self, request: PromptRequest) -> Result<BackendStep, PromptFailure> {
             self.calls.borrow_mut().ask.push(request);
-            self.ask_result.clone()
+            self.ask_result
+                .clone()
+                .map(|text| BackendStep::Ready(PromptAnswer::Text(text)))
         }
 
-        fn approve(&mut self, payload: ApprovePayload) -> Result<ApproveResult, PromptFailure> {
+        fn approve(&mut self, payload: ApprovePayload) -> Result<BackendStep, PromptFailure> {
             self.calls.borrow_mut().approve.push(payload);
-            self.approve_result.clone()
+            self.approve_result
+                .clone()
+                .map(|result| BackendStep::Ready(PromptAnswer::Approved(result)))
         }
 
-        fn confirm(&mut self, payload: ConfirmPayload) -> Result<(), PromptFailure> {
+        fn confirm(&mut self, payload: ConfirmPayload) -> Result<BackendStep, PromptFailure> {
             self.calls.borrow_mut().confirm.push(payload);
-            self.confirm_result.clone()
+            self.confirm_result
+                .clone()
+                .map(|()| BackendStep::Ready(PromptAnswer::Confirmed))
         }
 
-        fn choice(&mut self, payload: ChoicePayload) -> Result<String, PromptFailure> {
+        fn choice(&mut self, payload: ChoicePayload) -> Result<BackendStep, PromptFailure> {
             self.calls.borrow_mut().choice.push(payload);
-            self.choice_result.clone()
+            self.choice_result
+                .clone()
+                .map(|option| BackendStep::Ready(PromptAnswer::Choice(option)))
         }
 
-        fn form(&mut self, payload: FormPayload) -> Result<Vec<(String, String)>, PromptFailure> {
+        fn form(&mut self, payload: FormPayload) -> Result<BackendStep, PromptFailure> {
             self.calls.borrow_mut().form.push(payload);
-            self.form_result.clone()
+            self.form_result
+                .clone()
+                .map(|values| BackendStep::Ready(PromptAnswer::Form(values)))
         }
 
         fn cancel(&mut self) {
@@ -241,8 +239,47 @@ mod tests {
         }
     }
 
-    fn app_with(backend: FakeBackend) -> (PromptdApp, Rc<RefCell<Calls>>) {
-        let calls = backend.calls.clone();
+    struct PendingBackend {
+        answer: Rc<RefCell<Option<Result<PromptAnswer, PromptFailure>>>>,
+    }
+
+    impl PromptBackend for PendingBackend {
+        fn ask(&mut self, _request: PromptRequest) -> Result<BackendStep, PromptFailure> {
+            Ok(BackendStep::Pending)
+        }
+        fn approve(&mut self, _payload: ApprovePayload) -> Result<BackendStep, PromptFailure> {
+            Ok(BackendStep::Pending)
+        }
+        fn confirm(&mut self, _payload: ConfirmPayload) -> Result<BackendStep, PromptFailure> {
+            Ok(BackendStep::Pending)
+        }
+        fn choice(&mut self, _payload: ChoicePayload) -> Result<BackendStep, PromptFailure> {
+            Ok(BackendStep::Pending)
+        }
+        fn form(&mut self, _payload: FormPayload) -> Result<BackendStep, PromptFailure> {
+            Ok(BackendStep::Pending)
+        }
+        fn cancel(&mut self) {}
+        fn take_answer(&mut self) -> Option<Result<PromptAnswer, PromptFailure>> {
+            self.answer.borrow_mut().take()
+        }
+    }
+
+    struct NoProbe;
+    impl SudoProbe for NoProbe {
+        fn cache_valid(&mut self) -> bool {
+            false
+        }
+    }
+
+    struct NoValidator;
+    impl PasswordValidator for NoValidator {
+        fn validate(&mut self, _password: &str) -> ValidationResult {
+            ValidationResult::failure("Authentication failure")
+        }
+    }
+
+    fn promptd_home() -> (std::path::PathBuf, AppEnv) {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
             "tinshell-promptd-commands-{}-{n}",
@@ -270,26 +307,42 @@ mod tests {
                 dir.join("crash.log").to_string_lossy(),
             );
         let paths = Paths::resolve(&env).unwrap();
-        let mut app = PromptdApp::mount(
-            tinshell_app::AppEnv {
-                identity: tinshell_app::AppIdentity::development("promptd", "promptd"),
-                paths,
-            },
-            &[],
-        )
-        .unwrap();
+        let app_env = AppEnv {
+            identity: AppIdentity::development("promptd", "promptd"),
+            paths,
+        };
+        (dir, app_env)
+    }
+
+    fn app_with(backend: FakeBackend) -> (Service<PromptdApp>, Rc<RefCell<Calls>>) {
+        let calls = backend.calls.clone();
+        let (_dir, env) = promptd_home();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
         app.set_backend(backend);
-        (app, calls)
+        (app.service().unwrap(), calls)
     }
 
-    fn app() -> PromptdApp {
-        app_with(FakeBackend::default()).0
+    fn socket_path() -> std::path::PathBuf {
+        let n = SOCKET_COUNTER.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!("v2-promptd-ipc-{}-{n}.sock", std::process::id()))
     }
 
-    fn invoke(app: &mut PromptdApp, argv: &[&str]) -> Reply {
-        let registry = app.register_commands();
-        let argv: Vec<String> = argv.iter().map(|part| (*part).to_string()).collect();
-        registry.invoke(app, &argv)
+    fn call(service: &mut Service<PromptdApp>, argv: &[&str]) -> Reply {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        service.runtime.attach_ipc(&path).unwrap();
+        let client_path = path.clone();
+        let args: Vec<String> = argv.iter().map(|part| (*part).to_string()).collect();
+        let handle = std::thread::spawn(move || {
+            tinshell_ipc::send_call(&client_path, 1, Call::Invoke { argv: args }).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        let response = handle.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        response.reply
     }
 
     fn b64(value: &str) -> String {
@@ -298,62 +351,47 @@ mod tests {
 
     #[test]
     fn registry_routes_and_closed_schema_reject_every_write() {
-        let mut app = app();
+        let (_dir, env) = promptd_home();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
         let registry = app.register_commands();
         for path in COMMAND_PATHS {
             assert!(registry.has_route("promptd", path), "missing {path:?}");
         }
+        drop(registry);
+        let mut service = app.service().unwrap();
         assert_eq!(
-            registry.invoke(&mut app, &["promptd".into(), "ping".into()]),
+            call(&mut service, &["promptd", "ping"]),
             Reply::text("pong")
         );
-        let reply = registry.invoke(
-            &mut app,
-            &[
-                "promptd".into(),
-                "config".into(),
-                "set".into(),
-                "anything".into(),
-                "1".into(),
-            ],
-        );
         assert!(matches!(
-            reply,
+            call(&mut service, &["promptd", "config", "set", "anything", "1"]),
             Reply::Error {
                 error: ErrorKind::InvalidValue,
                 ..
             }
         ));
         assert_eq!(
-            registry.invoke(
-                &mut app,
-                &[
-                    "promptd".into(),
-                    "config".into(),
-                    "get".into(),
-                    "anything".into()
-                ]
-            ),
+            call(&mut service, &["promptd", "config", "get", "anything"]),
             Reply::Error {
                 error: ErrorKind::UnknownPath,
                 message: "unknown path: anything".into()
             }
         );
         assert_eq!(
-            invoke(&mut app, &["promptd", "config", "all"]),
+            call(&mut service, &["promptd", "config", "all"]),
             Reply::json(json!({}))
         );
         assert_eq!(
-            invoke(&mut app, &["promptd", "config", "reload"]),
+            call(&mut service, &["promptd", "config", "reload"]),
             Reply::text("reloaded")
         );
     }
 
     #[test]
     fn askpass_defaults_prompt_and_returns_password() {
-        let (mut app, calls) = app_with(FakeBackend::default());
+        let (mut service, calls) = app_with(FakeBackend::default());
         assert_eq!(
-            invoke(&mut app, &["promptd", "askpass"]),
+            call(&mut service, &["promptd", "askpass"]),
             Reply::text("answer")
         );
         {
@@ -365,7 +403,7 @@ mod tests {
         }
         let prompt = b64("[sudo] password for fixture: ");
         assert_eq!(
-            invoke(&mut app, &["promptd", "askpass", &prompt]),
+            call(&mut service, &["promptd", "askpass", &prompt]),
             Reply::text("answer")
         );
         assert_eq!(
@@ -376,21 +414,21 @@ mod tests {
 
     #[test]
     fn input_confirm_choice_form_reject_bad_payloads_and_map_cancel() {
-        let (mut app, calls) = app_with(FakeBackend::default());
+        let (mut service, calls) = app_with(FakeBackend::default());
         assert_eq!(
-            invoke(&mut app, &["promptd", "input"]),
+            call(&mut service, &["promptd", "input"]),
             Reply::error(ErrorKind::Usage, "usage: input <payload-b64>")
         );
         assert_eq!(
-            invoke(&mut app, &["promptd", "input", "!!!"]),
+            call(&mut service, &["promptd", "input", "!!!"]),
             Reply::error(
                 ErrorKind::InvalidValue,
                 "bad payload: invalid base64 character"
             )
         );
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "input",
@@ -403,8 +441,8 @@ mod tests {
             )
         );
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "input",
@@ -415,8 +453,8 @@ mod tests {
         );
         assert_eq!(calls.borrow().ask[0].title, "Name");
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "input",
@@ -427,15 +465,15 @@ mod tests {
         );
 
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &["promptd", "confirm", &b64(r#"{"body":"no title"}"#)]
             ),
             Reply::error(ErrorKind::InvalidValue, "payload needs a title")
         );
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "confirm",
@@ -447,8 +485,8 @@ mod tests {
         assert_eq!(calls.borrow().confirm[0].ok_label.as_deref(), Some("Yes"));
 
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "choice",
@@ -461,8 +499,8 @@ mod tests {
             )
         );
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "choice",
@@ -474,8 +512,8 @@ mod tests {
         assert_eq!(calls.borrow().choice[0].options.len(), 2);
 
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &["promptd", "form", &b64(r#"{"title":"Form","fields":[]}"#)]
             ),
             Reply::error(
@@ -484,8 +522,8 @@ mod tests {
             )
         );
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "form",
@@ -498,15 +536,15 @@ mod tests {
 
     #[test]
     fn approve_decodes_payload_returns_envelope_and_validates_commands() {
-        let (mut app, calls) = app_with(FakeBackend {
+        let (mut service, calls) = app_with(FakeBackend {
             approve_result: Ok(ApproveResult::Approve {
                 password_file: Some("/tmp/fixture".into()),
             }),
             ..FakeBackend::default()
         });
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &["promptd", "approve", &b64(r#"{"commands":[]}"#)]
             ),
             Reply::error(
@@ -515,7 +553,7 @@ mod tests {
             )
         );
         let payload = r#"{"title":"Run?","commands":[{"command":"echo ok","justification":"why"}],"error":"Previous attempt failed","cacheValid":true}"#;
-        let reply = invoke(&mut app, &["promptd", "approve", &b64(payload)]);
+        let reply = call(&mut service, &["promptd", "approve", &b64(payload)]);
         assert_eq!(
             reply,
             Reply::json(json!({"decision": "approve", "passwordFile": "/tmp/fixture"}))
@@ -532,21 +570,21 @@ mod tests {
 
     #[test]
     fn backend_failures_map_to_error_kinds_and_close_cancels() {
-        let (mut app, _) = app_with(FakeBackend {
+        let (mut service, _) = app_with(FakeBackend {
             ask_result: Err(PromptFailure::Cancelled),
             ..FakeBackend::default()
         });
         assert_eq!(
-            invoke(&mut app, &["promptd", "askpass", &b64("Password:")]),
+            call(&mut service, &["promptd", "askpass", &b64("Password:")]),
             Reply::error(ErrorKind::Cancelled, "cancelled")
         );
-        let (mut app, _) = app_with(FakeBackend {
+        let (mut service, _) = app_with(FakeBackend {
             approve_result: Err(PromptFailure::Busy),
             ..FakeBackend::default()
         });
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &[
                     "promptd",
                     "approve",
@@ -555,72 +593,145 @@ mod tests {
             ),
             Reply::error(ErrorKind::Busy, "busy: another prompt is open")
         );
-        let (mut app, _) = app_with(FakeBackend {
+        let (mut service, _) = app_with(FakeBackend {
             confirm_result: Err(PromptFailure::Unavailable("not ready".into())),
             ..FakeBackend::default()
         });
         assert_eq!(
-            invoke(
-                &mut app,
+            call(
+                &mut service,
                 &["promptd", "confirm", &b64(r#"{"title":"Go?"}"#)]
             ),
             Reply::error(ErrorKind::Unavailable, "not ready")
         );
         assert_eq!(
-            invoke(&mut app, &["promptd", "close"]),
+            call(&mut service, &["promptd", "close"]),
             Reply::text("closed")
         );
-        let (mut app, calls) = app_with(FakeBackend::default());
+        let (mut service, calls) = app_with(FakeBackend::default());
         assert_eq!(
-            invoke(&mut app, &["promptd", "close"]),
+            call(&mut service, &["promptd", "close"]),
             Reply::text("closed")
         );
         assert_eq!(calls.borrow().cancel, 1);
     }
 
     #[test]
-    fn default_backend_reports_unavailable() {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-promptd-default-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let env = MapEnv::new()
-            .with("HOME", dir.join("home").to_string_lossy())
-            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
-            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
-            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
-            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
-            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-            .with("TINSHELL_DEV", "1")
-            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
-            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-            .with(
-                "TINSHELL_GREETER_DIR",
-                dir.join("greeter").to_string_lossy(),
-            )
-            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-            .with(
-                "TINSHELL_CRASH_LOG",
-                dir.join("crash.log").to_string_lossy(),
-            );
-        let paths = Paths::resolve(&env).unwrap();
-        let mut default_app = PromptdApp::mount(
-            tinshell_app::AppEnv {
-                identity: tinshell_app::AppIdentity::development("promptd", "promptd"),
-                paths,
-            },
-            &[],
-        )
-        .unwrap();
+    fn unavailable_backend_reports_unavailable() {
+        let (_dir, env) = promptd_home();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(UnavailableBackend);
+        let mut service = app.service().unwrap();
         assert!(matches!(
-            invoke(&mut default_app, &["promptd", "askpass"]),
+            call(&mut service, &["promptd", "askpass"]),
             Reply::Error {
                 error: ErrorKind::Unavailable,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn deferred_command_holds_responder_until_late_reply() {
+        let answer = Rc::new(RefCell::new(None));
+        let (_dir, env) = promptd_home();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(PendingBackend {
+            answer: Rc::clone(&answer),
+        });
+        let mut service = app.service().unwrap();
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        service.runtime.attach_ipc(&path).unwrap();
+        let client_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let response = tinshell_ipc::send_call(
+                &client_path,
+                5,
+                Call::Invoke {
+                    argv: vec!["promptd".into(), "askpass".into()],
+                },
+            )
+            .unwrap();
+            let _ = tx.send(response);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while service.state.pending_reply.is_none() && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(service.state.pending_reply.is_some());
+        assert!(rx.try_recv().is_err());
+        *answer.borrow_mut() = Some(Ok(PromptAnswer::Text("late answer".into())));
+        service.state.drain_backend();
+        let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(response.id, 5);
+        assert_eq!(response.reply, Reply::text("late answer"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn live_backend_window_events_answer_deferred_askpass() {
+        let (dir, env) = promptd_home();
+        let home = env.paths.home.clone();
+        let password_dir = dir.join("pw");
+        std::fs::create_dir_all(&password_dir).unwrap();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(LivePromptBackend::with_parts(
+            DialogState::with_home(home),
+            Box::new(NoProbe),
+            Box::new(NoValidator),
+            password_dir,
+        ));
+        let mut service = app.service().unwrap();
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        service.runtime.attach_ipc(&path).unwrap();
+        let client_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let response = tinshell_ipc::send_call(
+                &client_path,
+                9,
+                Call::Invoke {
+                    argv: vec!["promptd".into(), "askpass".into()],
+                },
+            )
+            .unwrap();
+            let _ = tx.send(response);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while service.state.pending_reply.is_none() && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(service.state.pending_reply.is_some());
+        let window = WindowId(1);
+        for (index, ch) in "secret".chars().enumerate() {
+            assert!(service.state.handle_window_event(
+                &WindowEvent::Key {
+                    window,
+                    keycode: 0,
+                    keysym: Some(ch as u32),
+                    utf8: Some(ch.to_string()),
+                    pressed: true,
+                    modifiers: KeyModifiers::default(),
+                },
+                10 + index as u64,
+            ));
+        }
+        service.state.handle_window_event(
+            &WindowEvent::Key {
+                window,
+                keycode: 0,
+                keysym: Some(0xff0d),
+                utf8: Some("\r".into()),
+                pressed: true,
+                modifiers: KeyModifiers::default(),
+            },
+            30,
+        );
+        let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(response.reply, Reply::text("secret"));
+        let _ = std::fs::remove_file(&path);
     }
 }
