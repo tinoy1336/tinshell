@@ -12,7 +12,7 @@ pub const SCROLLBAR_WIDTH: f64 = 2.0;
 /// Scrollbar corner radius in logical pixels.
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
-pub const CARET_WIDTH: f64 = 1.0;
+pub const CARET_WIDTH: f64 = 2.0;
 
 /// Text and interaction inputs for one rendered note frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,8 +100,56 @@ fn line_height_for(canvas: &Canvas, style: &NotesStyle) -> f64 {
         .max(style.font_size)
 }
 
+struct Paragraph {
+    layout: tinshell_ui::pango::Layout,
+    start_byte: usize,
+    end_byte: usize,
+    top: f64,
+    height: f64,
+}
+
+fn build_paragraphs(
+    canvas: &Canvas,
+    text: &str,
+    style: &NotesStyle,
+    wrap_width: f64,
+    line_height: f64,
+) -> (Vec<Paragraph>, f64) {
+    let mut paragraphs = Vec::new();
+    let mut start = 0usize;
+    let mut top = 0.0;
+    loop {
+        let end = text[start..]
+            .find('\n')
+            .map(|offset| start + offset)
+            .unwrap_or(text.len());
+        let layout = canvas.pango_layout_logical(&text[start..end], &text_style(style, wrap_width));
+        let height = canvas
+            .layout_metrics(&layout)
+            .logical_height
+            .max(line_height);
+        paragraphs.push(Paragraph {
+            layout,
+            start_byte: start,
+            end_byte: end,
+            top,
+            height,
+        });
+        top += height.ceil();
+        if end == text.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    let content_height = paragraphs
+        .last()
+        .map(|para| para.top + para.height)
+        .unwrap_or(line_height);
+    (paragraphs, content_height)
+}
+
 fn selection_rects(
-    layout: &tinshell_ui::pango::Layout,
+    paragraphs: &[Paragraph],
     text: &str,
     selection: Option<(usize, usize)>,
 ) -> Vec<Rect> {
@@ -111,54 +159,65 @@ fn selection_rects(
     if start_char >= end_char {
         return Vec::new();
     }
-    let start_byte = char_to_byte(text, start_char) as i32;
-    let end_byte = char_to_byte(text, end_char) as i32;
+    let start_byte = char_to_byte(text, start_char);
+    let end_byte = char_to_byte(text, end_char);
     let scale = f64::from(tinshell_ui::pango::SCALE);
-    let lines = layout.lines();
     let mut rects = Vec::new();
-    for line in &lines {
-        let line_start = line.start_index();
-        let line_length = line.length();
-        let line_end = line_start + line_length;
-        if line_end <= start_byte || line_start >= end_byte {
+    for paragraph in paragraphs {
+        let seg_start_byte = start_byte.max(paragraph.start_byte);
+        let seg_end_byte = end_byte.min(paragraph.end_byte);
+        if seg_end_byte <= seg_start_byte {
             continue;
         }
-        let seg_start = start_byte.max(line_start);
-        let seg_end = end_byte.min(line_end);
-        if seg_end <= seg_start {
-            continue;
-        }
-        let start_pos = layout.index_to_pos(seg_start);
-        let last_pos = layout.index_to_pos(seg_end - 1);
-        let x_start = f64::from(start_pos.x()) / scale;
-        let x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
-        let y = f64::from(start_pos.y()) / scale;
-        let height = f64::from(start_pos.height()) / scale;
-        let width = (x_end - x_start).max(0.0);
-        if width > 0.0 && height > 0.0 {
-            rects.push(Rect::new(x_start, y, width, height));
+        let seg_start = (seg_start_byte - paragraph.start_byte) as i32;
+        let seg_end = (seg_end_byte - paragraph.start_byte) as i32;
+        for line in paragraph.layout.lines().iter() {
+            let line_start = line.start_index();
+            let line_length = line.length();
+            let line_end = line_start + line_length;
+            if line_end <= seg_start || line_start >= seg_end {
+                continue;
+            }
+            let part_start = seg_start.max(line_start);
+            let part_end = seg_end.min(line_end);
+            if part_end <= part_start {
+                continue;
+            }
+            let start_pos = paragraph.layout.index_to_pos(part_start);
+            let last_pos = paragraph.layout.index_to_pos(part_end - 1);
+            let x_start = f64::from(start_pos.x()) / scale;
+            let x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
+            let y = paragraph.top + f64::from(start_pos.y()) / scale;
+            let height = f64::from(start_pos.height()) / scale;
+            let width = (x_end - x_start).max(0.0);
+            if width > 0.0 && height > 0.0 {
+                rects.push(Rect::new(x_start, y, width, height));
+            }
         }
     }
     rects
 }
 
-fn caret_rect(
-    layout: &tinshell_ui::pango::Layout,
-    text: &str,
-    cursor_char: usize,
-    line_height: f64,
-) -> Rect {
+fn caret_rect(paragraphs: &[Paragraph], text: &str, cursor_char: usize, line_height: f64) -> Rect {
     let scale = f64::from(tinshell_ui::pango::SCALE);
-    let byte = char_to_byte(text, cursor_char) as i32;
-    let pos = layout.index_to_pos(byte);
+    let byte = char_to_byte(text, cursor_char);
+    let paragraph = paragraphs
+        .iter()
+        .find(|para| byte <= para.end_byte)
+        .or_else(|| paragraphs.last())
+        .expect("at least one paragraph");
+    let local = byte
+        .saturating_sub(paragraph.start_byte)
+        .min(paragraph.end_byte - paragraph.start_byte);
+    let pos = paragraph.layout.index_to_pos(local as i32);
     let x = f64::from(pos.x()) / scale;
-    let y = f64::from(pos.y()) / scale;
+    let y = paragraph.top + f64::from(pos.y()) / scale;
     let height = f64::from(pos.height()) / scale;
     Rect::new(
-        x,
+        x - CARET_WIDTH / 2.0,
         y,
         CARET_WIDTH,
-        if height > 0.0 { height } else { line_height },
+        line_height.max(height),
     )
 }
 
@@ -168,23 +227,22 @@ fn metrics_with_canvas(
     input: &NoteRenderInput,
     wrap_width: f64,
 ) -> TextMetrics {
-    let line_height = line_height_for(canvas, style);
-    let text_style = text_style(style, wrap_width);
-    let layout = canvas.pango_layout(&input.text, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    let content_height = if input.text.is_empty() {
-        line_height
-    } else {
-        metrics.logical_height.max(line_height)
-    };
-    let selection = selection_rects(&layout, &input.text, input.selection);
+    let natural_line_height = line_height_for(canvas, style);
+    let caret_height = natural_line_height.ceil();
+    let (paragraphs, content_height) =
+        build_paragraphs(canvas, &input.text, style, wrap_width, natural_line_height);
+    let selection = selection_rects(&paragraphs, &input.text, input.selection);
     let caret = input
         .focused
-        .then(|| caret_rect(&layout, &input.text, input.cursor, line_height));
+        .then(|| caret_rect(&paragraphs, &input.text, input.cursor, caret_height));
+    let line_count: usize = paragraphs
+        .iter()
+        .map(|para| para.layout.lines().len().max(1))
+        .sum();
     TextMetrics {
         content_height,
-        line_height,
-        line_count: layout.lines().len().max(1),
+        line_height: natural_line_height,
+        line_count: line_count.max(1),
         caret,
         selection,
     }
@@ -291,17 +349,39 @@ fn draw_scrollbar(canvas: &Canvas, geometry: &NoteRenderGeometry, style: &NotesS
     } else {
         geometry.scrollbar_track.y
     };
+    let top = y.floor();
+    let bottom = (y + height).floor();
     let thumb = Rect::new(
         geometry.scrollbar_track.x,
-        y,
+        top,
         geometry.scrollbar_track.width,
-        height,
+        (bottom - top).max(1.0),
+    );
+    let wash = Rect::new(
+        thumb.x + thumb.width / 2.0 - 4.0,
+        thumb.y + thumb.height / 2.0 - 6.0,
+        8.0,
+        12.0,
     );
     canvas.fill_rounded_rect(
         thumb,
         CornerRadii::uniform(SCROLLBAR_RADIUS),
         style.scrollbar_thumb,
     );
+    canvas.fill_rect(wash, Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0));
+    let overlap = Rect::new(
+        thumb.x,
+        thumb.y.max(wash.y),
+        thumb.width,
+        (thumb.y + thumb.height).min(wash.y + wash.height) - thumb.y.max(wash.y),
+    );
+    let context = canvas.context();
+    let _ = context.save();
+    context.set_operator(cairo::Operator::Source);
+    context.set_source_rgba(74.0 / 255.0, 74.0 / 255.0, 75.0 / 255.0, 173.0 / 255.0);
+    context.rectangle(overlap.x, overlap.y, overlap.width, overlap.height.max(0.0));
+    let _ = context.fill();
+    let _ = context.restore();
 }
 
 /// Paint one note frame into `canvas` and return its geometry.
@@ -328,7 +408,7 @@ pub fn render_note(
     }
     let viewport = geometry.viewport;
     let scroll = geometry.scroll;
-    canvas.paint_group(geometry.pad_opacity, |group| {
+    let draw_content = |group: &Canvas| {
         let context = group.context();
         let _ = context.save();
         context.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
@@ -336,15 +416,32 @@ pub fn render_note(
         for rect in &geometry.selection {
             draw_selection(group, *rect, style.selection);
         }
-        let text_style = text_style(style, viewport.width);
-        let layout = group.pango_layout(&input.text, &text_style);
-        group.draw_layout(viewport.x, viewport.y - scroll, &layout);
+        let natural_line_height = line_height_for(group, style);
+        let (paragraphs, _) = build_paragraphs(
+            group,
+            &input.text,
+            style,
+            viewport.width,
+            natural_line_height,
+        );
+        for paragraph in &paragraphs {
+            group.draw_layout(
+                viewport.x,
+                viewport.y + paragraph.top - scroll,
+                &paragraph.layout,
+            );
+        }
         if let Some(caret) = geometry.caret {
             draw_caret(group, caret, style);
         }
         let _ = context.restore();
         draw_scrollbar(group, &geometry, style);
-    });
+    };
+    if geometry.pad_opacity >= 0.999 {
+        draw_content(canvas);
+    } else {
+        canvas.paint_group(geometry.pad_opacity, draw_content);
+    }
     geometry
 }
 
@@ -429,7 +526,7 @@ mod tests {
         assert_eq!(frost.colour, style.card);
         assert!(geometry.line_count >= 1);
         assert!(geometry.line_height > 0.0);
-        assert_eq!(geometry.caret.unwrap().x, 8.0);
+        assert_eq!(geometry.caret.unwrap().x, 7.0);
         assert_eq!(geometry.pad_opacity, 1.0);
     }
 
@@ -568,7 +665,7 @@ mod tests {
         let geometry = note_geometry(&style, &frame, 250.0, 250.0);
         assert_eq!(geometry.content_height, geometry.line_height);
         let caret = geometry.caret.unwrap();
-        assert_eq!(caret.x, 8.0);
+        assert_eq!(caret.x, 7.0);
         assert_eq!(caret.y, 8.0);
         assert!(caret.height > 0.0);
         assert_eq!(geometry.line_count, 1);
