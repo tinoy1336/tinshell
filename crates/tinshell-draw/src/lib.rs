@@ -587,7 +587,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw an outset shadow behind a rounded rectangle, matching Gtk's
-    /// Cairo renderer corner-mask blur.
+    /// Cairo renderer nine-part shadow with corner and side masks.
     pub fn fill_gsk_outset_shadow(&self, outline: Rect, radii: CornerRadii, shadow: &GskShadow) {
         const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
         if shadow.colour.a <= 0.0 {
@@ -608,6 +608,16 @@ impl<'a> Canvas<'a> {
             radii.bottom_right + shadow.spread,
             radii.bottom_left + shadow.spread,
         ];
+        let clip_box = Rect::new(
+            outline.x - ((clip_radius + shadow.spread - shadow.offset_x).max(0.0)).ceil(),
+            outline.y - ((clip_radius + shadow.spread - shadow.offset_y).max(0.0)).ceil(),
+            outline.width
+                + ((clip_radius + shadow.spread - shadow.offset_x).max(0.0)).ceil()
+                + ((clip_radius + shadow.spread + shadow.offset_x).max(0.0)).ceil(),
+            outline.height
+                + ((clip_radius + shadow.spread - shadow.offset_y).max(0.0)).ceil()
+                + ((clip_radius + shadow.spread + shadow.offset_y).max(0.0)).ceil(),
+        );
         if radius <= 1.0 {
             let box_radii = CornerRadii {
                 top_left: corner_radii[0],
@@ -619,7 +629,7 @@ impl<'a> Canvas<'a> {
             cr.set_fill_rule(cairo::FillRule::EvenOdd);
             cr.new_path();
             Canvas::new(cr).gsk_rounded_rect_path(outline, radii);
-            cr.rectangle(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+            cr.rectangle(clip_box.x, clip_box.y, clip_box.width, clip_box.height);
             cr.clip();
             cr.set_source_rgba(
                 shadow.colour.r,
@@ -633,106 +643,190 @@ impl<'a> Canvas<'a> {
             let _ = cr.restore();
             return;
         }
+        let _ = cr.save();
+        cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        cr.new_path();
+        Canvas::new(cr).gsk_rounded_rect_path(outline, radii);
+        cr.rectangle(clip_box.x, clip_box.y, clip_box.width, clip_box.height);
+        cr.clip();
+        let base_x = (box_rect.x - clip_radius).floor() as i32;
+        let base_y = (box_rect.y - clip_radius).floor() as i32;
+        let base_w = (box_rect.x + box_rect.width + clip_radius).ceil() as i32 - base_x;
+        let base_h = (box_rect.y + box_rect.height + clip_radius).ceil() as i32 - base_y;
+        let mut remaining = vec![IRect {
+            x: base_x,
+            y: base_y,
+            width: base_w,
+            height: base_h,
+        }];
         for (corner, &corner_radius) in corner_radii.iter().enumerate() {
             let left = corner == 0 || corner == 3;
-            let top = corner < 2;
+            let top = corner == 0 || corner == 1;
             let mut r = corner_radius;
             if r > 0.0 {
                 r = r.min(box_rect.width / 2.0).min(box_rect.height / 2.0);
             }
             let (x1, x2, x, sx) = if left {
                 (
-                    (box_rect.x - clip_radius).floor(),
-                    (box_rect.x + corner_radius + clip_radius).ceil(),
+                    (box_rect.x - clip_radius).floor() as i32,
+                    (box_rect.x + corner_radius + clip_radius).ceil() as i32,
                     (box_rect.x - clip_radius).floor(),
                     1.0,
                 )
             } else {
                 (
-                    (box_rect.x + box_rect.width - corner_radius - clip_radius).floor(),
-                    (box_rect.x + box_rect.width + clip_radius).ceil(),
+                    (box_rect.x + box_rect.width - corner_radius - clip_radius).floor() as i32,
+                    (box_rect.x + box_rect.width + clip_radius).ceil() as i32,
                     (box_rect.x + box_rect.width + clip_radius).ceil(),
                     -1.0,
                 )
             };
             let (y1, y2, y, sy) = if top {
                 (
-                    (box_rect.y - clip_radius).floor(),
-                    (box_rect.y + corner_radius + clip_radius).ceil(),
+                    (box_rect.y - clip_radius).floor() as i32,
+                    (box_rect.y + corner_radius + clip_radius).ceil() as i32,
                     (box_rect.y - clip_radius).floor(),
                     1.0,
                 )
             } else {
                 (
-                    (box_rect.y + box_rect.height - corner_radius - clip_radius).floor(),
-                    (box_rect.y + box_rect.height + clip_radius).ceil(),
+                    (box_rect.y + box_rect.height - corner_radius - clip_radius).floor() as i32,
+                    (box_rect.y + box_rect.height + clip_radius).ceil() as i32,
                     (box_rect.y + box_rect.height + clip_radius).ceil(),
                     -1.0,
                 )
             };
-            let drawn_w = (x2 - x1).max(0.0);
-            let drawn_h = (y2 - y1).max(0.0);
-            let mask_w = (drawn_w + clip_radius) as i32;
-            let mask_h = (drawn_h + clip_radius) as i32;
-            if mask_w <= 0 || mask_h <= 0 {
-                continue;
-            }
-            let Ok(mut mask) = ImageSurface::create(Format::A8, mask_w, mask_h) else {
-                continue;
+            let drawn = IRect {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: y2 - y1,
             };
-            {
-                let Ok(mask_cr) = Context::new(&mask) else {
-                    continue;
-                };
-                let bx = clip_radius;
-                let by = clip_radius;
-                let bw = 2.0 * drawn_w;
-                let bh = 2.0 * drawn_h;
-                let cx = bx + r;
-                let cy = by + r;
-                mask_cr.new_path();
-                if r > 0.0 {
-                    mask_cr.arc(cx, cy, r, PI, 1.5 * PI);
-                } else {
-                    mask_cr.line_to(bx, by);
-                }
-                mask_cr.line_to(bx + bw, by);
-                mask_cr.line_to(bx + bw, by + bh);
-                mask_cr.line_to(bx, by + bh);
-                mask_cr.close_path();
-                mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-                let _ = mask_cr.fill();
-            }
-            let int_radius = radius as i32;
-            if int_radius > 1 {
-                let stride = mask.stride() as usize;
-                let height_px = mask.height() as usize;
-                if let Ok(mut data) = mask.data() {
-                    box_blur(data.as_mut(), stride, height_px, int_radius);
-                }
-            }
-            let pattern = cairo::SurfacePattern::create(&mask);
-            let mut matrix = cairo::Matrix::identity();
-            matrix.scale(sx, sy);
-            matrix.translate(-x, -y);
-            pattern.set_matrix(matrix);
+            let max_other_width = if left {
+                corner_radii[1].max(corner_radii[2])
+            } else {
+                corner_radii[0].max(corner_radii[3])
+            };
+            let max_other_height = if top {
+                corner_radii[2].max(corner_radii[3])
+            } else {
+                corner_radii[0].max(corner_radii[1])
+            };
+            let overlap_x = if left {
+                let x3 = (box_rect.x + box_rect.width - max_other_width - clip_radius).floor();
+                f64::from(x2) > x3
+            } else {
+                let x3 = (box_rect.x + max_other_width + clip_radius).ceil();
+                x3 > f64::from(x1)
+            };
+            let overlap_y = if top {
+                let y3 = (box_rect.y + box_rect.height - max_other_height - clip_radius).floor();
+                f64::from(y2) > y3
+            } else {
+                let y3 = (box_rect.y + max_other_height + clip_radius).ceil();
+                y3 > f64::from(y1)
+            };
             let _ = cr.save();
-            cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            cr.new_path();
-            Canvas::new(cr).gsk_rounded_rect_path(outline, radii);
-            cr.rectangle(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
-            cr.clip();
-            cr.rectangle(x1, y1, drawn_w, drawn_h);
-            cr.clip();
-            cr.set_source_rgba(
-                shadow.colour.r,
-                shadow.colour.g,
-                shadow.colour.b,
-                shadow.colour.a,
-            );
-            let _ = cr.mask(&pattern);
+            clip_rects(cr, &remaining);
+            if overlap_x || overlap_y {
+                cr.rectangle(
+                    f64::from(x1),
+                    f64::from(y1),
+                    drawn.width as f64,
+                    drawn.height as f64,
+                );
+                cr.clip();
+                draw_gsk_shadow(
+                    cr,
+                    &box_rect,
+                    corner_radii,
+                    radius,
+                    shadow.colour,
+                    BlurFlags::both(),
+                );
+            } else {
+                draw_gsk_shadow_corner(
+                    cr,
+                    &box_rect,
+                    corner_radii,
+                    radius,
+                    clip_radius as i32,
+                    r,
+                    shadow.colour,
+                    &drawn,
+                    x,
+                    y,
+                    sx,
+                    sy,
+                );
+            }
             let _ = cr.restore();
+            remaining = subtract_rect(&remaining, drawn);
         }
+        for side in 0..4 {
+            let flags = match side {
+                0 => BlurFlags::repeat_y(),
+                2 => BlurFlags::repeat_y(),
+                1 => BlurFlags::repeat_x(),
+                _ => BlurFlags::repeat_x(),
+            };
+            let (x1, x2, y1, y2) = match side {
+                0 => (
+                    (box_rect.x - clip_radius).floor() as i32,
+                    (box_rect.x + box_rect.width + clip_radius).ceil() as i32,
+                    (box_rect.y - clip_radius).floor() as i32,
+                    (box_rect.y + clip_radius).ceil() as i32,
+                ),
+                1 => (
+                    (box_rect.x + box_rect.width - clip_radius).floor() as i32,
+                    (box_rect.x + box_rect.width + clip_radius).ceil() as i32,
+                    (box_rect.y - clip_radius).floor() as i32,
+                    (box_rect.y + box_rect.height + clip_radius).ceil() as i32,
+                ),
+                2 => (
+                    (box_rect.x - clip_radius).floor() as i32,
+                    (box_rect.x + box_rect.width + clip_radius).ceil() as i32,
+                    (box_rect.y + box_rect.height - clip_radius).floor() as i32,
+                    (box_rect.y + box_rect.height + clip_radius).ceil() as i32,
+                ),
+                _ => (
+                    (box_rect.x - clip_radius).floor() as i32,
+                    (box_rect.x + clip_radius).ceil() as i32,
+                    (box_rect.y - clip_radius).floor() as i32,
+                    (box_rect.y + box_rect.height + clip_radius).ceil() as i32,
+                ),
+            };
+            let drawn = IRect {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: y2 - y1,
+            };
+            let _ = cr.save();
+            clip_rects(cr, &remaining);
+            cr.rectangle(
+                f64::from(x1),
+                f64::from(y1),
+                drawn.width as f64,
+                drawn.height as f64,
+            );
+            cr.clip();
+            draw_gsk_shadow(cr, &box_rect, corner_radii, radius, shadow.colour, flags);
+            let _ = cr.restore();
+            remaining = subtract_rect(&remaining, drawn);
+        }
+        let _ = cr.save();
+        clip_rects(cr, &remaining);
+        draw_gsk_shadow(
+            cr,
+            &box_rect,
+            corner_radii,
+            radius,
+            shadow.colour,
+            BlurFlags::none(),
+        );
+        let _ = cr.restore();
+        let _ = cr.restore();
     }
 
     /// Stroke a rounded rectangle.
@@ -1080,8 +1174,323 @@ impl<'a> Canvas<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn subtract_rect(region: &[IRect], cut: IRect) -> Vec<IRect> {
+    let mut out = Vec::new();
+    let cx1 = cut.x;
+    let cy1 = cut.y;
+    let cx2 = cut.x + cut.width;
+    let cy2 = cut.y + cut.height;
+    for r in region {
+        let x1 = r.x;
+        let y1 = r.y;
+        let x2 = r.x + r.width;
+        let y2 = r.y + r.height;
+        if cx2 <= x1 || cx1 >= x2 || cy2 <= y1 || cy1 >= y2 {
+            out.push(*r);
+            continue;
+        }
+        if cy1 > y1 {
+            out.push(IRect {
+                x: x1,
+                y: y1,
+                width: x2 - x1,
+                height: cy1 - y1,
+            });
+        }
+        if cy2 < y2 {
+            out.push(IRect {
+                x: x1,
+                y: cy2,
+                width: x2 - x1,
+                height: y2 - cy2,
+            });
+        }
+        let my1 = y1.max(cy1);
+        let my2 = y2.min(cy2);
+        if my2 <= my1 {
+            continue;
+        }
+        if cx1 > x1 {
+            out.push(IRect {
+                x: x1,
+                y: my1,
+                width: cx1 - x1,
+                height: my2 - my1,
+            });
+        }
+        if cx2 < x2 {
+            out.push(IRect {
+                x: cx2,
+                y: my1,
+                width: x2 - cx2,
+                height: my2 - my1,
+            });
+        }
+    }
+    out.into_iter()
+        .filter(|rect| rect.width > 0 && rect.height > 0)
+        .collect()
+}
+
+fn clip_rects(cr: &Context, rects: &[IRect]) {
+    cr.new_path();
+    if rects.is_empty() {
+        cr.rectangle(0.0, 0.0, 0.0, 0.0);
+    } else {
+        for rect in rects {
+            cr.rectangle(
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            );
+        }
+    }
+    cr.clip();
+}
+
+#[derive(Clone, Copy)]
+struct BlurFlags {
+    x: bool,
+    y: bool,
+    repeat: bool,
+}
+
+impl BlurFlags {
+    fn none() -> Self {
+        Self {
+            x: false,
+            y: false,
+            repeat: false,
+        }
+    }
+
+    fn both() -> Self {
+        Self {
+            x: true,
+            y: true,
+            repeat: false,
+        }
+    }
+
+    fn repeat_x() -> Self {
+        Self {
+            x: true,
+            y: false,
+            repeat: true,
+        }
+    }
+
+    fn repeat_y() -> Self {
+        Self {
+            x: false,
+            y: true,
+            repeat: true,
+        }
+    }
+}
+
+fn blur_compute_pixels(radius: f64) -> f64 {
+    const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
+    (radius * GAUSSIAN_SCALE * 1.5 + 0.5).floor()
+}
+
+fn apply_current_scale(cr: &Context, x_scale: &mut f64, y_scale: &mut f64) {
+    let matrix = cr.matrix();
+    let (sx, sy) = if matrix.xx() != 0.0 || matrix.yx() != 0.0 {
+        let xs = (matrix.xx() * matrix.xx() + matrix.yx() * matrix.yx()).sqrt();
+        let ys = (matrix.xx() * matrix.yy() - matrix.yx() * matrix.xy()) / xs;
+        (xs, ys)
+    } else if matrix.xy() != 0.0 || matrix.yy() != 0.0 {
+        let ys = (matrix.xy() * matrix.xy() + matrix.yy() * matrix.yy()).sqrt();
+        let xs = (matrix.xx() * matrix.yy() - matrix.yx() * matrix.xy()) / ys;
+        (xs, ys)
+    } else {
+        return;
+    };
+    *x_scale *= sx.abs();
+    *y_scale *= sy.abs();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_gsk_shadow_corner(
+    cr: &Context,
+    box_rect: &Rect,
+    corner_radii: [f64; 4],
+    radius: f64,
+    _clip_radius: i32,
+    corner_radius: f64,
+    colour: Paint,
+    drawn: &IRect,
+    x: f64,
+    y: f64,
+    sx: f64,
+    sy: f64,
+) {
+    let clip_radius = blur_compute_pixels(radius);
+    cr.rectangle(
+        f64::from(drawn.x),
+        f64::from(drawn.y),
+        drawn.width as f64,
+        drawn.height as f64,
+    );
+    cr.clip();
+    let mask_w = drawn.width + clip_radius as i32;
+    let mask_h = drawn.height + clip_radius as i32;
+    if mask_w <= 0 || mask_h <= 0 {
+        return;
+    }
+    let Ok(mut mask) = ImageSurface::create(Format::A8, mask_w, mask_h) else {
+        return;
+    };
+    {
+        let Ok(mask_cr) = Context::new(&mask) else {
+            return;
+        };
+        let corner_box = Rect::new(
+            clip_radius,
+            clip_radius,
+            2.0 * drawn.width as f64,
+            2.0 * drawn.height as f64,
+        );
+        let radii = CornerRadii {
+            top_left: corner_radius,
+            top_right: 0.0,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        };
+        mask_cr.new_path();
+        Canvas::new(&mask_cr).gsk_rounded_rect_path(corner_box, radii);
+        mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = mask_cr.fill();
+    }
+    mask.flush();
+    let int_radius = radius as i32;
+    if int_radius > 1 {
+        let stride = mask.stride() as usize;
+        let height_px = mask.height() as usize;
+        if let Ok(mut data) = mask.data() {
+            box_blur(data.as_mut(), stride, height_px, int_radius);
+        }
+        mask.mark_dirty();
+    }
+    let pattern = cairo::SurfacePattern::create(&mask);
+    let mut matrix = cairo::Matrix::identity();
+    matrix.scale(sx, sy);
+    matrix.translate(-x, -y);
+    pattern.set_matrix(matrix);
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    let _ = cr.mask(&pattern);
+    let _ = (box_rect, corner_radii);
+}
+
+fn draw_gsk_shadow(
+    cr: &Context,
+    box_rect: &Rect,
+    corner_radii: [f64; 4],
+    radius: f64,
+    colour: Paint,
+    flags: BlurFlags,
+) {
+    let radii = CornerRadii {
+        top_left: corner_radii[0],
+        top_right: corner_radii[1],
+        bottom_right: corner_radii[2],
+        bottom_left: corner_radii[3],
+    };
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    if radius <= 1.0 || (!flags.x && !flags.y) {
+        cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        cr.new_path();
+        Canvas::new(cr).gsk_rounded_rect_path(*box_rect, radii);
+        let _ = cr.fill();
+        return;
+    }
+    let Ok((clip_x1, clip_y1, clip_x2, clip_y2)) = cr.clip_extents() else {
+        return;
+    };
+    let clip_radius = blur_compute_pixels(radius);
+    let (mut x_scale, mut y_scale) = cr.target().device_scale();
+    apply_current_scale(cr, &mut x_scale, &mut y_scale);
+    let mut clip_width =
+        x_scale * (clip_x2 - clip_x1 + if flags.x { 2.0 * clip_radius } else { 0.0 });
+    let mut clip_height =
+        y_scale * (clip_y2 - clip_y1 + if flags.y { 2.0 * clip_radius } else { 0.0 });
+    if flags.repeat {
+        if !flags.x {
+            clip_width = 1.0;
+        }
+        if !flags.y {
+            clip_height = 1.0;
+        }
+    }
+    let width = (clip_width as i32).max(1);
+    let height = (clip_height as i32).max(1);
+    let Ok(mut mask) = ImageSurface::create(Format::A8, width, height) else {
+        return;
+    };
+    mask.set_device_scale(x_scale, y_scale);
+    mask.set_device_offset(
+        x_scale * (if flags.x { clip_radius } else { 0.0 } - clip_x1),
+        y_scale * (if flags.y { clip_radius } else { 0.0 } - clip_y1),
+    );
+    {
+        let Ok(mask_cr) = Context::new(&mask) else {
+            return;
+        };
+        mask_cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        Canvas::new(&mask_cr).gsk_rounded_rect_path(*box_rect, radii);
+        mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = mask_cr.fill();
+    }
+    mask.flush();
+    let scaled_radius = ((x_scale + 0.0001) * radius).round() as i32;
+    if scaled_radius > 1 {
+        let stride = mask.stride() as usize;
+        let height_px = mask.height() as usize;
+        if let Ok(mut data) = mask.data() {
+            box_blur_flags(
+                data.as_mut(),
+                stride,
+                height_px,
+                scaled_radius,
+                flags.x,
+                flags.y,
+            );
+        }
+        mask.mark_dirty();
+    }
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    if flags.repeat {
+        let pattern = cairo::SurfacePattern::create(&mask);
+        pattern.set_extend(cairo::Extend::Repeat);
+        let _ = cr.mask(&pattern);
+    } else {
+        let _ = cr.mask_surface(&mask, 0.0, 0.0);
+    }
+}
+
 fn box_blur(buffer: &mut [u8], stride: usize, height: usize, radius: i32) {
-    if radius <= 1 || stride == 0 || height == 0 {
+    box_blur_flags(buffer, stride, height, radius, true, true);
+}
+
+fn box_blur_flags(
+    buffer: &mut [u8],
+    stride: usize,
+    height: usize,
+    radius: i32,
+    blur_x: bool,
+    blur_y: bool,
+) {
+    if radius <= 1 || stride == 0 || height == 0 || (!blur_x && !blur_y) {
         return;
     }
     const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
@@ -1091,10 +1500,14 @@ fn box_blur(buffer: &mut [u8], stride: usize, height: usize, radius: i32) {
     }
     let width = stride;
     let mut flipped = vec![0u8; width * height];
-    flip_buffer(&mut flipped, buffer, width, height);
-    blur_rows(&mut flipped, buffer, height, width, d);
-    flip_buffer(buffer, &flipped, height, width);
-    blur_rows(buffer, &mut flipped, width, height, d);
+    if blur_y {
+        flip_buffer(&mut flipped, buffer, width, height);
+        blur_rows(&mut flipped, buffer, height, width, d);
+        flip_buffer(buffer, &flipped, height, width);
+    }
+    if blur_x {
+        blur_rows(buffer, &mut flipped, width, height, d);
+    }
 }
 
 fn flip_buffer(dst: &mut [u8], src: &[u8], width: usize, height: usize) {

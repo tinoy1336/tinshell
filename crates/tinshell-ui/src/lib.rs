@@ -52,7 +52,7 @@ pub use text::{TextAlign, draw_text, draw_text_centered, measure_text};
 pub use text_buffer::TextBuffer;
 pub use text_input::TextInput;
 pub use tinshell_draw::{
-    Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, LayoutMetrics, LineCapStyle,
+    Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
     OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight, blend_screen,
     clamp01, overlap_ring_groups, ring_angles,
 };
