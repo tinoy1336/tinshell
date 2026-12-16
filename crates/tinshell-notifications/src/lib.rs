@@ -12,6 +12,7 @@ pub mod config;
 pub mod daemon;
 pub mod identity;
 pub mod notifd;
+pub mod parity;
 pub mod persistence;
 pub mod popups;
 pub mod state;
