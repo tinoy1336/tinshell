@@ -1,0 +1,1503 @@
+//! Dock row coordinator: visibility, offset slots, overflow reveal and move mode.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::config::DockConfig;
+use crate::layout::{
+    Axis, DockGeometry, POSITIONS, RowAlign, disc_origin, dock_geometry, overflow_caret_angles,
+    row_end_anchored, row_offsets, window_dims,
+};
+use crate::state::OverflowMode;
+
+/// Applets the overflow dial reads in auto and hide modes.
+pub const DIAL_APPLETS: [&str; 3] = ["battery", "volume", "brightness"];
+
+/// One displayed row entry including the dock-local overflow control.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowEntry {
+    pub name: String,
+    pub slot: f64,
+    pub hidden: bool,
+    pub suppressed: bool,
+    pub panel_open: bool,
+    pub panel_oh: f64,
+    pub region_oh: f64,
+    pub appear: f64,
+}
+
+/// Result requested by a row timer expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    None,
+    Collapse,
+    RebuildDock,
+    ExitMoveMode,
+}
+
+/// Per-monitor dock row state.
+pub struct DockRow {
+    config: DockConfig,
+    geometry: DockGeometry,
+    screen_w: f64,
+    screen_h: f64,
+    applets: Vec<String>,
+    entries: Vec<RowEntry>,
+    auto_hidden: BTreeMap<String, bool>,
+    deactivated: BTreeSet<String>,
+    panel_open: BTreeSet<String>,
+    cursor_inside: BTreeSet<String>,
+    pending_hide: BTreeSet<String>,
+    pending_visible: BTreeSet<String>,
+    mode: OverflowMode,
+    revealed: bool,
+    revealing: bool,
+    overflow_panel_open: bool,
+    collapse_deadline_ms: Option<f64>,
+    laid_out: bool,
+    move_mode: bool,
+    move_dragging: bool,
+    move_drag_from_touch: bool,
+    move_drag_last_x: f64,
+    move_drag_last_y: f64,
+    move_drag_base_x: f64,
+    move_drag_base_y: f64,
+    move_x: f64,
+    move_y: f64,
+    fly_from: Option<(f64, f64)>,
+    fly_to: Option<(f64, f64)>,
+    fly_start_ms: f64,
+    fly_dur_ms: f64,
+    move_snap_pos: Option<String>,
+    move_exit_deadline_ms: Option<f64>,
+    dock_visible: bool,
+    ghosted: bool,
+    caret_angles: (f64, f64),
+    overflow_rot: f64,
+    attention: BTreeMap<String, bool>,
+}
+
+impl DockRow {
+    pub fn new(
+        config: DockConfig,
+        position: &str,
+        mode: OverflowMode,
+        screen_w: f64,
+        screen_h: f64,
+    ) -> Self {
+        let applets: Vec<String> = config
+            .applets
+            .iter()
+            .filter(|name| tinshell_applets::from_key(name).is_some())
+            .cloned()
+            .collect();
+        Self::with_applets(config, applets, position, mode, screen_w, screen_h)
+    }
+
+    pub fn with_applets(
+        config: DockConfig,
+        applets: Vec<String>,
+        position: &str,
+        mode: OverflowMode,
+        screen_w: f64,
+        screen_h: f64,
+    ) -> Self {
+        let geometry = dock_geometry(position, &config.layout);
+        let caret_angles = overflow_caret_angles(&geometry);
+        let icon_size = config.layout.icon_size;
+        let mut entries: Vec<RowEntry> = applets
+            .iter()
+            .map(|name| RowEntry {
+                name: name.clone(),
+                slot: 0.0,
+                hidden: false,
+                suppressed: false,
+                panel_open: false,
+                panel_oh: icon_size,
+                region_oh: icon_size,
+                appear: 1.0,
+            })
+            .collect();
+        entries.push(RowEntry {
+            name: "overflow".to_string(),
+            slot: 0.0,
+            hidden: false,
+            suppressed: false,
+            panel_open: false,
+            panel_oh: icon_size,
+            region_oh: icon_size,
+            appear: 1.0,
+        });
+        Self {
+            config,
+            geometry,
+            screen_w,
+            screen_h,
+            applets,
+            entries,
+            auto_hidden: BTreeMap::new(),
+            deactivated: BTreeSet::new(),
+            panel_open: BTreeSet::new(),
+            cursor_inside: BTreeSet::new(),
+            pending_hide: BTreeSet::new(),
+            pending_visible: BTreeSet::new(),
+            mode,
+            revealed: false,
+            revealing: false,
+            overflow_panel_open: false,
+            collapse_deadline_ms: None,
+            laid_out: false,
+            move_mode: false,
+            move_dragging: false,
+            move_drag_from_touch: false,
+            move_drag_last_x: 0.0,
+            move_drag_last_y: 0.0,
+            move_drag_base_x: 0.0,
+            move_drag_base_y: 0.0,
+            move_x: 0.0,
+            move_y: 0.0,
+            fly_from: None,
+            fly_to: None,
+            fly_start_ms: 0.0,
+            fly_dur_ms: 0.0,
+            move_snap_pos: None,
+            move_exit_deadline_ms: None,
+            dock_visible: true,
+            ghosted: false,
+            caret_angles,
+            overflow_rot: caret_angles.0,
+            attention: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &DockConfig {
+        &self.config
+    }
+
+    pub fn geometry(&self) -> &DockGeometry {
+        &self.geometry
+    }
+
+    pub fn screen_size(&self) -> (f64, f64) {
+        (self.screen_w, self.screen_h)
+    }
+
+    pub fn applets(&self) -> &[String] {
+        &self.applets
+    }
+
+    pub fn entries(&self) -> &[RowEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&RowEntry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    pub fn entry_mut(&mut self, name: &str) -> Option<&mut RowEntry> {
+        self.entries.iter_mut().find(|entry| entry.name == name)
+    }
+
+    pub fn mode(&self) -> OverflowMode {
+        self.mode
+    }
+
+    pub fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+
+    pub fn is_revealing(&self) -> bool {
+        self.revealing
+    }
+
+    pub fn is_overflow_panel_open(&self) -> bool {
+        self.overflow_panel_open
+    }
+
+    pub fn is_move_mode(&self) -> bool {
+        self.move_mode
+    }
+
+    pub fn is_moving_drag(&self) -> bool {
+        self.move_dragging
+    }
+
+    pub fn is_dock_visible(&self) -> bool {
+        self.dock_visible
+    }
+
+    pub fn is_ghosted(&self) -> bool {
+        self.ghosted
+    }
+
+    pub fn overflow_caret_rot(&self) -> f64 {
+        self.overflow_rot
+    }
+
+    pub fn caret_angles(&self) -> (f64, f64) {
+        self.caret_angles
+    }
+
+    pub fn panel_open_set(&self) -> &BTreeSet<String> {
+        &self.panel_open
+    }
+
+    pub fn cursor_inside(&self) -> &BTreeSet<String> {
+        &self.cursor_inside
+    }
+
+    pub fn deactivated(&self) -> &BTreeSet<String> {
+        &self.deactivated
+    }
+
+    pub fn attention(&self, name: &str) -> f64 {
+        if self.attention.get(name).copied().unwrap_or(false) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Replace the live config and recompute the placed row when layout changed.
+    pub fn sync_config(&mut self, config: DockConfig) {
+        let layout_changed = config.layout != self.config.layout;
+        self.config = config;
+        if layout_changed {
+            let position = self.geometry.position.clone();
+            self.geometry = dock_geometry(&position, &self.config.layout);
+            self.caret_angles = overflow_caret_angles(&self.geometry);
+            if self.laid_out {
+                self.initial_layout();
+            }
+        }
+    }
+
+    pub fn set_screen_size(&mut self, screen_w: f64, screen_h: f64) {
+        self.screen_w = screen_w;
+        self.screen_h = screen_h;
+        if self.laid_out && !self.move_mode {
+            self.apply_offsets(self.revealed);
+        }
+    }
+
+    /// Visibility policy for one applet.
+    pub fn effective_hidden(&self, name: &str) -> bool {
+        if self.deactivated.contains(name) {
+            return true;
+        }
+        match self.mode {
+            OverflowMode::Show => false,
+            OverflowMode::Hide => true,
+            OverflowMode::Auto => {
+                DIAL_APPLETS.contains(&name) || self.auto_hidden.get(name).copied().unwrap_or(false)
+            }
+        }
+    }
+
+    pub fn hidden_names(&self) -> Vec<String> {
+        self.applets
+            .iter()
+            .filter(|name| self.effective_hidden(name))
+            .cloned()
+            .collect()
+    }
+
+    pub fn visible_names(&self) -> Vec<String> {
+        self.applets
+            .iter()
+            .filter(|name| !self.effective_hidden(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Map every row key to its row-axis offset for one placement.
+    pub fn compute_offsets_for(
+        &self,
+        geometry: &DockGeometry,
+        revealed: bool,
+    ) -> BTreeMap<String, f64> {
+        let mut offsets = BTreeMap::new();
+        let size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        let hidden = self.hidden_names();
+        let visible = self.visible_names();
+        if geometry.row_align == RowAlign::End {
+            let total = visible.len() + 1;
+            let offs = row_offsets(
+                geometry,
+                total,
+                self.screen_w,
+                self.screen_h,
+                &self.config.layout,
+            );
+            let overflow = offs.first().copied().unwrap_or(0.0);
+            offsets.insert("overflow".to_string(), overflow);
+            for (index, name) in visible.iter().enumerate() {
+                offsets.insert(name.clone(), offs[1 + index]);
+            }
+            if revealed {
+                let mut next = overflow - (size + spacing);
+                for name in hidden
+                    .iter()
+                    .filter(|name| !self.deactivated.contains(*name))
+                {
+                    offsets.insert(name.clone(), next);
+                    next -= size + spacing;
+                }
+                for name in hidden
+                    .iter()
+                    .filter(|name| self.deactivated.contains(*name))
+                {
+                    offsets.insert(name.clone(), overflow);
+                }
+            } else {
+                for name in &hidden {
+                    offsets.insert(name.clone(), overflow);
+                }
+            }
+            return offsets;
+        }
+        let vis_count = visible.len() + 1;
+        let vis_offs = row_offsets(
+            geometry,
+            vis_count,
+            self.screen_w,
+            self.screen_h,
+            &self.config.layout,
+        );
+        for (index, name) in visible.iter().enumerate() {
+            offsets.insert(name.clone(), vis_offs[index]);
+        }
+        let overflow = vis_offs[vis_count - 1];
+        offsets.insert("overflow".to_string(), overflow);
+        if revealed {
+            let mut next = overflow + (size + spacing);
+            for name in hidden
+                .iter()
+                .filter(|name| !self.deactivated.contains(*name))
+            {
+                offsets.insert(name.clone(), next);
+                next += size + spacing;
+            }
+            for name in hidden
+                .iter()
+                .filter(|name| self.deactivated.contains(*name))
+            {
+                offsets.insert(name.clone(), overflow);
+            }
+        } else {
+            for name in &hidden {
+                offsets.insert(name.clone(), overflow);
+            }
+        }
+        offsets
+    }
+
+    pub fn compute_offsets(&self) -> BTreeMap<String, f64> {
+        self.compute_offsets_for(&self.geometry, self.revealed)
+    }
+
+    fn apply_offsets(&mut self, revealed: bool) {
+        let offsets = self.compute_offsets_for(&self.geometry, revealed);
+        for entry in &mut self.entries {
+            if let Some(slot) = offsets.get(&entry.name) {
+                entry.slot = *slot;
+            }
+        }
+    }
+
+    /// Compute initial slots and park hidden applets.
+    pub fn initial_layout(&mut self) {
+        self.laid_out = true;
+        self.apply_offsets(self.revealed);
+        let hidden = self.hidden_names();
+        for entry in &mut self.entries {
+            if entry.name == "overflow" {
+                entry.hidden = false;
+                entry.appear = 1.0;
+            } else if hidden.contains(&entry.name) {
+                entry.hidden = true;
+                entry.suppressed = false;
+                entry.appear = 0.0;
+            } else {
+                entry.hidden = false;
+                entry.appear = 1.0;
+            }
+        }
+        self.overflow_rot = self.caret_angles.0;
+    }
+
+    /// Directly set a slot (used by animation frames and tests).
+    pub fn set_slot(&mut self, name: &str, slot: f64) {
+        if let Some(entry) = self.entry_mut(name) {
+            entry.slot = slot;
+        }
+    }
+
+    pub fn set_applet_hidden(&mut self, name: &str, hidden: bool) {
+        if !self.applets.iter().any(|candidate| candidate == name) {
+            return;
+        }
+        let previous = self.auto_hidden.get(name).copied().unwrap_or(false);
+        if previous == hidden {
+            return;
+        }
+        let prev_effective = self.effective_hidden(name);
+        self.auto_hidden.insert(name.to_string(), hidden);
+        let new_effective = self.effective_hidden(name);
+        if prev_effective == new_effective || !self.laid_out {
+            return;
+        }
+        self.apply_visibility_change(name, new_effective);
+    }
+
+    pub fn set_applet_deactivated(&mut self, name: &str, deactivated: bool) {
+        if !self.applets.iter().any(|candidate| candidate == name) {
+            return;
+        }
+        let previous = self.deactivated.contains(name);
+        if previous == deactivated {
+            return;
+        }
+        let prev_effective = self.effective_hidden(name);
+        if deactivated {
+            self.deactivated.insert(name.to_string());
+        } else {
+            self.deactivated.remove(name);
+        }
+        let new_effective = self.effective_hidden(name);
+        if !self.laid_out {
+            return;
+        }
+        if prev_effective == new_effective {
+            if new_effective
+                && !self.move_mode
+                && self.entry(name).is_some_and(|entry| !entry.hidden)
+            {
+                if self.panel_open.contains(name) {
+                    self.pending_hide.insert(name.to_string());
+                    return;
+                }
+                self.do_hide(name);
+            }
+            return;
+        }
+        self.apply_visibility_change(name, new_effective);
+    }
+
+    fn apply_visibility_change(&mut self, name: &str, now_hidden: bool) {
+        if self.move_mode {
+            return;
+        }
+        if now_hidden {
+            if self.panel_open.contains(name) {
+                self.pending_hide.insert(name.to_string());
+                return;
+            }
+            self.do_hide(name);
+        } else {
+            if self.revealed {
+                self.pending_visible.insert(name.to_string());
+                return;
+            }
+            self.do_unhide(name);
+        }
+    }
+
+    fn do_hide(&mut self, name: &str) {
+        let revealed = self.revealed;
+        self.apply_offsets(revealed);
+        if self.revealed {
+            if self.deactivated.contains(name) {
+                self.park_in_place(name);
+            }
+            return;
+        }
+        if let Some(entry) = self.entry_mut(name) {
+            entry.suppressed = true;
+            entry.appear = 0.0;
+            entry.hidden = true;
+        }
+    }
+
+    fn do_unhide(&mut self, name: &str) {
+        let revealed = self.revealed;
+        self.apply_offsets(revealed);
+        if self.revealed || !self.dock_visible {
+            return;
+        }
+        if let Some(entry) = self.entry_mut(name) {
+            entry.hidden = false;
+            entry.suppressed = false;
+            entry.appear = 1.0;
+        }
+    }
+
+    fn park_in_place(&mut self, name: &str) {
+        self.apply_offsets(false);
+        if let Some(entry) = self.entry_mut(name)
+            && !entry.hidden
+        {
+            entry.suppressed = true;
+            entry.appear = 0.0;
+            entry.hidden = true;
+        }
+    }
+
+    fn apply_pending_visible(&mut self) {
+        if self.move_mode || self.pending_visible.is_empty() {
+            return;
+        }
+        let names: Vec<String> = self.pending_visible.iter().cloned().collect();
+        self.pending_visible.clear();
+        for name in names {
+            if !self.effective_hidden(&name) {
+                self.do_unhide(&name);
+            }
+        }
+    }
+
+    pub fn set_panel_open(&mut self, name: &str, open: bool) {
+        if open {
+            self.panel_open.insert(name.to_string());
+            let min = self.config.layout.icon_size;
+            if let Some(entry) = self.entry_mut(name) {
+                entry.panel_open = true;
+                if entry.panel_oh < min {
+                    entry.panel_oh = min;
+                }
+            }
+        } else {
+            self.panel_open.remove(name);
+            if let Some(entry) = self.entry_mut(name) {
+                entry.panel_open = false;
+            }
+            if self.pending_hide.remove(name) && self.effective_hidden(name) && !self.move_mode {
+                self.do_hide(name);
+            }
+        }
+    }
+
+    pub fn set_panel_oh(&mut self, name: &str, oh: f64) {
+        let icon_size = self.config.layout.icon_size;
+        let max = self.config.layout.pill_height;
+        if let Some(entry) = self.entry_mut(name) {
+            entry.panel_oh = oh.clamp(icon_size, max);
+            if entry.panel_oh > entry.region_oh {
+                entry.region_oh = entry.panel_oh;
+            }
+        }
+    }
+
+    pub fn detach_panel(&mut self, name: &str) {
+        let icon_size = self.config.layout.icon_size;
+        if let Some(entry) = self.entry_mut(name) {
+            entry.panel_open = false;
+            entry.panel_oh = icon_size;
+            entry.region_oh = icon_size;
+        }
+    }
+
+    pub fn cursor_enter(&mut self, name: &str, now_ms: f64) {
+        self.cursor_inside.insert(name.to_string());
+        self.refresh_session(now_ms);
+    }
+
+    pub fn cursor_leave(&mut self, name: &str, now_ms: f64) {
+        self.cursor_inside.remove(name);
+        self.refresh_session(now_ms);
+    }
+
+    pub fn note_interaction(&mut self, name: &str, now_ms: f64) {
+        if !self.revealed || self.move_mode || !self.effective_hidden(name) {
+            return;
+        }
+        self.refresh_session(now_ms);
+    }
+
+    pub fn set_overflow_panel_open(&mut self, open: bool, now_ms: f64) {
+        self.overflow_panel_open = open;
+        self.refresh_session(now_ms);
+    }
+
+    fn has_keeper(&self) -> bool {
+        if self.overflow_panel_open {
+            return true;
+        }
+        self.hidden_names()
+            .iter()
+            .any(|name| self.panel_open.contains(name) || self.cursor_inside.contains(name))
+    }
+
+    pub fn has_collapse_deadline(&self) -> bool {
+        self.collapse_deadline_ms.is_some()
+    }
+
+    pub fn refresh_session(&mut self, now_ms: f64) {
+        if self.move_mode {
+            return;
+        }
+        self.collapse_deadline_ms = None;
+        if !self.revealed || self.revealing || self.has_keeper() {
+            return;
+        }
+        self.collapse_deadline_ms = Some(now_ms + self.config.timing.overflow_idle.max(0.0));
+    }
+
+    pub fn begin_reveal(&mut self, now_ms: f64) -> bool {
+        if self.revealed || self.revealing || !self.dock_visible {
+            return false;
+        }
+        let hidden: Vec<String> = self
+            .hidden_names()
+            .into_iter()
+            .filter(|name| !self.deactivated.contains(name))
+            .collect();
+        if hidden.is_empty() {
+            return false;
+        }
+        self.revealed = true;
+        self.revealing = true;
+        self.collapse_deadline_ms = None;
+        let offsets = self.compute_offsets_for(&self.geometry, true);
+        for name in &hidden {
+            if let Some(entry) = self.entry_mut(name) {
+                entry.hidden = false;
+                entry.suppressed = false;
+                entry.appear = 1.0;
+                if let Some(slot) = offsets.get(name) {
+                    entry.slot = *slot;
+                }
+            }
+        }
+        self.overflow_rot = self.caret_angles.1;
+        let _ = now_ms;
+        true
+    }
+
+    /// Complete a running reveal or collapse animation and arm the idle timer.
+    pub fn complete_session(&mut self, now_ms: f64) {
+        if !self.revealing {
+            return;
+        }
+        self.revealing = false;
+        if !self.revealed {
+            let hidden = self.hidden_names();
+            for name in hidden {
+                if let Some(entry) = self.entry_mut(&name) {
+                    entry.hidden = true;
+                    entry.suppressed = false;
+                    entry.appear = 0.0;
+                }
+            }
+            self.overflow_rot = self.caret_angles.0;
+            self.apply_pending_visible();
+        }
+        self.refresh_session(now_ms);
+    }
+
+    pub fn end_reveal(&mut self, now_ms: f64) {
+        self.refresh_session(now_ms);
+    }
+
+    pub fn collapse(&mut self, now_ms: f64) -> bool {
+        if !self.revealed || self.revealing {
+            return false;
+        }
+        self.revealed = false;
+        self.revealing = true;
+        self.collapse_deadline_ms = None;
+        let offsets = self.compute_offsets_for(&self.geometry, false);
+        let hidden = self.hidden_names();
+        for entry in &mut self.entries {
+            if entry.name == "overflow" {
+                continue;
+            }
+            if hidden.contains(&entry.name) {
+                entry.suppressed = true;
+                entry.appear = 0.0;
+                if let Some(slot) = offsets.get(&entry.name) {
+                    entry.slot = *slot;
+                }
+            }
+        }
+        self.overflow_rot = self.caret_angles.0;
+        let _ = now_ms;
+        true
+    }
+
+    pub fn set_mode(&mut self, mode: OverflowMode, now_ms: f64) {
+        if self.mode == mode {
+            return;
+        }
+        let previous: BTreeMap<String, bool> = self
+            .applets
+            .iter()
+            .map(|name| (name.clone(), self.effective_hidden(name)))
+            .collect();
+        self.mode = mode;
+        if !self.laid_out {
+            return;
+        }
+        let _ = now_ms;
+        let mut to_hide = Vec::new();
+        let mut to_unhide = Vec::new();
+        for name in &self.applets {
+            let now = self.effective_hidden(name);
+            if previous.get(name).copied() != Some(now) {
+                if now {
+                    to_hide.push(name.clone());
+                } else {
+                    to_unhide.push(name.clone());
+                }
+            }
+        }
+        if !to_hide.is_empty() {
+            let mut hide_now = Vec::new();
+            for name in &to_hide {
+                if self.panel_open.contains(name) {
+                    self.pending_hide.insert(name.clone());
+                } else {
+                    hide_now.push(name.clone());
+                }
+            }
+            let already_hidden: Vec<String> = self
+                .applets
+                .iter()
+                .filter(|name| {
+                    previous.get(*name).copied() == Some(true) && self.effective_hidden(name)
+                })
+                .cloned()
+                .collect();
+            let was_revealed = self.revealed;
+            let session_ending = was_revealed
+                && !already_hidden
+                    .iter()
+                    .any(|name| self.panel_open.contains(name));
+            if session_ending {
+                self.revealed = false;
+                self.revealing = false;
+                self.collapse_deadline_ms = None;
+                self.overflow_rot = self.caret_angles.0;
+            }
+            let offsets = self.compute_offsets_for(&self.geometry, self.revealed);
+            for name in &hide_now {
+                if let Some(entry) = self.entry_mut(name) {
+                    entry.suppressed = true;
+                    entry.appear = 0.0;
+                    entry.hidden = true;
+                    if let Some(slot) = offsets.get(name) {
+                        entry.slot = *slot;
+                    }
+                }
+            }
+            for name in &already_hidden {
+                let Some(entry) = self.entry(name) else {
+                    continue;
+                };
+                let entry_hidden = entry.hidden;
+                if !entry_hidden && self.deactivated.contains(name) {
+                    self.park_in_place(name);
+                } else if session_ending && !entry_hidden {
+                    if let Some(entry) = self.entry_mut(name) {
+                        entry.suppressed = true;
+                        entry.appear = 0.0;
+                        entry.hidden = true;
+                        if let Some(slot) = offsets.get(name) {
+                            entry.slot = *slot;
+                        }
+                    }
+                } else if (session_ending || !was_revealed)
+                    && let Some(slot) = offsets.get(name)
+                    && let Some(entry) = self.entry_mut(name)
+                {
+                    entry.slot = *slot;
+                }
+            }
+            if session_ending {
+                self.apply_pending_visible();
+            }
+        }
+        for name in to_unhide {
+            self.apply_visibility_change(&name, false);
+        }
+    }
+
+    pub fn enter_move_mode(&mut self, now_ms: f64) {
+        if self.move_mode {
+            return;
+        }
+        self.move_mode = true;
+        self.move_dragging = false;
+        self.move_snap_pos = None;
+        self.collapse_deadline_ms = None;
+        self.revealed = false;
+        self.revealing = false;
+        self.pending_visible.clear();
+        self.pending_hide.clear();
+        self.overflow_rot = self.caret_angles.0;
+        let _ = now_ms;
+        for entry in &mut self.entries {
+            if entry.name != "overflow" {
+                entry.hidden = true;
+                entry.suppressed = true;
+                entry.appear = 0.0;
+            } else {
+                entry.hidden = false;
+                entry.suppressed = false;
+                entry.appear = 1.0;
+            }
+        }
+        let centre = self.overflow_disc_centre_for(&self.geometry);
+        let (x, y) = self.free_margins_for_disc_centre(centre.0, centre.1);
+        self.move_x = x;
+        self.move_y = y;
+        self.fly_from = None;
+        self.fly_to = None;
+        self.move_exit_deadline_ms = Some(now_ms + self.config.timing.move_mode_timeout.max(0.0));
+    }
+
+    pub fn exit_move_mode(&mut self) {
+        if !self.move_mode {
+            return;
+        }
+        self.move_mode = false;
+        self.move_dragging = false;
+        self.move_snap_pos = None;
+        self.move_exit_deadline_ms = None;
+        self.fly_from = None;
+        self.fly_to = None;
+        let revealed = self.revealed;
+        self.apply_offsets(revealed);
+        let hidden_names = self.hidden_names();
+        let dock_visible = self.dock_visible;
+        for entry in &mut self.entries {
+            let hidden =
+                entry.name != "overflow" && (hidden_names.contains(&entry.name) || !dock_visible);
+            entry.hidden = hidden;
+            entry.suppressed = false;
+            entry.appear = if entry.hidden { 0.0 } else { 1.0 };
+        }
+        self.overflow_rot = if self.revealed {
+            self.caret_angles.1
+        } else {
+            self.caret_angles.0
+        };
+    }
+
+    fn free_margin_keys(&self) -> (&'static str, &'static str) {
+        let row_key = match (self.geometry.row_axis, row_end_anchored(&self.geometry)) {
+            (Axis::X, true) => "right",
+            (Axis::X, false) => "left",
+            (Axis::Y, true) => "bottom",
+            (Axis::Y, false) => "top",
+        };
+        let grow_key = match (self.geometry.grow_axis, self.geometry.grow_dir < 0) {
+            (Axis::Y, true) => "bottom",
+            (Axis::Y, false) => "top",
+            (Axis::X, true) => "right",
+            (Axis::X, false) => "left",
+        };
+        if self.geometry.row_axis == Axis::X {
+            (row_key, grow_key)
+        } else {
+            (grow_key, row_key)
+        }
+    }
+
+    fn free_margins_for_disc_centre(&self, cx: f64, cy: f64) -> (f64, f64) {
+        let size = self.config.layout.icon_size;
+        let (w, h) = window_dims(&self.geometry, &self.config);
+        let (dx, dy) = disc_origin(&self.geometry, &self.config, w, h);
+        let row_end = row_end_anchored(&self.geometry);
+        if self.geometry.row_axis == Axis::X {
+            (
+                if row_end {
+                    self.screen_w - w + dx + size / 2.0 - cx
+                } else {
+                    cx - dx - size / 2.0
+                },
+                if self.geometry.grow_dir < 0 {
+                    self.screen_h - h + dy + size / 2.0 - cy
+                } else {
+                    cy - dy - size / 2.0
+                },
+            )
+        } else {
+            (
+                if self.geometry.grow_dir < 0 {
+                    self.screen_w - w + dx + size / 2.0 - cx
+                } else {
+                    cx - dx - size / 2.0
+                },
+                if row_end {
+                    self.screen_h - h + dy + size / 2.0 - cy
+                } else {
+                    cy - dy - size / 2.0
+                },
+            )
+        }
+    }
+
+    pub fn overflow_disc_centre_live(&self) -> (f64, f64) {
+        let size = self.config.layout.icon_size;
+        let (w, h) = window_dims(&self.geometry, &self.config);
+        let row_end = row_end_anchored(&self.geometry);
+        let (wx, wy) = match self.geometry.row_axis {
+            Axis::X => (
+                if row_end {
+                    self.screen_w - self.move_x - w
+                } else {
+                    self.move_x
+                },
+                if self.geometry.grow_dir < 0 {
+                    self.screen_h - self.move_y - h
+                } else {
+                    self.move_y
+                },
+            ),
+            Axis::Y => (
+                if self.geometry.grow_dir < 0 {
+                    self.screen_w - self.move_x - w
+                } else {
+                    self.move_x
+                },
+                if row_end {
+                    self.screen_h - self.move_y - h
+                } else {
+                    self.move_y
+                },
+            ),
+        };
+        let (dx, dy) = disc_origin(&self.geometry, &self.config, w, h);
+        (wx + dx + size / 2.0, wy + dy + size / 2.0)
+    }
+
+    pub fn overflow_disc_centre_for(&self, geometry: &DockGeometry) -> (f64, f64) {
+        let size = self.config.layout.icon_size;
+        let offsets = self.compute_offsets_for(geometry, false);
+        let slot = offsets.get("overflow").copied().unwrap_or(0.0);
+        let (w, h) = window_dims(geometry, &self.config);
+        let margin = geometry.margin;
+        let (wx, wy) = match geometry.grow_axis {
+            Axis::Y => (
+                slot,
+                if geometry.grow_dir < 0 {
+                    self.screen_h - margin.bottom - h
+                } else {
+                    margin.top
+                },
+            ),
+            Axis::X => (
+                if geometry.grow_dir < 0 {
+                    self.screen_w - margin.right - w
+                } else {
+                    margin.left
+                },
+                slot,
+            ),
+        };
+        let (dx, dy) = disc_origin(geometry, &self.config, w, h);
+        (wx + dx + size / 2.0, wy + dy + size / 2.0)
+    }
+
+    pub fn begin_move_drag(&mut self, from_touch: bool, now_ms: f64) {
+        if !self.move_mode {
+            return;
+        }
+        self.fly_from = None;
+        self.fly_to = None;
+        self.move_drag_from_touch = from_touch;
+        self.move_drag_last_x = 0.0;
+        self.move_drag_last_y = 0.0;
+        self.move_exit_deadline_ms = None;
+        self.move_drag_base_x = self.move_x;
+        self.move_drag_base_y = self.move_y;
+        let _ = now_ms;
+    }
+
+    pub fn update_move_drag(&mut self, ox: f64, oy: f64) {
+        if !self.move_mode {
+            return;
+        }
+        let dead_zone = self.config.appearance.thresholds.drag_dead_zone;
+        if !self.move_dragging && ox.abs() <= dead_zone && oy.abs() <= dead_zone {
+            return;
+        }
+        self.move_dragging = true;
+        let (x_key, _) = self.free_margin_keys();
+        let kx = if x_key == "right" { -1.0 } else { 1.0 };
+        let (_, y_key) = self.free_margin_keys();
+        let ky = if y_key == "bottom" { -1.0 } else { 1.0 };
+        if self.move_drag_from_touch {
+            let dx = (ox - self.move_drag_last_x).clamp(-64.0, 64.0);
+            let dy = (oy - self.move_drag_last_y).clamp(-64.0, 64.0);
+            self.move_drag_last_x = ox;
+            self.move_drag_last_y = oy;
+            self.move_x += dx * kx;
+            self.move_y += dy * ky;
+            return;
+        }
+        let sx = ox + kx * (self.move_x - self.move_drag_base_x);
+        let sy = oy + ky * (self.move_y - self.move_drag_base_y);
+        self.move_x = self.move_drag_base_x + sx * kx;
+        self.move_y = self.move_drag_base_y + sy * ky;
+    }
+
+    pub fn nearest_dock_point(&self, cx: f64, cy: f64) -> (String, (f64, f64), f64) {
+        let mut best = self.geometry.position.clone();
+        let mut best_centre = self.overflow_disc_centre_for(&self.geometry);
+        let mut best_dist = f64::INFINITY;
+        for position in POSITIONS {
+            let geometry = dock_geometry(position, &self.config.layout);
+            let centre = self.overflow_disc_centre_for(&geometry);
+            let distance = ((centre.0 - cx).powi(2) + (centre.1 - cy).powi(2)).sqrt();
+            if distance < best_dist {
+                best_dist = distance;
+                best = position.to_string();
+                best_centre = centre;
+            }
+        }
+        (best, best_centre, best_dist)
+    }
+
+    /// Drag release: snap to the nearest placement and persist the candidate.
+    pub fn end_move_drag(&mut self, now_ms: f64) -> bool {
+        if !self.move_mode {
+            return false;
+        }
+        if !self.move_dragging {
+            self.arm_move_timeout(now_ms);
+            return false;
+        }
+        self.move_dragging = false;
+        let current = self.overflow_disc_centre_live();
+        let (position, centre, _) = self.nearest_dock_point(current.0, current.1);
+        self.move_snap_pos = Some(position);
+        let target = self.free_margins_for_disc_centre(centre.0, centre.1);
+        let dur = self.config.timing.move_snap.max(0.0);
+        if dur <= 0.0 {
+            self.move_x = target.0;
+            self.move_y = target.1;
+        } else {
+            self.fly_from = Some((self.move_x, self.move_y));
+            self.fly_to = Some(target);
+            self.fly_start_ms = now_ms;
+            self.fly_dur_ms = dur;
+        }
+        self.arm_move_timeout(now_ms);
+        true
+    }
+
+    pub fn move_snap_pos(&self) -> Option<&str> {
+        self.move_snap_pos.as_deref()
+    }
+
+    fn arm_move_timeout(&mut self, now_ms: f64) {
+        self.move_exit_deadline_ms = Some(now_ms + self.config.timing.move_mode_timeout.max(0.0));
+    }
+
+    /// Double-click commit: exit move mode; report a rebuild when the placement
+    /// changed.
+    pub fn commit_move(&mut self) -> RowAction {
+        if !self.move_mode {
+            return RowAction::None;
+        }
+        self.fly_from = None;
+        self.fly_to = None;
+        if self
+            .move_snap_pos
+            .as_ref()
+            .is_some_and(|position| position != &self.geometry.position)
+        {
+            self.move_exit_deadline_ms = None;
+            self.move_mode = false;
+            self.move_dragging = false;
+            RowAction::RebuildDock
+        } else {
+            self.exit_move_mode();
+            RowAction::ExitMoveMode
+        }
+    }
+
+    /// Advance timed row behaviour for one timestamp.
+    pub fn tick(&mut self, now_ms: f64) -> RowAction {
+        self.advance_fly(now_ms);
+        if let Some(deadline) = self.move_exit_deadline_ms
+            && now_ms >= deadline
+            && self.move_mode
+            && !self.move_dragging
+        {
+            self.move_exit_deadline_ms = None;
+            if self
+                .move_snap_pos
+                .as_ref()
+                .is_some_and(|position| position != &self.geometry.position)
+            {
+                self.move_mode = false;
+                self.move_dragging = false;
+                return RowAction::RebuildDock;
+            }
+            self.exit_move_mode();
+            return RowAction::ExitMoveMode;
+        }
+        if let Some(deadline) = self.collapse_deadline_ms
+            && now_ms >= deadline
+        {
+            self.collapse_deadline_ms = None;
+            if self.move_mode || !self.revealed || self.has_keeper() {
+                self.refresh_session(now_ms);
+                return RowAction::None;
+            }
+            if self.collapse(now_ms) {
+                return RowAction::Collapse;
+            }
+        }
+        RowAction::None
+    }
+
+    fn advance_fly(&mut self, now_ms: f64) {
+        let (Some(from), Some(to)) = (self.fly_from, self.fly_to) else {
+            return;
+        };
+        let progress = if self.fly_dur_ms <= 0.0 {
+            1.0
+        } else {
+            ((now_ms - self.fly_start_ms) / self.fly_dur_ms).clamp(0.0, 1.0)
+        };
+        let eased = if progress < 0.5 {
+            2.0 * progress * progress
+        } else {
+            1.0 - (-2.0 * progress + 2.0).powi(2) / 2.0
+        };
+        self.move_x = from.0 + (to.0 - from.0) * eased;
+        self.move_y = from.1 + (to.1 - from.1) * eased;
+        if progress >= 1.0 {
+            self.move_x = to.0;
+            self.move_y = to.1;
+            self.fly_from = None;
+            self.fly_to = None;
+        }
+    }
+
+    pub fn free_margins(&self) -> (f64, f64) {
+        (self.move_x, self.move_y)
+    }
+
+    pub fn set_free_margins(&mut self, x: f64, y: f64) {
+        self.move_x = x;
+        self.move_y = y;
+    }
+
+    pub fn set_applet_attention(&mut self, name: &str, active: bool) {
+        self.attention.insert(name.to_string(), active);
+    }
+
+    pub fn set_dock_visible(&mut self, visible: bool, now_ms: f64) {
+        if self.dock_visible == visible {
+            return;
+        }
+        self.dock_visible = visible;
+        self.ghosted = !visible;
+        if visible {
+            let revealed = self.revealed;
+            self.apply_offsets(revealed);
+            let hidden_names = self.hidden_names();
+            for entry in &mut self.entries {
+                let hidden = entry.name != "overflow" && hidden_names.contains(&entry.name);
+                entry.hidden = hidden;
+                entry.suppressed = false;
+                entry.appear = if hidden { 0.0 } else { 1.0 };
+            }
+            self.refresh_session(now_ms);
+        } else {
+            self.revealed = false;
+            self.revealing = false;
+            self.pending_visible.clear();
+            self.pending_hide.clear();
+            self.collapse_deadline_ms = None;
+            self.overflow_rot = self.caret_angles.0;
+            for entry in &mut self.entries {
+                entry.hidden = true;
+                entry.suppressed = true;
+                entry.appear = 0.0;
+            }
+        }
+    }
+
+    /// Slots currently displayed (including overflow and revealed icons).
+    pub fn displayed_entries(&self) -> Vec<&RowEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.hidden && !self.ghosted)
+            .collect()
+    }
+
+    pub fn debug_snap_info(&self) -> String {
+        let current = self.overflow_disc_centre_live();
+        let mut lines = vec![format!("live=({:.0},{:.0})", current.0, current.1)];
+        let mut best = self.geometry.position.clone();
+        let mut best_dist = f64::INFINITY;
+        for position in POSITIONS {
+            let geometry = dock_geometry(position, &self.config.layout);
+            let centre = self.overflow_disc_centre_for(&geometry);
+            let distance = ((centre.0 - current.0).powi(2) + (centre.1 - current.1).powi(2)).sqrt();
+            lines.push(format!(
+                "{position}=({:.0},{:.0}) d={distance:.0}",
+                centre.0, centre.1
+            ));
+            if distance < best_dist {
+                best_dist = distance;
+                best = position.to_string();
+            }
+        }
+        lines.push(format!("nearest={best} ({best_dist:.0}px)"));
+        lines.join("\n")
+    }
+
+    pub fn debug_info(&self) -> String {
+        let hidden = self.hidden_names();
+        let offsets: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| format!("{}={:.0}", entry.name, entry.slot))
+            .collect();
+        let pending_visible: Vec<String> = self.pending_visible.iter().cloned().collect();
+        let cursor_inside: Vec<String> = self.cursor_inside.iter().cloned().collect();
+        let panel_open: Vec<String> = self.panel_open.iter().cloned().collect();
+        format!(
+            "pos={} | mode={} | moveMode={} dragging={} | revealed={} revealing={} | overflowPanel={} | hidden=[{}] | pendingVisible=[{}] | cursorInside=[{}] | panelOpenSet=[{}] | offsets={}",
+            self.geometry.position,
+            self.mode.as_str(),
+            self.move_mode,
+            self.move_dragging,
+            self.revealed,
+            self.revealing,
+            self.overflow_panel_open,
+            hidden.join(","),
+            pending_visible.join(","),
+            cursor_inside.join(","),
+            panel_open.join(","),
+            offsets.join(" ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DockConfig;
+
+    fn row(config: DockConfig, position: &str, mode: OverflowMode) -> DockRow {
+        DockRow::new(config, position, mode, 1440.0, 900.0)
+    }
+
+    fn fixture_row() -> DockRow {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config,
+            vec![
+                "performance".into(),
+                "battery".into(),
+                "media".into(),
+                "volume".into(),
+                "brightness".into(),
+                "screengrab".into(),
+                "wifi".into(),
+                "bluetooth".into(),
+                "workspaces".into(),
+                "keyboard".into(),
+                "lockSession".into(),
+                "power".into(),
+            ],
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        row
+    }
+
+    #[test]
+    fn auto_mode_parks_status_and_dial_applets_then_reveals() {
+        let mut row = fixture_row();
+        assert!(row.effective_hidden("battery"));
+        assert!(row.effective_hidden("volume"));
+        assert!(row.effective_hidden("brightness"));
+        assert!(!row.effective_hidden("wifi"));
+        row.set_applet_hidden("wifi", true);
+        assert!(row.effective_hidden("wifi"));
+        let hidden_before = row.hidden_names();
+        assert!(hidden_before.contains(&"wifi".to_string()));
+        let overflow_slot = row.entry("overflow").unwrap().slot;
+        assert_eq!(row.entry("volume").unwrap().slot, overflow_slot);
+        assert!(row.begin_reveal(0.0));
+        assert!(row.is_revealed());
+        assert!(row.is_revealing());
+        assert!(!row.entry("volume").unwrap().hidden);
+        assert!(row.entry("volume").unwrap().slot > row.entry("overflow").unwrap().slot);
+        row.complete_session(0.0);
+        assert!(!row.is_revealing());
+        assert!(row.has_collapse_deadline());
+    }
+
+    #[test]
+    fn reveal_idle_collapses_only_when_no_keeper_remains() {
+        let mut row = fixture_row();
+        row.begin_reveal(0.0);
+        row.complete_session(0.0);
+        let idle = row.config().timing.overflow_idle;
+        assert_eq!(row.tick(idle - 1.0), RowAction::None);
+        assert!(row.is_revealed());
+        row.cursor_enter("volume", 100.0);
+        assert_eq!(row.tick(idle + 50.0), RowAction::None);
+        row.cursor_leave("volume", idle + 60.0);
+        let deadline = row.collapse_deadline_ms.unwrap();
+        assert_eq!(row.tick(deadline), RowAction::Collapse);
+        assert!(!row.is_revealed());
+        assert!(row.is_revealing());
+        row.complete_session(deadline);
+        assert!(row.entry("volume").unwrap().hidden);
+        assert_eq!(
+            row.entry("volume").unwrap().slot,
+            row.entry("overflow").unwrap().slot
+        );
+    }
+
+    #[test]
+    fn mode_switches_override_rules_and_save_handled_by_host() {
+        let mut row = fixture_row();
+        row.set_mode(OverflowMode::Show, 0.0);
+        assert!(!row.effective_hidden("volume"));
+        assert!(!row.effective_hidden("wifi"));
+        assert!(!row.entry("wifi").unwrap().hidden);
+        row.set_mode(OverflowMode::Hide, 0.0);
+        assert!(row.effective_hidden("wifi"));
+        assert!(row.entry("wifi").unwrap().hidden);
+        row.set_applet_deactivated("wifi", true);
+        row.set_mode(OverflowMode::Show, 0.0);
+        assert!(row.effective_hidden("wifi"));
+    }
+
+    #[test]
+    fn deactivated_applets_never_fan_out_in_reveal() {
+        let mut row = fixture_row();
+        row.set_applet_deactivated("volume", true);
+        row.begin_reveal(0.0);
+        assert!(
+            !row.hidden_names().contains(&"volume".to_string())
+                || row.entry("volume").unwrap().slot == row.entry("overflow").unwrap().slot
+        );
+        assert!(row.entry("volume").unwrap().hidden);
+    }
+
+    #[test]
+    fn move_mode_drag_touch_uses_increments_and_pointer_uses_absolute() {
+        let config = DockConfig::default();
+        let mut row = row(config, "bottom-middle", OverflowMode::Auto);
+        row.initial_layout();
+        row.enter_move_mode(0.0);
+        assert!(row.is_move_mode());
+        assert!(row.entry("volume").is_none() || row.entry("volume").unwrap().hidden);
+        assert!(!row.entry("overflow").unwrap().hidden);
+        let start = row.free_margins();
+        row.begin_move_drag(true, 0.0);
+        row.update_move_drag(2.0, 1.0);
+        assert!(!row.is_moving_drag());
+        row.update_move_drag(20.0, 10.0);
+        assert!(row.is_moving_drag());
+        let after_touch = row.free_margins();
+        assert_eq!(after_touch.0, start.0 + 20.0);
+        assert_eq!(after_touch.1, start.1 - 10.0);
+        row.update_move_drag(200.0, 10.0);
+        let clamped = row.free_margins();
+        assert_eq!(clamped.0, after_touch.0 + 64.0);
+
+        let mut pointer = row;
+        pointer.exit_move_mode();
+        pointer.enter_move_mode(0.0);
+        let base = pointer.free_margins();
+        pointer.begin_move_drag(false, 0.0);
+        pointer.update_move_drag(30.0, 20.0);
+        let after = pointer.free_margins();
+        assert_eq!(after.0, base.0 + 30.0);
+        assert_eq!(after.1, base.1 - 20.0);
+        pointer.update_move_drag(0.0, 0.0);
+        assert_eq!(pointer.free_margins(), after);
+    }
+
+    #[test]
+    fn move_release_snaps_nearest_and_commit_reports_rebuild() {
+        let config = DockConfig::default();
+        let mut row = row(config, "bottom-middle", OverflowMode::Auto);
+        row.initial_layout();
+        row.enter_move_mode(0.0);
+        let (start_x, start_y) = row.free_margins();
+        row.begin_move_drag(false, 0.0);
+        row.update_move_drag(0.0, -800.0);
+        assert!(row.end_move_drag(0.0));
+        let snapped = row.move_snap_pos().unwrap().to_string();
+        assert_eq!(snapped, "top-middle");
+        assert_eq!(row.free_margins().0, start_x);
+        assert!(row.free_margins().1 > start_y);
+        assert_eq!(row.commit_move(), RowAction::RebuildDock);
+        assert!(!row.is_move_mode());
+    }
+
+    #[test]
+    fn move_timeout_exits_and_rebuild_reports_on_changed_position() {
+        let config = DockConfig::default();
+        let mut row = row(config, "bottom-middle", OverflowMode::Auto);
+        row.initial_layout();
+        row.enter_move_mode(0.0);
+        let timeout = row.config().timing.move_mode_timeout;
+        assert_eq!(row.tick(timeout - 1.0), RowAction::None);
+        assert_eq!(row.tick(timeout), RowAction::ExitMoveMode);
+        assert!(!row.is_move_mode());
+    }
+
+    #[test]
+    fn dock_visibility_ghosts_and_restores_effective_row() {
+        let mut row = fixture_row();
+        row.set_dock_visible(false, 0.0);
+        assert!(row.is_ghosted());
+        assert!(row.displayed_entries().is_empty());
+        row.set_dock_visible(true, 100.0);
+        assert!(!row.is_ghosted());
+        assert!(!row.displayed_entries().is_empty());
+        assert!(row.entry("volume").unwrap().hidden);
+        assert!(!row.entry("wifi").unwrap().hidden);
+    }
+
+    #[test]
+    fn right_corner_dock_places_overflow_first_and_fans_inboard() {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config,
+            vec!["wifi".into(), "volume".into()],
+            "bottom-right",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let visible = row.visible_names();
+        assert_eq!(visible, vec!["wifi"]);
+        let offsets = row.compute_offsets_for(row.geometry(), false);
+        assert!(offsets["overflow"] < offsets["wifi"]);
+        row.begin_reveal(0.0);
+        let revealed = row.compute_offsets_for(row.geometry(), true);
+        assert!(revealed["volume"] < revealed["overflow"]);
+        assert!(revealed["wifi"] > revealed["overflow"]);
+    }
+
+    #[test]
+    fn panel_open_defers_hide_until_close() {
+        let mut row = fixture_row();
+        row.set_panel_open("wifi", true);
+        row.set_applet_hidden("wifi", true);
+        assert!(!row.entry("wifi").unwrap().hidden);
+        row.set_panel_open("wifi", false);
+        assert!(row.entry("wifi").unwrap().hidden);
+    }
+}

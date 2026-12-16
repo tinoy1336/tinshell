@@ -1,0 +1,1126 @@
+//! Panel ownership, auto-close policy and pointer/touch routing for the dock surface.
+
+use std::collections::BTreeSet;
+
+use tinshell_ui::InputSource;
+
+use crate::config::DockConfig;
+use crate::layout::Axis;
+pub use crate::region::CaptureAxes;
+use crate::region::{
+    CaptureRegion, CaptureShape, band_capture_shape, compile_capture_region, panel_capture_shape,
+};
+use crate::row::DockRow;
+
+/// What opened the currently open panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelOrigin {
+    Pointer,
+    Touch,
+}
+
+/// Single-open panel state shared by the row's applets.
+#[derive(Debug, Clone, Default)]
+pub struct PanelHub {
+    current: Option<String>,
+    origin: Option<PanelOrigin>,
+}
+
+impl PanelHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open_panel(&mut self, name: impl Into<String>, origin: PanelOrigin) -> Option<String> {
+        let previous = self.current.take();
+        self.current = Some(name.into());
+        self.origin = Some(origin);
+        previous
+    }
+
+    pub fn close_open_panel(&mut self) -> Option<String> {
+        self.current.take()
+    }
+
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    pub fn origin(&self) -> Option<PanelOrigin> {
+        self.origin
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
+/// Tablet and touch span configuration for the panel auto-close policy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoCloseSpans {
+    pub tablet_ms: f64,
+    pub touch_ms: f64,
+}
+
+/// Close delay that applies to the open panel, or none when the panel has its
+/// own pointer-leave close path.
+pub fn auto_close_delay(origin: PanelOrigin, tablet: bool, spans: AutoCloseSpans) -> Option<f64> {
+    if tablet && spans.tablet_ms > 0.0 {
+        return Some(spans.tablet_ms);
+    }
+    if origin == PanelOrigin::Touch && spans.touch_ms > 0.0 {
+        return Some(spans.touch_ms);
+    }
+    None
+}
+
+/// Host policy that closes panels a finger or tablet opened.
+#[derive(Debug, Clone)]
+pub struct PanelAutoClose {
+    spans: AutoCloseSpans,
+    panel_open: bool,
+    origin: PanelOrigin,
+    tablet: bool,
+    timer_delay_ms: Option<f64>,
+    deadline_ms: Option<f64>,
+    fired: u32,
+}
+
+impl PanelAutoClose {
+    pub fn new(tablet_close_ms: f64, touch_close_ms: f64) -> Self {
+        Self {
+            spans: AutoCloseSpans {
+                tablet_ms: tablet_close_ms,
+                touch_ms: touch_close_ms,
+            },
+            panel_open: false,
+            origin: PanelOrigin::Pointer,
+            tablet: false,
+            timer_delay_ms: None,
+            deadline_ms: None,
+            fired: 0,
+        }
+    }
+
+    pub fn panel_open(&self) -> bool {
+        self.panel_open
+    }
+
+    pub fn origin(&self) -> PanelOrigin {
+        self.origin
+    }
+
+    pub fn tablet(&self) -> bool {
+        self.tablet
+    }
+
+    pub fn timer_delay_ms(&self) -> Option<f64> {
+        self.timer_delay_ms
+    }
+
+    pub fn fired(&self) -> u32 {
+        self.fired
+    }
+
+    fn evaluate(&mut self, now_ms: f64) {
+        let delay = if self.panel_open {
+            auto_close_delay(self.origin, self.tablet, self.spans)
+        } else {
+            None
+        };
+        if self.timer_delay_ms == delay && self.deadline_ms.is_some() {
+            return;
+        }
+        if delay.is_none() {
+            self.timer_delay_ms = None;
+            self.deadline_ms = None;
+            return;
+        }
+        self.timer_delay_ms = delay;
+        self.deadline_ms = delay.map(|span| now_ms + span);
+    }
+
+    pub fn set_panel_state(&mut self, open: bool, origin: PanelOrigin, now_ms: f64) {
+        self.panel_open = open;
+        self.origin = origin;
+        if !open {
+            self.timer_delay_ms = None;
+            self.deadline_ms = None;
+            return;
+        }
+        self.evaluate(now_ms);
+    }
+
+    pub fn set_tablet(&mut self, tablet: bool, now_ms: f64) {
+        self.tablet = tablet;
+        self.evaluate(now_ms);
+    }
+
+    /// Restart the close span after a finger interacts with the panel.
+    pub fn note_touch_interaction(&mut self, now_ms: f64) -> bool {
+        if !self.panel_open {
+            return false;
+        }
+        let Some(delay) = auto_close_delay(self.origin, self.tablet, self.spans) else {
+            return false;
+        };
+        self.timer_delay_ms = Some(delay);
+        self.deadline_ms = Some(now_ms + delay);
+        true
+    }
+
+    /// Fire the close timer when due. Returns true when a simulated pointer
+    /// leave should run; a guard that keeps the panel open re-arms the timer.
+    pub fn tick(&mut self, now_ms: f64) -> bool {
+        let Some(deadline) = self.deadline_ms else {
+            return false;
+        };
+        if now_ms < deadline {
+            return false;
+        }
+        self.fired += 1;
+        self.deadline_ms = None;
+        self.timer_delay_ms = None;
+        if self.panel_open {
+            self.evaluate(now_ms);
+        }
+        true
+    }
+
+    pub fn info(&self) -> String {
+        let timer = match (self.timer_delay_ms, self.deadline_ms) {
+            (Some(delay), Some(_)) => format!("armed({delay})"),
+            _ => "idle".to_string(),
+        };
+        format!(
+            "panelOpen={} origin={} tablet={} panelCloseTimer={} tabletCloseMs={} touchCloseMs={} panelCloseFired={}",
+            if self.panel_open { 1 } else { 0 },
+            match self.origin {
+                PanelOrigin::Pointer => "pointer",
+                PanelOrigin::Touch => "touch",
+            },
+            if self.tablet { 1 } else { 0 },
+            timer,
+            self.spans.tablet_ms,
+            self.spans.touch_ms,
+            self.fired
+        )
+    }
+}
+
+/// Tracks which logical devices belong to a touchscreen so their emulated
+/// pointer events are routed as touch.
+#[derive(Debug, Clone, Default)]
+pub struct TouchDevices {
+    screen_devices: BTreeSet<u64>,
+}
+
+impl TouchDevices {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Classify one event. A touch event or an event from a known screen
+    /// device is classified as touch for the rest of the process.
+    pub fn classify(
+        &mut self,
+        device: Option<u64>,
+        source: InputSource,
+        is_touch_event_type: bool,
+    ) -> InputSource {
+        if source == InputSource::Touch || is_touch_event_type {
+            if let Some(id) = device {
+                self.screen_devices.insert(id);
+            }
+            return InputSource::Touch;
+        }
+        if device.is_some_and(|id| self.screen_devices.contains(&id)) {
+            return InputSource::Touch;
+        }
+        InputSource::Pointer
+    }
+
+    pub fn is_screen_device(&self, device: u64) -> bool {
+        self.screen_devices.contains(&device)
+    }
+}
+
+/// Routed surface events the host forwards to applets and panels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteEvent {
+    HoverEnter(String),
+    HoverLeave(String),
+    Enter(String),
+    Leave(String),
+    Motion(String),
+    PressOpen {
+        name: String,
+        from_touch: bool,
+        origin: PanelOrigin,
+    },
+    EnterOpen(String),
+}
+
+/// Router state for the dock's shared row surface.
+#[derive(Debug, Clone)]
+pub struct SurfaceRouter {
+    pub axes: CaptureAxes,
+    pub band_start: f64,
+    pub band_len: f64,
+    pub band_applied_start: f64,
+    pub band_applied_len: f64,
+    pub ghosted: bool,
+    pub band_frozen: bool,
+    pub capture_band: bool,
+    pub last_pointer: Option<(f64, f64)>,
+    pub hover_target: Option<String>,
+    pub pending_open: Option<String>,
+    pub last_geometry_commit_ms: f64,
+    pub last_in_bounds_motion_ms: f64,
+    pub touch_press_at_ms: Option<f64>,
+    pub enter_open_target: Option<(String, f64, f64)>,
+    pub enter_open_deadline_ms: Option<f64>,
+    pub now_ms: f64,
+}
+
+impl SurfaceRouter {
+    pub fn new(axes: CaptureAxes) -> Self {
+        Self {
+            axes,
+            band_start: 0.0,
+            band_len: 0.0,
+            band_applied_start: 0.0,
+            band_applied_len: 0.0,
+            ghosted: false,
+            band_frozen: false,
+            capture_band: true,
+            last_pointer: None,
+            hover_target: None,
+            pending_open: None,
+            last_geometry_commit_ms: -1_000_000.0,
+            last_in_bounds_motion_ms: -1_000_000.0,
+            touch_press_at_ms: None,
+            enter_open_target: None,
+            enter_open_deadline_ms: None,
+            now_ms: 0.0,
+        }
+    }
+
+    /// Initialise the band from the row's displayed entries.
+    pub fn attach(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) {
+        self.axes = CaptureAxes::from_geometry(row.geometry());
+        self.now_ms = now_ms;
+        let icon_size = config.layout.icon_size;
+        if let Some((start, end)) = compute_band(row, icon_size) {
+            self.apply_band(start, end - start, now_ms);
+        } else {
+            self.apply_band(0.0, icon_size, now_ms);
+        }
+    }
+
+    pub fn in_bounds(&self, row: &DockRow, config: &DockConfig, x: f64, y: f64) -> bool {
+        let height = config.layout.pill_height;
+        let (w, h) = match row.geometry().grow_axis {
+            Axis::Y => (self.band_len, height),
+            Axis::X => (height, self.band_len),
+        };
+        x >= 0.0 && y >= 0.0 && x < w && y < h
+    }
+
+    fn icon_xy(&self, row: &DockRow, config: &DockConfig, slot: f64) -> (f64, f64) {
+        let size = config.layout.icon_size;
+        let height = config.layout.pill_height;
+        let fx = (slot - self.band_start).round();
+        let flush = if row.geometry().grow_dir < 0 {
+            height - size
+        } else {
+            0.0
+        };
+        match row.geometry().grow_axis {
+            Axis::Y => (fx, flush.round()),
+            Axis::X => (flush.round(), fx),
+        }
+    }
+
+    /// Current capture shapes: the absorbing band, closed discs and open panel
+    /// stadiums.
+    pub fn capture_shapes(&self, row: &DockRow, config: &DockConfig) -> Vec<CaptureShape> {
+        if self.ghosted {
+            return Vec::new();
+        }
+        let size = config.layout.icon_size;
+        let height = config.layout.pill_height;
+        let mut shapes = Vec::new();
+        if self.capture_band {
+            shapes.push(band_capture_shape(
+                self.axes,
+                row.geometry().grow_dir,
+                height,
+                self.band_len,
+                size,
+            ));
+        }
+        for entry in row.entries() {
+            if entry.hidden || entry.suppressed {
+                continue;
+            }
+            let (x, y) = self.icon_xy(row, config, entry.slot);
+            if entry.panel_open {
+                let oh = entry.region_oh.clamp(size, height);
+                let row_offset = if row.geometry().row_axis == Axis::X {
+                    x
+                } else {
+                    y
+                };
+                shapes.push(panel_capture_shape(
+                    self.axes,
+                    row.geometry().grow_dir,
+                    height,
+                    row_offset,
+                    oh,
+                    size,
+                ));
+            } else {
+                shapes.push(CaptureShape::Disc { x, y, d: size });
+            }
+        }
+        shapes
+    }
+
+    pub fn capture_region(&self, row: &DockRow, config: &DockConfig) -> CaptureRegion {
+        compile_capture_region(&self.capture_shapes(row, config), self.axes)
+    }
+
+    pub fn capture_at(
+        &self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+    ) -> (bool, Option<String>) {
+        let region = self.capture_region(row, config);
+        let captured = region.contains(x, y);
+        (captured, self.hit(row, config, x, y))
+    }
+
+    pub fn hit(&self, row: &DockRow, config: &DockConfig, x: f64, y: f64) -> Option<String> {
+        if !self.capture_region(row, config).contains(x, y) {
+            return None;
+        }
+        let size = config.layout.icon_size;
+        let row_coord = match row.geometry().row_axis {
+            Axis::X => x,
+            Axis::Y => y,
+        };
+        for entry in row.entries() {
+            if entry.hidden || entry.suppressed {
+                continue;
+            }
+            let fc = entry.slot - self.band_start;
+            if row_coord >= fc && row_coord < fc + size {
+                return Some(entry.name.clone());
+            }
+        }
+        None
+    }
+
+    fn apply_band(&mut self, start: f64, len: f64, now_ms: f64) {
+        self.band_start = start;
+        self.band_len = len;
+        self.band_applied_start = start;
+        self.band_applied_len = len;
+        self.note_geometry_commit(now_ms);
+    }
+
+    pub fn note_geometry_commit(&mut self, now_ms: f64) {
+        self.last_geometry_commit_ms = now_ms;
+    }
+
+    /// Eagerly extend the band to cover displayed entries; pure shrinks wait
+    /// for `settle_band`.
+    pub fn recompute_band(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) {
+        if self.band_frozen || self.ghosted {
+            return;
+        }
+        let Some((start, end)) = compute_band(row, config.layout.icon_size) else {
+            return;
+        };
+        let len = end - start;
+        let applied_end = self.band_applied_start + self.band_applied_len;
+        if start < self.band_applied_start || start + len > applied_end {
+            self.apply_band(start, len, now_ms);
+        }
+    }
+
+    pub fn settle_band(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        if self.band_frozen {
+            return Vec::new();
+        }
+        if let Some((start, end)) = compute_band(row, config.layout.icon_size) {
+            let len = end - start;
+            if start != self.band_applied_start || len != self.band_applied_len {
+                self.apply_band(start, len, now_ms);
+            }
+        }
+        let mut events = Vec::new();
+        if let Some((px, py)) = self.last_pointer {
+            let next = if self.in_bounds(row, config, px, py) {
+                self.hit(row, config, px, py)
+            } else {
+                None
+            };
+            if next != self.hover_target {
+                if let Some(old) = self.hover_target.take() {
+                    events.push(RouteEvent::Leave(old.clone()));
+                    events.push(RouteEvent::HoverLeave(old));
+                }
+                self.hover_target = next.clone();
+                if let Some(name) = next {
+                    if self.indicators_may_latch(config, px, py) {
+                        events.push(RouteEvent::HoverEnter(name.clone()));
+                    }
+                    if self.hover_open_allowed(config, px, py, Some((px, py)), false) {
+                        events.push(RouteEvent::Enter(name));
+                    } else {
+                        events.push(RouteEvent::Motion(name));
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    pub fn collapse_to_slot(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        name: &str,
+        now_ms: f64,
+    ) {
+        if let Some(entry) = row.entry(name) {
+            self.note_geometry_commit(now_ms);
+            self.band_frozen = true;
+            self.apply_band(entry.slot, config.layout.icon_size, now_ms);
+        }
+    }
+
+    pub fn set_band_frozen(&mut self, frozen: bool) {
+        self.band_frozen = frozen;
+    }
+
+    pub fn set_ghosted(&mut self, ghosted: bool, now_ms: f64) {
+        self.ghosted = ghosted;
+        if ghosted {
+            self.note_geometry_commit(now_ms);
+        }
+    }
+
+    pub fn forget_pointer(&mut self) {
+        self.last_pointer = None;
+    }
+
+    fn cancel_enter_open(&mut self) {
+        self.enter_open_target = None;
+        self.enter_open_deadline_ms = None;
+    }
+
+    fn touch_hover_blocked(&self, now_ms: f64) -> bool {
+        self.touch_press_at_ms
+            .is_some_and(|at| now_ms - at < 2500.0)
+    }
+
+    fn open_suppressed(&self, now_ms: f64, config: &DockConfig) -> bool {
+        if self.last_in_bounds_motion_ms >= self.last_geometry_commit_ms {
+            return false;
+        }
+        now_ms - self.last_geometry_commit_ms < config.timing.leave_grace.max(0.0)
+    }
+
+    fn hover_open_allowed(
+        &self,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        prev: Option<(f64, f64)>,
+        from_touch: bool,
+    ) -> bool {
+        if from_touch || self.touch_hover_blocked(self.now_ms) {
+            return false;
+        }
+        if prev.is_some_and(|(px, py)| (x - px).abs() < 0.5 && (y - py).abs() < 0.5) {
+            return false;
+        }
+        if self.open_suppressed(self.now_ms, config) {
+            return false;
+        }
+        true
+    }
+
+    fn indicators_may_latch(&self, config: &DockConfig, x: f64, y: f64) -> bool {
+        if !self.open_suppressed(self.now_ms, config) {
+            return true;
+        }
+        self.last_pointer
+            .is_some_and(|(px, py)| (x - px).abs() >= 0.5 || (y - py).abs() >= 0.5)
+    }
+
+    fn force_leave(&mut self) -> Vec<RouteEvent> {
+        self.cancel_enter_open();
+        self.pending_open = None;
+        self.last_pointer = None;
+        let mut events = Vec::new();
+        if let Some(old) = self.hover_target.take() {
+            events.push(RouteEvent::Leave(old.clone()));
+            events.push(RouteEvent::HoverLeave(old));
+        }
+        events
+    }
+
+    pub fn route_enter(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        if !self.in_bounds(row, config, x, y) {
+            return self.force_leave();
+        }
+        let from_touch = source == InputSource::Touch;
+        let prev = self.last_pointer;
+        let allow_open = self.hover_open_allowed(config, x, y, prev, from_touch);
+        self.hover_target = self.hit(row, config, x, y);
+        if !from_touch {
+            self.last_pointer = Some((x, y));
+        }
+        self.pending_open = if allow_open {
+            None
+        } else {
+            self.hover_target.clone()
+        };
+        let mut events = Vec::new();
+        if let Some(target) = self.hover_target.clone() {
+            if self.indicators_may_latch(config, x, y) {
+                events.push(RouteEvent::HoverEnter(target.clone()));
+            }
+            if allow_open {
+                self.cancel_enter_open();
+                self.enter_open_target = Some((target, x, y));
+                self.enter_open_deadline_ms = Some(now_ms + 60.0);
+            } else {
+                events.push(RouteEvent::Motion(target));
+            }
+        }
+        events
+    }
+
+    pub fn route_motion(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        if !self.in_bounds(row, config, x, y) {
+            return self.force_leave();
+        }
+        let from_touch = source == InputSource::Touch;
+        let prev = self.last_pointer;
+        if !from_touch {
+            self.last_pointer = Some((x, y));
+        }
+        self.last_in_bounds_motion_ms = now_ms;
+        let target = self.hit(row, config, x, y);
+        let mut events = Vec::new();
+        if target != self.hover_target {
+            if let Some(old) = self.hover_target.take() {
+                events.push(RouteEvent::Leave(old.clone()));
+                events.push(RouteEvent::HoverLeave(old));
+            }
+            self.hover_target = target.clone();
+            self.pending_open = None;
+            if let Some(name) = target {
+                events.push(RouteEvent::HoverEnter(name.clone()));
+                if self.hover_open_allowed(config, x, y, prev, from_touch) {
+                    events.push(RouteEvent::Enter(name));
+                } else {
+                    events.push(RouteEvent::Motion(name));
+                }
+            }
+        } else if let Some(name) = target {
+            if self.pending_open.as_deref() == Some(name.as_str())
+                && self.hover_open_allowed(config, x, y, prev, from_touch)
+            {
+                self.pending_open = None;
+                events.push(RouteEvent::HoverEnter(name.clone()));
+                events.push(RouteEvent::Enter(name));
+            } else {
+                events.push(RouteEvent::Motion(name));
+            }
+        }
+        events
+    }
+
+    pub fn route_leave(&mut self, source: InputSource, now_ms: f64) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        if source == InputSource::Touch {
+            return Vec::new();
+        }
+        self.force_leave()
+    }
+
+    pub fn route_press(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        if !self.in_bounds(row, config, x, y) {
+            return Vec::new();
+        }
+        self.cancel_enter_open();
+        let from_touch = source == InputSource::Touch;
+        self.touch_press_at_ms = if from_touch { Some(now_ms) } else { None };
+        // A finger is not a cursor: drop any pointer hover sample so a
+        // touch-opened panel has no parked cursor keeping it open.
+        if from_touch {
+            self.last_pointer = None;
+        }
+        match self.hit(row, config, x, y) {
+            Some(name) => vec![RouteEvent::PressOpen {
+                name,
+                from_touch,
+                origin: if from_touch {
+                    PanelOrigin::Touch
+                } else {
+                    PanelOrigin::Pointer
+                },
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    pub fn route_release(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        if !self.in_bounds(row, config, x, y) {
+            return self.force_leave();
+        }
+        let from_touch = source == InputSource::Touch;
+        if !from_touch {
+            self.last_pointer = Some((x, y));
+        }
+        let target = self.hit(row, config, x, y);
+        let mut events = Vec::new();
+        if target == self.hover_target {
+            if let Some(name) = target {
+                events.push(RouteEvent::Motion(name));
+            }
+            return events;
+        }
+        if let Some(old) = self.hover_target.take() {
+            events.push(RouteEvent::Leave(old.clone()));
+            events.push(RouteEvent::HoverLeave(old));
+        }
+        self.hover_target = target.clone();
+        self.pending_open = None;
+        if let Some(name) = target {
+            events.push(RouteEvent::HoverEnter(name.clone()));
+            events.push(RouteEvent::Motion(name));
+        }
+        events
+    }
+
+    pub fn pointer_over(&self, row: &DockRow, config: &DockConfig, name: &str) -> bool {
+        let Some((x, y)) = self.last_pointer else {
+            return false;
+        };
+        self.hit(row, config, x, y).as_deref() == Some(name)
+    }
+
+    /// Deliver the deferred enter-open once its 60 ms tap window passes.
+    pub fn tick(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        let mut events = Vec::new();
+        if let (Some(deadline), Some((name, _x, _y))) =
+            (self.enter_open_deadline_ms, self.enter_open_target.clone())
+            && now_ms >= deadline
+        {
+            self.enter_open_deadline_ms = None;
+            self.enter_open_target = None;
+            if self.hover_target.as_deref() == Some(name.as_str())
+                && !self.touch_hover_blocked(now_ms)
+            {
+                let _ = (row, config);
+                events.push(RouteEvent::EnterOpen(name));
+            }
+        }
+        events
+    }
+
+    pub fn route_state_debug(&self, row: &DockRow, config: &DockConfig) -> String {
+        let panels: Vec<String> = row
+            .entries()
+            .iter()
+            .filter(|entry| entry.panel_open && !entry.hidden)
+            .map(|entry| {
+                format!(
+                    "{{\"name\":\"{}\",\"slot\":{},\"oh\":{},\"regionOh\":{}}}",
+                    entry.name,
+                    (entry.slot - self.band_start).round(),
+                    entry.panel_oh.round(),
+                    entry.region_oh.round()
+                )
+            })
+            .collect();
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for entry in row.entries().iter().filter(|entry| !entry.hidden) {
+            let slot = entry.slot - self.band_start;
+            min = min.min(slot);
+            max = max.max(slot + config.layout.icon_size);
+        }
+        let (bd_start, bd_end) = if min.is_finite() {
+            (min.round() as i64, max.round() as i64)
+        } else {
+            (0, 0)
+        };
+        format!(
+            "surface active={} hover={} bd=[{},{}] bandLen={} bandApplied=[{},{}] panels=[{}]",
+            self.hover_target.is_some(),
+            self.hover_target.as_deref().unwrap_or("null"),
+            bd_start,
+            bd_end,
+            self.band_len.round(),
+            self.band_applied_start.round(),
+            self.band_applied_len.round(),
+            panels.join(",")
+        )
+    }
+}
+
+fn compute_band(row: &DockRow, icon_size: f64) -> Option<(f64, f64)> {
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for entry in row.entries() {
+        if entry.hidden {
+            continue;
+        }
+        if entry.slot < start {
+            start = entry.slot;
+        }
+        if entry.slot + icon_size > end {
+            end = entry.slot + icon_size;
+        }
+    }
+    if end <= start {
+        None
+    } else {
+        Some((start, end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DockConfig;
+    use crate::layout::dock_geometry;
+    use crate::row::DockRow;
+    use crate::state::OverflowMode;
+
+    fn row_fixture() -> (DockConfig, DockRow, SurfaceRouter) {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec!["volume".into(), "wifi".into(), "workspaces".into()],
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let axes = CaptureAxes::from_geometry(row.geometry());
+        let mut router = SurfaceRouter::new(axes);
+        router.attach(&row, &config, 0.0);
+        (config, row, router)
+    }
+
+    #[test]
+    fn panel_hub_is_single_open_and_reports_origin() {
+        let mut hub = PanelHub::new();
+        assert!(!hub.is_open());
+        assert_eq!(hub.open_panel("wifi", PanelOrigin::Pointer), None);
+        assert_eq!(hub.current(), Some("wifi"));
+        assert_eq!(
+            hub.open_panel("volume", PanelOrigin::Touch),
+            Some("wifi".to_string())
+        );
+        assert_eq!(hub.origin(), Some(PanelOrigin::Touch));
+        assert_eq!(hub.close_open_panel(), Some("volume".to_string()));
+        assert!(!hub.is_open());
+    }
+
+    #[test]
+    fn auto_close_delay_prefers_tablet_and_arms_only_when_needed() {
+        let spans = AutoCloseSpans {
+            tablet_ms: 3000.0,
+            touch_ms: 5000.0,
+        };
+        assert_eq!(auto_close_delay(PanelOrigin::Pointer, false, spans), None);
+        assert_eq!(
+            auto_close_delay(PanelOrigin::Pointer, true, spans),
+            Some(3000.0)
+        );
+        assert_eq!(
+            auto_close_delay(PanelOrigin::Touch, false, spans),
+            Some(5000.0)
+        );
+        assert_eq!(
+            auto_close_delay(PanelOrigin::Touch, true, spans),
+            Some(3000.0)
+        );
+    }
+
+    #[test]
+    fn panel_auto_close_fires_rearms_on_guards_and_restarts_on_touch() {
+        let mut policy = PanelAutoClose::new(3000.0, 5000.0);
+        policy.set_panel_state(true, PanelOrigin::Touch, 0.0);
+        assert_eq!(policy.timer_delay_ms(), Some(5000.0));
+        assert!(!policy.tick(4999.0));
+        assert!(policy.tick(5000.0));
+        assert_eq!(policy.fired(), 1);
+        assert_eq!(policy.timer_delay_ms(), Some(5000.0));
+        policy.set_tablet(true, 5100.0);
+        assert_eq!(policy.timer_delay_ms(), Some(3000.0));
+        assert!(policy.note_touch_interaction(6000.0));
+        assert!(!policy.tick(8500.0));
+        assert!(policy.tick(9000.0));
+        policy.set_panel_state(false, PanelOrigin::Touch, 9100.0);
+        assert_eq!(policy.timer_delay_ms(), None);
+        assert!(policy.info().contains("panelCloseFired=2"));
+    }
+
+    #[test]
+    fn touch_devices_classify_emulated_pointer_events_as_touch() {
+        let mut devices = TouchDevices::new();
+        assert_eq!(
+            devices.classify(Some(7), InputSource::Pointer, false),
+            InputSource::Pointer
+        );
+        assert_eq!(
+            devices.classify(Some(3), InputSource::Pointer, true),
+            InputSource::Touch
+        );
+        assert!(devices.is_screen_device(3));
+        assert_eq!(
+            devices.classify(Some(3), InputSource::Pointer, false),
+            InputSource::Touch
+        );
+        assert_eq!(
+            devices.classify(Some(7), InputSource::Pointer, false),
+            InputSource::Pointer
+        );
+    }
+
+    #[test]
+    fn capture_region_routes_slots_and_absorbs_band() {
+        let (config, row, router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let cx = slot + icon_size / 2.0;
+        let cy = config.layout.pill_height - icon_size / 2.0;
+        let (captured, hit) = router.capture_at(&row, &config, cx, cy);
+        assert!(captured);
+        assert_eq!(hit.as_deref(), Some("wifi"));
+        let (captured_above, hit_above) = router.capture_at(&row, &config, cx, 20.0);
+        assert!(!captured_above);
+        assert_eq!(hit_above, None);
+    }
+
+    #[test]
+    fn pointer_hover_defers_enter_open_and_press_cancels_it() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let events = router.route_enter(&row, &config, x, y, InputSource::Pointer, 300.0);
+        assert!(events.contains(&RouteEvent::HoverEnter("wifi".into())));
+        assert!(!events.iter().any(|e| matches!(e, RouteEvent::Enter(_))));
+        assert!(router.tick(&row, &config, 359.0).is_empty());
+        let opened = router.tick(&row, &config, 360.0);
+        assert_eq!(opened, vec![RouteEvent::EnterOpen("wifi".into())]);
+
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 400.0);
+        let press = router.route_press(&row, &config, x, y, InputSource::Pointer, 410.0);
+        assert_eq!(
+            press,
+            vec![RouteEvent::PressOpen {
+                name: "wifi".into(),
+                from_touch: false,
+                origin: PanelOrigin::Pointer
+            }]
+        );
+        assert!(router.tick(&row, &config, 600.0).is_empty());
+    }
+
+    #[test]
+    fn touch_press_opens_with_touch_origin_and_does_not_write_cursor() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let enter = router.route_enter(&row, &config, x, y, InputSource::Touch, 10.0);
+        assert!(
+            !enter
+                .iter()
+                .any(|e| matches!(e, RouteEvent::HoverEnter(_) | RouteEvent::Enter(_)))
+        );
+        assert!(router.last_pointer.is_none());
+        let press = router.route_press(&row, &config, x, y, InputSource::Touch, 20.0);
+        assert_eq!(
+            press,
+            vec![RouteEvent::PressOpen {
+                name: "wifi".into(),
+                from_touch: true,
+                origin: PanelOrigin::Touch
+            }]
+        );
+        assert!(router.last_pointer.is_none());
+        assert!(!router.pointer_over(&row, &config, "wifi"));
+        assert!(router.route_leave(InputSource::Touch, 30.0).is_empty());
+    }
+
+    #[test]
+    fn release_outside_replays_leave_and_never_opens() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 100.0);
+        router.tick(&row, &config, 200.0);
+        let events = router.route_release(&row, &config, x, 20.0, InputSource::Pointer, 220.0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RouteEvent::Leave(n) if n == "wifi"))
+        );
+        assert!(!events.iter().any(|e| matches!(e, RouteEvent::EnterOpen(_))));
+        let _ = y;
+    }
+
+    #[test]
+    fn panel_region_uses_latched_region_height_and_grows_with_oh() {
+        let (config, mut row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        row.set_panel_open("wifi", true);
+        row.set_panel_oh("wifi", 100.0);
+        router.recompute_band(&row, &config, 100.0);
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let region = router.capture_region(&row, &config);
+        assert!(region.contains(x, 45.0));
+        row.set_panel_oh("wifi", 40.0);
+        let region = router.capture_region(&row, &config);
+        assert!(region.contains(x, 45.0));
+        assert_eq!(row.entry("wifi").unwrap().region_oh, 100.0);
+        row.detach_panel("wifi");
+        assert_eq!(row.entry("wifi").unwrap().region_oh, icon_size);
+    }
+
+    #[test]
+    fn settle_shrinks_band_and_rechecks_stationary_pointer() {
+        let (config, mut row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 100.0);
+        row.set_applet_hidden("wifi", true);
+        row.initial_layout();
+        router.recompute_band(&row, &config, 110.0);
+        let events = router.settle_band(&row, &config, 120.0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RouteEvent::Leave(n) if n == "wifi"))
+        );
+    }
+
+    #[test]
+    fn move_mode_collapse_freezes_band() {
+        let (config, mut row, mut router) = row_fixture();
+        row.enter_move_mode(0.0);
+        router.collapse_to_slot(&row, &config, "overflow", 0.0);
+        assert!(router.band_frozen);
+        assert_eq!(router.band_len, config.layout.icon_size);
+        let events = router.settle_band(&row, &config, 100.0);
+        assert!(events.is_empty());
+        row.exit_move_mode();
+        router.set_band_frozen(false);
+        router.settle_band(&row, &config, 200.0);
+        assert!(router.band_len > config.layout.icon_size);
+    }
+
+    #[test]
+    fn geometry_axes_route_vertical_docks_on_y_axis() {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec!["wifi".into()],
+            "left-middle",
+            OverflowMode::Show,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let geometry = dock_geometry("left-middle", &config.layout);
+        assert_eq!(geometry.row_axis, Axis::Y);
+        let mut router = SurfaceRouter::new(CaptureAxes::from_geometry(&geometry));
+        router.attach(&row, &config, 0.0);
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = icon_size / 2.0;
+        let y = slot + icon_size / 2.0;
+        let (captured, hit) = router.capture_at(&row, &config, x, y);
+        assert!(captured);
+        assert_eq!(hit.as_deref(), Some("wifi"));
+    }
+
+    #[test]
+    fn ghosted_surface_captures_nothing() {
+        let (config, row, mut router) = row_fixture();
+        router.set_ghosted(true, 0.0);
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let (captured, hit) = router.capture_at(&row, &config, x, y);
+        assert!(!captured);
+        assert_eq!(hit, None);
+    }
+}

@@ -1,10 +1,19 @@
-//! Dock app: applet row host, dock commands and runtime state.
+//! Dock app: applet row host, dock commands, rendering and runtime state.
 
 pub mod app;
+pub mod clock;
 pub mod commands;
 pub mod config;
+pub mod fade;
+pub mod input;
+pub mod layout;
+pub mod panels;
+pub mod region;
+pub mod render;
+pub mod row;
 pub mod state;
+pub mod surface;
 
 pub use app::DockApp;
-pub use config::{defaults, open, schema};
-pub use state::{DEFAULT_POSITION, DockState, POSITIONS};
+pub use config::{DockConfig, defaults, open, schema};
+pub use state::{DEFAULT_POSITION, DockState, OverflowMode, POSITIONS};

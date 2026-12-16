@@ -1,0 +1,727 @@
+//! Deterministic Cairo/Pango painting for the dock pill and its applets.
+
+use std::collections::BTreeMap;
+
+use cairo::FillRule;
+use tinshell_draw::{Canvas, CornerRadii, LineCapStyle, Paint, Rect, RingSpec, TextStyleWeight};
+use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+
+use crate::clock::{ClockState, draw_clock_applet};
+use crate::config::DockConfig;
+use crate::layout::{Axis, DockGeometry};
+use crate::panels::panel_pill_geometry;
+use crate::row::DockRow;
+
+/// Fixture value fed into one applet draw for renders and previews.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AppletSample {
+    pub percent: Option<f64>,
+    pub label: Option<String>,
+}
+
+impl AppletSample {
+    pub fn percent(value: f64) -> Self {
+        Self {
+            percent: Some(value),
+            label: None,
+        }
+    }
+
+    pub fn label(value: impl Into<String>) -> Self {
+        Self {
+            percent: None,
+            label: Some(value.into()),
+        }
+    }
+}
+
+/// One entry of a dock render in surface-local row coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneEntry {
+    pub name: String,
+    pub slot: f64,
+    pub hidden: bool,
+    pub suppressed: bool,
+    pub appear: f64,
+    pub panel_open: bool,
+    pub panel_oh: f64,
+}
+
+/// Complete input for one dock frame.
+pub struct DockScene<'a> {
+    pub config: &'a DockConfig,
+    pub geometry: &'a DockGeometry,
+    pub width: f64,
+    pub height: f64,
+    pub band_len: f64,
+    pub entries: Vec<SceneEntry>,
+    pub clock: &'a ClockState,
+    pub row_active: bool,
+    pub revealed: bool,
+    pub caret_angle: f64,
+    pub samples: &'a BTreeMap<String, AppletSample>,
+    pub opacity: f64,
+}
+
+impl<'a> DockScene<'a> {
+    /// Build a frame from a row state; entry slots become surface-local.
+    pub fn from_row(
+        config: &'a DockConfig,
+        row: &'a DockRow,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+    ) -> Self {
+        let icon_size = config.layout.icon_size;
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for entry in row.entries() {
+            if entry.hidden {
+                continue;
+            }
+            min = min.min(entry.slot);
+            max = max.max(entry.slot + icon_size);
+        }
+        let (band_start, band_len) = if min.is_finite() {
+            (min, max - min)
+        } else {
+            (0.0, icon_size)
+        };
+        let entries: Vec<SceneEntry> = row
+            .entries()
+            .iter()
+            .map(|entry| SceneEntry {
+                name: entry.name.clone(),
+                slot: entry.slot - band_start,
+                hidden: entry.hidden,
+                suppressed: entry.suppressed,
+                appear: entry.appear,
+                panel_open: entry.panel_open,
+                panel_oh: entry.panel_oh,
+            })
+            .collect();
+        let pill_height = config.layout.pill_height;
+        let (width, height) = match row.geometry().grow_axis {
+            Axis::Y => (band_len, pill_height),
+            Axis::X => (pill_height, band_len),
+        };
+        Self {
+            config,
+            geometry: row.geometry(),
+            width,
+            height,
+            band_len,
+            entries,
+            clock,
+            row_active: row.is_move_mode() || row.is_revealed(),
+            revealed: row.is_revealed(),
+            caret_angle: row.overflow_caret_rot(),
+            samples,
+            opacity: 1.0,
+        }
+    }
+
+    /// Build a frame from explicit local slots and dimensions.
+    pub fn manual(
+        config: &'a DockConfig,
+        geometry: &'a DockGeometry,
+        entries: Vec<SceneEntry>,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+    ) -> Self {
+        let icon_size = config.layout.icon_size;
+        let pill_height = config.layout.pill_height;
+        let mut max = 0.0f64;
+        for entry in &entries {
+            if !entry.hidden {
+                max = max.max(entry.slot + icon_size);
+            }
+        }
+        let band_len = if max > 0.0 { max } else { icon_size };
+        let (width, height) = match geometry.grow_axis {
+            Axis::Y => (band_len, pill_height),
+            Axis::X => (pill_height, band_len),
+        };
+        Self {
+            config,
+            geometry,
+            width,
+            height,
+            band_len,
+            entries,
+            clock,
+            row_active: false,
+            revealed: false,
+            caret_angle: crate::layout::overflow_caret_angles(geometry).0,
+            samples,
+            opacity: 1.0,
+        }
+    }
+}
+
+fn stadium_path(canvas: &Canvas, rect: Rect) {
+    canvas.rounded_rect_path(
+        rect,
+        CornerRadii::uniform(rect.width.min(rect.height) / 2.0),
+    );
+}
+
+fn band_rect(geometry: &DockGeometry, r0: f64, r1: f64, g0: f64, g1: f64) -> Rect {
+    match geometry.grow_axis {
+        Axis::Y => Rect::new(r0, g0, r1 - r0, g1 - g0),
+        Axis::X => Rect::new(g0, r0, g1 - g0, r1 - r0),
+    }
+}
+
+/// Paint the pill backdrop: the icon strip, open-panel stadiums and the lift
+/// with disc holes.
+pub fn draw_pill_backdrop(
+    config: &DockConfig,
+    canvas: &Canvas,
+    geometry: &DockGeometry,
+    band_len: f64,
+    panels: &[(f64, f64)],
+    disc_slots: &[f64],
+) {
+    let th = config.layout.icon_size.round();
+    let lg = config.layout.pill_height.round();
+    let flush = if geometry.grow_dir < 0 { lg - th } else { 0.0 }.round();
+    let strip = band_rect(geometry, 0.0, band_len, flush, flush + th);
+    let mut stadiums = Vec::new();
+    for (slot, panel_oh) in panels {
+        let oh = panel_oh.round().clamp(th, lg);
+        let go = if geometry.grow_dir < 0 { lg - oh } else { 0.0 };
+        let rect = band_rect(geometry, *slot, *slot + th, go, go + oh);
+        if rect.width > 0.0 && rect.height > 0.0 {
+            stadiums.push(rect);
+        }
+    }
+
+    let cr = canvas.context();
+    let base = config.backdrop_paint();
+    let _ = cr.save();
+    cr.set_fill_rule(FillRule::Winding);
+    cr.set_source_rgba(base.r, base.g, base.b, base.a);
+    if strip.width > 0.0 && strip.height > 0.0 {
+        stadium_path(canvas, strip);
+    }
+    for stadium in &stadiums {
+        stadium_path(canvas, *stadium);
+    }
+    let _ = cr.fill();
+
+    let lift = config.backdrop_lift();
+    if lift.a > 0.0 && strip.width > 0.0 && strip.height > 0.0 {
+        let _ = cr.save();
+        cr.new_path();
+        stadium_path(canvas, strip);
+        cr.clip();
+        cr.new_path();
+        stadium_path(canvas, strip);
+        for slot in disc_slots {
+            let rect = band_rect(geometry, *slot, *slot + th, flush, flush + th);
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            cr.new_sub_path();
+            cr.arc(
+                rect.x + rect.width / 2.0,
+                rect.y + rect.height / 2.0,
+                th / 2.0 + 0.5,
+                0.0,
+                std::f64::consts::TAU,
+            );
+        }
+        for stadium in &stadiums {
+            stadium_path(canvas, *stadium);
+        }
+        cr.set_fill_rule(FillRule::EvenOdd);
+        cr.set_source_rgba(lift.r, lift.g, lift.b, lift.a);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+    if lift.a > 0.0 {
+        let _ = cr.save();
+        cr.set_fill_rule(FillRule::Winding);
+        cr.set_source_rgba(lift.r, lift.g, lift.b, lift.a);
+        for stadium in &stadiums {
+            stadium_path(canvas, *stadium);
+        }
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+    let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    text: &str,
+    font_size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+) {
+    let shadow = config.appearance.text_shadow;
+    let shadow_paint = shadow.paint(shadow.alpha);
+    let _ = canvas.draw_glyph(
+        cx,
+        cy,
+        text,
+        &config.fonts.family,
+        font_size,
+        colour,
+        weight,
+        Some((shadow_paint, shadow.offset)),
+    );
+}
+
+fn ring_colour(config: &DockConfig, name: &str) -> Paint {
+    match name {
+        "volume" => config.appearance.ring_colours.volume.paint(),
+        "brightness" => config.appearance.ring_colours.brightness.paint(),
+        _ => config.appearance.unfilled.paint(),
+    }
+}
+
+fn icon_xy(scene: &DockScene<'_>, slot: f64) -> (f64, f64) {
+    let size = scene.config.layout.icon_size;
+    let height = scene.config.layout.pill_height;
+    let flush = if scene.geometry.grow_dir < 0 {
+        height - size
+    } else {
+        0.0
+    }
+    .round();
+    let fx = slot.round();
+    match scene.geometry.grow_axis {
+        Axis::Y => (fx, flush),
+        Axis::X => (flush, fx),
+    }
+}
+
+fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    let radius = size / 2.0;
+    let sample = scene.samples.get(&entry.name);
+    let panel_open = entry.panel_open;
+    let (cx, cy) = if panel_open {
+        let value = sample.and_then(|sample| sample.percent);
+        match (scene.geometry.grow_axis, value) {
+            (Axis::Y, Some(percent)) => {
+                let pill = panel_pill_geometry(config, scene.geometry, 1.0, percent, 0.0, 100.0);
+                (entry.slot + radius, pill.icon_centre_y)
+            }
+            (Axis::X, Some(percent)) => {
+                let pill = panel_pill_geometry(config, scene.geometry, 1.0, percent, 0.0, 100.0);
+                (pill.icon_centre_y, entry.slot + radius)
+            }
+            _ => {
+                let (x, y) = icon_xy(scene, entry.slot);
+                (x + radius, y + radius)
+            }
+        }
+    } else {
+        let (x, y) = icon_xy(scene, entry.slot);
+        (x + radius, y + radius)
+    };
+    canvas.fill_circle(cx, cy, radius, config.disc_paint());
+    if entry.name == "overflow" {
+        draw_clock_applet(
+            config,
+            canvas,
+            cx,
+            cy,
+            scene.clock,
+            scene.row_active,
+            scene.caret_angle,
+        );
+        return;
+    }
+    if let Some(sample) = sample {
+        if let Some(percent) = sample.percent {
+            let thickness = config.appearance.ring_thickness;
+            let ring_radius = (size - thickness) / 2.0;
+            let ring = RingSpec {
+                start: 0.0,
+                end: percent.clamp(0.0, 100.0),
+                colour: ring_colour(config, &entry.name),
+            };
+            canvas.draw_rings(
+                cx,
+                cy,
+                ring_radius,
+                thickness,
+                &[ring],
+                1.0,
+                LineCapStyle::Round,
+            );
+            if let Some(glyph) = config.fallback_glyph(&entry.name) {
+                draw_glyph(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    glyph,
+                    config.fonts.icon_size,
+                    Paint::new(0.9, 0.9, 0.9, 1.0),
+                    TextStyleWeight::Normal,
+                );
+            }
+            return;
+        }
+        if let Some(label) = &sample.label {
+            draw_glyph(
+                config,
+                canvas,
+                cx,
+                cy,
+                label,
+                config.fonts.label_size,
+                config.appearance.glyph_colour.paint(),
+                TextStyleWeight::Normal,
+            );
+            return;
+        }
+    }
+    if let Some(glyph) = config.fallback_glyph(&entry.name) {
+        draw_glyph(
+            config,
+            canvas,
+            cx,
+            cy,
+            glyph,
+            config.fonts.icon_size,
+            config.appearance.glyph_colour.paint(),
+            TextStyleWeight::Normal,
+        );
+    }
+}
+
+/// Draw one complete dock frame into `canvas`.
+pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
+    let displayed: Vec<&SceneEntry> = scene
+        .entries
+        .iter()
+        .filter(|entry| !entry.hidden && !entry.suppressed)
+        .collect();
+    let panels: Vec<(f64, f64)> = displayed
+        .iter()
+        .filter(|entry| entry.panel_open)
+        .map(|entry| (entry.slot, entry.panel_oh))
+        .collect();
+    let disc_slots: Vec<f64> = displayed
+        .iter()
+        .filter(|entry| !entry.panel_open)
+        .map(|entry| entry.slot)
+        .collect();
+    draw_pill_backdrop(
+        scene.config,
+        canvas,
+        scene.geometry,
+        scene.band_len,
+        &panels,
+        &disc_slots,
+    );
+    for entry in displayed {
+        let appear = entry.appear.clamp(0.0, 1.0);
+        if appear <= 0.001 {
+            continue;
+        }
+        if appear < 0.999 {
+            canvas.paint_group(appear, |group| draw_scene_entry(group, scene, entry));
+        } else {
+            draw_scene_entry(canvas, scene, entry);
+        }
+    }
+}
+
+/// Render one scene into PNG bytes at the given pixel scale.
+pub fn render_scene_png(scene: &DockScene<'_>, scale: f64) -> Result<Vec<u8>, UiError> {
+    let target = RenderTarget::new(scene.width, scene.height, scale);
+    HeadlessSurface::render_png(target, |canvas| {
+        if scene.opacity < 0.999 {
+            canvas.paint_group(scene.opacity.clamp(0.0, 1.0), |group| {
+                draw_scene(group, scene)
+            });
+        } else {
+            draw_scene(canvas, scene);
+        }
+    })
+}
+
+/// Render a row state directly.
+pub fn render_row_png(
+    config: &DockConfig,
+    row: &DockRow,
+    clock: &ClockState,
+    samples: &BTreeMap<String, AppletSample>,
+    scale: f64,
+) -> Result<Vec<u8>, UiError> {
+    let scene = DockScene::from_row(config, row, clock, samples);
+    render_scene_png(&scene, scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::DialTime;
+    use crate::config::DockConfig;
+    use crate::layout::dock_geometry;
+    use crate::row::DockRow;
+    use crate::state::OverflowMode;
+    use std::io::Cursor;
+
+    fn sample_map() -> BTreeMap<String, AppletSample> {
+        let mut samples = BTreeMap::new();
+        samples.insert("volume".into(), AppletSample::percent(72.0));
+        samples.insert("brightness".into(), AppletSample::percent(60.0));
+        samples.insert("workspaces".into(), AppletSample::label("3"));
+        samples
+    }
+
+    fn reference_scene<'a>(
+        config: &'a DockConfig,
+        geometry: &'a DockGeometry,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+    ) -> DockScene<'a> {
+        let icon_size = config.layout.icon_size;
+        let spacing = config.layout.spacing;
+        DockScene::manual(
+            config,
+            geometry,
+            vec![
+                SceneEntry {
+                    name: "volume".into(),
+                    slot: 0.0,
+                    hidden: false,
+                    suppressed: false,
+                    appear: 1.0,
+                    panel_open: false,
+                    panel_oh: icon_size,
+                },
+                SceneEntry {
+                    name: "brightness".into(),
+                    slot: icon_size + spacing,
+                    hidden: false,
+                    suppressed: false,
+                    appear: 1.0,
+                    panel_open: false,
+                    panel_oh: icon_size,
+                },
+                SceneEntry {
+                    name: "workspaces".into(),
+                    slot: 2.0 * (icon_size + spacing),
+                    hidden: false,
+                    suppressed: false,
+                    appear: 1.0,
+                    panel_open: false,
+                    panel_oh: icon_size,
+                },
+            ],
+            clock,
+            samples,
+        )
+    }
+
+    fn render_scene(scene: &DockScene<'_>) -> Vec<u8> {
+        render_scene_png(scene, 2.0).unwrap()
+    }
+
+    fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
+        let surface = cairo::ImageSurface::create_from_png(&mut Cursor::new(bytes)).unwrap();
+        let width = surface.width();
+        let height = surface.height();
+        let stride = surface.stride();
+        let mut rgba = Vec::new();
+        surface
+            .with_data(|data| {
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = (y * stride + x * 4) as usize;
+                        rgba.push(data[offset + 2]);
+                        rgba.push(data[offset + 1]);
+                        rgba.push(data[offset]);
+                        rgba.push(data[offset + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        (width, height, rgba)
+    }
+
+    #[test]
+    fn default_pill_matches_v1_cairo_reference_exactly() {
+        let expected_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../harness/expected/v1/dock-pill-default.png"
+        );
+        let expected_bytes = std::fs::read(expected_path).unwrap();
+        let (expected_w, expected_h, expected) = decode(&expected_bytes);
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let samples = sample_map();
+        let scene = reference_scene(&config, &geometry, &clock, &samples);
+        let actual_bytes = render_scene(&scene);
+        let (actual_w, actual_h, actual) = decode(&actual_bytes);
+        assert_eq!((actual_w, actual_h), (expected_w, expected_h));
+        let differing = expected
+            .chunks_exact(4)
+            .zip(actual.chunks_exact(4))
+            .filter(|(left, right)| left != right)
+            .count();
+        assert_eq!(differing, 0, "expected exact dock pill reference match");
+    }
+
+    #[test]
+    fn renders_are_deterministic_and_dimensions_follow_layout() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let samples = sample_map();
+        let scene = reference_scene(&config, &geometry, &clock, &samples);
+        assert_eq!(scene.width, 114.0);
+        assert_eq!(scene.height, 140.0);
+        let first = render_scene(&scene);
+        let second = render_scene(&scene);
+        assert_eq!(first, second);
+        let (width, height, _) = decode(&first);
+        assert_eq!((width, height), (228, 280));
+    }
+
+    #[test]
+    fn clock_hover_and_active_states_render_distinct_carets() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let samples = sample_map();
+        fn clock_scene<'a>(
+            config: &'a DockConfig,
+            geometry: &'a DockGeometry,
+            clock: &'a ClockState,
+            samples: &'a BTreeMap<String, AppletSample>,
+            caret_angle: f64,
+        ) -> DockScene<'a> {
+            let icon_size = config.layout.icon_size;
+            let spacing = config.layout.spacing;
+            let mut scene = DockScene::manual(
+                config,
+                geometry,
+                vec![
+                    SceneEntry {
+                        name: "overflow".into(),
+                        slot: icon_size + spacing,
+                        hidden: false,
+                        suppressed: false,
+                        appear: 1.0,
+                        panel_open: false,
+                        panel_oh: icon_size,
+                    },
+                    SceneEntry {
+                        name: "workspaces".into(),
+                        slot: 2.0 * (icon_size + spacing),
+                        hidden: false,
+                        suppressed: false,
+                        appear: 1.0,
+                        panel_open: false,
+                        panel_oh: icon_size,
+                    },
+                ],
+                clock,
+                samples,
+            );
+            scene.caret_angle = caret_angle;
+            scene
+        }
+        let resting = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let hovered = ClockState::hovering(DialTime::fixed(12, 0, 0));
+        let active = ClockState::active(DialTime::fixed(12, 0, 0));
+        let base = render_scene_png(
+            &clock_scene(&config, &geometry, &resting, &samples, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let hover = render_scene_png(
+            &clock_scene(&config, &geometry, &hovered, &samples, 0.0),
+            2.0,
+        )
+        .unwrap();
+        let active_bytes = render_scene_png(
+            &clock_scene(
+                &config,
+                &geometry,
+                &active,
+                &samples,
+                std::f64::consts::PI / 2.0,
+            ),
+            2.0,
+        )
+        .unwrap();
+        assert_ne!(base, hover);
+        assert_ne!(hover, active_bytes);
+    }
+
+    #[test]
+    fn row_scene_covers_default_reveal_and_move_states() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec![
+                "volume".into(),
+                "brightness".into(),
+                "workspaces".into(),
+                "wifi".into(),
+            ],
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let default_scene = DockScene::from_row(&config, &row, &clock, &samples);
+        let default_png = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        let (width, height, _) = decode(&default_png);
+        assert_eq!(width, (default_scene.width * 2.0) as i32);
+        assert_eq!(height, 280);
+
+        row.begin_reveal(0.0);
+        row.complete_session(0.0);
+        let revealed_png = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        assert_ne!(default_png, revealed_png);
+
+        row.enter_move_mode(0.0);
+        let move_png = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        assert_ne!(default_png, move_png);
+        let (move_width, move_height, _) = decode(&move_png);
+        assert_eq!((move_width, move_height), (68, 280));
+    }
+
+    #[test]
+    fn clock_modes_render_distinct_dock_frames() {
+        let mut config = DockConfig::default();
+        let samples = BTreeMap::new();
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec!["volume".into()],
+            "bottom-middle",
+            OverflowMode::Show,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let time = DialTime::fixed(12, 0, 0);
+        let clock = ClockState::resting(time);
+        let digital = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        config.appearance.clock.mode = crate::config::ClockMode::Analogue;
+        let analogue = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        config.appearance.clock.mode = crate::config::ClockMode::Clean;
+        let clean = render_row_png(&config, &row, &clock, &samples, 2.0).unwrap();
+        assert_ne!(digital, analogue);
+        assert_ne!(analogue, clean);
+    }
+}

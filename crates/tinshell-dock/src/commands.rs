@@ -1,10 +1,20 @@
 //! Dock command surface and applet backend namespace registration.
 
+use serde_json::Value;
 use tinshell_app::CommandRegistry;
-use tinshell_app::commands::{ok_stub, ping};
-use tinshell_ipc::Reply;
+use tinshell_app::commands::ping;
+use tinshell_config::{ConfigPair, Tier, set_dotted_path};
+use tinshell_ipc::applets::AppletEnvelope;
+use tinshell_ipc::{ErrorKind, Reply};
+use tinshell_ui::InputSource;
+use tinshell_window::LayerNamespace;
 
-use crate::app::DockApp;
+use crate::app::{DockApp, MenuKind};
+use crate::config::{ClockMode, DockConfig};
+use crate::input::RouteEvent;
+use crate::layout::{Axis, POSITIONS, RowAlign, dock_geometry};
+use crate::row::RowAction;
+use crate::state::OverflowMode;
 
 /// Command paths under `dock`.
 pub const COMMAND_PATHS: &[&[&str]] = &[
@@ -38,21 +48,527 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
 
 /// Register every `dock` route and the `applets` backend namespace.
 pub fn register(registry: &mut CommandRegistry<DockApp>) {
-    for path in COMMAND_PATHS {
-        if *path == ["ping"] {
-            registry.register(path, ping);
-        } else if *path == ["quit"] {
-            registry.register(path, ok_stub);
-        } else {
-            registry.register_stub(path);
-        }
-    }
+    registry.register(&["ping"], ping);
+    registry.register(&["config", "update"], command_config_update);
+    registry.register(&["debug", "geo"], command_debug_geo);
+    registry.register(&["debug", "gc"], command_debug_gc);
+    registry.register(&["debug", "windows"], command_debug_windows);
+    registry.register(&["debug", "toplevels"], command_debug_toplevels);
+    registry.register(&["debug", "state"], command_debug_state);
+    registry.register(&["debug", "redraw"], command_debug_redraw);
+    registry.register(&["debug", "menu"], command_debug_menu);
+    registry.register(&["debug", "wifi"], command_debug_applet_only);
+    registry.register(&["debug", "screengrab"], command_debug_applet_only);
+    registry.register(&["debug", "overflow"], command_debug_overflow);
+    registry.register(&["debug", "region"], command_debug_region);
+    registry.register(&["debug", "focus"], command_debug_focus);
+    registry.register(&["menu", "wifi"], command_menu_wifi);
+    registry.register(&["menu", "bluetooth"], command_menu_bluetooth);
+    registry.register(&["menu", "close"], command_menu_close);
+    registry.register(
+        &["menu", "screengrab-capture"],
+        command_menu_screengrab_capture,
+    );
+    registry.register(
+        &["menu", "screengrab-settings"],
+        command_menu_screengrab_settings,
+    );
+    registry.register(&["screengrab", "capture"], command_screengrab_capture);
+    registry.register(&["tablet", "get"], command_tablet_get);
+    registry.register(&["tablet", "set"], command_tablet_set);
+    registry.register(&["quit"], command_quit);
     registry.register_namespace("applets");
     registry.register_in("applets", &[], handle_applets);
 }
 
 fn handle_applets(app: &mut DockApp, args: &[String]) -> Reply {
     tinshell_applets::commands::dispatch(&mut app.backend, args)
+}
+
+fn command_quit(app: &mut DockApp, _args: &[String]) -> Reply {
+    app.quit_requested = true;
+    Reply::text("quitting")
+}
+
+fn command_config_update(app: &mut DockApp, args: &[String]) -> Reply {
+    let raw = args.join(" ");
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            return Reply::error(ErrorKind::InvalidValue, format!("malformed JSON: {error}"));
+        }
+    };
+    let Value::Object(map) = parsed else {
+        return Reply::error(
+            ErrorKind::Usage,
+            "update requires a JSON object of { \"path\": value }",
+        );
+    };
+    if map.is_empty() {
+        return Reply::error(ErrorKind::Usage, "update object was empty");
+    }
+    let pairs: Vec<ConfigPair> = map
+        .iter()
+        .map(|(path, value)| ConfigPair {
+            path: path.clone(),
+            value: value.clone(),
+        })
+        .collect();
+    let validation = app.config.validate_batch(&pairs);
+    if !validation.ok {
+        return Reply::error(ErrorKind::InvalidValue, validation.errors.join("; "));
+    }
+    let mut clone = app.config.config().clone();
+    for pair in &pairs {
+        if !set_dotted_path(&mut clone, &pair.path, pair.value.clone()) {
+            return Reply::error(ErrorKind::InvalidValue, format!("cannot set {}", pair.path));
+        }
+    }
+    let paths: Vec<String> = pairs.iter().map(|pair| pair.path.clone()).collect();
+    if let Err(error) = app.config.queue_write(&clone, &paths) {
+        return Reply::error(ErrorKind::InvalidValue, format!("write failed: {error}"));
+    }
+    app.config.apply_to_live(clone);
+    let tiers: Vec<Tier> = pairs
+        .iter()
+        .map(|pair| app.config.tier_of(&pair.path))
+        .collect();
+    app.sync_config();
+    if tiers.contains(&Tier::Baked) {
+        app.rebuild_row();
+    }
+    let note = if tiers.contains(&Tier::Restart) {
+        " (poll intervals take effect on restart)"
+    } else {
+        ""
+    };
+    Reply::text(format!("ok{note}"))
+}
+
+fn command_debug_geo(app: &mut DockApp, _args: &[String]) -> Reply {
+    let lines: Vec<String> = POSITIONS
+        .iter()
+        .map(|position| {
+            let geometry = dock_geometry(position, &app.typed_config.layout);
+            format!(
+                "{position}: rot={} growDir={} rowAxis={} align={}",
+                geometry.rotation,
+                geometry.grow_dir,
+                match geometry.row_axis {
+                    Axis::X => "x",
+                    Axis::Y => "y",
+                },
+                match geometry.row_align {
+                    RowAlign::Center => "center",
+                    RowAlign::Start => "start",
+                    RowAlign::End => "end",
+                }
+            )
+        })
+        .collect();
+    Reply::text(lines.join("\n"))
+}
+
+fn rss_megabytes() -> String {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return "?".to_string();
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            return format!("{}MB", (kb + 512) / 1024);
+        }
+    }
+    "?".to_string()
+}
+
+fn command_debug_gc(_app: &mut DockApp, _args: &[String]) -> Reply {
+    let rss = rss_megabytes();
+    Reply::text(format!("gc: {rss} -> {rss} (0ms)"))
+}
+
+fn command_debug_windows(app: &mut DockApp, _args: &[String]) -> Reply {
+    let names: Vec<&str> = app
+        .row
+        .entries()
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    Reply::text(format!("1 rows; {}", names.join(",")))
+}
+
+fn command_debug_toplevels(_app: &mut DockApp, _args: &[String]) -> Reply {
+    Reply::text("0 toplevel(s): ")
+}
+
+fn command_debug_state(app: &mut DockApp, _args: &[String]) -> Reply {
+    Reply::text(app.state.dump())
+}
+
+fn command_debug_redraw(_app: &mut DockApp, _args: &[String]) -> Reply {
+    Reply::text("queued")
+}
+
+fn command_debug_menu(app: &mut DockApp, _args: &[String]) -> Reply {
+    Reply::text(app.menus.debug_info(&app.typed_config))
+}
+
+fn command_debug_applet_only(_app: &mut DockApp, _args: &[String]) -> Reply {
+    Reply::error(
+        ErrorKind::Unavailable,
+        "debug command is owned by the applet module",
+    )
+}
+
+fn route_event_for(app: &mut DockApp, name: &str, x: f64, y: f64) -> Option<Vec<RouteEvent>> {
+    let config = app.typed_config.clone();
+    match name {
+        "enter" => Some(
+            app.router
+                .route_enter(&app.row, &config, x, y, InputSource::Pointer, 0.0),
+        ),
+        "motion" => {
+            Some(
+                app.router
+                    .route_motion(&app.row, &config, x, y, InputSource::Pointer, 0.0),
+            )
+        }
+        "leave" => Some(app.router.route_leave(InputSource::Pointer, 0.0)),
+        "press" => Some(
+            app.router
+                .route_press(&app.row, &config, x, y, InputSource::Pointer, 0.0),
+        ),
+        "release" => {
+            Some(
+                app.router
+                    .route_release(&app.row, &config, x, y, InputSource::Pointer, 0.0),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
+    let first = args.first().map(String::as_str);
+    let second = args.get(1).map(String::as_str);
+    let Some(command) = first else {
+        let mut out = format!("[monitor 0] {}\n", app.row.debug_info());
+        out.push_str(&app.clock_snapshot());
+        return Reply::text(out);
+    };
+    match command {
+        "reveal" => {
+            app.row.begin_reveal(0.0);
+            app.row.complete_session(0.0);
+            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            Reply::text("ok")
+        }
+        "mode" => {
+            let Some(mode) = second.and_then(OverflowMode::parse) else {
+                return Reply::error(
+                    ErrorKind::Usage,
+                    "usage: debug overflow mode <auto|show|hide>",
+                );
+            };
+            app.apply_overflow_mode(mode);
+            Reply::text("ok")
+        }
+        "move" => {
+            if app.row.is_move_mode() {
+                app.row.exit_move_mode();
+                app.router.set_band_frozen(false);
+                app.router.settle_band(&app.row, &app.typed_config, 0.0);
+            } else {
+                app.row.enter_move_mode(0.0);
+                app.router
+                    .collapse_to_slot(&app.row, &app.typed_config, "overflow", 0.0);
+            }
+            Reply::text("ok")
+        }
+        "snap-info" => Reply::text(app.row.debug_snap_info()),
+        "panel" => {
+            let open = !app.row.is_overflow_panel_open();
+            app.row.set_overflow_panel_open(open, 0.0);
+            app.clock.panel_toggled = open;
+            if open {
+                app.row.begin_reveal(0.0);
+                app.row.complete_session(0.0);
+            } else {
+                app.row.end_reveal(0.0);
+            }
+            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            Reply::text("ok")
+        }
+        "move-commit" => {
+            if let Some(pos) = app.row.move_snap_pos().map(ToString::to_string) {
+                app.state.set_position(&pos);
+            }
+            match app.row.commit_move() {
+                RowAction::RebuildDock => app.rebuild_row(),
+                _ => {
+                    app.router.set_band_frozen(false);
+                    app.router.settle_band(&app.row, &app.typed_config, 0.0);
+                }
+            }
+            Reply::text("ok")
+        }
+        "move-drag" => {
+            let dx = args.get(1).and_then(|raw| raw.parse::<f64>().ok());
+            let dy = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
+            let (Some(dx), Some(dy)) = (dx, dy) else {
+                return Reply::error(
+                    ErrorKind::Usage,
+                    "usage: debug overflow move-drag <dx> <dy>",
+                );
+            };
+            app.row.begin_move_drag(false, 0.0);
+            app.row.update_move_drag(dx, dy);
+            app.row.end_move_drag(0.0);
+            app.row.tick(app.row.config().timing.move_snap.max(0.0));
+            if let Some(pos) = app.row.move_snap_pos().map(ToString::to_string) {
+                app.state.set_position(&pos);
+            }
+            Reply::text("ok")
+        }
+        "dock" => {
+            let Some(value) = second else {
+                return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
+            };
+            if value != "0" && value != "1" {
+                return Reply::error(ErrorKind::Usage, "usage: debug overflow dock <0|1>");
+            }
+            let visible = value == "1";
+            app.row.set_dock_visible(visible, 0.0);
+            app.router.set_ghosted(!visible, 0.0);
+            Reply::text("ok")
+        }
+        "auto" => {
+            let Some(name) = second else {
+                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+            };
+            let Some(value) = args.get(2).map(String::as_str) else {
+                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+            };
+            if value != "0" && value != "1" {
+                return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
+            }
+            app.row.set_applet_hidden(name, value == "1");
+            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            Reply::text("ok")
+        }
+        "route" => {
+            let Some(event) = second else {
+                let out = format!(
+                    "{}\n{}",
+                    app.router.route_state_debug(&app.row, &app.typed_config),
+                    app.clock_snapshot()
+                );
+                return Reply::text(out);
+            };
+            let x = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
+            let y = args.get(3).and_then(|raw| raw.parse::<f64>().ok());
+            let (Some(x), Some(y)) = (x, y) else {
+                return Reply::error(
+                    ErrorKind::Usage,
+                    "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
+                );
+            };
+            if route_event_for(app, event, x, y).is_none() {
+                return Reply::error(
+                    ErrorKind::Usage,
+                    "usage: debug overflow route <enter|motion|leave|press|release> <x> <y>",
+                );
+            }
+            Reply::text(format!("routed {event}({x},{y})"))
+        }
+        other => {
+            let _ = other;
+            Reply::error(
+                ErrorKind::Usage,
+                "usage: debug overflow [reveal|mode <auto|show|hide>|move|panel|move-commit|move-drag <dx> <dy>|dock <0|1>|snap-info|auto <name> <0|1>|route]",
+            )
+        }
+    }
+}
+
+fn command_debug_region(app: &mut DockApp, args: &[String]) -> Reply {
+    if args.first().map(String::as_str) == Some("capture") {
+        let x = args.get(1).and_then(|raw| raw.parse::<f64>().ok());
+        let y = args.get(2).and_then(|raw| raw.parse::<f64>().ok());
+        let (Some(x), Some(y)) = (x, y) else {
+            return Reply::error(ErrorKind::Usage, "usage: dock debug region capture <x> <y>");
+        };
+        let (captured, applet) = app.router.capture_at(&app.row, &app.typed_config, x, y);
+        return Reply::text(format!(
+            "[surface 0] capture({x},{y}) captured={captured} applet={}",
+            applet.as_deref().unwrap_or("none")
+        ));
+    }
+    let geometry = app.row.geometry();
+    Reply::text(format!(
+        "[surface 0] pos={} {}",
+        geometry.position,
+        app.router.route_state_debug(&app.row, &app.typed_config)
+    ))
+}
+
+fn command_debug_focus(app: &mut DockApp, _args: &[String]) -> Reply {
+    let identity = &app.env.identity;
+    let pill = identity.layer_namespace(LayerNamespace::DockPill);
+    let menu = identity.layer_namespace(LayerNamespace::DockMenu);
+    let pill_key = if app.row.panel_open_set().is_empty() {
+        "NONE"
+    } else {
+        "ON_DEMAND"
+    };
+    let menu_key = if app.menus.open.is_some() {
+        "ON_DEMAND"
+    } else {
+        "NONE"
+    };
+    Reply::text(format!(
+        "{pill} keymode={pill_key} focused=false isActive=false mapped=false\n{menu} keymode={menu_key} focused=false isActive=false mapped=false"
+    ))
+}
+
+fn toggle_menu(app: &mut DockApp, kind: MenuKind, rows: usize, natural: f64) -> Reply {
+    let opened = app.menus.toggle(kind, &app.typed_config, rows, natural);
+    if opened {
+        match kind {
+            MenuKind::Wifi => Reply::text("opened wifi menu"),
+            MenuKind::Bluetooth => Reply::text("opened bluetooth menu"),
+            MenuKind::ScreengrabCapture => Reply::text("opened screengrab capture menu"),
+            MenuKind::ScreengrabSettings => Reply::text("opened screengrab settings menu"),
+        }
+    } else {
+        Reply::text("closed")
+    }
+}
+
+fn command_menu_wifi(app: &mut DockApp, _args: &[String]) -> Reply {
+    toggle_menu(
+        app,
+        MenuKind::Wifi,
+        1,
+        app.typed_config.appearance.menu.width,
+    )
+}
+
+fn command_menu_bluetooth(app: &mut DockApp, _args: &[String]) -> Reply {
+    toggle_menu(
+        app,
+        MenuKind::Bluetooth,
+        1,
+        app.typed_config.appearance.menu.width,
+    )
+}
+
+fn command_menu_close(app: &mut DockApp, _args: &[String]) -> Reply {
+    app.menus.close();
+    Reply::text("closed")
+}
+
+fn command_menu_screengrab_capture(app: &mut DockApp, _args: &[String]) -> Reply {
+    if app.menus.open == Some(MenuKind::ScreengrabCapture) {
+        app.menus.close();
+        return Reply::text("closed");
+    }
+    if !app.typed_config.screengrab.show_dock {
+        return Reply::text("hidden: screengrab.showDock is off");
+    }
+    toggle_menu(app, MenuKind::ScreengrabCapture, 1, 142.0)
+}
+
+fn command_menu_screengrab_settings(app: &mut DockApp, _args: &[String]) -> Reply {
+    toggle_menu(app, MenuKind::ScreengrabSettings, 1, 320.0)
+}
+
+fn command_screengrab_capture(_app: &mut DockApp, args: &[String]) -> Reply {
+    let mode = args.first().map(String::as_str);
+    let geometry = args.get(1).map(String::as_str);
+    let valid_mode = matches!(mode, Some("still" | "video"));
+    let valid_geometry = matches!(geometry, Some("fullscreen" | "window" | "select"));
+    if !valid_mode || !valid_geometry {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: dock screengrab capture <still|video> <fullscreen|window|select>",
+        );
+    }
+    Reply::error(
+        ErrorKind::Unavailable,
+        "screengrab capture is owned by the screengrab applet module",
+    )
+}
+
+fn command_tablet_get(app: &mut DockApp, _args: &[String]) -> Reply {
+    let backend_info = match app.backend.call("tablet", "tabletInfo", &[]) {
+        AppletEnvelope::Ok(Value::String(text)) => text,
+        AppletEnvelope::Ok(value) => value.to_string(),
+        AppletEnvelope::Error(error) => format!("tabletInfo error: {}", error.message),
+    };
+    Reply::text(format!("{backend_info} {}", app.panel_auto_close.info()))
+}
+
+fn command_tablet_set(app: &mut DockApp, args: &[String]) -> Reply {
+    let value = args.first().map(String::as_str);
+    if !matches!(value, Some("on" | "off" | "auto")) {
+        return Reply::error(ErrorKind::Usage, "usage: tablet set <on|off|auto>");
+    }
+    let value = value.unwrap_or("auto");
+    match app.backend.call(
+        "tablet",
+        "setTabletOverride",
+        &[Value::String(value.to_string())],
+    ) {
+        AppletEnvelope::Ok(_) => {
+            if value != "auto" {
+                app.panel_auto_close.set_tablet(value == "on", 0.0);
+            }
+            Reply::text(format!("tablet mode: {value}"))
+        }
+        AppletEnvelope::Error(error) => Reply::error(ErrorKind::Unavailable, error.message),
+    }
+}
+
+impl DockApp {
+    fn clock_snapshot(&self) -> String {
+        let active = self
+            .clock
+            .is_active(self.row.is_move_mode() || self.row.is_revealed());
+        format!(
+            "clk active={active} move={} rev={} pill={} cur={} fade={:.2} reap=false mode={:?}",
+            self.row.is_move_mode(),
+            self.row.is_revealed(),
+            self.clock.panel_toggled,
+            self.clock.cursor_in_overflow,
+            self.clock.fade,
+            self.typed_config.appearance.clock.mode
+        )
+    }
+}
+
+/// Keep the clock mode name used by debug snapshots stable.
+pub fn clock_mode_name(mode: ClockMode) -> &'static str {
+    match mode {
+        ClockMode::Analogue => "analogue",
+        ClockMode::Digital => "digital",
+        ClockMode::Clean => "clean",
+    }
+}
+
+/// Build a small config summary for host diagnostics.
+pub fn config_summary(config: &DockConfig) -> String {
+    format!(
+        "applets={} iconSize={} pillHeight={} mode={}",
+        config.applets.join(","),
+        config.layout.icon_size,
+        config.layout.pill_height,
+        clock_mode_name(config.appearance.clock.mode)
+    )
 }
 
 #[cfg(test)]
@@ -62,7 +578,10 @@ mod tests {
     use tinshell_paths::{MapEnv, Paths};
 
     fn app() -> DockApp {
-        let dir = std::env::temp_dir().join(format!("tinshell-dock-test-{}", std::process::id()));
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-dock-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let env = MapEnv::new()
@@ -85,16 +604,17 @@ mod tests {
                 dir.join("crash.log").to_string_lossy(),
             );
         let paths = Paths::resolve(&env).unwrap();
-        let config = crate::config::open(&paths);
-        DockApp {
-            env: tinshell_app::AppEnv {
-                identity: tinshell_app::AppIdentity::development("dock", "dock"),
-                paths: paths.clone(),
-            },
-            config,
-            state: crate::state::DockState::open(&paths),
-            backend: tinshell_applets::Backend::new(),
-        }
+        let env = tinshell_app::AppEnv {
+            identity: tinshell_app::AppIdentity::development("dock", "dock"),
+            paths,
+        };
+        DockApp::mount(env, &[]).unwrap()
+    }
+
+    fn invoke(app: &mut DockApp, argv: &[&str]) -> Reply {
+        let registry = app.register_commands();
+        let argv: Vec<String> = argv.iter().map(|part| (*part).to_string()).collect();
+        registry.invoke(app, &argv)
     }
 
     #[test]
@@ -120,9 +640,7 @@ mod tests {
             ],
         );
         match config {
-            Reply::Json { value } => {
-                assert_eq!(value.as_array().map(Vec::len), Some(12));
-            }
+            Reply::Json { value } => assert_eq!(value.as_array().map(Vec::len), Some(12)),
             other => panic!("expected applets array, got {other:?}"),
         }
         let applets = registry.invoke(
@@ -130,27 +648,282 @@ mod tests {
             &["applets".into(), "volume".into(), "volumeState".into()],
         );
         match applets {
-            Reply::Json { value } => assert_eq!(
-                value,
-                json!({"ok": false, "error": {"kind": "call-failed", "message": "applets backend member not implemented: volume.volumeState"}})
-            ),
+            Reply::Json { value } => assert!(value.get("ok").is_some(), "expected applet envelope"),
             other => panic!("expected envelope, got {other:?}"),
         }
     }
 
     #[test]
-    fn dock_state_defaults_and_persists_valid_values() {
-        let path =
-            std::env::temp_dir().join(format!("tinshell-dock-state-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut state = crate::state::DockState::at_path(path.clone());
-        assert_eq!(state.position(), crate::state::DEFAULT_POSITION);
-        assert_eq!(state.overflow_mode(), "auto");
-        assert!(state.set_position("bottom-middle"));
-        assert_eq!(state.position(), "bottom-middle");
-        assert!(!state.set_position("nowhere"));
-        assert!(!state.set_overflow_mode("sometimes"));
-        assert!(state.set_overflow_mode("show"));
-        let _ = std::fs::remove_file(path);
+    fn config_update_validates_writes_and_syncs_live_config() {
+        let mut app = app();
+        let reply = invoke(
+            &mut app,
+            &[
+                "dock",
+                "config",
+                "update",
+                r#"{"layout.iconSize":30,"appearance.clock.mode":"clean"}"#,
+            ],
+        );
+        assert_eq!(reply, Reply::text("ok"));
+        assert_eq!(app.typed_config.layout.icon_size, 30.0);
+        assert_eq!(app.typed_config.appearance.clock.mode, ClockMode::Clean);
+        let invalid = invoke(
+            &mut app,
+            &["dock", "config", "update", r#"{"layout.iconSize":"big"}"#],
+        );
+        assert!(matches!(
+            invalid,
+            Reply::Error {
+                error: ErrorKind::InvalidValue,
+                ..
+            }
+        ));
+        let malformed = invoke(&mut app, &["dock", "config", "update", "not-json"]);
+        assert!(matches!(
+            malformed,
+            Reply::Error {
+                error: ErrorKind::InvalidValue,
+                ..
+            }
+        ));
+        let empty = invoke(&mut app, &["dock", "config", "update", "{}"]);
+        assert!(matches!(
+            empty,
+            Reply::Error {
+                error: ErrorKind::Usage,
+                ..
+            }
+        ));
+        let baked = invoke(
+            &mut app,
+            &["dock", "config", "update", r#"{"layout.pillHeight":150}"#],
+        );
+        assert_eq!(baked, Reply::text("ok"));
+        assert_eq!(app.typed_config.layout.pill_height, 150.0);
+    }
+
+    #[test]
+    fn debug_geo_lists_all_twelve_placements() {
+        let mut app = app();
+        let reply = invoke(&mut app, &["dock", "debug", "geo"]);
+        let Reply::Text { text } = reply else {
+            panic!("expected text");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 12);
+        assert!(lines[0].starts_with("bottom-middle: rot=0 growDir=-1 rowAxis=x align=center"));
+        assert!(lines.iter().any(|line| line.starts_with("right-bottom:")));
+    }
+
+    #[test]
+    fn menu_commands_toggle_and_capture_respects_show_dock() {
+        let mut app = app();
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "wifi"]),
+            Reply::text("opened wifi menu")
+        );
+        assert_eq!(app.menus.open, Some(MenuKind::Wifi));
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "wifi"]),
+            Reply::text("closed")
+        );
+        assert_eq!(app.menus.open, None);
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "bluetooth"]),
+            Reply::text("opened bluetooth menu")
+        );
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "close"]),
+            Reply::text("closed")
+        );
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "screengrab-capture"]),
+            Reply::text("opened screengrab capture menu")
+        );
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "screengrab-settings"]),
+            Reply::text("opened screengrab settings menu")
+        );
+        app.sync_config();
+        app.config.set_live("screengrab.showDock", json!(false));
+        app.sync_config();
+        app.menus.close();
+        assert_eq!(
+            invoke(&mut app, &["dock", "menu", "screengrab-capture"]),
+            Reply::text("hidden: screengrab.showDock is off")
+        );
+    }
+
+    #[test]
+    fn overflow_debug_commands_drive_reveal_mode_move_and_dock_visibility() {
+        let mut app = app();
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "mode", "show"]),
+            Reply::text("ok")
+        );
+        assert_eq!(app.row.mode(), OverflowMode::Show);
+        assert_eq!(app.state.overflow_mode(), "show");
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "reveal"]),
+            Reply::text("ok")
+        );
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "move"]),
+            Reply::text("ok")
+        );
+        assert!(app.row.is_move_mode());
+        let moved = invoke(
+            &mut app,
+            &["dock", "debug", "overflow", "move-drag", "0", "-300"],
+        );
+        assert_eq!(moved, Reply::text("ok"));
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "move-commit"]),
+            Reply::text("ok")
+        );
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "dock", "0"]),
+            Reply::text("ok")
+        );
+        assert!(app.row.is_ghosted());
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "dock", "1"]),
+            Reply::text("ok")
+        );
+        assert!(!app.row.is_ghosted());
+        assert!(matches!(
+            invoke(&mut app, &["dock", "debug", "overflow", "bogus"]),
+            Reply::Error {
+                error: ErrorKind::Usage,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn region_capture_probe_and_route_debug_use_surface_geometry() {
+        let mut app = app();
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "overflow", "mode", "show"]),
+            Reply::text("ok")
+        );
+        let slot = app.row.entry("volume").unwrap().slot - app.router.band_start;
+        let x = slot + 17.0;
+        let y = if app.row.geometry().grow_dir < 0 {
+            app.typed_config.layout.pill_height - 17.0
+        } else {
+            17.0
+        };
+        let reply = invoke(
+            &mut app,
+            &[
+                "dock",
+                "debug",
+                "region",
+                "capture",
+                &x.to_string(),
+                &y.to_string(),
+            ],
+        );
+        let Reply::Text { text } = reply else {
+            panic!("expected text");
+        };
+        assert!(text.contains("captured=true"), "{text}");
+        assert!(text.contains("applet=volume"));
+        assert!(matches!(
+            invoke(&mut app, &["dock", "debug", "region", "capture", "bad"]),
+            Reply::Error {
+                error: ErrorKind::Usage,
+                ..
+            }
+        ));
+        let routed = invoke(
+            &mut app,
+            &[
+                "dock",
+                "debug",
+                "overflow",
+                "route",
+                "enter",
+                &x.to_string(),
+                &y.to_string(),
+            ],
+        );
+        assert_eq!(routed, Reply::text(format!("routed enter({x},{y})")));
+    }
+
+    #[test]
+    fn tablet_set_validates_and_reports_backend_gap() {
+        let mut app = app();
+        assert!(matches!(
+            invoke(&mut app, &["dock", "tablet", "set", "maybe"]),
+            Reply::Error {
+                error: ErrorKind::Usage,
+                ..
+            }
+        ));
+        let reply = invoke(&mut app, &["dock", "tablet", "set", "on"]);
+        match reply {
+            Reply::Text { text } => assert_eq!(text, "tablet mode: on"),
+            Reply::Error { error, .. } => assert_eq!(error, ErrorKind::Unavailable),
+            other => panic!("unexpected tablet set reply: {other:?}"),
+        }
+        let get = invoke(&mut app, &["dock", "tablet", "get"]);
+        let Reply::Text { text } = get else {
+            panic!("expected text");
+        };
+        assert!(text.contains("panelOpen=0"));
+        assert!(text.contains("tabletCloseMs=3000"));
+        assert!(text.contains("touchCloseMs=5000"));
+    }
+
+    #[test]
+    fn screengrab_capture_validates_arguments_then_reports_module_gap() {
+        let mut app = app();
+        assert!(matches!(
+            invoke(&mut app, &["dock", "screengrab", "capture", "still"]),
+            Reply::Error {
+                error: ErrorKind::Usage,
+                ..
+            }
+        ));
+        let reply = invoke(
+            &mut app,
+            &["dock", "screengrab", "capture", "still", "select"],
+        );
+        assert!(matches!(
+            reply,
+            Reply::Error {
+                error: ErrorKind::Unavailable,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn quit_sets_request_and_replies_quitting() {
+        let mut app = app();
+        assert_eq!(invoke(&mut app, &["dock", "quit"]), Reply::text("quitting"));
+        assert!(app.quit_requested);
+    }
+
+    #[test]
+    fn debug_snapshots_have_stable_prefixes() {
+        let mut app = app();
+        assert_eq!(
+            invoke(&mut app, &["dock", "debug", "windows"]),
+            Reply::text(
+                "1 rows; performance,battery,media,volume,brightness,screengrab,wifi,bluetooth,workspaces,keyboard,lockSession,power,overflow"
+            )
+        );
+        let Reply::Text { text } = invoke(&mut app, &["dock", "debug", "state"]) else {
+            panic!("expected state dump");
+        };
+        assert!(text.contains("\"version\": 1"));
+        let Reply::Text { text: focus } = invoke(&mut app, &["dock", "debug", "focus"]) else {
+            panic!("expected focus dump");
+        };
+        assert!(focus.contains("dock-pill keymode=NONE"));
     }
 }

@@ -1,7 +1,11 @@
-//! Dock config schema and defaults.
+//! Dock config schema, defaults and typed view.
 
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
 use serde_json::Value;
 use tinshell_config::{ConfigStore, Schema};
+use tinshell_draw::Paint;
 use tinshell_paths::Paths;
 
 pub const APP: &str = "dock";
@@ -18,4 +22,350 @@ pub fn defaults() -> Value {
 
 pub fn open(paths: &Paths) -> ConfigStore {
     ConfigStore::for_app(paths, APP, schema(), defaults())
+}
+
+/// Colour in config form: three 0..1 channels and an alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct ConfigColour {
+    pub rgb: [f64; 3],
+    pub alpha: f64,
+}
+
+impl ConfigColour {
+    pub fn paint(self) -> Paint {
+        Paint::new(self.rgb[0], self.rgb[1], self.rgb[2], self.alpha)
+    }
+
+    pub fn scaled_alpha(self, factor: f64) -> Paint {
+        Paint::new(self.rgb[0], self.rgb[1], self.rgb[2], self.alpha * factor)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct TextShadow {
+    pub rgb: [f64; 3],
+    pub alpha: f64,
+    pub offset: f64,
+}
+
+impl TextShadow {
+    pub fn paint(self, alpha: f64) -> Paint {
+        Paint::new(self.rgb[0], self.rgb[1], self.rgb[2], alpha)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutConfig {
+    pub icon_size: f64,
+    pub pill_height: f64,
+    pub spacing: f64,
+    pub margin_top: f64,
+    pub margin_bottom: f64,
+    pub margin_left: f64,
+    pub margin_right: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FontsConfig {
+    pub family: String,
+    pub icon_size: f64,
+    pub label_size: f64,
+    pub degree_size: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimingConfig {
+    pub framerate: f64,
+    pub clock_tick_ms: f64,
+    pub leave_grace: f64,
+    pub pill_anim: f64,
+    pub external_change: f64,
+    pub step_snap: f64,
+    pub appear_anim: f64,
+    pub appear_out_anim: f64,
+    pub fade_anim: f64,
+    pub tick_anim: f64,
+    pub overflow_idle: f64,
+    pub move_mode_timeout: f64,
+    pub recording_blink: f64,
+    pub menu_fade: f64,
+    pub move_snap: f64,
+    pub tablet_close_ms: f64,
+    pub touch_close_ms: f64,
+    pub workspace_poll: f64,
+    pub media_idle_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconsConfig {
+    pub volume_silent: String,
+    pub volume_low: String,
+    pub volume_high: String,
+    pub volume_muted: String,
+    pub brightness: String,
+    pub battery_idle: String,
+    pub media_playing: String,
+    pub media_paused: String,
+    pub wifi_disabled: String,
+    pub wifi_connected_strong: String,
+    pub bluetooth_disabled: String,
+    pub bluetooth_connected: String,
+    pub lock: String,
+    pub logout: String,
+    pub sleep: String,
+    pub overflow: String,
+    pub overflow_show_all: String,
+    pub overflow_hide_all: String,
+    pub overflow_auto: String,
+    pub overflow_move: String,
+    pub screengrab_idle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingColours {
+    pub volume: ConfigColour,
+    pub brightness: ConfigColour,
+    pub battery: BTreeMap<String, ConfigColour>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepColours {
+    pub overflow: Vec<ConfigColour>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thresholds {
+    pub battery_low: f64,
+    pub battery_warn: f64,
+    pub drag_dead_zone: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuConfig {
+    pub width: f64,
+    pub max_width: f64,
+    pub corner_radius: f64,
+    pub row_height: f64,
+    pub font_size: f64,
+    pub emoji_size: f64,
+    pub max_rows: usize,
+    pub bg: ConfigColour,
+    pub row_highlight: ConfigColour,
+    pub row_active: ConfigColour,
+    pub text: ConfigColour,
+    pub muted_text: ConfigColour,
+    pub accent: ConfigColour,
+    pub glow_alpha: f64,
+    pub danger: ConfigColour,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockMode {
+    Analogue,
+    Digital,
+    Clean,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClockLayout {
+    Stacked,
+    OneLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockConfig {
+    pub enabled: bool,
+    pub reappear_ms: f64,
+    pub transient_hold_ms: f64,
+    pub minor_ticks_per_gap: u32,
+    pub mode: ClockMode,
+    pub digital_layout: ClockLayout,
+    pub text: ConfigColour,
+    pub hour: ConfigColour,
+    pub minute: ConfigColour,
+    pub second: ConfigColour,
+    pub centre: ConfigColour,
+    pub dot: ConfigColour,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceConfig {
+    pub disc: ConfigColour,
+    pub unfilled: ConfigColour,
+    pub ring_thickness: f64,
+    pub backdrop: ConfigColour,
+    pub debug_fill: bool,
+    pub text_shadow: TextShadow,
+    pub glyph_colour: ConfigColour,
+    pub pct_text_colour: ConfigColour,
+    pub uptime_text_colour: ConfigColour,
+    pub disabled_disc: ConfigColour,
+    pub disabled_glyph: ConfigColour,
+    pub icons: IconsConfig,
+    pub ring_colours: RingColours,
+    pub step_colours: StepColours,
+    pub thresholds: Thresholds,
+    pub menu: MenuConfig,
+    pub recording_colour: ConfigColour,
+    pub clock: ClockConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreengrabConfig {
+    pub dir: String,
+    pub format: String,
+    pub jpeg_quality: f64,
+    pub codec: String,
+    pub framerate: f64,
+    pub video_quality: String,
+    pub name_template: String,
+    pub audio: bool,
+    pub cursor: bool,
+    pub notify: bool,
+    pub show_dock: bool,
+    pub overlay_pos: String,
+    pub overlay_offset: f64,
+    pub capture_mode: String,
+    pub hw_encode: bool,
+    pub vaapi_device: String,
+}
+
+/// Typed view of the live dock config used by geometry and drawing.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockConfig {
+    pub applets: Vec<String>,
+    pub layout: LayoutConfig,
+    pub fonts: FontsConfig,
+    pub timing: TimingConfig,
+    pub appearance: AppearanceConfig,
+    pub screengrab: ScreengrabConfig,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self::from_value(&serde_json::json!({}))
+    }
+}
+
+impl DockConfig {
+    /// Merge `value` over the shipped defaults and deserialize.
+    pub fn from_value(value: &Value) -> Self {
+        let mut merged = defaults();
+        tinshell_config::deep_merge(&mut merged, value);
+        serde_json::from_value(merged).expect("dock config defaults cover every field")
+    }
+
+    pub fn from_store(store: &ConfigStore) -> Self {
+        Self::from_value(store.config())
+    }
+
+    /// Backdrop-compensated disc alpha on the shared pill surface.
+    pub fn effective_disc_alpha(&self) -> f64 {
+        (self.appearance.disc.alpha - self.appearance.backdrop.alpha).clamp(0.0, 1.0)
+    }
+
+    pub fn backdrop_lift(&self) -> Paint {
+        Paint::new(
+            self.appearance.unfilled.rgb[0],
+            self.appearance.unfilled.rgb[1],
+            self.appearance.unfilled.rgb[2],
+            self.effective_disc_alpha() / 2.0,
+        )
+    }
+
+    pub fn disc_paint(&self) -> Paint {
+        Paint::new(
+            self.appearance.disc.rgb[0],
+            self.appearance.disc.rgb[1],
+            self.appearance.disc.rgb[2],
+            self.effective_disc_alpha(),
+        )
+    }
+
+    pub fn backdrop_paint(&self) -> Paint {
+        self.appearance.backdrop.paint()
+    }
+
+    /// Fallback glyph for an applet key when no applet module draws it.
+    pub fn fallback_glyph(&self, key: &str) -> Option<&str> {
+        let icons = &self.appearance.icons;
+        match key {
+            "volume" => Some(&icons.volume_high),
+            "brightness" => Some(&icons.brightness),
+            "battery" => Some(&icons.battery_idle),
+            "media" => Some(&icons.media_paused),
+            "screengrab" => Some(&icons.screengrab_idle),
+            "wifi" => Some(&icons.wifi_connected_strong),
+            "bluetooth" => Some(&icons.bluetooth_connected),
+            "lockSession" => Some(&icons.lock),
+            "power" => Some(&icons.logout),
+            "keyboard" => Some(&icons.lock),
+            "performance" => Some(&icons.volume_high),
+            "workspaces" => None,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_defaults_match_shipped_values() {
+        let config = DockConfig::default();
+        assert_eq!(config.layout.icon_size, 34.0);
+        assert_eq!(config.layout.pill_height, 140.0);
+        assert_eq!(config.layout.spacing, 6.0);
+        assert_eq!(config.fonts.family, "JetBrainsMono Nerd Font");
+        assert_eq!(config.appearance.backdrop.alpha, 0.35);
+        assert_eq!(config.appearance.ring_thickness, 2.5);
+        assert_eq!(config.appearance.clock.mode, ClockMode::Digital);
+        assert_eq!(config.appearance.clock.digital_layout, ClockLayout::Stacked);
+        assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
+        assert_eq!(config.appearance.icons.overflow, "\u{f0d8}");
+        assert_eq!(config.appearance.step_colours.overflow.len(), 4);
+        assert_eq!(config.timing.pill_anim, 300.0);
+        assert_eq!(config.timing.touch_close_ms, 5000.0);
+        assert!(config.screengrab.show_dock);
+        assert_eq!(config.applets.len(), 12);
+    }
+
+    #[test]
+    fn partial_json_inherits_shipped_defaults() {
+        let config = DockConfig::from_value(&serde_json::json!({
+            "layout": {"iconSize": 20},
+            "appearance": {"clock": {"mode": "analogue", "digitalLayout": "one-line"}}
+        }));
+        assert_eq!(config.layout.icon_size, 20.0);
+        assert_eq!(config.layout.pill_height, 140.0);
+        assert_eq!(config.appearance.clock.mode, ClockMode::Analogue);
+        assert_eq!(config.appearance.clock.digital_layout, ClockLayout::OneLine);
+        assert_eq!(config.appearance.clock.minor_ticks_per_gap, 3);
+    }
+
+    #[test]
+    fn backdrop_compensation_subtracts_backdrop_alpha() {
+        let config = DockConfig::default();
+        assert!((config.effective_disc_alpha() - 0.10).abs() < 1e-12);
+        let lift = config.backdrop_lift();
+        assert!((lift.a - 0.05).abs() < 1e-12);
+        assert!((lift.r - 0.9).abs() < 1e-12);
+        assert!((config.disc_paint().a - 0.10).abs() < 1e-12);
+        assert!((config.backdrop_paint().a - 0.35).abs() < 1e-12);
+    }
 }
