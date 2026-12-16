@@ -5,11 +5,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tinshell_services::settings::GSettingsClient;
 use tinshell_services::{NotificationAction, Urgency};
 
 use crate::notifd::{HintValue, NotificationEntry};
@@ -73,76 +71,24 @@ impl Default for GsettingsPersistence {
 
 impl NotificationPersistence for GsettingsPersistence {
     fn load(&self) -> Vec<NotificationEntry> {
-        let Some(output) = self.run(&["get", &self.schema, &self.key]) else {
+        let Some(stdout) = self.client().get(&self.schema, &self.key) else {
             return Vec::new();
         };
-        if !output.success {
-            return Vec::new();
-        }
-        parse_av(&output.stdout)
+        parse_av(&stdout)
     }
 
     fn save(&self, entries: &[NotificationEntry]) -> bool {
         let payload = format_av(entries);
-        self.run(&["set", &self.schema, &self.key, &payload])
-            .is_some_and(|output| output.success)
+        self.client().set(&self.schema, &self.key, &payload)
     }
 }
 
-struct CommandOutput {
-    success: bool,
-    stdout: String,
-}
-
 impl GsettingsPersistence {
-    fn run(&self, args: &[&str]) -> Option<CommandOutput> {
-        let mut command = Command::new(&self.program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in &self.env {
-            command.env(key, value);
-        }
-        let mut child = command.spawn().ok()?;
-        let stdout = child.stdout.take()?;
-        let stderr = child.stderr.take()?;
-        let (stdout_tx, stdout_rx) = mpsc::channel();
-        let (stderr_tx, stderr_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut reader = stdout;
-            let mut buffer = Vec::new();
-            let _ = reader.read_to_end(&mut buffer);
-            let _ = stdout_tx.send(buffer);
-        });
-        std::thread::spawn(move || {
-            let mut reader = stderr;
-            let mut buffer = Vec::new();
-            let _ = reader.read_to_end(&mut buffer);
-            let _ = stderr_tx.send(buffer);
-        });
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => return None,
-            }
-        };
-        let stdout = stdout_rx
-            .recv_timeout(Duration::from_millis(200))
-            .unwrap_or_default();
-        let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
-        Some(CommandOutput {
-            success: status.success(),
-            stdout: String::from_utf8_lossy(&stdout).to_string(),
-        })
+    fn client(&self) -> GSettingsClient {
+        GSettingsClient::new()
+            .with_program(self.program.clone())
+            .with_env_entries(self.env.clone())
+            .with_timeout(self.timeout)
     }
 }
 

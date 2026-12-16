@@ -9,8 +9,10 @@
 //! Production names match the names other software already knows. Development
 //! names carry a tag and never match production names.
 
+pub mod dbus;
 pub mod hyprland;
 pub mod pam;
+pub mod settings;
 pub mod systemd;
 
 use std::collections::BTreeMap;

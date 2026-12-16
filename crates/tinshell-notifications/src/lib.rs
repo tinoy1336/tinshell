@@ -10,7 +10,6 @@ pub mod centre;
 pub mod commands;
 pub mod config;
 pub mod daemon;
-pub mod dbus;
 pub mod identity;
 pub mod notifd;
 pub mod persistence;

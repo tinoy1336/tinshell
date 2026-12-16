@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
+use tinshell_services::dbus::{DbusError, NameOwner, SessionBus};
 use tinshell_services::{NotificationAction, Urgency};
 
 use tinshell_ui::{Key, Modifiers};
@@ -13,7 +14,6 @@ use crate::centre::{CentreAction, CentreKeyAction, CentreState};
 use crate::commands;
 use crate::config;
 use crate::daemon::BusTransport;
-use crate::dbus::{DbusError, NameOwner, SessionBus};
 use crate::notifd::{
     AcceptedNotification, HintValue, InvokeOutcome, NotificationEntry, NotificationInput,
     NotificationStore,

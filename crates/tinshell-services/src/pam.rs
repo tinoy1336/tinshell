@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 
 const PAM_SUCCESS: c_int = 0;
@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn pam_authenticate(pamh: *mut c_void, flags: c_int) -> c_int;
     fn pam_acct_mgmt(pamh: *mut c_void, flags: c_int) -> c_int;
     fn pam_end(pamh: *mut c_void, pam_status: c_int) -> c_int;
+    fn pam_strerror(pamh: *mut c_void, errnum: c_int) -> *const c_char;
 }
 
 /// Prompt styles in the PAM conversation.
@@ -119,6 +120,14 @@ pub enum PamOutcome {
     Other(i32),
 }
 
+/// PAM outcome with its raw return code and libpam error text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PamReport {
+    pub outcome: PamOutcome,
+    pub code: i32,
+    pub message: String,
+}
+
 impl PamOutcome {
     pub fn from_code(code: c_int) -> Self {
         match code {
@@ -142,13 +151,38 @@ impl PamOutcome {
     }
 }
 
+/// libpam error text for a return code.
+pub fn strerror(code: c_int) -> String {
+    let pointer = unsafe { pam_strerror(ptr::null_mut(), code) };
+    if pointer.is_null() {
+        return format!("PAM error {code}");
+    }
+    unsafe { CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .to_string()
+}
+
 /// Authenticate a user against a PAM service and check account validity.
 pub fn authenticate(service: &str, credentials: &PamCredentials) -> PamOutcome {
+    authenticate_detailed(service, credentials).outcome
+}
+
+/// Authenticate a user and return the raw PAM code and libpam error text with
+/// the classified outcome.
+pub fn authenticate_detailed(service: &str, credentials: &PamCredentials) -> PamReport {
     let Ok(service_c) = CString::new(service) else {
-        return PamOutcome::SystemError;
+        return PamReport {
+            outcome: PamOutcome::SystemError,
+            code: PAM_SYSTEM_ERR,
+            message: strerror(PAM_SYSTEM_ERR),
+        };
     };
     let Ok(user_c) = CString::new(credentials.username.as_str()) else {
-        return PamOutcome::SystemError;
+        return PamReport {
+            outcome: PamOutcome::SystemError,
+            code: PAM_SYSTEM_ERR,
+            message: strerror(PAM_SYSTEM_ERR),
+        };
     };
     let mut appdata = ConversationData {
         username: credentials.username.clone(),
@@ -168,19 +202,32 @@ pub fn authenticate(service: &str, credentials: &PamCredentials) -> PamOutcome {
         )
     };
     if start_code != PAM_SUCCESS || handle.is_null() {
-        return PamOutcome::from_code(start_code);
+        let outcome = PamOutcome::from_code(start_code);
+        let message = if start_code == PAM_SUCCESS {
+            strerror(PAM_SYSTEM_ERR)
+        } else {
+            strerror(start_code)
+        };
+        return PamReport {
+            outcome,
+            code: start_code,
+            message,
+        };
     }
     let auth_code = unsafe { pam_authenticate(handle, 0) };
-    let outcome = if auth_code == PAM_SUCCESS {
-        let account_code = unsafe { pam_acct_mgmt(handle, 0) };
-        PamOutcome::from_code(account_code)
+    let final_code = if auth_code == PAM_SUCCESS {
+        unsafe { pam_acct_mgmt(handle, 0) }
     } else {
-        PamOutcome::from_code(auth_code)
+        auth_code
     };
     unsafe {
         pam_end(handle, auth_code);
     }
-    outcome
+    PamReport {
+        outcome: PamOutcome::from_code(final_code),
+        code: final_code,
+        message: strerror(final_code),
+    }
 }
 
 struct ConversationData {
@@ -316,5 +363,18 @@ mod tests {
         };
         let outcome = authenticate("tinshell-missing-service", &credentials);
         assert!(!outcome.is_success());
+    }
+
+    #[test]
+    fn detailed_authentication_reports_libpam_error_text() {
+        let credentials = PamCredentials {
+            username: "tinshell-no-such-user".into(),
+            password: "x".into(),
+        };
+        let report = authenticate_detailed("tinshell-missing-service", &credentials);
+        assert!(!report.outcome.is_success());
+        assert_ne!(report.code, 0);
+        assert!(!report.message.is_empty());
+        assert!(!strerror(PAM_AUTH_ERR).is_empty());
     }
 }

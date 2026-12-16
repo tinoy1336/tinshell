@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use tinshell_services::NotificationAction;
-
-use crate::app::NotificationsApp;
-use crate::dbus::{
+use tinshell_services::dbus::{
     DbusError, DbusValue, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER,
     IncomingCall, Message, NameOwner, SessionBus, TYPE_METHOD_CALL,
 };
+
+use crate::app::NotificationsApp;
 use crate::notifd::{DaemonSignal, HintValue, NotificationInput};
 
 pub const NOTIFICATIONS_BUS: &str = "org.freedesktop.Notifications";

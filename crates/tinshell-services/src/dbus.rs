@@ -8,6 +8,9 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+/// Standard system bus socket path.
+pub const SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
+
 /// D-Bus wire failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DbusError {
@@ -824,7 +827,20 @@ impl SessionBus {
     pub fn connect_session() -> Result<Self, DbusError> {
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .map_err(|_| DbusError::Io("DBUS_SESSION_BUS_ADDRESS is unset".into()))?;
-        let address = BusAddress::parse(&address)?;
+        Self::connect_address(&address)
+    }
+
+    /// Connect to the system bus at `DBUS_SYSTEM_BUS_ADDRESS` or the standard
+    /// system socket.
+    pub fn connect_system() -> Result<Self, DbusError> {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
+            .unwrap_or_else(|_| format!("unix:path={SYSTEM_BUS_SOCKET}"));
+        Self::connect_address(&address)
+    }
+
+    /// Connect to one D-Bus address, authenticate and say `Hello`.
+    pub fn connect_address(address: &str) -> Result<Self, DbusError> {
+        let address = BusAddress::parse(address)?;
         let stream = address.connect()?;
         Self::from_stream(stream)
     }
@@ -924,7 +940,7 @@ impl SessionBus {
         }
     }
 
-    pub(crate) fn allocate_serial(&mut self) -> u32 {
+    pub fn allocate_serial(&mut self) -> u32 {
         let serial = self.next_serial.max(1);
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
         serial
