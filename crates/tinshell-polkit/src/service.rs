@@ -16,7 +16,6 @@ use crate::agent::{
     BeginInvocation, PromptSession, PromptStep,
 };
 use crate::dbus::bus::{BusCall, BusConnection, CALL_TIMEOUT, IncomingCall, MethodInvocation};
-use crate::dbus::wire::{MSG_METHOD_CALL, Value};
 use crate::helper::{self, HelperError, HelperOutcome};
 use crate::log::AgentLog;
 use crate::prompt::{IpcPromptClient, PromptClient, PromptHandle, PromptOutcome, PromptRequest};
@@ -24,6 +23,9 @@ use crate::protocol::{AGENT_INTROSPECTION_XML, BeginAuthentication, parse_cancel
 use crate::session::{
     CommandRunner, IdUserNameResolver, LoginctlSessionQuery, SessionQuery, SystemCommandRunner,
     UserNameResolver, resolve_session,
+};
+use tinshell_services::dbus::{
+    DbusValue, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH, TYPE_METHOD_CALL,
 };
 
 /// Default prompt dialog timeout.
@@ -82,17 +84,16 @@ impl DbusAuthority {
         Self { bus, names }
     }
 
-    fn subject_value(subject: &PolkitSubject) -> Value {
-        Value::Struct(vec![
-            Value::String(subject.kind.clone()),
-            Value::Dict {
-                key_sig: "s".to_string(),
-                value_sig: "v".to_string(),
-                entries: vec![(
-                    Value::String("session-id".to_string()),
-                    Value::Variant(Box::new(Value::String(subject.id.clone()))),
-                )],
-            },
+    fn subject_value(subject: &PolkitSubject) -> DbusValue {
+        DbusValue::Struct(vec![
+            DbusValue::String(subject.kind.clone()),
+            DbusValue::Dict(vec![(
+                DbusValue::String("session-id".to_string()),
+                DbusValue::Variant(
+                    "s".to_string(),
+                    Box::new(DbusValue::String(subject.id.clone())),
+                ),
+            )]),
         ])
     }
 }
@@ -106,8 +107,8 @@ impl AuthorityClient for DbusAuthority {
     ) -> Result<(), AuthorityError> {
         let body = vec![
             Self::subject_value(subject),
-            Value::String(locale.to_string()),
-            Value::String(object_path.to_string()),
+            DbusValue::String(locale.to_string()),
+            DbusValue::String(object_path.to_string()),
         ];
         self.bus
             .call(
@@ -128,7 +129,7 @@ impl AuthorityClient for DbusAuthority {
     fn unregister(&self, subject: &PolkitSubject, object_path: &str) -> Result<(), AuthorityError> {
         let body = vec![
             Self::subject_value(subject),
-            Value::String(object_path.to_string()),
+            DbusValue::String(object_path.to_string()),
         ];
         self.bus
             .call(
@@ -232,38 +233,42 @@ impl AgentLoop {
 
     fn handle_bus_call(&mut self, call: IncomingCall) {
         let message = &call.message;
-        if message.msg_type != MSG_METHOD_CALL {
+        if message.msg_type != TYPE_METHOD_CALL {
             let _ = call
                 .invocation
                 .reply_error(DBUS_UNKNOWN_METHOD, "unsupported message type");
             return;
         }
-        if message.path_header() != Some(self.names.polkit_agent_path.as_str()) {
+        if message.header_string(HEADER_PATH) != Some(self.names.polkit_agent_path.as_str()) {
             let _ = call
                 .invocation
                 .reply_error(DBUS_UNKNOWN_OBJECT, "unknown authentication agent object");
             return;
         }
-        if message.interface() == Some(DBUS_INTROSPECTABLE)
-            && message.member() == Some("Introspect")
+        if message.header_string(HEADER_INTERFACE) == Some(DBUS_INTROSPECTABLE)
+            && message.header_string(HEADER_MEMBER) == Some("Introspect")
         {
             let _ = call.invocation.reply_return(
                 "s",
-                vec![Value::String(AGENT_INTROSPECTION_XML.to_string())],
+                vec![DbusValue::String(AGENT_INTROSPECTION_XML.to_string())],
             );
             return;
         }
-        if message.interface() == Some(DBUS_PEER) && message.member() == Some("Ping") {
+        if message.header_string(HEADER_INTERFACE) == Some(DBUS_PEER)
+            && message.header_string(HEADER_MEMBER) == Some("Ping")
+        {
             let _ = call.invocation.reply_ok();
             return;
         }
-        if message.interface() != Some(self.names.polkit_agent_interface.as_str()) {
+        if message.header_string(HEADER_INTERFACE)
+            != Some(self.names.polkit_agent_interface.as_str())
+        {
             let _ = call
                 .invocation
                 .reply_error(DBUS_UNKNOWN_METHOD, "unknown interface");
             return;
         }
-        match message.member() {
+        match message.header_string(HEADER_MEMBER) {
             Some("BeginAuthentication") => match BeginAuthentication::from_message(message) {
                 Ok(begin) => self.handle_begin(begin, call.invocation),
                 Err(error) => {
@@ -849,15 +854,18 @@ mod tests {
     fn subject_value_uses_unix_session_detail() {
         let subject = PolkitSubject::unix_session("12");
         let value = DbusAuthority::subject_value(&subject);
-        let Value::Struct(parts) = value else {
+        let DbusValue::Struct(parts) = value else {
             panic!("subject struct");
         };
-        assert_eq!(parts[0], Value::String("unix-session".to_string()));
-        let Value::Dict { entries, .. } = &parts[1] else {
+        assert_eq!(parts[0], DbusValue::String("unix-session".to_string()));
+        let DbusValue::Dict(entries) = &parts[1] else {
             panic!("subject details");
         };
-        assert_eq!(entries[0].0, Value::String("session-id".to_string()));
-        assert_eq!(entries[0].1.deep_unwrap(), &Value::String("12".to_string()));
+        assert_eq!(entries[0].0, DbusValue::String("session-id".to_string()));
+        let DbusValue::Variant(_, session) = &entries[0].1 else {
+            panic!("subject detail variant");
+        };
+        assert_eq!(**session, DbusValue::String("12".to_string()));
     }
 
     struct RecordingInvocation {
@@ -1052,5 +1060,145 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, HelperOutcome::Cancelled);
+    }
+
+    struct PrivateBus {
+        child: std::process::Child,
+        dir: PathBuf,
+        address: String,
+        _keep_open: mpsc::Sender<()>,
+    }
+
+    impl PrivateBus {
+        fn start(name: &str) -> Self {
+            let base = std::env::temp_dir().join("willc-scratch");
+            let _ = std::fs::create_dir_all(&base);
+            let dir = base.join(format!("polkit-bus-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("bus.sock");
+            let address = format!("unix:path={}", sock.display());
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args([
+                    "--session",
+                    "--nofork",
+                    "--print-address=1",
+                    "--nopidfile",
+                    &format!("--address={address}"),
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("private dbus-daemon starts");
+            let stdout = child.stdout.take().unwrap();
+            let (sender, receiver) = mpsc::channel();
+            let (keep_open, keep_rx) = mpsc::channel::<()>();
+            thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut line = String::new();
+                let _ = BufReader::new(stdout).read_line(&mut line);
+                let _ = sender.send(line.trim().to_string());
+                let _ = keep_rx.recv();
+            });
+            let printed = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_default();
+            assert!(printed.starts_with("unix:path="), "no private bus address");
+            Self {
+                child,
+                dir,
+                address: printed,
+                _keep_open: keep_open,
+            }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn authority_registration_round_trips_on_a_private_bus() {
+        use tinshell_services::dbus::{
+            DbusValue as SharedValue, HEADER_DESTINATION, HEADER_INTERFACE, HEADER_MEMBER,
+            HEADER_PATH, HEADER_SENDER, Message as SharedMessage, NameOwner, SessionBus,
+            TYPE_METHOD_CALL,
+        };
+
+        let bus = PrivateBus::start("authority");
+        let quoted_address = bus.address.clone();
+        let expected_path = names().polkit_agent_path.clone();
+        let server_path = expected_path.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut session = SessionBus::connect_address(&quoted_address).unwrap();
+            assert!(matches!(
+                session.request_name(&names().polkit_authority_bus).unwrap(),
+                NameOwner::PrimaryOwner | NameOwner::AlreadyOwner
+            ));
+            ready_tx.send(()).unwrap();
+            for expected_member in [
+                "RegisterAuthenticationAgent",
+                "UnregisterAuthenticationAgent",
+            ] {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let call = loop {
+                    session.set_read_timeout(Duration::from_millis(100));
+                    if let Some(message) = session.read_message().unwrap() {
+                        break message;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no authority call");
+                };
+                assert_eq!(call.msg_type, TYPE_METHOD_CALL);
+                assert_eq!(call.header_string(HEADER_MEMBER), Some(expected_member));
+                assert_eq!(
+                    call.header_string(HEADER_INTERFACE),
+                    Some(names().polkit_authority_interface.as_str())
+                );
+                assert_eq!(
+                    call.header_string(HEADER_PATH),
+                    Some(names().polkit_authority_path.as_str())
+                );
+                let values = call.body_values().unwrap();
+                let SharedValue::Struct(parts) = &values[0] else {
+                    panic!("subject struct");
+                };
+                assert_eq!(parts[0], SharedValue::String("unix-session".into()));
+                let SharedValue::Dict(entries) = &parts[1] else {
+                    panic!("subject details");
+                };
+                let SharedValue::Variant(_, session_id) = &entries[0].1 else {
+                    panic!("session id variant");
+                };
+                assert_eq!(**session_id, SharedValue::String("7".into()));
+                if expected_member == "RegisterAuthenticationAgent" {
+                    assert_eq!(call.body_signature, "(sa{sv})ss");
+                    assert_eq!(values[1], SharedValue::String("en_CA.UTF-8".into()));
+                    assert_eq!(values[2], SharedValue::String(server_path.clone()));
+                } else {
+                    assert_eq!(call.body_signature, "(sa{sv})s");
+                    assert_eq!(values[1], SharedValue::String(server_path.clone()));
+                }
+                let mut reply = SharedMessage::method_return(1, call.serial, "", &[]).unwrap();
+                if let Some(sender) = call.header_string(HEADER_SENDER) {
+                    reply = reply
+                        .set_header(HEADER_DESTINATION, SharedValue::String(sender.to_string()));
+                }
+                session.write_message(&reply).unwrap();
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (connection, _incoming) = BusConnection::connect_address(&bus.address).unwrap();
+        let authority = DbusAuthority::new(Arc::new(connection), names());
+        let subject = PolkitSubject::unix_session("7");
+        authority
+            .register(&subject, "en_CA.UTF-8", &expected_path)
+            .unwrap();
+        authority.unregister(&subject, &expected_path).unwrap();
+        server.join().unwrap();
     }
 }

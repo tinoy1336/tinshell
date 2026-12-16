@@ -11,13 +11,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use thiserror::Error;
-
-use super::wire::{
-    MSG_ERROR, MSG_METHOD_CALL, MSG_METHOD_RETURN, Message, WireError, read_message_from,
+use tinshell_services::dbus::{
+    DbusError as SharedDbusError, DbusValue, HEADER_DESTINATION, HEADER_ERROR_NAME,
+    HEADER_REPLY_SERIAL, HEADER_SENDER, Message, TYPE_ERROR, TYPE_METHOD_CALL, TYPE_METHOD_RETURN,
 };
 
 /// Default system bus socket when the environment names no address.
 pub const SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
+/// Largest accepted message, matching the D-Bus protocol ceiling.
+const MAX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 /// Authentication and handshake timeout.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bounded authority call timeout.
@@ -44,9 +46,12 @@ pub enum BusError {
     Wire(String),
 }
 
-impl From<WireError> for BusError {
-    fn from(error: WireError) -> Self {
-        BusError::Wire(error.to_string())
+impl From<SharedDbusError> for BusError {
+    fn from(error: SharedDbusError) -> Self {
+        match error {
+            SharedDbusError::Remote(message) => BusError::Call(message),
+            other => BusError::Wire(other.to_string()),
+        }
     }
 }
 
@@ -58,7 +63,7 @@ pub struct BusCall<'a> {
     pub interface: &'a str,
     pub member: &'a str,
     pub signature: &'a str,
-    pub body: Vec<super::wire::Value>,
+    pub body: Vec<DbusValue>,
 }
 
 /// Delivered method call on the agent connection.
@@ -91,18 +96,21 @@ impl MethodInvocation {
     }
 
     /// Send a method return with a body. Returns false if already answered.
-    pub fn reply_return(&self, signature: &str, body: Vec<super::wire::Value>) -> bool {
+    pub fn reply_return(&self, signature: &str, body: Vec<DbusValue>) -> bool {
         if self.replied.swap(true, Ordering::SeqCst) {
             return false;
         }
         let serial = self.shared.alloc_serial();
-        let message = Message::method_return(
+        let message = match method_return_message(
             serial,
             self.sender.as_deref(),
             self.call_serial,
             signature,
-            body,
-        );
+            &body,
+        ) {
+            Ok(message) => message,
+            Err(_) => return false,
+        };
         self.shared.send(&message).is_ok()
     }
 
@@ -112,15 +120,52 @@ impl MethodInvocation {
             return false;
         }
         let serial = self.shared.alloc_serial();
-        let message = Message::error(
+        let message = match error_reply_message(
             serial,
             self.sender.as_deref(),
             self.call_serial,
             error_name,
             error_message,
-        );
+        ) {
+            Ok(message) => message,
+            Err(_) => return false,
+        };
         self.shared.send(&message).is_ok()
     }
+}
+
+fn method_return_message(
+    serial: u32,
+    destination: Option<&str>,
+    reply_serial: u32,
+    signature: &str,
+    values: &[DbusValue],
+) -> Result<Message, BusError> {
+    let mut message = Message::method_return(serial, reply_serial, signature, values)?;
+    if let Some(destination) = destination.filter(|value| !value.is_empty()) {
+        message = message.set_header(
+            HEADER_DESTINATION,
+            DbusValue::String(destination.to_string()),
+        );
+    }
+    Ok(message)
+}
+
+fn error_reply_message(
+    serial: u32,
+    destination: Option<&str>,
+    reply_serial: u32,
+    error_name: &str,
+    error_message: &str,
+) -> Result<Message, BusError> {
+    let mut message = Message::error_message(serial, reply_serial, error_name, error_message)?;
+    if let Some(destination) = destination.filter(|value| !value.is_empty()) {
+        message = message.set_header(
+            HEADER_DESTINATION,
+            DbusValue::String(destination.to_string()),
+        );
+    }
+    Ok(message)
 }
 
 struct Shared {
@@ -144,6 +189,7 @@ impl Shared {
         if self.closed.load(Ordering::SeqCst) {
             return Err(BusError::Closed);
         }
+        validate_outgoing(message)?;
         let bytes = message.encode()?;
         let mut writer = self
             .writer
@@ -172,8 +218,8 @@ impl Shared {
             call.interface,
             call.member,
             call.signature,
-            call.body,
-        );
+            &call.body,
+        )?;
         if let Err(error) = self.send(&message) {
             self.pending
                 .lock()
@@ -183,13 +229,20 @@ impl Shared {
         }
         match reply_rx.recv_timeout(timeout) {
             Ok(response) => {
-                if response.msg_type == MSG_ERROR {
+                if response.msg_type == TYPE_ERROR {
                     let name = response
-                        .error_name()
+                        .header_string(HEADER_ERROR_NAME)
                         .unwrap_or("org.freedesktop.DBus.Error.Failed")
                         .to_string();
-                    let message = response.first_string().unwrap_or("").to_string();
-                    Err(BusError::Call(format_call_error(&name, &message)))
+                    let text = response
+                        .body_values()
+                        .ok()
+                        .and_then(|values| match values.first() {
+                            Some(DbusValue::String(text)) => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    Err(BusError::Call(format_call_error(&name, &text)))
                 } else {
                     Ok(response)
                 }
@@ -283,7 +336,14 @@ impl BusConnection {
                 HANDSHAKE_TIMEOUT,
             )
             .inspect_err(|_| connection.shutdown())?;
-        let unique_name = hello.first_string().unwrap_or("").to_string();
+        let unique_name = hello
+            .body_values()
+            .ok()
+            .and_then(|values| match values.first() {
+                Some(DbusValue::String(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         if unique_name.is_empty() {
             connection.shutdown();
             return Err(BusError::Auth("Hello returned no unique name".to_string()));
@@ -343,10 +403,10 @@ impl Drop for BusConnection {
 fn reader_loop(mut stream: UnixStream, shared: Arc<Shared>, calls_tx: Sender<IncomingCall>) {
     while let Ok(message) = read_message_from(&mut stream) {
         match message.msg_type {
-            MSG_METHOD_CALL => {
+            TYPE_METHOD_CALL => {
                 let invocation = MethodInvocation {
                     shared: shared.clone(),
-                    sender: message.sender().map(str::to_string),
+                    sender: message.header_string(HEADER_SENDER).map(str::to_string),
                     call_serial: message.serial,
                     replied: Arc::new(AtomicBool::new(false)),
                 };
@@ -360,8 +420,8 @@ fn reader_loop(mut stream: UnixStream, shared: Arc<Shared>, calls_tx: Sender<Inc
                     break;
                 }
             }
-            MSG_METHOD_RETURN | MSG_ERROR => {
-                let Some(reply_serial) = message.reply_serial() else {
+            TYPE_METHOD_RETURN | TYPE_ERROR => {
+                let Some(reply_serial) = message.header_u32(HEADER_REPLY_SERIAL) else {
                     continue;
                 };
                 let pending = shared
@@ -385,6 +445,80 @@ fn reader_loop(mut stream: UnixStream, shared: Arc<Shared>, calls_tx: Sender<Inc
         std::mem::take(&mut *guard)
     };
     drop(pending);
+}
+
+fn validate_outgoing(message: &Message) -> Result<(), BusError> {
+    if message.serial == 0 {
+        return Err(BusError::Wire("zero message serial".to_string()));
+    }
+    if matches!(message.msg_type, TYPE_METHOD_RETURN | TYPE_ERROR)
+        && message.header_u32(HEADER_REPLY_SERIAL).is_none()
+    {
+        return Err(BusError::Wire("missing reply serial header".to_string()));
+    }
+    if message.msg_type == TYPE_ERROR && message.header_string(HEADER_ERROR_NAME).is_none() {
+        return Err(BusError::Wire("missing error name header".to_string()));
+    }
+    if message.body_signature.is_empty() && !message.body.is_empty() {
+        return Err(BusError::Wire("body without signature".to_string()));
+    }
+    if !message.body_signature.is_empty() {
+        message.body_values()?;
+    }
+    Ok(())
+}
+
+fn read_message_from<R: Read>(reader: &mut R) -> io::Result<Message> {
+    let mut fixed = [0u8; 16];
+    reader.read_exact(&mut fixed)?;
+    if fixed[0] != b'l' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "only little-endian messages are supported",
+        ));
+    }
+    if fixed[3] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported D-Bus protocol version",
+        ));
+    }
+    let serial = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
+    if serial == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zero message serial",
+        ));
+    }
+    let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
+    let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
+    let header_end = (16 + fields_len).div_ceil(8) * 8;
+    let total = header_end + body_len;
+    if total > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(total);
+    bytes.extend_from_slice(&fixed);
+    let remaining = total.saturating_sub(16);
+    if remaining > 0 {
+        let mut rest = vec![0u8; remaining];
+        reader.read_exact(&mut rest)?;
+        bytes.extend_from_slice(&rest);
+    }
+    Message::decode(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+#[cfg(test)]
+fn write_message_to<W: Write>(writer: &mut W, message: &Message) -> io::Result<()> {
+    let bytes = message
+        .encode()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    writer.write_all(&bytes)?;
+    writer.flush()
 }
 
 /// System bus address from the environment, or the standard socket.
@@ -525,15 +659,17 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbus::wire::{MSG_METHOD_CALL, Value, read_message_from, write_message_to};
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicU32;
+    use tinshell_services::dbus::HEADER_MEMBER;
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
     fn temp_socket(name: &str) -> PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir().join("willc-scratch");
+        let _ = std::fs::create_dir_all(&base);
+        base.join(format!(
             "tinshell-polkit-bus-{}-{n}-{name}.sock",
             std::process::id()
         ))
@@ -603,20 +739,25 @@ mod tests {
             assert_eq!(begin, b"BEGIN\r\n");
 
             let hello = read_message_from(&mut stream).unwrap();
-            assert_eq!(hello.msg_type, MSG_METHOD_CALL);
-            assert_eq!(hello.member(), Some("Hello"));
-            let hello_reply = Message::method_return(
+            assert_eq!(hello.msg_type, TYPE_METHOD_CALL);
+            assert_eq!(hello.header_string(HEADER_MEMBER), Some("Hello"));
+            let hello_reply = method_return_message(
                 hello.serial,
-                hello.sender(),
+                hello.header_string(HEADER_SENDER),
                 hello.serial,
                 "s",
-                vec![Value::String(":1.9".to_string())],
-            );
+                &[DbusValue::String(":1.9".to_string())],
+            )
+            .unwrap();
             write_message_to(&mut stream, &hello_reply).unwrap();
 
             let call = read_message_from(&mut stream).unwrap();
-            assert_eq!(call.member(), Some("RegisterAuthenticationAgent"));
-            let call_reply = Message::method_return(call.serial, None, call.serial, "", vec![]);
+            assert_eq!(
+                call.header_string(HEADER_MEMBER),
+                Some("RegisterAuthenticationAgent")
+            );
+            let call_reply =
+                method_return_message(call.serial, None, call.serial, "", &[]).unwrap();
             write_message_to(&mut stream, &call_reply).unwrap();
 
             let incoming = Message::method_call(
@@ -626,13 +767,14 @@ mod tests {
                 "org.freedesktop.PolicyKit1.AuthenticationAgent",
                 "CancelAuthentication",
                 "s",
-                vec![Value::String("cookie-x".to_string())],
-            );
+                &[DbusValue::String("cookie-x".to_string())],
+            )
+            .unwrap();
             write_message_to(&mut stream, &incoming).unwrap();
             let reply = read_message_from(&mut stream).unwrap();
-            assert_eq!(reply.msg_type, MSG_METHOD_RETURN);
-            assert_eq!(reply.reply_serial(), Some(77));
-            assert_eq!(reply.string_header(4), None);
+            assert_eq!(reply.msg_type, TYPE_METHOD_RETURN);
+            assert_eq!(reply.header_u32(HEADER_REPLY_SERIAL), Some(77));
+            assert_eq!(reply.header_string(HEADER_ERROR_NAME), None);
         });
         let (connection, incoming) =
             BusConnection::connect_address(&format!("unix:path={}", path.display())).unwrap();
@@ -650,11 +792,17 @@ mod tests {
                 Duration::from_secs(2),
             )
             .unwrap();
-        assert_eq!(reply.msg_type, MSG_METHOD_RETURN);
+        assert_eq!(reply.msg_type, TYPE_METHOD_RETURN);
 
         let call = incoming.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(call.message.member(), Some("CancelAuthentication"));
-        assert_eq!(call.message.body[0], Value::String("cookie-x".to_string()));
+        assert_eq!(
+            call.message.header_string(HEADER_MEMBER),
+            Some("CancelAuthentication")
+        );
+        assert_eq!(
+            call.message.body_values().unwrap()[0],
+            DbusValue::String("cookie-x".to_string())
+        );
         assert!(call.invocation.reply_ok());
         assert!(!call.invocation.reply_ok());
         server.join().unwrap();
@@ -685,24 +833,25 @@ mod tests {
                 begin.push(byte[0]);
             }
             let hello = read_message_from(&mut stream).unwrap();
-            let hello_reply = Message::method_return(
+            let hello_reply = method_return_message(
                 hello.serial,
-                hello.sender(),
+                hello.header_string(HEADER_SENDER),
                 hello.serial,
                 "s",
-                vec![Value::String(":1.4".to_string())],
-            );
+                &[DbusValue::String(":1.4".to_string())],
+            )
+            .unwrap();
             write_message_to(&mut stream, &hello_reply).unwrap();
             let call = read_message_from(&mut stream).unwrap();
-            let err = Message::error(
+            let err = error_reply_message(
                 call.serial,
                 None,
                 call.serial,
                 "org.freedesktop.PolicyKit1.Error.NotAuthorized",
                 "denied",
-            );
+            )
+            .unwrap();
             write_message_to(&mut stream, &err).unwrap();
-            // Keep the connection open until the client shuts it down.
             let _ = stream.read(&mut [0_u8; 1]);
         });
         let (connection, _incoming) =
@@ -727,5 +876,53 @@ mod tests {
         connection.shutdown();
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn bare_header(msg_type: u8, serial: u32, body_len: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 16];
+        bytes[0] = b'l';
+        bytes[1] = msg_type;
+        bytes[3] = 1;
+        bytes[4..8].copy_from_slice(&body_len.to_le_bytes());
+        bytes[8..12].copy_from_slice(&serial.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn framing_rejects_bad_version_serial_size_and_truncation() {
+        let mut bad_endian = bare_header(TYPE_METHOD_RETURN, 1, 0);
+        bad_endian[0] = b'B';
+        assert!(read_message_from(&mut std::io::Cursor::new(bad_endian)).is_err());
+
+        let mut bad_version = bare_header(TYPE_METHOD_RETURN, 1, 0);
+        bad_version[3] = 9;
+        assert!(read_message_from(&mut std::io::Cursor::new(bad_version)).is_err());
+
+        let zero_serial = bare_header(TYPE_METHOD_RETURN, 0, 0);
+        assert!(read_message_from(&mut std::io::Cursor::new(zero_serial)).is_err());
+
+        let oversized = bare_header(TYPE_METHOD_RETURN, 1, MAX_MESSAGE_BYTES as u32 + 1);
+        assert!(read_message_from(&mut std::io::Cursor::new(oversized)).is_err());
+
+        let truncated = bare_header(TYPE_METHOD_RETURN, 1, 8);
+        assert!(read_message_from(&mut std::io::Cursor::new(truncated)).is_err());
+    }
+
+    #[test]
+    fn outgoing_validation_rejects_missing_headers_and_body_signature() {
+        let mut no_reply_serial = Message::new(TYPE_METHOD_RETURN, 1);
+        no_reply_serial.body_signature = String::new();
+        assert!(validate_outgoing(&no_reply_serial).is_err());
+
+        let mut no_error_name = Message::new(TYPE_ERROR, 1);
+        no_error_name = no_error_name.set_header(HEADER_REPLY_SERIAL, DbusValue::UInt32(1));
+        assert!(validate_outgoing(&no_error_name).is_err());
+
+        let mut no_signature = Message::new(TYPE_METHOD_CALL, 1);
+        no_signature.body = vec![1, 2, 3];
+        assert!(validate_outgoing(&no_signature).is_err());
+
+        let zero_serial = Message::new(TYPE_METHOD_CALL, 0);
+        assert!(validate_outgoing(&zero_serial).is_err());
     }
 }

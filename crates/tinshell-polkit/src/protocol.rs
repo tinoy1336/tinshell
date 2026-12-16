@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::dbus::wire::{Message, Value};
+use tinshell_services::dbus::{DbusValue as Value, Message};
 
 /// Introspection XML for the exported agent object.
 pub const AGENT_INTROSPECTION_XML: &str = r#"<node>
@@ -44,24 +44,27 @@ impl BeginAuthentication {
     ///
     /// D-Bus signature: `sssa{ss}sa(sa{sv})`.
     pub fn from_message(message: &Message) -> Result<Self, String> {
-        if message.signature != "sssa{ss}sa(sa{sv})" {
+        if message.body_signature != "sssa{ss}sa(sa{sv})" {
             return Err(format!(
                 "unexpected BeginAuthentication signature {}",
-                message.signature
+                message.body_signature
             ));
         }
-        if message.body.len() != 6 {
+        let body = message
+            .body_values()
+            .map_err(|error| format!("malformed BeginAuthentication body: {error}"))?;
+        if body.len() != 6 {
             return Err("malformed BeginAuthentication argument count".to_string());
         }
-        let action_id = string_arg(&message.body[0])?;
-        let body = string_arg(&message.body[1])?;
-        let icon_name = string_arg(&message.body[2])?;
-        let details = string_map(&message.body[3])?;
-        let cookie = string_arg(&message.body[4])?;
-        let identities = identity_list(&message.body[5])?;
+        let action_id = string_arg(&body[0])?;
+        let text = string_arg(&body[1])?;
+        let icon_name = string_arg(&body[2])?;
+        let details = string_map(&body[3])?;
+        let cookie = string_arg(&body[4])?;
+        let identities = identity_list(&body[5])?;
         Ok(Self {
             action_id,
-            message: body,
+            message: text,
             icon_name,
             details,
             cookie,
@@ -95,25 +98,35 @@ pub fn unix_user_uid(identities: &[Identity]) -> Option<u32> {
 
 /// Unpack a uid that may arrive inside one or more D-Bus variant layers.
 pub fn uid_from_value(value: &Value) -> Option<u32> {
-    match value.deep_unwrap() {
-        Value::Uint32(uid) => Some(*uid),
-        Value::Uint64(uid) => u32::try_from(*uid).ok(),
+    match deep_unwrap(value) {
+        Value::UInt32(uid) => Some(*uid),
+        Value::UInt64(uid) => u32::try_from(*uid).ok(),
         Value::Int32(uid) if *uid >= 0 => Some(*uid as u32),
         _ => None,
     }
+}
+
+fn deep_unwrap(mut value: &Value) -> &Value {
+    while let Value::Variant(_, inner) = value {
+        value = inner;
+    }
+    value
 }
 
 /// Parse CancelAuthentication arguments.
 ///
 /// D-Bus signature: `s`.
 pub fn parse_cancel_authentication(message: &Message) -> Result<String, String> {
-    if message.signature != "s" {
+    if message.body_signature != "s" {
         return Err(format!(
             "unexpected CancelAuthentication signature {}",
-            message.signature
+            message.body_signature
         ));
     }
-    match message.body.first() {
+    let body = message
+        .body_values()
+        .map_err(|error| format!("malformed CancelAuthentication body: {error}"))?;
+    match body.first() {
         Some(Value::String(cookie)) => Ok(cookie.clone()),
         _ => Err("malformed CancelAuthentication arguments".to_string()),
     }
@@ -127,17 +140,9 @@ fn string_arg(value: &Value) -> Result<String, String> {
 }
 
 fn string_map(value: &Value) -> Result<BTreeMap<String, String>, String> {
-    let Value::Dict {
-        key_sig,
-        value_sig,
-        entries,
-    } = value
-    else {
+    let Value::Dict(entries) = value else {
         return Err("expected string dictionary".to_string());
     };
-    if key_sig != "s" || value_sig != "s" {
-        return Err("expected string dictionary".to_string());
-    }
     let mut map = BTreeMap::new();
     for (key, value) in entries {
         let Value::String(key) = key else {
@@ -152,7 +157,7 @@ fn string_map(value: &Value) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn identity_list(value: &Value) -> Result<Vec<Identity>, String> {
-    let Value::Array { items, .. } = value else {
+    let Value::Array(items) = value else {
         return Err("expected identity array".to_string());
     };
     let mut identities = Vec::with_capacity(items.len());
@@ -166,7 +171,7 @@ fn identity_list(value: &Value) -> Result<Vec<Identity>, String> {
         let Value::String(kind) = &parts[0] else {
             return Err("expected identity kind".to_string());
         };
-        let Value::Dict { entries, .. } = &parts[1] else {
+        let Value::Dict(entries) = &parts[1] else {
             return Err("expected identity details dictionary".to_string());
         };
         let mut details = Vec::with_capacity(entries.len());
@@ -187,7 +192,7 @@ fn identity_list(value: &Value) -> Result<Vec<Identity>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbus::wire::Message;
+    use tinshell_services::dbus::Message;
 
     fn begin_message(uid_value: Value, kind: &str) -> Message {
         Message::method_call(
@@ -197,37 +202,30 @@ mod tests {
             "org.freedesktop.PolicyKit1.AuthenticationAgent",
             "BeginAuthentication",
             "sssa{ss}sa(sa{sv})",
-            vec![
+            &[
                 Value::String("org.example.action".to_string()),
                 Value::String("Authentication required".to_string()),
                 Value::String("dialog-password".to_string()),
-                Value::Dict {
-                    key_sig: "s".to_string(),
-                    value_sig: "s".to_string(),
-                    entries: vec![(
-                        Value::String("polkit.caller-pid".to_string()),
-                        Value::String("12".to_string()),
-                    )],
-                },
+                Value::Dict(vec![(
+                    Value::String("polkit.caller-pid".to_string()),
+                    Value::String("12".to_string()),
+                )]),
                 Value::String("cookie-9".to_string()),
-                Value::Array {
-                    element_sig: "(sa{sv})".to_string(),
-                    items: vec![Value::Struct(vec![
-                        Value::String(kind.to_string()),
-                        Value::Dict {
-                            key_sig: "s".to_string(),
-                            value_sig: "v".to_string(),
-                            entries: vec![(Value::String("uid".to_string()), uid_value)],
-                        },
-                    ])],
-                },
+                Value::Array(vec![Value::Struct(vec![
+                    Value::String(kind.to_string()),
+                    Value::Dict(vec![(Value::String("uid".to_string()), uid_value)]),
+                ])]),
             ],
         )
+        .unwrap()
     }
 
     #[test]
     fn parses_begin_authentication_body() {
-        let message = begin_message(Value::Variant(Box::new(Value::Uint32(1000))), "unix-user");
+        let message = begin_message(
+            Value::Variant("u".to_string(), Box::new(Value::UInt32(1000))),
+            "unix-user",
+        );
         let begin = BeginAuthentication::from_message(&message).unwrap();
         assert_eq!(begin.action_id, "org.example.action");
         assert_eq!(begin.message, "Authentication required");
@@ -242,9 +240,16 @@ mod tests {
 
     #[test]
     fn wrapped_uid_variants_are_unpacked_recursively() {
-        let wrapped = Value::Variant(Box::new(Value::Variant(Box::new(Value::Variant(
-            Box::new(Value::Uint32(4242)),
-        )))));
+        let wrapped = Value::Variant(
+            "v".to_string(),
+            Box::new(Value::Variant(
+                "v".to_string(),
+                Box::new(Value::Variant(
+                    "u".to_string(),
+                    Box::new(Value::UInt32(4242)),
+                )),
+            )),
+        );
         assert_eq!(uid_from_value(&wrapped), Some(4242));
         let begin = begin_message(wrapped, "unix-user");
         assert_eq!(
@@ -253,14 +258,17 @@ mod tests {
                 .unix_user_uid(),
             Some(4242)
         );
-        let bad = Value::Variant(Box::new(Value::String("1000".to_string())));
+        let bad = Value::Variant("s".to_string(), Box::new(Value::String("1000".to_string())));
         assert_eq!(uid_from_value(&bad), None);
-        assert_eq!(uid_from_value(&Value::Uint64(7)), Some(7));
+        assert_eq!(uid_from_value(&Value::UInt64(7)), Some(7));
     }
 
     #[test]
     fn missing_unix_user_identity_returns_none() {
-        let message = begin_message(Value::Variant(Box::new(Value::Uint32(1000))), "unix-group");
+        let message = begin_message(
+            Value::Variant("u".to_string(), Box::new(Value::UInt32(1000))),
+            "unix-group",
+        );
         let begin = BeginAuthentication::from_message(&message).unwrap();
         assert_eq!(begin.unix_user_uid(), None);
         let empty = Message::method_call(
@@ -270,22 +278,16 @@ mod tests {
             "a.b",
             "BeginAuthentication",
             "sssa{ss}sa(sa{sv})",
-            vec![
+            &[
                 Value::String("a".to_string()),
                 Value::String("b".to_string()),
                 Value::String("".to_string()),
-                Value::Dict {
-                    key_sig: "s".to_string(),
-                    value_sig: "s".to_string(),
-                    entries: vec![],
-                },
+                Value::Dict(vec![]),
                 Value::String("c".to_string()),
-                Value::Array {
-                    element_sig: "(sa{sv})".to_string(),
-                    items: vec![],
-                },
+                Value::Array(vec![]),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(
             BeginAuthentication::from_message(&empty)
                 .unwrap()
@@ -307,10 +309,16 @@ mod tests {
 
     #[test]
     fn malformed_begin_and_cancel_bodies_report_errors() {
-        let mut message = begin_message(Value::Variant(Box::new(Value::Uint32(1))), "unix-user");
-        message.signature = "s".to_string();
+        let mut message = begin_message(
+            Value::Variant("u".to_string(), Box::new(Value::UInt32(1))),
+            "unix-user",
+        );
+        message.body_signature = "s".to_string();
         assert!(BeginAuthentication::from_message(&message).is_err());
-        let mut body = begin_message(Value::Variant(Box::new(Value::Uint32(1))), "unix-user");
+        let mut body = begin_message(
+            Value::Variant("u".to_string(), Box::new(Value::UInt32(1))),
+            "unix-user",
+        );
         body.body.truncate(5);
         assert!(BeginAuthentication::from_message(&body).is_err());
 
@@ -321,8 +329,9 @@ mod tests {
             "a.b",
             "CancelAuthentication",
             "s",
-            vec![Value::String("cookie-1".to_string())],
-        );
+            &[Value::String("cookie-1".to_string())],
+        )
+        .unwrap();
         assert_eq!(parse_cancel_authentication(&cancel).unwrap(), "cookie-1");
         let bad = Message::method_call(
             1,
@@ -331,8 +340,9 @@ mod tests {
             "a.b",
             "CancelAuthentication",
             "u",
-            vec![Value::Uint32(1)],
-        );
+            &[Value::UInt32(1)],
+        )
+        .unwrap();
         assert!(parse_cancel_authentication(&bad).is_err());
     }
 }

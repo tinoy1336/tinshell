@@ -12,4 +12,4 @@ pub mod service;
 pub mod session;
 
 pub use agent::{AgentError, AgentState, AuthOutcome, AuthorityClient};
-pub use app::PolkitApp;
+pub use app::{LAZY_START, PolkitApp, attach_service};
