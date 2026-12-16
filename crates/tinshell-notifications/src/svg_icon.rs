@@ -63,6 +63,9 @@ fn size_of_dir(path: &Path) -> Option<i32> {
     if parent == "scalable" || parent == "symbolic" {
         return Some(0);
     }
+    if parent.contains('@') {
+        return None;
+    }
     let digits: String = parent.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }
@@ -147,6 +150,7 @@ pub fn lookup(name: &str, size: i32) -> Option<SvgIcon> {
         let mut files = Vec::new();
         collect_files(&root, &candidates, &mut files);
         files.sort();
+        files.retain(|path| size_of_dir(path).is_some());
         files.sort_by_key(|path| {
             let icon_size = size_of_dir(path).unwrap_or(0);
             let size_score = if icon_size == 0 {

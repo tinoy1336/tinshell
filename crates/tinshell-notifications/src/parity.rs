@@ -109,6 +109,19 @@ fn rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), colour);
 }
 
+fn rounded_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
+}
+
+fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    canvas.rounded_rect_path(rect, CornerRadii::uniform(radius));
+    cr.clip();
+    crate::svg_icon::draw_icon(canvas, rect, icon);
+    let _ = cr.restore();
+}
+
 fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
     let cr = canvas.context();
     let _ = cr.save();
@@ -124,7 +137,6 @@ fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
     let _ = cr.restore();
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.fill();
-    let _ = cr.restore();
 }
 
 struct CardSpec<'a> {
@@ -168,7 +180,7 @@ fn draw_card_layer(
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
     if let Some(icon) = crate::svg_icon::lookup(card.icon, 18) {
-        crate::svg_icon::draw_icon(canvas, card.icon_rect, &icon);
+        draw_icon_clipped(canvas, card.icon_rect, &icon, card.icon_rect.width / 2.0);
     }
     canvas.paint_group(0.75, |group| {
         draw_text(
@@ -397,12 +409,15 @@ fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, si
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn centre_card(
     canvas: &Canvas,
     style: &NotificationStyle,
     y: f64,
     height: f64,
     critical: bool,
+    icon: &str,
+    summary: &str,
     body: &str,
     action: bool,
 ) {
@@ -417,32 +432,39 @@ fn centre_card(
     } else {
         crate::shadow::draw_card_shadow(canvas, card, 14.0);
     }
-    // Centre cards composite the translucent fill twice in the captured theme.
-    rounded(canvas, card, 14.0, fill);
-    rounded(canvas, card, 14.0, fill);
+    if critical {
+        let base = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
+        rounded_masked(canvas, card, 14.0, base);
+        rounded_masked(canvas, card, 14.0, fill);
+    } else {
+        rounded_masked(canvas, card, 14.0, fill);
+        rounded_masked(canvas, card, 14.0, fill);
+    }
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
-    let app_ink = Paint::new(ink.r, ink.g, ink.b, 0.75);
-    let body_ink = Paint::new(ink.r, ink.g, ink.b, 0.92);
+    let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
     let head_y = y + 6.0;
     let icon_y = y + 12.0;
-    draw_text(
-        canvas,
-        Rect::new(62.0, head_y, 51.0, 31.0),
-        "Harness",
-        12.0,
-        app_ink,
-        TextStyleWeight::Normal,
-        0.0,
-    );
+    if let Some(icon) = crate::svg_icon::lookup(icon, 18) {
+        let rect = Rect::new(36.0, icon_y, 18.0, 18.0);
+        draw_icon_clipped(canvas, rect, &icon, 9.0);
+    }
+    canvas.paint_group(0.75, |group| {
+        draw_text(
+            group,
+            Rect::new(62.0, head_y, 51.0, 31.0),
+            "Harness",
+            12.0,
+            app_ink,
+            TextStyleWeight::Normal,
+            0.0,
+        );
+    });
     draw_text(
         canvas,
         Rect::new(121.0, head_y, 234.0, 31.0),
-        if critical {
-            "Battery low"
-        } else {
-            "Build finished"
-        },
+        summary,
         14.0,
         ink,
         TextStyleWeight::Bold,
@@ -450,7 +472,7 @@ fn centre_card(
     );
     draw_text(
         canvas,
-        Rect::new(363.0, head_y, 85.0, 31.0),
+        Rect::new(362.0, head_y, 85.0, 31.0),
         "2 mins ago",
         14.0,
         muted,
@@ -468,19 +490,20 @@ fn centre_card(
         "✕",
         DEFAULT_FONT_SIZE,
         muted,
-        TextStyleWeight::Normal,
+        TextStyleWeight::Bold,
         0.5,
     );
-    let _ = icon_y;
-    draw_text(
-        canvas,
-        Rect::new(40.0, y + 47.0, 420.0, 16.0),
-        body,
-        12.0,
-        body_ink,
-        TextStyleWeight::Normal,
-        0.0,
-    );
+    canvas.paint_group(0.92, |group| {
+        draw_text(
+            group,
+            Rect::new(40.0, y + 47.0, 420.0, 16.0),
+            body,
+            12.0,
+            body_ink,
+            TextStyleWeight::Normal,
+            0.0,
+        );
+    });
     if action {
         let button = Rect::new(36.0, y + 75.0, 114.0, 39.0);
         rounded(canvas, button, 12.0, paint(style, style.action_bg));
@@ -490,7 +513,7 @@ fn centre_card(
             "Dismiss",
             DEFAULT_FONT_SIZE,
             ink,
-            TextStyleWeight::Normal,
+            TextStyleWeight::Bold,
             0.5,
         );
     }
@@ -618,6 +641,8 @@ pub fn render_scenario(
                         108.0,
                         128.0,
                         false,
+                        "utilities-terminal",
+                        "Build finished",
                         "The fixture build completed with zero errors.",
                         true,
                     );
@@ -627,6 +652,8 @@ pub fn render_scenario(
                         244.0,
                         77.0,
                         false,
+                        "dialog-information",
+                        "Background update",
                         "A low priority fixture notice.",
                         false,
                     );
@@ -636,6 +663,8 @@ pub fn render_scenario(
                         329.0,
                         89.0,
                         true,
+                        "dialog-warning",
+                        "Battery low",
                         "A critical fixture notice that stays until dismissed.",
                         false,
                     );
@@ -653,13 +682,11 @@ pub fn render_scenario(
 }
 
 fn fill_group_icon(canvas: &Canvas, rect: Rect) {
-    // The captured group header paints the application-x-executable symbolic icon
-    // in a clipped circular frame.
-    let cr = canvas.context();
-    let _ = cr.save();
-    canvas.rounded_rect_path(rect, CornerRadii::uniform(rect.width / 2.0));
-    cr.clip();
-    let _ = cr.restore();
+    let icon = crate::svg_icon::lookup("Harness", 28)
+        .or_else(|| crate::svg_icon::lookup("image-missing", 28));
+    if let Some(icon) = icon {
+        draw_icon_clipped(canvas, rect, &icon, rect.width / 2.0);
+    }
 }
 
 #[cfg(test)]
