@@ -1,9 +1,11 @@
 //! Greeter app entry: config, run mode, card state, strip backend and command
 //! dispatch.
 
+use cairo::ImageSurface;
 use serde_json::Value;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
+    TouchPhase, WindowApplication, WindowBinding, WindowEvent,
 };
 use tinshell_config::ConfigStore;
 use tinshell_dock::DockConfig;
@@ -26,7 +28,9 @@ use crate::sessions::{SessionEntry, load_sessions};
 use crate::state::{read_last_user, write_last_user};
 use crate::strip::{StripHost, StripIconSample, local_backend};
 use crate::theme::GreeterPalette;
-use crate::window::{greeter_app_id, lock_window_specs, login_window_spec, preview_window_spec};
+use crate::window::{
+    greeter_app_id, lock_window_spec, lock_window_specs, login_window_spec, preview_window_spec,
+};
 use tinshell_applets::backend::BackendUpdate;
 
 /// One greeter process: config, run mode, card state, strip backend and lock
@@ -197,13 +201,26 @@ impl GreeterApp {
         let identity = self.env.identity.window_identity();
         match self.mode {
             RunMode::Login => vec![login_window_spec(identity)],
-            RunMode::Lock => lock_window_specs(identity, &self.outputs),
+            RunMode::Lock => {
+                let specs = lock_window_specs(identity, &self.outputs);
+                if specs.is_empty() {
+                    vec![lock_window_spec(identity, Vec::new())]
+                } else {
+                    specs
+                }
+            }
             RunMode::PreviewLogin | RunMode::PreviewLock => vec![preview_window_spec(
                 identity,
                 self.screen_size.0,
                 self.screen_size.1,
             )],
         }
+    }
+
+    /// Render the current screen into a Cairo surface at `scale`.
+    pub fn render_surface(&self, scale: f64) -> Result<ImageSurface, UiError> {
+        let scene = self.screen_scene();
+        crate::render::render_screen_surface(&scene, scale)
     }
 
     /// Render the current screen into PNG bytes at `scale`.
@@ -581,6 +598,87 @@ impl GreeterApp {
     /// Current focus target, kept for diagnostics and tests.
     pub fn focus(&self) -> CardFocus {
         self.card.focus
+    }
+}
+
+impl WindowApplication for GreeterApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        self.window_specs()
+            .into_iter()
+            .enumerate()
+            .map(|(index, spec)| WindowBinding::new(format!("greeter-{index}"), spec))
+            .collect()
+    }
+
+    fn window_event(&mut self, _key: &str, event: &WindowEvent) {
+        match event {
+            WindowEvent::Configure { width, height, .. } => {
+                self.set_screen_size(f64::from(*width), f64::from(*height));
+            }
+            WindowEvent::Close(_) => {
+                if self.mode.is_preview() {
+                    self.quit_requested = true;
+                }
+            }
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                let point = Point::new(*x, *y);
+                match kind {
+                    PointerKind::Motion | PointerKind::Enter => self.route_pointer_move(point),
+                    PointerKind::Leave => self.route_pointer_leave(),
+                    PointerKind::Release(button) if *button == 0x110 => {
+                        let _ = self.handle_click_event(point);
+                    }
+                    PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {}
+                }
+            }
+            WindowEvent::Touch { phase, x, y, .. } => {
+                let point = Point::new(*x, *y);
+                match phase {
+                    TouchPhase::Down | TouchPhase::Motion => self.route_pointer_move(point),
+                    TouchPhase::Up => {
+                        let _ = self.handle_click_event(point);
+                    }
+                    TouchPhase::Cancel => self.route_pointer_leave(),
+                }
+            }
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                let Some(key) = key else {
+                    return;
+                };
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                let _ = self.handle_key_event(key, &mods, modifiers.caps_lock);
+            }
+            WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        _key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        self.render_surface(scale)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -967,6 +1065,39 @@ mod tests {
             }
             other => panic!("expected xdg window, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_application_exposes_bindings_renders_and_tracks_configure() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        let bindings = app.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].key, "greeter-0");
+        let surface = app.render_window(&bindings[0].key, 440, 600, 1.0).unwrap();
+        assert!(surface.width() > 0 && surface.height() > 0);
+        app.window_event(
+            &bindings[0].key,
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 900,
+                height: 620,
+            },
+        );
+        assert_eq!(app.screen_size, (900.0, 620.0));
         let _ = std::fs::remove_dir_all(dir);
     }
 

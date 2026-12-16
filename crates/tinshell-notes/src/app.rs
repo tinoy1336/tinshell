@@ -1,13 +1,14 @@
 //! Notes app state, window registry, restore entry and host hooks.
 
+use cairo::ImageSurface;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
-    register_config_commands,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
-use tinshell_ui::{Key, Modifiers};
+use tinshell_ui::{Key, Modifiers, RenderTarget};
 use tinshell_window::{WindowAppId, WindowSpec};
 
 use crate::commands;
@@ -603,6 +604,75 @@ impl NotesApp {
     /// Open-note entries currently tracked by the session.
     pub fn session_entries(&self) -> Vec<OpenNoteEntry> {
         self.session.entries()
+    }
+}
+
+impl WindowApplication for NotesApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        self.windows
+            .iter()
+            .filter_map(|window| {
+                self.window_spec_for(&window.path)
+                    .map(|spec| WindowBinding::new(window.path.clone(), spec))
+            })
+            .collect()
+    }
+
+    fn window_event(&mut self, path: &str, event: &WindowEvent) {
+        match event {
+            WindowEvent::Configure { .. } => {}
+            WindowEvent::Close(_) => {
+                self.close_window(path, CloseMode::User, self.now);
+            }
+            WindowEvent::Focus { focused, .. } => {
+                if *focused {
+                    self.focus_note(path);
+                } else {
+                    self.focus_lost(path, self.now);
+                }
+            }
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                let Some(key) = key else {
+                    return;
+                };
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                let _ = self.handle_note_key(path, key, mods, self.now);
+            }
+            WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let Some(editor) = self.editor_for(key) else {
+            return Err(format!("note window '{key}' is not open"));
+        };
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
+        crate::render::render_editor_surface(editor, &style, target, self.now)
+            .map_err(|error| error.to_string())
     }
 }
 

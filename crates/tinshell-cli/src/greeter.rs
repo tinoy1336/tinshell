@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use tinshell_app::AppEnv;
+use tinshell_app::{AppEnv, RuntimeEvent, WindowBridge};
 use tinshell_greeter::app::GreeterApp;
 use tinshell_greeter::mode::{RunMode, preview_mode_arg};
 use tinshell_paths::{Deployment, SystemEnv};
@@ -68,6 +68,11 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Err(error) = service.runtime.attach_ipc(&socket_path) {
         eprintln!("tinshell-greeter: ipc socket unavailable: {error}");
     }
+    let wayland = service.runtime.connect_wayland().is_ok();
+    let mut bridge = WindowBridge::new(1.0);
+    if wayland {
+        present_greeter(&mut bridge, &mut service);
+    }
     let mut last_second = Instant::now();
     loop {
         if service.state.quit_requested || !service.is_running() {
@@ -90,14 +95,51 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         }
         match service.poll(Some(Duration::from_millis(100))) {
-            Ok(_) => {}
+            Ok(events) => {
+                if wayland {
+                    for event in events {
+                        match event {
+                            RuntimeEvent::Window(event) => {
+                                if let Err(error) = bridge.handle_event(
+                                    &mut service.runtime,
+                                    &mut service.state,
+                                    &event,
+                                ) {
+                                    eprintln!("tinshell-greeter: window event failed: {error}");
+                                }
+                            }
+                            RuntimeEvent::Output(event) => {
+                                bridge.output_event(&mut service.state, &event);
+                            }
+                            RuntimeEvent::Timer(_)
+                            | RuntimeEvent::Service(_)
+                            | RuntimeEvent::Ipc(_) => {}
+                        }
+                    }
+                    present_greeter(&mut bridge, &mut service);
+                }
+            }
             Err(error) => {
                 eprintln!("tinshell-greeter: {error}");
                 return ExitCode::from(1);
             }
         }
     }
+    if wayland {
+        let _ = bridge.destroy_all(&mut service.runtime);
+    }
     ExitCode::SUCCESS
+}
+
+fn present_greeter(bridge: &mut WindowBridge, service: &mut tinshell_app::Service<GreeterApp>) {
+    if let Err(error) = bridge.sync(&mut service.runtime, &service.state) {
+        eprintln!("tinshell-greeter: window sync failed: {error}");
+        return;
+    }
+    bridge.mark_all_dirty();
+    if let Err(error) = bridge.present_dirty(&mut service.runtime, &mut service.state) {
+        eprintln!("tinshell-greeter: window present failed: {error}");
+    }
 }
 
 #[cfg(test)]

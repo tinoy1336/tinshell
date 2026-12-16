@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use cairo::ImageSurface;
 use tinshell_dock::clock::{ClockState, DialTime};
 use tinshell_dock::config::DockConfig;
 use tinshell_dock::layout::dock_geometry;
@@ -792,6 +793,17 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
     cr.translate(origin_x, origin_y);
     draw_scene(canvas, &scene);
     let _ = cr.restore();
+}
+
+/// Render one full screen into a Cairo surface at `scale`.
+pub fn render_screen_surface(scene: &ScreenScene<'_>, scale: f64) -> Result<ImageSurface, UiError> {
+    let layout = layout_for_screen(&scene.card, scene.width, scene.height);
+    HeadlessSurface::render(
+        RenderTarget::new(scene.width, scene.height, scale),
+        |canvas| {
+            draw_card(canvas, scene, &layout);
+        },
+    )
 }
 
 /// Render one full screen to PNG bytes at `scale`.

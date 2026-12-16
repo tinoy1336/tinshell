@@ -7,6 +7,9 @@ use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
 
 use cairo::ImageSurface;
+use tinshell_window::session_lock_protocol::{
+    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+};
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
@@ -55,6 +58,7 @@ struct HostWindow {
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
     xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
+    lock_surface: Option<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1>,
     spec: WindowSpec,
     width: u32,
     height: u32,
@@ -72,6 +76,8 @@ pub(crate) struct HostShared {
     pub(crate) shm: Option<wl_shm::WlShm>,
     pub(crate) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
+    session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -92,6 +98,9 @@ pub(crate) struct HostShared {
 
 impl Drop for HostShared {
     fn drop(&mut self) {
+        if let Some(lock) = self.session_lock.take() {
+            lock.unlock_and_destroy();
+        }
         if let Some(seat) = self.seat.take()
             && seat.version() >= 5
         {
@@ -134,6 +143,9 @@ pub(crate) fn bind_globals(
     let wm_base = globals
         .bind::<xdg_wm_base::XdgWmBase, LoopData, ()>(&qh, 1..=6, ())
         .map_err(|error| HostError::Global(format!("xdg_wm_base: {error}")))?;
+    let session_lock_manager = globals
+        .bind::<ext_session_lock_manager_v1::ExtSessionLockManagerV1, LoopData, ()>(&qh, 1..=1, ())
+        .ok();
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
@@ -142,6 +154,8 @@ pub(crate) fn bind_globals(
         shm: Some(shm),
         layer_shell: Some(layer_shell),
         wm_base: Some(wm_base),
+        session_lock_manager,
+        session_lock: None,
         seat,
         pointer: None,
         keyboard: None,
@@ -224,6 +238,7 @@ pub(crate) fn create_window(
         layer_surface: None,
         xdg_surface: None,
         xdg_toplevel: None,
+        lock_surface: None,
         width: 0,
         height: 0,
         buffer_scale: scale.max(1),
@@ -272,7 +287,35 @@ pub(crate) fn create_window(
             window.xdg_toplevel = Some(toplevel);
         }
         WindowKind::SessionLock(_) => {
-            return Err(HostError::UnsupportedRole("session-lock".to_string()));
+            let manager = shared
+                .session_lock_manager
+                .clone()
+                .ok_or_else(|| HostError::Global("ext_session_lock_manager_v1".to_string()))?;
+            if shared.session_lock.is_none() {
+                shared.session_lock = Some(manager.lock(qh, ()));
+            }
+            let lock = shared
+                .session_lock
+                .clone()
+                .ok_or_else(|| HostError::Protocol("session lock unavailable".to_string()))?;
+            let mut output_ids: Vec<OutputId> = shared.outputs.keys().copied().collect();
+            output_ids.sort();
+            let index = shared
+                .windows
+                .values()
+                .filter(|window| window.lock_surface.is_some())
+                .count();
+            let output_id = output_ids
+                .get(index.min(output_ids.len().saturating_sub(1)))
+                .copied()
+                .ok_or_else(|| HostError::Global("wl_output".to_string()))?;
+            let output = shared
+                .outputs
+                .get(&output_id)
+                .cloned()
+                .ok_or_else(|| HostError::Global("wl_output".to_string()))?;
+            let lock_surface = lock.get_lock_surface(&surface, &output, qh, id);
+            window.lock_surface = Some(lock_surface);
         }
         WindowKind::InputPanel { .. } => {
             return Err(HostError::UnsupportedRole("input-panel".to_string()));
@@ -422,6 +465,9 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     if let Some(layer) = window.layer_surface {
         layer.destroy();
     }
+    if let Some(lock_surface) = window.lock_surface {
+        lock_surface.destroy();
+    }
     if let Some(toplevel) = window.xdg_toplevel {
         toplevel.destroy();
     }
@@ -435,7 +481,92 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     if let Some(path) = window.shm_path {
         let _ = fs::remove_file(path);
     }
+    if shared
+        .windows
+        .values()
+        .all(|window| window.lock_surface.is_none())
+        && let Some(lock) = shared.session_lock.take()
+    {
+        lock.unlock_and_destroy();
+    }
     Ok(())
+}
+
+impl Dispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> for LoopData {
+    fn event(
+        _state: &mut Self,
+        _manager: &ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        _event: ext_session_lock_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        _lock: &ext_session_lock_v1::ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, ext_session_lock_v1::Event::Finished) {
+            let windows: Vec<WindowId> = {
+                let host = state.host.borrow();
+                host.windows
+                    .iter()
+                    .filter(|(_, window)| window.lock_surface.is_some())
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
+            for window in windows {
+                state
+                    .events
+                    .borrow_mut()
+                    .push(RuntimeEvent::Window(WindowEvent::Close(window)));
+            }
+        }
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, WindowId> for LoopData {
+    fn event(
+        state: &mut Self,
+        surface: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            surface.ack_configure(serial);
+            {
+                let mut host = state.host.borrow_mut();
+                let Some(window) = host.windows.get_mut(id) else {
+                    return;
+                };
+                window.width = width;
+                window.height = height;
+                window.configured = true;
+            }
+            state
+                .events
+                .borrow_mut()
+                .push(RuntimeEvent::Window(WindowEvent::Configure {
+                    window: *id,
+                    width,
+                    height,
+                }));
+        }
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {

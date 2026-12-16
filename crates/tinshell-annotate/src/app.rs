@@ -3,17 +3,20 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, LazyAppSpec, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, LazyAppSpec, PointerKind, WindowApplication,
+    WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
 use tinshell_paths::{Deployment, Paths};
+use tinshell_ui::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
 use crate::commands;
 use crate::config;
-use crate::editor::{EditorAction, EditorWindow, SaveResult};
+use crate::editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 use crate::effects::{SideEffects, SystemEffects};
 use crate::hypr::{
     HyprSource, cascade_rule_code, cascade_target, monitor_box_from_json, monotonic_micros,
@@ -37,6 +40,7 @@ pub struct AnnotateApp {
     pending: VecDeque<PendingPlacement>,
     next_id: u64,
     cascade_slot: usize,
+    unload_requested: bool,
 }
 
 impl AnnotateApp {
@@ -67,6 +71,7 @@ impl AnnotateApp {
             pending: VecDeque::new(),
             next_id: 1,
             cascade_slot: 0,
+            unload_requested: false,
         };
         if !args.is_empty() {
             let action = args[0].as_str();
@@ -95,8 +100,14 @@ impl AnnotateApp {
     /// Lazy unmount hook: tear down every open editor and re-arm placement.
     pub fn unmount_lazy(&mut self) {
         self.close_editors();
+        self.unload_requested = false;
         self.cascade_slot = 0;
         self.pending.clear();
+    }
+
+    /// True when the last editor closed and the host should arm idle unload.
+    pub fn take_unload_request(&mut self) -> bool {
+        std::mem::take(&mut self.unload_requested)
     }
 
     /// Lazy lifecycle description for a resident host.
@@ -228,6 +239,7 @@ impl AnnotateApp {
         if self.editors.is_empty() {
             self.cascade_slot = 0;
             self.pending.clear();
+            self.unload_requested = true;
             true
         } else {
             false
@@ -282,6 +294,142 @@ impl AnnotateApp {
                 editor.present();
             }
         }
+    }
+}
+
+impl WindowApplication for AnnotateApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let identity = self.env.identity.window_identity();
+        self.editors
+            .iter()
+            .filter(|editor| !editor.is_torn_down())
+            .map(|editor| {
+                WindowBinding::new(
+                    format!("annotate-{}", editor.id),
+                    editor.window_spec(identity),
+                )
+            })
+            .collect()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        let Some(id) = key
+            .strip_prefix("annotate-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return;
+        };
+        let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
+            return;
+        };
+        match event {
+            WindowEvent::Configure { .. } => {}
+            WindowEvent::Close(_) => {
+                self.close_editor(id);
+            }
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                let Some(key) = key else {
+                    return;
+                };
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                let command = {
+                    let editor = &mut self.editors[index];
+                    editor.key_down(key, mods, &mut self.config)
+                };
+                match command {
+                    KeyCommand::None => {}
+                    KeyCommand::Save => {
+                        let editor = &mut self.editors[index];
+                        let _ = editor.save(&self.config, self.effects.as_ref());
+                    }
+                    KeyCommand::Copy => {
+                        let editor = &mut self.editors[index];
+                        let _ = editor.copy_image(&self.env.paths, self.effects.as_ref());
+                    }
+                    KeyCommand::SaveAs => {}
+                }
+            }
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                let (width, height) = self.editors[index].mapped_size(&self.config);
+                match kind {
+                    PointerKind::Motion | PointerKind::Enter => {
+                        self.editors[index].pointer_move(*x, *y, width, height);
+                    }
+                    PointerKind::Leave => self.editors[index].pointer_leave(),
+                    PointerKind::Press(button) if *button == 0x110 => {
+                        self.editors[index].click_pressed();
+                        self.editors[index].drag_begin(*x, *y, width, height, &self.config);
+                        if let Some(target) =
+                            self.editors[index].pointer_down(*x, *y, width, height)
+                            && let Some(action) = self.click_control(id, target)
+                        {
+                            let _ = action;
+                        }
+                    }
+                    PointerKind::Release(button) if *button == 0x110 => {
+                        let released = self.editors[index].pointer_up(*x, *y, width, height);
+                        self.editors[index].drag_end();
+                        if let Some(target) = released {
+                            let _ = self.click_control(id, target);
+                        } else {
+                            self.editors[index].click_released(
+                                *x,
+                                *y,
+                                width,
+                                height,
+                                &mut self.config,
+                            );
+                        }
+                    }
+                    PointerKind::Axis { dy, .. } => {
+                        self.editors[index].scroll_tools(*dy, width);
+                    }
+                    PointerKind::Press(_) | PointerKind::Release(_) => {}
+                }
+            }
+            WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let id = key
+            .strip_prefix("annotate-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| format!("bad annotate window key '{key}'"))?;
+        let index = self
+            .editors
+            .iter()
+            .position(|editor| editor.id == id)
+            .ok_or_else(|| format!("annotate window '{key}' is not open"))?;
+        let (width, height) = self.editors[index].mapped_size(&self.config);
+        let config = self.config.clone();
+        self.editors[index]
+            .render(width, height, scale, &config)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -569,6 +717,22 @@ mod tests {
         let other = AnnotateApp::mount(env, &["something".to_string()]).unwrap();
         assert_eq!(other.editor_count(), 1);
         assert!(other.newest().unwrap().image.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_the_last_editor_signals_unload_and_windows_render() {
+        let dir = scratch("window-app");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app.open_empty();
+        let bindings = app.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].key, format!("annotate-{id}"));
+        let surface = app.render_window(&bindings[0].key, 630, 450, 1.0).unwrap();
+        assert!(surface.width() > 0 && surface.height() > 0);
+        assert!(app.close_editor(id));
+        assert!(app.take_unload_request());
+        assert!(!app.take_unload_request());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

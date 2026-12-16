@@ -26,8 +26,8 @@ pub use history::{
 };
 pub use notes::{COLD_START_GRACE_MS, ColdStart, NoteRegistry};
 pub use render::{
-    NoteRenderGeometry, NoteRenderInput, note_geometry, render_editor_png, render_note,
-    render_note_png,
+    NoteRenderGeometry, NoteRenderInput, note_geometry, render_editor_png, render_editor_surface,
+    render_note, render_note_png, render_note_surface,
 };
 pub use session::{
     HyprClient, HyprlandBridge, MapPlacement, SessionTick, SessionTracker, SystemHyprland,

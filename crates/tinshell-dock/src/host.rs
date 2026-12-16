@@ -2,11 +2,15 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cairo::ImageSurface;
 use tinshell_app::{
     InputSource as RuntimeInputSource, OutputEvent, OutputId, OutputInfo, OutputTransform,
-    PointerKind, RuntimeEvent, ServiceHooks, TouchPhase, WindowEvent, WindowId,
+    PointerKind, RuntimeEvent, ServiceHooks, TouchPhase, WindowApplication, WindowBinding,
+    WindowEvent, WindowId, event_window,
 };
 use tinshell_ui::InputSource;
+use tinshell_ui::{HeadlessSurface, RenderTarget};
+use tinshell_window::WindowSpec;
 
 use crate::app::DockApp;
 use crate::clock::DialTime;
@@ -64,6 +68,68 @@ pub fn wall_dial_time() -> DialTime {
     let minute = ((day % 3_600) / 60) as u32;
     let second = (day % 60) as u32;
     DialTime::fixed(hour, minute, second)
+}
+
+impl WindowApplication for DockApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let specs = self.layer_specs();
+        let mut bindings = Vec::with_capacity(specs.len());
+        for (index, spec) in specs.into_iter().enumerate() {
+            let key = match index {
+                0 => "pill",
+                1 => "menu",
+                _ => "corner",
+            };
+            let binding = WindowBinding::new(key, WindowSpec::layer(spec));
+            if index == 0 {
+                bindings.push(binding.input_region(crate::surface::surface_input_region(
+                    &self.router,
+                    &self.row,
+                    &self.typed_config,
+                )));
+            } else {
+                bindings.push(binding);
+            }
+        }
+        bindings
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        let role = match key {
+            "pill" => DockWindowRole::Pill,
+            "menu" => DockWindowRole::Menu,
+            "corner" => DockWindowRole::Corner,
+            _ => return,
+        };
+        self.register_window(event_window(event), role);
+        let now_ms = self.host_now_ms;
+        let _ = self.handle_window_event(event, now_ms);
+    }
+
+    fn render_window(
+        &mut self,
+        _key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        if _key == "pill" {
+            let mut scene = crate::render::DockScene::from_row(
+                &self.typed_config,
+                &self.row,
+                &self.clock,
+                &self.samples,
+            );
+            scene.opacity = self.opacity(self.host_now_ms as f64);
+            return crate::render::render_scene_surface(&scene, scale)
+                .map_err(|error| error.to_string());
+        }
+        HeadlessSurface::render(
+            RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale),
+            |_| {},
+        )
+        .map_err(|error| error.to_string())
+    }
 }
 
 impl DockApp {

@@ -1,5 +1,6 @@
 //! Deterministic layout and Cairo/Pango rendering for note windows.
 
+use cairo::ImageSurface;
 use tinshell_draw::{Canvas, CornerRadii, Frost, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
@@ -345,6 +346,28 @@ pub fn render_note(
         draw_scrollbar(group, &geometry, style);
     });
     geometry
+}
+
+/// Render one note frame into a Cairo surface.
+pub fn render_note_surface(
+    style: &NotesStyle,
+    input: &NoteRenderInput,
+    target: RenderTarget,
+) -> Result<ImageSurface, UiError> {
+    HeadlessSurface::render(target, |canvas| {
+        render_note(canvas, style, input, target.width, target.height);
+    })
+}
+
+/// Render the current state of a note editor into a Cairo surface.
+pub fn render_editor_surface(
+    editor: &NoteEditor,
+    style: &NotesStyle,
+    target: RenderTarget,
+    now_ms: u64,
+) -> Result<ImageSurface, UiError> {
+    let input = NoteRenderInput::from_editor(editor, now_ms);
+    render_note_surface(style, &input, target)
 }
 
 /// Render one note frame and encode it as deterministic PNG bytes.

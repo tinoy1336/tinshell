@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use cairo::ImageSurface;
 use serde_json::json;
 use tinshell_annotate::app::AnnotateApp;
 use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent};
-use tinshell_app::{AppEnv, AppIdentity, LazyAppSpec, LazyHost, Runtime, Service};
+use tinshell_app::{
+    AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, Service, WindowApplication,
+    WindowBinding, WindowBridge, WindowEvent,
+};
 use tinshell_clipboard::app::ClipboardApp;
 use tinshell_dock::app::DockApp;
 use tinshell_files::app::FilesApp;
@@ -764,12 +768,21 @@ fn run_restart(instance: Option<&str>) -> i32 {
 
 type BoolCallback<A> = Box<dyn FnMut(&mut A) -> bool>;
 type ShutdownCallback<A> = Box<dyn FnMut(&mut A)>;
+type WindowsCallback<A> = Box<dyn Fn(&A) -> Vec<WindowBinding>>;
+type WindowEventCallback<A> = Box<dyn FnMut(&mut A, &str, &WindowEvent)>;
+type RenderCallback<A> =
+    Box<dyn FnMut(&mut A, &str, u32, u32, f64) -> Result<ImageSurface, String>>;
+type OutputCallback<A> = Box<dyn FnMut(&mut A, &OutputEvent)>;
 
 struct HostServiceBox<A> {
     service: Service<A>,
     take_unload: Option<BoolCallback<A>>,
     take_quit: Option<BoolCallback<A>>,
     shutdown: Option<ShutdownCallback<A>>,
+    windows: Option<WindowsCallback<A>>,
+    window_event: Option<WindowEventCallback<A>>,
+    render: Option<RenderCallback<A>>,
+    output: Option<OutputCallback<A>>,
 }
 
 impl<A: 'static> HostServiceBox<A> {
@@ -779,7 +792,54 @@ impl<A: 'static> HostServiceBox<A> {
             take_unload: None,
             take_quit: None,
             shutdown: None,
+            windows: None,
+            window_event: None,
+            render: None,
+            output: None,
         }
+    }
+
+    fn new_windowed(service: Service<A>) -> Self
+    where
+        A: WindowApplication,
+    {
+        HostServiceBox::new(service)
+            .on_windows(|app: &A| app.window_bindings())
+            .on_window_event(|app: &mut A, key: &str, event: &WindowEvent| {
+                app.window_event(key, event)
+            })
+            .on_render(
+                |app: &mut A, key: &str, width: u32, height: u32, scale: f64| {
+                    app.render_window(key, width, height, scale)
+                },
+            )
+            .on_output(|app: &mut A, event: &OutputEvent| app.output_event(event))
+    }
+
+    fn on_windows(mut self, callback: impl Fn(&A) -> Vec<WindowBinding> + 'static) -> Self {
+        self.windows = Some(Box::new(callback));
+        self
+    }
+
+    fn on_window_event(
+        mut self,
+        callback: impl FnMut(&mut A, &str, &WindowEvent) + 'static,
+    ) -> Self {
+        self.window_event = Some(Box::new(callback));
+        self
+    }
+
+    fn on_render(
+        mut self,
+        callback: impl FnMut(&mut A, &str, u32, u32, f64) -> Result<ImageSurface, String> + 'static,
+    ) -> Self {
+        self.render = Some(Box::new(callback));
+        self
+    }
+
+    fn on_output(mut self, callback: impl FnMut(&mut A, &OutputEvent) + 'static) -> Self {
+        self.output = Some(Box::new(callback));
+        self
     }
 
     fn on_unload(mut self, callback: impl FnMut(&mut A) -> bool + 'static) -> Self {
@@ -810,6 +870,20 @@ trait HostService {
     fn take_unload_request(&mut self) -> bool;
     fn take_quit_request(&mut self) -> bool;
     fn shutdown(&mut self);
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        Vec::new()
+    }
+    fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+    fn render_window(
+        &mut self,
+        _key: &str,
+        _width: u32,
+        _height: u32,
+        _scale: f64,
+    ) -> Result<ImageSurface, String> {
+        Err("window rendering is not supported for this app".to_string())
+    }
+    fn output_event(&mut self, _event: &OutputEvent) {}
 }
 
 impl<A: 'static> HostService for HostServiceBox<A> {
@@ -846,6 +920,66 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             callback(&mut self.service.state);
         }
     }
+
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        self.windows
+            .as_ref()
+            .map(|callback| callback(&self.service.state))
+            .unwrap_or_default()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if let Some(callback) = &mut self.window_event {
+            callback(&mut self.service.state, key, event);
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        match &mut self.render {
+            Some(callback) => callback(&mut self.service.state, key, width, height, scale),
+            None => Err("window rendering is not supported for this app".to_string()),
+        }
+    }
+
+    fn output_event(&mut self, event: &OutputEvent) {
+        if let Some(callback) = &mut self.output {
+            callback(&mut self.service.state, event);
+        }
+    }
+}
+
+struct ServiceWindowApp<'a> {
+    service: &'a mut dyn HostService,
+}
+
+impl WindowApplication for ServiceWindowApp<'_> {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        self.service.window_bindings()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        self.service.window_event(key, event);
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        self.service.render_window(key, width, height, scale)
+    }
+
+    fn output_event(&mut self, event: &OutputEvent) {
+        self.service.output_event(event);
+    }
 }
 
 struct HostState {
@@ -854,6 +988,8 @@ struct HostState {
     set: Vec<String>,
     resident: bool,
     services: BTreeMap<String, Box<dyn HostService>>,
+    window_bridges: BTreeMap<String, WindowBridge>,
+    wayland_connected: bool,
     quit: bool,
 }
 
@@ -933,8 +1069,8 @@ fn build_app_service(
         "dock" => {
             let app = DockApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            let boxed =
-                HostServiceBox::new(service).on_quit(|app: &mut DockApp| app.quit_requested);
+            let boxed = HostServiceBox::new_windowed(service)
+                .on_quit(|app: &mut DockApp| app.quit_requested);
             Ok(boxed.into_host())
         }
         "launcher" => {
@@ -961,7 +1097,7 @@ fn build_app_service(
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             KeyboardApp::attach_service_hooks(&mut service);
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "promptd" => {
             let app = PromptdApp::mount(env, &[]).map_err(|error| error.to_string())?;
@@ -986,7 +1122,7 @@ fn build_app_service(
                 app.mount_lazy()?;
             }
             let service = app.service().map_err(|error| error.to_string())?;
-            let boxed = HostServiceBox::new(service)
+            let boxed = HostServiceBox::new_windowed(service)
                 .on_unload(|app: &mut NotesApp| app.take_unload_request())
                 .on_quit(|app: &mut NotesApp| app.take_quit_request())
                 .on_shutdown(|app: &mut NotesApp| app.unmount_lazy());
@@ -999,8 +1135,9 @@ fn build_app_service(
             }
             let registry = app.register_commands();
             let service = Service::new(app, registry).map_err(|error| error.to_string())?;
-            let boxed =
-                HostServiceBox::new(service).on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
+            let boxed = HostServiceBox::new_windowed(service)
+                .on_unload(|app: &mut FilesApp| app.take_unload_request())
+                .on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
         "annotate" => {
@@ -1010,7 +1147,8 @@ fn build_app_service(
             }
             let registry = app.register_commands();
             let service = Service::new(app, registry).map_err(|error| error.to_string())?;
-            let boxed = HostServiceBox::new(service)
+            let boxed = HostServiceBox::new_windowed(service)
+                .on_unload(|app: &mut AnnotateApp| app.take_unload_request())
                 .on_shutdown(|app: &mut AnnotateApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
@@ -1021,8 +1159,9 @@ fn build_app_service(
             }
             let registry = app.register_commands();
             let service = Service::new(app, registry).map_err(|error| error.to_string())?;
-            let boxed =
-                HostServiceBox::new(service).on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
+            let boxed = HostServiceBox::new_windowed(service)
+                .on_unload(|app: &mut MediaApp| app.take_unload_request())
+                .on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
             Ok(boxed.into_host())
         }
         other => Err(format!("unknown app '{other}'")),
@@ -1102,6 +1241,8 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         set: set.to_vec(),
         resident,
         services: BTreeMap::new(),
+        window_bridges: BTreeMap::new(),
+        wayland_connected: false,
         quit: false,
     };
     let logger = Logger::new("[host]");
@@ -1147,13 +1288,93 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
     runtime
         .attach_ipc(&socket_path)
         .map_err(|error| error.to_string())?;
+    state.wayland_connected = runtime.connect_wayland().is_ok();
     logger.log(&format!("instance '{instance}' hosting: {}", set.join(" ")));
     let result = serve_loop(&mut runtime, &mut state, &mut lazy);
+    if state.wayland_connected {
+        destroy_windows(&mut runtime, &mut state);
+    }
     state.shutdown_all(&mut lazy);
     if result.is_ok() {
         std::thread::sleep(Duration::from_millis(50));
     }
     result
+}
+
+fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
+    let HostState {
+        services,
+        window_bridges,
+        ..
+    } = state;
+    for app in services.keys() {
+        window_bridges
+            .entry(app.clone())
+            .or_insert_with(|| WindowBridge::new(1.0));
+    }
+    let mut removed = Vec::new();
+    for (app, bridge) in window_bridges.iter_mut() {
+        let Some(service) = services.get_mut(app) else {
+            if let Err(error) = bridge.destroy_all(runtime) {
+                eprintln!("tinshell-host: window teardown failed for '{app}': {error}");
+            }
+            removed.push(app.clone());
+            continue;
+        };
+        let mut window_app = ServiceWindowApp {
+            service: service.as_mut(),
+        };
+        if let Err(error) = bridge.sync(runtime, &window_app) {
+            eprintln!("tinshell-host: window sync failed for '{app}': {error}");
+        }
+        bridge.mark_all_dirty();
+        if let Err(error) = bridge.present_dirty(runtime, &mut window_app) {
+            eprintln!("tinshell-host: window present failed for '{app}': {error}");
+        }
+    }
+    for app in removed {
+        window_bridges.remove(&app);
+    }
+}
+
+fn dispatch_window_event(runtime: &mut Runtime, state: &mut HostState, event: &WindowEvent) {
+    let HostState {
+        services,
+        window_bridges,
+        ..
+    } = state;
+    for (app, bridge) in window_bridges.iter_mut() {
+        let Some(service) = services.get_mut(app) else {
+            continue;
+        };
+        let mut window_app = ServiceWindowApp {
+            service: service.as_mut(),
+        };
+        match bridge.handle_event(runtime, &mut window_app, event) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("tinshell-host: window event failed for '{app}': {error}");
+                break;
+            }
+        }
+    }
+}
+
+fn dispatch_output_event(state: &mut HostState, event: &OutputEvent) {
+    for service in state.services.values_mut() {
+        service.output_event(event);
+    }
+    for bridge in state.window_bridges.values_mut() {
+        bridge.mark_all_dirty();
+    }
+}
+
+fn destroy_windows(runtime: &mut Runtime, state: &mut HostState) {
+    for bridge in state.window_bridges.values_mut() {
+        let _ = bridge.destroy_all(runtime);
+    }
+    state.window_bridges.clear();
 }
 
 fn serve_loop(
@@ -1166,6 +1387,9 @@ fn serve_loop(
             return Ok(());
         }
         poll_services(state, lazy, runtime.now_ms());
+        if state.wayland_connected {
+            sync_windows(runtime, state);
+        }
         if state.quit {
             return Ok(());
         }
@@ -1173,9 +1397,22 @@ fn serve_loop(
             .poll(Some(Duration::from_millis(25)))
             .map_err(|error| error.to_string())?;
         for event in events {
-            if let RuntimeEvent::Ipc(ipc) = event {
-                handle_ipc(state, lazy, ipc);
+            match event {
+                RuntimeEvent::Ipc(ipc) => handle_ipc(state, lazy, ipc),
+                RuntimeEvent::Window(event) if state.wayland_connected => {
+                    dispatch_window_event(runtime, state, &event)
+                }
+                RuntimeEvent::Output(event) if state.wayland_connected => {
+                    dispatch_output_event(state, &event)
+                }
+                RuntimeEvent::Timer(_)
+                | RuntimeEvent::Service(_)
+                | RuntimeEvent::Window(_)
+                | RuntimeEvent::Output(_) => {}
             }
+        }
+        if state.wayland_connected {
+            sync_windows(runtime, state);
         }
     }
 }
@@ -1453,6 +1690,81 @@ mod tests {
                 .any(|(key, value)| key == "TINSHELL_SHELL" && value == "1")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct DemoWindows {
+        events: Vec<String>,
+        outputs: usize,
+    }
+
+    impl WindowApplication for DemoWindows {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            vec![WindowBinding::new(
+                "main",
+                tinshell_window::WindowSpec::xdg(
+                    "demo.test",
+                    "demo",
+                    tinshell_window::WindowSizeRules::pinned(20, 10),
+                ),
+            )]
+        }
+
+        fn window_event(&mut self, key: &str, event: &WindowEvent) {
+            self.events.push(format!("{key}:{event:?}"));
+        }
+
+        fn render_window(
+            &mut self,
+            _key: &str,
+            width: u32,
+            height: u32,
+            _scale: f64,
+        ) -> Result<ImageSurface, String> {
+            ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                .map_err(|error| error.to_string())
+        }
+
+        fn output_event(&mut self, _event: &OutputEvent) {
+            self.outputs += 1;
+        }
+    }
+
+    #[test]
+    fn host_service_box_attaches_window_bindings_events_and_render() {
+        let service = Service::new(
+            DemoWindows::default(),
+            tinshell_app::CommandRegistry::new("demo"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new_windowed(service);
+        let bindings = boxed.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].key, "main");
+        boxed.window_event(
+            "main",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 20,
+                height: 10,
+            },
+        );
+        assert_eq!(boxed.service.state.events.len(), 1);
+        let surface = boxed.render_window("main", 20, 10, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (20, 10));
+        boxed.output_event(&OutputEvent {
+            output: tinshell_app::event::OutputInfo::default(),
+        });
+        assert_eq!(boxed.service.state.outputs, 1);
+
+        let plain = HostServiceBox::new(
+            Service::new(
+                DemoWindows::default(),
+                tinshell_app::CommandRegistry::new("demo"),
+            )
+            .unwrap(),
+        );
+        assert!(plain.window_bindings().is_empty());
     }
 
     #[test]

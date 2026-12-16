@@ -1,0 +1,751 @@
+//! Window attach bridge between an app and the shared window host.
+//!
+//! An app declares its live windows as [`WindowBinding`] values. The bridge
+//! creates the host windows, forwards window events by key and presents the
+//! rendered frames for windows that changed.
+
+use std::collections::BTreeMap;
+
+use cairo::ImageSurface;
+use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
+
+use crate::event::{OutputEvent, WindowEvent, WindowId};
+use crate::host::HostError;
+use crate::runtime::Runtime;
+
+/// One app window and the host role it maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowBinding {
+    pub key: String,
+    pub spec: WindowSpec,
+    pub input_region: Option<InputRegion>,
+}
+
+impl WindowBinding {
+    pub fn new(key: impl Into<String>, spec: WindowSpec) -> Self {
+        Self {
+            key: key.into(),
+            spec,
+            input_region: None,
+        }
+    }
+
+    pub fn input_region(mut self, region: InputRegion) -> Self {
+        self.input_region = Some(region);
+        self
+    }
+}
+
+/// Bridge failures.
+#[derive(Debug, thiserror::Error)]
+pub enum BridgeError {
+    #[error(transparent)]
+    Host(#[from] HostError),
+    #[error("window '{key}' render failed: {message}")]
+    Render { key: String, message: String },
+}
+
+/// App state driven by the window bridge.
+pub trait WindowApplication {
+    /// Current live windows with stable keys.
+    fn window_bindings(&self) -> Vec<WindowBinding>;
+
+    /// Deliver one host window event for `key`.
+    fn window_event(&mut self, key: &str, event: &WindowEvent);
+
+    /// Render one frame for `key` at logical `width` by `height`.
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String>;
+
+    /// Deliver one compositor output update.
+    fn output_event(&mut self, _event: &OutputEvent) {}
+}
+
+/// Host window operations the bridge presents through.
+pub trait WindowPresenter {
+    fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError>;
+    fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError>;
+    fn set_input_region(&mut self, window: WindowId, region: &InputRegion)
+    -> Result<(), HostError>;
+    fn set_keyboard_mode(
+        &mut self,
+        window: WindowId,
+        mode: KeyboardInteractivity,
+    ) -> Result<(), HostError>;
+    fn set_visible(&mut self, window: WindowId, visible: bool) -> Result<(), HostError>;
+    fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError>;
+}
+
+impl WindowPresenter for Runtime {
+    fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError> {
+        Runtime::create_window(self, spec, scale)
+    }
+
+    fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
+        Runtime::present(self, window, surface)
+    }
+
+    fn set_input_region(
+        &mut self,
+        window: WindowId,
+        region: &InputRegion,
+    ) -> Result<(), HostError> {
+        Runtime::set_input_region(self, window, region)
+    }
+
+    fn set_keyboard_mode(
+        &mut self,
+        window: WindowId,
+        mode: KeyboardInteractivity,
+    ) -> Result<(), HostError> {
+        Runtime::set_keyboard_mode(self, window, mode)
+    }
+
+    fn set_visible(&mut self, window: WindowId, visible: bool) -> Result<(), HostError> {
+        Runtime::set_visible(self, window, visible)
+    }
+
+    fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
+        Runtime::destroy_window(self, window)
+    }
+}
+
+struct BoundWindow {
+    key: String,
+    spec: WindowSpec,
+    input_region: Option<InputRegion>,
+    width: u32,
+    height: u32,
+    configured: bool,
+    dirty: bool,
+}
+
+impl BoundWindow {
+    fn configured_size(&self) -> (u32, u32) {
+        if self.width > 0 && self.height > 0 {
+            (self.width, self.height)
+        } else {
+            spec_size(&self.spec)
+        }
+    }
+
+    fn refresh_descriptor(&mut self, binding: &WindowBinding) {
+        if self.input_region != binding.input_region {
+            self.input_region = binding.input_region.clone();
+        }
+        if self.spec != binding.spec {
+            self.spec = binding.spec.clone();
+        }
+    }
+}
+
+fn spec_size(spec: &WindowSpec) -> (u32, u32) {
+    use tinshell_window::SurfaceDimension;
+    match &spec.kind {
+        WindowKind::Layer(layer) => {
+            let width = match layer.width {
+                SurfaceDimension::Px(value) => value,
+                SurfaceDimension::Auto => 0,
+            };
+            let height = match layer.height {
+                SurfaceDimension::Px(value) => value,
+                SurfaceDimension::Auto => 0,
+            };
+            (width, height)
+        }
+        WindowKind::Xdg { size, .. } => size.resolve(None, None),
+        WindowKind::SessionLock(_) | WindowKind::InputPanel { .. } => (0, 0),
+    }
+}
+
+/// Window id carried by a host window event.
+pub fn event_window(event: &WindowEvent) -> WindowId {
+    match event {
+        WindowEvent::Configure { window, .. }
+        | WindowEvent::Close(window)
+        | WindowEvent::Focus { window, .. }
+        | WindowEvent::Pointer { window, .. }
+        | WindowEvent::Touch { window, .. }
+        | WindowEvent::Key { window, .. } => *window,
+    }
+}
+
+/// Per-app binding between app window keys and host window ids.
+pub struct WindowBridge {
+    windows: BTreeMap<WindowId, BoundWindow>,
+    keys: BTreeMap<String, WindowId>,
+    scale: f64,
+}
+
+impl Default for WindowBridge {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl WindowBridge {
+    pub fn new(scale: f64) -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            },
+        }
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn set_scale(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 && scale != self.scale {
+            self.scale = scale;
+            for window in self.windows.values_mut() {
+                window.dirty = true;
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    pub fn window_id(&self, key: &str) -> Option<WindowId> {
+        self.keys.get(key).copied()
+    }
+
+    pub fn key_for(&self, window: WindowId) -> Option<&str> {
+        self.windows.get(&window).map(|bound| bound.key.as_str())
+    }
+
+    pub fn is_configured(&self, window: WindowId) -> bool {
+        self.windows
+            .get(&window)
+            .is_some_and(|bound| bound.configured)
+    }
+
+    pub fn mark_all_dirty(&mut self) {
+        for window in self.windows.values_mut() {
+            window.dirty = true;
+        }
+    }
+
+    /// Reconcile the host windows with the app's declared bindings.
+    pub fn sync<P: WindowPresenter + ?Sized, A: WindowApplication + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        app: &A,
+    ) -> Result<(), BridgeError> {
+        let bindings = app.window_bindings();
+        let mut wanted: BTreeMap<String, WindowBinding> = BTreeMap::new();
+        for binding in bindings {
+            wanted.insert(binding.key.clone(), binding);
+        }
+
+        let stale: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, bound)| match wanted.get(&bound.key) {
+                Some(binding) => binding.spec != bound.spec,
+                None => true,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.remove_window(presenter, id)?;
+        }
+
+        for (key, binding) in wanted {
+            if let Some(id) = self.keys.get(&key).copied() {
+                let window = self
+                    .windows
+                    .get_mut(&id)
+                    .expect("key index matches window map");
+                let region_changed = window.input_region != binding.input_region;
+                window.refresh_descriptor(&binding);
+                if region_changed && let Some(region) = &binding.input_region {
+                    presenter.set_input_region(id, region)?;
+                }
+                continue;
+            }
+            let scale = self.scale.round().max(1.0) as i32;
+            let id = presenter.create_window(binding.spec.clone(), scale)?;
+            if let Some(region) = &binding.input_region {
+                presenter.set_input_region(id, region)?;
+            }
+            let (width, height) = spec_size(&binding.spec);
+            self.windows.insert(
+                id,
+                BoundWindow {
+                    key: key.clone(),
+                    spec: binding.spec,
+                    input_region: binding.input_region,
+                    width,
+                    height,
+                    configured: false,
+                    dirty: true,
+                },
+            );
+            self.keys.insert(key, id);
+        }
+        Ok(())
+    }
+
+    fn remove_window<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        id: WindowId,
+    ) -> Result<(), BridgeError> {
+        self.windows.remove(&id);
+        self.keys.retain(|_, value| *value != id);
+        match presenter.destroy_window(id) {
+            Ok(()) | Err(HostError::UnknownWindow(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Route one host window event to the owning app window.
+    ///
+    /// Returns false when the event names a window this bridge does not own.
+    pub fn handle_event<P: WindowPresenter + ?Sized, A: WindowApplication + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        app: &mut A,
+        event: &WindowEvent,
+    ) -> Result<bool, BridgeError> {
+        let id = event_window(event);
+        let Some(key) = self.key_for(id).map(str::to_string) else {
+            return Ok(false);
+        };
+        match event {
+            WindowEvent::Configure { width, height, .. } => {
+                if let Some(window) = self.windows.get_mut(&id) {
+                    if *width > 0 {
+                        window.width = *width;
+                    }
+                    if *height > 0 {
+                        window.height = *height;
+                    }
+                    window.configured = true;
+                    window.dirty = true;
+                }
+                app.window_event(&key, event);
+                Ok(true)
+            }
+            WindowEvent::Close(_) => {
+                app.window_event(&key, event);
+                self.remove_window(presenter, id)?;
+                Ok(true)
+            }
+            _ => {
+                app.window_event(&key, event);
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.dirty = true;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Present rendered frames for every configured window marked dirty.
+    ///
+    /// Returns the number of frames presented.
+    pub fn present_dirty<P: WindowPresenter + ?Sized, A: WindowApplication + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        app: &mut A,
+    ) -> Result<usize, BridgeError> {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        let mut presented = 0;
+        for id in ids {
+            let Some(bound) = self.windows.get(&id) else {
+                continue;
+            };
+            if !bound.configured || !bound.dirty {
+                continue;
+            }
+            let (width, height) = bound.configured_size();
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let key = bound.key.clone();
+            let surface = app
+                .render_window(&key, width, height, self.scale)
+                .map_err(|message| BridgeError::Render { key, message })?;
+            presenter.present(id, &surface)?;
+            if let Some(window) = self.windows.get_mut(&id) {
+                window.dirty = false;
+            }
+            presented += 1;
+        }
+        Ok(presented)
+    }
+
+    /// Forward one compositor output update to the app.
+    pub fn output_event<A: WindowApplication + ?Sized>(
+        &mut self,
+        app: &mut A,
+        event: &OutputEvent,
+    ) {
+        app.output_event(event);
+        self.mark_all_dirty();
+    }
+
+    /// Destroy every host window owned by this bridge.
+    pub fn destroy_all<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+    ) -> Result<(), BridgeError> {
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.remove_window(presenter, id)?;
+        }
+        self.keys.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{PointerKind, RuntimeEvent};
+    use crate::runtime::RuntimeError;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tinshell_window::{Anchors, Layer, LayerSurfaceSpec, SurfaceDimension, WindowSizeRules};
+
+    struct FakePresenter {
+        next: u32,
+        created: Vec<WindowSpec>,
+        presented: Vec<(WindowId, i32, i32)>,
+        destroyed: Vec<WindowId>,
+        regions: Vec<(WindowId, InputRegion)>,
+        log: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl FakePresenter {
+        fn new() -> Self {
+            Self {
+                next: 0,
+                created: Vec::new(),
+                presented: Vec::new(),
+                destroyed: Vec::new(),
+                regions: Vec::new(),
+                log: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl WindowPresenter for FakePresenter {
+        fn create_window(&mut self, spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+            self.created.push(spec);
+            self.next += 1;
+            let id = WindowId(self.next);
+            self.log.borrow_mut().push(format!("create:{}", id.0));
+            Ok(id)
+        }
+
+        fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
+            self.presented
+                .push((window, surface.width(), surface.height()));
+            self.log.borrow_mut().push(format!("present:{}", window.0));
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            window: WindowId,
+            region: &InputRegion,
+        ) -> Result<(), HostError> {
+            self.regions.push((window, region.clone()));
+            self.log.borrow_mut().push(format!("region:{}", window.0));
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: WindowId,
+            _mode: KeyboardInteractivity,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn set_visible(&mut self, _window: WindowId, _visible: bool) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
+            self.destroyed.push(window);
+            self.log.borrow_mut().push(format!("destroy:{}", window.0));
+            Ok(())
+        }
+    }
+
+    struct FakeApp {
+        keys: Vec<String>,
+        events: Vec<(String, String)>,
+        rendered: Vec<(String, u32, u32, f64)>,
+    }
+
+    impl FakeApp {
+        fn new(keys: &[&str]) -> Self {
+            Self {
+                keys: keys.iter().map(|key| (*key).to_string()).collect(),
+                events: Vec::new(),
+                rendered: Vec::new(),
+            }
+        }
+    }
+
+    fn xdg_spec(title: &str) -> WindowSpec {
+        WindowSpec::xdg("app.test", title, WindowSizeRules::pinned(40, 20))
+    }
+
+    impl WindowApplication for FakeApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            self.keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    let spec = if key == "layer" {
+                        WindowSpec::layer(
+                            LayerSurfaceSpec::new("test-layer", Layer::Overlay)
+                                .anchors(Anchors::TOP)
+                                .size(SurfaceDimension::Px(30), SurfaceDimension::Px(10)),
+                        )
+                    } else {
+                        let _ = index;
+                        xdg_spec(key)
+                    };
+                    WindowBinding::new(key.clone(), spec)
+                })
+                .collect()
+        }
+
+        fn window_event(&mut self, key: &str, event: &WindowEvent) {
+            let label = match event {
+                WindowEvent::Configure { .. } => "configure",
+                WindowEvent::Close(_) => "close",
+                WindowEvent::Focus { focused, .. } if *focused => "focus",
+                WindowEvent::Focus { .. } => "unfocus",
+                WindowEvent::Pointer { .. } => "pointer",
+                WindowEvent::Touch { .. } => "touch",
+                WindowEvent::Key { .. } => "key",
+            };
+            self.events.push((key.to_string(), label.to_string()));
+        }
+
+        fn render_window(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            scale: f64,
+        ) -> Result<ImageSurface, String> {
+            self.rendered.push((key.to_string(), width, height, scale));
+            let surface = ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                .map_err(|error| error.to_string())?;
+            Ok(surface)
+        }
+    }
+
+    #[test]
+    fn sync_creates_dedupes_and_destroys_host_windows() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["one", "two"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 2);
+        assert_eq!(bridge.len(), 2);
+        assert_eq!(bridge.window_id("one"), Some(WindowId(1)));
+        assert_eq!(bridge.key_for(WindowId(2)), Some("two"));
+
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 2);
+
+        app.keys = vec!["two".to_string()];
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.destroyed, vec![WindowId(1)]);
+        assert_eq!(bridge.len(), 1);
+        assert_eq!(bridge.window_id("one"), None);
+    }
+
+    #[test]
+    fn events_route_by_key_and_present_only_configured_dirty_windows() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(2.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+
+        let handled = bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: WindowId(1),
+                    width: 80,
+                    height: 40,
+                },
+            )
+            .unwrap();
+        assert!(handled);
+        assert!(bridge.is_configured(WindowId(1)));
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented, vec![(WindowId(1), 80, 40)]);
+        assert_eq!(app.rendered, vec![("main".to_string(), 80, 40, 2.0)]);
+
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        assert!(
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Pointer {
+                        window: WindowId(1),
+                        kind: PointerKind::Motion,
+                        source: crate::event::InputSource::Pointer,
+                        x: 3.0,
+                        y: 4.0,
+                    },
+                )
+                .unwrap()
+        );
+        bridge.mark_all_dirty();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            app.events,
+            vec![
+                ("main".to_string(), "configure".to_string()),
+                ("main".to_string(), "pointer".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn close_event_destroys_the_window_and_unknown_events_are_ignored() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["a", "b"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(
+            !bridge
+                .handle_event(&mut presenter, &mut app, &WindowEvent::Close(WindowId(99)))
+                .unwrap()
+        );
+        assert!(
+            bridge
+                .handle_event(&mut presenter, &mut app, &WindowEvent::Close(WindowId(1)))
+                .unwrap()
+        );
+        assert_eq!(presenter.destroyed, vec![WindowId(1)]);
+        assert_eq!(bridge.len(), 1);
+        assert_eq!(bridge.window_id("a"), None);
+        assert_eq!(app.events, vec![("a".to_string(), "close".to_string())]);
+    }
+
+    #[test]
+    fn input_region_is_applied_on_create_and_when_it_changes() {
+        struct RegionApp {
+            region: InputRegion,
+        }
+        impl WindowApplication for RegionApp {
+            fn window_bindings(&self) -> Vec<WindowBinding> {
+                vec![WindowBinding::new("main", xdg_spec("main")).input_region(self.region.clone())]
+            }
+            fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+            fn render_window(
+                &mut self,
+                _key: &str,
+                width: u32,
+                height: u32,
+                _scale: f64,
+            ) -> Result<ImageSurface, String> {
+                ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                    .map_err(|error| error.to_string())
+            }
+        }
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut region = InputRegion::new();
+        region.add(tinshell_window::RectI::new(0, 0, 10, 10));
+        let mut app = RegionApp {
+            region: region.clone(),
+        };
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.regions.len(), 1);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.regions.len(), 1);
+
+        let mut next = InputRegion::new();
+        next.add(tinshell_window::RectI::new(0, 0, 20, 20));
+        app.region = next;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.regions.len(), 2);
+        assert_eq!(presenter.regions[1].1.rects()[0].width, 20);
+    }
+
+    #[test]
+    fn output_event_reaches_app_and_marks_windows_dirty() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: WindowId(1),
+                    width: 10,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        bridge.output_event(
+            &mut app,
+            &OutputEvent {
+                output: crate::event::OutputInfo::default(),
+            },
+        );
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    }
+
+    #[test]
+    fn runtime_implements_the_presenter_and_reports_not_connected() {
+        let mut runtime = Runtime::new().unwrap();
+        let mut bridge = WindowBridge::new(1.0);
+        let app = FakeApp::new(&["main"]);
+        let error = bridge.sync(&mut runtime, &app).unwrap_err();
+        assert!(matches!(error, BridgeError::Host(HostError::NotConnected)));
+        let _ = runtime.poll(Some(std::time::Duration::ZERO));
+        fn assert_presenter<T: WindowPresenter>() {}
+        assert_presenter::<Runtime>();
+    }
+
+    #[test]
+    fn bridge_error_variants_display_their_cause() {
+        let error = BridgeError::Render {
+            key: "notes-1".into(),
+            message: "cairo error".into(),
+        };
+        assert!(error.to_string().contains("notes-1"));
+        let runtime_error = RuntimeError::Loop("closed".into());
+        assert!(runtime_error.to_string().contains("closed"));
+        let event = RuntimeEvent::Timer(1);
+        assert!(matches!(event, RuntimeEvent::Timer(1)));
+    }
+}

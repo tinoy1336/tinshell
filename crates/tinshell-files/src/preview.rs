@@ -5,9 +5,6 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use serde_json::Value;
-use tinshell_paths::Paths;
-use tinshell_state::{StateKey, StateStore};
 use tinshell_ui::load_still;
 
 use crate::fs::{
@@ -43,204 +40,17 @@ impl PreviewPaneState {
 }
 
 /// State-store app id for the shared preview preference.
-pub const PREVIEW_STATE_APP: &str = "media-preview";
+pub const PREVIEW_STATE_APP: &str = tinshell_services::media_preview::STATE_APP;
 /// Minimum pane width and the floor a drag is held to.
-pub const PREVIEW_MIN_WIDTH: f64 = 200.0;
+pub const PREVIEW_MIN_WIDTH: f64 = tinshell_services::media_preview::PREVIEW_MIN_WIDTH as f64;
 /// Drag threshold below which the pane folds shut.
-pub const PREVIEW_SNAP_SHUT_WIDTH: f64 = PREVIEW_MIN_WIDTH / 2.0;
+pub const PREVIEW_SNAP_SHUT_WIDTH: f64 = tinshell_services::media_preview::PREVIEW_SNAP_SHUT_WIDTH;
 /// Default side-slot width.
-pub const DEFAULT_PREVIEW_WIDTH: f64 = 260.0;
+pub const DEFAULT_PREVIEW_WIDTH: f64 = tinshell_services::media_preview::DEFAULT_WIDTH as f64;
 
-/// Pane shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewMode {
-    Pane,
-    Full,
-}
-
-impl PreviewMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PreviewMode::Pane => "pane",
-            PreviewMode::Full => "full",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "pane" => Some(PreviewMode::Pane),
-            "full" => Some(PreviewMode::Full),
-            _ => None,
-        }
-    }
-}
-
-/// Effective shared preview preference.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PreviewSettings {
-    pub enabled: bool,
-    pub mode: PreviewMode,
-    pub width: f64,
-}
-
-impl Default for PreviewSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            mode: PreviewMode::Pane,
-            width: DEFAULT_PREVIEW_WIDTH,
-        }
-    }
-}
-
-/// Store wrapper for the shared `media-preview` preference file.
-pub struct PreviewStore {
-    store: StateStore,
-}
-
-impl PreviewStore {
-    pub fn for_paths(paths: &Paths) -> Self {
-        let keys = vec![
-            StateKey::new("enabled", Value::is_boolean),
-            StateKey::new("mode", |value| {
-                value.as_str().and_then(PreviewMode::parse).is_some()
-            }),
-            StateKey::new("width", |value| {
-                value
-                    .as_i64()
-                    .is_some_and(|width| width >= PREVIEW_MIN_WIDTH as i64)
-            }),
-        ];
-        Self {
-            store: StateStore::for_app(paths, PREVIEW_STATE_APP, "state.json", 1, keys),
-        }
-    }
-
-    pub fn path(&self) -> &Path {
-        self.store.path()
-    }
-
-    pub fn settings(&self) -> PreviewSettings {
-        let enabled = self
-            .store
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mode = self
-            .store
-            .get("mode")
-            .and_then(Value::as_str)
-            .and_then(PreviewMode::parse)
-            .unwrap_or(PreviewMode::Pane);
-        let width = self
-            .store
-            .get("width")
-            .and_then(Value::as_i64)
-            .filter(|width| *width >= PREVIEW_MIN_WIDTH as i64)
-            .map(|width| width as f64)
-            .unwrap_or(DEFAULT_PREVIEW_WIDTH);
-        PreviewSettings {
-            enabled,
-            mode,
-            width,
-        }
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) -> PreviewSettings {
-        self.store.set("enabled", Value::Bool(enabled));
-        self.settings()
-    }
-
-    pub fn set_mode(&mut self, mode: PreviewMode) -> PreviewSettings {
-        self.store
-            .set("mode", Value::String(mode.as_str().to_string()));
-        self.settings()
-    }
-
-    pub fn set_width(&mut self, width: f64) -> PreviewSettings {
-        if width.is_finite() && width >= PREVIEW_MIN_WIDTH && width.fract() == 0.0 {
-            self.store.set("width", Value::from(width as i64));
-        }
-        self.settings()
-    }
-
-    pub fn reload(&mut self) {
-        self.store.reload();
-    }
-}
-
-/// One browser window's preview switch, seeded from the stored value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreviewSession {
-    pub enabled: bool,
-}
-
-impl Default for PreviewSession {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PreviewSession {
-    pub fn new() -> Self {
-        Self { enabled: false }
-    }
-
-    pub fn seeded(settings: PreviewSettings) -> Self {
-        Self {
-            enabled: settings.enabled,
-        }
-    }
-
-    pub fn toggle(&mut self, store: &mut PreviewStore) {
-        self.enabled = !self.enabled;
-        store.set_enabled(self.enabled);
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool, store: &mut PreviewStore, remember: bool) {
-        if self.enabled == enabled {
-            return;
-        }
-        self.enabled = enabled;
-        if remember {
-            store.set_enabled(enabled);
-        }
-    }
-}
-
-/// Result of one divider drag step.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DividerOutcome {
-    pub width: f64,
-    pub folded: bool,
-}
-
-/// Hold a drag at the pane floor; fold only below half the floor.
-pub fn divider_drag(
-    asked_width: f64,
-    session: &mut PreviewSession,
-    store: &mut PreviewStore,
-) -> DividerOutcome {
-    if asked_width < PREVIEW_SNAP_SHUT_WIDTH {
-        session.set_enabled(false, store, false);
-        return DividerOutcome {
-            width: PREVIEW_MIN_WIDTH,
-            folded: true,
-        };
-    }
-    if asked_width < PREVIEW_MIN_WIDTH {
-        return DividerOutcome {
-            width: PREVIEW_MIN_WIDTH,
-            folded: false,
-        };
-    }
-    let width = asked_width.round();
-    store.set_width(width);
-    DividerOutcome {
-        width,
-        folded: false,
-    }
-}
+pub use tinshell_services::media_preview::{
+    DividerOutcome, PreviewMode, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
+};
 
 /// One label/value row under the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,7 +118,7 @@ impl PreviewView {
     pub fn sync_layout(&mut self, session: PreviewSession, settings: PreviewSettings) {
         self.enabled = session.enabled;
         self.mode = settings.mode;
-        self.width = settings.width;
+        self.width = settings.width as f64;
         self.full = self.enabled && settings.mode == PreviewMode::Full;
         if !self.enabled {
             self.clear();
@@ -473,7 +283,7 @@ pub fn preview_glyph_for(entry: &DirEntry) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tinshell_paths::MapEnv;
+    use tinshell_paths::{MapEnv, Paths};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -533,9 +343,9 @@ mod tests {
             paths.state_file("media-preview", "state.json")
         );
         let mut store = PreviewStore::for_paths(&paths);
-        assert_eq!(store.set_width(199.0).width, DEFAULT_PREVIEW_WIDTH);
-        assert_eq!(store.set_width(300.5).width, DEFAULT_PREVIEW_WIDTH);
-        assert_eq!(store.set_width(320.0).width, 320.0);
+        assert_eq!(store.settings().width, 260);
+        assert_eq!(store.set_width(199).width, 260);
+        assert_eq!(store.set_width(320).width, 320);
         assert_eq!(store.set_mode(PreviewMode::Full).mode, PreviewMode::Full);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -566,7 +376,7 @@ mod tests {
             }
         );
         assert!(session.enabled);
-        store.set_width(300.0);
+        store.set_width(300);
         let folded = divider_drag(80.0, &mut session, &mut store);
         assert_eq!(
             folded,
@@ -576,7 +386,7 @@ mod tests {
             }
         );
         assert!(!session.enabled);
-        assert_eq!(store.settings().width, 300.0);
+        assert_eq!(store.settings().width, 300);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -601,7 +411,7 @@ mod tests {
         let settings = PreviewSettings {
             enabled: true,
             mode: PreviewMode::Pane,
-            width: 260.0,
+            width: 260,
         };
         view.sync_layout(PreviewSession { enabled: true }, settings);
         view.follow(Some(&note));
@@ -631,7 +441,7 @@ mod tests {
             PreviewSettings {
                 enabled: true,
                 mode: PreviewMode::Full,
-                width: 260.0,
+                width: 260,
             },
         );
         assert!(view.is_full());
@@ -673,7 +483,7 @@ mod tests {
             PreviewSettings {
                 enabled: true,
                 mode: PreviewMode::Pane,
-                width: 260.0,
+                width: 260,
             },
         );
         view.follow(Some(&entry));

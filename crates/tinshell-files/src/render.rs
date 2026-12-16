@@ -1077,6 +1077,17 @@ fn draw_status(
     );
 }
 
+/// Render one browser frame into a Cairo surface.
+pub fn render_browser_surface(
+    window: &BrowserWindow,
+    scale: f64,
+) -> Result<cairo::ImageSurface, UiError> {
+    HeadlessSurface::render(
+        RenderTarget::new(window.width.max(520.0), window.height.max(360.0), scale),
+        |canvas| draw_browser(canvas, window),
+    )
+}
+
 /// Render one browser frame as PNG bytes.
 pub fn render_browser_png(window: &BrowserWindow, scale: f64) -> Result<Vec<u8>, UiError> {
     HeadlessSurface::render_png(
@@ -1162,8 +1173,8 @@ pub fn sample_window(show_hidden: bool, width: f64, height: f64) -> BrowserWindo
         width,
         height,
         style: FilesStyle::default(),
-        home: "/home/tester".into(),
-        data_home: "/home/tester/.local/share".into(),
+        home: "/tmp/tester".into(),
+        data_home: "/tmp/tester/.local/share".into(),
         preview_settings: crate::preview::PreviewSettings::default(),
         policy: crate::fs::SortPolicy {
             dirs_first: true,
@@ -1199,8 +1210,8 @@ mod tests {
             width: 620.0,
             height: 390.0,
             style: FilesStyle::default(),
-            home: "/home/tester".into(),
-            data_home: "/home/tester/.local/share".into(),
+            home: "/tmp/tester".into(),
+            data_home: "/tmp/tester/.local/share".into(),
             preview_settings: PreviewSettings::default(),
             policy: SortPolicy {
                 dirs_first: true,
@@ -1344,7 +1355,7 @@ mod tests {
         options.preview_settings = PreviewSettings {
             enabled: true,
             mode: PreviewMode::Pane,
-            width: 260.0,
+            width: 260,
         };
         let mut pane_window = BrowserWindow::new(3, "/tmp/demo", options);
         pane_window.items = sample_entries();
@@ -1360,7 +1371,7 @@ mod tests {
         full_options.preview_settings = PreviewSettings {
             enabled: true,
             mode: PreviewMode::Full,
-            width: 260.0,
+            width: 260,
         };
         let mut full_window = BrowserWindow::new(4, "/tmp/demo", full_options);
         full_window.items = sample_entries();

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cairo-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,6 +33,7 @@ tinshell-portal = { path = "../tinshell-portal" }
 tinshell-promptd = { path = "../tinshell-promptd" }
 tinshell-services = { path = "../tinshell-services" }
 tinshell-theme = { path = "../tinshell-theme" }
+tinshell-window = { path = "../tinshell-window" }
 
 [[bin]]
 name = "tinshell-host"

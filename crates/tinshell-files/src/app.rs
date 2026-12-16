@@ -3,9 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use cairo::ImageSurface;
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
+};
 use tinshell_config::ConfigStore;
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_window::WindowAppId;
 
 use crate::actions::{
     ProcessRunner, PromptRequest, RowAction, SystemRunner, confirm_accepted, launch_row_action,
@@ -41,6 +46,7 @@ pub struct FilesApp {
     pub pending_prompts: Vec<PendingPrompt>,
     pub runner: Box<dyn ProcessRunner>,
     next_prompt_id: u64,
+    unload_requested: bool,
 }
 
 impl FilesApp {
@@ -59,6 +65,7 @@ impl FilesApp {
             pending_prompts: Vec::new(),
             runner: Box::<SystemRunner>::default(),
             next_prompt_id: 1,
+            unload_requested: false,
         };
         if !args.is_empty() {
             let path = if args[0] == "open" && args.len() > 1 {
@@ -178,7 +185,28 @@ impl FilesApp {
     }
 
     pub fn close_active_window(&mut self) -> bool {
-        self.registry.close_active()
+        let closed = self.registry.close_active();
+        if closed && self.registry.is_empty() {
+            self.unload_requested = true;
+        }
+        closed
+    }
+
+    /// Close one browser window by id through its teardown path.
+    pub fn close_window(&mut self, id: u64) -> bool {
+        let Some(mut window) = self.registry.remove(id) else {
+            return false;
+        };
+        window.teardown();
+        if self.registry.is_empty() {
+            self.unload_requested = true;
+        }
+        true
+    }
+
+    /// True when the last window closed and the host should arm idle unload.
+    pub fn take_unload_request(&mut self) -> bool {
+        std::mem::take(&mut self.unload_requested)
     }
 
     /// Close every window and release its listing, monitor and preview state.
@@ -481,6 +509,96 @@ impl FilesApp {
 
     pub fn unmount_lazy(&mut self) {
         self.close_all_windows();
+    }
+}
+
+impl WindowApplication for FilesApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let identity = self.env.identity.window_identity();
+        self.registry
+            .windows()
+            .iter()
+            .filter(|window| !window.destroyed)
+            .map(|window| {
+                WindowBinding::new(
+                    format!("files-{}", window.id),
+                    window.frame.window_spec(identity, WindowAppId::Files),
+                )
+            })
+            .collect()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        let Some(id) = key
+            .strip_prefix("files-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return;
+        };
+        match event {
+            WindowEvent::Configure { width, height, .. } => {
+                if let Some(window) = self.registry.get_mut(id) {
+                    if *width > 0 {
+                        window.width = f64::from(*width);
+                    }
+                    if *height > 0 {
+                        window.height = f64::from(*height);
+                    }
+                    window.rerender();
+                }
+            }
+            WindowEvent::Close(_) => {
+                self.close_window(id);
+            }
+            WindowEvent::Focus { focused: true, .. } => {
+                self.registry.focus(id);
+            }
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                let Some(key) = key else {
+                    return;
+                };
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                let _ = self.handle_key(id, key, mods);
+            }
+            WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let Some(id) = key
+            .strip_prefix("files-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return Err(format!("bad files window key '{key}'"));
+        };
+        let Some(window) = self.registry.get(id) else {
+            return Err(format!("files window '{key}' is not open"));
+        };
+        crate::render::render_browser_surface(window, scale).map_err(|error| error.to_string())
     }
 }
 

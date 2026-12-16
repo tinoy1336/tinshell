@@ -7,10 +7,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cairo::ImageSurface;
 use serde_json::Value;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceHooks, TouchPhase,
-    WindowEvent, register_config_commands,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::Point;
@@ -1109,6 +1110,46 @@ fn config_number_text(config: &ConfigStore, path: &str, fallback: &str) -> Strin
 
 fn disabled_stub(_app: &mut KeyboardApp, _args: &[String]) -> tinshell_ipc::Reply {
     tinshell_ipc::Reply::text("keyboard: disabled (keyboard.enabled=false)")
+}
+
+impl WindowApplication for KeyboardApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        if !self.enabled || !self.visible {
+            return Vec::new();
+        }
+        let width = self.surface_width();
+        let Some(frame) = self.frame(width) else {
+            return Vec::new();
+        };
+        let spec = crate::window::keyboard_window_spec(&self.env.identity, width, frame.height);
+        let region = crate::window::keyboard_input_region(width, frame.height, frame.height, 1.0);
+        vec![WindowBinding::new("keyboard", spec).input_region(region)]
+    }
+
+    fn window_event(&mut self, _key: &str, event: &WindowEvent) {
+        let _ = self.handle_window_event(event);
+    }
+
+    fn render_window(
+        &mut self,
+        _key: &str,
+        width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let Some(frame) = self.frame(self.surface_width()) else {
+            return Err("keyboard frame unavailable".to_string());
+        };
+        let height = if frame.height > 0.0 {
+            frame.height
+        } else {
+            f64::from(width.max(1))
+        };
+        let view = self.render_view(self.surface_width());
+        let style = style::KeyboardStyle::from_config(&self.config);
+        crate::render::render_surface(&view, &style, height, scale)
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl ConfigApp for KeyboardApp {

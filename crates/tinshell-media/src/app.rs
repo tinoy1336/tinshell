@@ -5,7 +5,11 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use cairo::ImageSurface;
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, WindowApplication, WindowBinding,
+    WindowEvent, register_config_commands,
+};
 use tinshell_config::ConfigStore;
 
 use crate::active::ActiveMedia;
@@ -21,6 +25,10 @@ use crate::window::{
     resolve_target, ring_for,
 };
 use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
+use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
+
+use crate::render::{MediaHover, MediaRenderInput, draw_media_window};
+use crate::style::MediaStyle;
 
 /// Factory for one window's playback backend. A window owns its backend from
 /// creation until close.
@@ -56,6 +64,7 @@ pub struct MediaApp {
     pending_mpris_state: bool,
     pending_mpris_metadata: bool,
     pending_mpris_volume: bool,
+    unload_requested: bool,
 }
 
 impl MediaApp {
@@ -93,6 +102,7 @@ impl MediaApp {
             pending_mpris_state: false,
             pending_mpris_metadata: false,
             pending_mpris_volume: false,
+            unload_requested: false,
         };
         if let Some(action) = args.first() {
             match action.as_str() {
@@ -136,10 +146,17 @@ impl MediaApp {
 
     pub fn unmount_lazy(&mut self) {
         self.destroy_windows();
+        self.unload_requested = false;
         self.stop_mpris();
         self.windows.clear();
         self.active = ActiveMedia::new();
         self.preloads.clear();
+    }
+
+    /// True when the last media window closed and the host should arm idle
+    /// unload.
+    pub fn take_unload_request(&mut self) -> bool {
+        std::mem::take(&mut self.unload_requested)
     }
 
     pub fn window_count(&self) -> usize {
@@ -428,9 +445,60 @@ impl MediaApp {
         self.active.clear(id);
         self.refresh_active();
         if self.windows.is_empty() {
+            self.unload_requested = true;
             self.preloads.clear();
             self.still_cache.clear();
         }
+    }
+
+    /// Focus one media window as the active window.
+    pub fn focus_window(&mut self, id: usize) {
+        if self.index_of(id).is_some() {
+            self.focus_id(id);
+        }
+    }
+
+    /// Render one media window into a Cairo surface.
+    pub fn render_window_surface(
+        &mut self,
+        id: usize,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let index = self
+            .index_of(id)
+            .ok_or_else(|| format!("media window '{id}' is not open"))?;
+        let still_path = {
+            let state = &self.windows[index].state;
+            (state.mode == MediaWindowMode::Viewer && !state.empty && !state.path.is_empty())
+                .then(|| state.path.clone())
+        };
+        let still = match still_path {
+            Some(path) => self.cached_still(&path).ok(),
+            None => None,
+        };
+        let style = MediaStyle::from_store(&self.config);
+        let ui = UiStyle::builtin();
+        let width_f = f64::from(width.max(1));
+        let height_f = f64::from(height.max(1));
+        let state = &self.windows[index].state;
+        let input = MediaRenderInput {
+            state,
+            style: &style,
+            ui: &ui,
+            still: still.as_deref(),
+            hover: MediaHover {
+                name: state.hover_name,
+                zoom: state.hover_zoom,
+            },
+            width: width_f,
+            height: height_f,
+        };
+        HeadlessSurface::render(RenderTarget::new(width_f, height_f, scale), |canvas| {
+            let _ = draw_media_window(canvas, &input);
+        })
+        .map_err(|error| error.to_string())
     }
 
     pub fn destroy_windows(&mut self) {
@@ -824,6 +892,120 @@ impl MediaApp {
     }
 }
 
+impl WindowApplication for MediaApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let identity = self.env.identity.window_identity();
+        self.windows
+            .iter()
+            .filter(|window| !window.state.torn)
+            .map(|window| {
+                WindowBinding::new(
+                    format!("media-{}", window.id),
+                    window.state.spec.window_spec(identity),
+                )
+            })
+            .collect()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        let Some(id) = key
+            .strip_prefix("media-")
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return;
+        };
+        if self.index_of(id).is_none() {
+            return;
+        }
+        match event {
+            WindowEvent::Configure { width, height, .. } => {
+                if let Some(window) = self.window_mut(id) {
+                    let scale = window.state.device_scale;
+                    window
+                        .state
+                        .configure(f64::from(*width), f64::from(*height), scale);
+                }
+            }
+            WindowEvent::Close(_) => {
+                self.close_window(id);
+            }
+            WindowEvent::Focus { focused: true, .. } => {
+                self.focus_window(id);
+            }
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let key = utf8
+                    .as_deref()
+                    .and_then(|text| text.chars().next())
+                    .filter(|ch| !ch.is_control())
+                    .map(Key::Character)
+                    .or_else(|| keysym.and_then(Key::from_keysym));
+                let Some(key) = key else {
+                    return;
+                };
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                let outcome = self
+                    .window_mut(id)
+                    .map(|window| window.state.handle_key(key, mods));
+                match outcome {
+                    Some(KeyOutcome::ToggleTransport) => {
+                        if let Some(window) = self.window_mut(id) {
+                            window.pipeline.toggle();
+                        }
+                        self.pump();
+                    }
+                    Some(KeyOutcome::Consumed) => {
+                        self.refresh_active();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                let auto_hide = self.auto_hide_ms();
+                let now = self.now_ms;
+                if let Some(window) = self.window_mut(id) {
+                    match kind {
+                        PointerKind::Motion | PointerKind::Enter => {
+                            let _ = (x, y);
+                            window.state.on_motion(now, auto_hide);
+                        }
+                        PointerKind::Axis { dy, .. } => {
+                            window.state.apply_scroll(*dy, false);
+                        }
+                        PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Leave => {}
+                    }
+                }
+            }
+            WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let id = key
+            .strip_prefix("media-")
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| format!("bad media window key '{key}'"))?;
+        self.render_window_surface(id, width, height, scale)
+    }
+}
+
 impl ConfigApp for MediaApp {
     fn config_store(&self) -> &ConfigStore {
         &self.config
@@ -1041,6 +1223,23 @@ mod tests {
         state.window_state_mut(id).unwrap().edit_input(&edited);
         assert_eq!(state.finish_edit(true), EditOutcome::Load(edited.clone()));
         assert_eq!(state.window_state(id).unwrap().path, edited);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_the_last_window_signals_unload_and_windows_render() {
+        let dir = scratch("window-app");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let bindings = state.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        let key = bindings[0].key.clone();
+        let surface = state.render_window(&key, 670, 380, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (670, 380));
+        assert!(state.close_active());
+        assert!(state.take_unload_request());
+        assert!(!state.take_unload_request());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -6,6 +6,7 @@
 //! and resolves paths and names through [`AppIdentity`]. Headless tests drive
 //! [`TimerQueue`] and command dispatch without a compositor connection.
 
+pub mod bridge;
 pub mod commands;
 pub mod config_commands;
 pub mod event;
@@ -18,6 +19,9 @@ pub mod runtime;
 pub mod service;
 pub mod timers;
 
+pub use bridge::{
+    BridgeError, WindowApplication, WindowBinding, WindowBridge, WindowPresenter, event_window,
+};
 pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn};
 pub use config_commands::{ConfigApp, register_config_commands};
 pub use event::{

@@ -671,8 +671,8 @@ fn sorting_rows_restore_selection_and_hidden_filter_reproduce_expected_order() {
         width: 620.0,
         height: 390.0,
         style: tinshell_files::FilesStyle::default(),
-        home: "/home/tester".into(),
-        data_home: "/home/tester/.local/share".into(),
+        home: "/tmp/tester".into(),
+        data_home: "/tmp/tester/.local/share".into(),
         preview_settings: tinshell_files::preview::PreviewSettings::default(),
         policy: tinshell_files::fs::SortPolicy {
             dirs_first: true,
@@ -775,5 +775,35 @@ fn mount_cold_start_args_open_the_requested_directory() {
     assert_eq!(app.registry.active().unwrap().rows.len(), 1);
     app.unmount_lazy();
     assert!(app.registry.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn closing_the_last_window_signals_unload_and_windows_render() {
+    use tinshell_app::WindowApplication;
+
+    let dir = scratch("window-app");
+    let paths = make_env(&dir);
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("file.txt"), b"x").unwrap();
+    let mut app = FilesApp::mount(
+        tinshell_app::AppEnv {
+            identity: tinshell_app::AppIdentity::development("files", "files"),
+            paths,
+        },
+        &["open".to_string(), work.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert!(app.wait_for_listings(Duration::from_secs(2)));
+    let bindings = app.window_bindings();
+    assert_eq!(bindings.len(), 1);
+    let key = bindings[0].key.clone();
+    let surface = app.render_window(&key, 620, 390, 1.0).unwrap();
+    assert_eq!((surface.width(), surface.height()), (620, 390));
+    assert!(app.close_active_window());
+    assert!(app.take_unload_request());
+    assert!(!app.take_unload_request());
+    app.unmount_lazy();
     let _ = fs::remove_dir_all(dir);
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cairo::FillRule;
+use cairo::{FillRule, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, LineCapStyle, Paint, Rect, RingSpec, TextStyleWeight};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
@@ -436,6 +436,20 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
             draw_scene_entry(canvas, scene, entry);
         }
     }
+}
+
+/// Render one scene into a Cairo surface at the given pixel scale.
+pub fn render_scene_surface(scene: &DockScene<'_>, scale: f64) -> Result<ImageSurface, UiError> {
+    let target = RenderTarget::new(scene.width, scene.height, scale);
+    HeadlessSurface::render(target, |canvas| {
+        if scene.opacity < 0.999 {
+            canvas.paint_group(scene.opacity.clamp(0.0, 1.0), |group| {
+                draw_scene(group, scene)
+            });
+        } else {
+            draw_scene(canvas, scene);
+        }
+    })
 }
 
 /// Render one scene into PNG bytes at the given pixel scale.

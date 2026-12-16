@@ -1063,8 +1063,8 @@ mod tests {
             width: 620.0,
             height: 390.0,
             style: FilesStyle::default(),
-            home: "/home/tester".into(),
-            data_home: "/home/tester/.local/share".into(),
+            home: "/tmp/tester".into(),
+            data_home: "/tmp/tester/.local/share".into(),
             preview_settings: PreviewSettings::default(),
             policy: SortPolicy {
                 dirs_first: true,
