@@ -104,7 +104,7 @@ fn draw_text_clipped(
 }
 
 fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
-    canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), colour);
+    canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
 }
 
 fn draw_entry(canvas: &Canvas, content_w: f64, text: &str) {
