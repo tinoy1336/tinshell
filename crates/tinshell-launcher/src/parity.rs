@@ -238,7 +238,7 @@ fn draw_emoji_section(
                 &entry.glyph,
                 22.0,
                 INK_EMPHASIS,
-                TextStyleWeight::Normal,
+                TextStyleWeight::Bold,
                 0.5,
             );
         }
