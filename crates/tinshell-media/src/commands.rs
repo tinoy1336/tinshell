@@ -5,9 +5,9 @@ use tinshell_app::commands::ping;
 use tinshell_ipc::{ErrorKind, Reply};
 
 use crate::app::MediaApp;
-use crate::preview::{PREVIEW_MIN_WIDTH, PreviewMode};
 use crate::types::MediaTransport;
 use crate::zoom::parse_zoom_action;
+use tinshell_services::media_preview::{PREVIEW_MIN_WIDTH, PreviewMode};
 
 /// Command paths under `media`.
 pub const COMMAND_PATHS: &[&[&str]] = &[
@@ -580,7 +580,7 @@ fn parse_volume_delta(spec: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::SimulatedBackend;
+    use crate::pipeline::{SimulatedBackend, UnavailableBackend};
     use serde_json::json;
     use std::path::PathBuf;
     use tinshell_app::{AppEnv, AppIdentity};
@@ -637,7 +637,8 @@ mod tests {
 
     fn app(dir: &std::path::Path) -> MediaApp {
         let _ = std::fs::create_dir_all(dir);
-        MediaApp::mount(env(dir), &[]).unwrap()
+        MediaApp::mount_with_factory(env(dir), &[], Box::new(|| Box::new(UnavailableBackend)))
+            .unwrap()
     }
 
     fn png(path: &std::path::Path) {
@@ -1341,7 +1342,12 @@ mod tests {
     fn startup_arguments_open_or_create_without_double_loading() {
         let dir = scratch("startup");
         let a = audio(&dir, "a.mp3");
-        let state = MediaApp::mount(env(&dir), &["open".into(), a.clone()]).unwrap();
+        let state = MediaApp::mount_with_factory(
+            env(&dir),
+            &["open".into(), a.clone()],
+            Box::new(|| Box::new(UnavailableBackend)),
+        )
+        .unwrap();
         assert_eq!(state.window_count(), 1);
         assert_eq!(
             state
@@ -1350,7 +1356,12 @@ mod tests {
                 .path,
             a
         );
-        let state = MediaApp::mount(env(&dir), &["new".into(), a.clone()]).unwrap();
+        let state = MediaApp::mount_with_factory(
+            env(&dir),
+            &["new".into(), a.clone()],
+            Box::new(|| Box::new(UnavailableBackend)),
+        )
+        .unwrap();
         assert_eq!(state.window_count(), 1);
         assert!(matches!(
             MediaApp::mount(env(&dir), &["bogus".into()]),

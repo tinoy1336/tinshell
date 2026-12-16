@@ -12,14 +12,15 @@ use crate::active::ActiveMedia;
 use crate::cache::StillCache;
 use crate::commands;
 use crate::config;
+use crate::gstreamer::default_backend;
 use crate::mpris::{MprisCommand, MprisServer};
-use crate::pipeline::{MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, UnavailableBackend};
-use crate::preview::{PreviewMode, PreviewSettings, PreviewStore};
+use crate::pipeline::{MediaEvent, Pipeline, PipelineConfig, PlaybackBackend};
 use crate::types::{MediaStatus, MediaTransport};
 use crate::window::{
     EditOutcome, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState, RingLoad, Target,
     resolve_target, ring_for,
 };
+use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 
 /// Factory for one window's playback backend. A window owns its backend from
 /// creation until close.
@@ -59,7 +60,7 @@ pub struct MediaApp {
 
 impl MediaApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
-        Self::mount_with_factory(env, args, Box::new(|| Box::new(UnavailableBackend)))
+        Self::mount_with_factory(env, args, Box::new(default_backend))
     }
 
     pub fn mount_with_factory(

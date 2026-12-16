@@ -13,6 +13,7 @@ pub mod auth;
 pub mod dbus;
 pub mod greetd;
 pub mod hyprland;
+pub mod media_preview;
 pub mod pam;
 pub mod settings;
 pub mod systemd;

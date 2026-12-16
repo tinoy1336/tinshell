@@ -8,10 +8,10 @@ pub mod cache;
 pub mod classify;
 pub mod commands;
 pub mod config;
+pub mod gstreamer;
 pub mod mpris;
 pub mod path;
 pub mod pipeline;
-pub mod preview;
 pub mod render;
 pub mod style;
 pub mod types;
@@ -23,13 +23,17 @@ pub use app::{BackendFactory, MediaApp, MediaWindow};
 pub use cache::StillCache;
 pub use classify::{MediaKind, is_still_image, media_kind};
 pub use config::{defaults, open, prune_removed_keys, schema};
+pub use gstreamer::{
+    AudioSinkConfig, DEFAULT_PLAY_FLAGS, DEFAULT_VIDEO_CAPS, GStreamerBackend, GStreamerOptions,
+    PlayFlags, VideoSinkConfig, default_backend,
+};
 pub use pipeline::{
     BackendEvent, Frame, GST_DECODER_RANK, MediaEvent, Pipeline, PipelineConfig, PlaybackBackend,
     SimulatedBackend, StreamTags, UnavailableBackend, file_uri, format_time, to_uri_with_home,
 };
-pub use preview::{PreviewMode, PreviewSettings, PreviewStore};
 pub use render::{MediaHover, MediaRenderInput, draw_media_window, media_hit_map};
 pub use style::MediaStyle;
+pub use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 pub use types::{MediaStatus, MediaTransport, PlaylistEntry};
 pub use window::{
     ControlsState, EditOutcome, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState,

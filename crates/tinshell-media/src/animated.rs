@@ -3,6 +3,9 @@
 //! frames themselves and advance them on a timer.
 
 use std::fs;
+use std::io::Cursor;
+
+use image::{AnimationDecoder, ImageDecoder};
 
 /// Longest edge an animation frame is scaled to for small inline surfaces.
 pub const FRAME_PX: f64 = 96.0;
@@ -108,6 +111,56 @@ pub struct DecodedAnimation {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<AnimationFrame>,
+}
+
+/// Decode a GIF or WebP animation into composed RGBA frames.
+pub fn decode_animation(bytes: &[u8]) -> Result<DecodedAnimation, String> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        decode_gif(bytes)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        decode_webp(bytes)
+    } else {
+        Err("unsupported animation format".to_string())
+    }
+}
+
+/// Decode a WebP animation into RGBA frames with millisecond delays.
+pub fn decode_webp(bytes: &[u8]) -> Result<DecodedAnimation, String> {
+    let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+        .map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err("webp has no canvas".to_string());
+    }
+    let decoded = decoder
+        .into_frames()
+        .collect_frames()
+        .map_err(|error| error.to_string())?;
+    let mut frames = Vec::with_capacity(decoded.len());
+    for frame in decoded {
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let delay_ms = if denom == 0 {
+            0
+        } else {
+            (u64::from(numer) + u64::from(denom) / 2) / u64::from(denom)
+        };
+        let image = frame.into_buffer();
+        let (frame_w, frame_h) = image.dimensions();
+        frames.push(AnimationFrame {
+            delay_ms,
+            width: frame_w,
+            height: frame_h,
+            rgba: image.into_raw(),
+        });
+    }
+    if frames.is_empty() {
+        return Err("webp has no frames".to_string());
+    }
+    Ok(DecodedAnimation {
+        width,
+        height,
+        frames,
+    })
 }
 
 /// Decode GIF87a/GIF89a bytes into composed RGBA frames.
@@ -420,10 +473,10 @@ pub struct AnimatedPlayer {
 }
 
 impl AnimatedPlayer {
-    /// Decode `path` as a GIF animation and cap frame size at `max_px`.
+    /// Decode `path` as a GIF or WebP animation and cap frame size at `max_px`.
     pub fn open(path: &std::path::Path, max_px: u32) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
-        let decoded = decode_gif(&bytes)?;
+        let decoded = decode_animation(&bytes)?;
         let state = AnimatedPlayerState::new(max_px);
         let frames = decoded
             .frames
@@ -550,6 +603,22 @@ pub(crate) mod tests {
         dir
     }
 
+    /// Synthetic two-frame 2x1 animated WebP: red then blue, 100 ms and 200 ms.
+    pub(crate) fn tiny_webp() -> Vec<u8> {
+        vec![
+            0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x41, 0x4e, 0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x02, 0x56, 0x50,
+            0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x00, 0x07, 0x10, 0xfd,
+            0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xc8, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x01,
+            0x00, 0x00, 0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+        ]
+    }
+
     /// Encode one GIF with two solid 2x1 frames using clear-code LZW streams.
     pub(crate) fn two_frame_gif() -> Vec<u8> {
         let mut gif = Vec::new();
@@ -639,6 +708,18 @@ pub(crate) mod tests {
         assert_eq!(decoded.frames[0].pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(decoded.frames[1].delay_ms, 200);
         assert_eq!(decoded.frames[1].pixel(1, 0), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn webp_animation_decodes_frames_and_delays() {
+        let decoded = decode_animation(&tiny_webp()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.frames[0].delay_ms, 100);
+        assert_eq!(decoded.frames[0].pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(decoded.frames[1].delay_ms, 200);
+        let [red, green, blue, alpha] = decoded.frames[1].pixel(1, 0);
+        assert!(red <= 4 && green <= 4 && blue >= 250 && alpha == 255);
     }
 
     #[test]

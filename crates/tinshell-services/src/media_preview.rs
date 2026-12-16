@@ -1,10 +1,10 @@
-//! Shared media preview preference stored at the `media-preview` state file.
+//! Shared preview preference store and pane helpers.
 //!
-//! Hosts that mount the media pane read the same file. Nothing stored means
-//! off, pane mode and a 260 px side slot.
+//! Every host that mounts the media pane reads the same state file. Nothing
+//! stored means off, pane mode and a 260 px side slot.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use tinshell_paths::Paths;
@@ -99,7 +99,7 @@ impl PreviewStore {
         store
     }
 
-    pub fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -189,23 +189,99 @@ impl PreviewStore {
     }
 }
 
+/// One window's show/hide switch, seeded from the stored value.
+///
+/// A flip writes the stored value as the default for the next window; it does
+/// not change another open window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSession {
+    pub enabled: bool,
+}
+
+impl PreviewSession {
+    pub fn new() -> Self {
+        Self { enabled: false }
+    }
+
+    pub fn seeded(settings: PreviewSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+        }
+    }
+
+    pub fn toggle(&mut self, store: &mut PreviewStore) {
+        self.enabled = !self.enabled;
+        store.set_enabled(self.enabled);
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, store: &mut PreviewStore, remember: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if remember {
+            store.set_enabled(enabled);
+        }
+    }
+}
+
+impl Default for PreviewSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Result of one divider drag step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DividerOutcome {
+    pub width: f64,
+    pub folded: bool,
+}
+
+/// Hold a drag at the pane floor; fold only below half the floor.
+pub fn divider_drag(
+    asked_width: f64,
+    session: &mut PreviewSession,
+    store: &mut PreviewStore,
+) -> DividerOutcome {
+    if asked_width < PREVIEW_SNAP_SHUT_WIDTH {
+        session.set_enabled(false, store, false);
+        return DividerOutcome {
+            width: PREVIEW_MIN_WIDTH as f64,
+            folded: true,
+        };
+    }
+    if asked_width < PREVIEW_MIN_WIDTH as f64 {
+        return DividerOutcome {
+            width: PREVIEW_MIN_WIDTH as f64,
+            folded: false,
+        };
+    }
+    let width = asked_width.round();
+    store.set_width(width as i64);
+    DividerOutcome {
+        width,
+        folded: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tinshell-media-preview-{}-{name}",
+            "tinshell-services-media-preview-{}-{name}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.join("state.json")
+        dir
     }
 
     #[test]
     fn defaults_are_off_pane_260_and_file_round_trips() {
-        let path = scratch("defaults");
+        let path = scratch("defaults").join("state.json");
         let mut store = PreviewStore::new(&path);
         assert_eq!(store.settings(), PreviewSettings::default());
         assert!(!path.exists());
@@ -222,11 +298,12 @@ mod tests {
         assert_eq!(store.set_mode(PreviewMode::Full).mode, PreviewMode::Full);
         let toggled = store.toggle();
         assert!(!toggled.enabled);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn invalid_stored_values_are_dropped() {
-        let path = scratch("invalid");
+        let path = scratch("invalid").join("state.json");
         fs::write(
             &path,
             r#"{"version":1,"enabled":"yes","mode":"side","width":100}"#,
@@ -234,6 +311,7 @@ mod tests {
         .unwrap();
         let store = PreviewStore::new(&path);
         assert_eq!(store.settings(), PreviewSettings::default());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -258,7 +336,7 @@ mod tests {
                 "TINSHELL_CRASH_LOG",
                 dir.join("crash.log").to_string_lossy(),
             );
-        let paths = tinshell_paths::Paths::resolve(&env).unwrap();
+        let paths = Paths::resolve(&env).unwrap();
         let mut store = PreviewStore::for_paths(&paths);
         assert_eq!(
             store.path(),
@@ -268,6 +346,26 @@ mod tests {
         let raw = fs::read_to_string(store.path()).unwrap();
         assert!(raw.contains("\"version\": 1"));
         assert!(raw.contains("\"enabled\": true"));
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_toggle_persists_and_divider_folds_without_storing_width() {
+        let path = scratch("session").join("state.json");
+        let mut store = PreviewStore::new(&path);
+        let mut session = PreviewSession::seeded(store.settings());
+        session.toggle(&mut store);
+        assert!(session.enabled);
+        assert!(store.settings().enabled);
+
+        let mut other = PreviewSession::seeded(store.settings());
+        other.set_enabled(false, &mut store, false);
+        assert!(!other.enabled);
+        assert!(store.settings().enabled);
+        assert_eq!(divider_drag(150.0, &mut other, &mut store).width, 200.0);
+        assert_eq!(divider_drag(90.0, &mut other, &mut store).width, 200.0);
+        assert!(!other.enabled);
+        assert_eq!(store.settings().width, 260);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

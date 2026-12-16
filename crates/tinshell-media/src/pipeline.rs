@@ -6,8 +6,8 @@
 //! GPU: NVIDIA's `nvcodec` decoders otherwise outrank VA-API.
 //!
 //! GStreamer initializes on the first play request, never at process start.
-//! The crate defines the backend interface and the state machine; a concrete
-//! GStreamer binding plugs in behind [`PlaybackBackend`].
+//! [`crate::gstreamer::GStreamerBackend`] implements the backend; tests use
+//! [`SimulatedBackend`].
 
 use std::collections::VecDeque;
 
@@ -17,8 +17,8 @@ use crate::types::{MediaStatus, MediaTransport, PlaylistEntry};
 pub const GST_DECODER_RANK: &str = "nvh264dec:0,nvh265dec:0,nvvp8dec:0,nvvp9dec:0,nvav1dec:0,nvjpegdec:0,nvmpeg2videodec:0,nvmpeg4videodec:0,nvmpegvideodec:0";
 /// Element factory for the player pipeline.
 pub const PIPELINE_FACTORY: &str = "playbin3";
-/// Element factory for the video sink.
-pub const VIDEO_SINK_FACTORY: &str = "gtk4paintablesink";
+/// Element factory for the headless video sink.
+pub const VIDEO_SINK_FACTORY: &str = "appsink";
 /// Minimum accepted position poll period.
 pub const MIN_POLL_MS: f64 = 250.0;
 /// Default position poll period.
@@ -407,6 +407,8 @@ impl Pipeline {
         match self.backend.load(&uri) {
             Ok(()) => {
                 self.has_pipeline = true;
+                self.backend.set_volume(self.volume / 100.0);
+                self.backend.set_mute(self.muted);
             }
             Err(message) => {
                 self.playing = false;
@@ -973,7 +975,7 @@ mod tests {
         );
         assert!(GST_DECODER_RANK.contains("nvh264dec:0"));
         assert_eq!(PIPELINE_FACTORY, "playbin3");
-        assert_eq!(VIDEO_SINK_FACTORY, "gtk4paintablesink");
+        assert_eq!(VIDEO_SINK_FACTORY, "appsink");
     }
 
     #[test]
@@ -1002,6 +1004,17 @@ mod tests {
                 .any(|event| matches!(event, MediaEvent::Playlist { .. }))
         );
         assert!(pipeline.is_playing());
+    }
+
+    #[test]
+    fn open_applies_current_volume_and_mute_to_the_fresh_pipeline() {
+        let (mut pipeline, backend) = pipeline(Some(60_000_000_000));
+        pipeline.set_volume(40.0);
+        pipeline.toggle_mute();
+        pipeline.open("/tmp/a.mp3");
+        pipeline.pump();
+        assert!((backend.borrow().volume - 0.4).abs() < 1e-9);
+        assert!(backend.borrow().muted);
     }
 
     #[test]

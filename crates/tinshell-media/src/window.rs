@@ -1161,6 +1161,22 @@ mod tests {
     }
 
     #[test]
+    fn animated_webp_still_starts_its_clock_and_reports_painted_frames() {
+        let dir = scratch("animated-webp");
+        let path = dir.join("loop.webp");
+        fs::write(&path, crate::animated::tests::tiny_webp()).unwrap();
+        let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+        state.configure(4.0, 2.0, 1.0);
+        state.load(&path.to_string_lossy());
+        assert_eq!(state.mode, MediaWindowMode::Viewer);
+        assert!(state.animation.is_some());
+        assert_eq!(state.animation_frames(), 1);
+        state.advance_animation(100);
+        assert_eq!(state.animation_frames(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn ease_cubic_in_out_matches_endpoints_and_midpoint() {
         assert_eq!(ease_cubic_in_out(0.0), 0.0);
         assert_eq!(ease_cubic_in_out(0.5), 0.5);
