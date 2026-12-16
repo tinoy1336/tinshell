@@ -5,15 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cairo-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tinshell-app = { path = "../tinshell-app" }
 tinshell-config = { path = "../tinshell-config" }
+tinshell-draw = { path = "../tinshell-draw" }
 tinshell-ipc = { path = "../tinshell-ipc" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-state = { path = "../tinshell-state" }
+tinshell-theme = { path = "../tinshell-theme" }
 tinshell-ui = { path = "../tinshell-ui" }
+tinshell-window = { path = "../tinshell-window" }
 
 [lints]
 workspace = true
