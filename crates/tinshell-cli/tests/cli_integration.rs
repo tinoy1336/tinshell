@@ -534,6 +534,109 @@ fn palette_gate_maps_drift_and_render_failures_to_exit_codes() {
 }
 
 #[test]
+fn palette_write_renders_carriers_and_check_reads_them_back() {
+    let scratch = Scratch::new("palette-write");
+    let palette = serde_json::json!({
+        "version": 2,
+        "groups": {
+            "surface": {"base": {"hex": "#0a0c11"}},
+            "text": {
+                "strong": {"hex": "#ffffff"},
+                "primary": {"hex": "#e6e6e6"},
+                "muted": {"hex": "#a6a6a6"},
+                "faint": {"hex": "#a6a6a6", "alpha": 0.55}
+            },
+            "accent": {"primary": {"hex": "#ff0000"}},
+            "opacity": {"panel": {"alpha": 0.5}},
+            "border": {"hairline": {"hex": "#ffffff", "alpha": 0.06}},
+            "interaction": {
+                "wash": {"hex": "#ffffff", "alpha": 0.1},
+                "row-selected": {"hex": "#0a0c11", "alpha": 0.72},
+                "scrollbar-thumb": {"hex": "#ffffff", "alpha": 0.22},
+                "scrollbar-thumb-hover": {"hex": "#ffffff", "alpha": 0.3},
+                "scrollbar-thumb-active": {"hex": "#ffffff", "alpha": 0.45}
+            }
+        }
+    })
+    .to_string();
+    let palette_path = scratch.path("palette.json");
+    fs::write(&palette_path, &palette).unwrap();
+    let digest = tinshell_theme::sha256_hex(palette.as_bytes());
+    let pin_path = scratch.path("pin.json");
+    fs::write(
+        &pin_path,
+        serde_json::to_vec(&serde_json::json!({
+            "renderer": {"package": "@tinoy/colourway", "version": "0.1.0"},
+            "palette": {
+                "repository": "https://github.com/tinoy1336/dotfiles",
+                "ref": "main",
+                "path": ".config/colourway/palette.json",
+                "revision": "2575377",
+                "sha256": digest
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let carriers = scratch.path("carriers");
+    let pin_arg = pin_path.to_string_lossy().into_owned();
+
+    let mut command = scratch.command(PALETTE);
+    command
+        .env("COLOURWAY_PALETTE", &palette_path)
+        .env("TINSHELL_PALETTE_CARRIER_DIR", &carriers)
+        .args(["check", "--pin", &pin_arg]);
+    let missing = command.output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    let mut command = scratch.command(PALETTE);
+    command
+        .env("COLOURWAY_PALETTE", &palette_path)
+        .env("TINSHELL_PALETTE_CARRIER_DIR", &carriers)
+        .args(["write", "--pin", &pin_arg]);
+    let written = command.output().unwrap();
+    assert_eq!(
+        written.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let theme = fs::read_to_string(carriers.join("theme.css")).unwrap();
+    assert!(theme.contains("#ff0000"));
+    let tokens = fs::read_to_string(carriers.join("tokens.rs")).unwrap();
+    assert!(tokens.contains("pub const ACCENT: &str = \"#ff0000\";"));
+    assert!(carriers.join("theme.record.json").is_file());
+    assert!(carriers.join("tokens.record.json").is_file());
+
+    let mut command = scratch.command(PALETTE);
+    command
+        .env("COLOURWAY_PALETTE", &palette_path)
+        .env("TINSHELL_PALETTE_CARRIER_DIR", &carriers)
+        .args(["check", "--pin", &pin_arg]);
+    let current = command.output().unwrap();
+    assert_eq!(
+        current.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+
+    let changed = palette.replace("#ff0000", "#00ff00");
+    fs::write(&palette_path, &changed).unwrap();
+    let changed_digest = tinshell_theme::sha256_hex(changed.as_bytes());
+    let pin_text = fs::read_to_string(&pin_path).unwrap();
+    fs::write(&pin_path, pin_text.replace(&digest, &changed_digest)).unwrap();
+    let mut command = scratch.command(PALETTE);
+    command
+        .env("COLOURWAY_PALETTE", &palette_path)
+        .env("TINSHELL_PALETTE_CARRIER_DIR", &carriers)
+        .args(["check", "--pin", &pin_arg]);
+    let stale = command.output().unwrap();
+    assert_eq!(stale.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+}
+
+#[test]
 fn emoji_gate_detects_current_drift_and_missing_inputs() {
     let scratch = Scratch::new("emoji");
     let source = scratch.path("emoji-test.txt");

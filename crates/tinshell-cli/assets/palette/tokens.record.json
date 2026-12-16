@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "template": {
+    "sha256": "a192a11185a7b49f061340e0728de4860f128c4b689dc130abb44474a8dcdad2"
+  },
+  "palette": {
+    "sha256": "15322952c371949710ae4648cc4e1feb64c5ff750451bc8f85113e1aa3b2127a",
+    "revision": "2575377"
+  },
+  "output": {
+    "sha256": "53353bfb3218dc0a400a4785ab284d4d9413924a5b40acce625ed1cea00b4f8c"
+  }
+}
