@@ -15,8 +15,10 @@ pub mod notifd;
 pub mod parity;
 pub mod persistence;
 pub mod popups;
+mod shadow;
 pub mod state;
 pub mod style;
+mod svg_icon;
 
 pub use app::{NotificationsApp, NotifyAction, NotifyWithAction, SimpleNotification};
 pub use config::{defaults, open, schema};

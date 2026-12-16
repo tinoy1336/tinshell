@@ -152,6 +152,11 @@ fn draw_card_layer(
     image_path: Option<&Path>,
 ) {
     let rect = Rect::new(0.0, card.y, card.width, card.height);
+    if card.critical {
+        crate::shadow::draw_critical_shadow(canvas, rect, 14.0, paint(style, style.accent));
+    } else {
+        crate::shadow::draw_card_shadow(canvas, rect, 14.0);
+    }
     let fill = if card.critical {
         paint(style, style.card_fill(true))
     } else {
@@ -160,19 +165,22 @@ fn draw_card_layer(
     rounded(canvas, rect, 14.0, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
-    let app_ink = Paint::new(ink.r, ink.g, ink.b, 0.75);
-    let body_ink = Paint::new(ink.r, ink.g, ink.b, 0.92);
-    let _ = card.icon;
-    let _ = card.icon_rect;
-    draw_text(
-        canvas,
-        card.app_name,
-        "Harness",
-        12.0,
-        app_ink,
-        TextStyleWeight::Normal,
-        0.0,
-    );
+    let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
+    if let Some(icon) = crate::svg_icon::lookup(card.icon, 18) {
+        crate::svg_icon::draw_icon(canvas, card.icon_rect, &icon);
+    }
+    canvas.paint_group(0.75, |group| {
+        draw_text(
+            group,
+            card.app_name,
+            "Harness",
+            12.0,
+            app_ink,
+            TextStyleWeight::Normal,
+            0.0,
+        );
+    });
     draw_text(
         canvas,
         card.summary_rect,
@@ -198,7 +206,7 @@ fn draw_card_layer(
         "✕",
         DEFAULT_FONT_SIZE,
         muted,
-        TextStyleWeight::Normal,
+        TextStyleWeight::Bold,
         0.5,
     );
     if let Some(image_rect) = card.image {
@@ -219,14 +227,16 @@ fn draw_card_layer(
             let _ = cr.restore();
         }
     }
-    draw_wrapped(
-        canvas,
-        card.body_rect,
-        card.body,
-        13.0,
-        body_ink,
-        TextStyleWeight::Normal,
-    );
+    canvas.paint_group(0.92, |group| {
+        draw_wrapped(
+            group,
+            card.body_rect,
+            card.body,
+            13.0,
+            body_ink,
+            TextStyleWeight::Normal,
+        );
+    });
     if let Some((button, label)) = card.action {
         rounded(canvas, button, 12.0, paint(style, style.action_bg));
         draw_text(
@@ -235,7 +245,7 @@ fn draw_card_layer(
             label,
             DEFAULT_FONT_SIZE,
             ink,
-            TextStyleWeight::Normal,
+            TextStyleWeight::Bold,
             0.5,
         );
     }
@@ -251,9 +261,9 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
         icon_rect: Rect::new(20.0, y + 12.0, 18.0, 18.0),
         app_name: Rect::new(46.0, y + 6.0, 51.0, 31.0),
         summary: "Build finished",
-        summary_rect: Rect::new(105.0, y + 6.0, 143.0, 31.0),
-        time_rect: Rect::new(256.0, y + 6.0, 85.0, 31.0),
-        close_rect: Rect::new(349.0, y + 6.0, 22.0, 31.0),
+        summary_rect: Rect::new(105.0, y + 6.0, width - 234.0, 31.0),
+        time_rect: Rect::new(width - 122.0, y + 6.0, 85.0, 31.0),
+        close_rect: Rect::new(width - 28.0, y + 6.0, 22.0, 31.0),
         body: "The fixture build completed with zero errors.",
         body_rect: Rect::new(24.0, y + 47.0, 329.0, 35.0),
         action: Some((Rect::new(20.0, y + 94.0, 114.0, 39.0), "Dismiss")),
@@ -281,7 +291,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 app_name: Rect::new(46.0, 6.0, 51.0, 31.0),
                 summary: "Background update",
                 summary_rect: Rect::new(105.0, 6.0, 143.0, 31.0),
-                time_rect: Rect::new(256.0, 6.0, 85.0, 31.0),
+                time_rect: Rect::new(255.0, 6.0, 85.0, 31.0),
                 close_rect: Rect::new(349.0, 6.0, 22.0, 31.0),
                 body: "A low priority fixture notice.",
                 body_rect: Rect::new(24.0, 47.0, 329.0, 18.0),
@@ -302,7 +312,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 app_name: Rect::new(46.0, 6.0, 51.0, 31.0),
                 summary: "Battery low",
                 summary_rect: Rect::new(105.0, 6.0, 126.0, 31.0),
-                time_rect: Rect::new(239.0, 6.0, 85.0, 31.0),
+                time_rect: Rect::new(238.0, 6.0, 85.0, 31.0),
                 close_rect: Rect::new(332.0, 6.0, 22.0, 31.0),
                 body: "A critical fixture notice that stays until dismissed.",
                 body_rect: Rect::new(24.0, 47.0, 312.0, 35.0),
@@ -390,6 +400,11 @@ fn centre_card(
         Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5)
     };
     let card = Rect::new(16.0, y, 468.0, height);
+    if critical {
+        crate::shadow::draw_critical_shadow(canvas, card, 14.0, paint(style, style.accent));
+    } else {
+        crate::shadow::draw_card_shadow(canvas, card, 14.0);
+    }
     // Centre cards composite the translucent fill twice in the captured theme.
     rounded(canvas, card, 14.0, fill);
     rounded(canvas, card, 14.0, fill);
