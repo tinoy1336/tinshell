@@ -1,7 +1,9 @@
 //! Notifications app state, mount migration and daemon-facing actions.
 
 use serde_json::{Value, json};
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceHooks, register_config_commands,
+};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
 use tinshell_services::dbus::{DbusError, NameOwner, SessionBus};
@@ -216,6 +218,30 @@ impl NotificationsApp {
     /// Earliest popup expiry deadline in milliseconds.
     pub fn next_expiry_ms(&self) -> Option<u64> {
         self.store.next_expiry_ms()
+    }
+
+    /// Attach daemon polling and popup expiry to a service loop. Expiry
+    /// deadlines use wall-clock milliseconds while the loop reports monotonic
+    /// milliseconds, so the hooks translate through the current offset.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        let wall_offset_ms = now_ms() - service.runtime.now_ms() as i64;
+        service.set_hooks(Self::service_hooks(wall_offset_ms));
+    }
+
+    /// Build the service hooks for a fixed wall-to-monotonic clock offset.
+    pub fn service_hooks(wall_offset_ms: i64) -> ServiceHooks<Self> {
+        ServiceHooks::new()
+            .with_poll(|app: &mut NotificationsApp| {
+                let _ = app.poll_daemon(0);
+            })
+            .with_deadline(move |app| {
+                app.next_expiry_ms()
+                    .map(|deadline| wall_deadline_to_monotonic(deadline, wall_offset_ms))
+            })
+            .with_tick(move |app, now_ms| {
+                let wall_ms = monotonic_to_wall(now_ms, wall_offset_ms);
+                let _ = app.expire_due(wall_ms);
+            })
     }
 
     /// Expire due popup timers.
@@ -489,6 +515,16 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {
+    let mapped = i128::from(deadline_ms) - i128::from(wall_offset_ms);
+    mapped.clamp(0, i128::from(u64::MAX)) as u64
+}
+
+fn monotonic_to_wall(now_ms: u64, wall_offset_ms: i64) -> i64 {
+    let mapped = i128::from(now_ms) + i128::from(wall_offset_ms);
+    mapped.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 impl ConfigApp for NotificationsApp {
     fn config_store(&self) -> &ConfigStore {
         &self.config
@@ -614,6 +650,32 @@ mod tests {
         assert_eq!(app.store.next_id(), 6);
         assert_eq!(app.store.expiry_deadline(5), Some(16_000));
         assert_eq!(app.store.expiry_deadline(6), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_hooks_poll_daemon_and_expire_popups_on_deadline() {
+        let (env, dir) = test_env("hooks");
+        let base = now_ms() - 14_990;
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
+        let accepted = app.accept_notification(NotificationInput::new("chat", "one", "body"), base);
+        assert!(app.store.live_entry(accepted.id).is_some());
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        NotificationsApp::attach_service_hooks(&mut service);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(2);
+        while service.state.store.live_entry(accepted.id).is_some()
+            && std::time::Instant::now() < deadline
+        {
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(20)))
+                .unwrap();
+        }
+        assert!(service.state.store.live_entry(accepted.id).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

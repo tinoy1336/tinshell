@@ -158,6 +158,23 @@ impl KeyboardInput {
         self.up(Contact::Touch(contact), point, frame)
     }
 
+    /// Touch contact cancelled by the compositor. Releases a held key so
+    /// repeat stops, without tapping the gutter or a swipe key.
+    pub fn touch_cancel(&mut self, contact: u64) -> Vec<KeyboardInputEvent> {
+        self.touch_points.remove(&contact);
+        let Some(press) = self.active.remove(&Contact::Touch(contact)) else {
+            return Vec::new();
+        };
+        match press.target {
+            KeyTarget::GapSpace => Vec::new(),
+            KeyTarget::Key(_) if press.is_swipe => Vec::new(),
+            KeyTarget::Key(_) => vec![KeyboardInputEvent::KeyRelease {
+                widget: press.widget,
+                target: press.target,
+            }],
+        }
+    }
+
     fn down(
         &mut self,
         contact: Contact,

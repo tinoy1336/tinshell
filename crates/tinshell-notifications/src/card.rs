@@ -710,22 +710,54 @@ macro_rules! paint_card {
             );
         }
         // Header identity icon.
-        paint_circle!(
-            cr,
-            layout.header_icon.x + layout.header_icon.width / 2.0,
-            layout.header_icon.y + layout.header_icon.height / 2.0,
-            layout.header_icon.width / 2.0,
-            style.action_bg
-        );
-        let initial = entry.app_label().chars().next().unwrap_or('?').to_string();
-        paint_text!(
-            cr,
-            layout.header_icon,
-            initial,
-            10.0,
-            style.muted,
-            $crate::paint::PaintAlign::Centre
-        );
+        let header_path = {
+            let mut found = None;
+            let candidates = [
+                entry.app_icon.as_str(),
+                entry.desktop_entry.as_deref().unwrap_or(""),
+            ];
+            for candidate in candidates {
+                if candidate.is_empty() || Some(candidate) == entry.image.as_deref() {
+                    continue;
+                }
+                if std::path::Path::new(candidate).is_file() {
+                    found = Some(candidate.to_string());
+                    break;
+                }
+                if let Some(path) = tinshell_ui::find_icon(candidate, 18) {
+                    found = Some(path.to_string_lossy().to_string());
+                    break;
+                }
+            }
+            found
+        };
+        let header_painted = header_path.as_deref().is_some_and(|path| {
+            paint_artwork!(
+                cr,
+                layout.header_icon,
+                path,
+                layout.header_icon.height / 2.0,
+                true
+            )
+        });
+        if !header_painted {
+            paint_circle!(
+                cr,
+                layout.header_icon.x + layout.header_icon.width / 2.0,
+                layout.header_icon.y + layout.header_icon.height / 2.0,
+                layout.header_icon.width / 2.0,
+                style.action_bg
+            );
+            let initial = entry.app_label().chars().next().unwrap_or('?').to_string();
+            paint_text!(
+                cr,
+                layout.header_icon,
+                initial,
+                10.0,
+                style.muted,
+                $crate::paint::PaintAlign::Centre
+            );
+        }
         if let Some(app_rect) = layout.app_name {
             paint_text!(
                 cr,
@@ -777,37 +809,49 @@ macro_rules! paint_card {
             $crate::paint::PaintAlign::Centre
         );
         if let Some(rect) = layout.sender_image {
-            paint_circle!(
-                cr,
-                rect.x + rect.width / 2.0,
-                rect.y + rect.height / 2.0,
-                rect.width / 2.0,
-                style.action_bg
-            );
-            paint_text!(
-                cr,
-                rect,
-                "IMG",
-                10.0,
-                style.muted,
-                $crate::paint::PaintAlign::Centre
-            );
+            let painted = entry
+                .image
+                .as_deref()
+                .is_some_and(|path| paint_artwork!(cr, rect, path, rect.height / 2.0, true));
+            if !painted {
+                paint_circle!(
+                    cr,
+                    rect.x + rect.width / 2.0,
+                    rect.y + rect.height / 2.0,
+                    rect.width / 2.0,
+                    style.action_bg
+                );
+                paint_text!(
+                    cr,
+                    rect,
+                    "IMG",
+                    10.0,
+                    style.muted,
+                    $crate::paint::PaintAlign::Centre
+                );
+            }
         }
         if let Some(rect) = layout.body_image {
-            paint_rounded!(
-                cr,
-                rect,
-                style.body_image_radius,
-                $crate::style::Rgba::new(1.0, 1.0, 1.0, 0.18)
-            );
-            paint_text!(
-                cr,
-                rect,
-                "IMG",
-                10.0,
-                style.muted,
-                $crate::paint::PaintAlign::Centre
-            );
+            let painted = entry
+                .image
+                .as_deref()
+                .is_some_and(|path| paint_artwork!(cr, rect, path, style.body_image_radius, false));
+            if !painted {
+                paint_rounded!(
+                    cr,
+                    rect,
+                    style.body_image_radius,
+                    $crate::style::Rgba::new(1.0, 1.0, 1.0, 0.18)
+                );
+                paint_text!(
+                    cr,
+                    rect,
+                    "IMG",
+                    10.0,
+                    style.muted,
+                    $crate::paint::PaintAlign::Centre
+                );
+            }
         }
         if !entry.body.trim().is_empty() {
             let body_size = if layout.variant == CardVariant::Centre {
@@ -1176,6 +1220,61 @@ mod tests {
         )
         .unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn decoded_artwork_replaces_the_image_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notifications-artwork-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = dir.join("artwork.png");
+        let bytes = HeadlessSurface::render_png(RenderTarget::new(40.0, 20.0, 1.0), |canvas| {
+            canvas.fill_rect(
+                tinshell_ui::Rect::new(0.0, 0.0, 40.0, 20.0),
+                tinshell_ui::Paint::new(0.2, 0.7, 0.3, 1.0),
+            );
+        })
+        .unwrap();
+        std::fs::write(&fixture, bytes).unwrap();
+
+        let style = style();
+        let mut with_image = entry();
+        with_image.image = Some(fixture.to_string_lossy().to_string());
+        let mut missing = entry();
+        missing.image = Some(dir.join("missing.png").to_string_lossy().to_string());
+        let options = CardImageOptions {
+            popup_image_size: Some((40, 20)),
+            sender_image_present: false,
+        };
+        let painted = render_card_png(
+            &with_image,
+            true,
+            CardVariant::Popup,
+            &style,
+            1_060,
+            360.0,
+            options,
+            CardVisualState::default(),
+            1.0,
+        )
+        .unwrap();
+        let placeholder = render_card_png(
+            &missing,
+            true,
+            CardVariant::Popup,
+            &style,
+            1_060,
+            360.0,
+            options,
+            CardVisualState::default(),
+            1.0,
+        )
+        .unwrap();
+        assert_ne!(painted, placeholder);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

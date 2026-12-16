@@ -1,17 +1,33 @@
 //! Clipboard app state, capture gate and mount entry.
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
+    WindowEvent, register_config_commands,
+};
 use tinshell_config::ConfigStore;
+use tinshell_ui::{Key, Modifiers};
 
 use crate::capture::{
     CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveCapture,
 };
 use crate::commands;
 use crate::config;
-use crate::picker::PickerState;
+use crate::picker::{
+    ClipboardWriter, PickerLayout, PickerRenderState, PickerState, RowControl, compute_layout,
+    hit_test,
+};
+use crate::preview::PreviewHost;
 use crate::store::ClipboardStore;
 use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
+use crate::time::local_offset_seconds;
+
+/// Poll interval for capture watcher lines and thumbnail backfill.
+const SERVICE_POLL_MS: u64 = 100;
+const BTN_LEFT: u32 = 0x110;
 
 /// One clipboard instance: config, store, capture loop and picker state.
 pub struct ClipboardApp {
@@ -23,6 +39,8 @@ pub struct ClipboardApp {
     pub capture: CaptureMachine,
     pub live_capture: Option<LiveCapture>,
     pub capture_enabled: bool,
+    pub monitor_width: f64,
+    pub monitor_height: f64,
 }
 
 impl ClipboardApp {
@@ -49,6 +67,8 @@ impl ClipboardApp {
             thumbs,
             env,
             capture_enabled,
+            monitor_width: 1280.0,
+            monitor_height: 800.0,
         })
     }
 
@@ -113,6 +133,187 @@ impl ClipboardApp {
         let entries = self.store.all();
         self.thumbs.backfill_step(&entries)
     }
+
+    /// Supply the logical monitor size used by picker layout hit testing.
+    pub fn set_monitor_size(&mut self, width: f64, height: f64) {
+        if width.is_finite() && width > 0.0 {
+            self.monitor_width = width;
+        }
+        if height.is_finite() && height > 0.0 {
+            self.monitor_height = height;
+        }
+    }
+
+    /// True while capture polling or a missing thumbnail keeps the loop busy.
+    pub fn poll_pending(&self) -> bool {
+        self.capture_enabled
+            || self
+                .live_capture
+                .as_ref()
+                .is_some_and(|capture| capture.machine.is_running())
+            || !self.thumbs.missing_thumbs(&self.store.all()).is_empty()
+    }
+
+    /// Attach capture polling and thumbnail backfill to a service loop.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        service.set_hooks(Self::service_hooks());
+    }
+
+    /// Build service hooks that start capture once, poll the watcher and fill
+    /// one missing thumbnail per loop wake.
+    pub fn service_hooks() -> ServiceHooks<Self> {
+        let next_poll_ms = Rc::new(Cell::new(0u64));
+        let deadline_state = Rc::clone(&next_poll_ms);
+        ServiceHooks::new()
+            .with_poll(|app: &mut ClipboardApp| {
+                let clock = CaptureClock::now();
+                if app.capture_enabled && app.live_capture.is_none() {
+                    let _ = app.start_capture(clock);
+                }
+                app.poll_capture(clock);
+                let _ = app.backfill_step();
+            })
+            .with_deadline(move |app| app.poll_pending().then(|| deadline_state.get()))
+            .with_tick(move |_, now_ms| {
+                next_poll_ms.set(now_ms.saturating_add(SERVICE_POLL_MS));
+            })
+    }
+
+    /// Picker geometry for the current state and monitor size.
+    pub fn picker_layout(&self, now_ms: i64) -> PickerLayout {
+        let style = ClipboardStyle::from_config(&self.config);
+        let entries = self.store.all();
+        let state = PickerRenderState {
+            style: &style,
+            entries: &entries,
+            pinned: &self.picker.pinned,
+            query: self.picker.query(),
+            search_focused: self.picker.search_focused,
+            selected: self.picker.selected,
+            hovered_row: self.picker.hovered_row,
+            hovered_control: self.picker.hovered_control,
+            focused_control: self.picker.focused_control,
+            scroll_offset: self.picker.scroll.offset,
+            monitor_width: self.monitor_width,
+            monitor_height: self.monitor_height,
+            now_ms,
+            tz_offset_seconds: local_offset_seconds(now_ms.div_euclid(1000)),
+            thumbs: None,
+        };
+        compute_layout(&state)
+    }
+
+    /// Route pointer, key, close and focus events to the visible picker.
+    pub fn handle_window_event(
+        &mut self,
+        event: &WindowEvent,
+        writer: &mut dyn ClipboardWriter,
+        preview: &mut dyn PreviewHost,
+        now_ms: i64,
+    ) -> bool {
+        match event {
+            WindowEvent::Configure { .. } => false,
+            WindowEvent::Close(_) if self.picker.visible => {
+                self.picker.hide();
+                true
+            }
+            WindowEvent::Focus { focused: false, .. } if self.picker.visible => {
+                self.picker.hide();
+                true
+            }
+            WindowEvent::Focus { .. } => false,
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                self.handle_picker_pointer(*kind, *x, *y, writer, preview, now_ms)
+            }
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if !self.picker.visible {
+                    return false;
+                }
+                let Some(key) = key_from_event(*keysym, utf8.as_deref()) else {
+                    return false;
+                };
+                let modifiers = modifiers_from_event(*modifiers);
+                let store = self.store.clone();
+                let _ = self.picker.handle_key(&key, &modifiers, &store, writer);
+                self.prune_picker_textures();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_picker_pointer(
+        &mut self,
+        kind: PointerKind,
+        x: f64,
+        y: f64,
+        writer: &mut dyn ClipboardWriter,
+        preview: &mut dyn PreviewHost,
+        now_ms: i64,
+    ) -> bool {
+        if !self.picker.visible {
+            return false;
+        }
+        let layout = self.picker_layout(now_ms);
+        match kind {
+            PointerKind::Motion | PointerKind::Enter => {
+                let hit = hit_test(&layout, x, y);
+                self.picker.set_hovered_row(hit.and_then(|value| value.row));
+                self.picker.set_hovered_control(hit.and_then(|value| {
+                    value
+                        .control
+                        .zip(value.row)
+                        .map(|(control, row)| (row, control))
+                }));
+                hit.is_some()
+            }
+            PointerKind::Leave => {
+                self.picker.set_hovered_row(None);
+                self.picker.set_hovered_control(None);
+                true
+            }
+            PointerKind::Press(button) => {
+                let Some(hit) = hit_test(&layout, x, y) else {
+                    return false;
+                };
+                let Some(row) = hit.row else {
+                    return false;
+                };
+                match hit.control {
+                    Some(RowControl::Delete) => {
+                        let changed = self.picker.delete_row(&self.store, row);
+                        self.prune_picker_textures();
+                        changed
+                    }
+                    Some(RowControl::Preview) => {
+                        let store = self.store.clone();
+                        self.picker.preview_row(&store, row, preview).is_some()
+                    }
+                    None => {
+                        if button != BTN_LEFT {
+                            return false;
+                        }
+                        let store = self.store.clone();
+                        self.picker.row_press(&store, writer, row, 1);
+                        true
+                    }
+                }
+            }
+            PointerKind::Release(_) => false,
+            PointerKind::Axis { dy, .. } => self.picker.scroll_by(dy),
+        }
+    }
+
+    fn prune_picker_textures(&mut self) {
+        let live_ids: Vec<String> = self.store.all().into_iter().map(|entry| entry.id).collect();
+        self.thumbs.prune_textures(&live_ids);
+    }
 }
 
 impl ConfigApp for ClipboardApp {
@@ -122,6 +323,24 @@ impl ConfigApp for ClipboardApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+fn key_from_event(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    if let Some(ch) = utf8.and_then(|text| text.chars().next())
+        && !ch.is_control()
+    {
+        return Some(Key::Character(ch));
+    }
+    keysym.and_then(Key::from_keysym)
+}
+
+fn modifiers_from_event(modifiers: KeyModifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        super_key: modifiers.super_key,
     }
 }
 
@@ -175,6 +394,56 @@ mod tests {
 
     struct Stub {
         text: Option<String>,
+    }
+
+    fn fixture_png(width: i32, height: i32) -> Vec<u8> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            let canvas = tinshell_draw::Canvas::new(&cr);
+            canvas.fill_rect(
+                tinshell_draw::Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+                tinshell_draw::Paint::from_rgb8(20, 120, 200, 1.0),
+            );
+        }
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[derive(Default)]
+    struct StubWriter {
+        texts: Vec<String>,
+        images: Vec<(ImageExt, Vec<u8>)>,
+    }
+
+    impl ClipboardWriter for StubWriter {
+        fn copy_text(&mut self, text: &str) {
+            self.texts.push(text.to_string());
+        }
+
+        fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) {
+            self.images.push((ext, bytes.to_vec()));
+        }
+    }
+
+    #[derive(Default)]
+    struct StubPreviewHost {
+        sent: Vec<Vec<String>>,
+        hides: usize,
+    }
+
+    impl PreviewHost for StubPreviewHost {
+        fn dispatch(&mut self, tokens: &[String]) -> String {
+            self.sent.push(tokens.to_vec());
+            "ok".to_string()
+        }
+
+        fn log(&mut self, _message: &str) {}
+
+        fn hide(&mut self) {
+            self.hides += 1;
+        }
     }
 
     impl CaptureBackend for Stub {
@@ -253,17 +522,7 @@ mod tests {
     fn backfill_step_builds_one_thumbnail_and_refresh_prunes() {
         let dir = scratch("backfill");
         let mut app = app_at(&dir);
-        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 120, 60).unwrap();
-        {
-            let cr = cairo::Context::new(&surface).unwrap();
-            let canvas = tinshell_draw::Canvas::new(&cr);
-            canvas.fill_rect(
-                tinshell_draw::Rect::new(0.0, 0.0, 120.0, 60.0),
-                tinshell_draw::Paint::from_rgb8(10, 20, 30, 1.0),
-            );
-        }
-        let mut bytes = Vec::new();
-        surface.write_to_png(&mut bytes).unwrap();
+        let bytes = fixture_png(120, 60);
         assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
         assert!(
             app.store
@@ -277,6 +536,141 @@ mod tests {
         assert!(app.thumbs.has_thumb("img1"));
         assert!(app.backfill_step().is_none());
         app.refresh_picker(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_hooks_backfill_missing_thumbnail_without_starting_capture() {
+        let dir = scratch("hooks");
+        let mut app = app_at(&dir);
+        app.capture_enabled = false;
+        let bytes = fixture_png(80, 40);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 1, ImageExt::Png, None), 10)
+                .ok
+        );
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        ClipboardApp::attach_service_hooks(&mut service);
+        assert!(service.state.poll_pending());
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        assert!(service.state.thumbs.has_thumb("img1"));
+        assert!(service.state.live_capture.is_none());
+        assert!(!service.state.poll_pending());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_events_route_picker_keys_pointer_and_controls() {
+        let dir = scratch("picker-events");
+        let mut app = app_at(&dir);
+        let bytes = fixture_png(120, 60);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 1, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 2, "alpha"), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t2", 3, "beta"), 10)
+                .ok
+        );
+        app.set_monitor_size(1280.0, 800.0);
+        app.refresh_picker(None);
+        app.picker.show(&app.store);
+        let now = 1_000_000;
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let window = tinshell_app::WindowId(1);
+
+        let key = |keysym, pressed| WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym: Some(keysym),
+            utf8: None,
+            pressed,
+            modifiers: KeyModifiers::default(),
+        };
+        assert!(app.handle_window_event(&key(0xff54, true), &mut writer, &mut preview, now));
+        assert_eq!(app.picker.selected, Some(1));
+        assert!(app.handle_window_event(&key(0xff52, true), &mut writer, &mut preview, now));
+        assert_eq!(app.picker.selected, Some(0));
+
+        let layout = app.picker_layout(now);
+        let row = layout.rows[0].clone();
+        let motion = WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Motion,
+            source: tinshell_app::InputSource::Pointer,
+            x: row.rect.x + 300.0,
+            y: row.rect.y + row.rect.height / 2.0,
+        };
+        assert!(app.handle_window_event(&motion, &mut writer, &mut preview, now));
+        assert_eq!(app.picker.hovered_row, Some(0));
+        assert!(app.handle_window_event(
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(BTN_LEFT),
+                source: tinshell_app::InputSource::Pointer,
+                x: row.rect.x + 300.0,
+                y: row.rect.y + row.rect.height / 2.0,
+            },
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        assert_eq!(writer.texts, vec!["beta".to_string()]);
+        assert!(!app.picker.visible);
+
+        app.picker.show(&app.store);
+        let layout = app.picker_layout(now);
+        let delete = layout.rows[0].delete_rect;
+        assert!(app.handle_window_event(
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(BTN_LEFT),
+                source: tinshell_app::InputSource::Pointer,
+                x: delete.x + delete.width / 2.0,
+                y: delete.y + delete.height / 2.0,
+            },
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        assert_eq!(app.store.all().len(), 2);
+        assert!(app.picker.visible);
+
+        let image_row = app
+            .picker_layout(now)
+            .rows
+            .into_iter()
+            .find(|row| row.preview_rect.is_some())
+            .unwrap();
+        let preview_rect = image_row.preview_rect.unwrap();
+        assert!(app.handle_window_event(
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(BTN_LEFT),
+                source: tinshell_app::InputSource::Pointer,
+                x: preview_rect.x + preview_rect.width / 2.0,
+                y: preview_rect.y + preview_rect.height / 2.0,
+            },
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        assert_eq!(preview.sent.len(), 1);
+        assert_eq!(preview.sent[0][0], "media");
+        assert_eq!(preview.hides, 1);
+        assert!(!app.picker.visible);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

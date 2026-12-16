@@ -65,13 +65,16 @@ pub fn scale_surface(
 }
 
 /// Decode `source`, scale it to the thumbnail cap and write it as PNG to `out`.
+/// GIF sources decode through the shared still loader so the first frame is
+/// cached like a PNG.
 pub fn build_thumbnail(source: &Path, out: &Path) -> Result<(i32, i32), ThumbError> {
     if !source.is_file() {
         return Err(ThumbError::MissingSource);
     }
-    let mut file = File::open(source).map_err(|error| ThumbError::Io(error.to_string()))?;
-    let decoded = ImageSurface::create_from_png(&mut file)
-        .map_err(|error| ThumbError::Decode(error.to_string()))?;
+    let decoded = tinshell_ui::image::load_still(source).map_err(|error| match error {
+        tinshell_ui::image::ImageError::Io(message) => ThumbError::Io(message),
+        other => ThumbError::Decode(other.to_string()),
+    })?;
     let (surface, width, height) = scale_surface(&decoded, THUMB_PX)?;
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|error| ThumbError::Io(error.to_string()))?;
@@ -204,6 +207,23 @@ mod tests {
         let decoded = ImageSurface::create_from_png(&mut file).unwrap();
         assert_eq!(decoded.width(), 96);
         assert_eq!(decoded.height(), 48);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_still_builds_thumbnail_through_shared_decoder() {
+        let dir = scratch("gif");
+        let store = ClipboardStore::new(&dir);
+        const GIF_1X1: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xff, 0xff, 0xff, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+            0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b,
+        ];
+        assert!(store.save_image("gif1", GIF_1X1, ImageExt::Gif));
+        let mut thumbs = ThumbnailStore::new(store);
+        assert!(thumbs.ensure_thumb("gif1", ImageExt::Gif));
+        assert!(thumbs.has_thumb("gif1"));
+        assert_eq!(thumbs.texture("gif1").unwrap().width(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 

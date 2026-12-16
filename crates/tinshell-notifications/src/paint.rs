@@ -1,8 +1,10 @@
 //! Geometry helpers and Cairo painting macros for headless renders.
-//! `tinshell-ui` does not re-export its draw types, so the macros expand
-//! inside the callback where the context type stays inferred.
 
-use tinshell_ui::{HeadlessSurface, RenderTarget};
+use tinshell_ui::{
+    HeadlessSurface, Paint as UiPaint, RenderTarget, TextStyle, UiStyle, measure_text,
+};
+
+use crate::style::Rgba;
 
 /// Logical rectangle used by notification layout.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -57,16 +59,26 @@ pub enum PaintAlign {
     Right,
 }
 
-/// Measure one text run at `size` with the Cairo toy text backend.
+/// Convert a notification colour to the shared draw colour.
+pub fn ui_paint(colour: Rgba) -> UiPaint {
+    UiPaint::new(colour.r, colour.g, colour.b, colour.a)
+}
+
+/// Build a shared Pango text style for one notification run.
+pub fn ui_text_style(size: f64, colour: Rgba) -> TextStyle {
+    let ui = UiStyle::builtin();
+    let mut style = TextStyle::new(size, ui_paint(colour));
+    style.family = ui.font_family;
+    style
+}
+
+/// Measure one text run at `size` with the shared Pango layout.
 pub fn measure_text_width(text: &str, size: f64) -> f64 {
     let mut width = 0.0;
     let target = RenderTarget::new(1.0, 1.0, 1.0);
+    let style = ui_text_style(size, Rgba::new(1.0, 1.0, 1.0, 1.0));
     let _ = HeadlessSurface::render(target, |canvas| {
-        let cr = canvas.context();
-        cr.set_font_size(size);
-        if let Ok(extents) = cr.text_extents(text) {
-            width = extents.x_advance();
-        }
+        width = measure_text(canvas, text, &style).logical_width;
     });
     width
 }
@@ -210,54 +222,54 @@ macro_rules! paint_halo {
 
 macro_rules! paint_text {
     ($cr:expr, $rect:expr, $text:expr, $size:expr, $colour:expr, $align:expr) => {{
-        let cr = $cr;
+        let canvas = tinshell_ui::Canvas::new($cr);
         let rect = $rect;
-        let text = $text;
-        let colour = $colour;
-        let _ = cr.save();
-        cr.set_font_size($size);
-        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
-        let fitted: String = {
-            let mut raw = text.to_string();
-            if let Ok(ext) = cr.text_extents(&raw) {
-                if ext.x_advance() > rect.width && rect.width > 0.0 {
-                    let mut prefix = String::new();
-                    for ch in text.chars() {
-                        let candidate = format!("{prefix}{ch}…");
-                        let fits = cr
-                            .text_extents(&candidate)
-                            .map(|ext| ext.x_advance() <= rect.width)
-                            .unwrap_or(false);
-                        if !fits {
-                            break;
-                        }
-                        prefix.push(ch);
-                    }
-                    raw = format!("{prefix}…");
+        let text = $text.to_string();
+        let style = $crate::paint::ui_text_style($size, $colour);
+        let align = match $align {
+            $crate::paint::PaintAlign::Left => tinshell_ui::TextAlign::Left,
+            $crate::paint::PaintAlign::Centre => tinshell_ui::TextAlign::Center,
+            $crate::paint::PaintAlign::Right => tinshell_ui::TextAlign::Right,
+        };
+        let _ = tinshell_ui::draw_text(
+            &canvas,
+            tinshell_ui::Rect::new(rect.x, rect.y, rect.width, rect.height),
+            &text,
+            &style,
+            align,
+        );
+    }};
+}
+
+macro_rules! paint_artwork {
+    ($cr:expr, $rect:expr, $path:expr, $radius:expr, $cover:expr) => {{
+        let canvas = tinshell_ui::Canvas::new($cr);
+        let rect = tinshell_ui::Rect::new($rect.x, $rect.y, $rect.width, $rect.height);
+        match tinshell_ui::image::load_still(std::path::Path::new($path)) {
+            Ok(surface) => {
+                let cr = canvas.context();
+                let _ = cr.save();
+                canvas.rounded_rect_path(rect, tinshell_ui::CornerRadii::uniform($radius));
+                cr.clip();
+                if $cover {
+                    let width = f64::from(surface.width());
+                    let height = f64::from(surface.height());
+                    let side = width.min(height);
+                    let source = tinshell_ui::Rect::new(
+                        (width - side) / 2.0,
+                        (height - side) / 2.0,
+                        side,
+                        side,
+                    );
+                    tinshell_ui::image::paint_image_region(&canvas, &surface, source, rect, 1.0);
+                } else {
+                    tinshell_ui::image::paint_image(&canvas, &surface, rect, 1.0);
                 }
+                let _ = cr.restore();
+                true
             }
-            raw
-        };
-        let extents = cr.text_extents(&fitted).ok();
-        let (width, height, x_bearing, y_bearing) = extents
-            .map(|ext| {
-                (
-                    ext.x_advance(),
-                    ext.height(),
-                    ext.x_bearing(),
-                    ext.y_bearing(),
-                )
-            })
-            .unwrap_or((0.0, $size, 0.0, -$size));
-        let x = match $align {
-            $crate::paint::PaintAlign::Left => rect.x,
-            $crate::paint::PaintAlign::Centre => rect.x + (rect.width - width) / 2.0,
-            $crate::paint::PaintAlign::Right => rect.right() - width,
-        };
-        let y = rect.y + (rect.height - height) / 2.0 - y_bearing;
-        cr.move_to(x - x_bearing, y);
-        let _ = cr.show_text(&fitted);
-        let _ = cr.restore();
+            Err(_) => false,
+        }
     }};
 }
 
@@ -293,7 +305,7 @@ mod tests {
         assert!(rect.contains(10.0, 20.0));
         assert!(!rect.contains(110.0, 20.0));
         assert_eq!(rect.inset(5.0, 2.0), Rect2::new(15.0, 22.0, 90.0, 36.0));
-        let lines = wrap_text("hello world\nnext", 12.0, 30.0);
+        let lines = wrap_text("hello world\nnext", 12.0, 60.0);
         assert!(lines.len() >= 3);
         assert_eq!(lines[0], "hello");
     }

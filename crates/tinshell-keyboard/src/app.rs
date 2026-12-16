@@ -1,6 +1,6 @@
 //! Keyboard application state, visibility rules, key actions and timers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -8,10 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceHooks, TouchPhase,
+    WindowEvent, register_config_commands,
+};
 use tinshell_config::ConfigStore;
 use tinshell_draw::Point;
-use tinshell_ui::InputEvent;
+use tinshell_ui::{InputEvent, Key, Modifiers, PointerButton};
 
 use crate::backend::{KeyBackend, YdotoolBackend};
 use crate::commands;
@@ -30,6 +33,8 @@ use crate::tablet::{
 
 /// Failure of a probe command.
 const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
+/// Poll interval for tablet helper lines while the app is enabled.
+const SERVICE_POLL_MS: u64 = 100;
 
 /// Monitor information read from the compositor.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,9 +168,11 @@ pub struct KeyboardApp {
     tablet_lines_tx: Sender<String>,
     tablet_lines_rx: Receiver<String>,
     tablet_stream: Option<HelperStream>,
+    tablet_stream_started: bool,
     monitor_poll_deadline: Option<u64>,
     fullscreen_deadline: Option<u64>,
     auto_show_deadline: Option<u64>,
+    window_width: f64,
 }
 
 impl KeyboardApp {
@@ -224,9 +231,11 @@ impl KeyboardApp {
             tablet_lines_tx,
             tablet_lines_rx,
             tablet_stream: None,
+            tablet_stream_started: false,
             monitor_poll_deadline: None,
             fullscreen_deadline: None,
             auto_show_deadline: None,
+            window_width: 0.0,
         };
         if app.enabled {
             let queue = Rc::clone(&app.tablet_edges);
@@ -254,6 +263,7 @@ impl KeyboardApp {
         if !self.enabled || self.tablet_stream.is_some() {
             return self.tablet_stream.is_some();
         }
+        self.tablet_stream_started = true;
         let device = probe_switch_device();
         let accel = find_accel_device();
         let argv = helper_argv(&device, &accel, Some(500));
@@ -658,6 +668,168 @@ impl KeyboardApp {
         events
     }
 
+    /// Touch contact cancelled by the compositor.
+    pub fn touch_cancel(&mut self, contact: u64, frame: &KeyboardFrame) -> Vec<KeyboardInputEvent> {
+        let events = self.input.touch_cancel(contact);
+        self.apply_input_events(&events, frame);
+        events
+    }
+
+    /// Attach tablet stream polling and timer ticking to a service loop.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        service.set_hooks(Self::service_hooks());
+    }
+
+    /// Build service hooks for tick(now_ms), tablet lines and timer deadlines.
+    pub fn service_hooks() -> ServiceHooks<Self> {
+        let next_poll_ms = Rc::new(Cell::new(0u64));
+        let deadline_state = Rc::clone(&next_poll_ms);
+        ServiceHooks::new()
+            .with_poll(|app: &mut KeyboardApp| {
+                app.ensure_tablet_stream();
+                app.poll_tablet_stream();
+            })
+            .with_deadline(move |app| {
+                let timer = app.next_deadline();
+                if app.enabled {
+                    let poll = deadline_state.get();
+                    Some(timer.map_or(poll, |deadline| deadline.min(poll)))
+                } else {
+                    timer
+                }
+            })
+            .with_tick(move |app, now_ms| {
+                app.tick(now_ms);
+                next_poll_ms.set(now_ms.saturating_add(SERVICE_POLL_MS));
+            })
+    }
+
+    /// Start the tablet helper at most once when the app is enabled.
+    fn ensure_tablet_stream(&mut self) {
+        if !self.enabled || self.tablet_stream_started {
+            return;
+        }
+        let _ = self.start_tablet_watchdog();
+    }
+
+    /// Drain helper lines waiting in the tablet stream.
+    pub fn poll_tablet_stream(&mut self) {
+        let lines: Vec<String> = self.tablet_lines_rx.try_iter().collect();
+        for line in lines {
+            if self.tablet.apply_line(self.now_ms, &line) {
+                self.drain_tablet_edges();
+            }
+        }
+    }
+
+    /// Route pointer, touch and key window events to the key surface.
+    pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::Configure { width, .. } => {
+                if *width > 0 {
+                    self.window_width = f64::from(*width);
+                }
+                true
+            }
+            WindowEvent::Pointer {
+                kind, source, x, y, ..
+            } => {
+                let Some(frame) = self.frame(self.surface_width()) else {
+                    return false;
+                };
+                let source = match source {
+                    tinshell_app::InputSource::Pointer => tinshell_ui::InputSource::Pointer,
+                    tinshell_app::InputSource::Touch => tinshell_ui::InputSource::Touch,
+                };
+                let point = Point::new(*x, *y);
+                let event = match kind {
+                    PointerKind::Motion | PointerKind::Enter => {
+                        InputEvent::PointerMove { point, source }
+                    }
+                    PointerKind::Press(button) => InputEvent::PointerDown {
+                        point,
+                        button: pointer_button(*button),
+                        source,
+                    },
+                    PointerKind::Release(button) => InputEvent::PointerUp {
+                        point,
+                        button: pointer_button(*button),
+                        source,
+                    },
+                    PointerKind::Leave => InputEvent::PointerLeave { source },
+                    PointerKind::Axis { .. } => return false,
+                };
+                self.handle_input_event(&event, &frame);
+                true
+            }
+            WindowEvent::Touch {
+                phase, id, x, y, ..
+            } => {
+                if *id < 0 {
+                    return false;
+                }
+                let Some(frame) = self.frame(self.surface_width()) else {
+                    return false;
+                };
+                let contact = *id as u64;
+                let point = Point::new(*x, *y);
+                match phase {
+                    TouchPhase::Down => {
+                        self.touch_down(contact, point, &frame);
+                    }
+                    TouchPhase::Motion => {
+                        self.touch_move(contact, point, &frame);
+                    }
+                    TouchPhase::Up => {
+                        self.touch_up(contact, point, &frame);
+                    }
+                    TouchPhase::Cancel => {
+                        self.touch_cancel(contact, &frame);
+                    }
+                }
+                true
+            }
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                let Some(key) = key_from_window_event(*keysym, utf8.as_deref()) else {
+                    return false;
+                };
+                let Some(frame) = self.frame(self.surface_width()) else {
+                    return false;
+                };
+                let modifiers = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                self.handle_input_event(
+                    &InputEvent::Key {
+                        key,
+                        modifiers,
+                        pressed: *pressed,
+                    },
+                    &frame,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn surface_width(&self) -> f64 {
+        if self.window_width > 0.0 {
+            self.window_width
+        } else {
+            self.monitor_width
+        }
+    }
+
     fn apply_input_events(&mut self, events: &[KeyboardInputEvent], frame: &KeyboardFrame) {
         for event in events {
             match event {
@@ -840,12 +1012,7 @@ impl KeyboardApp {
     /// Advance timers and watchers to `now_ms`.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        let lines: Vec<String> = self.tablet_lines_rx.try_iter().collect();
-        for line in lines {
-            if self.tablet.apply_line(now_ms, &line) {
-                self.drain_tablet_edges();
-            }
-        }
+        self.poll_tablet_stream();
 
         self.tablet.tick(now_ms);
         self.drain_tablet_edges();
@@ -913,6 +1080,24 @@ impl KeyboardApp {
         self.press_key(&key);
         true
     }
+}
+
+fn pointer_button(code: u32) -> PointerButton {
+    match code {
+        0x110 => PointerButton::Left,
+        0x111 => PointerButton::Right,
+        0x112 => PointerButton::Middle,
+        other => PointerButton::Other(other),
+    }
+}
+
+fn key_from_window_event(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    if let Some(ch) = utf8.and_then(|text| text.chars().next())
+        && !ch.is_control()
+    {
+        return Some(Key::Character(ch));
+    }
+    keysym.and_then(Key::from_keysym)
 }
 
 fn config_number_text(config: &ConfigStore, path: &str, fallback: &str) -> String {
@@ -1449,5 +1634,139 @@ mod tests {
         assert_eq!(h.app.repeat.phase(), RepeatPhase::None);
         assert!(h.app.render_view(1440.0).pressed.is_empty());
         assert!(h.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn window_events_drive_touches_pointers_and_cancel_releases() {
+        let mut h = harness("window-events", Some(r#"{"enabled":true}"#), vec![]);
+        let window = tinshell_app::WindowId(1);
+        assert!(h.app.handle_window_event(&WindowEvent::Configure {
+            window,
+            width: 1440,
+            height: 320,
+        }));
+        let frame = h.app.frame(1440.0).unwrap();
+        let key = frame.find_label("a").unwrap();
+        let point = Point::new(key.rect.x + 4.0, key.rect.y + 4.0);
+        assert!(h.app.handle_window_event(&WindowEvent::Touch {
+            window,
+            phase: TouchPhase::Down,
+            id: 3,
+            x: point.x,
+            y: point.y,
+        }));
+        assert_eq!(drain_log(&h.log), vec!["key:a"]);
+        assert!(h.app.handle_window_event(&WindowEvent::Touch {
+            window,
+            phase: TouchPhase::Up,
+            id: 3,
+            x: point.x,
+            y: point.y,
+        }));
+        let motion = WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Motion,
+            source: tinshell_app::InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        };
+        assert!(h.app.handle_window_event(&motion));
+        assert!(h.app.render_view(1440.0).hovered.is_some());
+        assert!(h.app.handle_window_event(&WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Press(0x110),
+            source: tinshell_app::InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        }));
+        assert_eq!(drain_log(&h.log), vec!["key:a"]);
+        assert!(h.app.handle_window_event(&WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Release(0x110),
+            source: tinshell_app::InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        }));
+        let space = frame
+            .keys
+            .iter()
+            .find(|placement| placement.key.action == Some(KeyAction::Space))
+            .unwrap();
+        let space_point = Point::new(space.rect.x + 4.0, space.rect.y + 4.0);
+        assert!(h.app.handle_window_event(&WindowEvent::Touch {
+            window,
+            phase: TouchPhase::Down,
+            id: 4,
+            x: space_point.x,
+            y: space_point.y,
+        }));
+        assert_eq!(h.app.repeat.phase(), RepeatPhase::Delay);
+        assert!(h.app.handle_window_event(&WindowEvent::Touch {
+            window,
+            phase: TouchPhase::Cancel,
+            id: 4,
+            x: space_point.x,
+            y: space_point.y,
+        }));
+        assert_eq!(h.app.repeat.phase(), RepeatPhase::None);
+        let key_event = WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym: Some(u32::from('b')),
+            utf8: Some("b".into()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        };
+        assert!(h.app.handle_window_event(&key_event));
+        assert!(!drain_log(&h.log).iter().any(|line| line == "key:b"));
+    }
+
+    #[test]
+    fn service_hooks_tick_repeat_and_drain_tablet_stream() {
+        let (dir, env) = test_env("hooks-tick");
+        fs::create_dir_all(&env.paths.config_dir).unwrap();
+        fs::write(
+            env.paths.config_file("keyboard"),
+            r#"{"enabled":true,"repeat":{"delayMs":50,"rateHz":20}}"#,
+        )
+        .unwrap();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let daemon = Rc::new(RefCell::new(false));
+        let probe = Rc::new(RefCell::new(ProbeState::default()));
+        let backend = RecordingBackend {
+            log: Rc::clone(&log),
+            daemon: Rc::clone(&daemon),
+        };
+        let mut app = KeyboardApp::mount_with(
+            env,
+            &[],
+            Box::new(backend),
+            Box::new(StubProbe(Rc::clone(&probe))),
+        )
+        .unwrap();
+        app.tablet_stream_started = true;
+        let sender = app.tablet_lines_tx.clone();
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        KeyboardApp::attach_service_hooks(&mut service);
+
+        sender.send("SW:1 TRUST:1 TILT:1 LU:0".to_string()).unwrap();
+        let _ = service
+            .poll(Some(std::time::Duration::from_millis(10)))
+            .unwrap();
+        assert!(service.state.tablet.state().switch);
+
+        drain_log(&log);
+        let space = key_def(None, Some(KeyAction::Space), None, true);
+        service.state.press_key(&space);
+        let started = std::time::Instant::now();
+        while log.borrow().len() < 2 && started.elapsed() < std::time::Duration::from_secs(2) {
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(20)))
+                .unwrap();
+        }
+        assert!(log.borrow().len() >= 2);
+        service.state.shutdown();
+        let _ = fs::remove_dir_all(dir);
     }
 }
