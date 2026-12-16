@@ -1,6 +1,6 @@
 //! Floating card shell, header and action bar rendering for the slice.
 
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
 use tinshell_theme::Theme;
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSizeRules, WindowSpec};
 
@@ -8,28 +8,43 @@ use crate::config::SliceConfig;
 
 pub const CARD_WIDTH: f64 = 320.0;
 pub const CARD_HEIGHT: f64 = 165.0;
+pub const CARD_HEADER_HEIGHT: f64 = 45.0;
 pub const CARD_HEADER_PAD_TOP: f64 = 6.0;
 pub const CARD_HEADER_PAD_SIDE: f64 = 10.0;
 pub const CARD_HEADER_PAD_BOTTOM: f64 = 4.0;
-pub const CARD_BTN_WIDTH: f64 = 34.0;
-pub const CARD_BTN_HEIGHT: f64 = 28.0;
+pub const CARD_HEADER_CONTENT_HEIGHT: f64 = 34.0;
+pub const CARD_BTN_WIDTH: f64 = 54.0;
+pub const CARD_BTN_HEIGHT: f64 = 34.0;
+pub const CARD_BTN_PAD_X: f64 = 10.0;
+pub const CARD_BTN_PAD_Y: f64 = 3.0;
 pub const CARD_BTN_RADIUS: f64 = 8.0;
 pub const CARD_BTN_GAP: f64 = 2.0;
+pub const CARD_STATUS_TOP: f64 = 45.0;
 pub const CARD_STATUS_PAD_TOP: f64 = 4.0;
+pub const CARD_STATUS_PAD_BOTTOM: f64 = 6.0;
 pub const CARD_STATUS_PAD_SIDE: f64 = 10.0;
+pub const CARD_STATUS_HEIGHT: f64 = 26.0;
+pub const CARD_ACTION_TOP: f64 = 71.0;
+pub const CARD_ACTION_PAD_TOP: f64 = 8.0;
 pub const CARD_ACTION_PAD_BOTTOM: f64 = 8.0;
 pub const CARD_ACTION_PAD_SIDE: f64 = 10.0;
 pub const CARD_ACTION_GAP: f64 = 8.0;
-pub const CARD_ACTION_HEIGHT: f64 = 30.0;
+pub const CARD_ACTION_HEIGHT: f64 = 41.0;
 pub const CARD_ACTION_PAD_X: f64 = 16.0;
-pub const CARD_ACTION_FONT_SIZE: f64 = 14.0;
+pub const CARD_ACTION_PAD_Y: f64 = 5.0;
+// Inherited GTK button font: 10 pt at the pinned 168 dpi, in Pango units.
+pub const CARD_ACTION_FONT_SIZE: f64 = 23893.0 / 1024.0;
 pub const CARD_TITLE_FONT_SIZE: f64 = 13.0;
+pub const CARD_STATUS_FONT_SIZE: f64 = 12.0;
 pub const CARD_GLYPH_SIZE: f64 = 14.0;
 
 pub const GLYPH_BACK: &str = "\u{f004d}"; // md-arrow_left
 pub const GLYPH_FWD: &str = "\u{f0054}"; // md-arrow_right
 pub const GLYPH_RELOAD: &str = "\u{f0453}"; // md-reload
 pub const GLYPH_EYE: &str = "\u{f0208}"; // md-eye
+
+// `.card-primary` sets color #1a1a1a.
+const PRIMARY_ACTION_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardState {
@@ -55,44 +70,54 @@ pub struct CardGeometry {
     pub surface: Rect,
     pub header: Rect,
     pub hairline_y: f64,
+    pub header_content: Rect,
     pub back_button: Rect,
     pub forward_button: Rect,
     pub reload_button: Rect,
     pub eye_button: Rect,
-    pub title_origin: (f64, f64),
-    pub title_max_width: f64,
-    pub status_origin: (f64, f64),
+    pub title_box: Rect,
+    pub status_box: Rect,
     pub action_bar: Rect,
 }
 
 impl CardGeometry {
     pub fn new() -> Self {
-        let header_height = CARD_HEADER_PAD_TOP + CARD_BTN_HEIGHT + CARD_HEADER_PAD_BOTTOM + 1.0;
-        let button_y = CARD_HEADER_PAD_TOP;
-        let back_x = CARD_HEADER_PAD_SIDE;
+        let content_x = CARD_HEADER_PAD_SIDE;
+        let content_y = CARD_HEADER_PAD_TOP;
+        let content_width = CARD_WIDTH - 2.0 * CARD_HEADER_PAD_SIDE;
+        let back_x = content_x;
         let forward_x = back_x + CARD_BTN_WIDTH + CARD_BTN_GAP;
         let eye_x = CARD_WIDTH - CARD_HEADER_PAD_SIDE - CARD_BTN_WIDTH;
         let reload_x = eye_x - CARD_BTN_GAP - CARD_BTN_WIDTH;
         let title_x = forward_x + CARD_BTN_WIDTH + CARD_BTN_GAP;
-        let title_max_width = reload_x - title_x - CARD_BTN_GAP;
-        let action_bar = Rect::new(
-            0.0,
-            CARD_HEIGHT - CARD_ACTION_PAD_BOTTOM - CARD_ACTION_HEIGHT,
-            CARD_WIDTH,
-            CARD_ACTION_HEIGHT,
-        );
+        let title_width = reload_x - CARD_BTN_GAP - title_x;
         Self {
             surface: Rect::new(0.0, 0.0, CARD_WIDTH, CARD_HEIGHT),
-            header: Rect::new(0.0, 0.0, CARD_WIDTH, header_height),
-            hairline_y: header_height - 1.0,
-            back_button: Rect::new(back_x, button_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
-            forward_button: Rect::new(forward_x, button_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
-            reload_button: Rect::new(reload_x, button_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
-            eye_button: Rect::new(eye_x, button_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
-            title_origin: (title_x, CARD_HEADER_PAD_TOP),
-            title_max_width,
-            status_origin: (CARD_STATUS_PAD_SIDE, header_height + CARD_STATUS_PAD_TOP),
-            action_bar,
+            header: Rect::new(0.0, 0.0, CARD_WIDTH, CARD_HEADER_HEIGHT),
+            hairline_y: CARD_HEADER_HEIGHT - 1.0,
+            header_content: Rect::new(
+                content_x,
+                content_y,
+                content_width,
+                CARD_HEADER_CONTENT_HEIGHT,
+            ),
+            back_button: Rect::new(back_x, content_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
+            forward_button: Rect::new(forward_x, content_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
+            reload_button: Rect::new(reload_x, content_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
+            eye_button: Rect::new(eye_x, content_y, CARD_BTN_WIDTH, CARD_BTN_HEIGHT),
+            title_box: Rect::new(title_x, content_y, title_width, CARD_HEADER_CONTENT_HEIGHT),
+            status_box: Rect::new(
+                CARD_STATUS_PAD_SIDE,
+                CARD_STATUS_TOP + CARD_STATUS_PAD_TOP,
+                CARD_WIDTH - 2.0 * CARD_STATUS_PAD_SIDE,
+                CARD_STATUS_HEIGHT - CARD_STATUS_PAD_TOP - CARD_STATUS_PAD_BOTTOM,
+            ),
+            action_bar: Rect::new(
+                0.0,
+                CARD_ACTION_TOP,
+                CARD_WIDTH,
+                CARD_ACTION_HEIGHT + CARD_ACTION_PAD_TOP + CARD_ACTION_PAD_BOTTOM,
+            ),
         }
     }
 
@@ -121,121 +146,153 @@ pub fn card_window_spec(identity: &WindowIdentity) -> WindowSpec {
     )
 }
 
-fn draw_card_button(canvas: &Canvas, rect: Rect, glyph: &str, theme: &Theme, family: &str) {
-    canvas.fill_rounded_rect(
-        rect,
-        CornerRadii::uniform(CARD_BTN_RADIUS),
-        Paint::new(0.0, 0.0, 0.0, 0.0),
-    );
-    let _ = canvas.draw_glyph(
-        rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
-        glyph,
-        family,
-        CARD_GLYPH_SIZE,
-        theme.ink,
-        TextStyleWeight::Normal,
-        None,
-    );
+fn layout_natural_width(canvas: &Canvas, text: &str, style: &TextStyle) -> f64 {
+    let layout = canvas.pango_layout_logical(text, style);
+    canvas.layout_metrics(&layout).logical_width.ceil()
 }
 
-fn pango_size(canvas: &Canvas, text: &str, style: &TextStyle) -> (f64, f64) {
-    let layout = canvas.pango_layout(text, style);
+fn centred_origin(
+    box_rect: Rect,
+    logical_width: f64,
+    logical_height: f64,
+    align_left: bool,
+) -> (f64, f64) {
+    let x = if align_left {
+        box_rect.x
+    } else {
+        box_rect.x + ((box_rect.width - logical_width) / 2.0).floor()
+    };
+    let y = box_rect.y + ((box_rect.height - logical_height) / 2.0).floor();
+    (x, y)
+}
+
+fn draw_glyph_button(canvas: &Canvas, button: Rect, glyph: &str, family: &str, colour: Paint) {
+    let style = TextStyle::new(CARD_GLYPH_SIZE, colour).bold();
+    let mut style = style;
+    style.family = family.to_string();
+    let layout = canvas.pango_layout_logical(glyph, &style);
     let metrics = canvas.layout_metrics(&layout);
-    (metrics.logical_width, metrics.logical_height)
+    let dx = ((metrics.ink_x + metrics.ink_width / 2.0)
+        - (metrics.logical_x + metrics.logical_width / 2.0))
+        .round();
+    let margin_end = if dx > 0.0 { dx * 2.0 } else { 0.0 };
+    let content = Rect::new(
+        button.x + CARD_BTN_PAD_X,
+        button.y + CARD_BTN_PAD_Y,
+        button.width - 2.0 * CARD_BTN_PAD_X,
+        button.height - 2.0 * CARD_BTN_PAD_Y,
+    );
+    let label = Rect::new(
+        content.x,
+        content.y,
+        content.width - margin_end,
+        content.height,
+    );
+    let (x, y) = centred_origin(label, metrics.logical_width, metrics.logical_height, false);
+    canvas.draw_layout(x, y, &layout);
 }
 
-fn draw_pango_centred(canvas: &Canvas, x: f64, centre_y: f64, text: &str, style: &TextStyle) {
-    let (_, height) = pango_size(canvas, text, style);
-    canvas.draw_text(x, centre_y - height / 2.0, text, style);
+fn draw_action_button(canvas: &Canvas, rect: Rect, text: &str, style: &TextStyle, fill: Paint) {
+    canvas.fill_rounded_rect(rect, CornerRadii::uniform(CARD_BTN_RADIUS), fill);
+    let layout = canvas.pango_layout_logical(text, style);
+    let metrics = canvas.layout_metrics(&layout);
+    let content = Rect::new(
+        rect.x + CARD_ACTION_PAD_X,
+        rect.y + CARD_ACTION_PAD_Y,
+        rect.width - 2.0 * CARD_ACTION_PAD_X,
+        rect.height - 2.0 * CARD_ACTION_PAD_Y,
+    );
+    let (x, y) = centred_origin(
+        content,
+        metrics.logical_width,
+        metrics.logical_height,
+        false,
+    );
+    canvas.draw_layout(x, y, &layout);
 }
 
 /// Draw the card window: panel fill, header controls, status line and action
 /// bar.
 pub fn draw_card(config: &SliceConfig, canvas: &Canvas, state: &CardState, theme: &Theme) {
     let geometry = CardGeometry::new();
-    let family = &config.fonts.family;
+    let family = config.fonts.family.as_str();
 
-    canvas.fill_rounded_rect(
-        geometry.surface,
-        CornerRadii::uniform(theme.panel_radius),
-        theme.panel,
-    );
+    canvas.fill_rect(geometry.surface, theme.panel);
     canvas.fill_rect(
         Rect::new(0.0, geometry.hairline_y, CARD_WIDTH, 1.0),
         theme.hairline,
     );
 
-    draw_card_button(canvas, geometry.back_button, GLYPH_BACK, theme, family);
-    draw_card_button(canvas, geometry.forward_button, GLYPH_FWD, theme, family);
-    draw_card_button(canvas, geometry.reload_button, GLYPH_RELOAD, theme, family);
-    draw_card_button(canvas, geometry.eye_button, GLYPH_EYE, theme, family);
+    for (rect, glyph) in [
+        (geometry.back_button, GLYPH_BACK),
+        (geometry.forward_button, GLYPH_FWD),
+        (geometry.reload_button, GLYPH_RELOAD),
+        (geometry.eye_button, GLYPH_EYE),
+    ] {
+        draw_glyph_button(canvas, rect, glyph, family, theme.ink.into());
+    }
 
-    let header_centre_y = CARD_HEADER_PAD_TOP + CARD_BTN_HEIGHT / 2.0;
-    let title_style = TextStyle::new(CARD_TITLE_FONT_SIZE, theme.ink_muted).ellipsized();
-    let title_layout = canvas.pango_layout(&state.title, &title_style);
-    title_layout.set_width((geometry.title_max_width * f64::from(pango::SCALE)).round() as i32);
+    let muted = Paint::new(
+        f64::from(theme.ink.r) / 255.0,
+        f64::from(theme.ink.g) / 255.0,
+        f64::from(theme.ink.b) / 255.0,
+        0.5,
+    );
+    let title_style = TextStyle::new(CARD_TITLE_FONT_SIZE, muted);
+    let title_layout = canvas.pango_layout_logical(&state.title, &title_style);
     let title_metrics = canvas.layout_metrics(&title_layout);
-    canvas.draw_text(
-        geometry.title_origin.0,
-        header_centre_y - title_metrics.logical_height / 2.0,
-        &state.title,
-        &title_style,
+    let (title_x, title_y) = centred_origin(
+        geometry.title_box,
+        title_metrics.logical_width,
+        title_metrics.logical_height,
+        true,
     );
+    canvas.draw_layout(title_x, title_y, &title_layout);
 
-    let status_style = TextStyle::new(theme.font_size_body, theme.ink_muted);
-    let (_, status_height) = pango_size(canvas, &state.status, &status_style);
-    canvas.draw_text(
-        geometry.status_origin.0,
-        geometry.status_origin.1,
-        &state.status,
-        &status_style,
+    let status_style = TextStyle::new(CARD_STATUS_FONT_SIZE, muted);
+    let status_layout = canvas.pango_layout_logical(&state.status, &status_style);
+    let status_metrics = canvas.layout_metrics(&status_layout);
+    let (status_x, status_y) = centred_origin(
+        geometry.status_box,
+        status_metrics.logical_width,
+        status_metrics.logical_height,
+        true,
     );
-    let status_bottom = geometry.status_origin.1 + status_height;
-    debug_assert!(status_bottom < geometry.action_bar.y);
+    canvas.draw_layout(status_x, status_y, &status_layout);
 
-    let cancel_style = TextStyle::new(CARD_ACTION_FONT_SIZE, theme.ink);
-    let open_style = TextStyle::new(CARD_ACTION_FONT_SIZE, theme.surface).bold();
-    let (cancel_text_w, _) = pango_size(canvas, &state.cancel, &cancel_style);
-    let (open_text_w, _) = pango_size(canvas, &state.open, &open_style);
-    let cancel_w = cancel_text_w.ceil() + 2.0 * CARD_ACTION_PAD_X;
-    let open_w = open_text_w.ceil() + 2.0 * CARD_ACTION_PAD_X;
+    let cancel_style = TextStyle::new(CARD_ACTION_FONT_SIZE, theme.ink).bold();
+    let open_style = TextStyle::new(CARD_ACTION_FONT_SIZE, PRIMARY_ACTION_INK).semi_bold();
+    let cancel_w =
+        layout_natural_width(canvas, &state.cancel, &cancel_style) + 2.0 * CARD_ACTION_PAD_X;
+    let open_w = layout_natural_width(canvas, &state.open, &open_style) + 2.0 * CARD_ACTION_PAD_X;
     let open_right = CARD_WIDTH - CARD_ACTION_PAD_SIDE;
-    let open_rect = Rect::new(
-        open_right - open_w,
-        geometry.action_bar.y,
-        open_w,
-        CARD_ACTION_HEIGHT,
-    );
+    let button_y = CARD_ACTION_TOP + CARD_ACTION_PAD_TOP;
+    let open_rect = Rect::new(open_right - open_w, button_y, open_w, CARD_ACTION_HEIGHT);
     let cancel_rect = Rect::new(
         open_rect.x - CARD_ACTION_GAP - cancel_w,
-        geometry.action_bar.y,
+        button_y,
         cancel_w,
         CARD_ACTION_HEIGHT,
     );
-    canvas.fill_rounded_rect(
-        cancel_rect,
-        CornerRadii::uniform(CARD_BTN_RADIUS),
-        theme.wash,
+    let secondary_fill = Paint::new(
+        f64::from(theme.ink.r) / 255.0,
+        f64::from(theme.ink.g) / 255.0,
+        f64::from(theme.ink.b) / 255.0,
+        0.1,
     );
-    draw_pango_centred(
+    draw_action_button(
         canvas,
-        cancel_rect.x + CARD_ACTION_PAD_X,
-        cancel_rect.y + CARD_ACTION_HEIGHT / 2.0,
+        cancel_rect,
         &state.cancel,
         &cancel_style,
+        secondary_fill,
     );
-    canvas.fill_rounded_rect(
-        open_rect,
-        CornerRadii::uniform(CARD_BTN_RADIUS),
-        theme.accent,
-    );
-    draw_pango_centred(
+    draw_action_button(
         canvas,
-        open_rect.x + CARD_ACTION_PAD_X,
-        open_rect.y + CARD_ACTION_HEIGHT / 2.0,
+        open_rect,
         &state.open,
         &open_style,
+        theme.accent.into(),
     );
 }
 
@@ -278,16 +335,19 @@ mod tests {
     #[test]
     fn header_and_action_geometry_do_not_overlap() {
         let geometry = CardGeometry::new();
-        assert_eq!(geometry.header, Rect::new(0.0, 0.0, 320.0, 39.0));
-        assert_eq!(geometry.hairline_y, 38.0);
-        assert_eq!(geometry.back_button, Rect::new(10.0, 6.0, 34.0, 28.0));
-        assert_eq!(geometry.forward_button, Rect::new(46.0, 6.0, 34.0, 28.0));
-        assert_eq!(geometry.eye_button, Rect::new(276.0, 6.0, 34.0, 28.0));
-        assert_eq!(geometry.reload_button, Rect::new(240.0, 6.0, 34.0, 28.0));
-        assert_eq!(geometry.title_origin, (82.0, 6.0));
-        assert_eq!(geometry.title_max_width, 156.0);
-        assert_eq!(geometry.action_bar, Rect::new(0.0, 127.0, 320.0, 30.0));
-        assert_eq!(geometry.status_origin, (10.0, 43.0));
+        assert_eq!(geometry.header.height, CARD_HEADER_HEIGHT);
+        assert_eq!(geometry.hairline_y, CARD_HEADER_HEIGHT - 1.0);
+        assert_eq!(
+            geometry.back_button,
+            Rect::new(10.0, 6.0, CARD_BTN_WIDTH, CARD_BTN_HEIGHT)
+        );
+        assert_eq!(geometry.forward_button.x, 66.0);
+        assert_eq!(geometry.reload_button.x, 200.0);
+        assert_eq!(geometry.eye_button.x, 256.0);
+        assert_eq!(geometry.title_box, Rect::new(122.0, 6.0, 76.0, 34.0));
+        assert_eq!(geometry.status_box, Rect::new(10.0, 49.0, 300.0, 16.0));
+        assert_eq!(geometry.action_bar.y, 71.0);
+        assert_eq!(geometry.action_bar.height, 57.0);
         let controls = geometry.header_controls();
         for (index, control) in controls.iter().enumerate() {
             assert!(control.x >= 0.0);
@@ -297,13 +357,9 @@ mod tests {
                 assert!(control.right() <= other.x || other.right() <= control.x);
             }
         }
-        assert!(geometry.back_button.right() < geometry.title_origin.0);
-        assert!(geometry.title_origin.0 + geometry.title_max_width < geometry.reload_button.x);
-        assert!(geometry.action_bar.y > geometry.status_origin.1);
-        assert_eq!(
-            geometry.action_bar.bottom(),
-            CARD_HEIGHT - CARD_ACTION_PAD_BOTTOM
-        );
+        assert!(geometry.back_button.right() < geometry.title_box.x);
+        assert!(geometry.title_box.right() < geometry.reload_button.x);
+        assert_eq!(geometry.action_bar.bottom(), 128.0);
     }
 
     #[test]
@@ -331,44 +387,35 @@ mod tests {
     }
 
     #[test]
-    fn card_fill_corner_hairline_and_primary_action_tokens_land() {
+    fn card_fill_hairline_and_primary_action_tokens_land() {
         let config = SliceConfig::default();
         let state = CardState::sample();
-        let theme = Theme::builtin();
         let (surface, _) = render_card(&config, &state);
-        assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
-        let (pr, pg, pb, pa) = surface_pixel(&surface, 160, 80);
-        assert!(
-            (124..=132).contains(&pa),
-            "panel fill should follow 0.5 alpha: alpha={pa}"
-        );
-        assert!(pr < 20 && pg < 20 && pb < 25, "panel base should be dark");
-        let (_, _, _, above_hairline) = surface_pixel(&surface, 160, 37);
-        let (hr, hg, hb, ha) = surface_pixel(&surface, 160, 38);
+        let (_, _, _, corner_alpha) = surface_pixel(&surface, 0, 0);
+        assert_eq!(corner_alpha, 128);
+        let (pr, pg, pb, pa) = surface_pixel(&surface, 160, 70);
+        assert_eq!((pr, pg, pb, pa), (5, 6, 8, 128));
+        let (_, _, _, above_hairline) = surface_pixel(&surface, 160, 43);
+        let (hr, hg, hb, ha) = surface_pixel(&surface, 160, 44);
+        assert_eq!(above_hairline, 128);
         assert!(ha > above_hairline);
         assert!(
             hr + hg + hb > 40,
             "hairline should brighten the pixel, got ({hr}, {hg}, {hb}, {ha})"
         );
-        let target = theme.accent;
-        assert!(target.b > target.r);
-        let (or, og, ob, oa) = surface_pixel(&surface, 300, 142);
-        assert!(
-            oa > 180 && ob > or + 30 && ob > og + 10,
-            "primary button should carry accent colour, got ({or}, {og}, {ob}, {oa})"
-        );
+        let (or, og, ob, oa) = surface_pixel(&surface, 300, 100);
+        assert_eq!((or, og, ob, oa), (138, 181, 247, 255));
     }
 
     #[test]
-    fn status_line_is_painted_below_header() {
+    fn status_line_sits_between_header_and_action_bar() {
         let config = SliceConfig::default();
         let state = CardState::sample();
         let (surface, _) = render_card(&config, &state);
-        let geometry = CardGeometry::new();
         let mut painted = 0usize;
-        for y in 40..70 {
+        for y in 49..65 {
             for x in 10..120 {
-                if surface_pixel(&surface, x, y).0 > 90 {
+                if surface_pixel(&surface, x, y).0 > 20 {
                     painted += 1;
                 }
             }
@@ -377,6 +424,7 @@ mod tests {
             painted > 20,
             "status text should paint below header, got {painted}"
         );
-        assert!(geometry.status_origin.1 < geometry.action_bar.y);
+        let geometry = CardGeometry::new();
+        assert!(geometry.status_box.bottom() <= geometry.action_bar.y);
     }
 }

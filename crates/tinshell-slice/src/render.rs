@@ -153,6 +153,10 @@ pub fn render_all(
     if matches!(filter, SurfaceFilter::All | SurfaceFilter::Dock) {
         let base_state = DockState::sample();
         write(
+            "dock-pill-default.png",
+            render_dock(config, &DockState::sample_brightness(), scale)?,
+        )?;
+        write(
             "dock-clock-digital-stacked.png",
             render_dock(config, &base_state, scale)?,
         )?;
@@ -293,6 +297,7 @@ mod tests {
         let files_a = render_all(&dir_a, &config, 2.0, SurfaceFilter::All).unwrap();
         let files_b = render_all(&dir_b, &config, 2.0, SurfaceFilter::All).unwrap();
         let names: Vec<&str> = files_a.iter().map(|file| file.name).collect();
+        assert!(names.contains(&"dock-pill-default.png"));
         assert!(names.contains(&"dock-clock-digital-stacked.png"));
         assert!(names.contains(&"dock-clock-digital-one-line.png"));
         assert!(names.contains(&"dock-clock-analogue-stacked.png"));

@@ -14,7 +14,7 @@ use std::f64::consts::{PI, TAU};
 use cairo::{
     Context, Error as CairoError, Format, ImageSurface, LineCap, LinearGradient, Operator,
 };
-use pango::{AttrColor, AttrList, AttrSize, EllipsizeMode, FontDescription, Layout, Weight};
+use pango::{AttrColor, AttrList, EllipsizeMode, FontDescription, Layout, Weight};
 use pangocairo::functions::{create_context, show_layout};
 use tinshell_theme::{Colour, FONT_FAMILY};
 
@@ -191,6 +191,7 @@ pub struct Frost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyleWeight {
     Normal,
+    SemiBold,
     Bold,
 }
 
@@ -220,6 +221,11 @@ impl TextStyle {
 
     pub fn bold(mut self) -> Self {
         self.weight = TextStyleWeight::Bold;
+        self
+    }
+
+    pub fn semi_bold(mut self) -> Self {
+        self.weight = TextStyleWeight::SemiBold;
         self
     }
 
@@ -708,7 +714,7 @@ impl<'a> Canvas<'a> {
     ) -> Result<GlyphExtents, CairoError> {
         let cairo_weight = match weight {
             TextStyleWeight::Normal => cairo::FontWeight::Normal,
-            TextStyleWeight::Bold => cairo::FontWeight::Bold,
+            TextStyleWeight::SemiBold | TextStyleWeight::Bold => cairo::FontWeight::Bold,
         };
         self.cr
             .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
@@ -732,34 +738,28 @@ impl<'a> Canvas<'a> {
     /// Build a Pango layout with attribute-sized text in pixels.
     pub fn pango_layout(&self, text: &str, style: &TextStyle) -> Layout {
         let context = create_context(self.cr);
-        let mut description = FontDescription::new();
-        description.set_family(&style.family);
-        match style.weight {
-            TextStyleWeight::Normal => description.set_weight(Weight::Normal),
-            TextStyleWeight::Bold => description.set_weight(Weight::Bold),
-        }
-        let layout = Layout::new(&context);
-        layout.set_font_description(Some(&description));
-        layout.set_text(text);
-        let attrs = AttrList::new();
-        let red = (style.colour.r.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        let green = (style.colour.g.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        let blue = (style.colour.b.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        let alpha = (style.colour.a.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        attrs.insert(AttrColor::new_foreground(red, green, blue));
-        attrs.insert(pango::AttrInt::new_foreground_alpha(alpha));
-        attrs.insert(AttrSize::new_size_absolute(
-            (style.size_px * f64::from(pango::SCALE)).round() as i32,
-        ));
-        layout.set_attributes(Some(&attrs));
-        if style.ellipsize {
-            layout.set_ellipsize(EllipsizeMode::End);
-        }
-        if let Some(width) = style.wrap_width {
-            layout.set_width((width * f64::from(pango::SCALE)).round() as i32);
-            layout.set_wrap(pango::WrapMode::WordChar);
-        }
-        layout
+        build_layout(&context, text, style)
+    }
+
+    /// Build a Pango layout scaled at one logical pixel per unit. GTK lays out
+    /// text before applying the surface scale factor, so the layout metrics
+    /// come from an unscaled context and only the draw is scaled.
+    pub fn pango_layout_logical(&self, text: &str, style: &TextStyle) -> Layout {
+        let surface = ImageSurface::create(Format::ARgb32, 1, 1)
+            .expect("one pixel image surface should be creatable");
+        let cr = Context::new(&surface).expect("cairo context should be creatable");
+        let context = create_context(&cr);
+        let options = pango_font_options();
+        pangocairo::functions::context_set_font_options(&context, Some(&options));
+        build_layout(&context, text, style)
+    }
+
+    /// Draw a prepared Pango layout at `(x, y)`.
+    pub fn draw_layout(&self, x: f64, y: f64, layout: &Layout) {
+        let options = pango_font_options();
+        self.cr.set_font_options(&options);
+        self.cr.move_to(x, y);
+        show_layout(self.cr, layout);
     }
 
     /// Measure a Pango layout extents in pixels.
@@ -786,6 +786,48 @@ impl<'a> Canvas<'a> {
         show_layout(self.cr, &layout);
         metrics
     }
+}
+
+/// Font options matching the pinned fontconfig fixture for GTK layouts.
+fn pango_font_options() -> cairo::FontOptions {
+    let mut options = cairo::FontOptions::new().expect("font options should be creatable");
+    options.set_antialias(cairo::Antialias::Gray);
+    options.set_hint_style(cairo::HintStyle::Slight);
+    options.set_hint_metrics(cairo::HintMetrics::Off);
+    options
+}
+
+/// Build a layout with `style`'s family, weight, colour and pixel size.
+fn build_layout(context: &pango::Context, text: &str, style: &TextStyle) -> Layout {
+    context.set_round_glyph_positions(false);
+    let mut description = FontDescription::new();
+    description.set_family(&style.family);
+    match style.weight {
+        TextStyleWeight::Normal => description.set_weight(Weight::Normal),
+        TextStyleWeight::SemiBold => description.set_weight(Weight::Semibold),
+        TextStyleWeight::Bold => description.set_weight(Weight::Bold),
+    }
+    let pango_size = (style.size_px * f64::from(pango::SCALE)).round() as i32;
+    description.set_absolute_size(f64::from(pango_size));
+    let layout = Layout::new(context);
+    layout.set_font_description(Some(&description));
+    layout.set_text(text);
+    let attrs = AttrList::new();
+    let red = (style.colour.r.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let green = (style.colour.g.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let blue = (style.colour.b.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let alpha = (style.colour.a.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    attrs.insert(AttrColor::new_foreground(red, green, blue));
+    attrs.insert(pango::AttrInt::new_foreground_alpha(alpha));
+    layout.set_attributes(Some(&attrs));
+    if style.ellipsize {
+        layout.set_ellipsize(EllipsizeMode::End);
+    }
+    if let Some(width) = style.wrap_width {
+        layout.set_width((width * f64::from(pango::SCALE)).round() as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+    }
+    layout
 }
 
 #[cfg(test)]

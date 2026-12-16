@@ -38,6 +38,18 @@ impl DockState {
             clock: ClockState::resting(DialTime::fixed(12, 0, 0)),
         }
     }
+
+    /// The manifest dock pill default: volume, brightness and workspaces.
+    pub fn sample_brightness() -> Self {
+        Self {
+            applets: vec![
+                DockApplet::Volume { percent: 72.0 },
+                DockApplet::Brightness { percent: 60.0 },
+                DockApplet::Workspaces { current: 3 },
+            ],
+            clock: ClockState::resting(DialTime::fixed(12, 0, 0)),
+        }
+    }
 }
 
 /// Surface rectangle of one applet disc in dock-local coordinates.

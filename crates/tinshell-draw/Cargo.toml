@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 cairo-rs.workspace = true
-pango.workspace = true
+pango = { workspace = true, features = ["v1_44"] }
 pangocairo.workspace = true
 tinshell-theme = { path = "../tinshell-theme" }
 
