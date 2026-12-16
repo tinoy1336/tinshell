@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Launch the Rust mode switch CLI.
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+root="$(cd -- "$script_dir/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$script_dir/lib/common.sh"
+# shellcheck source=lib/tinshell-bin.sh
+. "$script_dir/lib/tinshell-bin.sh"
+
+export TINSHELL_HOME="${TINSHELL_HOME:-$root}"
+tin_exec_bin "$root" tinshell-mode "$@"
