@@ -50,6 +50,13 @@ APPLETS = [
 CAPTURED = {
     "dock-pill-default": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
     "files-card-default": ("files-window", "files", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 320, 165),
+    "slice-clock-digital-stacked": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-digital-one-line": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-analogue-stacked": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-clean-stacked": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-transient-volume": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-hover": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "slice-clock-active": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
 }
 
 scenarios: list[dict] = []
@@ -223,6 +230,62 @@ add(
     values={"window": "files", "state": "header-and-actionbar"},
     content={"fixture": "files-card-default"},
 )
+for clock_id, clock_title, clock_values in [
+    (
+        "slice-clock-digital-stacked",
+        "Slice dock clock digital stacked at 12:00:00",
+        {"clock": {"mode": "digital", "digitalLayout": "stacked"}},
+    ),
+    (
+        "slice-clock-digital-one-line",
+        "Slice dock clock digital one-line at 12:00:00",
+        {"clock": {"mode": "digital", "digitalLayout": "one-line"}},
+    ),
+    (
+        "slice-clock-analogue-stacked",
+        "Slice dock clock analogue at 12:00:00",
+        {"clock": {"mode": "analogue", "digitalLayout": "stacked"}},
+    ),
+    (
+        "slice-clock-clean-stacked",
+        "Slice dock clock clean at 12:00:00",
+        {"clock": {"mode": "clean", "digitalLayout": "stacked"}},
+    ),
+    (
+        "slice-clock-transient-volume",
+        "Slice dock clock transient volume readout 72",
+        {"clock": {"mode": "digital", "transient": "volume"}},
+    ),
+    (
+        "slice-clock-hover",
+        "Slice dock clock hover caret at rest",
+        {"clock": {"mode": "digital"},"hover": "overflow"},
+    ),
+    (
+        "slice-clock-active",
+        "Slice dock clock active caret quarter-turned",
+        {"clock": {"mode": "digital"},"active": "overflow"},
+    ),
+]:
+    values = {
+        "position": "bottom-middle",
+        "overflowMode": "auto",
+        "applets": ["volume", "clock", "workspaces"],
+        "volume": 72,
+        "workspace": 3,
+    }
+    values.update(clock_values)
+    add(
+        clock_id,
+        clock_title,
+        "dock-pill",
+        "dock",
+        114,
+        140,
+        tier="cairo-draw",
+        values=values,
+        content={"fixture": clock_id},
+    )
 
 # Dock pill across positions, overflow and move mode.
 for position in DOCK_POSITIONS:
@@ -560,6 +623,8 @@ for phase in [0, 1000, 2000]:
     )
 
 # Dock menus, scrim, corner handle.
+# Dock menu captures stay scaffold: the v1 menu shell mounts the live wifi
+# backend and sizes its window to 560x296, not the 380x420 slice surface.
 dock_menus = {
     "wifi": [
         "open",

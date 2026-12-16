@@ -21,11 +21,16 @@ function env(name: string): string {
 }
 
 const configPath = env("TINSHELL_HARNESS_CONFIG")
-const outPath = env("TINSHELL_HARNESS_OUT")
+const outPath = GLib.getenv("TINSHELL_HARNESS_OUT")
+const rawOutPath = GLib.getenv("TINSHELL_HARNESS_RAW_OUT")
+const metaOutPath = GLib.getenv("TINSHELL_HARNESS_META_OUT")
+if (!outPath && !rawOutPath) throw new Error("set TINSHELL_HARNESS_OUT or TINSHELL_HARNESS_RAW_OUT")
 const rendererMode = env("TINSHELL_HARNESS_RENDERER")
 if (rendererMode !== "cairo" && rendererMode !== "gl") {
   throw new Error(`unknown renderer ${rendererMode}`)
 }
+const outScale = Number(GLib.getenv("TINSHELL_HARNESS_SCALE") ?? "1")
+const decorated = GLib.getenv("TINSHELL_HARNESS_DECORATED") !== "0"
 
 const [ok, bytes] = GLib.file_get_contents(configPath)
 if (!ok) throw new Error(`cannot read config fixture ${configPath}`)
@@ -93,6 +98,7 @@ win.add_css_class("files")
 win.set_child(root)
 win.set_default_size(320, 165)
 win.set_size_request(320, 165)
+win.set_decorated(decorated)
 app.add_window(win)
 win.present()
 
@@ -105,6 +111,7 @@ function snapshot(renderer: any): void {
   const height = win.get_height()
   const paintable = new Gtk.WidgetPaintable({ widget: win })
   const snap = new Gtk.Snapshot()
+  if (outScale !== 1) snap.scale(outScale, outScale)
   paintable.snapshot(snap, width, height)
   const node = snap.to_node()
   if (!node) throw new Error("snapshot produced no render node")
@@ -114,10 +121,28 @@ function snapshot(renderer: any): void {
   if (!texture) throw new Error("renderer produced no texture")
   const texWidth = texture.get_width()
   const texHeight = texture.get_height()
-  texture.save_to_png(outPath)
+  if (rawOutPath) {
+    const downloader = Gdk.TextureDownloader.new(texture)
+    downloader.set_format(Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED)
+    const [bytes, stride] = downloader.download_bytes()
+    const rawFile = Gio.File.new_for_path(rawOutPath)
+    rawFile.replace_contents(
+      bytes.toArray(),
+      null,
+      false,
+      Gio.FileCreateFlags.REPLACE_DESTINATION,
+      null,
+    )
+    if (!metaOutPath) throw new Error("TINSHELL_HARNESS_META_OUT is required with raw output")
+    GLib.file_set_contents(
+      metaOutPath,
+      JSON.stringify({ width: texWidth, height: texHeight, stride }),
+    )
+  }
+  if (outPath) texture.save_to_png(outPath)
   renderer.unrealize()
   print(
-    `rendered ${outPath} ${texWidth}x${texHeight} logical=${width}x${height} scale=${win.get_scale_factor()} renderer=${rendererMode}`,
+    `rendered ${outPath ?? rawOutPath} ${texWidth}x${texHeight} logical=${width}x${height} scale=${win.get_scale_factor()} renderer=${rendererMode}`,
   )
 }
 

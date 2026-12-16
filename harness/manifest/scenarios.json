@@ -194,8 +194,330 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-card-default.png",
-        "sha256": "99c2272bf9a110e64dc4fd74f3adc9f32f2449b79673c8b4014b15c3e26f84ea",
-        "dimensions": "320x165",
+        "sha256": "d5118c4feba624c92fa804cd1f1fe6c1b846818e2e19bec3bd365f93420a2bb0",
+        "dimensions": "640x330",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-digital-stacked",
+      "title": "Slice dock clock digital stacked at 12:00:00",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "digital",
+            "digitalLayout": "stacked"
+          }
+        },
+        "content": {
+          "fixture": "slice-clock-digital-stacked"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-digital-stacked.png",
+        "sha256": "ca82e3f2613092fb4e0742cad0461fa743ad3687372471929c982e02f34eb4f4",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-digital-one-line",
+      "title": "Slice dock clock digital one-line at 12:00:00",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "digital",
+            "digitalLayout": "one-line"
+          }
+        },
+        "content": {
+          "fixture": "slice-clock-digital-one-line"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-digital-one-line.png",
+        "sha256": "75701acbf1e218ef035183887b685b3c0f4d5479c83f6f430242612b43f39990",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-analogue-stacked",
+      "title": "Slice dock clock analogue at 12:00:00",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "analogue",
+            "digitalLayout": "stacked"
+          }
+        },
+        "content": {
+          "fixture": "slice-clock-analogue-stacked"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-analogue-stacked.png",
+        "sha256": "60c20deef99d8bdeaef23eb8671c541eb6bd962f7ff19acc47ea8338786180d2",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-clean-stacked",
+      "title": "Slice dock clock clean at 12:00:00",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "clean",
+            "digitalLayout": "stacked"
+          }
+        },
+        "content": {
+          "fixture": "slice-clock-clean-stacked"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-clean-stacked.png",
+        "sha256": "c11e27a9562b560f06559414c16e7b1bffc6ea0d70a9baba19877e36f603a6da",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-transient-volume",
+      "title": "Slice dock clock transient volume readout 72",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "digital",
+            "transient": "volume"
+          }
+        },
+        "content": {
+          "fixture": "slice-clock-transient-volume"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-transient-volume.png",
+        "sha256": "955d3b96ed00d6c62dee5b179855a673461bf930adfff581e2ee05abc7814f37",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-hover",
+      "title": "Slice dock clock hover caret at rest",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "digital"
+          },
+          "hover": "overflow"
+        },
+        "content": {
+          "fixture": "slice-clock-hover"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-hover.png",
+        "sha256": "a0ad355f8ed511140bead35c69201e6558d30eec085f84be549cb3cee4d9f3cd",
+        "dimensions": "228x280",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "slice-clock-active",
+      "title": "Slice dock clock active caret quarter-turned",
+      "surface": "dock-pill",
+      "app": "dock",
+      "tier": "cairo-draw",
+      "capture": {
+        "tool": "cairo-surface",
+        "renderer": "cairo",
+        "reference": "v1-cairo"
+      },
+      "geometry": {
+        "width": 114,
+        "height": 140,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "volume",
+            "clock",
+            "workspaces"
+          ],
+          "volume": 72,
+          "workspace": 3,
+          "clock": {
+            "mode": "digital"
+          },
+          "active": "overflow"
+        },
+        "content": {
+          "fixture": "slice-clock-active"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/slice-clock-active.png",
+        "sha256": "1ba8e4510a2869fe8a09152b0ae0d894b461a125cc9ed03983787f3ea5239d1d",
+        "dimensions": "228x280",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
