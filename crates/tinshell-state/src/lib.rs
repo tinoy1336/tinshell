@@ -223,8 +223,8 @@ mod tests {
     fn store_loads_through_resolved_app_state_path() {
         let paths = Paths::resolve(
             &tinshell_paths::MapEnv::new()
-                .with("HOME", "/home/tester")
-                .with("XDG_CONFIG_HOME", "/home/tester/.config")
+                .with("HOME", "/tmp/tester")
+                .with("XDG_CONFIG_HOME", "/tmp/tester/.config")
                 .with("XDG_STATE_HOME", "/tmp/state-test")
                 .with("XDG_DATA_HOME", "/tmp/data-test")
                 .with("XDG_CACHE_HOME", "/tmp/cache-test")
