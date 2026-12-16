@@ -1,6 +1,6 @@
 //! Deterministic Cairo/Pango drawing for the chooser dialog.
 
-use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::UiStyle;
 use tinshell_ui::text::{TextAlign, style_text};
@@ -353,11 +353,16 @@ fn draw_text(
     let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
     // Gtk drops the top antialias row at integer label positions.
     if y.fract() == 0.0 {
+        let slack = if (rect.height - 30.0).abs() < 0.01 {
+            0.25
+        } else {
+            0.05
+        };
         canvas.draw_layout_clipped(
             x,
             y,
             -1000.0,
-            y + metrics.ink_y + 0.05,
+            y + metrics.ink_y + slack,
             4000.0,
             4000.0,
             &layout,
@@ -741,8 +746,19 @@ fn draw_listing(
                 (layout.listing.right() - row.x).max(0.0),
                 row.height,
             );
+            canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.selection);
+            canvas.fill_gsk_inset_shadow(
+                row,
+                CornerRadii::uniform(8.0),
+                &GskShadow {
+                    offset_x: 3.0,
+                    offset_y: 0.0,
+                    spread: 0.0,
+                    blur_radius: 0.0,
+                    colour: palette.accent,
+                },
+            );
             canvas.fill_rect(cells, palette.selection);
-            canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), palette.selection);
             canvas.fill_rect(Rect::new(row.x, row.y, 3.0, row.height), palette.accent);
             canvas.fill_rect(
                 Rect::new(layout.columns.size_column.x + 3.0, row.y, 3.0, row.height),
@@ -829,7 +845,7 @@ fn draw_listing(
                 x,
                 y,
                 -1000.0,
-                y + metrics.ink_y + 0.05,
+                y + metrics.ink_y + 0.25,
                 4000.0,
                 4000.0,
                 &layout_obj,
@@ -900,13 +916,7 @@ fn draw_action_bar(
         );
     }
     if let Some(rect) = layout.name_entry {
-        let border = Rect::new(
-            rect.x + 0.5,
-            rect.y + 0.5,
-            rect.width - 1.0,
-            rect.height - 1.0,
-        );
-        canvas.stroke_rounded_rect(border, CornerRadii::uniform(7.5), palette.dim, 1.0);
+        canvas.fill_gsk_border(rect, CornerRadii::uniform(8.0), 1.0, palette.dim);
         let inner = Rect::new(rect.x + 9.0, rect.y + 4.0, rect.width - 18.0, 31.0);
         let text = window.name_input.text();
         if !text.is_empty() {

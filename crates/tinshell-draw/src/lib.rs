@@ -586,6 +586,63 @@ impl<'a> Canvas<'a> {
         let _ = cr.restore();
     }
 
+    /// Fill the 1px (or uniform-width) border band between a rounded outline
+    /// and the same outline shrunk by `width`, matching Gsk's border node.
+    pub fn fill_gsk_border(
+        &self,
+        outline: Rect,
+        radii: CornerRadii,
+        width: f64,
+        colour: impl Into<Paint>,
+    ) {
+        let paint = colour.into();
+        let inside = shrink_rounded_rect(outline, radii, width, width, width, width);
+        let cr = self.cr;
+        let _ = cr.save();
+        cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        cr.new_path();
+        self.gsk_rounded_rect_path(outline, radii);
+        self.gsk_rounded_rect_path(inside.0, inside.1);
+        paint.apply(cr);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+
+    /// Fill a zero-blur inset shadow band, matching Gsk's Cairo inset-shadow
+    /// path: the outline clipped to its rounded shape with the offset box cut
+    /// out even-odd.
+    pub fn fill_gsk_inset_shadow(&self, outline: Rect, radii: CornerRadii, shadow: &GskShadow) {
+        if shadow.colour.a <= 0.0 {
+            return;
+        }
+        let cr = self.cr;
+        let box_rect = Rect::new(
+            outline.x + shadow.offset_x,
+            outline.y + shadow.offset_y,
+            outline.width,
+            outline.height,
+        );
+        let (box_rect, box_radii) = shrink_rounded_rect(
+            box_rect,
+            radii,
+            shadow.spread,
+            shadow.spread,
+            shadow.spread,
+            shadow.spread,
+        );
+        let _ = cr.save();
+        cr.new_path();
+        self.gsk_rounded_rect_path(outline, radii);
+        cr.clip();
+        cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        cr.new_path();
+        self.gsk_rounded_rect_path(box_rect, box_radii);
+        cr.rectangle(outline.x, outline.y, outline.width, outline.height);
+        shadow.colour.apply(cr);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+
     /// Draw an outset shadow behind a rounded rectangle, matching Gtk's
     /// Cairo renderer nine-part shadow with corner and side masks.
     pub fn fill_gsk_outset_shadow(&self, outline: Rect, radii: CornerRadii, shadow: &GskShadow) {
@@ -1220,6 +1277,39 @@ struct IRect {
     y: i32,
     width: i32,
     height: i32,
+}
+
+fn shrink_rounded_rect(
+    rect: Rect,
+    radii: CornerRadii,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+) -> (Rect, CornerRadii) {
+    let shrink = |radius: f64, horizontal: f64, vertical: f64| {
+        if radius <= 0.0 {
+            return 0.0;
+        }
+        let w = radius - horizontal;
+        let h = radius - vertical;
+        if w <= 0.0 || h <= 0.0 { 0.0 } else { w.min(h) }
+    };
+    let out = Rect::new(
+        rect.x + left,
+        rect.y + top,
+        rect.width - left - right,
+        rect.height - top - bottom,
+    );
+    let max = out.width.min(out.height) / 2.0;
+    let clamp = |v: f64| v.clamp(0.0, max);
+    let r = CornerRadii {
+        top_left: clamp(shrink(radii.top_left, left, top)),
+        top_right: clamp(shrink(radii.top_right, right, top)),
+        bottom_right: clamp(shrink(radii.bottom_right, right, bottom)),
+        bottom_left: clamp(shrink(radii.bottom_left, left, bottom)),
+    };
+    (out, r)
 }
 
 fn subtract_rect(region: &[IRect], cut: IRect) -> Vec<IRect> {
