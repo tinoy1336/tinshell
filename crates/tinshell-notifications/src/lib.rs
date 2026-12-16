@@ -1,13 +1,28 @@
-//! Notifications app: daemon state, centre visibility, popup rules and
-//! commands.
+//! Notifications app: daemon interface, popup overlay, control centre, card
+//! layout, persistence and command routes.
+
+#[macro_use]
+mod paint;
 
 pub mod app;
+pub mod card;
+pub mod centre;
 pub mod commands;
 pub mod config;
+pub mod daemon;
+pub mod dbus;
+pub mod identity;
 pub mod notifd;
+pub mod persistence;
+pub mod popups;
 pub mod state;
+pub mod style;
 
-pub use app::NotificationsApp;
+pub use app::{NotificationsApp, NotifyAction, NotifyWithAction, SimpleNotification};
 pub use config::{defaults, open, schema};
-pub use notifd::{NotificationEntry, NotificationStore};
+pub use notifd::{
+    AcceptedNotification, ClosedReason, DaemonSignal, HintValue, InvokeOutcome, NotificationEntry,
+    NotificationInput, NotificationStore,
+};
+pub use persistence::{GsettingsPersistence, MemoryPersistence, NotificationPersistence};
 pub use state::NotificationsState;

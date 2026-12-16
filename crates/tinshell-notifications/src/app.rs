@@ -1,12 +1,49 @@
-//! Notifications app state and mount entry.
+//! Notifications app state, mount migration and daemon-facing actions.
 
+use serde_json::{Value, json};
 use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
 use tinshell_config::ConfigStore;
+use tinshell_paths::Deployment;
+use tinshell_services::{NotificationAction, Urgency};
 
+use tinshell_ui::{Key, Modifiers};
+
+use crate::card::card_action_buttons;
+use crate::centre::{CentreAction, CentreKeyAction, CentreState};
 use crate::commands;
 use crate::config;
-use crate::notifd::NotificationStore;
+use crate::daemon::BusTransport;
+use crate::dbus::{DbusError, NameOwner, SessionBus};
+use crate::notifd::{
+    AcceptedNotification, HintValue, InvokeOutcome, NotificationEntry, NotificationInput,
+    NotificationStore,
+};
+use crate::persistence::{GsettingsPersistence, MemoryPersistence, NotificationPersistence};
 use crate::state::NotificationsState;
+use crate::style::NotificationStyle;
+
+/// One in-process action registered with an internal notification.
+pub struct NotifyAction {
+    pub id: String,
+    pub label: String,
+    pub on_invoke: Box<dyn FnMut(String) + Send>,
+}
+
+/// Options for an in-process notification with actions.
+pub struct NotifyWithAction {
+    pub summary: String,
+    pub body: String,
+    pub app_name: String,
+    pub actions: Vec<NotifyAction>,
+}
+
+/// Options for a plain in-process notification.
+pub struct SimpleNotification {
+    pub summary: String,
+    pub body: String,
+    pub app_name: Option<String>,
+    pub urgency: Option<Urgency>,
+}
 
 /// One notifications app instance.
 pub struct NotificationsApp {
@@ -14,24 +51,113 @@ pub struct NotificationsApp {
     pub config: ConfigStore,
     pub state: NotificationsState,
     pub store: NotificationStore,
+    pub persistence: Box<dyn NotificationPersistence>,
     pub centre_visible: bool,
+    pub centre: CentreState,
+    daemon_bus: Option<SessionBus>,
 }
 
 impl NotificationsApp {
+    /// Mount the app with the deployment default persistence backend and
+    /// claim the deployment's notification bus name on this mount.
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
+        let persistence: Box<dyn NotificationPersistence> = match env.paths.deployment {
+            Deployment::Production => Box::new(GsettingsPersistence::default()),
+            Deployment::Development => Box::new(MemoryPersistence::default()),
+        };
+        let mut app = Self::mount_with(env, args, persistence, now_ms())?;
+        app.claim_daemon_name_at_mount();
+        Ok(app)
+    }
+
+    fn claim_daemon_name_at_mount(&mut self) {
+        let bus_name = self.daemon_bus_name().to_string();
+        let Ok(mut bus) = SessionBus::connect_session() else {
+            return;
+        };
+        if matches!(
+            bus.request_name(&bus_name),
+            Ok(NameOwner::PrimaryOwner | NameOwner::AlreadyOwner)
+        ) {
+            self.daemon_bus = Some(bus);
+        }
+    }
+
+    /// True when this mount holds the notification bus name.
+    pub fn daemon_attached(&self) -> bool {
+        self.daemon_bus.is_some()
+    }
+
+    /// Serve at most one pending D-Bus call from the mounted session bus.
+    pub fn poll_daemon(&mut self, timeout_ms: u64) -> Result<bool, DbusError> {
+        let Some(mut bus) = self.daemon_bus.take() else {
+            return Ok(false);
+        };
+        let result = (|| {
+            let Some(call) = bus.next_call(std::time::Duration::from_millis(timeout_ms))? else {
+                return Ok(false);
+            };
+            crate::daemon::handle_call(&mut bus, self, &call, now_ms())?;
+            Ok(true)
+        })();
+        self.daemon_bus = Some(bus);
+        result
+    }
+
+    /// Mount with an explicit persistence backend and clock for tests.
+    pub fn mount_with(
+        env: AppEnv,
+        args: &[String],
+        persistence: Box<dyn NotificationPersistence>,
+        now_ms: i64,
+    ) -> Result<Self, AppError> {
         if !args.is_empty() {
             return Err(AppError::Config(format!(
                 "notifications accepts no startup arguments: {}",
                 args.join(" ")
             )));
         }
+        let mut config = config::open(&env.paths);
+        let mut state = NotificationsState::open(&env.paths);
+        config::prune_removed_keys(&mut config);
+        migrate_legacy_dnd(&mut config, &mut state);
+        let style = NotificationStyle::from_config(&config);
+        let mut store = NotificationStore::new();
+        let restored = persistence.load();
+        if !restored.is_empty() {
+            store.seed(restored, now_ms, &style);
+        }
+        let centre = CentreState::new(style.grouping_enabled);
         Ok(Self {
-            config: config::open(&env.paths),
-            state: NotificationsState::open(&env.paths),
             env,
-            store: NotificationStore::new(),
+            config,
+            state,
+            store,
+            persistence,
             centre_visible: false,
+            centre,
+            daemon_bus: None,
         })
+    }
+
+    /// Open an app around a caller-built config and persistence backend.
+    pub fn from_parts(
+        env: AppEnv,
+        config: ConfigStore,
+        state: NotificationsState,
+        persistence: Box<dyn NotificationPersistence>,
+    ) -> Self {
+        let style = NotificationStyle::from_config(&config);
+        Self {
+            env,
+            config,
+            state,
+            store: NotificationStore::new(),
+            persistence,
+            centre_visible: false,
+            centre: CentreState::new(style.grouping_enabled),
+            daemon_bus: None,
+        }
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -41,13 +167,326 @@ impl NotificationsApp {
         registry
     }
 
+    pub fn style(&self) -> NotificationStyle {
+        NotificationStyle::from_config(&self.config)
+    }
+
     pub fn dnd(&self) -> bool {
         self.state.dnd_enabled()
     }
 
     pub fn set_dnd(&mut self, enabled: bool) {
+        if enabled == self.dnd() {
+            return;
+        }
         self.state.set_dnd_enabled(enabled);
     }
+
+    pub fn persist(&self) -> bool {
+        let entries = self.store.unresolved_entries();
+        self.persistence.save(&entries)
+    }
+
+    /// Accept one notification and persist unresolved entries.
+    pub fn accept_notification(
+        &mut self,
+        input: NotificationInput,
+        now_ms: i64,
+    ) -> AcceptedNotification {
+        let style = self.style();
+        let accepted = self
+            .store
+            .accept(input, now_ms, &style, self.centre_visible, self.dnd());
+        self.persist();
+        self.sync_centre(now_ms);
+        accepted
+    }
+
+    /// Close a notification from its sender.
+    pub fn close_notification(&mut self, id: u32) -> bool {
+        if self.store.close_by_client(id) {
+            self.persist();
+            self.sync_centre(now_ms());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Earliest popup expiry deadline in milliseconds.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        self.store.next_expiry_ms()
+    }
+
+    /// Expire due popup timers.
+    pub fn expire_due(&mut self, now_ms: i64) -> Vec<u32> {
+        let expired = self.store.expire_due(now_ms);
+        if !expired.is_empty() {
+            self.persist();
+            self.sync_centre(now_ms);
+        }
+        expired
+    }
+
+    pub fn dismiss(&mut self, id: u32) -> bool {
+        let changed = self.store.dismiss(id);
+        if changed {
+            self.persist();
+            self.sync_centre(now_ms());
+        }
+        changed
+    }
+
+    pub fn forget(&mut self, id: u32) -> bool {
+        let changed = self.store.forget(id);
+        if changed {
+            self.persist();
+            self.sync_centre(now_ms());
+        }
+        changed
+    }
+
+    pub fn close_all(&mut self) {
+        self.store.close_all();
+        self.persist();
+        self.sync_centre(now_ms());
+    }
+
+    pub fn invoke(&mut self, id: u32, action_id: Option<&str>) -> InvokeOutcome {
+        let hide = self.style().hide_on_action;
+        let result = self.store.invoke(id, action_id, hide);
+        if !matches!(
+            result,
+            InvokeOutcome::Missing | InvokeOutcome::UnknownAction
+        ) {
+            self.persist();
+            self.sync_centre(now_ms());
+        }
+        result
+    }
+
+    pub fn register_action_handler(
+        &mut self,
+        action_id: impl Into<String>,
+        handler: crate::notifd::ActionHandler,
+    ) {
+        self.store.register_action_handler(action_id, handler);
+    }
+
+    /// Send an in-process notification whose actions call back directly.
+    pub fn notify_with_action(
+        &mut self,
+        mut options: NotifyWithAction,
+        now_ms: i64,
+    ) -> AcceptedNotification {
+        let mut actions = Vec::new();
+        for action in &mut options.actions {
+            let callback = std::mem::replace(&mut action.on_invoke, Box::new(|_: String| {}));
+            let mut callback = callback;
+            self.store.register_action_handler(
+                action.id.clone(),
+                Box::new(move |entry| {
+                    callback(entry.body.clone());
+                }),
+            );
+            actions.push(NotificationAction {
+                id: action.id.clone(),
+                label: action.label.clone(),
+            });
+        }
+        let input = NotificationInput {
+            app_name: options.app_name,
+            summary: options.summary,
+            body: options.body,
+            actions,
+            ..NotificationInput::default()
+        };
+        self.accept_notification(input, now_ms)
+    }
+
+    /// Send a plain in-process notification.
+    pub fn notify(&mut self, options: SimpleNotification, now_ms: i64) -> AcceptedNotification {
+        let mut hints = std::collections::BTreeMap::new();
+        let urgency = options.urgency.unwrap_or(Urgency::Normal);
+        hints.insert("urgency".to_string(), HintValue::Byte(urgency.hint_byte()));
+        let input = NotificationInput {
+            app_name: options.app_name.unwrap_or_else(|| "TINSHELL".to_string()),
+            summary: options.summary,
+            body: options.body,
+            hints,
+            ..NotificationInput::default()
+        };
+        self.accept_notification(input, now_ms)
+    }
+
+    pub fn toggle_centre(&mut self) {
+        if self.centre_visible {
+            self.hide_centre();
+        } else {
+            self.show_centre();
+        }
+    }
+
+    pub fn show_centre(&mut self) {
+        self.centre_visible = true;
+        self.centre.visible = true;
+        self.sync_centre(now_ms());
+    }
+
+    pub fn hide_centre(&mut self) {
+        self.centre_visible = false;
+        self.centre.visible = false;
+    }
+
+    /// Refresh centre groups, geometry and scroll bounds from the history.
+    pub fn sync_centre(&mut self, now_ms: i64) {
+        let style = self.style();
+        self.centre.set_grouping(style.grouping_enabled);
+        let history: Vec<NotificationEntry> = self.store.history().into_iter().cloned().collect();
+        self.centre.sync(
+            &history,
+            &style,
+            now_ms,
+            self.store.inhibitors().len(),
+            self.dnd(),
+        );
+    }
+
+    pub fn centre_debug(&mut self) -> String {
+        self.sync_centre(now_ms());
+        let history: Vec<NotificationEntry> = self.store.history().into_iter().cloned().collect();
+        self.centre.debug(&history, &self.style(), self.dnd())
+    }
+
+    pub fn debug_dump(&self, id: u32) -> Option<String> {
+        let entry = self.store.live_entry(id)?;
+        let mut hints = serde_json::Map::new();
+        for key in ["image-path", "image_data", "icon_data"] {
+            if let Some(value) = entry.hint(key) {
+                let text = value.debug_text();
+                let clipped: String = text.chars().take(60).collect();
+                hints.insert(key.to_string(), Value::String(clipped));
+            }
+        }
+        if let Some(image) = &entry.image
+            && !hints.contains_key("image-path")
+        {
+            let clipped: String = image.chars().take(60).collect();
+            hints.insert("image-path".to_string(), Value::String(clipped));
+        }
+        let value = json!({
+            "id": entry.id,
+            "app_name": entry.app_name,
+            "app_icon": entry.app_icon,
+            "desktop_entry": entry.desktop_entry.clone().unwrap_or_default(),
+            "summary": entry.summary,
+            "image": entry.image,
+            "hints": hints,
+        });
+        Some(value.to_string())
+    }
+
+    /// D-Bus name owned by this deployment's notifications daemon.
+    pub fn daemon_bus_name(&self) -> &str {
+        crate::identity::daemon_bus_name(self.env.identity.service_names())
+    }
+
+    /// Apply one centre click action to app state.
+    pub fn apply_centre_action(&mut self, action: CentreAction) {
+        match action {
+            CentreAction::ToggleDnd => self.set_dnd(!self.dnd()),
+            CentreAction::ClearAll => self.close_all(),
+            CentreAction::ClearInhibitors => {
+                self.store.clear_inhibitors();
+                self.sync_centre(now_ms());
+            }
+            CentreAction::ToggleGroup(key) => {
+                self.centre.toggle_group(&key);
+                let history: Vec<NotificationEntry> =
+                    self.store.history().into_iter().cloned().collect();
+                let style = self.style();
+                self.centre.sync(
+                    &history,
+                    &style,
+                    now_ms(),
+                    self.store.inhibitors().len(),
+                    self.dnd(),
+                );
+            }
+            CentreAction::ClearGroup(key) => {
+                let ids: Vec<u32> = self
+                    .centre
+                    .groups
+                    .iter()
+                    .filter(|group| group.key == key)
+                    .flat_map(|group| group.items.iter().map(|entry| entry.id))
+                    .collect();
+                for id in ids {
+                    self.forget(id);
+                }
+            }
+            CentreAction::InvokeDefault(id) => {
+                self.invoke(id, None);
+            }
+            CentreAction::Forget(id) => {
+                self.forget(id);
+            }
+            CentreAction::Action { id, index } => {
+                let style = self.style();
+                let Some(entry) = self.store.live_entry(id).cloned() else {
+                    return;
+                };
+                let buttons = card_action_buttons(&entry, entry.live, &style);
+                let Some(button) = buttons.get(index) else {
+                    return;
+                };
+                if let Some(action_id) = button.action_id.clone() {
+                    self.invoke(id, Some(&action_id));
+                } else if button.copy_code.is_some() {
+                    self.dismiss(id);
+                }
+            }
+            CentreAction::None => {}
+        }
+    }
+
+    /// Handle one centre key press.
+    pub fn handle_centre_key(&mut self, key: Key, modifiers: Modifiers) -> CentreKeyAction {
+        let action = self.centre.apply_key(key, modifiers);
+        match &action {
+            CentreKeyAction::Hide => self.hide_centre(),
+            CentreKeyAction::InvokeDefault(id) => {
+                self.invoke(*id, None);
+            }
+            CentreKeyAction::Forget(id) => {
+                self.forget(*id);
+            }
+            CentreKeyAction::CloseAll => self.close_all(),
+            CentreKeyAction::ToggleDnd => self.set_dnd(!self.dnd()),
+            CentreKeyAction::Action { id, action_id } => {
+                self.invoke(*id, Some(action_id));
+            }
+            CentreKeyAction::None => {}
+        }
+        action
+    }
+}
+
+fn migrate_legacy_dnd(config: &mut ConfigStore, state: &mut NotificationsState) {
+    if !state.store.get("dndEnabled").is_some_and(Value::is_boolean)
+        && let Some(legacy) = config::legacy_dnd(config)
+    {
+        state.set_dnd_enabled(legacy);
+    }
+    config::prune_legacy_dnd(config);
+}
+
+/// Wall-clock milliseconds for live calls.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl ConfigApp for NotificationsApp {
@@ -57,5 +496,302 @@ impl ConfigApp for NotificationsApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifd::{ClosedReason, DaemonSignal};
+    use crate::persistence::MemoryPersistence;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use tinshell_app::AppIdentity;
+    use tinshell_paths::{MapEnv, Paths};
+    use tinshell_ui::{Key, Modifiers};
+
+    fn test_env(name: &str) -> (AppEnv, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notifications-app-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
+        let paths = Paths::resolve(&env).unwrap();
+        (
+            AppEnv {
+                identity: AppIdentity::development("notifications", "notifications"),
+                paths,
+            },
+            dir,
+        )
+    }
+
+    fn restored_entry(id: u32, summary: &str, urgency: Urgency, time: i64) -> NotificationEntry {
+        NotificationEntry {
+            id,
+            app_name: "Chat".into(),
+            app_icon: String::new(),
+            desktop_entry: None,
+            summary: summary.into(),
+            body: "body".into(),
+            urgency,
+            live: true,
+            time,
+            actions: vec![],
+            hints: Default::default(),
+            image: None,
+            resident: false,
+            transient: false,
+            expire_timeout: -1,
+            sender: None,
+            category: None,
+            sound_name: None,
+            sound_file: None,
+            suppress_sound: false,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    #[test]
+    fn mount_migrates_removed_keys_and_legacy_dnd_then_seeds_restored_entries() {
+        let (env, dir) = test_env("migrate");
+        let config_path = env.paths.config_file("notifications");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            r#"{
+  "centre": {"width": 480, "minHeight": 200, "maxHeight": 640, "height": 600},
+  "appearance": {"bodyImageWidth": 200, "bodyImageHeight": 100},
+  "popup": {"timeout": 12, "timeoutLow": 6},
+  "dnd": {"enabled": true}
+}
+"#,
+        )
+        .unwrap();
+        let restored = vec![
+            restored_entry(5, "older", Urgency::Low, 1_000),
+            restored_entry(6, "critical", Urgency::Critical, 2_000),
+        ];
+        let persistence = MemoryPersistence::new(restored);
+        let app = NotificationsApp::mount_with(env, &[], Box::new(persistence), 10_000).unwrap();
+        assert!(app.dnd());
+        assert!(app.state.store.path().exists());
+        assert!(app.state.dnd_enabled());
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(document.get("dnd").is_none());
+        assert!(document["centre"].get("height").is_none());
+        assert!(document["appearance"].get("bodyImageWidth").is_none());
+        assert!(document["appearance"].get("bodyImageHeight").is_none());
+        assert_eq!(document["popup"]["timeout"], json!(12));
+        assert_eq!(document["centre"]["minHeight"], json!(200));
+        let mut reloaded = app.config.clone();
+        assert!(reloaded.reload().is_ok());
+        assert!(app.store.popup_ids().is_empty());
+        let history: Vec<u32> = app.store.history().iter().map(|e| e.id).collect();
+        assert_eq!(history, vec![6, 5]);
+        assert_eq!(app.store.next_id(), 6);
+        assert_eq!(app.store.expiry_deadline(5), Some(16_000));
+        assert_eq!(app.store.expiry_deadline(6), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mount_without_attach_has_no_bus_and_poll_is_a_noop() {
+        let (env, dir) = test_env("no-bus");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        assert!(!app.daemon_attached());
+        assert!(!app.poll_daemon(0).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stored_dnd_wins_over_legacy_config_value() {
+        let (env, dir) = test_env("dnd-wins");
+        let config_path = env.paths.config_file("notifications");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            "{\n  \"dnd\": {\n    \"enabled\": true\n  }\n}\n",
+        )
+        .unwrap();
+        let mut state = NotificationsState::open(&env.paths);
+        assert!(state.set_dnd_enabled(false));
+        let app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        assert!(!app.dnd());
+        let document: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(document.get("dnd").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expiry_dismiss_forget_and_close_all_update_persistence() {
+        let (env, dir) = test_env("persist");
+        let persistence = MemoryPersistence::default();
+        let mut app = NotificationsApp::mount_with(env, &[], Box::new(persistence), 1_000).unwrap();
+        let first = app.accept_notification(NotificationInput::new("chat", "one", "body"), 1_000);
+        assert_eq!(app.persistence.load().len(), 1);
+        assert!(app.expire_due(15_000).is_empty());
+        assert_eq!(app.expire_due(16_000), vec![first.id]);
+        assert!(app.persistence.load().is_empty());
+        let signals = app.store.take_signals();
+        assert_eq!(
+            signals.first(),
+            Some(&DaemonSignal::NotificationClosed {
+                id: first.id,
+                reason: ClosedReason::Expired
+            })
+        );
+        let second = app.accept_notification(NotificationInput::new("chat", "two", "body"), 20_000);
+        assert_eq!(app.persistence.load().len(), 1);
+        assert!(app.dismiss(second.id));
+        assert!(app.persistence.load().is_empty());
+        assert_eq!(app.store.history().len(), 2);
+        let third =
+            app.accept_notification(NotificationInput::new("chat", "three", "body"), 30_000);
+        assert!(app.forget(third.id));
+        assert!(app.persistence.load().is_empty());
+        assert_eq!(app.store.history().len(), 2);
+        app.close_all();
+        assert!(app.store.history().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notify_with_action_registers_in_process_handlers() {
+        let (env, dir) = test_env("actions");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let annotate_seen = seen.clone();
+        let preview_seen = seen.clone();
+        let accepted = app.notify_with_action(
+            NotifyWithAction {
+                summary: "Screenshot saved".into(),
+                body: "/tmp/shot.png".into(),
+                app_name: "ScreenGrab".into(),
+                actions: vec![
+                    NotifyAction {
+                        id: "annotate".into(),
+                        label: "Annotate".into(),
+                        on_invoke: Box::new(move |body| {
+                            annotate_seen
+                                .lock()
+                                .unwrap()
+                                .push(format!("annotate:{body}"));
+                        }),
+                    },
+                    NotifyAction {
+                        id: "preview".into(),
+                        label: "Preview".into(),
+                        on_invoke: Box::new(move |body| {
+                            preview_seen.lock().unwrap().push(format!("preview:{body}"));
+                        }),
+                    },
+                ],
+            },
+            2_000,
+        );
+        assert_eq!(accepted.id, 1);
+        assert_eq!(app.store.popup_ids(), &[1]);
+        let entry = app.store.live_entry(1).unwrap();
+        assert_eq!(entry.actions.len(), 2);
+        assert_eq!(entry.actions[0].id, "annotate");
+        assert_eq!(
+            app.invoke(1, Some("preview")),
+            InvokeOutcome::HandledInProcess
+        );
+        assert_eq!(
+            &*seen.lock().unwrap(),
+            &vec!["preview:/tmp/shot.png".to_string()]
+        );
+        assert!(app.store.live_entry(1).is_none());
+        assert!(app.store.popup_ids().is_empty());
+        let plain = app.notify(
+            SimpleNotification {
+                summary: "Hello".into(),
+                body: "Body".into(),
+                app_name: None,
+                urgency: None,
+            },
+            3_000,
+        );
+        let entry = app.store.entry(plain.id).unwrap();
+        assert_eq!(entry.app_name, "TINSHELL");
+        assert_eq!(entry.urgency, Urgency::Normal);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn centre_keys_route_actions_selection_and_close() {
+        let (env, dir) = test_env("centre-keys");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let mut input = NotificationInput::new("chat", "one", "body");
+        input.actions.push(NotificationAction {
+            id: "open".into(),
+            label: "Open".into(),
+        });
+        app.accept_notification(input, 1_000);
+        app.accept_notification(NotificationInput::new("mail", "two", "body"), 2_000);
+        app.show_centre();
+        assert!(app.centre_visible);
+        app.handle_centre_key(Key::Down, Modifiers::default());
+        assert_eq!(app.centre.selected_id, Some(2));
+        app.handle_centre_key(Key::Down, Modifiers::default());
+        assert_eq!(app.centre.selected_id, Some(1));
+        app.handle_centre_key(Key::Character('1'), Modifiers::default());
+        assert!(app.store.live_entry(1).is_none());
+        app.handle_centre_key(Key::Down, Modifiers::default());
+        app.handle_centre_key(Key::Delete, Modifiers::default());
+        let history_ids: Vec<u32> = app.store.history().iter().map(|entry| entry.id).collect();
+        assert_eq!(history_ids, vec![1]);
+        app.handle_centre_key(
+            Key::Character('d'),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(app.dnd());
+        app.handle_centre_key(
+            Key::Character('c'),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(app.store.history().is_empty());
+        app.handle_centre_key(Key::Escape, Modifiers::default());
+        assert!(!app.centre_visible);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
