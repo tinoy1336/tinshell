@@ -1,0 +1,237 @@
+{
+  "order": {
+    "shell": 5,
+    "dock": 10,
+    "launcher": 20,
+    "notifications": 30,
+    "keyboard": 40,
+    "clipboard": 50,
+    "promptd": 60,
+    "session": 70,
+    "notes": 80,
+    "files": 90,
+    "media": 100,
+    "portal": 110,
+    "annotate": 120
+  },
+  "owners": [
+    {
+      "owner": "shell",
+      "bind": [
+        {
+          "keys": "SUPER + SHIFT + B",
+          "cmd": "tinshell-restart-shell",
+          "note": "Restart the live shell, or every live island through the host CLI."
+        }
+      ],
+      "start": [
+        {
+          "cmd": "systemctl --user start tinshell-shell",
+          "note": "Start the shell unit after compositor start."
+        }
+      ]
+    },
+    {
+      "owner": "dock",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "dock-.*"}, "blur": true, "ignore_alpha": 0.05},
+        {"match": {"namespace": "dock-.*"}, "no_anim": true},
+        {"match": {"namespace": "dock-pill"}, "blur": true, "ignore_alpha": 0.05}
+      ],
+      "bind": [
+        {
+          "keys": "Print",
+          "cmd": "tinshell-ensure-screengrab",
+          "note": "Run region capture in the live dock instance."
+        },
+        {
+          "keys": "SUPER + 0",
+          "dispatch": {"kind": "focus", "workspace": 10},
+          "note": "Workspace 10 follows the workspace slider step count."
+        },
+        {"keys": "SUPER + SHIFT + 0", "dispatch": {"kind": "move", "workspace": 10}},
+        {
+          "keys": "SUPER + MINUS",
+          "dispatch": {"kind": "focus", "workspace": 11},
+          "note": "Workspace 11 is the last slider step."
+        },
+        {"keys": "SUPER + SHIFT + MINUS", "dispatch": {"kind": "move", "workspace": 11}}
+      ]
+    },
+    {
+      "owner": "launcher",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "launcher"}, "blur": true, "ignore_alpha": 0.2}
+      ],
+      "bind": [
+        {
+          "keys": "SUPER + Space",
+          "cmd": "tinshell-route launcher toggle",
+          "note": "Toggle the launcher and cold-start it when no instance serves it."
+        },
+        {
+          "keys": "SUPER + period",
+          "cmd": "tinshell-route launcher emoji",
+          "note": "Open emoji mode, or close the launcher when it already shows emoji."
+        }
+      ]
+    },
+    {
+      "owner": "notifications",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "notifications-.*"}, "blur": true, "ignore_alpha": 0.2}
+      ],
+      "bind": [
+        {
+          "keys": "SUPER + TAB",
+          "cmd": "tinshell-route notifications toggle-centre",
+          "note": "Toggle the notification centre."
+        }
+      ]
+    },
+    {
+      "owner": "keyboard",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "keyboard-.*"}, "blur": true, "ignore_alpha": 0.2}
+      ]
+    },
+    {
+      "owner": "clipboard",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "clipboard-picker"}, "blur": true, "ignore_alpha": 0.2}
+      ],
+      "bind": [
+        {
+          "keys": "SUPER + SHIFT + V",
+          "cmd": "tinshell-route clipboard toggle",
+          "note": "Toggle the clipboard picker."
+        }
+      ]
+    },
+    {
+      "owner": "promptd",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {"match": {"namespace": "promptd"}, "blur": true, "ignore_alpha": 0.2}
+      ],
+      "window": [
+        {"name": "float-yad", "class_literal": "yad", "float": true}
+      ]
+    },
+    {
+      "owner": "session",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "layer": [
+        {
+          "match": {"namespace": "session-overlay"},
+          "blur": true,
+          "ignore_alpha": 0.2,
+          "no_anim": true
+        }
+      ]
+    },
+    {
+      "owner": "notes",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "window": [
+        {
+          "name": "notes-float",
+          "app_id": "io.Astal.notes",
+          "float": true,
+          "size": {"app": "notes", "fallback": [250, 250]}
+        }
+      ],
+      "bind": [
+        {
+          "keys": "SUPER + N",
+          "cmd": "tinshell-route notes fresh",
+          "note": "Open a fresh empty note."
+        },
+        {
+          "keys": "SUPER + SHIFT + N",
+          "cmd": "tinshell-route notes new",
+          "note": "Reopen the most recent closed note, or open a blank note."
+        }
+      ]
+    },
+    {
+      "owner": "files",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "window": [
+        {
+          "name": "files-float",
+          "app_id": "io.Astal.files",
+          "float": true,
+          "size": {"app": "files", "fallback": [620, 390]}
+        }
+      ]
+    },
+    {
+      "owner": "media",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "note": "The cascade positions media instances 2 through 6 by window title.",
+      "window": [
+        {
+          "name": "media-float",
+          "app_id": "io.Astal.media",
+          "float": true,
+          "size": {"app": "media", "fallback": [670, 380]}
+        },
+        {
+          "name": "media-2",
+          "title_pattern": "^media-2$",
+          "move": {"x": 400, "y": 40}
+        },
+        {
+          "name": "media-3",
+          "title_pattern": "^media-3$",
+          "move": {"x": 440, "y": 80}
+        },
+        {
+          "name": "media-4",
+          "title_pattern": "^media-4$",
+          "move": {"x": 480, "y": 120}
+        },
+        {
+          "name": "media-5",
+          "title_pattern": "^media-5$",
+          "move": {"x": 520, "y": 160}
+        },
+        {
+          "name": "media-6",
+          "title_pattern": "^media-6$",
+          "move": {"x": 560, "y": 200}
+        }
+      ]
+    },
+    {
+      "owner": "portal",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "window": [
+        {
+          "name": "portal-float",
+          "app_id": "io.Astal.portal",
+          "float": true,
+          "size": {"app": "portal", "fallback": [630, 420]}
+        }
+      ]
+    },
+    {
+      "owner": "annotate",
+      "identity": "crates/tinshell-window/src/lib.rs",
+      "window": [
+        {
+          "name": "annotate-float",
+          "app_id": "io.Astal.annotate",
+          "float": true,
+          "size": {"app": "annotate", "fallback": [630, 450]}
+        }
+      ]
+    }
+  ]
+}

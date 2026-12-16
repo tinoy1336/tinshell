@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Switch installed user files from tinshell v1 to tinshell v2, with rollback.
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+root="$(cd -- "$script_dir/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$script_dir/lib/common.sh"
+export TINSHELL_HOME="${TINSHELL_HOME:-$root}"
+
+usage() {
+  printf 'usage: switchover.sh plan|apply|rollback [--dry-run] [--user-only] [--backup-dir DIR] [--force] [--no-build]\n'
+}
+
+action="${1:-}"
+[ -n "$action" ] || { usage >&2; exit 1; }
+shift
+
+dry_run=0
+user_only=0
+backup_dir=""
+force=0
+no_build=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry_run=1; shift ;;
+    --user-only) user_only=1; shift ;;
+    --backup-dir)
+      [ "$#" -ge 2 ] || { usage >&2; exit 1; }
+      backup_dir="$2"
+      shift 2
+      ;;
+    --backup-dir=*) backup_dir="${1#*=}"; shift ;;
+    --force) force=1; shift ;;
+    --no-build) no_build=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) printf 'switchover: unknown argument: %s\n' "$1" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+home="${HOME:?HOME not set}"
+config_home="${XDG_CONFIG_HOME:-$home/.config}"
+data_home="${XDG_DATA_HOME:-$home/.local/share}"
+state_home="${XDG_STATE_HOME:-$home/.local/state}"
+state_dir="$state_home/tinshell-v2/switchover"
+
+target_paths() {
+  local bin_dir="${TINSHELL_USER_BIN_DIR:-$home/.local/bin}"
+  local unit_dir="${TINSHELL_USER_UNIT_DIR:-$config_home/systemd/user}"
+  local apps_dir="${TINSHELL_USER_APPLICATIONS_DIR:-$data_home/applications}"
+  local rules_dir="${TINSHELL_HYPR_RULES_DIR:-$config_home/hypr/rules}"
+  printf '%s\n' \
+    "$bin_dir/tinshell-route" \
+    "$bin_dir/tinshell-host" \
+    "$bin_dir/tinshell-mode" \
+    "$bin_dir/tinshell-boot" \
+    "$bin_dir/tinshell-restart-shell" \
+    "$bin_dir/tinshell-ensure-screengrab" \
+    "$bin_dir/tinshell-notify-failed" \
+    "$bin_dir/prompt" \
+    "$bin_dir/zenity" \
+    "$bin_dir/pinentry-promptd" \
+    "$bin_dir/ssh-askpass-promptd" \
+    "$bin_dir/sudo-approve-askpass" \
+    "$bin_dir/sudo-approve-password-cat" \
+    "$data_home/tinshell/route-map.conf" \
+    "$apps_dir/tinshell-notes.desktop" \
+    "$apps_dir/tinshell-files.desktop" \
+    "$apps_dir/tinshell-media.desktop" \
+    "$apps_dir/tinshell-annotate.desktop" \
+    "$data_home/xdg-desktop-portal/portals/tinshell-portal.portal" \
+    "${TINSHELL_PORTALS_CONF:-$config_home/xdg-desktop-portal/portals.conf}" \
+    "$unit_dir/tinshell-shell.service" \
+    "$unit_dir/tinshell-islands-fallback.service" \
+    "$unit_dir/tinshell-warm.service" \
+    "$unit_dir/amdgpu-watch.service" \
+    "$unit_dir/tinshell-promptd.service" \
+    "$unit_dir/tinshell-portal.service" \
+    "$unit_dir/tinshell-polkit.service" \
+    "$rules_dir/00-placeholder.lua" \
+    "$rules_dir/005-shell.lua" \
+    "$rules_dir/010-dock.lua" \
+    "$rules_dir/020-launcher.lua" \
+    "$rules_dir/030-notifications.lua" \
+    "$rules_dir/040-keyboard.lua" \
+    "$rules_dir/050-clipboard.lua" \
+    "$rules_dir/060-promptd.lua" \
+    "$rules_dir/070-session.lua" \
+    "$rules_dir/080-notes.lua" \
+    "$rules_dir/090-files.lua" \
+    "$rules_dir/100-media.lua" \
+    "$rules_dir/110-portal.lua" \
+    "$rules_dir/120-annotate.lua"
+  if [ "$user_only" -eq 0 ]; then
+    local sysroot="${TINSHELL_SYSROOT:-}"
+    printf '%s\n' \
+      "$sysroot/etc/greetd/tinshell-greeter.sh" \
+      "$sysroot/etc/greetd/tinshell-greeter.sh.stamp.json" \
+      "$sysroot/etc/greetd/tinshell-greeter/config.json" \
+      "$sysroot/etc/greetd/tinshell-greeter/dock/config.json" \
+      "$sysroot/etc/greetd/config.toml" \
+      "$sysroot/etc/greetd/greeter.lua" \
+      "$sysroot/etc/greetd/greeter-handoff.sh" \
+      "$sysroot/etc/greetd/tinshell-lock.sh" \
+      "$sysroot/etc/pam.d/greetd"
+  fi
+}
+
+run_snapshot() {
+  local mode="$1" dir="$2"
+  local -a snapshot_args=(--backup-dir "$dir")
+  shift 2
+  if [ "$mode" = create ]; then
+    local path
+    while IFS= read -r path; do
+      [ -n "$path" ] && snapshot_args+=(--path "$path")
+    done < <(target_paths)
+    python3 "$script_dir/snapshot.py" create "${snapshot_args[@]}"
+  else
+    python3 "$script_dir/snapshot.py" restore "${snapshot_args[@]}" "$@"
+  fi
+}
+
+case "$action" in
+  plan)
+    printf 'installed paths backed up before apply:\n'
+    target_paths | while IFS= read -r path; do
+      [ -n "$path" ] && printf '  %s\n' "$path"
+    done
+    printf 'apply installs user files'
+    if [ "$user_only" -eq 0 ]; then
+      printf ' and root configuration'
+    fi
+    printf '; rollback restores the snapshot.\n'
+    ;;
+  apply)
+    backup_dir="${backup_dir:-$state_dir/$(date +%Y%m%d-%H%M%S)}"
+    if [ "$dry_run" -eq 1 ]; then
+      if [ "$no_build" -eq 0 ]; then
+        printf 'dry-run: build workspace release binaries\n'
+      fi
+      printf 'dry-run: snapshot paths into %s\n' "$backup_dir"
+      printf 'dry-run: install user files\n'
+      if [ "$user_only" -eq 0 ]; then
+        printf 'dry-run: install root configuration\n'
+      fi
+      exit 0
+    fi
+    if [ "$no_build" -eq 0 ]; then
+      "$script_dir/build-all.sh" --quiet
+    fi
+    run_snapshot create "$backup_dir"
+    user_args=()
+    [ "$force" -eq 1 ] && user_args+=(--force)
+    "$script_dir/install-user.sh" "${user_args[@]}"
+    if [ "$user_only" -eq 0 ]; then
+      root_args=()
+      [ "$force" -eq 1 ] && root_args+=(--force)
+      "$script_dir/install-root.sh" "${root_args[@]}"
+    fi
+    printf 'switchover: applied; rollback with: switchover.sh rollback --backup-dir %s\n' "$backup_dir"
+    ;;
+  rollback)
+    if [ -z "$backup_dir" ]; then
+      if [ -d "$state_dir" ]; then
+        backup_dir="$(ls -1dt "$state_dir"/* 2>/dev/null | head -n1 || true)"
+      fi
+    fi
+    [ -n "$backup_dir" ] || { printf 'switchover: no backup directory found\n' >&2; exit 1; }
+    restore_args=()
+    [ "$dry_run" -eq 1 ] && restore_args+=(--dry-run)
+    run_snapshot restore "$backup_dir" "${restore_args[@]}"
+    if [ "$dry_run" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

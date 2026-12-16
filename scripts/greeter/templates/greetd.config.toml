@@ -1,0 +1,8 @@
+# greetd starts a minimal Hyprland compositor on VT 1 as the greeter user.
+
+[terminal]
+vt = 1
+
+[default_session]
+command = "start-hyprland -- -c /etc/greetd/greeter.lua >/tmp/greeter-compositor.log 2>&1"
+user = "greeter"
