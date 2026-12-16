@@ -247,6 +247,57 @@ test suite.
 - No user blockers.
 - No technical blockers.
 
+## Milestone 4: machine integration scaffold
+
+### Done
+
+- Added `scripts/` launchers for `tinshell-route`, `tinshell-host`,
+  `tinshell-mode` and `tinshell-boot` with binary lookup through
+  `TINSHELL_BIN_DIR`, `target/release` and `target/debug`.
+- Added the token-based router map, keybind and desktop handlers,
+  `notify-failed.sh`, `amdgpu-watch.sh`, and the six promptd client wrappers
+  with the shared client library.
+- Added systemd user units for shell, warm, fallback island fleet, promptd,
+  portal, polkit and amdgpu watch; applets tmpfiles entry; pacman session-log
+  redirect hook and script; boot splash dracut module, units and conf drop-ins.
+- Added four desktop entry templates and the portal `.portal` file.
+- Added the Hyprland rule and bind data in `scripts/hypr-rules.json` with the
+  deterministic fragment renderer, duplicate-key rejection, atomic writes,
+  local config size reader and stale check. Fragments use fixed three-digit
+  names starting with `005-shell.lua`.
+- Added the pinned palette document, palette and emoji gate wrappers, and the
+  boot splash prerequisite checker in a fake or real sysroot.
+- Added `scripts/lib/deploy-config.sh` seed, payload and line rules, template
+  rendering helpers and installer steps for packages, user files, root
+  settings, greeter deployment and boot splash deployment.
+- Added `setup.sh` with dry-run mode, `switchover.sh` plan, apply and rollback
+  through `scripts/snapshot.py`, and `scripts/dev-env.sh` isolated development
+  environment helper.
+- Added `scripts/build-all.sh`, `scripts/build_stamp.py`,
+  `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py`
+  and `scripts/tests/run.sh` with shell and Python tests.
+- Updated `AGENTS.md` and `parity.md` with the milestone 4 binary and CLI
+  contracts, script and unit map, deployment rules and work-package split.
+- Verified all scripts with `bash scripts/check-scripts.sh` and all script and
+  Python tests with `bash scripts/tests/run.sh`.
+
+### In flight
+
+- Rust binaries for the documented host, mode, router, boot, rules, palette and
+  emoji contracts are not yet implemented in the workspace crates.
+- The C boot splash program and `tinshell-boot-refresh` still need to move into
+  `scripts/boot-splash/`; the deploy script validates their source files.
+- The launcher bangs in `crates/tinshell-launcher` still name old tree script
+  paths and need updating to the new scripts or installed commands.
+- Live compositor verification and a real install path are not exercised by the
+  scaffold tests; they stay deferred until the binaries exist.
+
+### Blocked
+
+- No user blockers.
+- No technical blockers for the scaffold. The remaining work depends on the
+  compiled binaries and the boot splash source carry-over.
+
 ## Milestone plan
 
 1. Foundations: workspace layout, config store, new CLI and IPC, theme, drawing
@@ -267,7 +318,8 @@ test suite.
 
 ## Next milestone
 
-Start full milestone 3 implementation for notes, files, annotate, media and
-greeter on the scaffolds, with feature tests and pixel comparisons against the
-GTK Cairo renderer capture baseline. Capture the remaining reference scenarios
-listed in `harness/README.md` as those areas enter the pixel matrix.
+Implement the required milestone 4 binaries and finish the carry-over items:
+port `tinshell-host`, `tinshell-mode`, `tinshell-route` and `tinshell-boot` over
+`tinshell-ipc`, add `tinshell-rules`, `tinshell-palette` and `tinshell-emoji`,
+port the C boot splash sources into `scripts/boot-splash/`, and update launcher
+bang call sites. Then run a full dry-run and a staging-root install check.

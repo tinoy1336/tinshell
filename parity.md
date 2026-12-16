@@ -951,7 +951,7 @@ unparseable state file loads as an empty state.
 | Emoji data table | Emoji entries, names and keywords generated from the pinned Unicode `emoji-test.txt` and CLDR inputs, with the digest and drift gates kept. | not-started |
 | Theme stylesheet carrier | Theme stylesheet carrier rendered from the pinned palette repository and revision, keeping exact colour and geometry token values, the record and the digest and drift gates. | not-started |
 | Token module carrier | Token module carrier rendered from the same pinned palette and revision, keeping exact token values, the record and the digest and drift gates. | not-started |
-| Hyprland rule fragments | Ordered fragments `00-placeholder.lua`, `05-shell.lua`, `10-dock.lua`, `20-launcher.lua`, `30-notifications.lua`, `40-keyboard.lua`, `50-clipboard.lua`, `60-promptd.lua`, `70-session.lua`, `80-notes.lua`, `90-files.lua`, `100-media.lua`, `110-portal.lua`, `120-annotate.lua` generated from identity and rule data. | not-started |
+| Hyprland rule fragments | Ordered fragments `00-placeholder.lua`, `005-shell.lua`, `010-dock.lua`, `020-launcher.lua`, `030-notifications.lua`, `040-keyboard.lua`, `050-clipboard.lua`, `060-promptd.lua`, `070-session.lua`, `080-notes.lua`, `090-files.lua`, `100-media.lua`, `110-portal.lua`, `120-annotate.lua` generated from identity and rule data. | not-started |
 | Installed desktop entries | Four rendered `.desktop` files under `~/.local/share/applications` and mime associations. | not-started |
 | Installed systemd units | Seven rendered user units under `~/.config/systemd/user` plus manifest dev units; only shell and warm enabled. | not-started |
 | Applets tmpfiles entry | `/etc/tmpfiles.d/tinshell-applets.conf` created and applied, `/run/tinshell` owned by session user with group `tinshell-greeter`. | not-started |
@@ -1194,3 +1194,22 @@ output, a zero-diff pixel result.
 - Greeter dock config resolution prefers the live dock config once that file is
   readable and otherwise uses the deployed dock directory under
   `paths.greeter_dir`; neither present omits the strip.
+
+## Milestone 4 work packages
+
+These rows track the machine integration scaffold. Tests cover the script and
+unit files in isolated temporary directories and dry-run mode. Runtime
+behaviour that needs the compiled binaries remains in progress.
+
+| Work package | Owned paths | Contract and tests | Status |
+| --- | --- | --- | --- |
+| CLI launchers and handlers | `scripts/tinshell-*`, `scripts/ensure-*.sh`, `scripts/notify-failed.sh`, `scripts/restart-shell.sh`, `scripts/route-map.conf` | Token-based launcher dispatch, environment defaults and handler argument mapping. Tests: `scripts/tests/test_scripts.sh` launcher and handler checks. Required binaries are listed in `AGENTS.md`. | in-progress |
+| Promptd client wrappers | `scripts/clients/**` | Installed names keep their contracts; requests use separate tokens and base64 payloads; cancel and fallback paths stay unchanged. Tests: `scripts/tests/test_scripts.sh` prompt, zenity and pinentry checks. | in-progress |
+| Systemd, tmpfiles and pacman files | `systemd/**` | Shell, warm, fallback fleet, dev promptd, portal, polkit and amdgpu units; applets tmpfiles; session-log hook. Tests: rendered into an isolated HOME by `scripts/install-user.sh` in `test_scripts.sh`; shellcheck and `bash -n` through `scripts/check-scripts.sh`. | in-progress |
+| Desktop entries and portal files | `desktop/**` | Four templates with tree and home tokens, mime types unchanged, portal file installed and `portals.conf` merged idempotently. Tests: `test_scripts.sh` user install checks. | in-progress |
+| Hyprland rules and binds | `scripts/hypr-rules.json`, `scripts/gen-hypr-rules.py`, `scripts/gen-hypr-rules.sh`, `scripts/check-hypr-rules.sh` | Fixed three-digit fragment names, duplicate normalized key rejection, placeholder, local config size reader with defaults fallback, atomic writes and stale check. Tests: `scripts/tests/test_rules.py`. | in-progress |
+| Palette and emoji gates | `scripts/palette/**`, `scripts/check-palette.sh`, `scripts/check-emoji.sh`, `scripts/lib/palette_pin_check.py` | Pin validation, exit codes 0, 1 and 2, input checks, wrapper argument forwarding. Tests: `test_scripts.sh` gate checks and `test_tools.py` pin checks. Rust generators and pinned inputs are pending. | in-progress |
+| Boot splash integration | `systemd/boot/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, source-directory contract. Tests: `test_scripts.sh` fake sysroot checks. C source carry-over is pending. | in-progress |
+| Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
+| Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. Existing tracked path hits outside these files are reported separately. | in-progress |

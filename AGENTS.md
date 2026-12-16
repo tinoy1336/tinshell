@@ -10,9 +10,11 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 discovery, milestone 1 foundations and the milestone 2 app
-scaffolds are complete. Milestone 3 adds the lazy app and greeter scaffolds on
-the shared runtime, widget toolkit and service crates.
+Milestone 0 discovery, milestone 1 foundations, the milestone 2 app scaffolds
+and the milestone 3 lazy app and greeter scaffolds are complete. Milestone 4
+adds the machine integration scripts, units, generators, gates and reversible
+install helpers. The runtime binaries required by those scripts are listed
+below and still need implementations in the workspace.
 
 ## Architecture
 
@@ -390,6 +392,149 @@ Ownership rules for parallel work:
   to the deployed dock directory; neither present omits the strip.
 - The shared preview preference remains in the `media-preview` state store. Do
   not add a second store for it.
+
+## Milestone 4 machine integration
+
+### Required binaries and CLI contracts
+
+Shell launchers in `scripts/` select a compiled binary from `TINSHELL_BIN_DIR`,
+`target/release/` or `target/debug/` and exit 127 when it is missing. The
+installed links in `~/.local/bin` point at these launchers. The binaries below
+must exist before `scripts/check-builds.sh` passes.
+
+| Binary | CLI contract |
+| --- | --- |
+| `tinshell-route` | `tinshell-route [--map PATH] [--no-start] <app> <command> [args...]`. Arguments are separate tokens; the old joined request string is gone. The map comes from `--map`, `TINSHELL_ROUTE_MAP` or `$XDG_DATA_HOME/tinshell/route-map.conf`. Routing follows `tinshell-ipc::route`: map order, live scan, then cold start of the first map instance through `tinshell-host start --set <instance>`, serialized by `Paths::route_lock_path` with a 15 s probe wait. Exit 0 for text or JSON replies, 1 for an error reply, usage or cold-start failure, and 2 for a `--no-start` miss. |
+| `tinshell-host` | `env`; `start --set <set> [--name NAME] [--foreground] [--force] [--if-absent] [-- extra argv...]`; `warm --set <set> [--name NAME]`; `stop <instance>`; `list [--names]`; `status`; `namespaces <instance>`; `restart [instance]`. `--set shell` expands to `dock,launcher,notifications,keyboard,clipboard,promptd,portal,polkit`. The default instance name is `shell` for that preset, otherwise the sorted set joined with `.`. A live host serving an app refuses a second claim with exit 2; `--if-absent` returns 0; a single-app shim retires when a larger set arrives. `stop` sends `Call::Quit` then stops and resets the user unit. `restart` restarts the live shell, or every live island, through the unit names in `tinshell-services::systemd`. |
+| `tinshell-mode` | `tinshell-mode [status|shell|island [app...]|toggle]`. Probes use `Call::ListNamespaces` and `Call::LazyStatus` over `Paths::instance_socket_path`. `shell` prints `tinshell-mode: shell up` only after the shell answers. Status lists every live host and loaded lazy app. |
+| `tinshell-boot` | `tinshell-boot boot|fleet`. `boot` warms artifacts, spawns the shell in the foreground through the host, probes the `dock` namespace for up to 45 s, waits on a healthy child and propagates its exit code. An unhealthy child is killed, the fallback fleet starts, and the command exits 0. `fleet` waits one probe window before starting missing fleet apps. |
+| `tinshell-greeter` | Installed at `/etc/greetd/tinshell-greeter.sh` with a stamp sidecar. `TINSHELL_GREETER_MODE=lock` selects lock mode; preview accepts `TINSHELL_GREETER_PREVIEW=1`, `login` or `lock`. |
+| `tinshell-rules` | Optional replacement for `scripts/gen-hypr-rules.py`: `generate [--target DIR] [--data PATH]` and `check [--target DIR] [--data PATH]`, same fragment output and exit codes as the script. |
+| `tinshell-palette` | `check|write --pin PATH`. Exit 0 current, 1 drift or pin mismatch, 2 render failure. Uses `tinshell-theme` carriers and the pinned palette inputs. |
+| `tinshell-emoji` | `--source PATH|URL [--annotations PATH|URL] [--check]`. Exit 0 current, 1 input or table drift, 2 missing input or generator. |
+
+Host environment: `tinshell-host env` prints the session block, including
+`WAYLAND_DISPLAY=wayland-1`, `DISPLAY=:0`, `XDG_CURRENT_DESKTOP=Hyprland`,
+`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=Hyprland`,
+`DESKTOP_SESSION=/usr/share/wayland-sessions/hyprland.desktop`,
+`MOZ_ENABLE_WAYLAND=1`, `_JAVA_AWT_WM_NONREPARENTING=1`, the Mesa EGL vendor
+file and the AMD Vulkan ICD file. The host also exports `TINSHELL_HOST_SET`,
+`TINSHELL_HOST_INSTANCE`, `TINSHELL_SHELL` when the set has an eager member,
+`TINSHELL_HOME` and `TINSHELL_CRASH_LOG`. `TINSHELL_CRASH_LOG` tees instance
+stderr on both foreground and transient-unit spawns. The removed AGS variables
+`TINSHELL_HOST_ENTRY`, `TINSHELL_HOST_NAME` and `TINSHELL_BUNDLE_*` have no v2
+replacement; Cargo build artifacts replace the bundle cache. `GSK_RENDERER` is
+GTK-specific and is not set by the v2 host. No bus-name wait script is needed:
+the instance socket and the duplicate-host guard replace it.
+
+### Script layout
+
+| Path | Role |
+| --- | --- |
+| `scripts/tinshell-route`, `tinshell-host`, `tinshell-mode`, `tinshell-boot` | Launchers for the required binaries above. |
+| `scripts/route-map.conf` | App to instance map with shell first and island fallback; `applets` stays unlisted. |
+| `scripts/ensure-*.sh`, `notify-failed.sh`, `restart-shell.sh` | Keybind and desktop handlers. The installed names `tinshell-ensure-screengrab`, `tinshell-restart-shell` and `tinshell-notify-failed` are used by generated rules. |
+| `scripts/clients/` | Promptd client library and the six installed wrappers `prompt`, `zenity`, `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass`, `sudo-approve-password-cat`. Requests use separate tokens `promptd <command> <base64>`. |
+| `scripts/hypr-rules.json`, `gen-hypr-rules.py`, `gen-hypr-rules.sh`, `check-hypr-rules.sh` | Hyprland rule and bind data, renderer and stale check. |
+| `scripts/lib/deploy-config.sh`, `lib/common.sh`, `lib/install.sh`, `lib/tinshell-bin.sh` | Template rendering, binary lookup, install helpers and config deployment rules. |
+| `scripts/install-user.sh`, `install-root.sh`, `install-greeter.sh`, `install-boot-splash.sh`, `install-packages.sh` | Idempotent install steps. `setup.sh` runs them in order and adds `loginctl enable-linger` for the session user. |
+| `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` snapshots then installs, `rollback` restores the manifest. |
+| `scripts/dev-env.sh` | Runs a command with `TINSHELL_DEV=1`, isolated XDG directories, distinct instance name, isolated crash and debug logs, and the tree route map. |
+| `scripts/build-all.sh`, `build_stamp.py`, `check-builds.sh`, `check-scripts.sh`, `check-paths.py` | Build, source stamp, binary and style gates. |
+| `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
+| `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
+| `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py` | Static, dry-run and unit checks. |
+
+### Installed units and files
+
+- `systemd/tinshell-shell.service` runs `scripts/tinshell-boot boot` with
+  `Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=3`,
+  `StartLimitIntervalSec=60` and `OnFailure=tinshell-islands-fallback.service`.
+- `systemd/tinshell-warm.service` is a oneshot running
+  `scripts/build-all.sh --quiet`; `systemd/tinshell-islands-fallback.service`
+  runs `scripts/tinshell-boot fleet`.
+- `systemd/tinshell-promptd.service`, `tinshell-portal.service` and
+  `tinshell-polkit.service` are development units. They start through
+  `scripts/tinshell-host start --set <app> --foreground`; the portal unit adds
+  `--if-absent`. Only the shell and warm units are enabled in production.
+- `systemd/tmpfiles.d/tinshell-applets.conf` creates `/run/tinshell` with mode
+  2750 for the session user and group `tinshell-greeter`.
+- `systemd/pacman.d/` holds the Hyprland session-log redirect script and pacman
+  hook. `systemd/boot/` holds the dracut module, splash units and conf drop-ins
+  for the retained C boot splash.
+- `desktop/` holds the four desktop entries and `tinshell-portal.portal`.
+  Entries render `__TREE__` and `__HOME__` at install time and keep their
+  original ids, names and mime types.
+- `scripts/install-boot-splash.sh` requires `tinshell-splash.c` and
+  `tinshell-boot-refresh` in `scripts/boot-splash` or the `--source` directory,
+  then installs the files and runs `tinshell-boot-refresh`. The C source and
+  refresh script are still to be ported into the repository.
+
+### Hyprland fragments
+
+`scripts/gen-hypr-rules.py` renders one fragment per owner from
+`scripts/hypr-rules.json`. Names use fixed three-digit prefixes so byte order
+matches numeric override order: `00-placeholder.lua`, `005-shell.lua`,
+`010-dock.lua`, `020-launcher.lua`, `030-notifications.lua`,
+`040-keyboard.lua`, `050-clipboard.lua`, `060-promptd.lua`, `070-session.lua`,
+`080-notes.lua`, `090-files.lua`, `100-media.lua`, `110-portal.lua` and
+`120-annotate.lua`. Bind commands resolve under `$HOME/.local/bin`, derived at
+compositor load from `$HOME`. A duplicate key after modifier normalization is a
+hard failure. Pinned map sizes read `$HOME/.config/tinshell/<app>.json` and
+fall back to the crate defaults. Writes use a temporary file in the target
+directory, fsync and rename; stale `.lua` files are removed. `--check` checks
+determinism, duplicate keys, write and read-back in a temporary directory, and
+the target directory when it exists.
+
+### Palette, emoji and boot assets
+
+`scripts/palette/pin.json` keeps the pinned renderer package, palette
+repository, revision and digest. `scripts/check-palette.sh` validates the pin,
+runs `tinshell-palette` and preserves exit codes 0, 1 and 2. `scripts/check-emoji.sh`
+validates local inputs, runs `tinshell-emoji` and preserves exit codes 0, 1 and 2.
+`scripts/check-boot-splash.sh` reports every missing external boot asset: mark,
+firmware frame, GRUB theme, colourway palette and ask-password directory, plus
+installed splash files with `--installed`.
+
+### Install, deploy and switchover rules
+
+- `scripts/lib/deploy-config.sh` keeps the seed, payload and line rules.
+  `deploy_seed_config` installs an absent file, preserves a differing file and
+  replaces it only with `TINSHELL_DEPLOY_FORCE=1`. `deploy_payload_config`
+  always replaces and reports the superseded md5. `deploy_config_line` appends
+  one line when its marker is absent, validates the merged file and reports
+  `created`, `appended`, `already-set` or `failed` in
+  `TINSHELL_DEPLOY_OUTCOME`.
+- `install-greeter.sh` verifies the compiled greeter binary and the workspace
+  stamp before touching `/etc/greetd`, and exits 3 when they do not match. It
+  seeds `tinshell-greeter/config.json`, mirrors the live dock config, replaces
+  `config.toml`, `greeter.lua`, `greeter-handoff.sh`, `tinshell-lock.sh` and
+  `/etc/pam.d/greetd`, and does not deploy old schema artifacts.
+- `setup.sh` runs package checks, `scripts/build-all.sh`, `install-user.sh`,
+  `loginctl enable-linger`, `sudo env TINSHELL_SESSION_USER=... TINSHELL_SESSION_HOME=...
+  scripts/install-root.sh`, and starts `tinshell-shell.service`. `--dry-run`
+  prints each operation and writes nothing.
+- `switchover.sh` snapshots installed user paths, and root paths when
+  `--user-only` is absent, before installing. Backups live under
+  `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>` with `manifest.json` and
+  file blobs; restore verifies every blob digest. `--dry-run` writes nothing.
+- `dev-env.sh` keeps development runs off live paths. `TINSHELL_SYSROOT`
+  prefixes machine paths in root install checks; it is for staging only.
+
+### Verification
+
+```bash
+bash scripts/check-scripts.sh
+bash scripts/tests/run.sh
+bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check
+bash scripts/check-builds.sh --dry-run
+bash scripts/build-all.sh --dry-run
+```
+
+`scripts/tests/run.sh` runs `test_scripts.sh` for deploy rules, templates,
+launchers, handlers, promptd clients, user install, greeter deploy, gates,
+dev isolation, switchover dry-run and setup dry-run, plus Python tests for the
+rule generator, path gate, build stamp, snapshot restore and palette pin.
 
 ## Writing style
 
