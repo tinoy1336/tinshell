@@ -1,11 +1,285 @@
-//! power applet backend domain.
+//! Power actions and sleep inhibit domain.
+//!
+//! The logind inhibitor fd dies with the backend process, so the user's
+//! inhibit choice lives in the `power` state store and is re-applied at
+//! startup. Toggling is optimistic: the UI sees the pending state immediately,
+//! and a failed acquisition rolls the stored intent back to false.
 
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tinshell_ipc::applets::AppletError;
+use tinshell_ipc::applets::{AppletError, AppletErrorKind};
+use tinshell_paths::{Paths, SystemEnv};
+use tinshell_state::{StateKey, StateStore};
 
-use super::{Domain, pending, unknown};
+use super::fs::run_bounded;
+use super::{Domain, unknown};
 
-pub struct PowerDomain;
+pub const STORE_APP: &str = "power";
+pub const STORE_KEY: &str = "sleepInhibit";
+pub const INHIBIT_WHO: &str = "tinshell-applets";
+pub const INHIBIT_WHY: &str = "TINSHELL applets backend: sleep inhibit";
+pub const SESSION_CMD_TIMEOUT_MS: u64 = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PowerAction {
+    Sleep,
+    Hibernate,
+    Reboot,
+    Shutdown,
+    Logout,
+    Inhibit,
+    Lock,
+}
+
+impl PowerAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "sleep" => Some(Self::Sleep),
+            "hibernate" => Some(Self::Hibernate),
+            "reboot" => Some(Self::Reboot),
+            "shutdown" => Some(Self::Shutdown),
+            "logout" => Some(Self::Logout),
+            "inhibit" => Some(Self::Inhibit),
+            "lock" => Some(Self::Lock),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InhibitLock {
+    None,
+    Pending,
+    Held(u32),
+}
+
+/// OS calls behind the power domain.
+pub trait PowerProvider: Send {
+    /// Acquire an idle inhibitor and return its handle. Dropping the handle
+    /// releases it.
+    fn acquire_inhibit(&mut self) -> Result<u32, String>;
+    fn release_inhibit(&mut self, handle: u32);
+    /// Run one session command (`loginctl lock-session` or
+    /// `loginctl terminate-user`) and report a non-zero exit as an error.
+    fn run_session_command(&mut self, action: PowerAction) -> Result<(), String>;
+    /// Start a detached systemctl action.
+    fn spawn_action(&mut self, action: PowerAction);
+}
+
+/// Default provider driving `systemd-inhibit`, `systemctl` and `loginctl`.
+#[derive(Default)]
+pub struct SystemPowerProvider {
+    inhibit_child: Option<std::process::Child>,
+}
+
+impl PowerProvider for SystemPowerProvider {
+    fn acquire_inhibit(&mut self) -> Result<u32, String> {
+        // A detached systemd-inhibit child holds the idle lock until killed.
+        let child = Command::new("systemd-inhibit")
+            .args([
+                "--what=idle",
+                &format!("--who={INHIBIT_WHO}"),
+                &format!("--why={INHIBIT_WHY}"),
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("Inhibit failed: {error}"))?;
+        let pid = child.id();
+        self.inhibit_child = Some(child);
+        Ok(pid)
+    }
+
+    fn release_inhibit(&mut self, _handle: u32) {
+        if let Some(mut child) = self.inhibit_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn run_session_command(&mut self, action: PowerAction) -> Result<(), String> {
+        let argv: Vec<String> = match action {
+            PowerAction::Logout => {
+                let user = std::env::var("USER").unwrap_or_default();
+                vec!["terminate-user".to_string(), user]
+            }
+            PowerAction::Lock => vec!["lock-session".to_string()],
+            _ => return Ok(()),
+        };
+        let mut args: Vec<&str> = Vec::new();
+        args.extend(argv.iter().map(String::as_str));
+        let joined = format!("loginctl {}", argv.join(" "));
+        match run_bounded("loginctl", &args, SESSION_CMD_TIMEOUT_MS) {
+            Ok(output) if output.success => Ok(()),
+            Ok(output) => {
+                let status = output.exit_code.unwrap_or(-1);
+                Err(format!(
+                    "{joined} exited {status}: {}",
+                    output.stderr.trim()
+                ))
+            }
+            Err(error) => Err(format!("{joined} failed: {error}")),
+        }
+    }
+
+    fn spawn_action(&mut self, action: PowerAction) {
+        let verb = match action {
+            PowerAction::Sleep => "suspend",
+            PowerAction::Hibernate => "hibernate",
+            PowerAction::Reboot => "reboot",
+            PowerAction::Shutdown => "poweroff",
+            _ => return,
+        };
+        if let Ok(mut child) = Command::new("systemctl")
+            .arg(verb)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+struct PowerState {
+    provider: Box<dyn PowerProvider>,
+    store: StateStore,
+    lock: InhibitLock,
+    generation: u64,
+}
+
+impl PowerState {
+    fn persist(&mut self, on: bool) {
+        self.store.set(STORE_KEY, Value::Bool(on));
+    }
+
+    fn begin_inhibit(&mut self, persist: bool) {
+        self.lock = InhibitLock::Pending;
+        self.generation += 1;
+        if persist {
+            self.persist(true);
+        }
+        let generation = self.generation;
+        let result = self.provider.acquire_inhibit();
+        self.complete_inhibit(generation, result);
+    }
+
+    fn complete_inhibit(&mut self, generation: u64, result: Result<u32, String>) {
+        if generation != self.generation {
+            return;
+        }
+        match result {
+            Ok(handle) => {
+                self.lock = InhibitLock::Held(handle);
+            }
+            Err(_) => {
+                if matches!(self.lock, InhibitLock::Pending) {
+                    self.lock = InhibitLock::None;
+                    self.persist(false);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        let previous = std::mem::replace(&mut self.lock, InhibitLock::None);
+        self.generation += 1;
+        if let InhibitLock::Held(handle) = previous {
+            self.provider.release_inhibit(handle);
+        }
+        self.persist(false);
+    }
+
+    fn execute(&mut self, action: PowerAction) -> Result<(), String> {
+        match action {
+            PowerAction::Inhibit => {
+                if matches!(self.lock, InhibitLock::None) {
+                    self.begin_inhibit(true);
+                } else {
+                    self.release();
+                }
+                Ok(())
+            }
+            PowerAction::Lock | PowerAction::Logout => self.provider.run_session_command(action),
+            other => {
+                self.provider.spawn_action(other);
+                Ok(())
+            }
+        }
+    }
+
+    fn restore_inhibit(&mut self) {
+        let inhibited = self.store.get(STORE_KEY).and_then(Value::as_bool) == Some(true);
+        if !inhibited || !matches!(self.lock, InhibitLock::None) {
+            return;
+        }
+        self.begin_inhibit(false);
+    }
+}
+
+fn default_store() -> StateStore {
+    let path = match Paths::resolve(&SystemEnv) {
+        Ok(paths) => paths.state_file(STORE_APP, "state.json"),
+        Err(_) => PathBuf::from("state.json"),
+    };
+    store_at(path)
+}
+
+fn store_at(path: PathBuf) -> StateStore {
+    StateStore::new(
+        path,
+        1,
+        vec![StateKey::new(STORE_KEY, |value| value.is_boolean())],
+    )
+}
+
+#[derive(Default)]
+pub struct PowerDomain {
+    inner: Option<PowerState>,
+}
+
+#[allow(non_upper_case_globals)]
+pub const PowerDomain: PowerDomain = PowerDomain { inner: None };
+
+impl PowerDomain {
+    pub fn with_provider(provider: Box<dyn PowerProvider>, store_path: PathBuf) -> Self {
+        Self {
+            inner: Some(PowerState {
+                provider,
+                store: store_at(store_path),
+                lock: InhibitLock::None,
+                generation: 0,
+            }),
+        }
+    }
+
+    fn state(&mut self) -> &mut PowerState {
+        self.inner.get_or_insert_with(|| PowerState {
+            provider: Box::new(SystemPowerProvider::default()),
+            store: default_store(),
+            lock: InhibitLock::None,
+            generation: 0,
+        })
+    }
+}
+
+fn call_failed(member: &str, message: String) -> AppletError {
+    AppletError {
+        kind: AppletErrorKind::CallFailed,
+        message: format!("power {member}: {message}"),
+    }
+}
 
 impl Domain for PowerDomain {
     fn name(&self) -> &'static str {
@@ -20,10 +294,234 @@ impl Domain for PowerDomain {
         ]
     }
 
-    fn call(&mut self, member: &str, _args: &[Value]) -> Result<Value, AppletError> {
-        if !self.members().contains(&member) {
-            return unknown("power", member);
+    fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+        match member {
+            "executePowerAction" => {
+                let Some(raw) = args.first().and_then(Value::as_str) else {
+                    return Err(AppletError {
+                        kind: AppletErrorKind::BadArg,
+                        message: "executePowerAction expects an action name".to_string(),
+                    });
+                };
+                let Some(action) = PowerAction::parse(raw) else {
+                    return Ok(Value::Null);
+                };
+                self.state()
+                    .execute(action)
+                    .map_err(|error| call_failed(member, error))?;
+                Ok(Value::Null)
+            }
+            "isInhibitActive" => {
+                let active = !matches!(self.state().lock, InhibitLock::None);
+                Ok(Value::Bool(active))
+            }
+            "restoreInhibitState" => {
+                self.state().restore_inhibit();
+                Ok(Value::Null)
+            }
+            other => unknown("power", other),
         }
-        pending(&format!("power.{member}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct FakePower {
+        acquire_result: Option<Result<u32, String>>,
+        log: Arc<Mutex<Vec<String>>>,
+        session_error: Option<String>,
+    }
+
+    impl PowerProvider for FakePower {
+        fn acquire_inhibit(&mut self) -> Result<u32, String> {
+            self.log.lock().unwrap().push("acquire".into());
+            self.acquire_result.clone().unwrap_or(Ok(42))
+        }
+        fn release_inhibit(&mut self, handle: u32) {
+            self.log.lock().unwrap().push(format!("release={handle}"));
+        }
+        fn run_session_command(&mut self, action: PowerAction) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("session={action:?}"));
+            match &self.session_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+        fn spawn_action(&mut self, action: PowerAction) {
+            self.log.lock().unwrap().push(format!("spawn={action:?}"));
+        }
+    }
+
+    fn temp_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-devon-power-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        (dir, path)
+    }
+
+    #[test]
+    fn inhibit_toggle_persists_and_releases_handle() {
+        let (dir, path) = temp_path("toggle");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut domain = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&log),
+                ..Default::default()
+            }),
+            path.clone(),
+        );
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        domain
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["sleepInhibit"], Value::Bool(true));
+        domain
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire", "release=42"]);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["sleepInhibit"], Value::Bool(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_inhibit_rolls_back_sentinel_and_intent() {
+        let (dir, path) = temp_path("fail");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut domain = PowerDomain::with_provider(
+            Box::new(FakePower {
+                acquire_result: Some(Err("Inhibit DBus call failed".into())),
+                log: Arc::clone(&log),
+                ..Default::default()
+            }),
+            path.clone(),
+        );
+        domain
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["sleepInhibit"], Value::Bool(false));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_applies_saved_intent_once() {
+        let (dir, path) = temp_path("restore");
+        std::fs::write(&path, "{\n  \"version\": 1,\n  \"sleepInhibit\": true\n}\n").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut domain = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&log),
+                ..Default::default()
+            }),
+            path,
+        );
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        domain.call("restoreInhibitState", &[]).unwrap();
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        domain.call("restoreInhibitState", &[]).unwrap();
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_actions_spawn_and_lifecycle_actions_report_failure() {
+        let (dir, path) = temp_path("actions");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut domain = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&log),
+                session_error: Some("loginctl lock-session exited 1: no session".into()),
+                ..Default::default()
+            }),
+            path,
+        );
+        for action in ["sleep", "hibernate", "reboot", "shutdown"] {
+            domain
+                .call("executePowerAction", &[serde_json::json!(action)])
+                .unwrap();
+        }
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &[
+                "spawn=Sleep",
+                "spawn=Hibernate",
+                "spawn=Reboot",
+                "spawn=Shutdown"
+            ]
+        );
+        let error = domain
+            .call("executePowerAction", &[serde_json::json!("lock")])
+            .unwrap_err();
+        assert_eq!(error.kind, AppletErrorKind::CallFailed);
+        assert_eq!(
+            error.message,
+            "power executePowerAction: loginctl lock-session exited 1: no session"
+        );
+        assert_eq!(
+            domain
+                .call("executePowerAction", &[serde_json::json!("unknown")])
+                .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            domain.call("executePowerAction", &[]).unwrap_err().kind,
+            AppletErrorKind::BadArg
+        );
+        assert_eq!(
+            domain.call("nope", &[]).unwrap_err().kind,
+            AppletErrorKind::UnknownPath
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_inhibit_completion_is_discarded() {
+        let (dir, path) = temp_path("stale");
+        let domain = PowerDomain::with_provider(Box::new(FakePower::default()), path);
+        let mut state = domain.inner.unwrap();
+        state.lock = InhibitLock::Pending;
+        state.generation = 2;
+        let before = state.generation;
+        state.complete_inhibit(before - 1, Ok(7));
+        assert_eq!(state.lock, InhibitLock::Pending);
+        state.complete_inhibit(before, Ok(7));
+        assert_eq!(state.lock, InhibitLock::Held(7));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

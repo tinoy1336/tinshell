@@ -1,14 +1,348 @@
-//! lockSession dock applet module.
+//! Lock-session dock applet module.
+//!
+//! Parked in overflow by default. Steps toggle the sleep inhibitor, toggle the
+//! notifications centre, lock the session and log out. The Sleep step glyph
+//! tracks the live inhibit state.
 
-use tinshell_draw::TextStyleWeight;
+use serde_json::Value;
+use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::domains::power::PowerAction;
 
-pub struct LockSessionApplet;
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockSessionIcons {
+    pub sleep_blocked: String,
+    pub sleep_allowed: String,
+    pub notifications: String,
+    pub lock: String,
+    pub logout: String,
+}
+
+impl Default for LockSessionIcons {
+    fn default() -> Self {
+        Self {
+            sleep_blocked: "\u{f023}".into(),
+            sleep_allowed: "\u{f09c}".into(),
+            notifications: "\u{f0f3}".into(),
+            lock: "\u{edcc}".into(),
+            logout: "\u{f08b}".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LockSessionConfig {
+    pub font_family: String,
+    pub font_icon_size: f64,
+    pub disc: Paint,
+    pub backdrop_alpha: f64,
+    pub disc_over_backdrop: bool,
+    pub text_shadow: Paint,
+    pub text_shadow_offset: f64,
+    pub icons: LockSessionIcons,
+    pub step_colours: [Paint; 4],
+}
+
+impl Default for LockSessionConfig {
+    fn default() -> Self {
+        Self {
+            font_family: "JetBrainsMono Nerd Font".into(),
+            font_icon_size: 15.0,
+            disc: Paint::new(0.04, 0.05, 0.07, 0.45),
+            backdrop_alpha: 0.35,
+            disc_over_backdrop: true,
+            text_shadow: Paint::new(0.0, 0.0, 0.0, 0.44),
+            text_shadow_offset: 1.0,
+            icons: LockSessionIcons::default(),
+            step_colours: [
+                Paint::new(0.92, 0.92, 0.92, 0.8),
+                Paint::new(0.92, 0.92, 0.92, 0.8),
+                Paint::new(0.3, 0.6, 0.95, 0.9),
+                Paint::new(0.85, 0.25, 0.25, 0.8),
+            ],
+        }
+    }
+}
+
+fn number_at(value: Option<&Value>, fallback: f64) -> f64 {
+    value.and_then(Value::as_f64).unwrap_or(fallback)
+}
+
+fn string_at(value: Option<&Value>, fallback: &str) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn parse_paint(value: Option<&Value>, fallback: Paint) -> Paint {
+    let Some(object) = value.and_then(Value::as_object) else {
+        return fallback;
+    };
+    let items = object.get("rgb").and_then(Value::as_array);
+    let channels = items.and_then(|items| {
+        if items.len() == 3 {
+            Some((items[0].as_f64()?, items[1].as_f64()?, items[2].as_f64()?))
+        } else {
+            None
+        }
+    });
+    match channels {
+        Some((red, green, blue)) => {
+            Paint::new(red, green, blue, number_at(object.get("alpha"), fallback.a))
+        }
+        None => fallback,
+    }
+}
+
+impl LockSessionConfig {
+    pub fn from_dock_config(root: &Value) -> Self {
+        let defaults = Self::default();
+        let fonts = root.get("fonts");
+        let appearance = root.get("appearance");
+        let icons = appearance.and_then(|value| value.get("icons"));
+        let step_items = appearance
+            .and_then(|value| value.get("stepColours"))
+            .and_then(|value| value.get("lockSession"))
+            .and_then(Value::as_array);
+        let mut steps = defaults.step_colours;
+        if let Some(items) = step_items {
+            for (index, item) in items.iter().take(4).enumerate() {
+                steps[index] = parse_paint(Some(item), defaults.step_colours[index]);
+            }
+        }
+        let fallback = LockSessionIcons::default();
+        Self {
+            font_family: string_at(fonts.and_then(|v| v.get("family")), &defaults.font_family),
+            font_icon_size: number_at(
+                fonts.and_then(|v| v.get("iconSize")),
+                defaults.font_icon_size,
+            ),
+            disc: parse_paint(appearance.and_then(|v| v.get("disc")), defaults.disc),
+            backdrop_alpha: number_at(
+                appearance
+                    .and_then(|v| v.get("backdrop"))
+                    .and_then(|v| v.get("alpha")),
+                defaults.backdrop_alpha,
+            ),
+            disc_over_backdrop: true,
+            text_shadow: parse_paint(
+                appearance.and_then(|v| v.get("textShadow")),
+                defaults.text_shadow,
+            ),
+            text_shadow_offset: number_at(
+                appearance
+                    .and_then(|v| v.get("textShadow"))
+                    .and_then(|v| v.get("offset")),
+                defaults.text_shadow_offset,
+            ),
+            icons: LockSessionIcons {
+                sleep_blocked: string_at(
+                    icons.and_then(|v| v.get("sleepBlocked")),
+                    &fallback.sleep_blocked,
+                ),
+                sleep_allowed: string_at(
+                    icons.and_then(|v| v.get("sleepAllowed")),
+                    &fallback.sleep_allowed,
+                ),
+                notifications: string_at(
+                    icons.and_then(|v| v.get("notifications")),
+                    &fallback.notifications,
+                ),
+                lock: string_at(icons.and_then(|v| v.get("lock")), &fallback.lock),
+                logout: string_at(icons.and_then(|v| v.get("logout")), &fallback.logout),
+            },
+            step_colours: steps,
+        }
+    }
+
+    fn effective_disc_alpha(&self) -> f64 {
+        if self.disc_over_backdrop {
+            (self.disc.a - self.backdrop_alpha).clamp(0.0, 1.0)
+        } else {
+            self.disc.a
+        }
+    }
+
+    fn disc_paint(&self) -> Paint {
+        self.disc.with_alpha(self.effective_disc_alpha())
+    }
+
+    fn shadow_paint(&self, alpha: f64) -> Paint {
+        self.text_shadow.with_alpha(alpha)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockSessionStep {
+    pub label: &'static str,
+    pub emoji: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DockGlyph {
+    pub emoji: String,
+    pub colour: Paint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockSessionStepEffect {
+    pub power_action: Option<PowerAction>,
+    pub notification_toggle: bool,
+    pub close: bool,
+    pub redraw_after_action: bool,
+}
+
+pub struct LockSessionApplet {
+    config: LockSessionConfig,
+    inhibit_active: bool,
+    hidden: bool,
+}
 
 impl LockSessionApplet {
     pub fn new() -> Self {
-        Self
+        Self::with_config(LockSessionConfig::default())
+    }
+
+    pub fn with_config(config: LockSessionConfig) -> Self {
+        Self {
+            config,
+            inhibit_active: false,
+            hidden: true,
+        }
+    }
+
+    pub fn config(&self) -> &LockSessionConfig {
+        &self.config
+    }
+
+    pub fn set_inhibit_active(&mut self, active: bool) {
+        self.inhibit_active = active;
+    }
+
+    pub fn inhibit_active(&self) -> bool {
+        self.inhibit_active
+    }
+
+    /// Parked in overflow by default, so the host hides it until revealed.
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
+    pub fn initial_step(&self) -> u8 {
+        0
+    }
+
+    pub fn step_colour(&self, index: usize) -> Paint {
+        self.config
+            .step_colours
+            .get(index)
+            .copied()
+            .unwrap_or(self.config.step_colours[0])
+    }
+
+    /// Step definitions read the live inhibit state for the Sleep glyph.
+    pub fn steps(&self) -> [LockSessionStep; 4] {
+        let icons = &self.config.icons;
+        [
+            LockSessionStep {
+                label: "Sleep",
+                emoji: if self.inhibit_active {
+                    icons.sleep_blocked.clone()
+                } else {
+                    icons.sleep_allowed.clone()
+                },
+            },
+            LockSessionStep {
+                label: "Notifs",
+                emoji: icons.notifications.clone(),
+            },
+            LockSessionStep {
+                label: "Lock",
+                emoji: icons.lock.clone(),
+            },
+            LockSessionStep {
+                label: "Logout",
+                emoji: icons.logout.clone(),
+            },
+        ]
+    }
+
+    /// Closed-state glyph identity for the dock, with its fixed colour.
+    pub fn dock_glyph(&self) -> DockGlyph {
+        DockGlyph {
+            emoji: if self.inhibit_active {
+                self.config.icons.sleep_blocked.clone()
+            } else {
+                self.config.icons.sleep_allowed.clone()
+            },
+            colour: Paint::new(0.9, 0.9, 0.9, 0.9),
+        }
+    }
+
+    pub fn on_select(&mut self, step: u8) -> LockSessionStepEffect {
+        match step {
+            0 => LockSessionStepEffect {
+                power_action: Some(PowerAction::Inhibit),
+                notification_toggle: false,
+                close: false,
+                redraw_after_action: true,
+            },
+            1 => LockSessionStepEffect {
+                power_action: None,
+                notification_toggle: true,
+                close: false,
+                redraw_after_action: false,
+            },
+            2 => LockSessionStepEffect {
+                power_action: Some(PowerAction::Lock),
+                notification_toggle: false,
+                close: true,
+                redraw_after_action: false,
+            },
+            3 => LockSessionStepEffect {
+                power_action: Some(PowerAction::Logout),
+                notification_toggle: false,
+                close: true,
+                redraw_after_action: false,
+            },
+            _ => LockSessionStepEffect {
+                power_action: None,
+                notification_toggle: false,
+                close: false,
+                redraw_after_action: false,
+            },
+        }
+    }
+
+    pub fn draw_at(&self, canvas: &Canvas, cx: f64, cy: f64, size: f64, ring_fill: f64) {
+        let ring_fill = ring_fill.clamp(0.0, 1.0);
+        canvas.fill_circle(cx, cy, size / 2.0, self.config.disc_paint());
+        let glyph = if self.inhibit_active {
+            &self.config.icons.sleep_blocked
+        } else {
+            &self.config.icons.sleep_allowed
+        };
+        let shadow = (
+            self.config
+                .shadow_paint(self.config.text_shadow.a * ring_fill),
+            self.config.text_shadow_offset,
+        );
+        let _ = canvas.draw_glyph(
+            cx,
+            cy,
+            glyph,
+            &self.config.font_family,
+            self.config.font_icon_size,
+            Paint::new(0.9, 0.9, 0.9, ring_fill),
+            TextStyleWeight::Normal,
+            Some(shadow),
+        );
     }
 }
 
@@ -24,17 +358,116 @@ impl Applet for LockSessionApplet {
     }
 
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
-        if let Some(glyph) = icon.glyph {
-            let _ = icon.canvas.draw_glyph(
-                icon.center.0,
-                icon.center.1,
-                glyph,
-                &icon.style.font_family,
-                icon.size,
-                icon.colour,
-                TextStyleWeight::Normal,
-                None,
-            );
-        }
+        self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tinshell_ui::headless::{HeadlessSurface, RenderTarget};
+
+    #[test]
+    fn default_config_matches_dock_icons_and_step_colours() {
+        let config = LockSessionConfig::default();
+        assert_eq!(config.icons.sleep_blocked, "\u{f023}");
+        assert_eq!(config.icons.sleep_allowed, "\u{f09c}");
+        assert_eq!(config.icons.notifications, "\u{f0f3}");
+        assert_eq!(config.icons.lock, "\u{edcc}");
+        assert_eq!(config.icons.logout, "\u{f08b}");
+        assert_eq!(config.step_colours[2], Paint::new(0.3, 0.6, 0.95, 0.9));
+        assert!((config.effective_disc_alpha() - 0.1).abs() < 1e-12);
+
+        let root = serde_json::json!({
+            "fonts": {"family": "Mono", "iconSize": 16},
+            "appearance": {
+                "icons": {"sleepBlocked": "B", "lock": "L"},
+                "stepColours": {"lockSession": [
+                    {"rgb": [0.1, 0.1, 0.1], "alpha": 1},
+                    {"rgb": [0.2, 0.2, 0.2], "alpha": 1},
+                    {"rgb": [0.3, 0.3, 0.3], "alpha": 1},
+                    {"rgb": [0.4, 0.4, 0.4], "alpha": 1}
+                ]}
+            }
+        });
+        let parsed = LockSessionConfig::from_dock_config(&root);
+        assert_eq!(parsed.font_family, "Mono");
+        assert_eq!(parsed.font_icon_size, 16.0);
+        assert_eq!(parsed.icons.sleep_blocked, "B");
+        assert_eq!(parsed.icons.lock, "L");
+        assert_eq!(parsed.icons.sleep_allowed, "\u{f09c}");
+        assert_eq!(parsed.step_colours[3], Paint::new(0.4, 0.4, 0.4, 1.0));
+    }
+
+    #[test]
+    fn steps_and_dock_glyph_track_inhibit_state() {
+        let mut applet = LockSessionApplet::new();
+        assert!(applet.hidden());
+        assert_eq!(applet.initial_step(), 0);
+        let steps = applet.steps();
+        assert_eq!(steps[0].label, "Sleep");
+        assert_eq!(steps[0].emoji, applet.config.icons.sleep_allowed);
+        assert_eq!(steps[1].label, "Notifs");
+        assert_eq!(steps[1].emoji, applet.config.icons.notifications);
+        assert_eq!(steps[2].label, "Lock");
+        assert_eq!(steps[2].emoji, applet.config.icons.lock);
+        assert_eq!(steps[3].label, "Logout");
+        assert_eq!(steps[3].emoji, applet.config.icons.logout);
+        assert_eq!(
+            applet.dock_glyph(),
+            DockGlyph {
+                emoji: applet.config.icons.sleep_allowed.clone(),
+                colour: Paint::new(0.9, 0.9, 0.9, 0.9)
+            }
+        );
+
+        applet.set_inhibit_active(true);
+        let active = applet.steps();
+        assert_eq!(active[0].emoji, applet.config.icons.sleep_blocked);
+        assert_eq!(applet.dock_glyph().emoji, applet.config.icons.sleep_blocked);
+        applet.set_inhibit_active(false);
+        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+    }
+
+    #[test]
+    fn step_actions_match_old_close_and_redraw_calls() {
+        let mut applet = LockSessionApplet::new();
+        let sleep = applet.on_select(0);
+        assert_eq!(sleep.power_action, Some(PowerAction::Inhibit));
+        assert!(sleep.redraw_after_action);
+        assert!(!sleep.close);
+        assert!(!sleep.notification_toggle);
+
+        let notifs = applet.on_select(1);
+        assert_eq!(notifs.power_action, None);
+        assert!(notifs.notification_toggle);
+        assert!(!notifs.close);
+
+        let lock = applet.on_select(2);
+        assert_eq!(lock.power_action, Some(PowerAction::Lock));
+        assert!(lock.close);
+        let logout = applet.on_select(3);
+        assert_eq!(logout.power_action, Some(PowerAction::Logout));
+        assert!(logout.close);
+        let unknown = applet.on_select(9);
+        assert_eq!(unknown.power_action, None);
+        assert!(!unknown.close);
+    }
+
+    #[test]
+    fn draw_is_deterministic_and_tracks_inhibit_state() {
+        let mut applet = LockSessionApplet::new();
+        let target = RenderTarget::new(34.0, 34.0, 2.0);
+        let png = |applet: &LockSessionApplet, ring_fill: f64| {
+            HeadlessSurface::render_png(target, |canvas| {
+                applet.draw_at(canvas, 17.0, 17.0, 34.0, ring_fill);
+            })
+            .unwrap()
+        };
+        let allowed = png(&applet, 1.0);
+        assert_eq!(allowed, png(&applet, 1.0));
+        assert_ne!(allowed, png(&applet, 0.0));
+        applet.set_inhibit_active(true);
+        assert_ne!(allowed, png(&applet, 1.0));
     }
 }
