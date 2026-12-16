@@ -3,13 +3,24 @@
 
 use crate::login::{LoginCardState, LoginSubmission};
 
+/// Default preview window width.
+pub const PREVIEW_WIDTH: f64 = 960.0;
+/// Default preview window height.
+pub const PREVIEW_HEIGHT: f64 = 640.0;
+/// Preview window title shown by the windowed prototype.
+pub const PREVIEW_WINDOW_TITLE: &str = "TINSHELL greeter (preview)";
+
 /// Status line a preview submission reports instead of starting a session.
 pub fn preview_submit_message(submission: &LoginSubmission) -> String {
-    let session = match &submission.session {
-        Some(session) => format!("{} ({})", session.name, session.session_type.as_str()),
-        None => "lock".to_string(),
-    };
-    format!("Preview: would start {session} as {}", submission.user)
+    match &submission.session {
+        Some(session) => format!(
+            "Preview: would start {} ({}) as {}",
+            session.name,
+            session.session_type.as_str(),
+            submission.user
+        ),
+        None => "Preview: unlock (PAM not invoked)".to_string(),
+    }
 }
 
 /// Apply the preview submission feedback to a card.
@@ -46,5 +57,16 @@ mod tests {
             card.status.as_ref().unwrap().text,
             "Preview: would start Hyprland (wayland) as alice"
         );
+        let lock = LoginSubmission {
+            user: "owner".into(),
+            password: String::new(),
+            session: None,
+        };
+        assert_eq!(
+            preview_submit_message(&lock),
+            "Preview: unlock (PAM not invoked)"
+        );
+        assert_eq!(PREVIEW_WINDOW_TITLE, "TINSHELL greeter (preview)");
+        assert_eq!((PREVIEW_WIDTH, PREVIEW_HEIGHT), (960.0, 640.0));
     }
 }

@@ -83,9 +83,12 @@ mod tests {
         assert_eq!(RunMode::resolve(false, None), RunMode::Login);
         assert_eq!(RunMode::resolve(false, Some("other")), RunMode::Login);
         assert_eq!(RunMode::resolve(true, Some("lock")), RunMode::Lock);
+        assert_eq!(preview_mode_arg("1"), Some(RunMode::PreviewLogin));
         assert_eq!(preview_mode_arg("login"), Some(RunMode::PreviewLogin));
         assert_eq!(preview_mode_arg("lock"), Some(RunMode::PreviewLock));
         assert_eq!(preview_mode_arg("other"), None);
+        assert_eq!(RunMode::resolve(false, Some(" 1 ")), RunMode::PreviewLogin);
+        assert_eq!(RunMode::resolve(false, Some("harness")), RunMode::Login);
     }
 
     #[test]
@@ -96,6 +99,12 @@ mod tests {
         assert_eq!(RunMode::from_env(&preview), RunMode::PreviewLock);
         let plain = MapEnv::new();
         assert_eq!(RunMode::from_env(&plain), RunMode::Login);
+        let harness = MapEnv::new().with("TINSHELL_GREETER_HARNESS", "1");
+        assert_eq!(RunMode::from_env(&harness), RunMode::Login);
+        let preview_one = MapEnv::new().with("TINSHELL_GREETER_PREVIEW", "1");
+        assert_eq!(RunMode::from_env(&preview_one), RunMode::PreviewLogin);
+        let preview_login = MapEnv::new().with("TINSHELL_GREETER_PREVIEW", "login");
+        assert_eq!(RunMode::from_env(&preview_login), RunMode::PreviewLogin);
         assert_eq!(RunMode::Lock.product_label(), "lock");
         assert_eq!(RunMode::PreviewLogin.product_label(), "preview");
         assert!(RunMode::Lock.is_lock());

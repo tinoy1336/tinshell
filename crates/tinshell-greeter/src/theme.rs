@@ -1,7 +1,32 @@
-//! Greeter colour layer derived from the dock config's menu and shadow tokens.
+//! Greeter colour palette derived from the dock config menu and shadow tokens.
 
 use tinshell_dock::DockConfig;
 use tinshell_draw::Paint;
+
+/// Convert a config colour pair to Cairo paint channels.
+///
+/// Config entries store 0..1 floats; a channel above 1 is treated as 0..255
+/// so older authored values resolve to the same colour.
+pub fn config_paint(rgb: [f64; 3], alpha: f64) -> Paint {
+    let channel = |value: f64| {
+        if value > 1.0 { value / 255.0 } else { value }
+    };
+    Paint::new(channel(rgb[0]), channel(rgb[1]), channel(rgb[2]), alpha)
+}
+
+/// Source-over composite of two translucent paints.
+pub fn blend(top: Paint, bottom: Paint) -> Paint {
+    let alpha = top.a + bottom.a * (1.0 - top.a);
+    if alpha <= 0.0 {
+        return Paint::new(0.0, 0.0, 0.0, 0.0);
+    }
+    Paint::new(
+        (top.r * top.a + bottom.r * bottom.a * (1.0 - top.a)) / alpha,
+        (top.g * top.a + bottom.g * bottom.a * (1.0 - top.a)) / alpha,
+        (top.b * top.a + bottom.b * bottom.a * (1.0 - top.a)) / alpha,
+        (alpha * 10000.0).round() / 10000.0,
+    )
+}
 
 /// Greeter colours resolved from the dock appearance block.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +84,11 @@ impl GreeterPalette {
     pub fn field_accent(&self) -> Paint {
         self.text
     }
+
+    /// Shadow paint for text drawn over the wallpaper.
+    pub fn shadow(&self) -> (Paint, f64) {
+        (self.shadow, self.shadow_offset)
+    }
 }
 
 #[cfg(test)]
@@ -77,5 +107,17 @@ mod tests {
         assert_eq!(from_dock.shadow_offset, 1.0);
         assert_eq!(from_dock.field_accent(), from_dock.text);
         assert_eq!(mirrored.glow_alpha, dock.appearance.menu.glow_alpha);
+    }
+
+    #[test]
+    fn blend_composites_row_active_over_glass() {
+        let glass = Paint::new(0.04, 0.05, 0.07, 0.55);
+        let active = Paint::new(1.0, 1.0, 1.0, 0.16);
+        let mixed = blend(active, glass);
+        let expected_alpha = 0.16 + 0.55 * (1.0 - 0.16);
+        assert!((mixed.a - expected_alpha).abs() < 1e-4);
+        let expected_r = (1.0 * 0.16 + 0.04 * 0.55 * 0.84) / expected_alpha;
+        assert!((mixed.r - expected_r).abs() < 1e-9);
+        assert_eq!(config_paint([255.0, 0.0, 0.0], 1.0).r, 1.0);
     }
 }

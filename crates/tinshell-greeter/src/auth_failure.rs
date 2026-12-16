@@ -1,5 +1,7 @@
 //! Map PAM and greetd failure strings to lines the login card can show.
 
+use tinshell_services::pam::{PamOutcome, PamReport};
+
 /// Classification used to keep a specific PAM notice over a generic retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailureKind {
@@ -46,6 +48,11 @@ fn in_codes(code: &str, codes: &[&str]) -> bool {
     codes.contains(&code)
 }
 
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(word))
+}
+
 fn looks_credential_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -56,6 +63,42 @@ fn looks_credential_text(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// Map a libpam report from the lock path to the card's failure wording.
+pub fn describe_pam_report(report: &PamReport, lock: bool) -> AuthFailureMessage {
+    let retry = if lock { RETRY_LOCK } else { RETRY_LOGIN };
+    let detail = single_line(&report.message);
+    match report.outcome {
+        PamOutcome::Success => AuthFailureMessage {
+            kind: AuthFailureKind::Credentials,
+            text: retry.to_string(),
+            detail: None,
+        },
+        PamOutcome::AuthFailed
+        | PamOutcome::CredInsufficient
+        | PamOutcome::UserUnknown
+        | PamOutcome::MaxTries => AuthFailureMessage {
+            kind: AuthFailureKind::Credentials,
+            text: retry.to_string(),
+            detail: None,
+        },
+        PamOutcome::NewAuthTokenRequired
+        | PamOutcome::AccountExpired
+        | PamOutcome::CredentialsExpired => AuthFailureMessage {
+            kind: AuthFailureKind::Expired,
+            text: EXPIRED.to_string(),
+            detail: None,
+        },
+        PamOutcome::AuthInfoUnavailable
+        | PamOutcome::ConversationError
+        | PamOutcome::SystemError
+        | PamOutcome::Other(_) => AuthFailureMessage {
+            kind: AuthFailureKind::Service,
+            text: SERVICE.to_string(),
+            detail: (!detail.is_empty()).then_some(detail),
+        },
+    }
 }
 
 /// Map a raw greetd or PAM string to the card's failure wording.
@@ -150,7 +193,7 @@ pub fn describe_auth_failure(raw: &str, lock: bool) -> AuthFailureMessage {
         };
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("locked") {
+    if has_word(trimmed, "locked") {
         return AuthFailureMessage {
             kind: AuthFailureKind::Locked,
             text: single_line(trimmed),
@@ -284,5 +327,41 @@ mod tests {
             describe_auth_failure("connection reset", false).kind,
             AuthFailureKind::Other
         );
+        assert_eq!(
+            describe_auth_failure("account unlocked", false).kind,
+            AuthFailureKind::Other
+        );
+    }
+
+    #[test]
+    fn pam_reports_map_outcomes_to_card_lines() {
+        let report = PamReport {
+            outcome: PamOutcome::AuthFailed,
+            code: 7,
+            message: "Authentication failure".into(),
+        };
+        let failure = describe_pam_report(&report, true);
+        assert_eq!(failure.kind, AuthFailureKind::Credentials);
+        assert_eq!(failure.text, "Wrong password. Try again.");
+        let expired = PamReport {
+            outcome: PamOutcome::NewAuthTokenRequired,
+            code: 12,
+            message: "new token required".into(),
+        };
+        let failure = describe_pam_report(&expired, true);
+        assert_eq!(failure.kind, AuthFailureKind::Expired);
+        assert_eq!(
+            failure.text,
+            "This password has expired. Change it from a text console, then log in."
+        );
+        let broken = PamReport {
+            outcome: PamOutcome::SystemError,
+            code: 4,
+            message: "System error".into(),
+        };
+        let failure = describe_pam_report(&broken, true);
+        assert_eq!(failure.kind, AuthFailureKind::Service);
+        assert_eq!(failure.text, "The login service is unavailable.");
+        assert_eq!(failure.detail.as_deref(), Some("System error"));
     }
 }

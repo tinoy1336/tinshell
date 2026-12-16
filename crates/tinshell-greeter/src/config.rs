@@ -41,6 +41,13 @@ pub struct GreeterSettings {
     pub dock_margin_bottom: f64,
 }
 
+impl Default for GreeterSettings {
+    fn default() -> Self {
+        let store = ConfigStore::new(std::path::Path::new(""), schema(), defaults());
+        Self::from_store(&store)
+    }
+}
+
 impl GreeterSettings {
     pub fn from_store(store: &ConfigStore) -> Self {
         let defaults = defaults();
@@ -262,6 +269,51 @@ mod tests {
         assert_eq!(live.path(), paths.config_file("dock"));
         let config = tinshell_dock::DockConfig::from_store(&live);
         assert_eq!(config.layout.icon_size, 20.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn existing_v1_config_and_last_user_load_in_place() {
+        let dir = scratch("existing");
+        let paths = paths_at(&dir);
+        std::fs::create_dir_all(&paths.greeter_dir).unwrap();
+        std::fs::write(
+            paths.greeter_dir.join("config.json"),
+            r#"{"defaultUser":"bob","defaultSession":"sway.desktop","appearance":{"clockVisible":false}}"#,
+        )
+        .unwrap();
+        std::fs::write(paths.greeter_last_user_path(), "alice\n").unwrap();
+        let store = open(&paths);
+        let settings = GreeterSettings::from_store(&store);
+        assert_eq!(settings.default_user, "bob");
+        assert_eq!(settings.default_session, "sway.desktop");
+        assert!(!settings.clock_visible);
+        assert_eq!(crate::state::read_last_user(&paths), "alice");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_greeter_paths_refuse_live_defaults_and_accept_overrides() {
+        let dir = scratch("dev-isolated");
+        let paths = paths_at(&dir);
+        assert_eq!(paths.deployment, tinshell_paths::Deployment::Development);
+        assert!(paths.greeter_dir.starts_with(&dir));
+        assert!(!paths.greeter_dir.starts_with("/etc/greetd"));
+        assert!(paths.applets_socket.starts_with(&dir));
+
+        let live_env = tinshell_paths::MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1");
+        let error = tinshell_paths::Paths::resolve(&live_env).unwrap_err();
+        assert!(matches!(
+            error,
+            tinshell_paths::PathError::LivePathDenied { .. }
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,7 +1,12 @@
-//! Login card state shared by the login and lock screens.
+//! Login and lock card state shared by the login, lock and preview screens.
 
-use tinshell_ui::TextInput;
+use tinshell_draw::Point;
+use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 
+use crate::config::GreeterSettings;
+use crate::render::{
+    CardLayout, ID_EYE, ID_PASSWORD, ID_SESSION_BASE, ID_SUBMIT, ID_USER, hit_map,
+};
 use crate::sessions::{SessionEntry, SessionType};
 
 /// Status line severity.
@@ -37,6 +42,26 @@ pub struct LoginSubmission {
     pub session: Option<SessionEntry>,
 }
 
+/// Keyboard focus target inside the card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardFocus {
+    #[default]
+    User,
+    Password,
+    Submit,
+}
+
+/// Result of routing one card input event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardAction {
+    None,
+    Submit,
+    Escape,
+    FocusChanged(CardFocus),
+    SessionSelected(usize),
+    PasswordVisibility(bool),
+}
+
 /// Frame-independent login card state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoginCardState {
@@ -50,6 +75,9 @@ pub struct LoginCardState {
     pub sessions: Vec<SessionEntry>,
     pub selected_session: Option<usize>,
     pub default_user: String,
+    pub last_user: String,
+    pub focus: CardFocus,
+    pub hovered: Option<WidgetId>,
 }
 
 impl LoginCardState {
@@ -67,9 +95,14 @@ impl LoginCardState {
         } else {
             default_user.trim().to_string()
         };
+        let focus = if prefill.is_empty() && !lock_mode {
+            CardFocus::User
+        } else {
+            CardFocus::Password
+        };
         Self {
             lock_mode,
-            user: TextInput::with_text(prefill),
+            user: TextInput::with_text(prefill.clone()),
             password: TextInput::with_text("").masked(true).mask_char('*'),
             status: None,
             busy: false,
@@ -78,6 +111,41 @@ impl LoginCardState {
             sessions,
             selected_session,
             default_user: default_user.to_string(),
+            last_user: last_user.to_string(),
+            focus,
+            hovered: None,
+        }
+    }
+
+    /// Build the login card state from live settings and last-user state.
+    pub fn from_settings(
+        settings: &GreeterSettings,
+        lock_mode: bool,
+        last_user: &str,
+        sessions: Vec<SessionEntry>,
+    ) -> Self {
+        let selected = if lock_mode {
+            None
+        } else {
+            crate::sessions::default_selection(&sessions, &settings.default_session)
+        };
+        let mut card = Self::new(
+            lock_mode,
+            &settings.default_user,
+            last_user,
+            sessions,
+            selected,
+        );
+        if !lock_mode && !settings.user_field_visible {
+            card.focus = CardFocus::Password;
+        }
+        card
+    }
+
+    /// Apply settings that affect focus when the user field is hidden.
+    pub fn apply_settings(&mut self, settings: &GreeterSettings) {
+        if !self.lock_mode && !settings.user_field_visible && self.focus == CardFocus::User {
+            self.focus = CardFocus::Password;
         }
     }
 
@@ -115,6 +183,7 @@ impl LoginCardState {
         };
         self.set_status_detail(text, StatusKind::Error, detail.map(str::to_string));
         self.error_state = true;
+        self.focus = CardFocus::Password;
     }
 
     /// First edit after a failure clears the red mask.
@@ -128,6 +197,164 @@ impl LoginCardState {
 
     pub fn reset_password(&mut self) {
         self.password.clear();
+        self.password_edited();
+    }
+
+    /// Clear status and password, as the Escape key does on the screen.
+    pub fn escape(&mut self) {
+        self.clear_status();
+        self.reset_password();
+    }
+
+    pub fn set_caps_lock(&mut self, caps_lock: bool) {
+        self.caps_lock = caps_lock;
+    }
+
+    pub fn password_visible(&self) -> bool {
+        !self.password.masked
+    }
+
+    pub fn set_password_visible(&mut self, visible: bool) {
+        self.password.masked = !visible;
+    }
+
+    pub fn toggle_password_visibility(&mut self) -> bool {
+        let visible = !self.password_visible();
+        self.password.masked = !visible;
+        visible
+    }
+
+    /// True when the card shows the session button row.
+    pub fn picker_visible(&self, settings: &GreeterSettings) -> bool {
+        !self.lock_mode && settings.session_picker_visible && self.sessions.len() != 1
+    }
+
+    /// Move pointer hover to the widget under a logical point.
+    pub fn pointer_move(&mut self, point: Point, layout: &CardLayout) {
+        let map = hit_map(layout, self);
+        let hit = map.hit(point);
+        self.hovered = hit.filter(|id| {
+            id.0 == ID_EYE
+                || id.0 == ID_SUBMIT
+                || (id.0 >= ID_SESSION_BASE
+                    && (id.0 - ID_SESSION_BASE) < self.sessions.len() as u64)
+        });
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.hovered = None;
+    }
+
+    /// Route one pointer click at a logical point.
+    pub fn click(&mut self, point: Point, layout: &CardLayout) -> CardAction {
+        let map = hit_map(layout, self);
+        let Some(id) = map.hit(point) else {
+            return CardAction::None;
+        };
+        match id.0 {
+            ID_USER if !self.busy => {
+                self.focus = CardFocus::User;
+                CardAction::FocusChanged(self.focus)
+            }
+            ID_USER => CardAction::None,
+            ID_PASSWORD if !self.busy => {
+                self.focus = CardFocus::Password;
+                CardAction::FocusChanged(self.focus)
+            }
+            ID_PASSWORD => CardAction::None,
+            ID_EYE => {
+                let visible = self.toggle_password_visibility();
+                if !self.busy {
+                    self.focus = CardFocus::Password;
+                }
+                CardAction::PasswordVisibility(visible)
+            }
+            ID_SUBMIT if !self.busy => {
+                self.focus = CardFocus::Submit;
+                CardAction::Submit
+            }
+            ID_SUBMIT => CardAction::None,
+            value if value >= ID_SESSION_BASE => {
+                let index = (value - ID_SESSION_BASE) as usize;
+                if index < self.sessions.len() {
+                    self.selected_session = Some(index);
+                    CardAction::SessionSelected(index)
+                } else {
+                    CardAction::None
+                }
+            }
+            _ => CardAction::None,
+        }
+    }
+
+    /// Route one key event through the focused field.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        modifiers: &Modifiers,
+        caps_lock: bool,
+        settings: &GreeterSettings,
+    ) -> CardAction {
+        if self.busy {
+            return CardAction::None;
+        }
+        if key == Key::Escape {
+            self.escape();
+            return CardAction::Escape;
+        }
+        let user_visible = !self.lock_mode && settings.user_field_visible;
+        match key {
+            Key::Tab => {
+                let shift = modifiers.shift;
+                let next = match (self.focus, user_visible) {
+                    (CardFocus::User, true) => CardFocus::Password,
+                    (CardFocus::Password, true) => CardFocus::User,
+                    (_, _) => CardFocus::Password,
+                };
+                let next = if shift {
+                    match (self.focus, user_visible) {
+                        (CardFocus::Password, true) => CardFocus::User,
+                        (_, _) => CardFocus::Password,
+                    }
+                } else {
+                    next
+                };
+                self.focus = next;
+                return CardAction::FocusChanged(next);
+            }
+            Key::Enter => {
+                return match self.focus {
+                    CardFocus::User if user_visible => {
+                        self.focus = CardFocus::Password;
+                        CardAction::FocusChanged(self.focus)
+                    }
+                    CardFocus::User => {
+                        self.focus = CardFocus::Password;
+                        CardAction::FocusChanged(self.focus)
+                    }
+                    CardFocus::Password | CardFocus::Submit => CardAction::Submit,
+                };
+            }
+            _ => {}
+        }
+        let target = self.focus;
+        match target {
+            CardFocus::User if user_visible => {
+                let changed = self.user.handle_key(&key, modifiers);
+                if changed {
+                    self.password_edited();
+                }
+                CardAction::None
+            }
+            CardFocus::Password | CardFocus::User | CardFocus::Submit => {
+                self.set_caps_lock(caps_lock);
+                let changed = self.password.handle_key(&key, modifiers);
+                if changed {
+                    self.password_edited();
+                }
+                CardAction::None
+            }
+        }
     }
 
     /// Validate and build one submission. Failures set the card status.
@@ -137,12 +364,20 @@ impl LoginCardState {
         }
         let user = self.user.text().trim().to_string();
         let user = if user.is_empty() {
-            self.default_user.trim().to_string()
+            let fallback = if !self.last_user.is_empty() {
+                &self.last_user
+            } else {
+                &self.default_user
+            };
+            fallback.trim().to_string()
         } else {
             user
         };
         if user.is_empty() {
             self.set_status("Enter a username", StatusKind::Info);
+            if !self.lock_mode {
+                self.focus = CardFocus::User;
+            }
             return None;
         }
         let session = if self.lock_mode {
@@ -169,15 +404,8 @@ impl LoginCardState {
 
     /// Preview-mode status line for a simulated submission.
     pub fn preview_submission_message(&mut self, submission: &LoginSubmission) {
-        let session = submission
-            .session
-            .as_ref()
-            .map(|session| format!("{} ({})", session.name, session.session_type.as_str()))
-            .unwrap_or_else(|| "lock".to_string());
-        self.set_status(
-            format!("Preview: would start {session} as {}", submission.user),
-            StatusKind::Info,
-        );
+        let message = crate::preview::preview_submit_message(submission);
+        self.set_status(message, StatusKind::Info);
         self.busy = false;
     }
 }
@@ -196,12 +424,35 @@ pub fn sample_sessions() -> Vec<SessionEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{CardScene, layout_for_screen, widget_centre};
+    use crate::theme::GreeterPalette;
+
+    fn settings() -> GreeterSettings {
+        GreeterSettings::default()
+    }
+
+    fn layout_for(state: &LoginCardState, settings: &GreeterSettings) -> CardLayout {
+        let palette = GreeterPalette::mirrored_defaults();
+        let scene = CardScene {
+            state,
+            settings,
+            palette: &palette,
+            clock_time: "12:00".into(),
+            clock_date: "Sat, Aug 8".into(),
+            focus: state.focus,
+            hovered: state.hovered,
+            password_visible: state.password_visible(),
+            unlocking: 0.0,
+        };
+        layout_for_screen(&scene, 1440.0, 900.0)
+    }
 
     #[test]
     fn submission_validates_user_session_and_busy_state() {
         let sessions = sample_sessions();
         let mut card = LoginCardState::new(false, "", "", sessions, Some(0));
         card.user.clear();
+        card.last_user.clear();
         card.set_busy(false);
         assert_eq!(card.submit(), None);
         assert_eq!(
@@ -238,5 +489,131 @@ mod tests {
         card.password_edited();
         assert!(!card.error_state);
         assert_eq!(card.password.visible_text(), "");
+    }
+
+    #[test]
+    fn pointer_clicks_focus_fields_toggle_eye_and_pick_session() {
+        let settings = settings();
+        let sessions = vec![
+            sample_sessions().remove(0),
+            SessionEntry::new(
+                "sway.desktop",
+                "Sway",
+                vec!["sway".into()],
+                "sway",
+                SessionType::Wayland,
+            ),
+        ];
+        let mut card = LoginCardState::new(false, "", "", sessions, Some(0));
+        card.user.set_text("");
+        card.password.set_text("secret");
+        let layout = layout_for(&card, &settings);
+        let user_point = widget_centre(&layout, WidgetId(ID_USER)).unwrap();
+        assert_eq!(
+            card.click(user_point, &layout),
+            CardAction::FocusChanged(CardFocus::User)
+        );
+        let eye_point = widget_centre(&layout, WidgetId(ID_EYE)).unwrap();
+        assert_eq!(
+            card.click(eye_point, &layout),
+            CardAction::PasswordVisibility(true)
+        );
+        assert!(card.password_visible());
+        assert_eq!(card.password.visible_text(), "secret");
+        assert_eq!(
+            card.click(eye_point, &layout),
+            CardAction::PasswordVisibility(false)
+        );
+        let second = widget_centre(&layout, WidgetId(ID_SESSION_BASE + 1)).unwrap();
+        assert_eq!(card.click(second, &layout), CardAction::SessionSelected(1));
+        assert_eq!(card.selected_session, Some(1));
+        let submit = widget_centre(&layout, WidgetId(ID_SUBMIT)).unwrap();
+        assert_eq!(card.click(submit, &layout), CardAction::Submit);
+        card.pointer_move(eye_point, &layout);
+        assert_eq!(card.hovered, Some(WidgetId(ID_EYE)));
+        card.pointer_leave();
+        assert!(card.hovered.is_none());
+    }
+
+    #[test]
+    fn keyboard_edits_fields_tracks_caps_lock_and_submits_on_enter() {
+        let settings = settings();
+        let mut card = LoginCardState::new(false, "", "", sample_sessions(), Some(0));
+        card.user.set_text("");
+        let mods = Modifiers::default();
+        for ch in "alice".chars() {
+            assert_eq!(
+                card.handle_key(Key::Character(ch), &mods, false, &settings),
+                CardAction::None
+            );
+        }
+        assert_eq!(card.user.text(), "alice");
+        assert_eq!(
+            card.handle_key(Key::Enter, &mods, false, &settings),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        assert_eq!(card.focus, CardFocus::Password);
+        card.handle_key(Key::Character('a'), &mods, true, &settings);
+        assert!(card.caps_lock);
+        assert_eq!(card.password.visible_text(), "*");
+        assert_eq!(
+            card.handle_key(Key::Backspace, &mods, false, &settings),
+            CardAction::None
+        );
+        assert!(!card.caps_lock);
+        assert_eq!(card.password.visible_text(), "");
+        card.password.set_text("secret");
+        card.auth_failed("Wrong username or password. Try again.", None);
+        assert!(card.error_state);
+        card.handle_key(Key::Character('x'), &mods, false, &settings);
+        assert!(!card.error_state);
+        assert_eq!(
+            card.handle_key(Key::Enter, &mods, false, &settings),
+            CardAction::Submit
+        );
+        assert_eq!(
+            card.handle_key(Key::Escape, &mods, false, &settings),
+            CardAction::Escape
+        );
+        assert_eq!(card.password.text(), "");
+        assert!(card.status.is_none());
+    }
+
+    #[test]
+    fn lock_card_has_no_session_picker_and_locks_focus_to_password() {
+        let settings = settings();
+        let mut card = LoginCardState::new(true, "", "", Vec::new(), None);
+        assert!(!card.picker_visible(&settings));
+        card.focus = CardFocus::User;
+        assert_eq!(
+            card.handle_key(Key::Tab, &Modifiers::default(), false, &settings),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        let layout = layout_for(&card, &settings);
+        assert!(layout.session_buttons.is_empty());
+        let submission = {
+            card.user.set_text("owner");
+            card.submit().unwrap()
+        };
+        assert!(submission.session.is_none());
+    }
+
+    #[test]
+    fn empty_session_picker_shows_the_empty_label() {
+        let settings = settings();
+        let card = LoginCardState::new(false, "", "", Vec::new(), None);
+        assert!(card.picker_visible(&settings));
+        let layout = layout_for(&card, &settings);
+        assert!(layout.sessions_empty.is_some());
+        let mut one = LoginCardState::new(false, "", "", sample_sessions(), Some(0));
+        assert!(!one.picker_visible(&settings));
+        one.sessions.push(SessionEntry::new(
+            "sway.desktop",
+            "Sway",
+            vec!["sway".into()],
+            "sway",
+            SessionType::Wayland,
+        ));
+        assert!(one.picker_visible(&settings));
     }
 }
