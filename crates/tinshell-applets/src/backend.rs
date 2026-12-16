@@ -1,15 +1,46 @@
-//! Domain registry behind the `applets` namespace and socket.
+//! Domain registry and data updates behind the `applets` namespace and socket.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletEnvelope, AppletError, AppletErrorKind};
 
-use crate::domains::{self, Domain};
+use crate::domains::{self, Domain, MemberResolution, resolve_member};
+
+/// One changed domain member value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackendUpdate {
+    pub domain: String,
+    pub member: String,
+    pub value: Value,
+}
+
+impl BackendUpdate {
+    pub fn new(domain: impl Into<String>, member: impl Into<String>, value: Value) -> Self {
+        Self {
+            domain: domain.into(),
+            member: member.into(),
+            value,
+        }
+    }
+
+    /// Request path spelling of the update source.
+    pub fn path(&self) -> String {
+        format!("{} {}", self.domain, self.member)
+    }
+}
+
+struct Subscription {
+    id: u64,
+    listener: Box<dyn FnMut(&BackendUpdate)>,
+}
 
 /// Registry of OS-domain providers in one process.
 pub struct Backend {
     domains: BTreeMap<String, Box<dyn Domain>>,
+    latest: BTreeMap<String, BTreeMap<String, Value>>,
+    subscriptions: Vec<Subscription>,
+    next_subscription: u64,
 }
 
 impl Default for Backend {
@@ -23,14 +54,32 @@ impl Backend {
     pub fn new() -> Self {
         let mut domains: BTreeMap<String, Box<dyn Domain>> = BTreeMap::new();
         domains::register_all(&mut domains);
-        Self { domains }
+        Self {
+            domains,
+            latest: BTreeMap::new(),
+            subscriptions: Vec::new(),
+            next_subscription: 0,
+        }
     }
 
-    /// Domain names in registration order.
+    /// Build a backend with no domains, for tests and custom hosts.
+    pub fn empty() -> Self {
+        Self {
+            domains: BTreeMap::new(),
+            latest: BTreeMap::new(),
+            subscriptions: Vec::new(),
+            next_subscription: 0,
+        }
+    }
+
+    /// Add or replace one domain provider.
+    pub fn register_domain(&mut self, domain: Box<dyn Domain>) {
+        self.domains.insert(domain.name().to_string(), domain);
+    }
+
+    /// Domain names in sorted order.
     pub fn names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.domains.values().map(|domain| domain.name()).collect();
-        names.sort_unstable();
-        names
+        self.domains.keys().map(String::as_str).collect()
     }
 
     /// True when `domain` is registered.
@@ -43,27 +92,329 @@ impl Backend {
         self.domains.get(domain).map(|entry| entry.members())
     }
 
+    /// Resolve a member token in one domain. None when the domain is unknown.
+    pub fn resolve(&self, domain: &str, token: &str) -> Option<MemberResolution> {
+        let entry = self.domains.get(domain)?;
+        Some(resolve_member(domain, entry.members(), token))
+    }
+
+    /// Dispatch one member call and return its value or structured error.
+    pub fn call_result(
+        &mut self,
+        domain: &str,
+        member: &str,
+        args: &[Value],
+    ) -> Result<Value, AppletError> {
+        if !self.domains.contains_key(domain) {
+            return Err(self.unknown_domain(domain));
+        }
+        let Some(members) = self.members(domain) else {
+            return Err(self.unknown_domain(domain));
+        };
+        let resolution = resolve_member(domain, members, member);
+        let Some(resolved) = resolution.name else {
+            return Err(unknown_member(
+                domain,
+                members,
+                member,
+                &resolution.ambiguous,
+            ));
+        };
+        let Some(entry) = self.domains.get_mut(domain) else {
+            return Err(self.unknown_domain(domain));
+        };
+        entry.call(&resolved, args)
+    }
+
     /// Dispatch one member call and wrap the result in the applet envelope.
     pub fn call(&mut self, domain: &str, member: &str, args: &[Value]) -> AppletEnvelope {
-        let Some(entry) = self.domains.get_mut(domain) else {
-            return envelope_err(
-                AppletErrorKind::UnknownPath,
-                format!("unknown domain: {domain}"),
-            );
-        };
-        if !entry.members().contains(&member) {
-            return envelope_err(
-                AppletErrorKind::UnknownPath,
-                format!("unknown member: {domain}.{member}"),
-            );
-        }
-        match entry.call(member, args) {
+        match self.call_result(domain, member, args) {
             Ok(value) => AppletEnvelope::ok(value),
             Err(error) => AppletEnvelope::Error(error),
         }
     }
+
+    /// Last published value for one member.
+    pub fn latest(&self, domain: &str, member: &str) -> Option<&Value> {
+        self.latest.get(domain)?.get(member)
+    }
+
+    /// Publish one member value immediately.
+    pub fn push_update(
+        &mut self,
+        domain: &str,
+        member: &str,
+        value: Value,
+    ) -> Result<(), AppletError> {
+        if !self.domains.contains_key(domain) {
+            return Err(self.unknown_domain(domain));
+        }
+        let Some(members) = self.members(domain) else {
+            return Err(self.unknown_domain(domain));
+        };
+        let resolution = resolve_member(domain, members, member);
+        let Some(resolved) = resolution.name else {
+            return Err(unknown_member(
+                domain,
+                members,
+                member,
+                &resolution.ambiguous,
+            ));
+        };
+        let update = BackendUpdate::new(domain, resolved, value);
+        self.publish(&update);
+        Ok(())
+    }
+
+    /// Drain domain events, publish each one and return every update in order.
+    pub fn poll_updates(&mut self) -> Vec<BackendUpdate> {
+        let mut collected = Vec::new();
+        for (name, domain) in &mut self.domains {
+            for event in domain.take_events() {
+                collected.push(BackendUpdate::new(name.clone(), event.member, event.value));
+            }
+        }
+        for update in &collected {
+            self.publish(update);
+        }
+        collected
+    }
+
+    /// Receive every future update. Returns the subscription id.
+    pub fn subscribe_updates(&mut self, listener: impl FnMut(&BackendUpdate) + 'static) -> u64 {
+        self.next_subscription += 1;
+        let id = self.next_subscription;
+        self.subscriptions.push(Subscription {
+            id,
+            listener: Box::new(listener),
+        });
+        id
+    }
+
+    /// Remove an update subscription. False when the id is unknown.
+    pub fn unsubscribe_updates(&mut self, id: u64) -> bool {
+        let before = self.subscriptions.len();
+        self.subscriptions
+            .retain(|subscription| subscription.id != id);
+        self.subscriptions.len() != before
+    }
+
+    fn publish(&mut self, update: &BackendUpdate) {
+        self.latest
+            .entry(update.domain.clone())
+            .or_default()
+            .insert(update.member.clone(), update.value.clone());
+        for subscription in &mut self.subscriptions {
+            (subscription.listener)(update);
+        }
+    }
+
+    fn unknown_domain(&self, domain: &str) -> AppletError {
+        let names: Vec<&str> = self.domains.keys().map(String::as_str).collect();
+        AppletError {
+            kind: AppletErrorKind::UnknownPath,
+            message: format!("unknown domain '{domain}'. Domains: {}", names.join(", ")),
+        }
+    }
 }
 
-fn envelope_err(kind: AppletErrorKind, message: String) -> AppletEnvelope {
-    AppletEnvelope::Error(AppletError { kind, message })
+fn unknown_member(
+    domain: &str,
+    members: &[&str],
+    token: &str,
+    ambiguous: &[String],
+) -> AppletError {
+    let mut sorted: Vec<&str> = members.to_vec();
+    sorted.sort_unstable();
+    let listed = if sorted.is_empty() {
+        "(none)".to_string()
+    } else {
+        sorted.join(", ")
+    };
+    let hint = if ambiguous.is_empty() {
+        format!("unknown member '{token}' in domain '{domain}'")
+    } else {
+        format!("ambiguous '{token}' (candidates: {})", ambiguous.join(", "))
+    };
+    AppletError {
+        kind: AppletErrorKind::UnknownPath,
+        message: format!("{hint}. Members: {listed}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::domains::DomainEvent;
+
+    struct DemoDomain {
+        name: &'static str,
+        members: &'static [&'static str],
+        events: Arc<Mutex<Vec<DomainEvent>>>,
+    }
+
+    impl DemoDomain {
+        fn new(name: &'static str, members: &'static [&'static str]) -> Self {
+            Self {
+                name,
+                members,
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Domain for DemoDomain {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            self.members
+        }
+
+        fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
+            match member {
+                "demoState" => Ok(json!({"args": args})),
+                "failMember" => Err(AppletError {
+                    kind: AppletErrorKind::CallFailed,
+                    message: "boom".to_string(),
+                }),
+                "waitMember" => Err(AppletError {
+                    kind: AppletErrorKind::NoSample,
+                    message: "not sampled".to_string(),
+                }),
+                other => Err(AppletError {
+                    kind: AppletErrorKind::UnknownPath,
+                    message: format!("{} unknown member {other}", self.name),
+                }),
+            }
+        }
+
+        fn take_events(&mut self) -> Vec<DomainEvent> {
+            let mut queue = self.events.lock().unwrap();
+            std::mem::take(&mut *queue)
+        }
+    }
+
+    #[test]
+    fn call_resolves_member_tokens_and_preserves_domain_errors() {
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(DemoDomain::new(
+            "demo",
+            &["demoState", "failMember", "waitMember"],
+        )));
+        assert_eq!(
+            backend.call_result("demo", "state", &[json!(1)]),
+            Ok(json!({"args": [1]}))
+        );
+        assert_eq!(
+            backend.call_result("demo", "fail", &[]),
+            Err(AppletError {
+                kind: AppletErrorKind::CallFailed,
+                message: "boom".to_string(),
+            })
+        );
+        assert_eq!(
+            backend.call_result("demo", "wait", &[]).unwrap_err().kind,
+            AppletErrorKind::NoSample
+        );
+        assert_eq!(
+            backend
+                .call_result("nope", "demoState", &[])
+                .unwrap_err()
+                .kind,
+            AppletErrorKind::UnknownPath
+        );
+        assert_eq!(
+            backend.call_result("demo", "absent", &[]).unwrap_err().kind,
+            AppletErrorKind::UnknownPath
+        );
+    }
+
+    #[test]
+    fn ambiguous_token_returns_unknown_path_with_candidates() {
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(DemoDomain::new(
+            "wifi",
+            &["wifiStatus", "wifiRate"],
+        )));
+        let error = backend.call_result("wifi", "wifi", &[]).unwrap_err();
+        assert_eq!(error.kind, AppletErrorKind::UnknownPath);
+        assert!(error.message.contains("wifiStatus"));
+        assert!(error.message.contains("wifiRate"));
+    }
+
+    #[test]
+    fn poll_updates_publishes_domain_events_and_notifies_subscribers() {
+        let mut backend = Backend::empty();
+        let events = Arc::new(Mutex::new(vec![DomainEvent::new(
+            "demoState",
+            json!({"level": 3}),
+        )]));
+        let domain = DemoDomain {
+            name: "demo",
+            members: &["demoState"],
+            events: events.clone(),
+        };
+        backend.register_domain(Box::new(domain));
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let heard_for_listener = heard.clone();
+        let id = backend.subscribe_updates(move |update| {
+            heard_for_listener.lock().unwrap().push(update.clone());
+        });
+
+        let updates = backend.poll_updates();
+        assert_eq!(
+            updates,
+            vec![BackendUpdate::new("demo", "demoState", json!({"level": 3}))]
+        );
+        assert_eq!(
+            backend.latest("demo", "demoState"),
+            Some(&json!({"level": 3}))
+        );
+        assert_eq!(heard.lock().unwrap().clone(), updates);
+        assert!(backend.poll_updates().is_empty());
+
+        assert!(backend.unsubscribe_updates(id));
+        assert!(!backend.unsubscribe_updates(id));
+        events
+            .lock()
+            .unwrap()
+            .push(DomainEvent::new("demoState", json!({"level": 4})));
+        let updates = backend.poll_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn push_update_validates_path_and_updates_latest_value() {
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(DemoDomain::new("demo", &["demoState"])));
+        backend
+            .push_update("demo", "state", json!({"level": 7}))
+            .unwrap();
+        assert_eq!(
+            backend.latest("demo", "demoState"),
+            Some(&json!({"level": 7}))
+        );
+        assert_eq!(
+            backend
+                .push_update("demo", "nope", json!(1))
+                .unwrap_err()
+                .kind,
+            AppletErrorKind::UnknownPath
+        );
+        assert_eq!(
+            backend
+                .push_update("nope", "demoState", json!(1))
+                .unwrap_err()
+                .kind,
+            AppletErrorKind::UnknownPath
+        );
+    }
 }

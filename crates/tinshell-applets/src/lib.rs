@@ -8,6 +8,6 @@ pub mod domains;
 pub mod socket;
 
 pub use applet::{Applet, AppletContext, AppletIcon};
-pub use applets::from_key;
-pub use backend::Backend;
-pub use domains::Domain;
+pub use applets::{DEFAULT_APPLETS, from_key};
+pub use backend::{Backend, BackendUpdate};
+pub use domains::{Domain, DomainEvent, MemberResolution, resolve_member};

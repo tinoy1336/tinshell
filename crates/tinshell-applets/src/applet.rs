@@ -3,6 +3,8 @@
 use tinshell_draw::{Canvas, Paint};
 use tinshell_ui::UiStyle;
 
+use crate::backend::BackendUpdate;
+
 /// Per-icon drawing context passed to an applet.
 pub struct AppletIcon<'a> {
     pub canvas: &'a Canvas<'a>,
@@ -30,6 +32,12 @@ pub trait Applet {
     fn handle_scroll(&mut self, _dy: f64) -> bool {
         false
     }
+
+    /// Apply one backend update for a domain member the applet reads.
+    fn on_backend_update(&mut self, _update: &BackendUpdate) {}
+
+    /// Advance timer-driven state. The clock is milliseconds since mount.
+    fn tick(&mut self, _now_ms: u64) {}
 }
 
 /// Context shared by applet modules mounted on a dock or greeter strip.

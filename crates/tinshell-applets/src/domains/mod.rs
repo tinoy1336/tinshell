@@ -25,8 +25,24 @@ pub mod volume;
 pub mod wifi;
 pub mod workspaces;
 
+/// One update queued by a domain for its subscribers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainEvent {
+    pub member: String,
+    pub value: Value,
+}
+
+impl DomainEvent {
+    pub fn new(member: impl Into<String>, value: Value) -> Self {
+        Self {
+            member: member.into(),
+            value,
+        }
+    }
+}
+
 /// One OS domain exposed to applet consumers.
-pub trait Domain: Send {
+pub trait Domain {
     /// Domain name used as the first request token.
     fn name(&self) -> &'static str;
 
@@ -35,6 +51,116 @@ pub trait Domain: Send {
 
     /// Invoke one member with its typed arguments.
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError>;
+
+    /// Take events queued since the last drain. The backend publishes them.
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        Vec::new()
+    }
+}
+
+/// Members whose payload is a stream event instead of a pulled value.
+pub const PUSH_MEMBERS: &[&str] = &[
+    "mpris mprisState",
+    "power-profile onProfileChanged",
+    "power-supply-events onPowerSupplyEvent",
+    "tablet onTabletChange",
+    "wifi subscribeWifiStatus",
+    "bluetooth subscribeBluetoothStatus",
+    "workspaces fetchWorkspaceState",
+    "workspaces onWorkspaceEvents",
+];
+
+/// True when `domain member` is served from the backend event cache.
+pub fn is_push_member(domain: &str, member: &str) -> bool {
+    PUSH_MEMBERS.iter().any(|entry| {
+        entry
+            .split_once(' ')
+            .is_some_and(|(entry_domain, entry_member)| {
+                entry_domain == domain && entry_member == member
+            })
+    })
+}
+
+/// Result of resolving a request token to a registered member name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MemberResolution {
+    pub name: Option<String>,
+    pub ambiguous: Vec<String>,
+}
+
+/// Resolve a member token. An exact name wins, then a case-insensitive match,
+/// then the domain-word prefix, then one camelCase word. Unknown and
+/// ambiguous tokens resolve to no name.
+pub fn resolve_member(domain: &str, members: &[&str], token: &str) -> MemberResolution {
+    if let Some(exact) = members.iter().find(|member| **member == token) {
+        return MemberResolution {
+            name: Some((*exact).to_string()),
+            ambiguous: Vec::new(),
+        };
+    }
+    let lower = token.to_lowercase();
+    let exact_ci: Vec<&str> = members
+        .iter()
+        .copied()
+        .filter(|member| member.to_lowercase() == lower)
+        .collect();
+    if exact_ci.len() == 1 {
+        return MemberResolution {
+            name: Some(exact_ci[0].to_string()),
+            ambiguous: Vec::new(),
+        };
+    }
+    let domain_word = domain.replace('-', "").to_lowercase();
+    let prefixed_token = format!("{domain_word}{lower}");
+    let prefixed: Vec<&str> = members
+        .iter()
+        .copied()
+        .filter(|member| member.to_lowercase() == prefixed_token)
+        .collect();
+    if prefixed.len() == 1 {
+        return MemberResolution {
+            name: Some(prefixed[0].to_string()),
+            ambiguous: Vec::new(),
+        };
+    }
+    let matches: Vec<&str> = members
+        .iter()
+        .copied()
+        .filter(|member| camel_words(member).contains(&lower))
+        .collect();
+    if matches.len() == 1 {
+        return MemberResolution {
+            name: Some(matches[0].to_string()),
+            ambiguous: Vec::new(),
+        };
+    }
+    let candidates = if !exact_ci.is_empty() {
+        exact_ci
+    } else if !prefixed.is_empty() {
+        prefixed
+    } else {
+        matches
+    };
+    MemberResolution {
+        name: None,
+        ambiguous: candidates.into_iter().map(str::to_string).collect(),
+    }
+}
+
+fn camel_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for character in name.chars() {
+        if character.is_ascii_uppercase() && !current.is_empty() {
+            words.push(current.to_lowercase());
+            current.clear();
+        }
+        current.push(character);
+    }
+    if !current.is_empty() {
+        words.push(current.to_lowercase());
+    }
+    words
 }
 
 pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
@@ -78,4 +204,65 @@ pub fn unknown(domain: &str, member: &str) -> Result<Value, AppletError> {
         kind: AppletErrorKind::UnknownPath,
         message: format!("unknown member: {domain}.{member}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_resolution_covers_exact_case_prefix_and_camel_words() {
+        let members = [
+            "batteryState",
+            "chargeThresholdStore.set",
+            "chargeThresholdStore.get",
+        ];
+        assert_eq!(
+            resolve_member("battery", &members, "batteryState").name,
+            Some("batteryState".to_string())
+        );
+        assert_eq!(
+            resolve_member("battery", &members, "BATTERYSTATE").name,
+            Some("batteryState".to_string())
+        );
+        assert_eq!(
+            resolve_member("battery", &members, "state").name,
+            Some("batteryState".to_string())
+        );
+        assert_eq!(
+            resolve_member("battery", &members, "chargeThresholdStore.set").name,
+            Some("chargeThresholdStore.set".to_string())
+        );
+        assert_eq!(
+            resolve_member("battery", &members, "chargeThresholdStore.set")
+                .ambiguous
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn unknown_and_ambiguous_tokens_resolve_to_no_name() {
+        let members = ["wifiStatus", "wifiRate"];
+        let ambiguous = resolve_member("wifi", &members, "wifi");
+        assert_eq!(ambiguous.name, None);
+        assert_eq!(
+            ambiguous.ambiguous,
+            vec!["wifiStatus".to_string(), "wifiRate".to_string()]
+        );
+        let unknown = resolve_member("wifi", &members, "signal");
+        assert_eq!(unknown.name, None);
+        assert!(unknown.ambiguous.is_empty());
+        let unknown_domain = resolve_member("nope", &[], "state");
+        assert_eq!(unknown_domain.name, None);
+        assert!(unknown_domain.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn push_member_table_matches_stream_members() {
+        assert!(is_push_member("mpris", "mprisState"));
+        assert!(is_push_member("workspaces", "onWorkspaceEvents"));
+        assert!(!is_push_member("mpris", "playPause"));
+        assert!(!is_push_member("wifi", "mprisState"));
+    }
 }

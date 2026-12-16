@@ -3,10 +3,11 @@
 use serde_json::Value;
 use tinshell_app::CommandRegistry;
 use tinshell_ipc::Reply;
+use tinshell_ipc::applets::{AppletEnvelope, AppletErrorKind};
 
 use crate::backend::Backend;
 
-/// Dispatch one `applets <domain> <member> [arg...]` argv.
+/// Dispatch one `applets <domain> <member> [json-arg...]` argv.
 pub fn dispatch(backend: &mut Backend, args: &[String]) -> Reply {
     let Some(domain) = args.first() else {
         return Reply::error(
@@ -25,14 +26,18 @@ pub fn dispatch(backend: &mut Backend, args: &[String]) -> Reply {
         match serde_json::from_str::<Value>(raw) {
             Ok(value) => parsed.push(value),
             Err(error) => {
-                return Reply::error(
-                    tinshell_ipc::ErrorKind::InvalidValue,
-                    format!("invalid json argument: {error}"),
-                );
+                return envelope_reply(AppletEnvelope::error(
+                    AppletErrorKind::BadArg,
+                    format!("argument is not JSON: {error}"),
+                ));
             }
         }
     }
     let envelope = backend.call(domain, member, &parsed);
+    envelope_reply(envelope)
+}
+
+fn envelope_reply(envelope: AppletEnvelope) -> Reply {
     match serde_json::to_value(&envelope) {
         Ok(value) => Reply::json(value),
         Err(error) => Reply::error(tinshell_ipc::ErrorKind::Internal, error.to_string()),
@@ -72,6 +77,38 @@ mod tests {
             }
             other => panic!("expected json envelope, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dispatch_answers_bad_arguments_as_bad_arg_envelopes() {
+        let mut backend = Backend::new();
+        let reply = dispatch(
+            &mut backend,
+            &["volume".into(), "setVolume".into(), "not-json".into()],
+        );
+        match reply {
+            Reply::Json { value } => {
+                assert_eq!(value["ok"], false);
+                assert_eq!(value["error"]["kind"], "bad-arg");
+            }
+            other => panic!("expected json envelope, got {other:?}"),
+        }
+        let missing_member = dispatch(&mut backend, &["volume".into()]);
+        assert!(matches!(
+            missing_member,
+            Reply::Error {
+                error: tinshell_ipc::ErrorKind::Usage,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn register_installs_the_applets_root_handler() {
+        let mut registry = CommandRegistry::new("dock");
+        register(&mut registry);
+        assert!(registry.namespaces().contains(&"applets".to_string()));
+        assert!(registry.has_route("applets", &[]));
     }
 
     #[test]

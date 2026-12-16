@@ -75,4 +75,13 @@ mod tests {
         }
         assert!(from_key("clock").is_none());
     }
+
+    #[test]
+    fn default_applet_keys_are_unique() {
+        let mut seen = std::collections::BTreeSet::new();
+        for key in DEFAULT_APPLETS {
+            assert!(seen.insert(key), "duplicate applet key {key}");
+        }
+        assert_eq!(seen.len(), DEFAULT_APPLETS.len());
+    }
 }
