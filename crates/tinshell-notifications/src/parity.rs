@@ -461,15 +461,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
 }
 
 fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
-    let _ = canvas.draw_glyph_untransformed(
-        rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
-        glyph,
-        FAMILY,
-        size,
-        colour,
-        TextStyleWeight::Normal,
-    );
+    let _ = canvas.draw_glyph_boxed(rect, glyph, FAMILY, size, colour, TextStyleWeight::Normal);
 }
 
 #[allow(clippy::too_many_arguments)]

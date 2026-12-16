@@ -1134,15 +1134,13 @@ impl<'a> Canvas<'a> {
         Ok(extents)
     }
 
-    /// Draw a glyph centred using extents measured without the current
-    /// transform. GTK records a drawing area into a CairoNode surface at
-    /// identity scale and composites it afterward, so glyph centring uses the
-    /// unscaled text extents.
+    /// Draw a glyph centred in `bounds`, recorded into a surface sized to the
+    /// widget box before compositing. The box clips the glyph and keeps its
+    /// rasterisation identical to a Cairo node drawn under the scene scale.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_glyph_untransformed(
+    pub fn draw_glyph_boxed(
         &self,
-        cx: f64,
-        cy: f64,
+        bounds: Rect,
         text: &str,
         family: &str,
         size_px: f64,
@@ -1161,18 +1159,29 @@ impl<'a> Canvas<'a> {
         probe.cr.set_font_size(size_px);
         let extents: GlyphExtents = probe.cr.text_extents(text)?.into();
         drop(surface);
+        let cx = bounds.x + bounds.width / 2.0;
+        let cy = bounds.y + bounds.height / 2.0;
         let tx = cx - extents.width / 2.0 - extents.x_bearing;
         let ty = cy - extents.height / 2.0 - extents.y_bearing;
-        self.cr.set_font_options(&pango_font_options());
-        self.cr
-            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
-        self.cr.set_font_size(size_px);
-        colour.into().apply(self.cr);
-        let _ = self.cr.save();
-        self.cr.new_path();
-        self.cr.translate(tx, ty);
-        self.cr.show_text(text)?;
-        let _ = self.cr.restore();
+        let recording = cairo::RecordingSurface::create(
+            cairo::Content::ColorAlpha,
+            Some(cairo::Rectangle::new(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+            )),
+        )?;
+        {
+            let cr = Context::new(&recording)?;
+            cr.select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
+            cr.set_font_size(size_px);
+            colour.into().apply(&cr);
+            cr.move_to(tx, ty);
+            cr.show_text(text)?;
+        }
+        self.cr.set_source_surface(&recording, 0.0, 0.0)?;
+        self.cr.paint()?;
         Ok(extents)
     }
 

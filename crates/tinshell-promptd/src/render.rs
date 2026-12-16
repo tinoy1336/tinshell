@@ -824,9 +824,8 @@ fn draw_glyph(
         } else {
             colour
         };
-        let _ = painter.draw_glyph_untransformed(
-            cx,
-            cy,
+        let _ = painter.draw_glyph_boxed(
+            rect,
             kind.codepoint(),
             &family,
             GLYPH_FONT_SIZE,
