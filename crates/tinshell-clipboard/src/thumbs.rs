@@ -1,0 +1,262 @@
+//! Cached 96 px image thumbnails for picker rows.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::path::Path;
+
+use cairo::{Context, Format, ImageSurface};
+
+use crate::store::{ClipboardEntry, ClipboardStore, ImageExt};
+
+/// Long-edge cap of a cached thumbnail in pixels.
+pub const THUMB_PX: i32 = 96;
+
+/// Thumbnail build or decode failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbError {
+    MissingSource,
+    Decode(String),
+    Encode(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ThumbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ThumbError::MissingSource => write!(f, "source image is missing"),
+            ThumbError::Decode(message) => write!(f, "image decode failed: {message}"),
+            ThumbError::Encode(message) => write!(f, "thumbnail encode failed: {message}"),
+            ThumbError::Io(message) => write!(f, "thumbnail io failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ThumbError {}
+
+/// Scale a decoded image surface down to fit a square `max_px` box, keeping
+/// its aspect ratio. Images smaller than the box keep their size.
+pub fn scale_surface(
+    source: &ImageSurface,
+    max_px: i32,
+) -> Result<(ImageSurface, i32, i32), ThumbError> {
+    let width = source.width();
+    let height = source.height();
+    if width <= 0 || height <= 0 || max_px <= 0 {
+        return Err(ThumbError::Decode("empty image surface".to_string()));
+    }
+    let longest = width.max(height);
+    let scale = (f64::from(max_px) / f64::from(longest)).min(1.0);
+    let target_w = ((f64::from(width) * scale).round() as i32).max(1);
+    let target_h = ((f64::from(height) * scale).round() as i32).max(1);
+    let surface = ImageSurface::create(Format::ARgb32, target_w, target_h)
+        .map_err(|error| ThumbError::Decode(error.to_string()))?;
+    {
+        let cr = Context::new(&surface).map_err(|error| ThumbError::Decode(error.to_string()))?;
+        cr.scale(
+            f64::from(target_w) / f64::from(width),
+            f64::from(target_h) / f64::from(height),
+        );
+        cr.set_source_surface(source, 0.0, 0.0)
+            .map_err(|error| ThumbError::Decode(error.to_string()))?;
+        let _ = cr.paint();
+    }
+    surface.flush();
+    Ok((surface, target_w, target_h))
+}
+
+/// Decode `source`, scale it to the thumbnail cap and write it as PNG to `out`.
+pub fn build_thumbnail(source: &Path, out: &Path) -> Result<(i32, i32), ThumbError> {
+    if !source.is_file() {
+        return Err(ThumbError::MissingSource);
+    }
+    let mut file = File::open(source).map_err(|error| ThumbError::Io(error.to_string()))?;
+    let decoded = ImageSurface::create_from_png(&mut file)
+        .map_err(|error| ThumbError::Decode(error.to_string()))?;
+    let (surface, width, height) = scale_surface(&decoded, THUMB_PX)?;
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|error| ThumbError::Io(error.to_string()))?;
+    }
+    let mut encoded = Vec::new();
+    surface
+        .write_to_png(&mut encoded)
+        .map_err(|error| ThumbError::Encode(error.to_string()))?;
+    let temp = out.with_extension(format!("png.tmp-{}", std::process::id()));
+    fs::write(&temp, &encoded).map_err(|error| ThumbError::Io(error.to_string()))?;
+    if let Err(error) = fs::rename(&temp, out) {
+        let _ = fs::remove_file(&temp);
+        return Err(ThumbError::Io(error.to_string()));
+    }
+    Ok((width, height))
+}
+
+/// Thumbnail build attempts and decoded textures for one process instance.
+pub struct ThumbnailStore {
+    store: ClipboardStore,
+    attempted: HashSet<String>,
+    textures: HashMap<String, ImageSurface>,
+}
+
+impl ThumbnailStore {
+    pub fn new(store: ClipboardStore) -> Self {
+        Self {
+            store,
+            attempted: HashSet::new(),
+            textures: HashMap::new(),
+        }
+    }
+
+    pub fn has_thumb(&self, id: &str) -> bool {
+        self.store.thumbnail_path(id).is_file()
+    }
+
+    /// Build the cached thumbnail for `id` when missing. A failed attempt is
+    /// remembered so a corrupt source is not retried on every row rebuild.
+    pub fn ensure_thumb(&mut self, id: &str, ext: ImageExt) -> bool {
+        let out = self.store.thumbnail_path(id);
+        if out.is_file() {
+            return true;
+        }
+        if !self.attempted.insert(id.to_string()) {
+            return false;
+        }
+        let src = self.store.image_path_for(id, ext);
+        build_thumbnail(&src, &out).is_ok()
+    }
+
+    /// Decoded cached thumbnail for `id`, loaded from disk once.
+    pub fn texture(&mut self, id: &str) -> Option<&ImageSurface> {
+        if !self.textures.contains_key(id) {
+            let path = self.store.thumbnail_path(id);
+            let mut file = File::open(path).ok()?;
+            let surface = ImageSurface::create_from_png(&mut file).ok()?;
+            self.textures.insert(id.to_string(), surface);
+        }
+        self.textures.get(id)
+    }
+
+    /// Drop decoded textures for ids that left the history.
+    pub fn prune_textures(&mut self, live_ids: &[String]) {
+        let live: HashSet<&str> = live_ids.iter().map(String::as_str).collect();
+        self.textures.retain(|id, _| live.contains(id.as_str()));
+    }
+
+    /// Image entries whose cached thumbnail file is missing.
+    pub fn missing_thumbs(&self, entries: &[ClipboardEntry]) -> Vec<(String, ImageExt)> {
+        entries
+            .iter()
+            .filter(|entry| entry.mime == crate::store::EntryMime::Image)
+            .filter(|entry| !self.has_thumb(&entry.id))
+            .filter(|entry| !self.attempted.contains(&entry.id))
+            .map(|entry| (entry.id.clone(), entry.image_ext.unwrap_or(ImageExt::Png)))
+            .collect()
+    }
+
+    /// Build at most one missing thumbnail, for idle-tick backfill.
+    pub fn backfill_step(&mut self, entries: &[ClipboardEntry]) -> Option<String> {
+        let missing = self.missing_thumbs(entries);
+        let (id, ext) = missing.into_iter().next()?;
+        self.ensure_thumb(&id, ext);
+        Some(id)
+    }
+}
+
+/// Generated PNG fixture for tests and thumbnails.
+#[cfg(test)]
+fn write_fixture_png(path: &Path, width: i32, height: i32, colour: tinshell_draw::Paint) {
+    let surface = ImageSurface::create(Format::ARgb32, width, height).unwrap();
+    {
+        let cr = Context::new(&surface).unwrap();
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        canvas.fill_rect(
+            tinshell_draw::Rect::new(0.0, 0.0, width as f64, height as f64),
+            colour,
+        );
+    }
+    surface
+        .write_to_png(&mut File::create(path).unwrap())
+        .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tinshell_draw::Paint;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-clipboard-thumbs-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_thumbnail_scales_long_edge_to_96_and_keeps_aspect() {
+        let dir = scratch("scale");
+        let src = dir.join("src.png");
+        let out = dir.join("thumbs/abc.png");
+        write_fixture_png(&src, 200, 100, Paint::from_rgb8(10, 20, 30, 1.0));
+        let (w, h) = build_thumbnail(&src, &out).unwrap();
+        assert_eq!((w, h), (96, 48));
+        let mut file = File::open(&out).unwrap();
+        let decoded = ImageSurface::create_from_png(&mut file).unwrap();
+        assert_eq!(decoded.width(), 96);
+        assert_eq!(decoded.height(), 48);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn small_image_keeps_natural_size() {
+        let dir = scratch("small");
+        let src = dir.join("small.png");
+        let out = dir.join("small-thumb.png");
+        write_fixture_png(&src, 40, 20, Paint::from_rgb8(200, 100, 50, 1.0));
+        let (w, h) = build_thumbnail(&src, &out).unwrap();
+        assert_eq!((w, h), (40, 20));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ensure_thumb_is_cached_and_failed_attempt_is_remembered() {
+        let dir = scratch("cache");
+        let store = ClipboardStore::new(&dir);
+        assert!(store.save_image("id1", b"not a png", ImageExt::Png));
+        let mut thumbs = ThumbnailStore::new(store);
+        assert!(!thumbs.ensure_thumb("id1", ImageExt::Png));
+        // Second call is dropped by the attempted set without touching disk.
+        assert!(!thumbs.ensure_thumb("id1", ImageExt::Png));
+        assert!(!thumbs.has_thumb("id1"));
+
+        let mut good = ThumbnailStore::new(ClipboardStore::new(&dir));
+        let src = dir.join("img/good.png");
+        write_fixture_png(&src, 100, 50, Paint::from_rgb8(0, 0, 255, 1.0));
+        assert!(good.ensure_thumb("good", ImageExt::Png));
+        assert!(good.has_thumb("good"));
+        let first = good.texture("good");
+        assert!(first.is_some());
+        assert_eq!(good.texture("good").unwrap().width(), 96);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backfill_reports_missing_image_entries_and_prune_bounds_textures() {
+        let dir = scratch("backfill");
+        let store = ClipboardStore::new(&dir);
+        let entries = vec![
+            ClipboardEntry::image("a", 1, ImageExt::Png, None),
+            ClipboardEntry::text("t", 2, "text"),
+        ];
+        let mut thumbs = ThumbnailStore::new(store);
+        assert_eq!(
+            thumbs.missing_thumbs(&entries),
+            vec![("a".to_string(), ImageExt::Png)]
+        );
+        assert_eq!(thumbs.backfill_step(&entries), Some("a".to_string()));
+        assert!(thumbs.missing_thumbs(&entries).is_empty());
+        thumbs.prune_textures(&[]);
+        assert!(thumbs.texture("a").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
