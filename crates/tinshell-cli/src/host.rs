@@ -1,0 +1,1474 @@
+//! Resident host composition, lazy lifecycle, command dispatch and the host
+//! lifecycle CLI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tinshell_annotate::app::AnnotateApp;
+use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent};
+use tinshell_app::{AppEnv, AppIdentity, LazyAppSpec, LazyHost, Runtime, Service};
+use tinshell_clipboard::app::ClipboardApp;
+use tinshell_dock::app::DockApp;
+use tinshell_files::app::FilesApp;
+use tinshell_ipc::{Call, ErrorKind, Reply, Request};
+use tinshell_keyboard::app::KeyboardApp;
+use tinshell_launcher::app::LauncherApp;
+use tinshell_log::Logger;
+use tinshell_media::app::MediaApp;
+use tinshell_notes::app::NotesApp;
+use tinshell_notes::state::NotesState;
+use tinshell_notifications::app::NotificationsApp;
+use tinshell_paths::{Deployment, Paths};
+use tinshell_polkit::app::PolkitApp;
+use tinshell_portal::app::PortalApp;
+use tinshell_promptd::app::PromptdApp;
+use tinshell_services::systemd;
+
+use crate::common::{
+    ALL_APPS, CANONICAL_ORDER, LAZY_APPS, LONG_RUNNING_APPS, SESSION_ENV, apply_session_env,
+    bin_path, hosted_by, live_instances, status_timeout, unit_active_state, valid_instance_name,
+};
+
+/// Options for the `start` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOptions {
+    pub set_raw: String,
+    pub set: Vec<String>,
+    pub name: String,
+    pub foreground: bool,
+    pub force: bool,
+    pub if_absent: bool,
+    pub extra_argv: Vec<String>,
+}
+
+/// Parse a raw app set into sorted unique app names.
+pub fn resolve_set(raw: &str) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err("empty app set".to_string());
+    }
+    let raw = if raw.trim() == "shell" {
+        LONG_RUNNING_APPS.join(",")
+    } else {
+        raw.to_string()
+    };
+    let mut set = BTreeSet::new();
+    for part in raw.split(',') {
+        let app = part.trim();
+        if app.is_empty() {
+            continue;
+        }
+        if !ALL_APPS.contains(&app) {
+            return Err(format!(
+                "unknown app '{app}' (known: {})",
+                ALL_APPS.join(" ")
+            ));
+        }
+        set.insert(app.to_string());
+    }
+    if set.is_empty() {
+        return Err("empty app set".to_string());
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Default instance name for a raw set and its resolved members.
+pub fn default_instance_name(set_raw: &str, set: &[String]) -> String {
+    if set_raw.trim() == "shell" {
+        "shell".to_string()
+    } else {
+        set.join(".")
+    }
+}
+
+/// True when at least one app in the set is eager.
+pub fn has_eager_member(set: &[String]) -> bool {
+    set.iter().any(|app| !LAZY_APPS.contains(&app.as_str()))
+}
+
+fn usage() -> &'static str {
+    "usage: tinshell-host <env|start|warm|stop|list|status|namespaces|restart> [options]"
+}
+
+/// Run the host CLI.
+pub fn run(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("env") => {
+            for (key, value) in SESSION_ENV {
+                println!("{key}={value}");
+            }
+            0
+        }
+        Some("start") => match parse_start_options(&args[1..]) {
+            Ok(options) => run_start(&options),
+            Err(error) => {
+                eprintln!("tinshell-host: {error}");
+                1
+            }
+        },
+        Some("internal-serve") => match parse_internal_options(&args[1..]) {
+            Ok((set, name, extra)) => match serve_host(&set, &name, &extra) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("tinshell-host: {error}");
+                    1
+                }
+            },
+            Err(error) => {
+                eprintln!("tinshell-host: {error}");
+                1
+            }
+        },
+        Some("warm") => match parse_warm_options(&args[1..]) {
+            Ok((set, _name)) => run_warm(&set),
+            Err(error) => {
+                eprintln!("tinshell-host: {error}");
+                1
+            }
+        },
+        Some("stop") => match args.get(1) {
+            Some(instance) => run_stop(instance),
+            None => {
+                eprintln!("tinshell-host: usage: tinshell-host stop <instance>");
+                1
+            }
+        },
+        Some("list") => run_list(args.get(1).map(String::as_str) == Some("--names")),
+        Some("status") => run_status(),
+        Some("namespaces") => match args.get(1) {
+            Some(instance) => run_namespaces(instance),
+            None => {
+                eprintln!("tinshell-host: usage: tinshell-host namespaces <instance>");
+                1
+            }
+        },
+        Some("restart") => run_restart(args.get(1).map(String::as_str)),
+        Some("-h" | "--help") | None => {
+            eprintln!("{}", usage());
+            0
+        }
+        Some(other) => {
+            eprintln!("tinshell-host: unknown command '{other}'");
+            eprintln!("{}", usage());
+            1
+        }
+    }
+}
+
+/// Parse `start` options with both `--set set` and positional set forms.
+pub fn parse_start_options(args: &[String]) -> Result<StartOptions, String> {
+    let mut set_raw = None;
+    let mut name = None;
+    let mut foreground = false;
+    let mut force = false;
+    let mut if_absent = false;
+    let mut extra_argv = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--set" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--set needs a value".to_string())?;
+                set_raw = Some(value.clone());
+                index += 2;
+            }
+            "--name" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--name needs a value".to_string())?;
+                name = Some(value.clone());
+                index += 2;
+            }
+            "--foreground" => {
+                foreground = true;
+                index += 1;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            "--if-absent" => {
+                if_absent = true;
+                index += 1;
+            }
+            "--" => {
+                extra_argv.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+            other if other.starts_with("--set=") => {
+                set_raw = Some(other["--set=".len()..].to_string());
+                index += 1;
+            }
+            other if other.starts_with("--name=") => {
+                name = Some(other["--name=".len()..].to_string());
+                index += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other}"));
+            }
+            other => {
+                if set_raw.is_none() {
+                    set_raw = Some(other.to_string());
+                    index += 1;
+                } else {
+                    extra_argv.extend(args[index..].iter().cloned());
+                    break;
+                }
+            }
+        }
+    }
+    let raw = set_raw.ok_or_else(|| "start requires an app set".to_string())?;
+    let set = resolve_set(&raw)?;
+    let resolved_name = name.unwrap_or_else(|| default_instance_name(&raw, &set));
+    if !valid_instance_name(&resolved_name) {
+        return Err(format!(
+            "illegal instance name '{resolved_name}' (allowed: [A-Za-z0-9_.-])"
+        ));
+    }
+    Ok(StartOptions {
+        set_raw: raw,
+        set,
+        name: resolved_name,
+        foreground,
+        force,
+        if_absent,
+        extra_argv,
+    })
+}
+
+fn parse_internal_options(args: &[String]) -> Result<(Vec<String>, String, Vec<String>), String> {
+    let options = parse_start_options(args)?;
+    Ok((options.set, options.name, options.extra_argv))
+}
+
+fn parse_warm_options(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let mut set_raw = None;
+    let mut name = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--set" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--set needs a value".to_string())?;
+                set_raw = Some(value.clone());
+                index += 2;
+            }
+            "--name" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--name needs a value".to_string())?;
+                name = Some(value.clone());
+                index += 2;
+            }
+            other if other.starts_with("--set=") => {
+                set_raw = Some(other["--set=".len()..].to_string());
+                index += 1;
+            }
+            other if other.starts_with("--name=") => {
+                name = Some(other["--name=".len()..].to_string());
+                index += 1;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other}"));
+            }
+            other => {
+                if set_raw.is_none() {
+                    set_raw = Some(other.to_string());
+                    index += 1;
+                } else {
+                    return Err(format!("unexpected argument '{other}'"));
+                }
+            }
+        }
+    }
+    let raw = set_raw.ok_or_else(|| "warm requires an app set".to_string())?;
+    Ok((resolve_set(&raw)?, name))
+}
+
+fn host_env_pairs(set: &[String], name: &str, paths: &Paths) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for (key, value) in SESSION_ENV {
+        env.push(((*key).to_string(), (*value).to_string()));
+    }
+    env.push(("TINSHELL_HOST_SET".to_string(), set.join(",")));
+    env.push(("TINSHELL_HOST_INSTANCE".to_string(), name.to_string()));
+    if has_eager_member(set) {
+        env.push(("TINSHELL_SHELL".to_string(), "1".to_string()));
+    }
+    env.push((
+        "TINSHELL_HOME".to_string(),
+        crate::common::tree_root().display().to_string(),
+    ));
+    env.push((
+        "TINSHELL_CRASH_LOG".to_string(),
+        paths.crash_log.display().to_string(),
+    ));
+    for key in [
+        "TINSHELL_DEV",
+        "TINSHELL_CONFIG_DIR",
+        "TINSHELL_STATE_DIR",
+        "TINSHELL_DATA_DIR",
+        "TINSHELL_CACHE_DIR",
+        "TINSHELL_RUNTIME_DIR",
+        "TINSHELL_CLIPBOARD_DIR",
+        "TINSHELL_VAR_DIR",
+        "TINSHELL_RUN_DIR",
+        "TINSHELL_GREETER_DIR",
+        "TINSHELL_SPLASH_DIR",
+        "TINSHELL_APPLETS_SOCKET",
+        "TINSHELL_DEBUG_LOG_DIR",
+        "TINSHELL_ROUTE_LOCK_DIR",
+        "TINSHELL_GREETER_STATE_FILE",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "USER",
+        "PATH",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Ok(value) = std::env::var(key)
+            && !env.iter().any(|(existing, _)| existing == key)
+        {
+            env.push((key.to_string(), value));
+        }
+    }
+    env
+}
+
+fn crash_wrapper_command(
+    crash_log: &Path,
+    host_binary: &Path,
+    set: &[String],
+    name: &str,
+    extra_argv: &[String],
+) -> Command {
+    let script = "exec 2> >(tee -a \"$1\" >&2); shift; exec \"$@\"";
+    let mut command = Command::new("/bin/bash");
+    command.arg("-c").arg(script).arg("_");
+    command.arg(crash_log);
+    command.arg(host_binary);
+    command.arg("internal-serve");
+    command.arg("--set").arg(set.join(","));
+    command.arg("--name").arg(name);
+    if !extra_argv.is_empty() {
+        command.arg("--");
+        command.args(extra_argv);
+    }
+    command
+}
+
+fn current_host_binary() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        return Ok(exe);
+    }
+    bin_path("tinshell-host").ok_or_else(|| "cannot locate tinshell-host binary".to_string())
+}
+
+fn run_start(options: &StartOptions) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    let host_binary = match current_host_binary() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    if let Some(parent) = paths.crash_log.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let env_pairs = host_env_pairs(&options.set, &options.name, &paths);
+
+    if !options.force {
+        let mut live = live_instances(&paths);
+        retire_shims_for(&paths, &options.set, &mut live);
+        for app in &options.set {
+            if let Some(holder) = hosted_by(&live, app) {
+                let holder = holder.name.clone();
+                if options.if_absent {
+                    eprintln!(
+                        "tinshell-host: app '{app}' already hosted by live instance '{holder}' — nothing to do (--if-absent)"
+                    );
+                    return 0;
+                }
+                eprintln!(
+                    "tinshell-host: app '{app}' already hosted by live instance '{holder}' — refusing to double-claim (use --force to override)"
+                );
+                return 2;
+            }
+        }
+    }
+
+    if options.foreground {
+        let mut command = crash_wrapper_command(
+            &paths.crash_log,
+            &host_binary,
+            &options.set,
+            &options.name,
+            &options.extra_argv,
+        );
+        for (key, value) in &env_pairs {
+            command.env(key, value);
+        }
+        if !has_eager_member(&options.set) {
+            command.env_remove("TINSHELL_SHELL");
+        }
+        apply_session_env(&mut command);
+        let error = command.exec();
+        eprintln!("tinshell-host: exec failed: {error}");
+        return 1;
+    }
+
+    let _ = status_timeout(
+        "systemctl",
+        &[
+            "--user",
+            "reset-failed",
+            &format!("tinshell-{}", options.name),
+        ],
+        Duration::from_secs(3),
+    );
+    let _ = status_timeout(
+        "systemctl",
+        &["--user", "stop", &format!("tinshell-{}", options.name)],
+        Duration::from_secs(3),
+    );
+
+    let argv = vec![
+        "/bin/bash".to_string(),
+        "-c".to_string(),
+        "exec 2> >(tee -a \"$1\" >&2); shift; exec \"$@\"".to_string(),
+        "_".to_string(),
+        paths.crash_log.display().to_string(),
+        host_binary.display().to_string(),
+        "internal-serve".to_string(),
+        "--set".to_string(),
+        options.set.join(","),
+        "--name".to_string(),
+        options.name.clone(),
+    ]
+    .into_iter()
+    .chain(if options.extra_argv.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--".to_string()]
+            .into_iter()
+            .chain(options.extra_argv.iter().cloned())
+            .collect::<Vec<String>>()
+    })
+    .collect::<Vec<String>>();
+    let mut env_pairs = env_pairs;
+    if !has_eager_member(&options.set) {
+        env_pairs.retain(|(key, _)| key != "TINSHELL_SHELL");
+    }
+    let args = systemd::start_transient_args(&options.name, &env_pairs, &argv);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output =
+        match crate::common::output_timeout("systemd-run", &arg_refs, Duration::from_secs(10)) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("tinshell-host: {error}");
+                return 1;
+            }
+        };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "tinshell-host: systemd-run failed for instance '{}': {}",
+            options.name,
+            stderr.trim()
+        );
+        return 1;
+    }
+    println!(
+        "tinshell-host: instance '{}' hosting: {}",
+        options.name,
+        options.set.join(" ")
+    );
+    health_probe(&options.name, &options.set)
+}
+
+fn retire_shims_for(paths: &Paths, set: &[String], live: &mut Vec<crate::common::LiveInstance>) {
+    if set.len() <= 1 {
+        return;
+    }
+    let mut retired = false;
+    for app in set {
+        let Some(holder) = hosted_by(live, app).cloned() else {
+            continue;
+        };
+        if holder.namespaces.len() == 1 && holder.namespaces[0] == *app {
+            eprintln!(
+                "tinshell-host: retiring single-app shim '{}' (a real host supersedes it)",
+                holder.name
+            );
+            if send_quit(paths, &holder.name) {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    if crate::common::probe_namespaces(paths, &holder.name).is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                retired = true;
+            }
+        }
+    }
+    if retired {
+        *live = live_instances(paths);
+    }
+}
+
+fn health_probe(instance: &str, set: &[String]) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(_) => return 3,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut namespaces = Vec::new();
+    while Instant::now() < deadline {
+        namespaces = crate::common::probe_namespaces(&paths, instance).unwrap_or_default();
+        if set.iter().all(|app| namespaces.iter().any(|ns| ns == app)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let mut rc = 0;
+    for app in set {
+        if namespaces.iter().any(|ns| ns == app) {
+            println!("  UP   {app}");
+        } else {
+            println!("  DOWN {app}");
+            rc = 3;
+        }
+    }
+    rc
+}
+
+fn run_warm(set: &[String]) -> i32 {
+    let root = crate::common::tree_root();
+    let script = root.join("scripts/build-all.sh");
+    let result = if script.is_file() {
+        crate::common::status_timeout(
+            script.to_string_lossy().as_ref(),
+            &["--quiet"],
+            Duration::from_secs(300),
+        )
+    } else {
+        crate::common::status_timeout(
+            "cargo",
+            &[
+                "build",
+                "--offline",
+                "--workspace",
+                "--release",
+                "--quiet",
+                "--manifest-path",
+                root.join("Cargo.toml").to_string_lossy().as_ref(),
+            ],
+            Duration::from_secs(300),
+        )
+    };
+    match result {
+        Ok(status) if status.success() => {
+            println!("tinshell-host: warmed {}", set.join(","));
+            0
+        }
+        Ok(status) => {
+            eprintln!(
+                "tinshell-host: warm failed with exit code {}",
+                status.code().unwrap_or(1)
+            );
+            status.code().unwrap_or(1)
+        }
+        Err(error) => {
+            eprintln!("tinshell-host: warm failed: {error}");
+            1
+        }
+    }
+}
+
+fn send_quit(paths: &Paths, instance: &str) -> bool {
+    let request = Request::new(1, Call::Quit);
+    tinshell_ipc::send_request(&paths.instance_socket_path(instance), &request)
+        .map(|response| !matches!(response.reply, Reply::Error { .. }))
+        .unwrap_or(false)
+}
+
+/// Stop an instance through its IPC quit call, then stop its unit.
+pub fn stop_instance(paths: &Paths, instance: &str) {
+    if send_quit(paths, instance) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if crate::common::probe_namespaces(paths, instance).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let unit = systemd::unit_name(instance);
+    let _ = status_timeout(
+        "systemctl",
+        &["--user", "stop", &unit],
+        Duration::from_secs(5),
+    );
+    let _ = status_timeout(
+        "systemctl",
+        &["--user", "reset-failed", &unit],
+        Duration::from_secs(5),
+    );
+}
+
+fn run_stop(instance: &str) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    stop_instance(&paths, instance);
+    println!("tinshell-host: stopped {instance}");
+    0
+}
+
+fn run_list(names_only: bool) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    for instance in live_instances(&paths) {
+        if names_only {
+            println!("{}", instance.name);
+        } else {
+            println!("{}\t{}", instance.name, instance.namespaces.join(","));
+        }
+    }
+    0
+}
+
+fn run_status() -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    println!("{:<28} {:<12} APPS SERVED (probe)", "INSTANCE", "UNIT");
+    for instance in live_instances(&paths) {
+        let unit = systemd::unit_name(&instance.name);
+        let state = unit_active_state(&unit).unwrap_or_else(|| "no-unit".to_string());
+        let served = if instance.namespaces.is_empty() {
+            " (none)".to_string()
+        } else {
+            format!(" {}", instance.namespaces.join(" "))
+        };
+        println!("{:<28} {:<12} {}", instance.name, state, served);
+    }
+    0
+}
+
+fn run_namespaces(instance: &str) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    match crate::common::probe_namespaces(&paths, instance) {
+        Some(namespaces) => {
+            for namespace in namespaces {
+                println!("{namespace}");
+            }
+            0
+        }
+        None => {
+            eprintln!("tinshell-host: instance '{instance}' is not live");
+            1
+        }
+    }
+}
+
+fn run_restart(instance: Option<&str>) -> i32 {
+    let paths = match Paths::from_env() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("tinshell-host: {error}");
+            return 1;
+        }
+    };
+    let targets: Vec<String> = match instance {
+        Some(name) => vec![name.to_string()],
+        None => {
+            let live = live_instances(&paths);
+            if live.iter().any(|item| item.name == "shell") {
+                vec!["shell".to_string()]
+            } else {
+                live.into_iter().map(|item| item.name).collect()
+            }
+        }
+    };
+    if targets.is_empty() {
+        eprintln!("tinshell-host: no live instance to restart");
+        return 1;
+    }
+    let mut rc = 0;
+    for target in targets {
+        let unit = systemd::unit_name(&target);
+        match status_timeout(
+            "systemctl",
+            &["--user", "restart", &unit],
+            Duration::from_secs(20),
+        ) {
+            Ok(status) if status.success() => {
+                println!("tinshell-host: restarted {target}");
+            }
+            Ok(status) => {
+                eprintln!(
+                    "tinshell-host: restart of {target} failed with exit code {}",
+                    status.code().unwrap_or(1)
+                );
+                rc = 1;
+            }
+            Err(error) => {
+                eprintln!("tinshell-host: restart of {target} failed: {error}");
+                rc = 1;
+            }
+        }
+    }
+    rc
+}
+
+type BoolCallback<A> = Box<dyn FnMut(&mut A) -> bool>;
+type ShutdownCallback<A> = Box<dyn FnMut(&mut A)>;
+
+struct HostServiceBox<A> {
+    service: Service<A>,
+    take_unload: Option<BoolCallback<A>>,
+    take_quit: Option<BoolCallback<A>>,
+    shutdown: Option<ShutdownCallback<A>>,
+}
+
+impl<A: 'static> HostServiceBox<A> {
+    fn new(service: Service<A>) -> Self {
+        Self {
+            service,
+            take_unload: None,
+            take_quit: None,
+            shutdown: None,
+        }
+    }
+
+    fn on_unload(mut self, callback: impl FnMut(&mut A) -> bool + 'static) -> Self {
+        self.take_unload = Some(Box::new(callback));
+        self
+    }
+
+    fn on_quit(mut self, callback: impl FnMut(&mut A) -> bool + 'static) -> Self {
+        self.take_quit = Some(Box::new(callback));
+        self
+    }
+
+    fn on_shutdown(mut self, callback: impl FnMut(&mut A) + 'static) -> Self {
+        self.shutdown = Some(Box::new(callback));
+        self
+    }
+
+    fn into_host(self) -> Box<dyn HostService> {
+        Box::new(self)
+    }
+}
+
+trait HostService {
+    fn namespaces(&self) -> Vec<String>;
+    fn has_route(&self, namespace: &str, path: &[&str]) -> bool;
+    fn serve(&mut self, request: Request, responder: CommandResponder);
+    fn poll(&mut self);
+    fn take_unload_request(&mut self) -> bool;
+    fn take_quit_request(&mut self) -> bool;
+    fn shutdown(&mut self);
+}
+
+impl<A: 'static> HostService for HostServiceBox<A> {
+    fn namespaces(&self) -> Vec<String> {
+        self.service.registry.namespaces()
+    }
+
+    fn has_route(&self, namespace: &str, path: &[&str]) -> bool {
+        self.service.registry.has_route(namespace, path)
+    }
+
+    fn serve(&mut self, request: Request, responder: CommandResponder) {
+        self.service.serve_ipc(IpcRequest { request, responder });
+    }
+
+    fn poll(&mut self) {
+        let _ = self.service.poll(Some(Duration::ZERO));
+    }
+
+    fn take_unload_request(&mut self) -> bool {
+        self.take_unload
+            .as_mut()
+            .is_some_and(|callback| callback(&mut self.service.state))
+    }
+
+    fn take_quit_request(&mut self) -> bool {
+        self.take_quit
+            .as_mut()
+            .is_some_and(|callback| callback(&mut self.service.state))
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(callback) = &mut self.shutdown {
+            callback(&mut self.service.state);
+        }
+    }
+}
+
+struct HostState {
+    paths: Paths,
+    instance: String,
+    set: Vec<String>,
+    resident: bool,
+    services: BTreeMap<String, Box<dyn HostService>>,
+    quit: bool,
+}
+
+impl HostState {
+    fn mount_app(&mut self, app: &str, args: &[String], lazy_restore: bool) -> Result<(), String> {
+        if self.services.contains_key(app) {
+            return Ok(());
+        }
+        let service = build_app_service(
+            &self.paths,
+            &self.instance,
+            self.resident,
+            app,
+            args,
+            lazy_restore,
+        )?;
+        self.services.insert(app.to_string(), service);
+        Ok(())
+    }
+
+    fn unmount_app(&mut self, app: &str) {
+        if let Some(mut service) = self.services.remove(app) {
+            service.shutdown();
+        }
+    }
+
+    fn namespaces(&self, lazy: &LazyHost<HostState>) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for service in self.services.values() {
+            for namespace in service.namespaces() {
+                names.insert(namespace);
+            }
+        }
+        for app in LAZY_APPS {
+            if lazy.is_registered(app) {
+                names.insert((*app).to_string());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn app_owns_path(&self, namespace: &str, path: &[&str]) -> bool {
+        self.services
+            .values()
+            .any(|service| service.has_route(namespace, path))
+    }
+
+    fn shutdown_all(&mut self, lazy: &mut LazyHost<HostState>) {
+        lazy.unload_all(self);
+        for service in self.services.values_mut() {
+            service.shutdown();
+        }
+        self.services.clear();
+    }
+}
+
+fn identity_for(app: &str, paths: &Paths, instance: &str) -> AppIdentity {
+    match paths.deployment {
+        Deployment::Production => AppIdentity::production(app),
+        Deployment::Development => AppIdentity::development(app, instance),
+    }
+}
+
+fn build_app_service(
+    paths: &Paths,
+    instance: &str,
+    resident: bool,
+    app: &str,
+    args: &[String],
+    lazy_restore: bool,
+) -> Result<Box<dyn HostService>, String> {
+    let env = AppEnv {
+        identity: identity_for(app, paths, instance),
+        paths: paths.clone(),
+    };
+    match app {
+        "dock" => {
+            let app = DockApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let service = app.service().map_err(|error| error.to_string())?;
+            let boxed =
+                HostServiceBox::new(service).on_quit(|app: &mut DockApp| app.quit_requested);
+            Ok(boxed.into_host())
+        }
+        "launcher" => {
+            let app = LauncherApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let service = app.service().map_err(|error| error.to_string())?;
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "notifications" => {
+            let mut app = NotificationsApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let registry = app.register_commands();
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            NotificationsApp::attach_service_hooks(&mut service);
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "clipboard" => {
+            let mut app = ClipboardApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let registry = app.register_commands();
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            ClipboardApp::attach_service_hooks(&mut service);
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "keyboard" => {
+            let mut app = KeyboardApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let registry = app.register_commands();
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            KeyboardApp::attach_service_hooks(&mut service);
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "promptd" => {
+            let app = PromptdApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let service = app.service().map_err(|error| error.to_string())?;
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "portal" => {
+            let app = PortalApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let service = app.service().map_err(|error| error.to_string())?;
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "polkit" => {
+            let app = PolkitApp::mount(env, &[]).map_err(|error| error.to_string())?;
+            let service = app.service().map_err(|error| error.to_string())?;
+            Ok(HostServiceBox::new(service).into_host())
+        }
+        "notes" => {
+            let mut app = NotesApp::mount(env, args).map_err(|error| error.to_string())?;
+            app.quit_when_empty = !resident;
+            if lazy_restore {
+                app.cancel_cold_start_default();
+                app.mount_lazy()?;
+            }
+            let service = app.service().map_err(|error| error.to_string())?;
+            let boxed = HostServiceBox::new(service)
+                .on_unload(|app: &mut NotesApp| app.take_unload_request())
+                .on_quit(|app: &mut NotesApp| app.take_quit_request())
+                .on_shutdown(|app: &mut NotesApp| app.unmount_lazy());
+            Ok(boxed.into_host())
+        }
+        "files" => {
+            let mut app = FilesApp::mount(env, args).map_err(|error| error.to_string())?;
+            if lazy_restore {
+                app.mount_lazy()?;
+            }
+            let registry = app.register_commands();
+            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let boxed =
+                HostServiceBox::new(service).on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
+            Ok(boxed.into_host())
+        }
+        "annotate" => {
+            let mut app = AnnotateApp::mount(env, args).map_err(|error| error.to_string())?;
+            if lazy_restore {
+                app.mount_lazy()?;
+            }
+            let registry = app.register_commands();
+            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let boxed = HostServiceBox::new(service)
+                .on_shutdown(|app: &mut AnnotateApp| app.unmount_lazy());
+            Ok(boxed.into_host())
+        }
+        "media" => {
+            let mut app = MediaApp::mount(env, args).map_err(|error| error.to_string())?;
+            if lazy_restore {
+                app.mount_lazy()?;
+            }
+            let registry = app.register_commands();
+            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let boxed =
+                HostServiceBox::new(service).on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
+            Ok(boxed.into_host())
+        }
+        other => Err(format!("unknown app '{other}'")),
+    }
+}
+
+fn mount_lazy_notes(state: &mut HostState) -> Result<(), String> {
+    state.mount_app("notes", &[], true)
+}
+
+fn mount_lazy_files(state: &mut HostState) -> Result<(), String> {
+    state.mount_app("files", &[], true)
+}
+
+fn mount_lazy_annotate(state: &mut HostState) -> Result<(), String> {
+    state.mount_app("annotate", &[], true)
+}
+
+fn mount_lazy_media(state: &mut HostState) -> Result<(), String> {
+    state.mount_app("media", &[], true)
+}
+
+fn unmount_lazy(state: &mut HostState, app: &str) {
+    state.unmount_app(app);
+}
+
+fn unmount_lazy_notes(state: &mut HostState) {
+    unmount_lazy(state, "notes");
+}
+
+fn unmount_lazy_files(state: &mut HostState) {
+    unmount_lazy(state, "files");
+}
+
+fn unmount_lazy_annotate(state: &mut HostState) {
+    unmount_lazy(state, "annotate");
+}
+
+fn unmount_lazy_media(state: &mut HostState) {
+    unmount_lazy(state, "media");
+}
+
+fn notes_restore_wanted(state: &HostState) -> bool {
+    NotesState::for_paths(&state.paths).restore_signal()
+}
+
+fn never_restore(_: &HostState) -> bool {
+    false
+}
+
+fn register_lazy_apps(lazy: &mut LazyHost<HostState>, set: &[String]) {
+    for app in LAZY_APPS {
+        if set.iter().any(|member| member == app) {
+            continue;
+        }
+        let spec = match *app {
+            "notes" => LazyAppSpec::new("notes", mount_lazy_notes, unmount_lazy_notes)
+                .restore_if(notes_restore_wanted),
+            "files" => LazyAppSpec::new("files", mount_lazy_files, unmount_lazy_files)
+                .restore_if(never_restore),
+            "annotate" => LazyAppSpec::new("annotate", mount_lazy_annotate, unmount_lazy_annotate)
+                .restore_if(never_restore),
+            "media" => LazyAppSpec::new("media", mount_lazy_media, unmount_lazy_media)
+                .restore_if(never_restore),
+            _ => continue,
+        };
+        lazy.register(spec);
+    }
+}
+
+fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(), String> {
+    let paths = Paths::from_env().map_err(|error| error.to_string())?;
+    let resident = has_eager_member(set);
+    let mut state = HostState {
+        paths: paths.clone(),
+        instance: instance.to_string(),
+        set: set.to_vec(),
+        resident,
+        services: BTreeMap::new(),
+        quit: false,
+    };
+    let logger = Logger::new("[host]");
+    for app in CANONICAL_ORDER {
+        if !state.set.iter().any(|member| member == app) {
+            continue;
+        }
+        let args: &[String] = if LAZY_APPS.contains(app) {
+            extra_argv
+        } else {
+            &[]
+        };
+        state.mount_app(app, args, false)?;
+    }
+    let mut lazy = LazyHost::with_restore(
+        paths.clone(),
+        instance.to_string(),
+        std::process::id() as i32,
+        instance == "shell",
+    );
+    if resident {
+        register_lazy_apps(&mut lazy, set);
+        let report = lazy.restore(&mut state);
+        if !report.loaded.is_empty() {
+            logger.log(&format!("restored lazy apps: {}", report.loaded.join(" ")));
+        }
+        for failed in &report.failed {
+            logger.log(&format!(
+                "lazy restore failed for '{}': {}",
+                failed,
+                lazy.last_error().unwrap_or("unknown error")
+            ));
+        }
+        if !report.dropped.is_empty() {
+            logger.log(&format!(
+                "dropped lazy apps after repeated failures: {}",
+                report.dropped.join(" ")
+            ));
+        }
+    }
+    let socket_path = paths.instance_socket_path(instance);
+    let mut runtime = Runtime::new().map_err(|error| error.to_string())?;
+    runtime
+        .attach_ipc(&socket_path)
+        .map_err(|error| error.to_string())?;
+    logger.log(&format!("instance '{instance}' hosting: {}", set.join(" ")));
+    let result = serve_loop(&mut runtime, &mut state, &mut lazy);
+    state.shutdown_all(&mut lazy);
+    if result.is_ok() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    result
+}
+
+fn serve_loop(
+    runtime: &mut Runtime,
+    state: &mut HostState,
+    lazy: &mut LazyHost<HostState>,
+) -> Result<(), String> {
+    loop {
+        if state.quit {
+            return Ok(());
+        }
+        poll_services(state, lazy, runtime.now_ms());
+        if state.quit {
+            return Ok(());
+        }
+        let events = runtime
+            .poll(Some(Duration::from_millis(25)))
+            .map_err(|error| error.to_string())?;
+        for event in events {
+            if let RuntimeEvent::Ipc(ipc) = event {
+                handle_ipc(state, lazy, ipc);
+            }
+        }
+    }
+}
+
+fn poll_services(state: &mut HostState, lazy: &mut LazyHost<HostState>, now_ms: u64) {
+    let resident = state.resident;
+    let dock_owns_process = state.instance == "dock";
+    let mut unload_requests = Vec::new();
+    let mut quit_requested = false;
+    for (name, service) in state.services.iter_mut() {
+        service.poll();
+        if service.take_unload_request() {
+            unload_requests.push(name.clone());
+        }
+        if service.take_quit_request() && (!resident || dock_owns_process) {
+            quit_requested = true;
+        }
+    }
+    for name in unload_requests {
+        lazy.schedule_unload(&name, now_ms);
+    }
+    if quit_requested {
+        state.quit = true;
+    }
+    let _ = lazy.poll_unloads(state, now_ms);
+}
+
+fn handle_ipc(state: &mut HostState, lazy: &mut LazyHost<HostState>, ipc: IpcRequest) {
+    let IpcRequest { request, responder } = ipc;
+    if request.version != tinshell_ipc::PROTOCOL_VERSION {
+        let _ = responder.respond_reply(Reply::error(
+            ErrorKind::Usage,
+            format!("unsupported protocol version {}", request.version),
+        ));
+        return;
+    }
+    match request.call.clone() {
+        Call::Ping => {
+            let _ = responder.respond_reply(Reply::text("pong"));
+        }
+        Call::ListNamespaces => {
+            let namespaces = state.namespaces(lazy);
+            let _ = responder.respond_reply(Reply::json(json!({"namespaces": namespaces})));
+        }
+        Call::LazyStatus => {
+            let loaded = lazy.loaded_apps();
+            let _ = responder.respond_reply(Reply::json(json!({"loaded": loaded})));
+        }
+        Call::Quit => {
+            let _ = responder.respond_reply(Reply::text("ok"));
+            state.quit = true;
+        }
+        Call::Invoke { argv } => {
+            handle_invoke(state, lazy, request, &argv, responder);
+        }
+    }
+}
+
+fn handle_invoke(
+    state: &mut HostState,
+    lazy: &mut LazyHost<HostState>,
+    request: Request,
+    argv: &[String],
+    responder: CommandResponder,
+) {
+    let Some(namespace) = argv.first().map(String::as_str) else {
+        let _ = responder.respond_reply(Reply::error(ErrorKind::Usage, "empty command"));
+        return;
+    };
+    let command = argv.get(1).map(String::as_str);
+    if namespace == "lazy" {
+        if command == Some("status") {
+            let _ = responder.respond_reply(Reply::text(lazy.loaded_apps().join(" ")));
+        } else {
+            let _ = responder.respond_reply(Reply::error(
+                ErrorKind::UnknownCommand,
+                format!("unknown command '{}' under 'lazy'", command.unwrap_or("")),
+            ));
+        }
+        return;
+    }
+    if namespace == state.instance
+        && !state.app_owns_path(namespace, &["quit"])
+        && command == Some("quit")
+    {
+        let _ = responder.respond_reply(Reply::text("quitting"));
+        state.quit = true;
+        return;
+    }
+    if namespace == state.instance
+        && command == Some("debug")
+        && argv.get(2).map(String::as_str) == Some("build")
+        && !state.app_owns_path(namespace, &["debug", "build"])
+    {
+        let _ = responder.respond_reply(Reply::text(format!("set: {}", state.set.join(","))));
+        return;
+    }
+    if lazy.is_registered(namespace) {
+        if command == Some("quit") && argv.len() == 2 {
+            let _ = responder.respond_reply(Reply::text("quitting"));
+            lazy.unload_now(state, namespace, true);
+            return;
+        }
+        if !lazy.is_loaded(namespace) {
+            if !lazy.ensure_loaded(state, namespace) {
+                let detail = lazy.last_error().unwrap_or("mount failed").to_string();
+                let _ = responder.respond_reply(Reply::error(
+                    ErrorKind::Unavailable,
+                    format!("failed to load app '{namespace}': {detail}"),
+                ));
+                return;
+            }
+        } else {
+            let _ = lazy.cancel_unload(namespace);
+        }
+    }
+    if let Some(service) = state.services.get_mut(namespace) {
+        service.serve(request, responder);
+        return;
+    }
+    let _ = responder.respond_reply(Reply::error(
+        ErrorKind::UnknownCommand,
+        format!("unknown namespace '{namespace}'"),
+    ));
+}
+
+/// Run the host binary and convert its result into an exit code.
+pub fn main_exit(args: &[String]) -> ExitCode {
+    ExitCode::from(run(args) as u8)
+}
+
+/// Entry point for the test helper binaries.
+pub fn spawn_command_for_test(
+    host_binary: &Path,
+    set: &str,
+    name: &str,
+    extra: &[String],
+) -> Command {
+    let mut command = Command::new(host_binary);
+    command
+        .arg("internal-serve")
+        .arg("--set")
+        .arg(set)
+        .arg("--name")
+        .arg(name);
+    if !extra.is_empty() {
+        command.arg("--").args(extra);
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_shell_preset_and_sorted_instance_name() {
+        let set = resolve_set("shell").unwrap();
+        let mut expected: Vec<String> = LONG_RUNNING_APPS
+            .iter()
+            .map(|app| (*app).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(set, expected);
+        assert_eq!(default_instance_name("shell", &set), "shell");
+        let combo = resolve_set("notes,dock,dock").unwrap();
+        assert_eq!(combo, vec!["dock".to_string(), "notes".to_string()]);
+        assert_eq!(default_instance_name("notes,dock", &combo), "dock.notes");
+        assert!(has_eager_member(&combo));
+        let lazy_only = resolve_set("notes,files").unwrap();
+        assert!(!has_eager_member(&lazy_only));
+        assert_eq!(
+            default_instance_name("notes,files", &lazy_only),
+            "files.notes"
+        );
+    }
+
+    #[test]
+    fn resolve_set_refuses_unknown_and_empty_apps() {
+        assert_eq!(resolve_set("").unwrap_err(), "empty app set");
+        assert!(
+            resolve_set("bogus")
+                .unwrap_err()
+                .contains("unknown app 'bogus'")
+        );
+    }
+
+    #[test]
+    fn parse_start_options_supports_contract_flags_and_extra_argv() {
+        let args = vec![
+            "--set".to_string(),
+            "notes".to_string(),
+            "--name".to_string(),
+            "notes".to_string(),
+            "--foreground".to_string(),
+            "--".to_string(),
+            "open".to_string(),
+            "foo.md".to_string(),
+        ];
+        let options = parse_start_options(&args).unwrap();
+        assert_eq!(options.set, vec!["notes".to_string()]);
+        assert_eq!(options.name, "notes");
+        assert!(options.foreground);
+        assert_eq!(
+            options.extra_argv,
+            vec!["open".to_string(), "foo.md".to_string()]
+        );
+
+        let positional =
+            parse_start_options(&["dock".to_string(), "open".to_string(), "x".to_string()])
+                .unwrap();
+        assert_eq!(positional.set, vec!["dock".to_string()]);
+        assert_eq!(
+            positional.extra_argv,
+            vec!["open".to_string(), "x".to_string()]
+        );
+        let positional = parse_start_options(&["dock".to_string()]).unwrap();
+        assert_eq!(positional.set, vec!["dock".to_string()]);
+        assert_eq!(positional.name, "dock");
+    }
+
+    #[test]
+    fn parse_start_options_rejects_unsafe_instance_names() {
+        let args = vec![
+            "--set".to_string(),
+            "dock".to_string(),
+            "--name".to_string(),
+            "bad/name".to_string(),
+        ];
+        assert!(parse_start_options(&args).is_err());
+    }
+
+    #[test]
+    fn default_instance_names_match_sorted_sets() {
+        let set = resolve_set("notes,files").unwrap();
+        assert_eq!(default_instance_name("notes,files", &set), "files.notes");
+    }
+
+    #[test]
+    fn host_env_pair_set_omits_shell_for_lazy_only_sets() {
+        let dir = std::env::temp_dir().join(format!("tinshell-host-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", dir.join("home").to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap();
+        let lazy_set = resolve_set("notes").unwrap();
+        let pairs = host_env_pairs(&lazy_set, "notes", &paths);
+        assert!(!pairs.iter().any(|(key, _)| key == "TINSHELL_SHELL"));
+        let eager_set = resolve_set("dock").unwrap();
+        let pairs = host_env_pairs(&eager_set, "dock", &paths);
+        assert!(
+            pairs
+                .iter()
+                .any(|(key, value)| key == "TINSHELL_SHELL" && value == "1")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_wrapper_preserves_extra_argv() {
+        let command = crash_wrapper_command(
+            Path::new("/tmp/crash.log"),
+            Path::new("/tmp/tinshell-host"),
+            &["notes".to_string()],
+            "notes",
+            &["open".to_string(), "a b.md".to_string()],
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"internal-serve".to_string()));
+        assert!(args.contains(&"a b.md".to_string()));
+    }
+}

@@ -1,0 +1,132 @@
+//! Greeter entry binary built over the greeter app crate.
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use tinshell_app::AppEnv;
+use tinshell_greeter::app::GreeterApp;
+use tinshell_greeter::mode::{RunMode, preview_mode_arg};
+use tinshell_paths::{Deployment, SystemEnv};
+
+/// Resolve the instance name used for the greeter IPC socket.
+pub fn socket_instance(deployment: Deployment, identity_instance: &str) -> String {
+    if deployment == Deployment::Production && identity_instance == "shell" {
+        "greeter".to_string()
+    } else {
+        identity_instance.to_string()
+    }
+}
+
+/// Parse an optional preview argument. Returns the preview mode or an error.
+pub fn parse_preview_arg(args: &[String]) -> Result<Option<RunMode>, String> {
+    match args {
+        [] => Ok(None),
+        [one] => preview_mode_arg(one)
+            .map(Some)
+            .ok_or_else(|| format!("unknown preview mode '{one}'")),
+        _ => Err("greeter accepts at most one preview argument".to_string()),
+    }
+}
+
+/// Run the greeter binary.
+pub fn run(args: &[String]) -> ExitCode {
+    let arg_mode = match parse_preview_arg(args) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("tinshell-greeter: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let env = match AppEnv::resolve("greeter", "greeter", &SystemEnv) {
+        Ok(env) => env,
+        Err(error) => {
+            eprintln!("tinshell-greeter: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let mode = arg_mode.unwrap_or_else(|| RunMode::from_env(&SystemEnv));
+    let socket_instance = socket_instance(env.paths.deployment, env.identity.instance());
+    let app = match GreeterApp::mount(env, mode, &[]) {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("tinshell-greeter: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut service = match app.service() {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("tinshell-greeter: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let socket_path = service
+        .state
+        .env
+        .paths
+        .instance_socket_path(&socket_instance);
+    if let Err(error) = service.runtime.attach_ipc(&socket_path) {
+        eprintln!("tinshell-greeter: ipc socket unavailable: {error}");
+    }
+    let mut last_second = Instant::now();
+    loop {
+        if service.state.quit_requested || !service.is_running() {
+            break;
+        }
+        if !service.state.mode.is_preview()
+            && service.state.take_handoff_request()
+            && let Err(error) = service.state.spawn_handoff()
+        {
+            eprintln!("tinshell-greeter: handoff spawn failed: {error}");
+        }
+        if service.state.take_deferred_quit() {
+            break;
+        }
+        if last_second.elapsed() >= Duration::from_secs(1) {
+            last_second = Instant::now();
+            service.state.sync_clock();
+            if !service.state.settings.dock_applets.is_empty() {
+                let _ = service.state.poll_session_socket();
+            }
+        }
+        match service.poll(Some(Duration::from_millis(100))) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("tinshell-greeter: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_shell_identity_uses_greeter_socket_name() {
+        assert_eq!(socket_instance(Deployment::Production, "shell"), "greeter");
+        assert_eq!(socket_instance(Deployment::Development, "shell"), "shell");
+        assert_eq!(socket_instance(Deployment::Development, "v2dev"), "v2dev");
+    }
+
+    #[test]
+    fn preview_arg_accepts_documented_values_and_rejects_others() {
+        assert_eq!(parse_preview_arg(&[]), Ok(None));
+        assert_eq!(
+            parse_preview_arg(&["1".to_string()]),
+            Ok(Some(RunMode::PreviewLogin))
+        );
+        assert_eq!(
+            parse_preview_arg(&["login".to_string()]),
+            Ok(Some(RunMode::PreviewLogin))
+        );
+        assert_eq!(
+            parse_preview_arg(&["lock".to_string()]),
+            Ok(Some(RunMode::PreviewLock))
+        );
+        assert!(parse_preview_arg(&["harness".to_string()]).is_err());
+        assert!(parse_preview_arg(&["a".to_string(), "b".to_string()]).is_err());
+    }
+}

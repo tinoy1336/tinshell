@@ -414,11 +414,22 @@ dependencies = [
  "byteorder-lite",
  "color_quant",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -615,6 +626,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-error"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -787,6 +804,7 @@ dependencies = [
 name = "tinshell-annotate"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -794,6 +812,8 @@ dependencies = [
  "tinshell-config",
  "tinshell-draw",
  "tinshell-ipc",
+ "tinshell-log",
+ "tinshell-media",
  "tinshell-paths",
  "tinshell-state",
  "tinshell-ui",
@@ -842,6 +862,36 @@ dependencies = [
  "tinshell-theme",
  "tinshell-ui",
  "tinshell-window",
+]
+
+[[package]]
+name = "tinshell-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tinshell-annotate",
+ "tinshell-app",
+ "tinshell-clipboard",
+ "tinshell-dock",
+ "tinshell-files",
+ "tinshell-fs",
+ "tinshell-greeter",
+ "tinshell-ipc",
+ "tinshell-keyboard",
+ "tinshell-launcher",
+ "tinshell-log",
+ "tinshell-media",
+ "tinshell-notes",
+ "tinshell-notifications",
+ "tinshell-paths",
+ "tinshell-polkit",
+ "tinshell-portal",
+ "tinshell-promptd",
+ "tinshell-services",
+ "tinshell-theme",
 ]
 
 [[package]]
@@ -1000,6 +1050,8 @@ dependencies = [
 name = "tinshell-media"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
+ "image",
  "serde",
  "serde_json",
  "thiserror",

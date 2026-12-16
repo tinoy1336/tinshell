@@ -1,0 +1,66 @@
+[package]
+name = "tinshell-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tinshell-annotate = { path = "../tinshell-annotate" }
+tinshell-app = { path = "../tinshell-app" }
+tinshell-clipboard = { path = "../tinshell-clipboard" }
+tinshell-dock = { path = "../tinshell-dock" }
+tinshell-files = { path = "../tinshell-files" }
+tinshell-fs = { path = "../tinshell-fs" }
+tinshell-greeter = { path = "../tinshell-greeter" }
+tinshell-ipc = { path = "../tinshell-ipc" }
+tinshell-keyboard = { path = "../tinshell-keyboard" }
+tinshell-launcher = { path = "../tinshell-launcher" }
+tinshell-log = { path = "../tinshell-log" }
+tinshell-media = { path = "../tinshell-media" }
+tinshell-notes = { path = "../tinshell-notes" }
+tinshell-notifications = { path = "../tinshell-notifications" }
+tinshell-paths = { path = "../tinshell-paths" }
+tinshell-polkit = { path = "../tinshell-polkit" }
+tinshell-portal = { path = "../tinshell-portal" }
+tinshell-promptd = { path = "../tinshell-promptd" }
+tinshell-services = { path = "../tinshell-services" }
+tinshell-theme = { path = "../tinshell-theme" }
+
+[[bin]]
+name = "tinshell-host"
+path = "src/bin/tinshell-host.rs"
+
+[[bin]]
+name = "tinshell-mode"
+path = "src/bin/tinshell-mode.rs"
+
+[[bin]]
+name = "tinshell-route"
+path = "src/bin/tinshell-route.rs"
+
+[[bin]]
+name = "tinshell-boot"
+path = "src/bin/tinshell-boot.rs"
+
+[[bin]]
+name = "tinshell-greeter"
+path = "src/bin/tinshell-greeter.rs"
+
+[[bin]]
+name = "tinshell-rules"
+path = "src/bin/tinshell-rules.rs"
+
+[[bin]]
+name = "tinshell-palette"
+path = "src/bin/tinshell-palette.rs"
+
+[[bin]]
+name = "tinshell-emoji"
+path = "src/bin/tinshell-emoji.rs"
