@@ -1,0 +1,1429 @@
+//! One annotation editor window's state, interactions, edits and persistence.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde_json::json;
+use tinshell_config::ConfigStore;
+use tinshell_paths::Paths;
+use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::{Key, Modifiers, WidgetId};
+use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
+
+use crate::canvas::{LoadedImage, fit_transform, window_to_image};
+use crate::config::AnnotateConfig;
+use crate::effects::SideEffects;
+use crate::export::{export_path, load_image, render_composite, write_png};
+use crate::layout::{
+    CARD_MIN_HEIGHT, CARD_MIN_WIDTH, PopoverLayout, hit_map, layout as compute_layout,
+    layout_popovers, slider_x_for_width, width_from_slider_x,
+};
+use crate::state::AnnotateState;
+use crate::tools::{Stroke, ToolMode};
+
+/// How long a transient status flash stays visible.
+pub const FLASH_TIMEOUT_MS: u64 = 1500;
+/// Fallback ink when neither state nor config supplies a colour.
+pub const FALLBACK_ACCENT: &str = "#8ab5f7";
+
+/// Command effect requested by a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCommand {
+    None,
+    Save,
+    SaveAs,
+    Copy,
+}
+
+/// Action produced by a control click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorAction {
+    None,
+    Save,
+    SaveAs,
+    Copy,
+    PickCustomColour,
+    ColourSelected(String),
+}
+
+/// Result of a save or copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveResult {
+    pub ok: bool,
+    pub path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl SaveResult {
+    pub fn ok(path: Option<PathBuf>) -> Self {
+        Self {
+            ok: true,
+            path,
+            error: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            path: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragState {
+    last_start: (f64, f64),
+}
+
+/// Text placement popover state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextPopover {
+    pub anchor: (f64, f64),
+    pub img_pos: [f64; 2],
+    pub input: String,
+}
+
+/// One editor window.
+pub struct EditorWindow {
+    pub id: u64,
+    frame: CardFrame,
+    pub image: Option<LoadedImage>,
+    pub strokes: Vec<Stroke>,
+    redo_stack: Vec<Stroke>,
+    pub mode: ToolMode,
+    pub colour: String,
+    pub dirty: bool,
+    pub working_path: Option<PathBuf>,
+    pub source_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub flash: Option<String>,
+    flash_until: Option<Instant>,
+    pub last_scale: f64,
+    drag: Option<DragState>,
+    dragged_this_press: bool,
+    pub text_popover: Option<TextPopover>,
+    pub colour_popover_open: bool,
+    pub width_popover_open: bool,
+    pub width_live: i32,
+    width_saved: i32,
+    pub recent_chips: Vec<String>,
+    pub tools_scroll: f64,
+    pub hovered: Option<WidgetId>,
+    pub pressed: Option<WidgetId>,
+    pub focused: Option<WidgetId>,
+    torn_down: bool,
+}
+
+impl EditorWindow {
+    /// Create an empty editor window with its initial ink from colour history.
+    pub fn new(id: u64, config: &ConfigStore, state: &mut AnnotateState) -> Self {
+        let values = AnnotateConfig::from_store(config);
+        let recent = state.recent_colours(config);
+        let colour = recent
+            .first()
+            .cloned()
+            .or_else(|| values.colours.first().cloned())
+            .unwrap_or_else(|| FALLBACK_ACCENT.to_string());
+        state.remember_colour(config, &colour);
+        let width_live = values.line_width.round().clamp(1.0, 24.0) as i32;
+        let frame = CardFrame::new(
+            CardFrameSpec::new(
+                "annotate",
+                "annotate",
+                values.default_width,
+                values.default_height,
+            )
+            .min_size(CARD_MIN_WIDTH, CARD_MIN_HEIGHT),
+        );
+        Self {
+            id,
+            frame,
+            image: None,
+            strokes: Vec::new(),
+            redo_stack: Vec::new(),
+            mode: ToolMode::Freehand,
+            colour,
+            dirty: false,
+            working_path: None,
+            source_path: None,
+            error: None,
+            flash: None,
+            flash_until: None,
+            last_scale: 1.0,
+            drag: None,
+            dragged_this_press: false,
+            text_popover: None,
+            colour_popover_open: false,
+            width_popover_open: false,
+            width_live,
+            width_saved: width_live,
+            recent_chips: recent,
+            tools_scroll: 0.0,
+            hovered: None,
+            pressed: None,
+            focused: None,
+            torn_down: false,
+        }
+    }
+
+    /// Size the window maps at: the configured size raised by the content
+    /// minimum.
+    pub fn mapped_size(&self, config: &ConfigStore) -> (f64, f64) {
+        let values = AnnotateConfig::from_store(config);
+        (
+            values.default_width.max(CARD_MIN_WIDTH),
+            values.default_height.max(CARD_MIN_HEIGHT),
+        )
+    }
+
+    /// Window descriptor for this editor.
+    pub fn window_spec(&self, identity: &WindowIdentity) -> WindowSpec {
+        self.frame.window_spec(identity, WindowAppId::Annotate)
+    }
+
+    pub fn title(&self) -> &str {
+        self.frame.title()
+    }
+
+    pub fn is_presented(&self) -> bool {
+        self.frame.is_presented()
+    }
+
+    pub fn is_torn_down(&self) -> bool {
+        self.torn_down
+    }
+
+    pub fn present(&mut self) {
+        self.frame.present();
+    }
+
+    pub fn close_frame(&mut self) {
+        self.frame.close();
+        self.frame.destroy();
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.strokes.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Load a new source image, or clear the editor with `None`.
+    pub fn load(&mut self, path: Option<&Path>) {
+        self.error = None;
+        self.working_path = None;
+        let Some(path) = path else {
+            self.image = None;
+            self.source_path = None;
+            self.reset_history();
+            self.dirty = false;
+            self.frame.set_title("annotate");
+            return;
+        };
+        if !path.exists() {
+            self.error = Some(format!("file not found: {}", path.display()));
+            self.image = None;
+            self.source_path = None;
+            self.reset_history();
+            self.dirty = false;
+            return;
+        }
+        match load_image(path) {
+            Ok(surface) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                self.image = Some(LoadedImage {
+                    path: path.to_path_buf(),
+                    surface,
+                });
+                self.source_path = Some(path.to_path_buf());
+                self.frame.set_title(name);
+                self.reset_history();
+                self.dirty = false;
+            }
+            Err(error) => {
+                self.error = Some(format!("cannot load image: {error}"));
+                self.image = None;
+                self.source_path = None;
+                self.reset_history();
+                self.dirty = false;
+            }
+        }
+    }
+
+    fn reset_history(&mut self) {
+        self.strokes.clear();
+        self.redo_stack.clear();
+    }
+
+    fn mark_drawn(&mut self) {
+        self.redo_stack.clear();
+        self.dirty = true;
+    }
+
+    /// Status bar text for the current state.
+    pub fn status_text(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("error: {error}");
+        }
+        let Some(image) = &self.image else {
+            return "no image".to_string();
+        };
+        let path = self.working_path.as_deref().unwrap_or(&image.path);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let mut parts = vec![
+            format!("{}%", (self.last_scale * 100.0).round() as i64),
+            name,
+        ];
+        if self.dirty {
+            parts.push("unsaved".to_string());
+        }
+        if let Some(flash) = &self.flash
+            && self
+                .flash_until
+                .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            parts.push(flash.clone());
+        }
+        parts.join("  ·  ")
+    }
+
+    /// Set a transient status flash. The caller clears it after the timeout.
+    pub fn set_flash(&mut self, text: impl Into<String>) {
+        self.flash = Some(text.into());
+        self.flash_until =
+            Some(Instant::now() + std::time::Duration::from_millis(FLASH_TIMEOUT_MS));
+    }
+
+    pub fn clear_flash(&mut self) {
+        self.flash = None;
+        self.flash_until = None;
+    }
+
+    pub fn set_mode(&mut self, mode: ToolMode) {
+        self.mode = mode;
+    }
+
+    pub fn set_colour(&mut self, colour: impl Into<String>) {
+        self.colour = colour.into();
+    }
+
+    pub fn refresh_recent(&mut self, state: &mut AnnotateState, config: &ConfigStore) {
+        self.recent_chips = state.recent_colours(config);
+    }
+
+    pub fn undo(&mut self) {
+        let Some(stroke) = self.strokes.pop() else {
+            return;
+        };
+        self.redo_stack.push(stroke);
+        self.dirty = !self.strokes.is_empty();
+    }
+
+    pub fn redo(&mut self) {
+        let Some(stroke) = self.redo_stack.pop() else {
+            return;
+        };
+        self.strokes.push(stroke);
+        self.dirty = true;
+    }
+
+    pub fn clear_all(&mut self) {
+        if self.strokes.is_empty() {
+            return;
+        }
+        self.reset_history();
+        self.dirty = false;
+    }
+
+    /// Layout for the current window size and tool-row scroll.
+    pub fn layout(&self, width: f64, height: f64) -> crate::layout::EditorLayout {
+        compute_layout(width, height, self.tools_scroll)
+    }
+
+    /// Lay out any open popovers for the current state.
+    pub fn popover_layout(&self, width: f64, height: f64) -> PopoverLayout {
+        layout_popovers(
+            width,
+            height,
+            self.tools_scroll,
+            self.colour_popover_open,
+            self.recent_chips.len(),
+            self.width_popover_open,
+            self.text_popover
+                .as_ref()
+                .map(|popover| [popover.anchor.0, popover.anchor.1]),
+        )
+    }
+
+    /// Hit map for the current frame.
+    pub fn hit_map(&self, width: f64, height: f64) -> tinshell_ui::HitMap {
+        hit_map(
+            width,
+            height,
+            self.tools_scroll,
+            self.colour_popover_open,
+            self.recent_chips.len(),
+            self.width_popover_open,
+            self.text_popover.is_some(),
+            self.text_popover
+                .as_ref()
+                .map(|popover| [popover.anchor.0, popover.anchor.1]),
+        )
+    }
+
+    /// Update hover state from a pointer position.
+    pub fn pointer_move(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        let map = self.hit_map(width, height);
+        self.hovered = map.hit(tinshell_draw::Point::new(x, y));
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.hovered = None;
+    }
+
+    /// Pan the leading tool row by one wheel notch delta.
+    pub fn scroll_tools(&mut self, delta_y: f64, window_width: f64) {
+        let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
+        self.tools_scroll =
+            (self.tools_scroll + delta_y * crate::layout::WHEEL_PAN_PX).clamp(0.0, max);
+    }
+
+    /// Press at a window-local point.
+    pub fn pointer_down(&mut self, x: f64, y: f64, width: f64, height: f64) -> Option<WidgetId> {
+        let map = self.hit_map(width, height);
+        let point = tinshell_draw::Point::new(x, y);
+        let target = map.hit(point);
+        self.pressed = target;
+        self.focused = map.resolve_focus(target);
+        target
+    }
+
+    /// Release at a window-local point; returns the clicked control.
+    pub fn pointer_up(&mut self, x: f64, y: f64, width: f64, height: f64) -> Option<WidgetId> {
+        let map = self.hit_map(width, height);
+        let target = map.hit(tinshell_draw::Point::new(x, y));
+        let pressed = self.pressed.take();
+        match (pressed, target) {
+            (Some(pressed), Some(released)) if pressed == released => Some(released),
+            _ => None,
+        }
+    }
+
+    fn popover_open(&self) -> bool {
+        self.colour_popover_open || self.width_popover_open || self.text_popover.is_some()
+    }
+
+    fn is_popover_widget(id: WidgetId) -> bool {
+        id == crate::layout::ids::POPOVER_BLOCK
+            || id == crate::layout::ids::CUSTOM_COLOUR
+            || id == crate::layout::ids::WIDTH_SLIDER
+            || id == crate::layout::ids::TEXT_ENTRY
+            || crate::layout::ids::chip_index(id).is_some()
+    }
+
+    /// Close every popover, committing a pending slider width.
+    pub fn close_popovers(&mut self, config: &mut ConfigStore) {
+        if self.width_popover_open {
+            self.width_popover_open = false;
+            let _ = self.commit_width(config);
+        }
+        self.colour_popover_open = false;
+        self.text_popover = None;
+    }
+
+    fn commit_width(&mut self, config: &mut ConfigStore) -> Result<(), String> {
+        if self.width_live == self.width_saved {
+            return Ok(());
+        }
+        config
+            .set("tools.lineWidth", json!(self.width_live))
+            .map_err(|error| error.to_string())?;
+        self.width_saved = self.width_live;
+        Ok(())
+    }
+
+    /// Change the live width while the slider is dragged.
+    pub fn set_width_live(&mut self, width: i32, config: &mut ConfigStore) {
+        let value = width.clamp(1, 24);
+        if value == self.width_live {
+            return;
+        }
+        self.width_live = value;
+        config.set_live("tools.lineWidth", json!(value));
+    }
+
+    /// Update the slider from a window-local pointer x.
+    pub fn drag_width_slider(
+        &mut self,
+        window_x: f64,
+        window_width: f64,
+        window_height: f64,
+        config: &mut ConfigStore,
+    ) {
+        let popovers = self.popover_layout(window_width, window_height);
+        let Some(width_box) = popovers.width else {
+            return;
+        };
+        let inner_x = width_box.rect.x + crate::layout::POPOVER_BORDER + crate::layout::POPOVER_PAD;
+        let scale_width = crate::layout::POPOVER_WIDTH - 30.0;
+        let value = width_from_slider_x(inner_x, scale_width, window_x);
+        self.set_width_live(value, config);
+    }
+
+    /// x position of the slider knob for the current width.
+    pub fn slider_x(&self, window_width: f64, window_height: f64) -> Option<f64> {
+        let popovers = self.popover_layout(window_width, window_height);
+        let width_box = popovers.width?;
+        let inner_x = width_box.rect.x + crate::layout::POPOVER_BORDER + crate::layout::POPOVER_PAD;
+        Some(slider_x_for_width(
+            inner_x,
+            crate::layout::POPOVER_WIDTH - 30.0,
+            self.width_live,
+        ))
+    }
+
+    /// Apply a control click. Popover clicks stay inside the editor; header
+    /// actions are returned for the app to run.
+    pub fn click_control(
+        &mut self,
+        id: WidgetId,
+        config: &mut ConfigStore,
+        state: &mut AnnotateState,
+    ) -> EditorAction {
+        use crate::layout::ids;
+        if self.popover_open() && !Self::is_popover_widget(id) && id != ids::CANVAS {
+            self.close_popovers(config);
+            return EditorAction::None;
+        }
+        if id == ids::POPOVER_BLOCK {
+            return EditorAction::None;
+        }
+        if let Some(index) = ids::chip_index(id) {
+            if let Some(colour) = self.recent_chips.get(index).cloned() {
+                self.set_colour(colour.clone());
+                state.remember_colour(config, &colour);
+                self.colour_popover_open = false;
+                return EditorAction::ColourSelected(colour);
+            }
+            return EditorAction::None;
+        }
+        if id == ids::CUSTOM_COLOUR {
+            self.colour_popover_open = false;
+            return EditorAction::PickCustomColour;
+        }
+        if id == ids::WIDTH_SLIDER {
+            return EditorAction::None;
+        }
+        if id == ids::TEXT_ENTRY {
+            self.focused = Some(id);
+            return EditorAction::None;
+        }
+        if self.popover_open()
+            && id != ids::COLOUR_WELL
+            && id != ids::WIDTH
+            && id != ids::SAVE
+            && id != ids::SAVE_AS
+            && id != ids::COPY
+        {
+            self.close_popovers(config);
+            return EditorAction::None;
+        }
+        match id {
+            ids::FREEHAND => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Freehand);
+            }
+            ids::HIGHLIGHT => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Highlight);
+            }
+            ids::ARROW => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Arrow);
+            }
+            ids::RECT => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Rect);
+            }
+            ids::ELLIPSE => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Ellipse);
+            }
+            ids::TEXT => {
+                self.close_popovers(config);
+                self.set_mode(ToolMode::Text);
+            }
+            ids::COLOUR_WELL => {
+                if self.width_popover_open {
+                    self.width_popover_open = false;
+                    let _ = self.commit_width(config);
+                }
+                self.colour_popover_open = !self.colour_popover_open;
+                if self.colour_popover_open {
+                    self.refresh_recent(state, config);
+                }
+            }
+            ids::WIDTH => {
+                self.colour_popover_open = false;
+                self.width_popover_open = !self.width_popover_open;
+                if self.width_popover_open {
+                    let value = AnnotateConfig::from_store(config)
+                        .line_width
+                        .round()
+                        .clamp(1.0, 24.0) as i32;
+                    self.width_live = value;
+                } else {
+                    let _ = self.commit_width(config);
+                }
+            }
+            ids::UNDO => {
+                self.close_popovers(config);
+                self.undo();
+            }
+            ids::REDO => {
+                self.close_popovers(config);
+                self.redo();
+            }
+            ids::CLEAR => {
+                self.close_popovers(config);
+                self.clear_all();
+            }
+            ids::COPY => {
+                self.close_popovers(config);
+                return EditorAction::Copy;
+            }
+            ids::SAVE_AS => {
+                self.close_popovers(config);
+                return EditorAction::SaveAs;
+            }
+            ids::SAVE => {
+                self.close_popovers(config);
+                return EditorAction::Save;
+            }
+            _ => {}
+        }
+        EditorAction::None
+    }
+
+    /// Record a colour picked from the custom dialog.
+    pub fn apply_custom_colour(
+        &mut self,
+        colour: impl Into<String>,
+        config: &mut ConfigStore,
+        state: &mut AnnotateState,
+    ) {
+        let colour = colour.into();
+        self.set_colour(colour.clone());
+        state.remember_colour(config, &colour);
+        self.refresh_recent(state, config);
+        self.colour_popover_open = false;
+    }
+
+    pub fn is_typing(&self) -> bool {
+        self.text_popover.is_some()
+    }
+
+    fn push_stroke(&mut self, stroke: Stroke) {
+        self.strokes.push(stroke);
+        self.mark_drawn();
+    }
+
+    /// Start a canvas drag gesture.
+    pub fn drag_begin(
+        &mut self,
+        window_x: f64,
+        window_y: f64,
+        width: f64,
+        height: f64,
+        config: &ConfigStore,
+    ) {
+        if self.image.is_none() || self.mode == ToolMode::Text {
+            return;
+        }
+        let body = self.layout(width, height).body;
+        let Some(image) = &self.image else {
+            return;
+        };
+        let Some(point) = window_to_image(image.width(), image.height(), body, window_x, window_y)
+        else {
+            return;
+        };
+        self.dragged_this_press = true;
+        self.drag = Some(DragState {
+            last_start: (window_x, window_y),
+        });
+        let line_width = AnnotateConfig::from_store(config).line_width;
+        let stroke = match self.mode {
+            ToolMode::Freehand | ToolMode::Highlight => Stroke::Freehand {
+                colour: self.colour.clone(),
+                width: line_width,
+                points: vec![point],
+                highlighter: self.mode == ToolMode::Highlight,
+            },
+            ToolMode::Arrow => Stroke::Arrow {
+                colour: self.colour.clone(),
+                width: line_width,
+                from: point,
+                to: point,
+            },
+            ToolMode::Rect | ToolMode::Ellipse => Stroke::Rect {
+                colour: self.colour.clone(),
+                width: line_width,
+                from: point,
+                to: point,
+                ellipse: self.mode == ToolMode::Ellipse,
+            },
+            ToolMode::Text => return,
+        };
+        self.push_stroke(stroke);
+    }
+
+    /// Update the active drag stroke from the press origin plus offset.
+    pub fn drag_update(&mut self, dx: f64, dy: f64, width: f64, height: f64) {
+        if self.image.is_none() || self.mode == ToolMode::Text {
+            return;
+        }
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let body = self.layout(width, height).body;
+        let Some(image) = &self.image else {
+            return;
+        };
+        let Some(current) = window_to_image(
+            image.width(),
+            image.height(),
+            body,
+            drag.last_start.0 + dx,
+            drag.last_start.1 + dy,
+        ) else {
+            return;
+        };
+        let Some(last) = self.strokes.last_mut() else {
+            return;
+        };
+        match last {
+            Stroke::Freehand { points, .. } => {
+                points.push(current);
+            }
+            Stroke::Arrow { to, .. } => {
+                *to = current;
+            }
+            Stroke::Rect { to, .. } => {
+                *to = current;
+            }
+            Stroke::Text { .. } => {}
+        }
+    }
+
+    pub fn drag_end(&mut self) {
+        self.drag = None;
+    }
+
+    pub fn click_pressed(&mut self) {
+        self.dragged_this_press = false;
+    }
+
+    /// Finish a canvas click release and place single dots or open text entry.
+    pub fn click_released(
+        &mut self,
+        window_x: f64,
+        window_y: f64,
+        width: f64,
+        height: f64,
+        config: &mut ConfigStore,
+    ) {
+        if self.image.is_none() {
+            return;
+        }
+        if self.colour_popover_open || self.width_popover_open {
+            self.close_popovers(config);
+            return;
+        }
+        if self.dragged_this_press {
+            return;
+        }
+        let body = self.layout(width, height).body;
+        let Some(image) = &self.image else {
+            return;
+        };
+        let Some(point) = window_to_image(image.width(), image.height(), body, window_x, window_y)
+        else {
+            return;
+        };
+        match self.mode {
+            ToolMode::Text => {
+                self.text_popover = Some(TextPopover {
+                    anchor: (window_x, window_y),
+                    img_pos: point,
+                    input: String::new(),
+                });
+            }
+            ToolMode::Freehand | ToolMode::Highlight => {
+                let line_width = AnnotateConfig::from_store(config).line_width;
+                let stroke = Stroke::Freehand {
+                    colour: self.colour.clone(),
+                    width: line_width,
+                    points: vec![point],
+                    highlighter: self.mode == ToolMode::Highlight,
+                };
+                self.push_stroke(stroke);
+            }
+            ToolMode::Arrow | ToolMode::Rect | ToolMode::Ellipse => {}
+        }
+    }
+
+    /// Push one character into the open text entry.
+    pub fn text_push_char(&mut self, ch: char) {
+        if let Some(popover) = &mut self.text_popover {
+            popover.input.push(ch);
+        }
+    }
+
+    /// Remove the last character from the open text entry.
+    pub fn text_backspace(&mut self) {
+        if let Some(popover) = &mut self.text_popover {
+            popover.input.pop();
+        }
+    }
+
+    /// Commit the text entry as a text stroke when non-empty.
+    pub fn commit_text(&mut self, config: &ConfigStore) {
+        let Some(popover) = self.text_popover.take() else {
+            return;
+        };
+        let text = popover.input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let values = AnnotateConfig::from_store(config);
+        self.push_stroke(Stroke::Text {
+            colour: self.colour.clone(),
+            width: values.line_width,
+            pos: popover.img_pos,
+            text,
+            font_size: values.font_size,
+        });
+    }
+
+    /// Dismiss the text popover without adding a stroke.
+    pub fn cancel_text(&mut self) {
+        self.text_popover = None;
+    }
+
+    /// Handle one key press. Returns a save or copy action for the app.
+    pub fn key_down(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        config: &mut ConfigStore,
+    ) -> KeyCommand {
+        if self.text_popover.is_some() {
+            match key {
+                Key::Enter => {
+                    self.commit_text(config);
+                    return KeyCommand::None;
+                }
+                Key::Escape => {
+                    self.cancel_text();
+                    return KeyCommand::None;
+                }
+                Key::Backspace => {
+                    self.text_backspace();
+                    return KeyCommand::None;
+                }
+                Key::Character(ch) if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key => {
+                    self.text_push_char(ch);
+                    return KeyCommand::None;
+                }
+                _ => {}
+            }
+        }
+        if key == Key::Escape {
+            if self.colour_popover_open || self.width_popover_open {
+                self.close_popovers(config);
+            } else if self.text_popover.is_some() {
+                self.cancel_text();
+            }
+            return KeyCommand::None;
+        }
+        let lower = match key {
+            Key::Character(ch) => Some(ch.to_ascii_lowercase()),
+            _ => None,
+        };
+        if modifiers.ctrl && lower.is_some() {
+            let letter = lower.unwrap_or('\0');
+            match (letter, modifiers.shift) {
+                ('z', true) => self.redo(),
+                ('z', false) => self.undo(),
+                ('s', true) => return KeyCommand::SaveAs,
+                ('s', false) => return KeyCommand::Save,
+                ('c', false) => return KeyCommand::Copy,
+                _ => {}
+            }
+            return KeyCommand::None;
+        }
+        if self.text_popover.is_some() {
+            return KeyCommand::None;
+        }
+        if modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.super_key {
+            return KeyCommand::None;
+        }
+        let mode = match key {
+            Key::Character('p') => Some(ToolMode::Freehand),
+            Key::Character('h') => Some(ToolMode::Highlight),
+            Key::Character('a') => Some(ToolMode::Arrow),
+            Key::Character('r') => Some(ToolMode::Rect),
+            Key::Character('e') => Some(ToolMode::Ellipse),
+            Key::Character('t') => Some(ToolMode::Text),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            self.set_mode(mode);
+        }
+        KeyCommand::None
+    }
+
+    /// Save the newest image and strokes to the working path or derived path.
+    pub fn save(&mut self, config: &ConfigStore, effects: &dyn SideEffects) -> SaveResult {
+        let Some(image) = &self.image else {
+            return SaveResult::error("no image loaded");
+        };
+        let path = self.working_path.clone().unwrap_or_else(|| {
+            export_path(&image.path, &AnnotateConfig::from_store(config).suffix)
+        });
+        self.write_composite(&path, config, effects)
+    }
+
+    /// Save the composite to an explicit destination and adopt it.
+    pub fn save_as(
+        &mut self,
+        path: PathBuf,
+        config: &ConfigStore,
+        effects: &dyn SideEffects,
+    ) -> SaveResult {
+        let result = self.write_composite(&path, config, effects);
+        if result.ok {
+            let title = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.frame.set_title(title);
+        }
+        result
+    }
+
+    fn write_composite(
+        &mut self,
+        path: &Path,
+        config: &ConfigStore,
+        effects: &dyn SideEffects,
+    ) -> SaveResult {
+        let Some(image) = &self.image else {
+            return SaveResult::error("no image loaded");
+        };
+        let composite = match render_composite(&image.surface, &self.strokes) {
+            Ok(surface) => surface,
+            Err(error) => return SaveResult::error(error.to_string()),
+        };
+        if let Err(error) = write_png(&composite, path) {
+            return SaveResult::error(error.to_string());
+        }
+        self.working_path = Some(path.to_path_buf());
+        self.dirty = false;
+        effects.notify_saved(path);
+        if AnnotateConfig::from_store(config).copy_to_clipboard {
+            effects.copy_text(&path.to_string_lossy());
+        }
+        SaveResult::ok(Some(path.to_path_buf()))
+    }
+
+    /// Put the annotated image on the clipboard through a scratch PNG.
+    pub fn copy_image(&mut self, paths: &Paths, effects: &dyn SideEffects) -> SaveResult {
+        let Some(image) = &self.image else {
+            return SaveResult::error("no image loaded");
+        };
+        let composite = match render_composite(&image.surface, &self.strokes) {
+            Ok(surface) => surface,
+            Err(error) => {
+                self.set_flash("copy failed");
+                return SaveResult::error(error.to_string());
+            }
+        };
+        let scratch = paths.runtime_home.join("annotate-copy.png");
+        if let Err(error) = write_png(&composite, &scratch) {
+            self.set_flash("copy failed");
+            return SaveResult::error(error.to_string());
+        }
+        effects.copy_image_file(&scratch);
+        self.set_flash("copied");
+        SaveResult::ok(None)
+    }
+
+    /// Tear down this window before destroying it. Idempotent.
+    pub fn teardown(&mut self, config: &mut ConfigStore) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        let _ = self.commit_width(config);
+        self.colour_popover_open = false;
+        self.width_popover_open = false;
+        self.text_popover = None;
+        self.image = None;
+        self.source_path = None;
+        self.reset_history();
+        self.frame.destroy();
+    }
+
+    /// Fit scale for the current image and canvas size.
+    pub fn fit_scale_for(&self, width: f64, height: f64) -> f64 {
+        let Some(image) = &self.image else {
+            return 1.0;
+        };
+        let body = self.layout(width, height).body;
+        let transform = fit_transform(image.width(), image.height(), body);
+        if transform.scale > 0.0 {
+            transform.scale
+        } else {
+            1.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::SideEffects;
+    use crate::state::AnnotateState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use tinshell_ui::{HeadlessSurface, Paint, Rect, RenderTarget};
+
+    #[derive(Default)]
+    struct Recorded {
+        notified: Vec<PathBuf>,
+        copied_images: Vec<PathBuf>,
+        copied_texts: Vec<String>,
+    }
+
+    struct FakeEffects(Rc<RefCell<Recorded>>);
+
+    impl SideEffects for FakeEffects {
+        fn notify_saved(&self, path: &Path) {
+            self.0.borrow_mut().notified.push(path.to_path_buf());
+        }
+
+        fn copy_image_file(&self, path: &Path) {
+            self.0.borrow_mut().copied_images.push(path.to_path_buf());
+        }
+
+        fn copy_text(&self, text: &str) {
+            self.0.borrow_mut().copied_texts.push(text.to_string());
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-annotate-editor-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn env_paths(dir: &Path) -> Paths {
+        let env = tinshell_paths::MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        Paths::resolve(&env).unwrap()
+    }
+
+    fn fixture_png(dir: &Path, name: &str, width: f64, height: f64) -> PathBuf {
+        let bytes = HeadlessSurface::render_png(RenderTarget::new(width, height, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, width, height),
+                Paint::from_rgb8(30, 60, 90, 1.0),
+            );
+        })
+        .unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn set_up(name: &str) -> (PathBuf, Paths, ConfigStore, AnnotateState) {
+        let dir = scratch(name);
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let state = AnnotateState::for_paths(&paths);
+        (dir, paths, config, state)
+    }
+
+    #[test]
+    fn load_reports_missing_and_corrupt_files_and_clears_on_none() {
+        let (dir, _paths, config, mut state) = set_up("load");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let missing = dir.join("missing.png");
+        editor.load(Some(&missing));
+        assert_eq!(
+            editor.status_text(),
+            format!("error: file not found: {}", missing.display())
+        );
+        assert!(editor.image.is_none());
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not a png").unwrap();
+        editor.load(Some(&bad));
+        assert!(
+            editor
+                .status_text()
+                .starts_with("error: cannot load image:")
+        );
+        let good = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        editor.load(Some(&good));
+        assert!(editor.image.is_some());
+        assert_eq!(editor.title(), "shot.png");
+        assert_eq!(editor.status_text(), "100%  ·  shot.png");
+        editor.load(None);
+        assert!(editor.image.is_none());
+        assert_eq!(editor.title(), "annotate");
+        assert_eq!(editor.status_text(), "no image");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undo_redo_and_clear_follow_stack_semantics() {
+        let (dir, _paths, config, mut state) = set_up("undo");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        assert!(!editor.can_undo());
+        assert!(!editor.can_redo());
+        editor.drag_begin(10.0, 60.0, 630.0, 450.0, &config);
+        editor.drag_update(10.0, 4.0, 630.0, 450.0);
+        editor.drag_end();
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        editor.undo();
+        assert!(editor.strokes.is_empty());
+        assert!(editor.redo_depth() == 1);
+        assert!(!editor.dirty);
+        editor.redo();
+        assert_eq!(editor.strokes.len(), 1);
+        assert!(editor.dirty);
+        assert_eq!(editor.redo_depth(), 0);
+        editor.clear_all();
+        assert!(editor.strokes.is_empty());
+        assert!(!editor.dirty);
+        editor.clear_all();
+        assert!(editor.strokes.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_builds_each_stroke_type_and_ignores_text_tool() {
+        let (dir, _paths, config, mut state) = set_up("drag");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Freehand);
+        editor.drag_begin(100.0, 100.0, 630.0, 450.0, &config);
+        editor.drag_update(20.0, 10.0, 630.0, 450.0);
+        editor.drag_end();
+        match &editor.strokes[0] {
+            Stroke::Freehand { points, .. } => assert_eq!(points.len(), 2),
+            other => panic!("expected freehand, got {other:?}"),
+        }
+        editor.set_mode(ToolMode::Highlight);
+        editor.drag_begin(100.0, 100.0, 630.0, 450.0, &config);
+        editor.drag_end();
+        match &editor.strokes[1] {
+            Stroke::Freehand { highlighter, .. } => assert!(*highlighter),
+            other => panic!("expected highlighter, got {other:?}"),
+        }
+        editor.set_mode(ToolMode::Arrow);
+        editor.drag_begin(100.0, 100.0, 630.0, 450.0, &config);
+        editor.drag_update(30.0, 0.0, 630.0, 450.0);
+        editor.drag_end();
+        assert!(matches!(editor.strokes[2], Stroke::Arrow { .. }));
+        editor.set_mode(ToolMode::Ellipse);
+        editor.drag_begin(120.0, 120.0, 630.0, 450.0, &config);
+        editor.drag_update(30.0, 20.0, 630.0, 450.0);
+        editor.drag_end();
+        match &editor.strokes[3] {
+            Stroke::Rect { ellipse, .. } => assert!(*ellipse),
+            other => panic!("expected ellipse, got {other:?}"),
+        }
+        editor.set_mode(ToolMode::Text);
+        let count = editor.strokes.len();
+        editor.drag_begin(120.0, 120.0, 630.0, 450.0, &config);
+        editor.drag_update(30.0, 20.0, 630.0, 450.0);
+        assert_eq!(editor.strokes.len(), count);
+        editor.drag_end();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn click_release_places_dots_and_opens_commits_and_cancels_text() {
+        let (dir, _paths, mut config, mut state) = set_up("click");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        assert_eq!(editor.strokes.len(), 1);
+        editor.set_mode(ToolMode::Text);
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        assert!(editor.text_popover.is_some());
+        assert!(editor.is_typing());
+        editor.text_push_char('h');
+        editor.text_push_char('i');
+        editor.text_backspace();
+        editor.text_push_char('!');
+        editor.key_down(Key::Character('p'), Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Text);
+        assert_eq!(editor.text_popover.as_ref().unwrap().input, "h!p");
+        editor.key_down(Key::Enter, Modifiers::default(), &mut config);
+        assert!(editor.text_popover.is_none());
+        match editor.strokes.last().unwrap() {
+            Stroke::Text { text, .. } => assert_eq!(text, "h!p"),
+            other => panic!("expected text, got {other:?}"),
+        }
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        editor.key_down(Key::Escape, Modifiers::default(), &mut config);
+        assert!(editor.text_popover.is_none());
+        let count = editor.strokes.len();
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        editor.text_push_char(' ');
+        editor.key_down(Key::Enter, Modifiers::default(), &mut config);
+        assert_eq!(editor.strokes.len(), count);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_bindings_run_shortcuts_and_tool_letters_only_without_modifiers() {
+        let (dir, _paths, mut config, mut state) = set_up("keys");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let _ = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        editor.set_mode(ToolMode::Arrow);
+        editor.key_down(Key::Character('p'), Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Freehand);
+        editor.key_down(Key::Character('H'), Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Freehand);
+        editor.key_down(Key::Character('h'), Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Highlight);
+        editor.key_down(Key::Character('e'), Modifiers::default(), &mut config);
+        assert_eq!(editor.mode, ToolMode::Ellipse);
+        assert_eq!(
+            editor.key_down(Key::Character('s'), ctrl, &mut config),
+            KeyCommand::Save
+        );
+        assert_eq!(
+            editor.key_down(Key::Character('S'), ctrl_shift, &mut config),
+            KeyCommand::SaveAs
+        );
+        assert_eq!(
+            editor.key_down(Key::Character('c'), ctrl, &mut config),
+            KeyCommand::Copy
+        );
+        editor.strokes.push(Stroke::Arrow {
+            colour: "#fff".into(),
+            width: 1.0,
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+        });
+        editor.key_down(Key::Character('z'), ctrl, &mut config);
+        assert!(editor.strokes.is_empty());
+        editor.key_down(Key::Character('Z'), ctrl_shift, &mut config);
+        assert_eq!(editor.strokes.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_popover_selects_recent_chips_custom_and_records_state() {
+        let (dir, _paths, mut config, mut state) = set_up("colour");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.click_control(crate::layout::ids::COLOUR_WELL, &mut config, &mut state);
+        assert!(editor.colour_popover_open);
+        assert_eq!(editor.recent_chips.len(), 6);
+        let action = editor.click_control(crate::layout::ids::chip(1), &mut config, &mut state);
+        assert_eq!(action, EditorAction::ColourSelected(editor.colour.clone()));
+        assert_eq!(editor.colour, "#ef5350");
+        assert!(!editor.colour_popover_open);
+        assert_eq!(
+            state.stored_colours().first().map(String::as_str),
+            Some("#ef5350")
+        );
+        editor.click_control(crate::layout::ids::COLOUR_WELL, &mut config, &mut state);
+        assert_eq!(
+            editor.click_control(crate::layout::ids::CUSTOM_COLOUR, &mut config, &mut state),
+            EditorAction::PickCustomColour
+        );
+        assert!(!editor.colour_popover_open);
+        editor.apply_custom_colour("#123456", &mut config, &mut state);
+        assert_eq!(editor.colour, "#123456");
+        assert_eq!(
+            state.stored_colours().first().map(String::as_str),
+            Some("#123456")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn width_popover_updates_live_config_and_persists_once_on_close() {
+        let (dir, _paths, mut config, mut state) = set_up("width");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        assert_eq!(editor.width_live, 9);
+        editor.click_control(crate::layout::ids::WIDTH, &mut config, &mut state);
+        assert!(editor.width_popover_open);
+        editor.set_width_live(16, &mut config);
+        assert_eq!(config.get("tools.lineWidth"), Some(&serde_json::json!(16)));
+        assert!(!config.path().exists());
+        let slider = editor.slider_x(630.0, 450.0).unwrap();
+        editor.drag_width_slider(slider, 630.0, 450.0, &mut config);
+        assert_eq!(editor.width_live, 16);
+        editor.click_control(crate::layout::ids::WIDTH, &mut config, &mut state);
+        assert!(!editor.width_popover_open);
+        assert_eq!(config.get("tools.lineWidth"), Some(&serde_json::json!(16)));
+        editor.set_width_live(20, &mut config);
+        editor.teardown(&mut config);
+        assert_eq!(config.get("tools.lineWidth"), Some(&serde_json::json!(20)));
+        editor.teardown(&mut config);
+        assert!(editor.is_torn_down());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_writes_png_notifies_and_copies_when_configured() {
+        let (dir, paths, mut config, mut state) = set_up("save");
+        config.set("export.copyToClipboard", json!(true)).unwrap();
+        let image = fixture_png(&dir, "shot.png", 30.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Freehand);
+        editor.drag_begin(10.0, 60.0, 630.0, 450.0, &config);
+        editor.drag_update(20.0, 5.0, 630.0, 450.0);
+        editor.drag_end();
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(Rc::clone(&recorded));
+        let result = editor.save(&config, &effects);
+        assert!(result.ok);
+        let out = dir.join("shot-annotated.png");
+        assert_eq!(result.path.as_deref(), Some(out.as_path()));
+        assert!(out.exists());
+        assert_eq!(editor.title(), "shot.png");
+        assert!(!editor.dirty);
+        assert_eq!(recorded.borrow().notified, vec![out.clone()]);
+        assert_eq!(
+            recorded.borrow().copied_texts,
+            vec![out.to_string_lossy().into_owned()]
+        );
+        let copy = editor.copy_image(&paths, &effects);
+        assert!(copy.ok);
+        let scratch = paths.runtime_home.join("annotate-copy.png");
+        assert!(scratch.exists());
+        assert_eq!(recorded.borrow().copied_images, vec![scratch]);
+        assert!(editor.status_text().contains("copied"));
+        editor.clear_flash();
+        assert!(!editor.status_text().contains("copied"));
+        let save_as = editor.save_as(dir.join("custom.png"), &config, &effects);
+        assert!(save_as.ok);
+        assert!(dir.join("custom.png").exists());
+        assert_eq!(editor.title(), "custom.png");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tool_scroll_clamps_and_flash_and_failed_save_keep_state() {
+        let (dir, _paths, config, mut state) = set_up("scroll-flash-fail");
+        let image = fixture_png(&dir, "shot.png", 30.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.scroll_tools(1.0, 520.0);
+        assert_eq!(editor.tools_scroll, 19.0);
+        editor.scroll_tools(1.0, 520.0);
+        assert_eq!(editor.tools_scroll, 19.0);
+        editor.scroll_tools(-2.0, 520.0);
+        assert_eq!(editor.tools_scroll, 0.0);
+        editor.scroll_tools(1.0, 630.0);
+        assert_eq!(editor.tools_scroll, 0.0);
+
+        editor.load(Some(&image));
+        editor.set_flash("copied");
+        assert!(editor.status_text().contains("copied"));
+        editor.flash_until = Some(Instant::now() - std::time::Duration::from_millis(1));
+        assert!(!editor.status_text().contains("copied"));
+        editor.clear_flash();
+
+        editor.drag_begin(10.0, 60.0, 630.0, 450.0, &config);
+        editor.drag_end();
+        assert!(editor.dirty);
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(Rc::clone(&recorded));
+        let failed = editor.save_as(dir.join("missing/out.png"), &config, &effects);
+        assert!(!failed.ok);
+        assert!(failed.error.is_some());
+        assert!(editor.dirty);
+        assert!(editor.working_path.is_none());
+        assert!(recorded.borrow().notified.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_without_image_and_missing_editor_errors_are_stable() {
+        let (dir, paths, config, mut state) = set_up("save-errors");
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let recorded = Rc::new(RefCell::new(Recorded::default()));
+        let effects = FakeEffects(recorded);
+        let result = editor.save(&config, &effects);
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("no image loaded"));
+        let copy = editor.copy_image(&paths, &effects);
+        assert!(!copy.ok);
+        assert_eq!(copy.error.as_deref(), Some("no image loaded"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

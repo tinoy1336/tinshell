@@ -20,6 +20,63 @@ pub fn open(paths: &Paths) -> ConfigStore {
     ConfigStore::for_app(paths, APP, schema(), defaults())
 }
 
+/// Live config values read at use time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotateConfig {
+    pub line_width: f64,
+    pub font_size: f64,
+    pub colours: Vec<String>,
+    pub suffix: String,
+    pub copy_to_clipboard: bool,
+    pub default_width: f64,
+    pub default_height: f64,
+}
+
+impl AnnotateConfig {
+    pub fn from_store(store: &ConfigStore) -> Self {
+        let defaults = defaults();
+        let get_str = |path: &str, fallback: &str| {
+            store
+                .get(path)
+                .and_then(Value::as_str)
+                .unwrap_or(fallback)
+                .to_string()
+        };
+        let get_f64 =
+            |path: &str, fallback: f64| store.get(path).and_then(Value::as_f64).unwrap_or(fallback);
+        let colours = store
+            .get("tools.colours")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            line_width: get_f64("tools.lineWidth", 9.0),
+            font_size: get_f64("tools.fontSize", 24.0),
+            colours,
+            suffix: get_str("export.suffix", "-annotated"),
+            copy_to_clipboard: store
+                .get("export.copyToClipboard")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            default_width: get_f64(
+                "window.defaultWidth",
+                defaults["window"]["defaultWidth"].as_f64().unwrap_or(630.0),
+            ),
+            default_height: get_f64(
+                "window.defaultHeight",
+                defaults["window"]["defaultHeight"]
+                    .as_f64()
+                    .unwrap_or(450.0),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

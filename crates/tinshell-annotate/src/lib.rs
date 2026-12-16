@@ -1,19 +1,29 @@
-//! Annotate app: image editor windows, stroke tools, colour history and
-//! command routes.
+//! Annotate app: image editor windows, stroke tools, colour history, export
+//! and command routes.
 
 pub mod app;
+pub mod canvas;
 pub mod commands;
 pub mod config;
+pub mod editor;
+pub mod effects;
 pub mod export;
+pub mod hypr;
+pub mod layout;
+pub mod render;
 pub mod state;
 pub mod style;
 pub mod tools;
 pub mod window;
 
 pub use app::AnnotateApp;
-pub use config::{defaults, open, schema};
-pub use export::export_path;
+pub use canvas::{FitTransform, LoadedImage, fit_transform, render_canvas, window_to_image};
+pub use config::{AnnotateConfig, defaults, open, schema};
+pub use editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
+pub use effects::{SideEffects, SystemEffects};
+pub use export::{export_path, render_composite, write_composite, write_png};
+pub use layout::{EditorLayout, HeaderLayout, layout as editor_layout, layout_header};
 pub use state::{AnnotateState, RECENT_COLOURS_MAX, STATE_APP};
 pub use style::AnnotateStyle;
-pub use tools::{Stroke, ToolMode, ToolState};
-pub use window::AnnotateWindowSpec;
+pub use tools::{Stroke, ToolMode, ToolState, render_stroke};
+pub use window::{AnnotateWindowSpec, expand_path, resolve_target};
