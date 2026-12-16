@@ -351,7 +351,20 @@ fn draw_text(
         TextAlign::Right => rect.x + rect.width - pixel_w,
     };
     let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
+    // Gtk drops the top antialias row at integer label positions.
+    if y.fract() == 0.0 {
+        canvas.draw_layout_clipped(
+            x,
+            y,
+            -1000.0,
+            y + metrics.ink_y + 0.05,
+            4000.0,
+            4000.0,
+            &layout,
+        );
+    } else {
+        canvas.draw_layout(x, y, &layout);
+    }
     metrics
 }
 
@@ -373,7 +386,20 @@ fn draw_centered_glyph(
     let x = (cx - metrics.logical_width / 2.0 - dx).round();
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = label_y + ((label_h - f64::from(pixel_h)).max(0.0) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
+    // Gtk drops the top antialias row at integer label positions.
+    if y.fract() == 0.0 {
+        canvas.draw_layout_clipped(
+            x,
+            y,
+            -1000.0,
+            y + metrics.ink_y + 0.05,
+            4000.0,
+            4000.0,
+            &layout,
+        );
+    } else {
+        canvas.draw_layout(x, y, &layout);
+    }
 }
 
 /// Draw the whole chooser frame.
@@ -796,7 +822,21 @@ fn draw_listing(
         );
         let x = area.x + ((area.width - w) / 2.0).floor();
         let y = area.y + ((area.height - h) / 2.0).floor();
-        canvas.draw_layout(x, y, &layout_obj);
+        let metrics = canvas.layout_metrics(&layout_obj);
+        // Gtk drops the top antialias row at integer label positions.
+        if y.fract() == 0.0 {
+            canvas.draw_layout_clipped(
+                x,
+                y,
+                -1000.0,
+                y + metrics.ink_y + 0.05,
+                4000.0,
+                4000.0,
+                &layout_obj,
+            );
+        } else {
+            canvas.draw_layout(x, y, &layout_obj);
+        }
     }
 }
 

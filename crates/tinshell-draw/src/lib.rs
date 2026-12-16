@@ -1152,6 +1152,26 @@ impl<'a> Canvas<'a> {
         let _ = self.cr.restore();
     }
 
+    /// Draw a prepared Pango layout clipped to a rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_layout_clipped(
+        &self,
+        x: f64,
+        y: f64,
+        clip_x: f64,
+        clip_y: f64,
+        clip_width: f64,
+        clip_height: f64,
+        layout: &Layout,
+    ) {
+        let _ = self.cr.save();
+        self.cr
+            .rectangle(clip_x, clip_y, clip_width.max(0.0), clip_height.max(0.0));
+        self.cr.clip();
+        self.draw_layout(x, y, layout);
+        let _ = self.cr.restore();
+    }
+
     /// Integer logical size of a Pango layout, matching
     /// `pango_layout_get_pixel_extents`.
     pub fn layout_pixel_size(&self, layout: &Layout) -> (i32, i32) {
