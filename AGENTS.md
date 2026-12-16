@@ -12,9 +12,10 @@ tree` for the reference implementation.
 
 Milestone 0 discovery, milestone 1 foundations, the milestone 2 app scaffolds
 and the milestone 3 lazy app and greeter scaffolds are complete. Milestone 4
-adds the machine integration scripts, units, generators, gates and reversible
-install helpers. The runtime binaries required by those scripts are listed
-below and still need implementations in the workspace.
+adds the machine integration scripts, units, generators, gates, reversible
+install helpers and the ported C boot splash source and refresh script. The
+runtime binaries required by those scripts are listed below and still need
+implementations in the workspace.
 
 ## Architecture
 
@@ -442,6 +443,7 @@ the instance socket and the duplicate-host guard replace it.
 | `scripts/dev-env.sh` | Runs a command with `TINSHELL_DEV=1`, isolated XDG directories, distinct instance name, isolated crash and debug logs, and the tree route map. |
 | `scripts/build-all.sh`, `build_stamp.py`, `check-builds.sh`, `check-scripts.sh`, `check-paths.py` | Build, source stamp, binary and style gates. |
 | `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
+| `scripts/boot-splash/` | Retained C boot splash program source and `tinshell-boot-refresh` build step, deployed by `scripts/install-boot-splash.sh`. |
 | `scripts/greeter/templates/` | Greetd config, greeter compositor config, handoff script, PAM stack and lock launcher. |
 | `scripts/tests/run.sh`, `test_scripts.sh`, `test_rules.py`, `test_tools.py` | Static, dry-run and unit checks. |
 
@@ -465,10 +467,14 @@ the instance socket and the duplicate-host guard replace it.
 - `desktop/` holds the four desktop entries and `tinshell-portal.portal`.
   Entries render `__TREE__` and `__HOME__` at install time and keep their
   original ids, names and mime types.
-- `scripts/install-boot-splash.sh` requires `tinshell-splash.c` and
-  `tinshell-boot-refresh` in `scripts/boot-splash` or the `--source` directory,
-  then installs the files and runs `tinshell-boot-refresh`. The C source and
-  refresh script are still to be ported into the repository.
+- `scripts/boot-splash/` holds `tinshell-splash.c` and `tinshell-boot-refresh`.
+  `scripts/install-boot-splash.sh` requires both in `scripts/boot-splash` or the
+  `--source` directory, also requires `crates/tinshell-greeter/boot-config.defaults.json`
+  and `crates/tinshell-greeter/boot-config.schema.json`, deploys the source,
+  config, dracut module, units and conf drop-ins under `/usr/local/src/tinshell-splash`,
+  `/usr/local/sbin/tinshell-boot-refresh`, `/usr/lib/dracut/modules.d/80tinshell-splash`,
+  `/usr/lib/systemd/system` and `/etc/dracut.conf.d`, then runs the refresh
+  outside a staging root.
 
 ### Hyprland fragments
 
@@ -492,9 +498,22 @@ the target directory when it exists.
 repository, revision and digest. `scripts/check-palette.sh` validates the pin,
 runs `tinshell-palette` and preserves exit codes 0, 1 and 2. `scripts/check-emoji.sh`
 validates local inputs, runs `tinshell-emoji` and preserves exit codes 0, 1 and 2.
-`scripts/check-boot-splash.sh` reports every missing external boot asset: mark,
-firmware frame, GRUB theme, colourway palette and ask-password directory, plus
-installed splash files with `--installed`.
+`scripts/check-boot-splash.sh` reports every missing external boot asset: mark
+`/usr/local/src/tinshell-splash/mark.svg`, firmware frame
+`/efi/grub/bgrt-splash.bmp`, GRUB theme `/boot/grub/themes/house/theme.txt`,
+colourway palette, and ask-password directory `/run/systemd/ask-password`, plus
+installed splash files with `--installed`. `install-boot-splash.sh` refuses to
+install when any prerequisite is missing.
+
+`scripts/boot-splash/tinshell-splash.c` and `scripts/boot-splash/tinshell-boot-refresh`
+keep the retained C program and its build step. The refresh script paints the
+mark, frame, field and bullet to raw RGBA at panel size, compiles the static C
+program with the timing and position values in `config.defaults.json`, and
+rebuilds the initramfs, unified kernel image and GRUB menu. Building boot
+images also needs `gcc`, `rsvg-convert`, `magick`, `grub-mkfont`,
+`dracut-rebuild`, `uki-rebuild` and `grub-mkconfig`. Tests check script syntax,
+compile the C source when `gcc` is present, and check the deployed contract in a
+staging sysroot without running the refresh on the host.
 
 ### Install, deploy and switchover rules
 
@@ -533,8 +552,9 @@ bash scripts/build-all.sh --dry-run
 
 `scripts/tests/run.sh` runs `test_scripts.sh` for deploy rules, templates,
 launchers, handlers, promptd clients, user install, greeter deploy, gates,
-dev isolation, switchover dry-run and setup dry-run, plus Python tests for the
-rule generator, path gate, build stamp, snapshot restore and palette pin.
+boot splash source checks, dev isolation, switchover dry-run and setup dry-run,
+plus Python tests for the rule generator, path gate, build stamp, snapshot
+restore and palette pin.
 
 ## Writing style
 

@@ -1,0 +1,255 @@
+#!/bin/sh
+# tinshell-boot-refresh: rebuild the tinshell boot screen files and boot images.
+#
+# scripts/install-boot-splash.sh installs the splash source, config, dracut module
+# and units beside this script. The GRUB theme and its drop-in come from the machine's
+# declaration. This script regenerates the menu font, splash images, initramfs, unified
+# kernel image and GRUB menu whenever the theme, palette or /etc/default/grub.d changes.
+#
+# The font is generated on the ESP because grub-mkconfig cryptomounts the root volume
+# for files it finds there. The theme names the same face and the check below keeps the
+# two together.
+set -eu
+
+# --no-rebuild stops after writing the files so they can be checked without replacing
+# the images the next boot reads. Read here before set -- replaces the positional
+# parameters with the well colours.
+mode=${1:-}
+
+# The painted PNG images are intermediate; only the raw RGBA files are used later.
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+esp_dir=/efi
+font_dir="$esp_dir/grub/fonts"
+font_file="$font_dir/house-32.pf2"
+font_family="House Boot"
+font_size=32
+font_source=/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf
+theme_file=/boot/grub/themes/house/theme.txt
+
+# ASCII and Latin-1 cover the boot text, typographic quotes and dashes, the bullet
+# used for passphrase input, the key-hint arrows and box-drawing characters.
+font_range="0x20-0x7e,0xa0-0xff,0x2018-0x201d,0x2022-0x2022,0x2190-0x21ff,0x2500-0x257f,0x25cf-0x25cf"
+
+# Splash images painted here and reduced to raw pixels below:
+#
+#   mark.png    the distribution mark from the machine's declaration
+#   frame.png   the firmware boot frame at the size and place the firmware left it
+#   field.png   the passphrase field's rounded well
+#   bullet.png  one passphrase bullet, drawn as a dot rather than a text glyph
+#
+# The sizes come from config.defaults.json, the same config the program compiles with.
+# Each image is written at the panel's own pixels (2880 by 1800, twice the theme's 1440
+# reference width) so the splash draws it one to one without resizing at boot.
+#
+# The frame cannot be derived from a vector. It comes from bgrt-splash.bmp on the ESP,
+# cropped to the bottom 720 by 405 of its 720 by 450 canvas. The program paints it once
+# it commits the display so the panel switches from the firmware framebuffer to the same
+# picture rather than to an empty one.
+mark_source=/usr/local/src/tinshell-splash/mark.svg
+mark_file=$scratch/mark.png
+frame_source=/efi/grub/bgrt-splash.bmp
+frame_file=$scratch/frame.png
+field_file=$scratch/field.png
+bullet_file=$scratch/bullet.png
+
+# Sizes and timings come from config.defaults.json, the same file the boot program
+# compiles with. It is installed beside the source.
+splash_config=/usr/local/src/tinshell-splash/config.defaults.json
+[ -r "$splash_config" ] || {
+	echo "tinshell-boot-refresh: no splash config at $splash_config" >&2
+	exit 1
+}
+[ -r "$mark_source" ] || {
+	echo "tinshell-boot-refresh: no mark at $mark_source — is this machine's declaration installed?" >&2
+	exit 1
+}
+
+# The colours come from the palette the theme renders from. sudo resets HOME to root, so
+# resolve the file from the invoking account's home first, then the environment.
+invoking_home=$(getent passwd "${SUDO_USER:-${USER:-root}}" | cut -d: -f6)
+invoking_home=${invoking_home:-$HOME}
+palette=${COLOURWAY_PALETTE:-${XDG_CONFIG_HOME:-$invoking_home/.config}/colourway/palette.json}
+[ -r "$palette" ] || {
+	echo "tinshell-boot-refresh: no palette at $palette, so the splash images have no colours" >&2
+	exit 1
+}
+values=$(python3 - "$palette" "$splash_config" <<'PY'
+import json, sys
+
+palette = json.load(open(sys.argv[1]))
+boot = json.load(open(sys.argv[2]))
+
+
+def token(name):
+    group, key = name.split('.')
+    return palette['groups'][group][key]
+
+
+well = token('surface.input')['hex']
+text = token('text.primary')['hex']
+edge = token('border.strong')
+
+
+def channels(hex_colour):
+    return [int(hex_colour[at:at + 2], 16) for at in (1, 3, 5)]
+
+
+# The border token carries an opacity. Lay it over the well fill here because a painter
+# applies an alpha to whatever is already on the canvas.
+alpha = edge.get('alpha', 0)
+edge = '#%02x%02x%02x' % tuple(
+    round(alpha * front + (1 - alpha) * behind)
+    for front, behind in zip(channels(edge['hex']), channels(well)))
+
+
+# Every value below is compiled into the program or painted into an image, so refuse a
+# value that cannot be used here rather than drawing and shipping it.
+def whole(section, key, least):
+    value = boot[section][key]
+    if not isinstance(value, int) or isinstance(value, bool) or value < least:
+        raise SystemExit(
+            'tinshell-boot-refresh: %s.%s must be a whole number of at least %d, not %r'
+            % (section, key, least, value))
+    return value
+
+
+fade = (whole('fade', 'steps', 1), whole('fade', 'stepMs', 10))
+mark = (whole('mark', 'top', 0), whole('mark', 'height', 8))
+field = (whole('field', 'width', 8), whole('field', 'height', 8),
+         whole('field', 'radius', 0), whole('field', 'edge', 0))
+bullet = (whole('bullet', 'size', 4),)
+frame = (whole('frame', 'left', 0), whole('frame', 'top', 0))
+
+print(well, edge, text, *fade, *mark, *field, *bullet, *frame)
+PY
+)
+set -- $values
+well_colour=$1
+edge_colour=$2
+text_colour=$3
+fade_steps=$4
+fade_step_ms=$5
+mark_top=$6
+mark_height=$7
+field_width=$8
+field_height=$9
+shift 9
+field_radius=$1
+field_edge=$2
+bullet_size=$3
+frame_left=$4
+frame_top=$5
+
+# /efi must be the mounted ESP. An unmounted /efi is a directory on the root volume, and a
+# font written there would be found by grub-mkconfig on the encrypted volume. A single stat
+# is enough to trigger the automount.
+[ -d "$esp_dir" ] || {
+	echo "tinshell-boot-refresh: $esp_dir is not there" >&2
+	exit 1
+}
+if [ "$(stat -f -c %T "$esp_dir")" != msdos ]; then
+	echo "tinshell-boot-refresh: $esp_dir is not the ESP's vfat — is it mounted?" >&2
+	exit 1
+fi
+
+# The vfat mount owns the file mode; GRUB reads the FAT directly.
+mkdir -p "$font_dir"
+grub-mkfont -s "$font_size" -n "$font_family" -r "$font_range" -o "$font_file" "$font_source"
+
+# Every font the theme names must be inside the file just written, or GRUB would draw
+# with a font it never loaded and the menu would be empty.
+sed -n 's/.*"\([^"]* Regular [0-9][0-9]*\)".*/\1/p' "$theme_file" | sort -u |
+	while read -r named; do
+		if ! grep -qaF -- "$named" "$font_file"; then
+			echo "tinshell-boot-refresh: $theme_file names '$named' and $font_file does not carry it" >&2
+			exit 1
+		fi
+	done
+
+# Render the mark from the vector at the height the splash draws it, keeping its colour
+# and transparency. The transparent ground lets the field show around it.
+for tool in rsvg-convert magick; do
+	command -v "$tool" >/dev/null || {
+		echo "tinshell-boot-refresh: $tool is missing, so the splash mark cannot be drawn" >&2
+		exit 1
+	}
+done
+rsvg-convert -h "$mark_height" "$mark_source" -o "$mark_file"
+
+# Crop the ESP copy of the firmware image to its bottom 720 by 405 and keep the pixels.
+# Its ground is already the black the theme paints, so nothing is repainted.
+[ -r "$frame_source" ] || {
+	echo "tinshell-boot-refresh: no firmware frame at $frame_source" >&2
+	exit 1
+}
+magick "$frame_source" -gravity south -crop 720x405+0+0 +repage -alpha off "PNG24:$frame_file"
+
+# Paint the field as the strong border first and the fill inside it second, so the edge
+# is the configured inset instead of a stroke half outside the shape. The inner radius
+# keeps the fill one edge in from the border curve.
+magick -size "${field_width}x${field_height}" xc:none \
+	-fill "$edge_colour" -draw "roundrectangle 0,0 $((field_width - 1)),$((field_height - 1)) $field_radius,$field_radius" \
+	-fill "$well_colour" -draw "roundrectangle $field_edge,$field_edge $((field_width - 1 - field_edge)),$((field_height - 1 - field_edge)) $((field_radius - field_edge)),$((field_radius - field_edge))" \
+	"PNG32:$field_file"
+
+# Draw the bullet as a dot in the theme's entry text colour. The boot image has no font
+# with that glyph, so a text glyph would paint a missing-glyph box. Its size fits the slot
+# the field allots it.
+bullet_geometry=$(python3 -c 'import sys; size = int(sys.argv[1]); centre = (size - 1) / 2; print(centre, centre, centre - (size - 2) / 2)' "$bullet_size")
+set -- $bullet_geometry
+magick -size "${bullet_size}x${bullet_size}" xc:none -fill "$text_colour" \
+	-draw "circle $1,$2 $1,$3" "PNG32:$bullet_file"
+
+# Write the images as raw RGBA with their size in the first eight bytes because the boot
+# image has no image decoder. The program is static because the boot image has no C library.
+splash_module_dir=/usr/lib/dracut/modules.d/80tinshell-splash
+splash_source=/usr/local/src/tinshell-splash/tinshell-splash.c
+
+[ -r "$splash_source" ] || {
+	echo "tinshell-boot-refresh: no splash source at $splash_source" >&2
+	exit 1
+}
+
+write_rgba() {
+	magick "$1" -depth 8 "rgba:$2.pixels"
+	width=$(magick identify -format '%w' "$1")
+	height=$(magick identify -format '%h' "$1")
+	python3 - "$2.pixels" "$2" "$width" "$height" <<'PY'
+import struct, sys
+raw, out, width, height = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+data = open(raw, 'rb').read()
+if len(data) != width * height * 4:
+    raise SystemExit('tinshell-boot-refresh: unexpected pixel data for ' + out)
+with open(out, 'wb') as handle:
+    handle.write(struct.pack('<II', width, height))
+    handle.write(data)
+PY
+	rm -f "$2.pixels"
+}
+
+mkdir -p "$splash_module_dir"
+write_rgba "$mark_file" "$splash_module_dir/mark.rgba"
+write_rgba "$frame_file" "$splash_module_dir/frame.rgba"
+write_rgba "$field_file" "$splash_module_dir/well.rgba"
+write_rgba "$bullet_file" "$splash_module_dir/dot.rgba"
+
+# Compile static so the boot image needs no libraries, and stripped because symbols cannot
+# be read during boot. Timings and positions come from the config the images were painted
+# from.
+gcc -O2 -Wall -Wextra -static -s \
+	-DFADE_STEPS="$fade_steps" -DFADE_STEP_MS="$fade_step_ms" \
+	-DMARK_TOP_REF="$mark_top" -DFRAME_LEFT_REF="$frame_left" -DFRAME_TOP_REF="$frame_top" \
+	-o "$splash_module_dir/tinshell-splash" "$splash_source"
+
+# --no-rebuild stops after writing the files so they can be checked without replacing
+# the images the next boot reads.
+if [ "$mode" = "--no-rebuild" ]; then
+	echo "tinshell-boot-refresh: files written, boot images left alone (--no-rebuild)"
+	exit 0
+fi
+
+dracut-rebuild
+uki-rebuild
+grub-mkconfig -o /boot/grub/grub.cfg

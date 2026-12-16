@@ -165,6 +165,16 @@ user's colourway palette configuration and `/run/systemd/ask-password` at boot.
 The build-time config inputs under `/usr/local/src/tinshell-splash/` stay
 available for the C program.
 
+Status: ported. The C source and refresh script live at
+`scripts/boot-splash/tinshell-splash.c` and
+`scripts/boot-splash/tinshell-boot-refresh`. The source copies of the
+build-time config files live at
+`crates/tinshell-greeter/boot-config.defaults.json` and
+`crates/tinshell-greeter/boot-config.schema.json`. The external paths, dracut
+module, units, drop-ins and refresh flow stay unchanged. Static tests check
+script syntax, compile the C source when `gcc` is present, and check deployed
+files in a temporary sysroot; they do not run the refresh on the host.
+
 Evidence: `apps/greeter/boot/AGENTS.md:1-35` describes the C program,
 `tinshell-boot-refresh`, the dracut module, two units and drop-ins.
 `apps/greeter/boot/tinshell-boot-refresh:70-97,183-214` reads the mark, frame,

@@ -946,7 +946,7 @@ unparseable state file loads as an empty state.
 | Greeter lock bundle | Self-contained lock bundle in `dist/` with stamp sidecar. | not-started |
 | Deployed greeter config | Live seed, defaults, schema, dock trio, handoff script and PAM file under `/etc/greetd/` and `/etc/pam.d/greetd`. | not-started |
 | Greeter compositor files | `/etc/greetd/config.toml`, `/etc/greetd/greeter.lua` and `greeter-handoff.sh` deployed. | not-started |
-| Boot splash artifacts | Retained C splash program, its dracut module, units and drop-ins, raw mark, field, bullet and frame pixels, initramfs, unified kernel image, GRUB font and menu. External asset prerequisites are listed below. | not-started |
+| Boot splash artifacts | Retained C splash program in `scripts/boot-splash/tinshell-splash.c`, refresh script `scripts/boot-splash/tinshell-boot-refresh`, its dracut module, units and drop-ins, raw mark, field, bullet and frame pixels, initramfs, unified kernel image, GRUB font and menu. External asset prerequisites are listed below. | in-progress |
 | Config schemas | User app schemas and defaults are embedded in Rust config types. Greeter live config files keep their paths and keys; old generated greeter schema artifacts need not ship. The retained C boot splash keeps its build-time config defaults and schema inputs under `/usr/local/src/tinshell-splash/`. | not-started |
 | Emoji data table | Emoji entries, names and keywords generated from the pinned Unicode `emoji-test.txt` and CLDR inputs, with the digest and drift gates kept. | not-started |
 | Theme stylesheet carrier | Theme stylesheet carrier rendered from the pinned palette repository and revision, keeping exact colour and geometry token values, the record and the digest and drift gates. | not-started |
@@ -965,6 +965,8 @@ unparseable state file loads as an empty state.
 ## Boot splash asset prerequisites
 
 The C boot splash program and its external asset contract stay in tinshell v2.
+`scripts/boot-splash/tinshell-splash.c` and
+`scripts/boot-splash/tinshell-boot-refresh` carry the program and build step.
 A fresh machine must provide these inputs:
 
 - `/usr/local/src/tinshell-splash/mark.svg`: distribution mark SVG.
@@ -976,9 +978,16 @@ A fresh machine must provide these inputs:
 The build-time config inputs
 `/usr/local/src/tinshell-splash/config.defaults.json` and
 `/usr/local/src/tinshell-splash/config.schema.json` stay available to the C
-program. These assets are not shipped in the tinshell v1 tree or the tinshell
-v2 repository. The installer and boot refresh keep the dracut module, units,
-drop-ins, initramfs, unified kernel image and GRUB menu flow.
+program. Their source copies are
+`crates/tinshell-greeter/boot-config.defaults.json` and
+`crates/tinshell-greeter/boot-config.schema.json`. These assets are not shipped
+in the tinshell v1 tree or the tinshell v2 repository. `tinshell-boot-refresh`
+also requires `gcc`, `rsvg-convert`, `magick`, `grub-mkfont`,
+`dracut-rebuild`, `uki-rebuild` and `grub-mkconfig`. The installer and refresh
+script keep the dracut module, units, drop-ins, raw RGBA pixels, initramfs,
+unified kernel image and GRUB menu flow. Static tests check the script syntax,
+compile the C source when `gcc` is present, and check the deployed files in a
+temporary sysroot; they never run the refresh on the host.
 
 ## Machine integration
 
@@ -1199,7 +1208,9 @@ output, a zero-diff pixel result.
 
 These rows track the machine integration scaffold. Tests cover the script and
 unit files in isolated temporary directories and dry-run mode. Runtime
-behaviour that needs the compiled binaries remains in progress.
+behaviour that needs the compiled binaries remains in progress. Binary
+integration is pending for the CLI launchers, boot orchestrator, greeter,
+rules, palette and emoji commands, and the launcher bang call sites.
 
 | Work package | Owned paths | Contract and tests | Status |
 | --- | --- | --- | --- |
@@ -1209,7 +1220,7 @@ behaviour that needs the compiled binaries remains in progress.
 | Desktop entries and portal files | `desktop/**` | Four templates with tree and home tokens, mime types unchanged, portal file installed and `portals.conf` merged idempotently. Tests: `test_scripts.sh` user install checks. | in-progress |
 | Hyprland rules and binds | `scripts/hypr-rules.json`, `scripts/gen-hypr-rules.py`, `scripts/gen-hypr-rules.sh`, `scripts/check-hypr-rules.sh` | Fixed three-digit fragment names, duplicate normalized key rejection, placeholder, local config size reader with defaults fallback, atomic writes and stale check. Tests: `scripts/tests/test_rules.py`. | in-progress |
 | Palette and emoji gates | `scripts/palette/**`, `scripts/check-palette.sh`, `scripts/check-emoji.sh`, `scripts/lib/palette_pin_check.py` | Pin validation, exit codes 0, 1 and 2, input checks, wrapper argument forwarding. Tests: `test_scripts.sh` gate checks and `test_tools.py` pin checks. Rust generators and pinned inputs are pending. | in-progress |
-| Boot splash integration | `systemd/boot/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, source-directory contract. Tests: `test_scripts.sh` fake sysroot checks. C source carry-over is pending. | in-progress |
+| Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. Existing tracked path hits outside these files are reported separately. | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports no hits in scripts, units, desktop entries, setup or docs; remaining hits are in crate sources and tests awaiting updates. | in-progress |

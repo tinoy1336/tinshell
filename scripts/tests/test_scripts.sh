@@ -249,6 +249,18 @@ set -e
 assert_eq "1" "$rc" "boot splash missing asset"
 assert_contains "$out" "mark" "boot splash names missing mark"
 
+# Ported boot splash sources and default install source directory.
+[ -f "$scripts/boot-splash/tinshell-splash.c" ] || fail "boot splash C source missing"
+[ -x "$scripts/boot-splash/tinshell-boot-refresh" ] || fail "boot refresh script missing or not executable"
+out="$("$scripts/install-boot-splash.sh" --dry-run)"
+assert_contains "$out" "scripts/boot-splash" "boot splash default source dir"
+if command -v gcc >/dev/null 2>&1; then
+  gcc -O2 -Wall -Wextra -DFADE_STEPS=10 -DFADE_STEP_MS=60 \
+    -DMARK_TOP_REF=1112 -DFRAME_LEFT_REF=1080 -DFRAME_TOP_REF=720 \
+    -o "$tmp/tinshell-splash" "$scripts/boot-splash/tinshell-splash.c"
+  [ -x "$tmp/tinshell-splash" ] || fail "boot splash C source did not compile"
+fi
+
 # Palette and emoji gates propagate binary exit codes and fail closed without a binary.
 cat >"$client_tmp/fake-palette" <<'EOF'
 #!/usr/bin/env bash

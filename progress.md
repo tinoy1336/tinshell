@@ -276,19 +276,38 @@ test suite.
 - Added `scripts/build-all.sh`, `scripts/build_stamp.py`,
   `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py`
   and `scripts/tests/run.sh` with shell and Python tests.
-- Updated `AGENTS.md` and `parity.md` with the milestone 4 binary and CLI
-  contracts, script and unit map, deployment rules and work-package split.
-- Verified all scripts with `bash scripts/check-scripts.sh` and all script and
-  Python tests with `bash scripts/tests/run.sh`.
+- Ported `tinshell-splash.c` and `tinshell-boot-refresh` into
+  `scripts/boot-splash/` with the retained external asset paths, dracut module,
+  units and drop-ins. Code lines stay unchanged; comments use the repository
+  style. `install-boot-splash.sh` deploys the source beside
+  `crates/tinshell-greeter/boot-config.defaults.json` and
+  `boot-config.schema.json`.
+- Updated `scripts/check-paths.py` fixtures in `scripts/tests/test_tools.py` so
+  scripts, units, desktop entries, setup and docs report no path gate hits.
+  Remaining hits are in crate sources and tests awaiting owner updates.
+- Added boot splash source checks to `scripts/tests/test_scripts.sh`: source
+  presence, executable refresh script, default source directory in dry-run and
+  C compilation when `gcc` is available.
+- Updated `AGENTS.md`, `parity.md` and `parity-open-questions.md` with the boot
+  splash source locations, external asset contract, build tool prerequisites
+  and Q12 status.
+- Verified all scripts with `bash scripts/check-scripts.sh` (59 scripts), all
+  script and Python tests with `bash scripts/tests/run.sh`, the C source with a
+  static `gcc` compile into a temporary directory, and the path gate with
+  `scripts/check-paths.py` (53 hits in 18 crate files, none in owned script, unit,
+  desktop, setup or doc paths).
 
 ### In flight
 
-- Rust binaries for the documented host, mode, router, boot, rules, palette and
-  emoji contracts are not yet implemented in the workspace crates.
-- The C boot splash program and `tinshell-boot-refresh` still need to move into
-  `scripts/boot-splash/`; the deploy script validates their source files.
+- Pending binary integration for the milestone 4 CLI contracts: `tinshell-host`,
+  `tinshell-mode`, `tinshell-route`, `tinshell-boot`, `tinshell-greeter`,
+  `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` are not yet
+  implemented in the workspace crates. The palette and emoji gates exit 2 until
+  their binaries exist.
 - The launcher bangs in `crates/tinshell-launcher` still name old tree script
   paths and need updating to the new scripts or installed commands.
+- `scripts/check-paths.py` reports remaining path hits in crate sources and
+  tests; those crates await their owning work packages.
 - Live compositor verification and a real install path are not exercised by the
   scaffold tests; they stay deferred until the binaries exist.
 
@@ -296,7 +315,7 @@ test suite.
 
 - No user blockers.
 - No technical blockers for the scaffold. The remaining work depends on the
-  compiled binaries and the boot splash source carry-over.
+  compiled binaries and their integration with the script contracts.
 
 ## Milestone plan
 
@@ -318,8 +337,7 @@ test suite.
 
 ## Next milestone
 
-Implement the required milestone 4 binaries and finish the carry-over items:
-port `tinshell-host`, `tinshell-mode`, `tinshell-route` and `tinshell-boot` over
-`tinshell-ipc`, add `tinshell-rules`, `tinshell-palette` and `tinshell-emoji`,
-port the C boot splash sources into `scripts/boot-splash/`, and update launcher
+Finish the milestone 4 binary integration: implement `tinshell-host`,
+`tinshell-mode`, `tinshell-route` and `tinshell-boot` over `tinshell-ipc`, add
+`tinshell-rules`, `tinshell-palette` and `tinshell-emoji`, and update launcher
 bang call sites. Then run a full dry-run and a staging-root install check.
