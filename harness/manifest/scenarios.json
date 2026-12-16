@@ -528,14 +528,14 @@
       "title": "Dock pill closed at bottom-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -563,9 +563,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-middle-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4670592e42a9ffd2d6d8f0c8deaa76be416ad36aef9abda49307b30286ed4c01",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -622,14 +622,14 @@
       "title": "Dock pill overflow revealed at bottom-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -661,9 +661,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-middle-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0b5fcc5465d0d86e9629f96779f709c4b9dfffa720789fc9b59592b42c72987e",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -673,14 +673,14 @@
       "title": "Dock pill closed at bottom-left",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -708,9 +708,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-left-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4670592e42a9ffd2d6d8f0c8deaa76be416ad36aef9abda49307b30286ed4c01",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -767,14 +767,14 @@
       "title": "Dock pill overflow revealed at bottom-left",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -806,9 +806,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-left-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0b5fcc5465d0d86e9629f96779f709c4b9dfffa720789fc9b59592b42c72987e",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -818,14 +818,14 @@
       "title": "Dock pill closed at bottom-right",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -853,9 +853,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-right-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2ece09278a71107dd79bf480dfdff0cc25bd3cab4664a25fc9dd9d389ad4079d",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -912,14 +912,14 @@
       "title": "Dock pill overflow revealed at bottom-right",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -951,9 +951,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-bottom-right-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0a41be1ad71a839a8ba771f17914ba73c250a143fbed14ad69a37bbfbda4059f",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -963,14 +963,14 @@
       "title": "Dock pill closed at top-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -998,9 +998,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-middle-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1a49cd6871365a8fa54fb4595066b4c40926cede53d6caf46664873570b1263a",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1057,14 +1057,14 @@
       "title": "Dock pill overflow revealed at top-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -1096,9 +1096,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-middle-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f07cc78028758971e1b2b7f021039100f925b75a89b1fce46c2d8bc623fcb647",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1108,14 +1108,14 @@
       "title": "Dock pill closed at top-left",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -1143,9 +1143,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-left-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1a49cd6871365a8fa54fb4595066b4c40926cede53d6caf46664873570b1263a",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1202,14 +1202,14 @@
       "title": "Dock pill overflow revealed at top-left",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -1241,9 +1241,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-left-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f07cc78028758971e1b2b7f021039100f925b75a89b1fce46c2d8bc623fcb647",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1253,14 +1253,14 @@
       "title": "Dock pill closed at top-right",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -1288,9 +1288,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-right-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "699d096cb4e131e4c5fc833b52f5ad15422e564919bd276e1084285c35472b09",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1347,14 +1347,14 @@
       "title": "Dock pill overflow revealed at top-right",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -1386,9 +1386,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-top-right-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "7de38569e54301fcf8db83b1af789ae001bbcea8706d30bf27d0b2ffe67095a1",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1398,15 +1398,15 @@
       "title": "Dock pill closed at left-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -1433,9 +1433,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-middle-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "95893243a37d5a9f6e7e30edecb26c9d7979f438e33541593536783211791b3f",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1492,15 +1492,15 @@
       "title": "Dock pill overflow revealed at left-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -1531,9 +1531,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-middle-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c467a5bbb65cacca9691eb32ee2cef8b31bbfa002d896096a6f028953a891934",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1543,15 +1543,15 @@
       "title": "Dock pill closed at left-top",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -1578,9 +1578,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-top-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "95893243a37d5a9f6e7e30edecb26c9d7979f438e33541593536783211791b3f",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1637,15 +1637,15 @@
       "title": "Dock pill overflow revealed at left-top",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -1676,9 +1676,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-top-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c467a5bbb65cacca9691eb32ee2cef8b31bbfa002d896096a6f028953a891934",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1688,15 +1688,15 @@
       "title": "Dock pill closed at left-bottom",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -1723,9 +1723,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-bottom-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "50cb9767d88190f196d172c9dd2dffd93d3739ca557be6fa667dccb1d5d80126",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1782,15 +1782,15 @@
       "title": "Dock pill overflow revealed at left-bottom",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -1821,9 +1821,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-left-bottom-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "12002b3c8c7d34a818fcd44d27a5a0e24da059572138d3a731912f6b11049ea4",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1833,15 +1833,15 @@
       "title": "Dock pill closed at right-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -1868,9 +1868,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-middle-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5ca7c75e31bde9eab1b8c6db0d6337159aeffc9e735e19c956116bba010c3e30",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1927,15 +1927,15 @@
       "title": "Dock pill overflow revealed at right-middle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -1966,9 +1966,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-middle-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "faaf689997da945f4b8a2a15c63a43cf2085f139d5cbca9e0b1b765a2f7df520",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1978,15 +1978,15 @@
       "title": "Dock pill closed at right-top",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -2013,9 +2013,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-top-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5ca7c75e31bde9eab1b8c6db0d6337159aeffc9e735e19c956116bba010c3e30",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2072,15 +2072,15 @@
       "title": "Dock pill overflow revealed at right-top",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -2111,9 +2111,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-top-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "faaf689997da945f4b8a2a15c63a43cf2085f139d5cbca9e0b1b765a2f7df520",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2123,15 +2123,15 @@
       "title": "Dock pill closed at right-bottom",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -2158,9 +2158,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-bottom-closed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "49af0f0bcff6b2c39427d645b29c37a7a90545f50754a39b2f485d9f5e5eef91",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2217,15 +2217,15 @@
       "title": "Dock pill overflow revealed at right-bottom",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 514,
         "x": 0,
         "y": 0
       },
@@ -2256,9 +2256,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-pill-right-bottom-overflow-revealed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "728b918bb27f426895643ea652d0ae90530bd796a984100438c19222a3bff781",
+        "dimensions": "280x1028",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2421,14 +2421,14 @@
       "title": "Dock overflow auto expanded",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2456,9 +2456,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-auto-expanded.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0b5fcc5465d0d86e9629f96779f709c4b9dfffa720789fc9b59592b42c72987e",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2621,14 +2621,14 @@
       "title": "Dock overflow show expanded",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2656,9 +2656,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-show-expanded.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d49a5e59aa3cc09f637acbd2c04eec66ef10d570b6fb3a6b08af9069fbda3fd6",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2821,14 +2821,14 @@
       "title": "Dock overflow hide expanded",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2856,9 +2856,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-hide-expanded.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "465aeed2603d7bcb8b050ad7cd0357dc302590ae0adaa20fae8cbc07b6b17241",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2868,15 +2868,15 @@
       "title": "Dock move mode idle",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 34,
         "x": 0,
         "y": 0
       },
@@ -2903,9 +2903,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-move-idle.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1a67171fa685d331fc98210e0494440ed375faa0edd4e60e1b461862d0392506",
+        "dimensions": "280x68",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2915,15 +2915,15 @@
       "title": "Dock move mode handle-collapsed",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 34,
         "x": 0,
         "y": 0
       },
@@ -2950,9 +2950,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-move-handle-collapsed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1a67171fa685d331fc98210e0494440ed375faa0edd4e60e1b461862d0392506",
+        "dimensions": "280x68",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3103,15 +3103,15 @@
       "title": "Dock move mode snapped-resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 140,
-        "height": 480,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -3138,9 +3138,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-move-snapped-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "59f04880630fd0d036117febbf1876e7a8fac2c3d24eb12c701dbc4df30af361",
+        "dimensions": "280x548",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3150,14 +3150,14 @@
       "title": "performance applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -3173,9 +3173,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-performance-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "21d17a986db60d0fa62117a54a8fb72c98c45b783fbbfff0d223c2645ca7aa64",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3302,15 +3302,15 @@
       "title": "performance panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3326,9 +3326,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-performance-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9993189d401954a4d4c8603776f34f39bb08a8ee1857a0b932c7dff0286662ee",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3379,14 +3379,14 @@
       "title": "battery applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -3402,9 +3402,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-battery-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d849280960eb0df34fc331fc4a70710e378bb71c75e93cb904838771298e6a0c",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3531,15 +3531,15 @@
       "title": "battery panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3555,9 +3555,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-battery-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "af397baa653d9ed74d4130c45514bac2e83cc89bc0902ad413d5f25b4622ff8e",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3608,14 +3608,14 @@
       "title": "media applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -3631,9 +3631,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-media-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e9f00f642d63cc1c636207a4d13d02043007d127838f6e69b03e59774e6de344",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3760,15 +3760,15 @@
       "title": "media panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3784,9 +3784,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-media-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "8db18742973913382d57322e6df29c6880e5836600c64c0673f7cfc5df6af72f",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3837,14 +3837,14 @@
       "title": "volume applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -3860,9 +3860,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d50b52ac014509ef88f7e2bdc742e0e8e32714d4ef645f2bc207337ca5d6134d",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3989,15 +3989,15 @@
       "title": "volume panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4013,9 +4013,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4fbfe43d062158014bc7bf464ea027876d11cd949e7567c21f78b7bfcdcd9ce6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4066,14 +4066,14 @@
       "title": "brightness applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -4089,9 +4089,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4df5e490a9659abf58564c8fc8ff433eff25a647dc8e437883484a56521c0988",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4218,15 +4218,15 @@
       "title": "brightness panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4242,9 +4242,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f3d3cd258ec7511324ed6a0726b1e9abc82457b05d507f4ffc9cf47f47daa29c",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4295,14 +4295,14 @@
       "title": "screengrab applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -4318,9 +4318,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-screengrab-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bff4c9cbf9007ae76a922a79c71e7bbbbaf4f61e19d6949514c83e2d93fd4631",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4447,15 +4447,15 @@
       "title": "screengrab panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4471,9 +4471,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-screengrab-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "91259952916eaae6c0457e138454084e378aec23d7d9e10ae101b003737a4215",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4524,14 +4524,14 @@
       "title": "wifi applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -4547,9 +4547,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-wifi-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b21e4b964594eb7576ac8df5c7780116113a427cf50dae849266be1ab6993b07",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4676,15 +4676,15 @@
       "title": "wifi panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4700,9 +4700,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-wifi-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e93789ac7480c0e2651c2aa259dabc1fa217d7b267726c318bee43a6b554fb98",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4753,14 +4753,14 @@
       "title": "bluetooth applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -4776,9 +4776,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-bluetooth-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9d023a36d53350f4530de46063acb673eacf6ee5c9ded3d637e3ec7b84196e99",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4905,15 +4905,15 @@
       "title": "bluetooth panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4929,9 +4929,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-bluetooth-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "87c64b9e4ed8857804d977caa9058e520ed062567ff5fc5eb1cb85e17f21f62a",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4982,14 +4982,14 @@
       "title": "workspaces applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -5005,9 +5005,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "16d2ccda7bd046c6827b32dc2a4c32ab2434b123e3ad230785f972dd3ab52a83",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5134,15 +5134,15 @@
       "title": "workspaces panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5158,9 +5158,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "66ca7914151c5c2c5e90b7df9f0aae6e4e724532e9f9b6088fb24fa7d794b71f",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5211,14 +5211,14 @@
       "title": "keyboard applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -5234,9 +5234,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-keyboard-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "6e1c2f9a07b4f50de799e8160aaffc9b7cb80db282d7ba662469a294cec90629",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5363,15 +5363,15 @@
       "title": "keyboard panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5387,9 +5387,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-keyboard-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "6af0243daa0112e90160bfad7aa26be529ced037a6148c062463e0a009769d89",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5440,14 +5440,14 @@
       "title": "lockSession applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -5463,9 +5463,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-lockSession-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "dd6e6039a93cd258c837fbddb0afe766afd352b0bdd034f0c19f951181401a6a",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5592,15 +5592,15 @@
       "title": "lockSession panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5616,9 +5616,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-lockSession-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f9d979d6cd8af5f0c16e349a36c1dbf6d1f4b6bf5163de4de1fcd5eaf5215cb1",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5669,14 +5669,14 @@
       "title": "power applet resting",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -5692,9 +5692,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-power-resting.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4bc0dfbb171aac4e36121c874e9d11d3a083bf92ab69dfef767168951739214e",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5821,15 +5821,15 @@
       "title": "power panel open",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5845,9 +5845,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-power-panel-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d79769132415bae463120d96c9682e81e1da1d2ed4a0ab4d657856610bcbf854",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7045,14 +7045,14 @@
       "title": "volume applet variant-0",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7070,9 +7070,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-0.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d28a3410d554cbaf1eb4c65681ff8098fe722e1138eeb92dd36d604dd0c146bb",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7082,14 +7082,14 @@
       "title": "volume applet variant-1",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7107,9 +7107,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-1.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5a95e12242b8605a29ade3dfe26e4fcf5916cf598628999d1fed1fcb697ad438",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7119,14 +7119,14 @@
       "title": "volume applet variant-2",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7144,9 +7144,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-2.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d50b52ac014509ef88f7e2bdc742e0e8e32714d4ef645f2bc207337ca5d6134d",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7156,14 +7156,14 @@
       "title": "volume applet variant-3",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7181,9 +7181,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-3.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "8d32b6347650e0f63e21bcf34e116ecba34e265c0c24525de3ed3068c47ded26",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7193,14 +7193,14 @@
       "title": "volume applet variant-4",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7218,9 +7218,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-4.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d453f6d3618e1cc6386de321936f84ec7d996f6cf816302395eed70795a24bdf",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7230,14 +7230,14 @@
       "title": "volume applet variant-5",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7255,9 +7255,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-5.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "001e29c96cbb06bf2e0016088ed02442290bafe8165056dd26255febc7883021",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7267,14 +7267,14 @@
       "title": "volume applet variant-6",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7292,9 +7292,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-6.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1db62e8713c09203795e55e848c5ef074f4b9e63a302ef44c6311a5ca0784b5b",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7417,14 +7417,14 @@
       "title": "brightness applet variant-0",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7440,9 +7440,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-0.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3ea4fe551608aa886974c0b9987c76cfa7093baab0ae97ce517da58c61f436d3",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7452,14 +7452,14 @@
       "title": "brightness applet variant-1",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7475,9 +7475,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-1.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "75d843e783e88e656c5aa22c28baed39133c82857149d52a3371ceba0bb719da",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7487,14 +7487,14 @@
       "title": "brightness applet variant-2",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7510,9 +7510,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-2.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4df5e490a9659abf58564c8fc8ff433eff25a647dc8e437883484a56521c0988",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7522,14 +7522,14 @@
       "title": "brightness applet variant-3",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7545,9 +7545,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-3.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "cb1fb7713a162eb47a080b3219a2bf8c3e5e398224a98d8b2624a4875b070ade",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8895,14 +8895,14 @@
       "title": "workspaces applet 1-0",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -8918,9 +8918,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-1-0.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "36cd6ae51041280ae135b4136a5e652352c42c0d55b43991acc9e427fe3fe899",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8930,14 +8930,14 @@
       "title": "workspaces applet 2-1",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -8953,9 +8953,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-2-1.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1b9a4a0b97c8fe2ef345e6cad59392b3ff570095d2f337404bc821eae98c113f",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8965,14 +8965,14 @@
       "title": "workspaces applet 3-2",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -8988,9 +8988,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-3-2.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "16d2ccda7bd046c6827b32dc2a4c32ab2434b123e3ad230785f972dd3ab52a83",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9000,14 +9000,14 @@
       "title": "workspaces applet 4-3",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9023,9 +9023,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-4-3.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "53d8a2b0a1a0103ea856f2c4a9ae5fec8a347c48bb3f90a6e8900751e9e6e52e",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9035,14 +9035,14 @@
       "title": "workspaces applet 5-4",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9058,9 +9058,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-5-4.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2580582c4290396bfc44509d685aad8af4a528ad29b80ede826e0d34a9ef8fa2",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9070,14 +9070,14 @@
       "title": "workspaces applet 6-5",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9093,9 +9093,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-6-5.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fa2796fdf78e4cd33df529e22226f80b043feef16ad4f6c3c99e1e25f099e02f",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9105,14 +9105,14 @@
       "title": "workspaces applet 7-6",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9128,9 +9128,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-7-6.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "57d1a11102b41e1e49ebcfa78c4f0a601d3c65019b2a716137056c2e045445c7",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9140,14 +9140,14 @@
       "title": "workspaces applet 8-7",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9163,9 +9163,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-8-7.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "41070baeb350463dab4747771a8e54d5523e4cd9270087e2f24c440207ff76fd",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9175,14 +9175,14 @@
       "title": "workspaces applet 9-8",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9198,9 +9198,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-9-8.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "382826de0d565160a6ddc4ed0ae6d93d2778a9f2415a0d76d87b89f18c8ffa7b",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9210,14 +9210,14 @@
       "title": "workspaces applet 10-9",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9233,9 +9233,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-10-9.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4d1e92c6f349d9c5065bbd199f65eb0a6485e0e3b108462f701ddba87329653c",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9245,14 +9245,14 @@
       "title": "workspaces applet 11-10",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9268,9 +9268,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-11-10.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "394c5f8472f7ca9c4b918ea741ba6ec4a02414d90563c07d1a43875ad4672b06",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9280,14 +9280,14 @@
       "title": "workspaces applet variant-11",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9303,9 +9303,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-variant-11.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "16d2ccda7bd046c6827b32dc2a4c32ab2434b123e3ad230785f972dd3ab52a83",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16442,11 +16442,11 @@
       "title": "Notes window empty",
       "surface": "notes-window",
       "app": "notes",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 250,
@@ -16461,9 +16461,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0eaa6d631be9ffa7cb435d1b12f8d12e7706330acb2a315fdb1eb176f3104d50",
+        "dimensions": "500x500",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16473,11 +16473,11 @@
       "title": "Notes window editing",
       "surface": "notes-window",
       "app": "notes",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 250,
@@ -16494,9 +16494,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-editing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "48cd651775e89f81d85c32f68b801e057b8ed36924f0fe6cea40a77f1be0d103",
+        "dimensions": "500x500",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16631,11 +16631,11 @@
       "title": "Notes window window-small",
       "surface": "notes-window",
       "app": "notes",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 250,
@@ -16651,9 +16651,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-window-small.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "48cd651775e89f81d85c32f68b801e057b8ed36924f0fe6cea40a77f1be0d103",
+        "dimensions": "500x500",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16663,11 +16663,11 @@
       "title": "Notes window window-large",
       "surface": "notes-window",
       "app": "notes",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 520,
@@ -16683,9 +16683,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-window-large.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "adb05aa6960a1a2356f4e5a8014e5fb853352db511a0667aac011c0e0320b461",
+        "dimensions": "1040x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16695,11 +16695,11 @@
       "title": "Notes window scroll",
       "surface": "notes-window",
       "app": "notes",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 250,
@@ -16719,9 +16719,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-scroll.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "74111a55aa45293079f7ad74d430133ba728e3ae92ae81bc1b281f9d0b6b69c3",
+        "dimensions": "500x500",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16731,11 +16731,11 @@
       "title": "Files window listing",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16753,9 +16753,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-listing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9e864ef2eb91bb8a196d98053f3bd24dac25467d84f46e7a2cf232b746bcd68c",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16765,11 +16765,11 @@
       "title": "Files window empty",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16787,9 +16787,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3a42a57e6805bd74e1bb51c3547afa66eb42f64b27865cd19ab9aa27c7bffba4",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16833,11 +16833,11 @@
       "title": "Files window row-selected",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16858,9 +16858,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-row-selected.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e4cc7e5b24561c5d81d0e520ea5d74a2f2e4dca795be60722153e91050eb63a6",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16905,11 +16905,11 @@
       "title": "Files window preview-side",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16928,9 +16928,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-preview-side.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2c5223fd9994fc8fc175e13cbf23a6e34ad7a516a7f2730bc245185a677aadc5",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16940,11 +16940,11 @@
       "title": "Files window preview-full",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16963,9 +16963,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-preview-full.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5e4d1c13e80e74c9cc91879bbfa6527e4f0b27cc9a086c4a8b5b0599c2aa4137",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16975,11 +16975,11 @@
       "title": "Files window hidden-shown",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16998,9 +16998,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-hidden-shown.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "58664eb6907fd97e96163b47a4dc5774c3f6f1f7da3c288d05e206d5733dba56",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17010,11 +17010,11 @@
       "title": "Files window path-edit",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -17034,9 +17034,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-path-edit.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "7e8f7a98f804a8f4d53a45b299284dd498d529ff22864220f4b2e6e00c0178a3",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17046,14 +17046,14 @@
       "title": "Files window error",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
+        "width": 705,
         "height": 390,
         "x": 0,
         "y": 0
@@ -17068,9 +17068,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-error.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1def36312082671f6e1d088e0f86889d4d8e7b4e5cc6857b8ae78a81243a0ffb",
+        "dimensions": "1410x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17080,11 +17080,11 @@
       "title": "Files window scrolled",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -17106,9 +17106,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-scrolled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "34838676aedc105d994a3921f2dac926f53580836fb43202c3c4e70c786427c4",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17118,11 +17118,11 @@
       "title": "Annotate editor with freehand tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17141,9 +17141,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-freehand.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "519766e3a392365391c3da5cd9aa709ba43a107358990addacea83d70415656a",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17153,11 +17153,11 @@
       "title": "Annotate editor with highlight tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17176,9 +17176,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-highlight.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "856022b3ee33a444049d56a7f4d16c6ed6b4d0513051ee93e4d30b43e976b571",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17188,11 +17188,11 @@
       "title": "Annotate editor with arrow tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17211,9 +17211,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-arrow.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2a236f6431657e4ace97a698f7d3f66abd5ceb25f1a9aac612806cf90c2e0c34",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17223,11 +17223,11 @@
       "title": "Annotate editor with rect tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17246,9 +17246,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-rect.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a00f3f658aa0ca2426d38a945c79911084edb70e2de65418b8603c56f087d530",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17258,11 +17258,11 @@
       "title": "Annotate editor with ellipse tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17281,9 +17281,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-ellipse.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "6e77ff122915cebb562dde1fb5b2e6d695b8f4be9be2ab1dd02408fb1fd26335",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17293,11 +17293,11 @@
       "title": "Annotate editor with text tool selected",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17316,9 +17316,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-tool-text.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0d3bac6c24091729da0e79cc6b3faa1090ab38cb18c36faaf171a7af098343f5",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17328,11 +17328,11 @@
       "title": "Annotate editor empty",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17350,9 +17350,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5ed6b977089b83f7d62760b42227355e3cbac31d3fff4368fb281d325e07a205",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17430,11 +17430,11 @@
       "title": "Annotate editor undo-disabled",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17453,9 +17453,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-undo-disabled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5ed6b977089b83f7d62760b42227355e3cbac31d3fff4368fb281d325e07a205",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17465,11 +17465,11 @@
       "title": "Annotate editor redo-enabled",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17488,9 +17488,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-redo-enabled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4f83a0dad8797f0d1beb42b87639342f9b7bf84e31f2a4276f6dbecef909e1f7",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17534,11 +17534,11 @@
       "title": "Annotate editor saved",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17556,9 +17556,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-saved.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "71bb617a094ff97ff959518fe2cafc417e956b61604e4722c7250e05cea8971a",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17568,11 +17568,11 @@
       "title": "Annotate editor row-hover",
       "surface": "annotate-window",
       "app": "annotate",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -17591,9 +17591,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/annotate-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f4e501ee1854ff650f9a15911b0f7ab887bcf420dc967707f94cfb2032cb2d3e",
+        "dimensions": "1260x900",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17603,11 +17603,11 @@
       "title": "Media window image",
       "surface": "media-window",
       "app": "media",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 670,
@@ -17625,9 +17625,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/media-image.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1d62d59c411f2a15e9392f8b95ad3ee5eebeeadef772f5e66547dfda8d7bf923",
+        "dimensions": "1340x760",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17740,11 +17740,11 @@
       "title": "Media window zoom-in",
       "surface": "media-window",
       "app": "media",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 670,
@@ -17763,9 +17763,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/media-zoom-in.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "cedb42787e7ecc7ae28c999b40966954d6f86b097af06bf74aeb5ba3f239b847",
+        "dimensions": "1340x760",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17775,11 +17775,11 @@
       "title": "Media window zoom-out",
       "surface": "media-window",
       "app": "media",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 670,
@@ -17798,9 +17798,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/media-zoom-out.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "feb8354f485898b59ca9ef4711cb3fc7951bc1e2614a6eec660a648d2216abb6",
+        "dimensions": "1340x760",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17982,11 +17982,11 @@
       "title": "Greeter login-empty",
       "surface": "greeter-login",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18002,9 +18002,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-login-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "ed076d9dfa588a747988b2b6e87ea2c5f81c2bd067ddb090693f8f160488fcfb",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18014,11 +18014,11 @@
       "title": "Greeter login-typing",
       "surface": "greeter-login",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18035,9 +18035,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-login-typing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "06220e23540f6427125b20b7b2165b62d146ccdd6dc4393103656cda64476cea",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18047,11 +18047,11 @@
       "title": "Greeter login-error",
       "surface": "greeter-login",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18068,9 +18068,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-login-error.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "889cbf5a15cc3a7b3fbb450bf1062a3b53a387b465a5bfc1e30b88eae09995a2",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18145,11 +18145,11 @@
       "title": "Greeter lock-prompt",
       "surface": "greeter-lock",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18165,9 +18165,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-lock-prompt.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "68786642002040647ea86e433efde2b0fb2cbb2f8a2575e26905bfc72226a73b",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18177,11 +18177,11 @@
       "title": "Greeter lock-typing",
       "surface": "greeter-lock",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18198,9 +18198,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-lock-typing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fe4359ae4ef3a72b913d648495888ef402f18e3ec0526144a47ff260cd4a72b1",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18210,11 +18210,11 @@
       "title": "Greeter lock-error",
       "surface": "greeter-lock",
       "app": "greeter",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
@@ -18231,9 +18231,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/greeter-lock-error.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "df86090cbc5ea68f38f0997eb9448ced19da84839c29ccfb7b82145c45a2c5e3",
+        "dimensions": "2880x1800",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

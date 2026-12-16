@@ -27,8 +27,14 @@ tolerances, masks or perceptual thresholds.
 | `capture/render-v1-keyboard.ts` | Renders on-screen keyboard layouts. |
 | `capture/render-v1-launcher.ts` | Renders launcher query, unit, URL and emoji states. |
 | `capture/render-v1-portal.ts` | Renders the portal file chooser states. |
+| `capture/render-v1-notes.ts` | Renders the notes window states. |
+| `capture/render-v1-files.ts` | Renders the files browser window states. |
+| `capture/render-v1-annotate.ts` | Renders the annotate editor states. |
+| `capture/render-v1-media.ts` | Renders the media viewer states. |
+| `capture/render-v1-greeter.ts` | Renders the greeter login and lock card states. |
+| `capture/render-v1-dock.ts` | Renders dock applet icons, panels and row states from manifest values and fixed samples. |
 | `capture/compare-gsk.sh` | Compares `Gsk.CairoRenderer` with `Gsk.GLRenderer` in a nested compositor. |
-| `fixtures/` | Pinned configs, fontconfig, font hashes, GTK settings, generated desktop entries, portal listing, Hyprland monitor fixture and generated test data. |
+| `fixtures/` | Pinned configs, fontconfig, font hashes, GTK settings, generated desktop entries, portal and files listings, media images, Hyprland monitor fixture and generated test data. |
 | `expected/v1/` | Committed reference captures for the captured scenarios. |
 | `tests/smoke.sh` | End-to-end smoke test for capture, zero-diff pass and failure reporting. |
 | `tests/make-synthetic.py` | Builds a mutated image and a cropped image for the smoke failure checks. |
@@ -38,7 +44,7 @@ tolerances, masks or perceptual thresholds.
 - `cargo` and `rustc`
 - `gjs`, `ags` 3.1, `gtk4-broadwayd` and `timeout`
 - `python3` with Pillow and Cairo for capture conversion and the smoke test
-- `unshare` with user and mount namespaces for the isolated portal fixture
+- `unshare` with user and mount namespaces for the isolated portal, files and greeter fixtures
 - `Hyprland`, `hyprctl` and `grim` for `compare-gsk.sh`
 - JetBrainsMono Nerd Font at `/usr/share/fonts/TTF/`, checked by
   `fixtures/fonts/fonts.sha256`
@@ -98,11 +104,14 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 50 are captured and 475 remain scaffold
+The manifest holds 525 scenarios. 161 are captured and 364 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
-states and portal chooser states. Every captured image is committed under
+states, portal chooser states, note windows, files browser windows, annotate
+editor states, media viewer states, greeter login and lock cards, every dock
+applet icon and open panel, dock applet value variants and dock row positions,
+overflow reveal and move states. Every captured image is committed under
 `harness/expected/v1/` at scale 2.
 
 ## Reference capture
@@ -145,6 +154,30 @@ captured scenario in the manifest is accepted as an argument.
   pinned fixture folder. The chooser runs inside a private mount namespace with a
   fixed 64 MiB tmpfs at `/tmp/tinshell-harness-portal`, so the breadcrumb path
   and free-space status text are deterministic.
+- `notes-*` mounts the old note window factory with generated text in an
+  isolated XDG tree. Large, small and scrolled note states use the old config
+  and scroll adjustment.
+- `files-*` mounts the old browser window over a generated listing on a private
+  64 MiB tmpfs at `/tmp/tinshell-harness-files` with fixed mtimes. Preview,
+  hidden, selected, path-edit, error and scrolled states use the old window
+  controls and state stores.
+- `annotate-*` mounts the old editor window over the generated sample image in
+  the isolated data directory. Tool states select the old header button and
+  emit the canvas drag or click signal for a fixed fixture stroke.
+- `media-*` mounts the old viewer window over the generated still fixture in
+  the isolated data directory. Zoom states call the old zoom command.
+- `greeter-*` mounts the old `LoginCard` widget in a fixed 1440x900 window.
+  The greeter config directory, session list, passwd user name and last-user
+  state file are generated fixtures inside a private mount namespace. The clock
+  labels are pinned to the fixed manifest time.
+- `applet-*` mounts one old applet module on the shared dock surface over a
+  plain GTK window with fixed backend samples taken from the scenario manifest
+  values. Panel states open through the shared surface router press path.
+- `dock-pill-*`, `dock-overflow-*` and `dock-move-*` mount all twelve old applet
+  modules, the overflow applet and the old dock row coordinator with fixed
+  backend samples. Reveal and move states drive the old row and surface
+  routing. The clock is pinned to the fixed manifest time through a fixed Date
+  constructor.
 
 `capture-v1.sh` exports the old tree as `TINSHELL_HOME` so each app config store
 reads its schema and defaults from the read-only tree. Each scenario resets its
@@ -169,15 +202,25 @@ Pinned capture inputs:
   the `hyprctl` stub placed first on `PATH`.
 - `fixtures/portal/listing/`: generated files and folder; the capture script
   copies them into the private tmpfs and sets fixed 2026-01-01T12:00:00Z mtimes.
+- `fixtures/files/listing/`, `fixtures/files/empty/`: generated directory
+  entries, image, subfolder and hidden file used by the files browser captures.
+- `fixtures/annotate/sample.png`: generated pattern image copied into the
+  isolated data directory before opening the annotate editor.
+- `fixtures/media/still.png` and `fixtures/media/animated.gif`: generated still
+  and animation fixtures copied into the isolated data directory.
+- Greeter fixtures: the old greeter config trio, two generated session desktop
+  entries and a generated passwd entry named `fixture-user` live in private
+  tmpfs mounts; the state file path is isolated under the scratch directory.
 - `fixtures/notifications/samples.json` and `fixtures/clipboard/samples.json`:
   generated notification and clipboard fixtures, with a fixed clock of
   2026-01-01T12:00:00Z.
 - `GTK_THEME=adw-gtk3-dark`, `TZ=UTC`, `LANG=LC_ALL=C.UTF-8`,
   `GSETTINGS_BACKEND=memory`, `GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas`,
   and no session bus, `DISPLAY` or Wayland display.
-- `gtk4-broadwayd` maps one 1024x768 display. The keyboard scenario pins its
-  window width to the 1440 logical width from the monitor fixture; the clipboard,
-  launcher and portal windows derive their widths from their old components.
+- `gtk4-broadwayd` maps one 1024x768 display. The keyboard and greeter windows
+  pin their widths to the manifest geometry; note, files, annotate, media and
+  dock windows size from their old components. Captured geometry rows record
+  the rendered logical size.
 
 The pinned fontconfig output was checked against the machine's default
 fontconfig for the dock pill capture: zero differing pixels.
@@ -206,7 +249,7 @@ each capture against its committed image, then checks two failure paths:
 Last run result:
 
 ```text
-manifest: 525 scenarios, 50 captured
+manifest: 525 scenarios, 161 captured
 PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
@@ -218,6 +261,14 @@ PASS differing_pixels=0 total_pixels=1324800 dimensions=2880x460
 PASS differing_pixels=0 total_pixels=477888 dimensions=912x524
 PASS differing_pixels=0 total_pixels=1058400 dimensions=1260x840
 PASS differing_pixels=0 total_pixels=1058400 dimensions=1260x840
+PASS differing_pixels=0 total_pixels=250000 dimensions=500x500
+PASS differing_pixels=0 total_pixels=967200 dimensions=1240x780
+PASS differing_pixels=0 total_pixels=1134000 dimensions=1260x900
+PASS differing_pixels=0 total_pixels=1018400 dimensions=1340x760
+PASS differing_pixels=0 total_pixels=5184000 dimensions=2880x1800
+PASS differing_pixels=0 total_pixels=19040 dimensions=68x280
+PASS differing_pixels=0 total_pixels=153440 dimensions=548x280
+PASS differing_pixels=0 total_pixels=287840 dimensions=1028x280
 FAIL differing_pixels=3 total_pixels=63840 bbox=10,20,21,21 max_channel_delta=255 diff_image=.../mutated.diff.png
 FAIL dimension_mismatch expected=228x280 actual=227x279
 SMOKE PASS
@@ -274,15 +325,40 @@ window).
 
 ## Known limits
 
-- 50 of the 525 manifest entries are captured; the other 475 remain scaffold
+- 161 of the 525 manifest entries are captured; the other 364 remain scaffold
   entries.
-- Dock menus and applet panels are not captured. The old menu framework opens a
-  pre-created layer-shell shell whose size is applied by delayed timers after
-  map; `gtk4-broadwayd` maps it as a plain GTK window at the default size and
-  the menu API returns no window handle. Applet panels draw inside the dock's
-  shared dock window and need the live dock applet state. Both would need
-  scaffolding outside the old component API, which cannot be added to the old
-  tree.
+- Dock menus are not captured. The old menu framework opens a pre-created
+  layer-shell shell whose size is applied by delayed timers after map;
+  `gtk4-broadwayd` maps it as a plain GTK window at the default size and the
+  menu API returns no window handle. Dock menu, scrim and corner rows stay
+  scaffold.
+- Dock applet captures mount the old applet modules on the shared surface with
+  fixed backend samples. Closed panels, mid-animation opening and closing
+  frames, hover and pressed icon states, touch states, transition series, move
+  drag frames, transient ring readouts, tablet-deactivated workspace variants
+  and applet value variants beyond volume, brightness and workspaces stay
+  scaffold.
+- Notes has no session list, history list or markdown preview surface in v1.
+  `notes-markdown-preview`, `notes-session-list`, `notes-history` and
+  `notes-hover-row` stay scaffold.
+- Files has no search or overlay surface in v1. `files-loading` and
+  `files-row-hover` stay scaffold.
+- Annotate colour and stroke-width popovers are separate GTK popover surfaces
+  and do not appear in the window widget snapshot. `annotate-colour-picker` and
+  `annotate-line-width` stay scaffold. `annotate-clear-confirm` has no v1 clear
+  confirmation state.
+- Media video and audio transport states need live GStreamer playback with
+  unpinned frames; rotation, fullscreen, loading and error surfaces do not
+  exist in v1. Only the still viewer states are captured.
+- Greeter login and lock captures show the card without the bottom applet
+  strip. The v1 strip mounts a subset of six applets and gates each cell on
+  live sysfs, proc or session socket readings, so `greeter-strip-default`,
+  `greeter-strip-values` and the preview rows stay scaffold. `greeter-preview-*`
+  also adds the live strip and the v1 preview window is 960x640 rather than the
+  manifest 620x420. `greeter-login-sessions-open` has no separate open state in
+  v1 (the session row is always visible), `greeter-login-power-hover` has no
+  power control in the card, and unlocking and error-shake rows have no v1
+  animation state.
 - Captured milestone 2 states are a subset of their manifest matrices. Hover,
   pointer, scroll, keyboard-selection and transition states need input or state
   injection the old components do not expose through their control interfaces;

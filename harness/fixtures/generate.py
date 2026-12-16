@@ -62,6 +62,57 @@ def clipboard_image(path: Path, width: int = 48, height: int = 32) -> None:
     image.save(path)
 
 
+def pattern_image(path: Path, width: int, height: int) -> None:
+    image = Image.new("RGB", (width, height))
+    for y in range(height):
+        for x in range(width):
+            r = 32 + (x * 160) // max(width - 1, 1)
+            g = 40 + (y * 150) // max(height - 1, 1)
+            b = 96 + ((x ^ y) * 120) // 256
+            if (x // 16 + y // 16) % 2 == 0:
+                r = min(255, r + 18)
+            image.putpixel((x, y), (r, g, b))
+    image.save(path)
+
+
+def animated_gif(path: Path, width: int = 48, height: int = 24) -> None:
+    frames = []
+    for frame in range(4):
+        image = Image.new("P", (width, height))
+        palette = []
+        for i in range(256):
+            r = (i * 7 + frame * 40) % 256
+            g = (i * 5) % 256
+            b = (i * 3 + frame * 60) % 256
+            palette.extend((r, g, b))
+        image.putpalette(palette)
+        for y in range(height):
+            for x in range(width):
+                image.putpixel((x, y), ((x * 4 + y * 6 + frame * 32) % 256))
+        frames.append(image)
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0)
+
+
+def files_listing(root: Path) -> None:
+    out = root / "files" / "listing"
+    files = {
+        "alpha.txt": "alpha fixture\n",
+        "empty.txt": "",
+        "gamma.log": "gamma fixture line\n",
+        "notes.md": "# fixture\nbody text\n",
+        "subdir/inner.txt": "inner file\n",
+        ".hidden.txt": "hidden fixture\n",
+    }
+    for index in range(1, 13):
+        files[f"entry-{index:02d}.txt"] = f"entry {index:02d} fixture\n"
+    for name, text in files.items():
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    pattern_image(out / "beta-image.png", 64, 40)
+    (root / "files" / "empty").mkdir(parents=True, exist_ok=True)
+
+
 def desktop_entries(root: Path) -> None:
     out = root / "applications"
     out.mkdir(parents=True, exist_ok=True)
@@ -83,6 +134,12 @@ def main() -> None:
     clipboard_image(root / "clipboard" / "fixture-image.png")
     desktop_entries(root)
     portal_listing(root)
+    files_listing(root)
+    (root / "annotate").mkdir(parents=True, exist_ok=True)
+    pattern_image(root / "annotate" / "sample.png", 160, 100)
+    (root / "media").mkdir(parents=True, exist_ok=True)
+    pattern_image(root / "media" / "still.png", 320, 200)
+    animated_gif(root / "media" / "animated.gif")
 
 
 if __name__ == "__main__":

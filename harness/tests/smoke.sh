@@ -75,10 +75,13 @@ PIXDIFF="$HARNESS/target/debug/pixdiff"
 [ -x "$PIXDIFF" ] || { echo "smoke.sh: missing $PIXDIFF" >&2; exit 1; }
 
 echo "== capture v1 references"
-timeout 420s bash "$HARNESS/capture/capture-v1.sh" --v1-root "$V1_ROOT" --out "$SCRATCH/captured" \
+timeout 480s bash "$HARNESS/capture/capture-v1.sh" --v1-root "$V1_ROOT" --out "$SCRATCH/captured" \
   dock-pill card promptd-askpass-default polkit-approval-pending \
   notifications-popup-normal notifications-centre-populated clipboard-history \
-  keyboard-standard-none launcher-results-apps portal-listing portal-error
+  keyboard-standard-none launcher-results-apps portal-listing portal-error \
+  notes-editing files-listing annotate-tool-rect media-image \
+  greeter-login-empty applet-volume-panel-open dock-pill-bottom-middle-closed \
+  dock-overflow-auto-expanded
 
 for pair in \
   "dock-pill-default:dock-pill-default.png" \
@@ -91,7 +94,15 @@ for pair in \
   "keyboard-standard-none:keyboard-standard-none.png" \
   "launcher-results-apps:launcher-results-apps.png" \
   "portal-listing:portal-listing.png" \
-  "portal-error:portal-error.png"; do
+  "portal-error:portal-error.png" \
+  "notes-editing:notes-editing.png" \
+  "files-listing:files-listing.png" \
+  "annotate-tool-rect:annotate-tool-rect.png" \
+  "media-image:media-image.png" \
+  "greeter-login-empty:greeter-login-empty.png" \
+  "applet-volume-panel-open:applet-volume-panel-open.png" \
+  "dock-pill-bottom-middle-closed:dock-pill-bottom-middle-closed.png" \
+  "dock-overflow-auto-expanded:dock-overflow-auto-expanded.png"; do
   id="${pair%%:*}"
   file="${pair##*:}"
   expected="$HARNESS/expected/v1/$id.png"

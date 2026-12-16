@@ -16,6 +16,7 @@ V1_ROOT="${TINSHELL_V1_ROOT:-}"
 OUT_DIR=""
 SCENARIOS=()
 PORTAL_MOUNTPOINT="/tmp/tinshell-harness-portal"
+FILES_MOUNTPOINT="/tmp/tinshell-harness-files"
 
 M2_SCENARIOS="
 promptd-askpass-default promptd-askpass-typed promptd-input-default
@@ -34,12 +35,38 @@ portal-listing portal-empty portal-error portal-save portal-accept-enabled
 portal-accept-disabled
 "
 
+M3_SCENARIOS="
+notes-empty notes-editing notes-window-small notes-window-large notes-scroll
+files-listing files-empty files-row-selected files-row-hover
+files-preview-side files-preview-full files-hidden-shown files-path-edit
+files-error files-scrolled
+annotate-tool-freehand annotate-tool-highlight annotate-tool-arrow
+annotate-tool-rect annotate-tool-ellipse annotate-tool-text annotate-empty
+annotate-colour-picker annotate-line-width annotate-undo-disabled
+annotate-redo-enabled annotate-clear-confirm annotate-saved annotate-row-hover
+media-image media-video-playing media-video-paused media-controls-hover
+media-zoom-in media-zoom-out media-rotated-90 media-fullscreen media-loading
+media-error media-audio
+greeter-login-empty greeter-login-typing greeter-login-error
+greeter-login-sessions-open greeter-login-power-hover greeter-lock-prompt
+greeter-lock-typing greeter-lock-error greeter-lock-unlocking
+greeter-preview-login greeter-preview-lock greeter-strip-default
+greeter-strip-values greeter-login-error-shake-f75ms
+"
+
 usage() {
   echo "usage: capture-v1.sh --v1-root DIR --out DIR [scenario ...]"
 }
 
 is_m2_scenario() {
   case " $(echo "$M2_SCENARIOS" | tr '\n' ' ') " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_m3_scenario() {
+  case " $(echo "$M3_SCENARIOS" | tr '\n' ' ') " in
     *" $1 "*) return 0 ;;
     *) return 1 ;;
   esac
@@ -59,12 +86,12 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    dock-pill|card|clock-*)
+    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*)
       SCENARIOS+=("$1")
       shift
       ;;
     *)
-      if is_m2_scenario "$1"; then
+      if is_m2_scenario "$1" || is_m3_scenario "$1"; then
         SCENARIOS+=("$1")
         shift
       else
@@ -101,6 +128,7 @@ cleanup() {
     wait "$BROADWAY_PID" 2>/dev/null || true
   fi
   rmdir "$PORTAL_MOUNTPOINT" 2>/dev/null || true
+  rmdir "$FILES_MOUNTPOINT" 2>/dev/null || true
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT INT TERM
@@ -130,6 +158,9 @@ export TINSHELL_HARNESS_CLIPBOARD_SAMPLES="$HARNESS/fixtures/clipboard/samples.j
 export TINSHELL_HARNESS_FIXTURE_IMAGE="$HARNESS/fixtures/clipboard/fixture-image.png"
 export TINSHELL_HARNESS_PORTAL_DIR="$PORTAL_MOUNTPOINT/fixture"
 export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL_MOUNTPOINT/empty"
+export TINSHELL_HARNESS_ANNOTATE_IMAGE="$HARNESS/fixtures/annotate/sample.png"
+export TINSHELL_HARNESS_MEDIA_STILL="$HARNESS/fixtures/media/still.png"
+export TINSHELL_HARNESS_MEDIA_ANIMATED="$HARNESS/fixtures/media/animated.gif"
 export PATH="$SCRATCH/bin:$PATH"
 export TZ=UTC
 export LANG=C.UTF-8
@@ -293,6 +324,125 @@ snapshot_portal() {
     --out "$OUT_DIR/$scenario.png"
 }
 
+snapshot_files() {
+  local scenario="$1"
+  local source="$2"
+  local bundle="$3"
+  reset_env
+  bundle_renderer "$source" "$bundle"
+  local raw="$SCRATCH/$scenario.bgra"
+  local meta="$SCRATCH/$scenario.json"
+  mkdir -p "$FILES_MOUNTPOINT"
+  if ! env SCRATCH="$SCRATCH" HARNESS="$HARNESS" V1_ROOT="$V1_ROOT" BOUND="$BOUND" \
+    FILES_MOUNTPOINT="$FILES_MOUNTPOINT" SCENARIO="$scenario" BUNDLE="$bundle" \
+    RAW="$raw" META="$meta" \
+    unshare -rm bash -c '
+      set -euo pipefail
+      mount -t tmpfs -o size=64M tmpfs "$FILES_MOUNTPOINT"
+      mkdir -p "$FILES_MOUNTPOINT/listing" "$FILES_MOUNTPOINT/empty"
+      cp -r "$HARNESS/fixtures/files/listing/." "$FILES_MOUNTPOINT/listing/"
+      chmod -R u+rwX,go+rX "$FILES_MOUNTPOINT/listing"
+      find "$FILES_MOUNTPOINT/listing" "$FILES_MOUNTPOINT/empty" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
+      touch -d "2026-01-01T12:00:00Z" "$FILES_MOUNTPOINT"
+      export TINSHELL_HARNESS_FILES_DIR="$FILES_MOUNTPOINT/listing"
+      export TINSHELL_HARNESS_FILES_EMPTY="$FILES_MOUNTPOINT/empty"
+      export TINSHELL_HARNESS_FILES_ERROR="$FILES_MOUNTPOINT/missing"
+      export TINSHELL_HARNESS_SCENARIO="$SCENARIO"
+      export TINSHELL_HARNESS_RAW_OUT="$RAW"
+      export TINSHELL_HARNESS_META_OUT="$META"
+      export TINSHELL_HARNESS_SCALE=2
+      export TINSHELL_HARNESS_TARGET=window
+      export TINSHELL_HOST_INSTANCE=shell
+      export TINSHELL_SHELL=1
+      rm -rf "$SCRATCH/runtime"
+      mkdir -p "$SCRATCH/runtime"
+      XDG_RUNTIME_DIR="$SCRATCH/runtime" gtk4-broadwayd :90 >"$SCRATCH/broadway.log" 2>&1 &
+      bpid=$!
+      trap "kill $bpid 2>/dev/null || true; wait $bpid 2>/dev/null || true" EXIT
+      ready=0
+      for _ in $(seq 1 50); do
+        if ls "$SCRATCH/runtime"/broadway*.socket >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        sleep 0.1
+      done
+      if [ "$ready" -ne 1 ]; then
+        echo "capture-v1.sh: gtk4-broadwayd did not start for files" >&2
+        exit 1
+      fi
+      GDK_BACKEND=broadway BROADWAY_DISPLAY=:90 timeout "$BOUND" bash "$BUNDLE" >"$SCRATCH/render.log" 2>&1
+    '; then
+    rmdir "$FILES_MOUNTPOINT" 2>/dev/null || true
+    echo "capture-v1.sh: render failed for $scenario" >&2
+    cat "$SCRATCH/render.log" >&2 || true
+    exit 1
+  fi
+  rmdir "$FILES_MOUNTPOINT" 2>/dev/null || true
+  python3 "$HARNESS/capture/premul-to-png.py" \
+    --raw "$raw" \
+    --meta "$meta" \
+    --out "$OUT_DIR/$scenario.png"
+}
+
+snapshot_greeter() {
+  local scenario="$1"
+  local source="$2"
+  local bundle="$3"
+  reset_env
+  bundle_renderer "$source" "$bundle"
+  local raw="$SCRATCH/$scenario.bgra"
+  local meta="$SCRATCH/$scenario.json"
+  if ! env SCRATCH="$SCRATCH" HARNESS="$HARNESS" V1_ROOT="$V1_ROOT" BOUND="$BOUND" \
+    SCENARIO="$scenario" BUNDLE="$bundle" RAW="$raw" META="$meta" \
+    unshare -rm bash -c '
+      set -euo pipefail
+      mount -t tmpfs -o size=16M tmpfs /etc/greetd/tinshell-greeter
+      cp "$V1_ROOT/apps/greeter/config.schema.json" /etc/greetd/tinshell-greeter/config.schema.json
+      cp "$V1_ROOT/apps/greeter/config.defaults.json" /etc/greetd/tinshell-greeter/config.defaults.json
+      cp "$HARNESS/fixtures/config/greeter.json" /etc/greetd/tinshell-greeter/config.json
+      mount -t tmpfs -o size=4M tmpfs /usr/share/wayland-sessions
+      printf "[Desktop Entry]\nName=Hyprland\nExec=/usr/bin/true\nDesktopNames=Hyprland\n" > /usr/share/wayland-sessions/hyprland.desktop
+      printf "[Desktop Entry]\nName=Sway\nExec=/usr/bin/true\nDesktopNames=sway\n" > /usr/share/wayland-sessions/sway.desktop
+      printf "fixture-user:x:0:0:fixture:/tmp:/usr/bin/bash\n" > "$SCRATCH/fake-passwd"
+      mount --bind "$SCRATCH/fake-passwd" /etc/passwd
+      export TINSHELL_GREETER_STATE_FILE="$SCRATCH/state/greeter-last-user"
+      export TINSHELL_HARNESS_SCENARIO="$SCENARIO"
+      export TINSHELL_HARNESS_RAW_OUT="$RAW"
+      export TINSHELL_HARNESS_META_OUT="$META"
+      export TINSHELL_HARNESS_SCALE=2
+      export TINSHELL_HARNESS_TARGET=window
+      export TINSHELL_HOST_INSTANCE=shell
+      export TINSHELL_SHELL=1
+      rm -rf "$SCRATCH/runtime"
+      mkdir -p "$SCRATCH/runtime"
+      XDG_RUNTIME_DIR="$SCRATCH/runtime" gtk4-broadwayd :90 >"$SCRATCH/broadway.log" 2>&1 &
+      bpid=$!
+      trap "kill $bpid 2>/dev/null || true; wait $bpid 2>/dev/null || true" EXIT
+      ready=0
+      for _ in $(seq 1 50); do
+        if ls "$SCRATCH/runtime"/broadway*.socket >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        sleep 0.1
+      done
+      if [ "$ready" -ne 1 ]; then
+        echo "capture-v1.sh: gtk4-broadwayd did not start for greeter" >&2
+        exit 1
+      fi
+      GDK_BACKEND=broadway BROADWAY_DISPLAY=:90 timeout "$BOUND" bash "$BUNDLE" >"$SCRATCH/render.log" 2>&1
+    '; then
+    echo "capture-v1.sh: render failed for $scenario" >&2
+    cat "$SCRATCH/render.log" >&2 || true
+    exit 1
+  fi
+  python3 "$HARNESS/capture/premul-to-png.py" \
+    --raw "$raw" \
+    --meta "$meta" \
+    --out "$OUT_DIR/$scenario.png"
+}
+
 for scenario in "${SCENARIOS[@]}"; do
   case "$scenario" in
     clock-*)
@@ -379,6 +529,53 @@ for scenario in "${SCENARIOS[@]}"; do
       snapshot_portal "$scenario" \
         "$HARNESS/capture/render-v1-portal.ts" \
         "$SCRATCH/render-v1-portal.sh"
+      ;;
+    notes-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-notes.ts" \
+        "$SCRATCH/render-v1-notes.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HOST_INSTANCE=shell \
+        TINSHELL_SHELL=1
+      ;;
+    files-*)
+      snapshot_files "$scenario" \
+        "$HARNESS/capture/render-v1-files.ts" \
+        "$SCRATCH/render-v1-files.sh"
+      ;;
+    annotate-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-annotate.ts" \
+        "$SCRATCH/render-v1-annotate.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HOST_INSTANCE=shell \
+        TINSHELL_SHELL=1
+      ;;
+    media-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-media.ts" \
+        "$SCRATCH/render-v1-media.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HOST_INSTANCE=shell \
+        TINSHELL_SHELL=1
+      ;;
+    greeter-*)
+      snapshot_greeter "$scenario" \
+        "$HARNESS/capture/render-v1-greeter.ts" \
+        "$SCRATCH/render-v1-greeter.sh"
+      ;;
+    applet-*|dock-pill-*|dock-overflow-*|dock-move-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-dock.ts" \
+        "$SCRATCH/render-v1-dock.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_MANIFEST="$HARNESS/manifest/scenarios.json" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HOST_INSTANCE=shell \
+        TINSHELL_SHELL=1
       ;;
   esac
 done
