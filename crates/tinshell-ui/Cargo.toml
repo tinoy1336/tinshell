@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cairo-rs.workspace = true
+image.workspace = true
 pango.workspace = true
 pangocairo.workspace = true
 thiserror.workspace = true

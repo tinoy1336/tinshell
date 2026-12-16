@@ -33,6 +33,38 @@ pub enum Key {
     Function(u32),
 }
 
+impl Key {
+    /// Map an X11 keysym to the shared key identity. Named editing and
+    /// navigation keysyms map to their keys; printable keysyms map to a
+    /// character.
+    pub fn from_keysym(keysym: u32) -> Option<Self> {
+        let key = match keysym {
+            0xff0d | 0xff8d => Key::Enter,
+            0xff1b => Key::Escape,
+            0xff08 => Key::Backspace,
+            0xffff => Key::Delete,
+            0xff09 => Key::Tab,
+            0xff51 | 0xff96 => Key::Left,
+            0xff53 | 0xff98 => Key::Right,
+            0xff52 | 0xff97 => Key::Up,
+            0xff54 | 0xff99 => Key::Down,
+            0xff50 | 0xff95 => Key::Home,
+            0xff57 | 0xff9c => Key::End,
+            0xff55 | 0xff9a => Key::PageUp,
+            0xff56 | 0xff9b => Key::PageDown,
+            0xffbe..=0xffce => Key::Function(keysym - 0xffbe + 1),
+            _ => {
+                let ch = char::from_u32(keysym)?;
+                if ch.is_control() {
+                    return None;
+                }
+                Key::Character(ch)
+            }
+        };
+        Some(key)
+    }
+}
+
 /// Pointer button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerButton {
@@ -314,6 +346,16 @@ mod tests {
                 dy: 3.0
             }
         );
+    }
+
+    #[test]
+    fn keysyms_map_to_shared_keys() {
+        assert_eq!(Key::from_keysym(0xff0d), Some(Key::Enter));
+        assert_eq!(Key::from_keysym(0xff1b), Some(Key::Escape));
+        assert_eq!(Key::from_keysym(0xff51), Some(Key::Left));
+        assert_eq!(Key::from_keysym(0xffbe), Some(Key::Function(1)));
+        assert_eq!(Key::from_keysym(u32::from('a')), Some(Key::Character('a')));
+        assert_eq!(Key::from_keysym(0), None);
     }
 
     #[test]
