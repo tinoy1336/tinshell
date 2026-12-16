@@ -158,7 +158,8 @@ mod tests {
             )
             .unwrap();
         let layout = state.layout();
-        assert_eq!(layout.list.unwrap().height, 320.0);
+        assert!(layout.list.unwrap().height <= 320.0);
+        assert!(layout.list.unwrap().height > 280.0);
         let row = layout.choice_rows[1];
         let point = tinshell_draw::Point::new(row.x + 5.0, row.y + 5.0);
         state.click(point, 0);

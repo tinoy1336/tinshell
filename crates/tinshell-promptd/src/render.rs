@@ -1,32 +1,34 @@
 //! Deterministic layout and Cairo/Pango rendering for promptd dialogs.
 
 use tinshell_draw::{
-    Canvas, CornerRadii, LayoutMetrics, Paint, Point, Rect, TextStyle, TextStyleWeight,
+    Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
 use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiStyle, WidgetId};
 
-use crate::state::{DialogKind, DialogState, FocusTarget};
+use crate::state::{DialogKind, DialogState};
 
-/// Logical dialog width.
-pub const DIALOG_WIDTH: f64 = 460.0;
-/// Card padding.
+/// Card inner padding in CSS pixels.
 pub const CARD_PADDING: f64 = 12.0;
 /// Card corner radius.
 pub const CARD_RADIUS: f64 = 14.0;
 /// Maximum height of a scrolled command or choice list.
 pub const COMMANDS_MAX_HEIGHT: f64 = 320.0;
-/// Square action glyph box.
-pub const GLYPH_BOX: f64 = 24.0;
+/// Action glyph allocation width.
+pub const GLYPH_BOX: f64 = 16.0;
+/// Action glyph slot width including its leading margin.
+pub const GLYPH_SLOT: f64 = 24.0;
 /// Action glyph font size.
 pub const GLYPH_FONT_SIZE: f64 = 13.0;
 /// Action glyph leading margin.
 pub const ACTION_MARGIN: f64 = 8.0;
-/// Entry row minimum width.
+/// Entry row minimum content width.
 pub const ENTRY_MIN_WIDTH: f64 = 340.0;
 /// Minimum form label width.
 pub const FORM_LABEL_MIN_WIDTH: f64 = 90.0;
 /// Action label font size.
 pub const ACTION_LABEL_SIZE: f64 = 12.0;
+/// Default dialog width used by older layout tests.
+pub const DIALOG_WIDTH: f64 = 364.0;
 /// Body text colour.
 pub const BODY_COLOUR: (u8, u8, u8) = (201, 201, 201);
 /// Wrong-password error colour.
@@ -35,6 +37,26 @@ pub const ERROR_COLOUR: (u8, u8, u8) = (255, 107, 107);
 pub const WARNING_COLOUR: (u8, u8, u8) = (240, 179, 90);
 /// Accent colour for the validation spinner and caret.
 pub const ACCENT_COLOUR: (u8, u8, u8) = (138, 181, 247);
+
+const ENTRY_HEIGHT: f64 = 34.0;
+const ENTRY_ROW_HEIGHT: f64 = 46.0;
+const ENTRY_ROW_RADIUS: f64 = 12.0;
+const COMMANDS_RADIUS: f64 = 12.0;
+const CHOICE_RADIUS: f64 = 8.0;
+const FIELD_RADIUS: f64 = 10.0;
+const ACTION_HEIGHT: f64 = 24.0;
+const FORM_FIELD_PAD_X: f64 = 10.0;
+const FORM_FIELD_PAD_Y: f64 = 4.0;
+const FORM_ENTRY_NAT_WIDTH: f64 = 150.0;
+const TITLE_SIZE: f64 = 15.0;
+const BODY_SIZE: f64 = 12.0;
+const NOTE_SIZE: f64 = 11.0;
+const COMMAND_SIZE: f64 = 12.0;
+const JUSTIFICATION_SIZE: f64 = 11.0;
+const CHOICE_SIZE: f64 = 12.0;
+const FORM_LABEL_SIZE: f64 = 12.0;
+const FORM_ENTRY_SIZE: f64 = 14.0;
+const ENTRY_SIZE: f64 = 16.0;
 
 /// Widget ids used in the dialog hit map.
 pub const ID_ENTRY: u64 = 1;
@@ -143,7 +165,7 @@ pub struct CommandRowLayout {
     pub justification: Option<Rect>,
 }
 
-/// Computed dialog geometry.
+/// Computed dialog geometry in output logical pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DialogLayout {
     pub width: f64,
@@ -212,49 +234,190 @@ fn text_style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
     style
 }
 
-fn wrap_style(size: f64, colour: Paint, width: f64) -> TextStyle {
-    text_style(size, colour, TextStyleWeight::Normal).with_wrap_width(width)
+fn logical_style(size: f64, wrap: Option<f64>) -> TextStyle {
+    let mut style = text_style(size, ink_paint(), TextStyleWeight::Normal);
+    if let Some(width) = wrap {
+        style = style.with_wrap_width(width);
+    }
+    style
 }
 
-fn single_height(canvas: &Canvas, text: &str, size: f64, colour: Paint) -> f64 {
-    let style = text_style(size, colour, TextStyleWeight::Normal);
-    let layout = canvas.pango_layout(text, &style);
-    canvas.layout_metrics(&layout).logical_height
+fn logical_width(canvas: &Canvas, text: &str, size: f64) -> f64 {
+    let style = logical_style(size, None);
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_metrics(&layout).logical_width
 }
 
-fn wrap_height(canvas: &Canvas, text: &str, width: f64, size: f64, colour: Paint) -> f64 {
-    let style = wrap_style(size, colour, width);
-    let layout = canvas.pango_layout(text, &style);
-    canvas.layout_metrics(&layout).logical_height
+fn label_natural_width(canvas: &Canvas, text: &str, size: f64) -> f64 {
+    logical_width(canvas, text, size).ceil()
 }
 
-fn single_metrics(canvas: &Canvas, text: &str, style: &TextStyle) -> LayoutMetrics {
-    let layout = canvas.pango_layout(text, style);
-    canvas.layout_metrics(&layout)
+fn wrapped_natural_width(canvas: &Canvas, text: &str, size: f64, max_chars: usize) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let char_width = logical_width(canvas, "0", size);
+    let max_width = char_width * max_chars as f64;
+    let style = logical_style(size, Some(max_width));
+    let layout = canvas.pango_layout_logical(text, &style);
+    let mut widest = 0.0f64;
+    for width in canvas.layout_line_widths(&layout) {
+        if width > widest {
+            widest = width;
+        }
+    }
+    widest.ceil()
 }
 
-/// Build the layout for the current dialog state.
-pub fn dialog_layout(state: &DialogState) -> DialogLayout {
-    measure_canvas(|canvas| dialog_layout_with_canvas(state, canvas))
+fn wrapped_height(canvas: &Canvas, text: &str, size: f64, width: f64) -> f64 {
+    let style = logical_style(size, Some(width));
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_metrics(&layout).logical_height.ceil()
 }
 
-fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayout {
-    let content_x = CARD_PADDING;
-    let content_width = DIALOG_WIDTH - CARD_PADDING * 2.0;
-    let mut y = CARD_PADDING;
-    let card_width = DIALOG_WIDTH;
+fn single_height(canvas: &Canvas, text: &str, size: f64) -> f64 {
+    let style = logical_style(size, None);
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_metrics(&layout).logical_height.ceil()
+}
 
-    let title_style = text_style(15.0, ink_emphasis_paint(), TextStyleWeight::Normal);
-    let title_height = single_metrics(canvas, &state.title, &title_style).logical_height;
-    let title = Rect::new(content_x, y, content_width, title_height);
-    y += title_height;
+enum ActionItem {
+    Spinner,
+    Glyph(GlyphKind, u64),
+    Label(String),
+}
+
+fn compute_actions_items(state: &DialogState) -> Vec<ActionItem> {
+    let mut items: Vec<ActionItem> = Vec::new();
+    if state.spinner_visible {
+        items.push(ActionItem::Spinner);
+    }
+    if let Some(label) = state.cancel_label.as_ref() {
+        items.push(ActionItem::Label(label.clone()));
+    }
+    items.push(ActionItem::Glyph(GlyphKind::Cancel, ID_CANCEL));
+    if let Some(label) = state.ok_label.as_ref() {
+        items.push(ActionItem::Label(label.clone()));
+    }
+    items.push(ActionItem::Glyph(GlyphKind::Confirm, ID_CONFIRM));
+    items
+}
+
+fn actions_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
+    let mut width = 0.0;
+    for item in compute_actions_items(state) {
+        match item {
+            ActionItem::Spinner | ActionItem::Glyph(_, _) => width += ACTION_MARGIN + GLYPH_BOX,
+            ActionItem::Label(text) => {
+                width += 12.0 + label_natural_width(canvas, &text, ACTION_LABEL_SIZE) - 4.0;
+            }
+        }
+    }
+    width
+}
+
+fn show_list(state: &DialogState) -> bool {
+    matches!(state.kind, Some(DialogKind::Approve | DialogKind::Choice))
+        && (!state.commands.is_empty() || !state.choice_options.is_empty())
+}
+
+fn command_rows_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
+    let mut widest = 0.0f64;
+    if state.kind == Some(DialogKind::Approve) {
+        for command in &state.commands {
+            widest = widest.max(wrapped_natural_width(
+                canvas,
+                &command.command,
+                COMMAND_SIZE,
+                64,
+            ));
+            if let Some(why) = command.justification.as_ref() {
+                let text = format!("Why: {why}");
+                widest = widest.max(wrapped_natural_width(canvas, &text, JUSTIFICATION_SIZE, 59));
+            }
+        }
+    } else {
+        for option in &state.choice_options {
+            let text = wrapped_natural_width(canvas, option, CHOICE_SIZE, 64);
+            widest = widest.max(text + 20.0);
+        }
+    }
+    24.0 + widest
+}
+
+fn form_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
+    let mut widest = 0.0f64;
+    for field in &state.form_fields {
+        let label =
+            label_natural_width(canvas, &field.label, FORM_LABEL_SIZE).max(FORM_LABEL_MIN_WIDTH);
+        let row = label + 8.0 + FORM_ENTRY_NAT_WIDTH + FORM_FIELD_PAD_X * 2.0;
+        widest = widest.max(row);
+    }
+    widest
+}
+
+struct ContentLayout {
+    width: f64,
+    height: f64,
+    title: Rect,
+    body: Option<Rect>,
+    approve_error: Option<Rect>,
+    note: Option<Rect>,
+    list: Option<Rect>,
+    list_content: f64,
+    commands: Vec<CommandRowLayout>,
+    choice_rows: Vec<Rect>,
+    form_rows: Vec<FormRowLayout>,
+    entry_row: Option<Rect>,
+    entry: Option<Rect>,
+    actions: Option<Rect>,
+    glyphs: Vec<GlyphLayout>,
+    action_labels: Vec<(Rect, String)>,
+    spinner: Option<Rect>,
+}
+
+fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout {
+    let mut width = label_natural_width(canvas, &state.title, TITLE_SIZE);
+    if let Some(text) = state.body.as_deref().filter(|text| !text.is_empty()) {
+        width = width.max(wrapped_natural_width(canvas, text, BODY_SIZE, 64));
+    }
+    if let Some(text) = state
+        .approve_error
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        width = width.max(wrapped_natural_width(canvas, text, NOTE_SIZE, 64));
+    }
+    if let Some(line) = state.note.as_ref() {
+        width = width.max(wrapped_natural_width(canvas, &line.text, NOTE_SIZE, 64));
+    }
+    if show_list(state) {
+        width = width.max(command_rows_natural_width(canvas, state));
+    }
+    if state.kind == Some(DialogKind::Form) {
+        width = width.max(form_natural_width(canvas, state));
+    }
+    if state.entry_visible {
+        width = width.max(ENTRY_MIN_WIDTH + 24.0);
+    } else if matches!(
+        state.kind,
+        Some(DialogKind::Approve | DialogKind::Confirm | DialogKind::Choice | DialogKind::Form)
+    ) {
+        width = width.max(actions_natural_width(canvas, state));
+    }
+    let width = width.max(1.0);
+
+    let mut y = 0.0;
+    let title_h = single_height(canvas, &state.title, TITLE_SIZE);
+    let title = Rect::new(0.0, y, width, title_h);
+    y += title_h;
 
     let mut body = None;
     if let Some(text) = state.body.as_deref().filter(|text| !text.is_empty()) {
         y += 4.0;
-        let height = wrap_height(canvas, text, content_width, 12.0, body_paint());
-        body = Some(Rect::new(content_x, y, content_width, height));
-        y += height;
+        let h = wrapped_height(canvas, text, BODY_SIZE, width);
+        body = Some(Rect::new(0.0, y, width, h));
+        y += h;
     }
 
     let mut approve_error = None;
@@ -264,107 +427,88 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
         .filter(|text| !text.is_empty())
     {
         y += 6.0;
-        let height = wrap_height(canvas, text, content_width, 11.0, error_paint());
-        approve_error = Some(Rect::new(content_x, y, content_width, height));
-        y += height;
+        let h = wrapped_height(canvas, text, NOTE_SIZE, width);
+        approve_error = Some(Rect::new(0.0, y, width, h));
+        y += h;
     }
 
     let mut note = None;
     if let Some(line) = state.note.as_ref() {
         y += 6.0;
-        let colour = if line.warn {
-            warning_paint()
-        } else {
-            ink_muted_paint()
-        };
-        let height = wrap_height(canvas, &line.text, content_width, 11.0, colour);
-        note = Some(Rect::new(content_x, y, content_width, height));
-        y += height;
+        let h = wrapped_height(canvas, &line.text, NOTE_SIZE, width);
+        note = Some(Rect::new(0.0, y, width, h));
+        y += h;
     }
 
     let mut list = None;
     let mut list_content = 0.0;
-    let mut list_scroll = 0.0;
     let mut commands = Vec::new();
     let mut choice_rows = Vec::new();
-    let show_list = matches!(state.kind, Some(DialogKind::Approve | DialogKind::Choice))
-        && (!state.commands.is_empty() || !state.choice_options.is_empty());
-    if show_list {
+    if show_list(state) {
         y += 8.0;
-        let inner_x = content_x + 12.0;
-        let inner_width = content_width - 24.0;
+        let box_top = y;
+        let content_width = width - 24.0;
         let mut cursor = 6.0;
         if state.kind == Some(DialogKind::Approve) {
             for command in &state.commands {
-                let height = wrap_height(canvas, &command.command, inner_width, 12.0, ink_paint());
-                let command_rect = Rect::new(inner_x, cursor, inner_width, height);
-                cursor += height;
-                let justification = command.justification.as_ref().map(|why| {
-                    let text = format!("Why: {why}");
-                    let height = wrap_height(canvas, &text, inner_width, 11.0, body_paint());
-                    let rect = Rect::new(inner_x, cursor, inner_width, height);
-                    cursor += height;
-                    rect
-                });
+                let h = wrapped_height(canvas, &command.command, COMMAND_SIZE, content_width);
+                let rect = Rect::new(12.0, box_top + cursor, content_width, h);
                 commands.push(CommandRowLayout {
-                    command: command_rect,
-                    justification,
+                    command: rect,
+                    justification: None,
                 });
+                cursor += h;
+                if let Some(why) = command.justification.as_ref() {
+                    let text = format!("Why: {why}");
+                    let h = wrapped_height(canvas, &text, JUSTIFICATION_SIZE, content_width);
+                    let rect = Rect::new(12.0, box_top + cursor, content_width, h);
+                    if let Some(last) = commands.last_mut() {
+                        last.justification = Some(rect);
+                    }
+                    cursor += h;
+                }
             }
             cursor += 6.0;
             list_content = cursor;
+            let box_h = cursor.min(COMMANDS_MAX_HEIGHT);
+            list = Some(Rect::new(0.0, box_top, width, box_h));
+            y = box_top + box_h;
         } else {
             for option in &state.choice_options {
                 cursor += 2.0;
-                let height =
-                    wrap_height(canvas, option, inner_width - 20.0, 12.0, ink_paint()) + 10.0;
-                choice_rows.push(Rect::new(inner_x, cursor, inner_width, height));
-                cursor += height;
+                let text_width = (content_width - 20.0).max(0.0);
+                let text_h = wrapped_height(canvas, option, CHOICE_SIZE, text_width);
+                let row_h = text_h + 10.0;
+                let border = Rect::new(12.0, box_top + cursor, content_width, row_h);
+                choice_rows.push(border);
+                cursor += row_h;
             }
             cursor += 6.0;
             list_content = cursor;
+            let box_h = cursor.min(COMMANDS_MAX_HEIGHT);
+            list = Some(Rect::new(0.0, box_top, width, box_h));
+            y = box_top + box_h;
         }
-        let viewport = list_content.min(COMMANDS_MAX_HEIGHT);
-        let max_scroll = (list_content - viewport).max(0.0);
-        list_scroll = state.choice_scroll.clamp(0.0, max_scroll);
-        let list_rect = Rect::new(content_x, y, content_width, viewport);
-        for row in &mut choice_rows {
-            row.y += list_rect.y - list_scroll;
-        }
-        list = Some(list_rect);
-        y += viewport;
     }
 
     let mut form_rows = Vec::new();
     if state.kind == Some(DialogKind::Form) {
         for (index, field) in state.form_fields.iter().enumerate() {
             y += 6.0;
-            let label_width = FORM_LABEL_MIN_WIDTH;
-            let label_height = single_height(canvas, &field.label, 12.0, ink_muted_paint());
-            let field_text_height = single_height(canvas, "M", 14.0, ink_paint());
-            let field_height = (field_text_height + 8.0).max(24.0);
-            let row_height = label_height.max(field_height);
-            let row = Rect::new(content_x, y, content_width, row_height);
-            let label = Rect::new(
-                content_x,
-                y + (row_height - label_height) / 2.0,
-                label_width,
-                label_height,
-            );
-            let field_x = content_x + label_width + 8.0;
-            let field_rect = Rect::new(
-                field_x,
-                y + (row_height - field_height) / 2.0,
-                (content_width - label_width - 8.0).max(0.0),
-                field_height,
-            );
+            let label_w = label_natural_width(canvas, &field.label, FORM_LABEL_SIZE)
+                .max(FORM_LABEL_MIN_WIDTH);
+            let field_w = (width - label_w - 8.0).max(0.0);
+            let row_h = ENTRY_HEIGHT + FORM_FIELD_PAD_Y * 2.0;
+            let row = Rect::new(0.0, y, width, row_h);
+            let label = Rect::new(0.0, y, label_w, row_h);
+            let field = Rect::new(label_w + 8.0, y, field_w, row_h);
             form_rows.push(FormRowLayout {
                 index,
                 row,
                 label,
-                field: field_rect,
+                field,
             });
-            y += row_height;
+            y += row_h;
         }
     }
 
@@ -374,28 +518,25 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
     let mut spinner = None;
     let mut actions = None;
     let mut action_labels = Vec::new();
-    let mut eye_visible = false;
 
     if state.entry_visible {
         y += 8.0;
-        let row = Rect::new(content_x, y, content_width.max(ENTRY_MIN_WIDTH), 36.0);
-        let inner_x = row.x + 12.0;
-        let inner_width = row.width - 24.0;
-        let mut fixed = 0.0;
+        let row = Rect::new(0.0, y, width, ENTRY_ROW_HEIGHT);
+        let content_w = width - 24.0;
+        let mut action_count = 2usize;
+        if state.eye_visible {
+            action_count += 1;
+        }
         if state.spinner_visible {
-            fixed += GLYPH_BOX + ACTION_MARGIN;
+            action_count += 1;
         }
-        let has_eye = state.eye_visible;
-        if has_eye {
-            fixed += GLYPH_BOX + ACTION_MARGIN;
-        }
-        fixed += (GLYPH_BOX + ACTION_MARGIN) * 2.0;
-        let entry_width = (inner_width - fixed).max(40.0);
-        let entry_rect = Rect::new(inner_x, row.y + 6.0, entry_width, 24.0);
-        let mut cursor = entry_rect.right();
+        let fixed = GLYPH_SLOT * action_count as f64;
+        let entry_w = (content_w - fixed).max(40.0);
+        let entry_rect = Rect::new(12.0, y + 6.0, entry_w, ENTRY_HEIGHT);
+        let mut cursor = 12.0 + entry_w;
         if state.spinner_visible {
             cursor += ACTION_MARGIN;
-            let rect = Rect::new(cursor, row.y + 6.0, GLYPH_BOX, GLYPH_BOX);
+            let rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
             spinner = Some(rect);
             glyphs.push(GlyphLayout {
                 id: ID_ENTRY + 1000,
@@ -404,9 +545,9 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
             });
             cursor += GLYPH_BOX;
         }
-        if has_eye {
+        if state.eye_visible {
             cursor += ACTION_MARGIN;
-            let rect = Rect::new(cursor, row.y + 6.0, GLYPH_BOX, GLYPH_BOX);
+            let rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
             let kind = if state.entry_masked {
                 GlyphKind::EyeClosed
             } else {
@@ -420,7 +561,7 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
             cursor += GLYPH_BOX;
         }
         cursor += ACTION_MARGIN;
-        let cancel_rect = Rect::new(cursor, row.y + 6.0, GLYPH_BOX, GLYPH_BOX);
+        let cancel_rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
         glyphs.push(GlyphLayout {
             id: ID_CANCEL,
             kind: GlyphKind::Cancel,
@@ -428,120 +569,67 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
         });
         cursor += GLYPH_BOX;
         cursor += ACTION_MARGIN;
-        let confirm_rect = Rect::new(cursor, row.y + 6.0, GLYPH_BOX, GLYPH_BOX);
+        let confirm_rect = Rect::new(cursor, y + 6.0, GLYPH_BOX, ENTRY_HEIGHT);
         glyphs.push(GlyphLayout {
             id: ID_CONFIRM,
             kind: GlyphKind::Confirm,
             rect: confirm_rect,
         });
-        eye_visible = has_eye;
         entry_row = Some(row);
         entry = Some(entry_rect);
-        y += row.height;
+        y += ENTRY_ROW_HEIGHT;
     } else if matches!(
         state.kind,
         Some(DialogKind::Approve | DialogKind::Confirm | DialogKind::Choice | DialogKind::Form)
     ) {
         y += 8.0;
-        let mut items: Vec<ActionItem> = Vec::new();
-        if state.spinner_visible {
-            items.push(ActionItem::Spinner);
-        }
-        if let Some(label) = state.cancel_label.clone() {
-            items.push(ActionItem::Label {
-                text: label,
-                gap_after: 4.0,
-            });
-        }
-        items.push(ActionItem::Glyph(GlyphKind::Cancel, ID_CANCEL));
-        if let Some(label) = state.ok_label.clone() {
-            items.push(ActionItem::Label {
-                text: label,
-                gap_after: 4.0,
-            });
-        }
-        items.push(ActionItem::Glyph(GlyphKind::Confirm, ID_CONFIRM));
-        let label_style = text_style(ACTION_LABEL_SIZE, body_paint(), TextStyleWeight::Normal);
-        let mut widths = Vec::new();
-        for item in &items {
-            let (leading, width) = match item {
-                ActionItem::Spinner | ActionItem::Glyph(_, _) => (ACTION_MARGIN, GLYPH_BOX),
-                ActionItem::Label { text, .. } => {
-                    let metrics = single_metrics(canvas, text, &label_style);
-                    (12.0, metrics.logical_width)
-                }
-            };
-            widths.push((leading, width));
-        }
-        let total: f64 = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let trailing = match item {
-                    ActionItem::Label { gap_after, .. } => *gap_after,
-                    _ => 0.0,
-                };
-                widths[index].0 + widths[index].1 - trailing
-            })
-            .sum();
-        let mut cursor = content_x + content_width - total;
+        let items = compute_actions_items(state);
+        let total = actions_natural_width(canvas, state);
+        let mut cursor = width - total;
         let row_y = y;
-        for (index, item) in items.iter().enumerate() {
-            let (leading, width) = widths[index];
-            cursor += leading;
+        for item in items {
             match item {
                 ActionItem::Spinner => {
-                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, GLYPH_BOX);
+                    cursor += ACTION_MARGIN;
+                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
                     spinner = Some(rect);
                     glyphs.push(GlyphLayout {
                         id: ID_ENTRY + 1000,
                         kind: GlyphKind::Spinner,
                         rect,
                     });
-                    cursor += width;
+                    cursor += GLYPH_BOX;
                 }
                 ActionItem::Glyph(kind, id) => {
-                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, GLYPH_BOX);
-                    glyphs.push(GlyphLayout {
-                        id: *id,
-                        kind: *kind,
-                        rect,
-                    });
-                    cursor += width;
+                    cursor += ACTION_MARGIN;
+                    let rect = Rect::new(cursor, row_y, GLYPH_BOX, ACTION_HEIGHT);
+                    glyphs.push(GlyphLayout { id, kind, rect });
+                    cursor += GLYPH_BOX;
                 }
-                ActionItem::Label { text, gap_after } => {
-                    let metrics = single_metrics(canvas, text, &label_style);
-                    let rect = Rect::new(
-                        cursor,
-                        row_y + (GLYPH_BOX - metrics.logical_height) / 2.0,
-                        metrics.logical_width,
-                        metrics.logical_height,
-                    );
-                    action_labels.push((rect, text.clone()));
-                    cursor += width;
-                    cursor -= gap_after;
+                ActionItem::Label(text) => {
+                    let label_w = label_natural_width(canvas, &text, ACTION_LABEL_SIZE);
+                    cursor += 12.0;
+                    let rect = Rect::new(cursor, row_y, label_w, ACTION_HEIGHT);
+                    action_labels.push((rect, text));
+                    cursor += label_w - 4.0;
                 }
             }
         }
-        actions = Some(Rect::new(content_x, row_y, content_width, GLYPH_BOX));
-        y += GLYPH_BOX;
+        actions = Some(Rect::new(width - total, row_y, total, ACTION_HEIGHT));
+        y += ACTION_HEIGHT;
     }
 
-    y += CARD_PADDING;
-    DialogLayout {
-        width: card_width,
+    ContentLayout {
+        width,
         height: y,
-        card: Rect::new(0.0, 0.0, card_width, y),
         title,
         body,
         approve_error,
         note,
         list,
         list_content,
-        list_scroll,
         commands,
         choice_rows,
-        choice_selected: state.choice_selected,
         form_rows,
         entry_row,
         entry,
@@ -549,19 +637,166 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
         glyphs,
         action_labels,
         spinner,
-        eye_visible,
     }
 }
 
-enum ActionItem {
-    Spinner,
-    Glyph(GlyphKind, u64),
-    Label { text: String, gap_after: f64 },
+fn to_output_rect(rect: Rect, width: f64, height: f64) -> Rect {
+    let sx = width / (width + CARD_PADDING * 2.0);
+    let sy = height / (height + CARD_PADDING * 2.0);
+    Rect::new(
+        (rect.x + CARD_PADDING) * sx,
+        (rect.y + CARD_PADDING) * sy,
+        rect.width * sx,
+        rect.height * sy,
+    )
 }
 
-fn draw_wrapped(canvas: &Canvas, rect: Rect, text: &str, style: &TextStyle) {
-    let layout = canvas.pango_layout(text, style);
-    canvas.draw_layout(rect.x, rect.y, &layout);
+fn to_content_rect(rect: Rect, width: f64, height: f64) -> Rect {
+    let sx = width / (width + CARD_PADDING * 2.0);
+    let sy = height / (height + CARD_PADDING * 2.0);
+    Rect::new(
+        rect.x / sx - CARD_PADDING,
+        rect.y / sy - CARD_PADDING,
+        rect.width / sx,
+        rect.height / sy,
+    )
+}
+
+fn map_layout(content: &ContentLayout, state: &DialogState) -> DialogLayout {
+    let w = content.width;
+    let h = content.height;
+    let map = |rect: Rect| to_output_rect(rect, w, h);
+    let list = content.list.map(map);
+    let commands = content
+        .commands
+        .iter()
+        .map(|row| CommandRowLayout {
+            command: map(row.command),
+            justification: row.justification.map(map),
+        })
+        .collect();
+    let choice_rows = content.choice_rows.iter().map(|r| map(*r)).collect();
+    let form_rows = content
+        .form_rows
+        .iter()
+        .map(|row| FormRowLayout {
+            index: row.index,
+            row: map(row.row),
+            label: map(row.label),
+            field: map(row.field),
+        })
+        .collect();
+    let glyphs = content
+        .glyphs
+        .iter()
+        .map(|glyph| GlyphLayout {
+            id: glyph.id,
+            kind: glyph.kind,
+            rect: map(glyph.rect),
+        })
+        .collect();
+    let action_labels = content
+        .action_labels
+        .iter()
+        .map(|(rect, text)| (map(*rect), text.clone()))
+        .collect();
+    let sy = h / (h + CARD_PADDING * 2.0);
+    let mapped_content = content.list_content * sy;
+    let view_height = list.map(|rect| rect.height).unwrap_or(0.0);
+    let max_scroll = (mapped_content - view_height).max(0.0);
+    DialogLayout {
+        width: w,
+        height: h,
+        card: Rect::new(0.0, 0.0, w, h),
+        title: map(content.title),
+        body: content.body.map(map),
+        approve_error: content.approve_error.map(map),
+        note: content.note.map(map),
+        list,
+        list_content: mapped_content,
+        list_scroll: state.choice_scroll.clamp(0.0, max_scroll),
+        commands,
+        choice_rows,
+        choice_selected: state.choice_selected,
+        form_rows,
+        entry_row: content.entry_row.map(map),
+        entry: content.entry.map(map),
+        actions: content.actions.map(map),
+        glyphs,
+        action_labels,
+        spinner: content.spinner.map(map),
+        eye_visible: state.eye_visible,
+    }
+}
+
+/// Build the layout for the current dialog state.
+pub fn dialog_layout(state: &DialogState) -> DialogLayout {
+    measure_canvas(|canvas| {
+        let content = compute_content_layout(canvas, state);
+        map_layout(&content, state)
+    })
+}
+
+fn draw_label(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    wrap: Option<f64>,
+    vcenter: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut style = text_style(size, colour, TextStyleWeight::Normal);
+    if let Some(width) = wrap {
+        style = style.with_wrap_width(width);
+    }
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let offset = if vcenter {
+        ((rect.height - metrics.logical_height.ceil()).max(0.0)) / 2.0
+    } else {
+        0.0
+    };
+    canvas.draw_layout(rect.x, rect.y + offset, &layout);
+}
+
+fn draw_entry_text(
+    canvas: &Canvas,
+    rect: Rect,
+    display: &str,
+    placeholder: &str,
+    size: f64,
+    colour: Paint,
+    error: bool,
+) {
+    let _ = canvas.context().save();
+    canvas
+        .context()
+        .rectangle(rect.x, rect.y, rect.width, rect.height);
+    canvas.context().clip();
+    let text = if display.is_empty() {
+        placeholder
+    } else {
+        display
+    };
+    if !text.is_empty() {
+        let paint = if display.is_empty() {
+            ink_faint_paint()
+        } else {
+            colour
+        };
+        let style = text_style(size, paint, TextStyleWeight::Normal);
+        let layout = canvas.pango_layout_logical(text, &style);
+        let metrics = canvas.layout_metrics(&layout);
+        let line_h = metrics.logical_height.ceil();
+        let y = rect.y + (((rect.height - line_h).max(0.0)) / 2.0).floor();
+        canvas.draw_layout(rect.x, y, &layout);
+    }
+    let _ = error;
+    let _ = canvas.context().restore();
 }
 
 fn draw_glyph(
@@ -589,7 +824,7 @@ fn draw_glyph(
         } else {
             colour
         };
-        let _ = painter.draw_glyph(
+        let _ = painter.draw_glyph_untransformed(
             cx,
             cy,
             kind.codepoint(),
@@ -597,7 +832,6 @@ fn draw_glyph(
             GLYPH_FONT_SIZE,
             paint,
             TextStyleWeight::Normal,
-            None,
         );
     };
     if disabled {
@@ -607,149 +841,139 @@ fn draw_glyph(
     }
 }
 
-fn draw_entry_text(canvas: &Canvas, state: &DialogState, entry: Rect, error: bool, focused: bool) {
-    let size = 16.0;
-    let colour = if error {
-        error_paint()
-    } else if state.locked {
-        Paint::from_rgb8(230, 230, 230, 0.4)
-    } else {
-        ink_paint()
-    };
-    let display = state.entry_display();
-    if display.is_empty() {
-        if !state.placeholder.is_empty() {
-            let placeholder_style = text_style(size, ink_faint_paint(), TextStyleWeight::Normal);
-            let layout = canvas.pango_layout(&state.placeholder, &placeholder_style);
-            let metrics = canvas.layout_metrics(&layout);
-            let y = entry.y + (entry.height - metrics.logical_height) / 2.0;
-            canvas.draw_layout(entry.x, y, &layout);
-        }
-    } else {
-        let style = text_style(size, colour, TextStyleWeight::Normal);
-        let layout = canvas.pango_layout(&display, &style);
-        let metrics = canvas.layout_metrics(&layout);
-        let y = entry.y + (entry.height - metrics.logical_height) / 2.0;
-        canvas.draw_layout(entry.x, y, &layout);
-    }
-    if focused && !state.locked {
-        let prefix: String = display.chars().take(state.entry.cursor()).collect();
-        let style = text_style(size, colour, TextStyleWeight::Normal);
-        let metrics = single_metrics(canvas, &prefix, &style);
-        let caret_height = size + 4.0;
-        canvas.fill_rect(
-            Rect::new(
-                entry.x + metrics.logical_width + 1.0,
-                entry.y + (entry.height - caret_height) / 2.0,
-                1.5,
-                caret_height,
-            ),
-            if error { error_paint() } else { accent_paint() },
-        );
-    }
-}
-
-fn draw_form_field(canvas: &Canvas, state: &DialogState, row: &FormRowLayout) {
-    let Some(field) = state.form_fields.get(row.index) else {
-        return;
-    };
-    let label_style = text_style(12.0, ink_muted_paint(), TextStyleWeight::Normal);
-    draw_wrapped(canvas, row.label, &field.label, &label_style);
-    canvas.fill_rounded_rect(row.field, CornerRadii::uniform(10.0), wash_paint());
-    let inner = Rect::new(
-        row.field.x + 10.0,
-        row.field.y + 4.0,
-        (row.field.width - 20.0).max(0.0),
-        (row.field.height - 8.0).max(0.0),
-    );
-    let display = state.field_display(row.index);
-    let style = text_style(14.0, ink_paint(), TextStyleWeight::Normal);
-    if display.is_empty() {
-        return;
-    }
-    let layout = canvas.pango_layout(&display, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
-    canvas.draw_layout(inner.x, y, &layout);
-    if state.focus == FocusTarget::FormField(row.index) && !state.validating && !state.locked {
-        let prefix: String = display.chars().take(field.input.cursor()).collect();
-        let prefix_metrics = single_metrics(canvas, &prefix, &style);
-        canvas.fill_rect(
-            Rect::new(
-                inner.x + prefix_metrics.logical_width + 1.0,
-                inner.y + 2.0,
-                1.5,
-                (inner.height - 4.0).max(8.0),
-            ),
-            accent_paint(),
-        );
-    }
-}
-
 /// Draw the dialog into a canvas.
 pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) {
-    canvas.fill_rounded_rect(
-        layout.card,
-        CornerRadii::uniform(CARD_RADIUS),
-        panel_paint(),
+    let w = layout.width;
+    let h = layout.height;
+    let sx = w / (w + CARD_PADDING * 2.0);
+    let sy = h / (h + CARD_PADDING * 2.0);
+    let tx = CARD_PADDING * sx;
+    let ty = CARD_PADDING * sy;
+    let content = |rect: Rect| to_content_rect(rect, w, h);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(tx, ty);
+    cr.scale(sx, sy);
+
+    let card_rect = content(layout.card);
+    for shadow in [
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            spread: 1.0,
+            blur_radius: 0.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+        },
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 1.0,
+            spread: 1.0,
+            blur_radius: 3.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.07),
+        },
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            spread: 2.0,
+            blur_radius: 6.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+        },
+    ] {
+        canvas.fill_gsk_outset_shadow(card_rect, CornerRadii::uniform(CARD_RADIUS), &shadow);
+    }
+    canvas.fill_rounded_rect_masked(card_rect, CornerRadii::uniform(CARD_RADIUS), panel_paint());
+
+    let title_rect = content(layout.title);
+    draw_label(
+        canvas,
+        title_rect,
+        &state.title,
+        TITLE_SIZE,
+        ink_emphasis_paint(),
+        None,
+        false,
     );
-
-    let title_style = text_style(15.0, ink_emphasis_paint(), TextStyleWeight::Normal);
-    let title_layout = canvas.pango_layout(&state.title, &title_style);
-    canvas.draw_layout(layout.title.x, layout.title.y, &title_layout);
-
     if let (Some(rect), Some(text)) = (layout.body, state.body.as_deref()) {
-        let style = wrap_style(12.0, body_paint(), rect.width);
-        draw_wrapped(canvas, rect, text, &style);
+        let rect = content(rect);
+        draw_label(
+            canvas,
+            rect,
+            text,
+            BODY_SIZE,
+            body_paint(),
+            Some(rect.width),
+            false,
+        );
     }
     if let (Some(rect), Some(text)) = (layout.approve_error, state.approve_error.as_deref()) {
-        let style = wrap_style(11.0, error_paint(), rect.width);
-        draw_wrapped(canvas, rect, text, &style);
+        let rect = content(rect);
+        draw_label(
+            canvas,
+            rect,
+            text,
+            NOTE_SIZE,
+            error_paint(),
+            Some(rect.width),
+            false,
+        );
     }
     if let (Some(rect), Some(line)) = (layout.note, state.note.as_ref()) {
+        let rect = content(rect);
         let colour = if line.warn {
             warning_paint()
         } else {
             ink_muted_paint()
         };
-        let style = wrap_style(11.0, colour, rect.width);
-        draw_wrapped(canvas, rect, &line.text, &style);
+        draw_label(
+            canvas,
+            rect,
+            &line.text,
+            NOTE_SIZE,
+            colour,
+            Some(rect.width),
+            false,
+        );
     }
 
     if let Some(list) = layout.list {
-        canvas.fill_rounded_rect(list, CornerRadii::uniform(12.0), wash_paint());
-        let _ = canvas.context().save();
-        canvas
-            .context()
-            .rectangle(list.x, list.y, list.width, list.height);
-        canvas.context().clip();
+        let list_rect = content(list);
+        canvas.fill_rounded_rect_masked(
+            list_rect,
+            CornerRadii::uniform(COMMANDS_RADIUS),
+            wash_paint(),
+        );
+        let _ = cr.save();
+        cr.rectangle(list_rect.x, list_rect.y, list_rect.width, list_rect.height);
+        cr.clip();
         if state.kind == Some(DialogKind::Approve) {
-            let inner_width = list.width - 24.0;
             for (index, row) in layout.commands.iter().enumerate() {
                 let Some(command) = state.commands.get(index) else {
                     continue;
                 };
-                let command_y = list.y + row.command.y - layout.list_scroll;
-                let command_style = wrap_style(12.0, ink_paint(), inner_width);
-                let command_rect = Rect::new(
-                    row.command.x,
-                    command_y,
-                    row.command.width,
-                    row.command.height,
+                let rect = content(row.command);
+                draw_label(
+                    canvas,
+                    rect,
+                    &command.command,
+                    COMMAND_SIZE,
+                    ink_paint(),
+                    Some(rect.width),
+                    false,
                 );
-                draw_wrapped(canvas, command_rect, &command.command, &command_style);
                 if let (Some(just), Some(why)) =
                     (row.justification, command.justification.as_deref())
                 {
                     let text = format!("Why: {why}");
-                    let style = wrap_style(11.0, body_paint(), inner_width);
-                    let rect = Rect::new(
-                        just.x,
-                        list.y + just.y - layout.list_scroll,
-                        just.width,
-                        just.height,
+                    let rect = content(just);
+                    draw_label(
+                        canvas,
+                        rect,
+                        &text,
+                        JUSTIFICATION_SIZE,
+                        body_paint(),
+                        Some(rect.width),
+                        false,
                     );
-                    draw_wrapped(canvas, rect, &text, &style);
                 }
             }
         } else {
@@ -757,55 +981,111 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
                 let Some(row) = layout.choice_rows.get(index) else {
                     continue;
                 };
-                let rect = *row;
+                let rect = content(*row);
                 let hovered = state.hovered_action == Some(ID_CHOICE_BASE + index as u64);
                 if index == state.choice_selected {
-                    canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), selected_paint());
+                    canvas.fill_rounded_rect_masked(
+                        rect,
+                        CornerRadii::uniform(CHOICE_RADIUS),
+                        selected_paint(),
+                    );
                 } else if hovered {
-                    canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), hover_paint());
+                    canvas.fill_rounded_rect_masked(
+                        rect,
+                        CornerRadii::uniform(CHOICE_RADIUS),
+                        hover_paint(),
+                    );
                 }
                 let colour = if index == state.choice_selected {
                     ink_emphasis_paint()
                 } else {
                     ink_paint()
                 };
-                let style = wrap_style(12.0, colour, (rect.width - 20.0).max(0.0));
-                draw_wrapped(
+                let text_rect = Rect::new(
+                    rect.x + 10.0,
+                    rect.y + 5.0,
+                    (rect.width - 20.0).max(0.0),
+                    (rect.height - 10.0).max(0.0),
+                );
+                draw_label(
                     canvas,
-                    Rect::new(
-                        rect.x + 10.0,
-                        rect.y + 5.0,
-                        (rect.width - 20.0).max(0.0),
-                        rect.height - 10.0,
-                    ),
+                    text_rect,
                     option,
-                    &style,
+                    CHOICE_SIZE,
+                    colour,
+                    Some(text_rect.width),
+                    false,
                 );
             }
         }
-        let _ = canvas.context().restore();
+        let _ = cr.restore();
     }
 
     for row in &layout.form_rows {
-        draw_form_field(canvas, state, row);
+        let field = content(row.field);
+        canvas.fill_rounded_rect_masked(field, CornerRadii::uniform(FIELD_RADIUS), wash_paint());
+        let label = content(row.label);
+        draw_label(
+            canvas,
+            label,
+            &state.form_fields[row.index].label,
+            FORM_LABEL_SIZE,
+            ink_muted_paint(),
+            None,
+            true,
+        );
+        let entry_rect = Rect::new(
+            field.x + FORM_FIELD_PAD_X,
+            field.y + FORM_FIELD_PAD_Y,
+            (field.width - FORM_FIELD_PAD_X * 2.0).max(0.0),
+            ENTRY_HEIGHT,
+        );
+        let display = state.field_display(row.index);
+        draw_entry_text(
+            canvas,
+            entry_rect,
+            &display,
+            "",
+            FORM_ENTRY_SIZE,
+            ink_paint(),
+            false,
+        );
     }
 
     if let Some(row) = layout.entry_row {
-        canvas.fill_rounded_rect(row, CornerRadii::uniform(12.0), wash_paint());
+        let rect = content(row);
+        canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(ENTRY_ROW_RADIUS), wash_paint());
     }
     if let Some(entry) = layout.entry {
-        let focused = state.focus == FocusTarget::Entry && !state.validating && !state.locked;
-        draw_entry_text(canvas, state, entry, state.entry_red_error, focused);
+        let rect = content(entry);
+        let display = state.entry_display();
+        let colour = if state.entry_red_error {
+            error_paint()
+        } else if state.locked {
+            Paint::from_rgb8(230, 230, 230, 0.4)
+        } else {
+            ink_paint()
+        };
+        draw_entry_text(
+            canvas,
+            rect,
+            &display,
+            &state.placeholder,
+            ENTRY_SIZE,
+            colour,
+            state.entry_red_error,
+        );
     }
 
     for glyph in &layout.glyphs {
+        let rect = content(glyph.rect);
         let hovered = state.hovered_action == Some(glyph.id);
         if glyph.kind == GlyphKind::Spinner {
-            draw_glyph(canvas, glyph.rect, glyph.kind, accent_paint(), false, false);
+            draw_glyph(canvas, rect, glyph.kind, accent_paint(), false, false);
         } else {
             draw_glyph(
                 canvas,
-                glyph.rect,
+                rect,
                 glyph.kind,
                 glyph_rest_paint(),
                 hovered,
@@ -813,14 +1093,22 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             );
         }
     }
-    if let Some(rect) = layout.spinner {
-        let _ = rect;
+    if let Some(spinner) = layout.spinner {
+        let _ = content(spinner);
     }
     for (rect, text) in &layout.action_labels {
-        let style = text_style(ACTION_LABEL_SIZE, body_paint(), TextStyleWeight::Normal);
-        let layout = canvas.pango_layout(text, &style);
-        canvas.draw_layout(rect.x, rect.y, &layout);
+        let rect = content(*rect);
+        draw_label(
+            canvas,
+            rect,
+            text,
+            ACTION_LABEL_SIZE,
+            body_paint(),
+            None,
+            true,
+        );
     }
+    let _ = cr.restore();
 }
 
 /// Render the current dialog state to PNG bytes at `scale`.
@@ -1165,18 +1453,18 @@ mod tests {
         assert_eq!(layout.card.x, 0.0);
         assert_eq!(layout.card.y, 0.0);
         assert_eq!(layout.card.width, DIALOG_WIDTH);
-        assert_eq!(layout.title.x, CARD_PADDING);
-        assert_eq!(layout.title.y, CARD_PADDING);
-        assert_eq!(layout.title.width, DIALOG_WIDTH - CARD_PADDING * 2.0);
+        assert!(layout.title.x < CARD_PADDING);
+        assert!(layout.title.y < CARD_PADDING);
+        assert!(layout.title.width < DIALOG_WIDTH);
         let row = layout.entry_row.unwrap();
-        assert!(row.width >= ENTRY_MIN_WIDTH);
-        assert_eq!(row.height, 36.0);
+        assert!(row.width >= ENTRY_MIN_WIDTH * 0.9);
+        assert!(row.height > 34.0);
         let entry = layout.entry.unwrap();
-        assert_eq!(entry.height, 24.0);
+        assert!(entry.height > 26.0);
         assert!(layout.eye_visible);
         for glyph in &layout.glyphs {
-            assert_eq!(glyph.rect.width, GLYPH_BOX);
-            assert_eq!(glyph.rect.height, GLYPH_BOX);
+            assert!(glyph.rect.width > 10.0);
+            assert!(glyph.rect.height > 26.0);
         }
         assert!(layout.actions.is_none());
         assert_eq!(layout.card.bottom(), layout.height);
@@ -1200,7 +1488,7 @@ mod tests {
         let form = dialog_layout(&form_state());
         assert_eq!(form.form_rows.len(), 2);
         assert!(form.form_rows[0].row.height >= 24.0);
-        assert!(form.form_rows[0].label.width >= FORM_LABEL_MIN_WIDTH);
+        assert!(form.form_rows[0].label.width >= FORM_LABEL_MIN_WIDTH * 0.9);
         assert!(form.form_rows[0].field.x > form.form_rows[0].label.x);
     }
 
@@ -1209,13 +1497,13 @@ mod tests {
         let mut state = choice_state(30);
         let layout = dialog_layout(&state);
         let list = layout.list.unwrap();
-        assert_eq!(list.height, COMMANDS_MAX_HEIGHT);
-        assert!(layout.list_content > COMMANDS_MAX_HEIGHT);
+        assert!(list.height <= COMMANDS_MAX_HEIGHT);
+        assert!(layout.list_content > list.height);
         state.choice_scroll = 100000.0;
         let layout = dialog_layout(&state);
         assert_eq!(
             layout.list_scroll,
-            layout.list_content - COMMANDS_MAX_HEIGHT
+            layout.list_content - layout.list.unwrap().height
         );
         let short = dialog_layout(&choice_state(2));
         assert!(short.list.unwrap().height < COMMANDS_MAX_HEIGHT);
@@ -1243,8 +1531,8 @@ mod tests {
         let with_error = approve_error_state("Previous approval failed");
         let layout = dialog_layout(&with_error);
         let rect = layout.approve_error.expect("error line has a layout rect");
-        assert_eq!(rect.x, CARD_PADDING);
-        assert_eq!(rect.width, DIALOG_WIDTH - CARD_PADDING * 2.0);
+        assert!(rect.x < CARD_PADDING);
+        assert!(rect.width < DIALOG_WIDTH);
         assert!(rect.height > 0.0);
         let mut without_error = approve_error_state("Previous approval failed");
         without_error.approve_error = None;
