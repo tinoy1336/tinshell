@@ -136,6 +136,8 @@ fn draw_result_row(
     title: &str,
     description: &str,
     selected: bool,
+    icon: &str,
+    prime_run: bool,
 ) {
     fill_rounded(
         canvas,
@@ -143,6 +145,22 @@ fn draw_result_row(
         12.0,
         if selected { SELECTED } else { WASH },
     );
+    if let Some(icon) = crate::svg_icon::lookup(icon, 16) {
+        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, 55.0, 16.0, 16.0), &icon);
+    }
+    if prime_run {
+        let bytes = include_bytes!("../assets/prime-run.png");
+        if let Ok(surface) = tinshell_ui::image::decode_still(bytes) {
+            canvas.paint_group(0.6, |group| {
+                tinshell_ui::image::paint_image(
+                    group,
+                    &surface,
+                    Rect::new(422.0, 53.0, 16.0, 16.0),
+                    1.0,
+                );
+            });
+        }
+    }
     let title_colour = if selected { INK_EMPHASIS } else { INK_MUTED };
     let desc_colour = if selected { DESC_SELECTED } else { INK_FAINT };
     draw_text_clipped(
@@ -259,6 +277,8 @@ pub fn render_scenario(
                     "10 km = 6.21371 mi",
                     "1 km = 0.621371 mi",
                     true,
+                    "accessories-calculator",
+                    false,
                 );
             }
             LauncherScenario::Url => {
@@ -269,6 +289,8 @@ pub fn render_scenario(
                     "Open — https://example.invalid/",
                     "no application handles the https scheme",
                     true,
+                    "insert-link",
+                    false,
                 );
             }
             LauncherScenario::ResultsApps => {
@@ -278,6 +300,8 @@ pub fn render_scenario(
                     content_w,
                     "Harness Terminal",
                     "Fixture terminal application",
+                    true,
+                    "utilities-terminal",
                     true,
                 );
                 let entries = crate::sources::emoji::search_entries("term", usize::MAX);

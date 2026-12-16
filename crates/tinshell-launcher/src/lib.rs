@@ -15,6 +15,7 @@ pub mod row_caps;
 pub mod scroll;
 pub mod sources;
 pub mod state;
+mod svg_icon;
 pub mod text;
 pub mod text_tools;
 pub mod time;
