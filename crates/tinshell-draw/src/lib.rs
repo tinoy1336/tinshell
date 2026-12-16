@@ -187,6 +187,16 @@ pub struct Frost {
     pub ignore_alpha: f64,
 }
 
+/// An outset box shadow drawn the way Gtk's Cairo renderer draws it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GskShadow {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub spread: f64,
+    pub blur_radius: f64,
+    pub colour: Paint,
+}
+
 /// Font weight for drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyleWeight {
@@ -484,12 +494,245 @@ impl<'a> Canvas<'a> {
         self.cr.close_path();
     }
 
+    /// Append a rounded rectangle path using Gtk's elliptical arc construction.
+    pub fn gsk_rounded_rect_path(&self, rect: Rect, radii: CornerRadii) {
+        fn ellipsis(cr: &Context, xc: f64, yc: f64, xr: f64, yr: f64, a1: f64, a2: f64) {
+            if xr <= 0.0 || yr <= 0.0 {
+                cr.line_to(xc, yc);
+                return;
+            }
+            let saved = cr.matrix();
+            cr.translate(xc, yc);
+            cr.scale(xr, yr);
+            cr.arc(0.0, 0.0, 1.0, a1, a2);
+            cr.set_matrix(saved);
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let max = rect.width.min(rect.height) / 2.0;
+        let tl = radii.top_left.clamp(0.0, max);
+        let tr = radii.top_right.clamp(0.0, max);
+        let br = radii.bottom_right.clamp(0.0, max);
+        let bl = radii.bottom_left.clamp(0.0, max);
+        let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
+        self.cr.new_sub_path();
+        ellipsis(self.cr, x + tl, y + tl, tl, tl, PI, 1.5 * PI);
+        ellipsis(self.cr, x + w - tr, y + tr, tr, tr, -PI / 2.0, 0.0);
+        ellipsis(self.cr, x + w - br, y + h - br, br, br, 0.0, PI / 2.0);
+        ellipsis(self.cr, x + bl, y + h - bl, bl, bl, PI / 2.0, PI);
+        self.cr.close_path();
+    }
+
     /// Fill a rounded rectangle.
     pub fn fill_rounded_rect(&self, rect: Rect, radii: CornerRadii, colour: impl Into<Paint>) {
         colour.into().apply(self.cr);
         self.cr.new_path();
         self.rounded_rect_path(rect, radii);
         let _ = self.cr.fill();
+    }
+
+    /// Fill a rounded rectangle through an 8-bit coverage mask.
+    ///
+    /// Gsk rounds the clip coverage before it multiplies by the colour alpha.
+    /// Direct Cairo clipping keeps the fractional coverage and drops faint
+    /// corner fringe pixels to zero instead of one alpha step.
+    pub fn fill_rounded_rect_masked(
+        &self,
+        rect: Rect,
+        radii: CornerRadii,
+        colour: impl Into<Paint>,
+    ) {
+        let paint = colour.into();
+        let cr = self.cr;
+        let _ = cr.save();
+        cr.identity_matrix();
+        let Ok(extents) = cr.clip_extents() else {
+            let _ = cr.restore();
+            return;
+        };
+        let _ = cr.restore();
+        let (x0, y0, x1, y1) = extents;
+        let origin_x = x0.floor();
+        let origin_y = y0.floor();
+        let width = x1.ceil() - origin_x;
+        let height = y1.ceil() - origin_y;
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let Ok(mask) = ImageSurface::create(Format::A8, width as i32, height as i32) else {
+            self.fill_rounded_rect(rect, radii, paint);
+            return;
+        };
+        let Ok(mask_cr) = Context::new(&mask) else {
+            self.fill_rounded_rect(rect, radii, paint);
+            return;
+        };
+        let mut matrix = cr.matrix();
+        matrix.set_x0(matrix.x0() - origin_x);
+        matrix.set_y0(matrix.y0() - origin_y);
+        mask_cr.set_matrix(matrix);
+        mask_cr.new_path();
+        Canvas::new(&mask_cr).gsk_rounded_rect_path(rect, radii);
+        mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = mask_cr.fill();
+        let _ = cr.save();
+        cr.identity_matrix();
+        cr.reset_clip();
+        cr.rectangle(origin_x, origin_y, width, height);
+        cr.clip();
+        cr.set_source_rgba(paint.r, paint.g, paint.b, paint.a);
+        let _ = cr.mask_surface(&mask, origin_x, origin_y);
+        let _ = cr.restore();
+    }
+
+    /// Draw an outset shadow behind a rounded rectangle, matching Gtk's
+    /// Cairo renderer corner-mask blur.
+    pub fn fill_gsk_outset_shadow(&self, outline: Rect, radii: CornerRadii, shadow: &GskShadow) {
+        const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
+        if shadow.colour.a <= 0.0 {
+            return;
+        }
+        let cr = self.cr;
+        let radius = shadow.blur_radius / 2.0;
+        let clip_radius = (radius * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
+        let box_rect = Rect::new(
+            outline.x + shadow.offset_x - shadow.spread,
+            outline.y + shadow.offset_y - shadow.spread,
+            outline.width + 2.0 * shadow.spread,
+            outline.height + 2.0 * shadow.spread,
+        );
+        let corner_radii = [
+            radii.top_left + shadow.spread,
+            radii.top_right + shadow.spread,
+            radii.bottom_right + shadow.spread,
+            radii.bottom_left + shadow.spread,
+        ];
+        if radius <= 1.0 {
+            let box_radii = CornerRadii {
+                top_left: corner_radii[0],
+                top_right: corner_radii[1],
+                bottom_right: corner_radii[2],
+                bottom_left: corner_radii[3],
+            };
+            let _ = cr.save();
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.new_path();
+            Canvas::new(cr).gsk_rounded_rect_path(outline, radii);
+            cr.rectangle(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+            cr.clip();
+            cr.set_source_rgba(
+                shadow.colour.r,
+                shadow.colour.g,
+                shadow.colour.b,
+                shadow.colour.a,
+            );
+            cr.new_path();
+            Canvas::new(cr).gsk_rounded_rect_path(box_rect, box_radii);
+            let _ = cr.fill();
+            let _ = cr.restore();
+            return;
+        }
+        for (corner, &corner_radius) in corner_radii.iter().enumerate() {
+            let left = corner == 0 || corner == 3;
+            let top = corner < 2;
+            let mut r = corner_radius;
+            if r > 0.0 {
+                r = r.min(box_rect.width / 2.0).min(box_rect.height / 2.0);
+            }
+            let (x1, x2, x, sx) = if left {
+                (
+                    (box_rect.x - clip_radius).floor(),
+                    (box_rect.x + corner_radius + clip_radius).ceil(),
+                    (box_rect.x - clip_radius).floor(),
+                    1.0,
+                )
+            } else {
+                (
+                    (box_rect.x + box_rect.width - corner_radius - clip_radius).floor(),
+                    (box_rect.x + box_rect.width + clip_radius).ceil(),
+                    (box_rect.x + box_rect.width + clip_radius).ceil(),
+                    -1.0,
+                )
+            };
+            let (y1, y2, y, sy) = if top {
+                (
+                    (box_rect.y - clip_radius).floor(),
+                    (box_rect.y + corner_radius + clip_radius).ceil(),
+                    (box_rect.y - clip_radius).floor(),
+                    1.0,
+                )
+            } else {
+                (
+                    (box_rect.y + box_rect.height - corner_radius - clip_radius).floor(),
+                    (box_rect.y + box_rect.height + clip_radius).ceil(),
+                    (box_rect.y + box_rect.height + clip_radius).ceil(),
+                    -1.0,
+                )
+            };
+            let drawn_w = (x2 - x1).max(0.0);
+            let drawn_h = (y2 - y1).max(0.0);
+            let mask_w = (drawn_w + clip_radius) as i32;
+            let mask_h = (drawn_h + clip_radius) as i32;
+            if mask_w <= 0 || mask_h <= 0 {
+                continue;
+            }
+            let Ok(mut mask) = ImageSurface::create(Format::A8, mask_w, mask_h) else {
+                continue;
+            };
+            {
+                let Ok(mask_cr) = Context::new(&mask) else {
+                    continue;
+                };
+                let bx = clip_radius;
+                let by = clip_radius;
+                let bw = 2.0 * drawn_w;
+                let bh = 2.0 * drawn_h;
+                let cx = bx + r;
+                let cy = by + r;
+                mask_cr.new_path();
+                if r > 0.0 {
+                    mask_cr.arc(cx, cy, r, PI, 1.5 * PI);
+                } else {
+                    mask_cr.line_to(bx, by);
+                }
+                mask_cr.line_to(bx + bw, by);
+                mask_cr.line_to(bx + bw, by + bh);
+                mask_cr.line_to(bx, by + bh);
+                mask_cr.close_path();
+                mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let _ = mask_cr.fill();
+            }
+            let int_radius = radius as i32;
+            if int_radius > 1 {
+                let stride = mask.stride() as usize;
+                let height_px = mask.height() as usize;
+                if let Ok(mut data) = mask.data() {
+                    box_blur(data.as_mut(), stride, height_px, int_radius);
+                }
+            }
+            let pattern = cairo::SurfacePattern::create(&mask);
+            let mut matrix = cairo::Matrix::identity();
+            matrix.scale(sx, sy);
+            matrix.translate(-x, -y);
+            pattern.set_matrix(matrix);
+            let _ = cr.save();
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.new_path();
+            Canvas::new(cr).gsk_rounded_rect_path(outline, radii);
+            cr.rectangle(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+            cr.clip();
+            cr.rectangle(x1, y1, drawn_w, drawn_h);
+            cr.clip();
+            cr.set_source_rgba(
+                shadow.colour.r,
+                shadow.colour.g,
+                shadow.colour.b,
+                shadow.colour.a,
+            );
+            let _ = cr.mask(&pattern);
+            let _ = cr.restore();
+        }
     }
 
     /// Stroke a rounded rectangle.
@@ -735,6 +978,45 @@ impl<'a> Canvas<'a> {
         Ok(extents)
     }
 
+    /// Draw a glyph centred using extents measured without the current
+    /// transform. GTK records a drawing area into a CairoNode surface at
+    /// identity scale and composites it afterward, so glyph centring uses the
+    /// unscaled text extents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glyph_untransformed(
+        &self,
+        cx: f64,
+        cy: f64,
+        text: &str,
+        family: &str,
+        size_px: f64,
+        colour: impl Into<Paint>,
+        weight: TextStyleWeight,
+    ) -> Result<GlyphExtents, CairoError> {
+        let cairo_weight = match weight {
+            TextStyleWeight::Normal => cairo::FontWeight::Normal,
+            TextStyleWeight::SemiBold | TextStyleWeight::Bold => cairo::FontWeight::Bold,
+        };
+        let (surface, probe_cr) = Self::new_surface(1, 1)?;
+        let probe = Canvas::new(&probe_cr);
+        probe
+            .cr
+            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
+        probe.cr.set_font_size(size_px);
+        let extents: GlyphExtents = probe.cr.text_extents(text)?.into();
+        drop(surface);
+        let tx = cx - extents.width / 2.0 - extents.x_bearing;
+        let ty = cy - extents.height / 2.0 - extents.y_bearing;
+        self.cr.set_font_options(&pango_font_options());
+        self.cr
+            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
+        self.cr.set_font_size(size_px);
+        colour.into().apply(self.cr);
+        self.cr.move_to(tx, ty);
+        self.cr.show_text(text)?;
+        Ok(extents)
+    }
+
     /// Build a Pango layout with attribute-sized text in pixels.
     pub fn pango_layout(&self, text: &str, style: &TextStyle) -> Layout {
         let context = create_context(self.cr);
@@ -762,6 +1044,16 @@ impl<'a> Canvas<'a> {
         show_layout(self.cr, layout);
     }
 
+    /// Logical width of each line in a Pango layout, in pixels.
+    pub fn layout_line_widths(&self, layout: &Layout) -> Vec<f64> {
+        let scale = f64::from(pango::SCALE);
+        layout
+            .lines()
+            .iter()
+            .map(|line| f64::from(line.extents().1.width()) / scale)
+            .collect()
+    }
+
     /// Measure a Pango layout extents in pixels.
     pub fn layout_metrics(&self, layout: &Layout) -> LayoutMetrics {
         let (ink, logical) = layout.extents();
@@ -786,6 +1078,72 @@ impl<'a> Canvas<'a> {
         show_layout(self.cr, &layout);
         metrics
     }
+}
+
+fn box_blur(buffer: &mut [u8], stride: usize, height: usize, radius: i32) {
+    if radius <= 1 || stride == 0 || height == 0 {
+        return;
+    }
+    const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
+    let d = (GAUSSIAN_SCALE * f64::from(radius)) as usize;
+    if d == 0 {
+        return;
+    }
+    let width = stride;
+    let mut flipped = vec![0u8; width * height];
+    flip_buffer(&mut flipped, buffer, width, height);
+    blur_rows(&mut flipped, buffer, height, width, d);
+    flip_buffer(buffer, &flipped, height, width);
+    blur_rows(buffer, &mut flipped, width, height, d);
+}
+
+fn flip_buffer(dst: &mut [u8], src: &[u8], width: usize, height: usize) {
+    for y in 0..height {
+        for x in 0..width {
+            dst[x * height + y] = src[y * width + x];
+        }
+    }
+}
+
+fn blur_rows(dst: &mut [u8], tmp: &mut [u8], width: usize, height: usize, d: usize) {
+    for y in 0..height {
+        let start = y * width;
+        let row = &mut dst[start..start + width];
+        let temp = &mut tmp[..width];
+        if d % 2 == 1 {
+            blur_xspan(row, temp, width, d, 0);
+            blur_xspan(row, temp, width, d, 0);
+            blur_xspan(row, temp, width, d, 0);
+        } else {
+            blur_xspan(row, temp, width, d, 1);
+            blur_xspan(row, temp, width, d, -1);
+            blur_xspan(row, temp, width, d + 1, 0);
+        }
+    }
+}
+
+fn blur_xspan(row: &mut [u8], tmp: &mut [u8], width: usize, d: usize, shift: i32) {
+    let offset = if d % 2 == 1 {
+        (d / 2) as i32
+    } else {
+        ((d as i32) - shift) / 2
+    };
+    let mut sum: i32 = 0;
+    for i in (offset - d as i32)..(width as i32 + offset) {
+        if i >= 0 && (i as usize) < width {
+            sum += i32::from(row[i as usize]);
+        }
+        if i >= offset {
+            if i >= d as i32 {
+                sum -= i32::from(row[(i - d as i32) as usize]);
+            }
+            let idx = (i - offset) as usize;
+            if idx < width {
+                tmp[idx] = ((sum + (d as i32) / 2) / (d as i32)) as u8;
+            }
+        }
+    }
+    row.copy_from_slice(&tmp[..width]);
 }
 
 /// Font options matching the pinned fontconfig fixture for GTK layouts.

@@ -918,59 +918,8 @@ fn draw_thumbnail(canvas: &Canvas, rect: Rect, surface: &cairo::ImageSurface, ra
     let _ = cr.restore();
 }
 
-fn gtk_rounded_rect_path(canvas: &Canvas, rect: Rect, radii: CornerRadii) {
-    const K: f64 = 0.552_284_749_830_793_6;
-    let cr = canvas.context();
-    let f = |v: f64| v;
-    let max = rect.width.min(rect.height) / 2.0;
-    let tl = f(radii.top_left.clamp(0.0, max));
-    let tr = f(radii.top_right.clamp(0.0, max));
-    let br = f(radii.bottom_right.clamp(0.0, max));
-    let bl = f(radii.bottom_left.clamp(0.0, max));
-    let x = f(rect.x);
-    let y = f(rect.y);
-    let w = f(rect.width);
-    let h = f(rect.height);
-    cr.new_path();
-    cr.move_to(x + tl, y);
-    cr.line_to(x + w - tr, y);
-    if tr > 0.0 {
-        let k = tr * K;
-        cr.curve_to(x + w - tr + k, y, x + w, y + tr - k, x + w, y + tr);
-    }
-    cr.line_to(x + w, y + h - br);
-    if br > 0.0 {
-        let k = br * K;
-        cr.curve_to(
-            x + w,
-            y + h - br + k,
-            x + w - br + k,
-            y + h,
-            x + w - br,
-            y + h,
-        );
-    }
-    cr.line_to(x + bl, y + h);
-    if bl > 0.0 {
-        let k = bl * K;
-        cr.curve_to(x + bl - k, y + h, x, y + h - bl + k, x, y + h - bl);
-    }
-    cr.line_to(x, y + tl);
-    if tl > 0.0 {
-        let k = tl * K;
-        cr.curve_to(x, y + tl - k, x + tl - k, y, x + tl, y);
-    }
-    cr.close_path();
-}
-
 fn fill_gtk_rounded_rect(canvas: &Canvas, rect: Rect, radii: CornerRadii, colour: Paint) {
-    let cr = canvas.context();
-    let _ = cr.save();
-    gtk_rounded_rect_path(canvas, rect, radii);
-    cr.clip();
-    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
-    let _ = cr.paint();
-    let _ = cr.restore();
+    canvas.fill_rounded_rect_masked(rect, radii, colour);
 }
 
 fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &PickerLayout) {
