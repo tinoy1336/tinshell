@@ -1,5 +1,8 @@
-//! Animated image playback timing. Frames come from a decoder loop; this
-//! type tracks the clock, scaled frame cap and diagnostic frame count.
+//! Animated image playback: a pure Rust GIF frame decoder and per-player
+//! animation clock. `Gtk.MediaFile` is unusable here, so consumers decode
+//! frames themselves and advance them on a timer.
+
+use std::fs;
 
 /// Longest edge an animation frame is scaled to for small inline surfaces.
 pub const FRAME_PX: f64 = 96.0;
@@ -74,9 +77,536 @@ impl AnimatedPlayerState {
     }
 }
 
+/// One decoded animation frame in straight RGBA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationFrame {
+    pub delay_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl AnimationFrame {
+    /// One pixel's RGBA, or transparent black outside the frame.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        if x >= self.width || y >= self.height {
+            return [0, 0, 0, 0];
+        }
+        let offset = ((y * self.width + x) * 4) as usize;
+        [
+            self.rgba[offset],
+            self.rgba[offset + 1],
+            self.rgba[offset + 2],
+            self.rgba[offset + 3],
+        ]
+    }
+}
+
+/// Decoded animation frames with their logical canvas size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedAnimation {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<AnimationFrame>,
+}
+
+/// Decode GIF87a/GIF89a bytes into composed RGBA frames.
+pub fn decode_gif(bytes: &[u8]) -> Result<DecodedAnimation, String> {
+    if bytes.len() < 13 {
+        return Err("gif too short".to_string());
+    }
+    let signature = &bytes[0..6];
+    if signature != b"GIF87a" && signature != b"GIF89a" {
+        return Err("not a gif".to_string());
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    if width == 0 || height == 0 {
+        return Err("gif has no canvas".to_string());
+    }
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    let global_table = if packed & 0x80 != 0 {
+        let entries = 1usize << ((packed & 0x07) + 1);
+        let table = read_palette(bytes, &mut pos, entries)?;
+        Some(table)
+    } else {
+        None
+    };
+
+    let mut canvas = vec![[0u8, 0, 0, 0]; width * height];
+    let mut frames = Vec::new();
+    let mut delay_ms = 0u64;
+    let mut disposal = 0u8;
+    let mut transparent: Option<u8> = None;
+
+    while let Some(&block) = bytes.get(pos) {
+        pos += 1;
+        match block {
+            0x3b => break,
+            0x21 => {
+                let Some(&label) = bytes.get(pos) else {
+                    break;
+                };
+                pos += 1;
+                match label {
+                    0xf9 => {
+                        let Some(&size) = bytes.get(pos) else {
+                            break;
+                        };
+                        pos += 1;
+                        if size < 4 || pos + size as usize > bytes.len() {
+                            return Err("truncated gif graphic control block".to_string());
+                        }
+                        let control = bytes[pos];
+                        disposal = (control >> 2) & 0x07;
+                        let delay = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
+                        delay_ms = u64::from(delay) * 10;
+                        transparent = (control & 0x01 != 0).then_some(bytes[pos + 3]);
+                        pos += size as usize;
+                        if bytes.get(pos) == Some(&0) {
+                            pos += 1;
+                        }
+                    }
+                    _ => skip_sub_blocks(bytes, &mut pos),
+                }
+            }
+            0x2c => {
+                if pos + 9 > bytes.len() {
+                    return Err("truncated gif image descriptor".to_string());
+                }
+                let left = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                let top = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+                let frame_w = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
+                let frame_h = u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
+                let flags = bytes[pos + 8];
+                pos += 9;
+                let local_table = if flags & 0x80 != 0 {
+                    let entries = 1usize << ((flags & 0x07) + 1);
+                    Some(read_palette(bytes, &mut pos, entries)?)
+                } else {
+                    None
+                };
+                let interlaced = flags & 0x40 != 0;
+                let Some(&min_code_size) = bytes.get(pos) else {
+                    break;
+                };
+                pos += 1;
+                if !(2..=8).contains(&min_code_size) {
+                    return Err("invalid gif lzw code size".to_string());
+                }
+                let mut lzw = Vec::new();
+                read_sub_blocks_into(bytes, &mut pos, &mut lzw);
+                let indices = lzw_decode(&lzw, min_code_size, frame_w * frame_h)?;
+                let palette = local_table
+                    .as_ref()
+                    .or(global_table.as_ref())
+                    .ok_or_else(|| "gif has no colour table".to_string())?;
+                let saved = (disposal == 3).then(|| canvas.clone());
+                let rows: Vec<usize> = if interlaced {
+                    interlaced_rows(frame_h)
+                } else {
+                    (0..frame_h).collect()
+                };
+                let mut source_row = 0usize;
+                for y in rows {
+                    for x in 0..frame_w {
+                        let index = indices[source_row * frame_w + x];
+                        let cx = left + x;
+                        let cy = top + y;
+                        if cx >= width || cy >= height {
+                            continue;
+                        }
+                        if Some(index) == transparent {
+                            continue;
+                        }
+                        let colour = palette
+                            .get(index as usize)
+                            .copied()
+                            .unwrap_or([0, 0, 0, 255]);
+                        canvas[cy * width + cx] = colour;
+                    }
+                    source_row += 1;
+                }
+                let mut rgba = Vec::with_capacity(width * height * 4);
+                for pixel in &canvas {
+                    rgba.extend_from_slice(pixel);
+                }
+                frames.push(AnimationFrame {
+                    delay_ms,
+                    width: width as u32,
+                    height: height as u32,
+                    rgba,
+                });
+                match disposal {
+                    2 => {
+                        for y in top..(top + frame_h).min(height) {
+                            for x in left..(left + frame_w).min(width) {
+                                canvas[y * width + x] = [0, 0, 0, 0];
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(saved) = saved {
+                            canvas = saved;
+                        }
+                    }
+                    _ => {}
+                }
+                delay_ms = 0;
+                disposal = 0;
+                transparent = None;
+            }
+            _ => return Err(format!("unexpected gif block 0x{block:02x}")),
+        }
+    }
+
+    if frames.is_empty() {
+        return Err("gif has no frames".to_string());
+    }
+    Ok(DecodedAnimation {
+        width: width as u32,
+        height: height as u32,
+        frames,
+    })
+}
+
+fn read_palette(bytes: &[u8], pos: &mut usize, entries: usize) -> Result<Vec<[u8; 4]>, String> {
+    if pos.saturating_add(entries * 3) > bytes.len() {
+        return Err("truncated gif colour table".to_string());
+    }
+    let mut table = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        table.push([bytes[*pos], bytes[*pos + 1], bytes[*pos + 2], 255]);
+        *pos += 3;
+    }
+    Ok(table)
+}
+
+fn skip_sub_blocks(bytes: &[u8], pos: &mut usize) {
+    loop {
+        let Some(&len) = bytes.get(*pos) else {
+            return;
+        };
+        *pos += 1;
+        if len == 0 {
+            return;
+        }
+        *pos = (*pos + len as usize).min(bytes.len());
+    }
+}
+
+fn read_sub_blocks_into(bytes: &[u8], pos: &mut usize, out: &mut Vec<u8>) {
+    loop {
+        let Some(&len) = bytes.get(*pos) else {
+            return;
+        };
+        *pos += 1;
+        if len == 0 {
+            return;
+        }
+        let end = (*pos + len as usize).min(bytes.len());
+        out.extend_from_slice(&bytes[*pos..end]);
+        *pos = end;
+    }
+}
+
+fn interlaced_rows(height: usize) -> Vec<usize> {
+    let mut rows = Vec::with_capacity(height);
+    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+        let mut row = start;
+        while row < height {
+            rows.push(row);
+            row += step;
+        }
+    }
+    rows
+}
+
+fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>, String> {
+    let clear = 1u16 << min_code_size;
+    let end = clear + 1;
+    let mut code_size = min_code_size + 1;
+    let mut dictionary: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let reset = |dictionary: &mut Vec<Vec<u8>>| {
+        dictionary.clear();
+        for value in 0..clear {
+            dictionary.push(vec![value as u8]);
+        }
+        dictionary.push(Vec::new());
+        dictionary.push(Vec::new());
+    };
+    reset(&mut dictionary);
+    let mut next = end + 1;
+    let mut previous: Option<Vec<u8>> = None;
+    let mut out = Vec::with_capacity(expected);
+    let mut bit_pos = 0usize;
+    loop {
+        let code = read_code(data, bit_pos, code_size);
+        let Some(code) = code else {
+            break;
+        };
+        bit_pos += code_size as usize;
+        if code == clear {
+            reset(&mut dictionary);
+            code_size = min_code_size + 1;
+            next = end + 1;
+            previous = None;
+            continue;
+        }
+        if code == end {
+            break;
+        }
+        let entry: Vec<u8> =
+            if (code as usize) < dictionary.len() && (code as usize) < next as usize {
+                dictionary[code as usize].clone()
+            } else if code == next
+                && let Some(prev) = &previous
+            {
+                let mut value = prev.clone();
+                value.push(prev[0]);
+                value
+            } else {
+                return Err("invalid gif lzw code".to_string());
+            };
+        out.extend_from_slice(&entry);
+        if let Some(prev) = previous
+            && next < 4096
+        {
+            let mut added = prev;
+            added.push(entry[0]);
+            if dictionary.len() <= next as usize {
+                dictionary.push(added);
+            } else {
+                dictionary[next as usize] = added;
+            }
+            next += 1;
+            if next == (1u16 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        previous = Some(entry);
+        if out.len() >= expected.saturating_add(expected / 4).max(expected + 64) {
+            break;
+        }
+    }
+    if out.len() < expected {
+        out.resize(expected, 0);
+    }
+    out.truncate(expected);
+    Ok(out)
+}
+
+fn read_code(data: &[u8], bit_pos: usize, code_size: u8) -> Option<u16> {
+    let mut value = 0u16;
+    for bit in 0..code_size {
+        let position = bit_pos + bit as usize;
+        let byte = *data.get(position / 8)?;
+        let set = (byte >> (position % 8)) & 1;
+        value |= u16::from(set) << bit;
+    }
+    Some(value)
+}
+
+/// Stateful animated player over decoded frames. Each player owns its own
+/// clock; `tick` advances when the accumulated time passes a frame delay.
+#[derive(Debug, Clone)]
+pub struct AnimatedPlayer {
+    state: AnimatedPlayerState,
+    frames: Vec<AnimationFrame>,
+    current: usize,
+    elapsed_ms: u64,
+    pending_delay_ms: u64,
+}
+
+impl AnimatedPlayer {
+    /// Decode `path` as a GIF animation and cap frame size at `max_px`.
+    pub fn open(path: &std::path::Path, max_px: u32) -> Result<Self, String> {
+        let bytes = fs::read(path).map_err(|error| error.to_string())?;
+        let decoded = decode_gif(&bytes)?;
+        let state = AnimatedPlayerState::new(max_px);
+        let frames = decoded
+            .frames
+            .into_iter()
+            .map(|frame| {
+                let (width, height) = state.scaled_size(frame.width, frame.height);
+                if width == frame.width && height == frame.height {
+                    frame
+                } else {
+                    AnimationFrame {
+                        delay_ms: frame.delay_ms,
+                        width,
+                        height,
+                        rgba: scale_rgba(&frame, width, height),
+                    }
+                }
+            })
+            .collect();
+        Ok(Self {
+            state,
+            frames,
+            current: 0,
+            elapsed_ms: 0,
+            pending_delay_ms: MIN_DELAY_MS,
+        })
+    }
+
+    /// Build from already-decoded frames (tests and inline surfaces).
+    pub fn from_frames(frames: Vec<AnimationFrame>, max_px: u32) -> Result<Self, String> {
+        if frames.is_empty() {
+            return Err("animation has no frames".to_string());
+        }
+        let state = AnimatedPlayerState::new(max_px);
+        Ok(Self {
+            state,
+            frames,
+            current: 0,
+            elapsed_ms: 0,
+            pending_delay_ms: MIN_DELAY_MS,
+        })
+    }
+
+    /// Start the clock and paint the first frame immediately.
+    pub fn start(&mut self) -> &AnimationFrame {
+        self.state.start();
+        self.current = 0;
+        self.elapsed_ms = 0;
+        let delay = self.frames[0].delay_ms;
+        self.pending_delay_ms = self.state.advance(delay);
+        &self.frames[0]
+    }
+
+    pub fn stop(&mut self) {
+        self.state.stop();
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state.is_running()
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.state.frames()
+    }
+
+    pub fn current(&self) -> &AnimationFrame {
+        &self.frames[self.current]
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
+    /// Advance the clock by `elapsed_ms`. Returns the active frame when a new
+    /// frame was painted during this step.
+    pub fn tick(&mut self, elapsed_ms: u64) -> Option<&AnimationFrame> {
+        if !self.state.is_running() {
+            return None;
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
+        let mut painted = false;
+        while self.elapsed_ms >= self.pending_delay_ms {
+            self.elapsed_ms -= self.pending_delay_ms;
+            self.current = (self.current + 1) % self.frames.len();
+            let delay = self.frames[self.current].delay_ms;
+            self.pending_delay_ms = self.state.advance(delay);
+            painted = true;
+        }
+        if painted {
+            Some(&self.frames[self.current])
+        } else {
+            None
+        }
+    }
+}
+
+fn scale_rgba(frame: &AnimationFrame, width: u32, height: u32) -> Vec<u8> {
+    if frame.width == 0 || frame.height == 0 || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let sx = ((u64::from(x) * u64::from(frame.width)) / u64::from(width)) as u32;
+            let sy = ((u64::from(y) * u64::from(frame.height)) / u64::from(height)) as u32;
+            let source = frame.pixel(sx, sy);
+            let offset = ((y * width + x) * 4) as usize;
+            out[offset..offset + 4].copy_from_slice(&source);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-media-animated-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Encode one GIF with two solid 2x1 frames using clear-code LZW streams.
+    pub(crate) fn two_frame_gif() -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.push(0x80); // global table, 2 entries
+        gif.push(0);
+        gif.push(0);
+        // palette: red, blue
+        gif.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        // frame 1: delay 10 centiseconds, red pixels
+        gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00, 10, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0]);
+        gif.push(2);
+        let data1 = lzw_stream(&[0, 0], 2);
+        gif.push(data1.len() as u8);
+        gif.extend_from_slice(&data1);
+        gif.push(0);
+        // frame 2: delay 20 centiseconds, blue pixels
+        gif.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00, 20, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 1, 0, 0]);
+        gif.push(2);
+        let data2 = lzw_stream(&[1, 1], 2);
+        gif.push(data2.len() as u8);
+        gif.extend_from_slice(&data2);
+        gif.push(0);
+        gif.push(0x3b);
+        gif
+    }
+
+    fn lzw_stream(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+        let clear = 1u16 << min_code_size;
+        let end = clear + 1;
+        let code_size = min_code_size + 1;
+        let mut bits = Vec::new();
+        let emit = |code: u16, bits: &mut Vec<u8>| {
+            for bit in 0..code_size {
+                bits.push(((code >> bit) & 1) as u8);
+            }
+        };
+        for index in indices {
+            emit(clear, &mut bits);
+            emit(u16::from(*index), &mut bits);
+        }
+        emit(clear, &mut bits);
+        emit(end, &mut bits);
+        let mut out = Vec::new();
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, value) in chunk.iter().enumerate() {
+                byte |= value << bit;
+            }
+            out.push(byte);
+        }
+        out
+    }
 
     #[test]
     fn clock_tracks_frames_and_minimum_delay() {
@@ -98,5 +628,46 @@ mod tests {
         assert_eq!(player.scaled_size(192, 96), (96, 48));
         assert_eq!(player.scaled_size(0, 96), (0, 0));
         assert_eq!(player.max_px(), 96);
+    }
+
+    #[test]
+    fn gif_frames_decode_with_delays_pixels_and_transparency() {
+        let decoded = decode_gif(&two_frame_gif()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.frames[0].delay_ms, 100);
+        assert_eq!(decoded.frames[0].pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(decoded.frames[1].delay_ms, 200);
+        assert_eq!(decoded.frames[1].pixel(1, 0), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn player_advances_on_its_own_clock_and_counts_painted_frames() {
+        let dir = fixture("player");
+        let path = dir.join("loop.gif");
+        fs::write(&path, two_frame_gif()).unwrap();
+        let mut player = AnimatedPlayer::open(&path, 96).unwrap();
+        assert_eq!(player.frames(), 0);
+        player.start();
+        assert_eq!(player.frames(), 1);
+        assert_eq!(player.current_index(), 0);
+        assert!(player.tick(50).is_none());
+        assert_eq!(player.tick(60).unwrap().pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(player.frames(), 2);
+        assert_eq!(player.current_index(), 1);
+        player.stop();
+        assert!(player.tick(1000).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scaled_animation_respects_the_cap() {
+        let dir = fixture("scaled");
+        let path = dir.join("loop.gif");
+        fs::write(&path, two_frame_gif()).unwrap();
+        let player = AnimatedPlayer::open(&path, 1).unwrap();
+        assert_eq!(player.current().width, 1);
+        assert_eq!(player.current().height, 1);
+        let _ = fs::remove_dir_all(dir);
     }
 }

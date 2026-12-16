@@ -1,36 +1,121 @@
-//! Media app state and mount entry.
+//! Media app state: window registry, active transport selection, pipeline
+//! event delivery, MPRIS lifecycle and preview preference.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
 use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
 use tinshell_config::ConfigStore;
 
 use crate::active::ActiveMedia;
+use crate::cache::StillCache;
 use crate::commands;
 use crate::config;
-use crate::window::MediaWindowSpec;
+use crate::mpris::{MprisCommand, MprisServer};
+use crate::pipeline::{MediaEvent, Pipeline, PipelineConfig, PlaybackBackend, UnavailableBackend};
+use crate::preview::{PreviewMode, PreviewSettings, PreviewStore};
+use crate::types::{MediaStatus, MediaTransport};
+use crate::window::{
+    EditOutcome, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState, RingLoad, Target,
+    resolve_target, ring_for,
+};
 
-/// One media instance: config, active transport pointer and open windows.
+/// Factory for one window's playback backend. A window owns its backend from
+/// creation until close.
+pub type BackendFactory = Box<dyn FnMut() -> Box<dyn PlaybackBackend>>;
+
+/// One open media window: state, pipeline and the pipeline event queue.
+pub struct MediaWindow {
+    pub id: usize,
+    pub state: MediaWindowState,
+    pub pipeline: Pipeline,
+    events: Rc<RefCell<Vec<MediaEvent>>>,
+}
+
+/// One media instance: config, windows, active transport and MPRIS.
 pub struct MediaApp {
     pub env: AppEnv,
     pub config: ConfigStore,
     pub active: ActiveMedia,
-    pub windows: Vec<MediaWindowSpec>,
+    pub windows: Vec<MediaWindow>,
+    pub preview: PreviewStore,
+    pub still_cache: StillCache,
+    pub mpris: Option<MprisServer>,
+    last_focused: Option<usize>,
+    last_transport: Option<usize>,
+    mpris_gate: bool,
+    factory: BackendFactory,
+    next_id: usize,
+    pub now_ms: f64,
+    last_tick_ms: f64,
+    preloads: VecDeque<(String, f64)>,
+    poll_interval_ms: f64,
+    next_poll_ms: f64,
+    pending_mpris_state: bool,
+    pending_mpris_metadata: bool,
+    pending_mpris_volume: bool,
 }
 
 impl MediaApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
-        if !args.is_empty() {
-            return Err(AppError::Config(format!(
-                "media accepts no startup arguments: {}",
-                args.join(" ")
-            )));
-        }
-        let config = config::open(&env.paths);
-        Ok(Self {
+        Self::mount_with_factory(env, args, Box::new(|| Box::new(UnavailableBackend)))
+    }
+
+    pub fn mount_with_factory(
+        env: AppEnv,
+        args: &[String],
+        factory: BackendFactory,
+    ) -> Result<Self, AppError> {
+        let mut config = config::open(&env.paths);
+        config::prune_removed_keys(&mut config);
+        let poll = PipelineConfig::from_store(&config).poll_interval_ms;
+        let preview = PreviewStore::for_paths(&env.paths);
+        let mut app = Self {
             env,
             config,
             active: ActiveMedia::new(),
             windows: Vec::new(),
-        })
+            preview,
+            still_cache: StillCache::new(),
+            mpris: None,
+            last_focused: None,
+            last_transport: None,
+            mpris_gate: false,
+            factory,
+            next_id: 1,
+            now_ms: 0.0,
+            last_tick_ms: 0.0,
+            preloads: VecDeque::new(),
+            poll_interval_ms: poll,
+            next_poll_ms: poll,
+            pending_mpris_state: false,
+            pending_mpris_metadata: false,
+            pending_mpris_volume: false,
+        };
+        if let Some(action) = args.first() {
+            match action.as_str() {
+                "open" | "new" => {
+                    let path = if args.len() > 1 {
+                        Some(args[1..].join(" "))
+                    } else {
+                        None
+                    };
+                    let result = if action == "new" {
+                        app.new_surface(path.as_deref())
+                    } else {
+                        app.open_path(path.as_deref())
+                    };
+                    let _ = result;
+                }
+                other => {
+                    return Err(AppError::Config(format!(
+                        "media accepts open/new startup arguments, got: {other}"
+                    )));
+                }
+            }
+        }
+        Ok(app)
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -40,13 +125,701 @@ impl MediaApp {
         registry
     }
 
+    pub fn set_backend_factory(&mut self, factory: BackendFactory) {
+        self.factory = factory;
+    }
+
     pub fn mount_lazy(&mut self) -> Result<(), String> {
         Ok(())
     }
 
     pub fn unmount_lazy(&mut self) {
+        self.destroy_windows();
+        self.stop_mpris();
         self.windows.clear();
         self.active = ActiveMedia::new();
+        self.preloads.clear();
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn window_state(&self, id: usize) -> Option<&MediaWindowState> {
+        self.window(id).map(|window| &window.state)
+    }
+
+    pub fn window_state_mut(&mut self, id: usize) -> Option<&mut MediaWindowState> {
+        self.window_mut(id).map(|window| &mut window.state)
+    }
+
+    pub fn window_ids(&self) -> Vec<usize> {
+        self.windows.iter().map(|window| window.id).collect()
+    }
+
+    pub fn active_window_id(&self) -> Option<usize> {
+        self.active_index().map(|index| self.windows[index].id)
+    }
+
+    pub fn active_transport_id(&self) -> Option<usize> {
+        self.active_transport_index()
+            .map(|index| self.windows[index].id)
+    }
+
+    pub fn active_status(&self) -> Option<MediaStatus> {
+        let index = self.active_transport_index()?;
+        Some(self.windows[index].pipeline.status())
+    }
+
+    pub fn playlist(&self) -> Option<Vec<crate::types::PlaylistEntry>> {
+        let index = self.active_transport_index()?;
+        Some(self.windows[index].pipeline.playlist())
+    }
+
+    fn window(&self, id: usize) -> Option<&MediaWindow> {
+        self.windows.iter().find(|window| window.id == id)
+    }
+
+    fn window_mut(&mut self, id: usize) -> Option<&mut MediaWindow> {
+        self.windows.iter_mut().find(|window| window.id == id)
+    }
+
+    fn index_of(&self, id: usize) -> Option<usize> {
+        self.windows.iter().position(|window| window.id == id)
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        if let Some(index) = self.last_focused.and_then(|id| self.index_of(id)) {
+            return Some(index);
+        }
+        self.windows.len().checked_sub(1)
+    }
+
+    fn active_transport_index(&self) -> Option<usize> {
+        let active = self.active_index()?;
+        if self.windows[active].state.mode == MediaWindowMode::Transport {
+            return Some(active);
+        }
+        let last = self.last_transport.and_then(|id| self.index_of(id))?;
+        (self.windows[last].state.mode == MediaWindowMode::Transport).then_some(last)
+    }
+
+    fn active_viewer_index(&self) -> Option<usize> {
+        let active = self.active_index()?;
+        (self.windows[active].state.mode == MediaWindowMode::Viewer).then_some(active)
+    }
+
+    fn transport_fallback(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .rposition(|window| window.state.mode == MediaWindowMode::Transport)
+    }
+
+    fn focus_id(&mut self, id: usize) {
+        self.last_focused = Some(id);
+        self.refresh_active();
+    }
+
+    fn refresh_active(&mut self) {
+        let last_valid = self
+            .last_transport
+            .and_then(|id| self.index_of(id))
+            .filter(|index| self.windows[*index].state.mode == MediaWindowMode::Transport);
+        if last_valid.is_none() {
+            self.last_transport = self
+                .transport_fallback()
+                .map(|index| self.windows[index].id);
+        }
+        if let Some(active) = self.active_index() {
+            let id = self.windows[active].id;
+            if self.windows[active].state.mode == MediaWindowMode::Transport {
+                self.last_transport = Some(id);
+            }
+            self.active.set_focused(Some(id));
+        } else {
+            self.active.set_focused(None);
+        }
+        let transport = self
+            .active_transport_index()
+            .map(|index| self.windows[index].id);
+        self.active.set_playing(transport);
+        let playable = self.last_transport.is_some();
+        if playable && !self.mpris_gate {
+            self.mpris_gate = true;
+            self.start_mpris();
+        } else if !playable && self.mpris_gate {
+            self.mpris_gate = false;
+            self.stop_mpris();
+        }
+    }
+
+    fn start_mpris(&mut self) {
+        if self.mpris.is_some() {
+            return;
+        }
+        let bus_name = self.env.identity.service_names().mpris_bus.clone();
+        if let Ok(server) = MprisServer::start(&bus_name) {
+            self.mpris = Some(server);
+        }
+    }
+
+    fn stop_mpris(&mut self) {
+        self.mpris = None;
+    }
+
+    fn config_size(&self) -> (f64, f64) {
+        let width = self
+            .config
+            .get("window.width")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(670.0);
+        let height = self
+            .config
+            .get("window.height")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(380.0);
+        (width, height)
+    }
+
+    pub fn auto_hide_ms(&self) -> f64 {
+        self.config
+            .get("timing.autoHideMs")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(3000.0)
+    }
+
+    fn create_window(&mut self, path: Option<String>, ring: Option<RingLoad>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let index = self.windows.len();
+        let (width, height) = self.config_size();
+        let mut spec = MediaWindowSpec::new(index, width, height);
+        spec.mode = MediaWindowMode::Transport;
+        let mut state = MediaWindowState::new(spec, self.env.paths.home.clone());
+        let backend = (self.factory)();
+        let events: Rc<RefCell<Vec<MediaEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let queue = Rc::clone(&events);
+        let mut pipeline = Pipeline::new(backend, self.env.paths.home.to_string_lossy());
+        pipeline.on_event(move |event| queue.borrow_mut().push(event.clone()));
+        if let Some(load) = ring {
+            state.load_ring("", Some(load));
+        } else if let Some(path) = path {
+            state.load(&path);
+            if state.mode == MediaWindowMode::Transport {
+                pipeline.open(&path);
+            }
+            state.show_controls(self.now_ms, self.auto_hide_ms());
+        } else {
+            state.prompted = true;
+        }
+        self.windows.push(MediaWindow {
+            id,
+            state,
+            pipeline,
+            events,
+        });
+        self.focus_id(id);
+        self.pump();
+        id
+    }
+
+    pub fn open_path(&mut self, path: Option<&str>) -> Result<(), String> {
+        let resolved = match path {
+            Some(target) => match resolve_target(target, &self.env.paths.home) {
+                Target::Resolved(path) => Some(path),
+                Target::Refused(reason) => return Err(reason),
+            },
+            None => None,
+        };
+        if let Some(index) = self.active_index() {
+            let id = self.windows[index].id;
+            self.focus_id(id);
+            if let Some(path) = resolved {
+                self.load_into(id, &path);
+            }
+            return Ok(());
+        }
+        self.create_window(resolved, None);
+        Ok(())
+    }
+
+    fn load_into(&mut self, id: usize, path: &str) {
+        let transport = !crate::classify::is_still_image(path);
+        let now = self.now_ms;
+        let auto_hide = self.auto_hide_ms();
+        if let Some(window) = self.window_mut(id) {
+            window.state.load(path);
+            if transport {
+                window.pipeline.open(path);
+                window.state.show_controls(now, auto_hide);
+            }
+        }
+        self.refresh_active();
+        self.pump();
+    }
+
+    pub fn new_surface(&mut self, path: Option<&str>) -> Result<(), String> {
+        let resolved = match path {
+            Some(target) => match resolve_target(target, &self.env.paths.home) {
+                Target::Resolved(path) => Some(path),
+                Target::Refused(reason) => return Err(reason),
+            },
+            None => None,
+        };
+        self.create_window(resolved, None);
+        Ok(())
+    }
+
+    pub fn ring_path(&mut self, target: &str) -> bool {
+        let Some(load) = ring_for(target) else {
+            return false;
+        };
+        if let Some(index) = self.active_index() {
+            let id = self.windows[index].id;
+            self.focus_id(id);
+            let ok = self
+                .window_mut(id)
+                .is_some_and(|window| window.state.load_ring(target, Some(load)));
+            self.pump();
+            return ok;
+        }
+        self.create_window(None, Some(load));
+        true
+    }
+
+    pub fn append_to_active(&mut self, target: &str) -> Result<(), String> {
+        let path = match resolve_target(target, &self.env.paths.home) {
+            Target::Resolved(path) => path,
+            Target::Refused(reason) => return Err(reason),
+        };
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.append(&path);
+            self.pump();
+            return Ok(());
+        }
+        self.create_window(Some(path), None);
+        Ok(())
+    }
+
+    pub fn close_active(&mut self) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        let id = self.windows[index].id;
+        self.close_window(id);
+        true
+    }
+
+    pub fn close_window(&mut self, id: usize) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let mut window = self.windows.remove(index);
+        window.state.torn = true;
+        window.state.stop_animation();
+        window.pipeline.shutdown();
+        if self.last_focused == Some(id) {
+            self.last_focused = self.windows.last().map(|window| window.id);
+        }
+        if self.last_transport == Some(id) {
+            self.last_transport = None;
+        }
+        self.active.clear(id);
+        self.refresh_active();
+        if self.windows.is_empty() {
+            self.preloads.clear();
+            self.still_cache.clear();
+        }
+    }
+
+    pub fn destroy_windows(&mut self) {
+        let ids: Vec<usize> = self.windows.iter().map(|window| window.id).collect();
+        for id in ids {
+            self.close_window(id);
+        }
+    }
+
+    pub fn refresh_view(&mut self) {
+        self.now_ms = self.now_ms.max(0.0);
+    }
+
+    pub fn set_active_zoom(&mut self, action: crate::zoom::ZoomAction) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        self.windows[index].state.set_zoom(action);
+        self.pump();
+        true
+    }
+
+    pub fn debug_viewer_json(&self) -> serde_json::Value {
+        let Some(index) = self.active_viewer_index() else {
+            return serde_json::json!({"error": "no viewer window"});
+        };
+        let state = &self.windows[index].state;
+        serde_json::json!({
+            "mode": state.mode.as_str(),
+            "path": state.path,
+            "frames": state.animation_frames(),
+        })
+    }
+
+    pub fn poll_positions(&mut self) {
+        for window in &mut self.windows {
+            window.pipeline.poll_position();
+        }
+        self.pump_events();
+    }
+
+    /// Pump all window pipelines, apply events, and poll MPRIS calls.
+    pub fn pump(&mut self) {
+        for window in &mut self.windows {
+            window.pipeline.pump();
+        }
+        self.pump_events();
+    }
+
+    fn pump_events(&mut self) {
+        let mut focus_playing: Option<usize> = None;
+        for index in 0..self.windows.len() {
+            let events: Vec<MediaEvent> =
+                self.windows[index].events.borrow_mut().drain(..).collect();
+            if events.is_empty() {
+                continue;
+            }
+            let id = self.windows[index].id;
+            let mut playing_now = false;
+            for event in events {
+                match event {
+                    MediaEvent::State { playing } => {
+                        self.pending_mpris_state = true;
+                        if playing {
+                            playing_now = true;
+                        }
+                    }
+                    MediaEvent::Position { time_pos, duration } => {
+                        self.windows[index].state.apply_position(time_pos, duration);
+                    }
+                    MediaEvent::Title(_) => {
+                        self.pending_mpris_metadata = true;
+                    }
+                    MediaEvent::Volume { .. } => {
+                        self.pending_mpris_volume = true;
+                    }
+                    MediaEvent::Playlist { .. } | MediaEvent::Ended => {}
+                    MediaEvent::Error(_) => {}
+                    MediaEvent::VideoFrame(frame) => {
+                        self.windows[index].state.apply_video_frame(frame);
+                    }
+                    MediaEvent::Art(frame) => {
+                        self.windows[index].state.apply_art_frame(frame);
+                    }
+                }
+            }
+            if playing_now {
+                focus_playing = Some(id);
+            }
+        }
+        if let Some(id) = focus_playing {
+            self.focus_id(id);
+        }
+        self.refresh_active();
+        self.flush_mpris();
+    }
+
+    fn flush_mpris(&mut self) {
+        let status = self.active_status();
+        if let (Some(server), Some(status)) = (self.mpris.as_mut(), status) {
+            if self.pending_mpris_state {
+                server.emit_changed(&status, &["PlaybackStatus", "CanGoNext", "CanGoPrevious"]);
+            }
+            if self.pending_mpris_metadata {
+                server.emit_changed(&status, &["Metadata"]);
+            }
+            if self.pending_mpris_volume {
+                server.emit_changed(&status, &["Volume"]);
+            }
+        }
+        self.pending_mpris_state = false;
+        self.pending_mpris_metadata = false;
+        self.pending_mpris_volume = false;
+    }
+
+    /// Advance timers, the animation clock, polling and MPRIS calls.
+    pub fn tick(&mut self, now_ms: f64) {
+        let elapsed = (now_ms - self.last_tick_ms).max(0.0);
+        self.last_tick_ms = now_ms;
+        self.now_ms = now_ms;
+        for window in &mut self.windows {
+            window.state.tick_controls(now_ms);
+            window.state.advance_animation(elapsed.round() as u64);
+        }
+        if let Some(target) = self.take_preload_due(now_ms) {
+            let _ = target;
+        }
+        if now_ms >= self.next_poll_ms {
+            self.next_poll_ms = now_ms + self.poll_interval_ms;
+            self.poll_positions();
+        } else {
+            self.pump();
+        }
+        self.poll_mpris();
+    }
+
+    fn take_preload_due(&mut self, now_ms: f64) -> Option<String> {
+        if let Some((_, due)) = self.preloads.front()
+            && *due <= now_ms
+        {
+            return self.preloads.pop_front().map(|(target, _)| target);
+        }
+        None
+    }
+
+    fn poll_mpris(&mut self) {
+        let calls = match self.mpris.as_mut() {
+            Some(server) => server.poll_calls(),
+            None => return,
+        };
+        for call in calls {
+            let status = self.active_status().unwrap_or_else(MediaStatus::empty);
+            let reply = match self.mpris.as_mut() {
+                Some(server) => server.reply_to(&call, &status),
+                None => return,
+            };
+            let Some(reply) = reply else {
+                continue;
+            };
+            let seeked_target = if let Some(seeked) = reply.seeked_us {
+                let position = status.time_pos.unwrap_or(0.0) * 1_000_000.0;
+                Some(match reply.command {
+                    Some(MprisCommand::SetPosition(position)) => position,
+                    Some(MprisCommand::SeekOffset(_)) => (position + seeked as f64).round() as i64,
+                    _ => seeked,
+                })
+            } else {
+                None
+            };
+            if let Some(command) = reply.command {
+                self.apply_mpris_command(command);
+            }
+            if let Some(target) = seeked_target
+                && let Some(server) = self.mpris.as_mut()
+            {
+                server.emit_seeked(target.max(0));
+            }
+        }
+    }
+
+    pub fn apply_mpris_command(&mut self, command: MprisCommand) {
+        match command {
+            MprisCommand::Play => self.transport_play(),
+            MprisCommand::Pause => self.transport_pause(),
+            MprisCommand::Toggle => self.transport_toggle(),
+            MprisCommand::Next => self.transport_next(),
+            MprisCommand::Previous => self.transport_prev(),
+            MprisCommand::SeekOffset(offset) => {
+                let Some(index) = self.active_transport_index() else {
+                    return;
+                };
+                let status = self.windows[index].pipeline.status();
+                let target = status.time_pos.unwrap_or(0.0) + offset as f64 / 1_000_000.0;
+                self.windows[index].pipeline.seek_seconds(target);
+                self.pump();
+            }
+            MprisCommand::SetPosition(position) => {
+                if let Some(index) = self.active_transport_index() {
+                    self.windows[index]
+                        .pipeline
+                        .seek_seconds(position as f64 / 1_000_000.0);
+                    self.pump();
+                }
+            }
+            MprisCommand::OpenUri(uri) => {
+                if self.active_transport_index().is_some() {
+                    if let Some(index) = self.active_transport_index() {
+                        self.windows[index].pipeline.open(&uri);
+                    }
+                    self.pump();
+                } else {
+                    let _ = self.open_path(Some(&uri));
+                }
+            }
+            MprisCommand::SetSpeed(rate) => {
+                if let Some(index) = self.active_transport_index() {
+                    self.windows[index].pipeline.set_speed(rate);
+                    self.pump();
+                }
+            }
+            MprisCommand::SetVolume(volume) => {
+                if let Some(index) = self.active_transport_index() {
+                    self.windows[index].pipeline.set_volume(volume);
+                    self.pump();
+                }
+            }
+            MprisCommand::Raise | MprisCommand::Quit => {}
+        }
+    }
+
+    pub fn transport_toggle(&mut self) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.toggle();
+            self.pump();
+        }
+    }
+
+    pub fn transport_play(&mut self) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.play();
+            self.pump();
+        }
+    }
+
+    pub fn transport_pause(&mut self) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.pause();
+            self.pump();
+        }
+    }
+
+    pub fn transport_next(&mut self) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.next();
+            self.pump();
+        }
+    }
+
+    pub fn transport_prev(&mut self) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.prev();
+            self.pump();
+        }
+    }
+
+    pub fn active_pipeline_mut(&mut self) -> Option<&mut Pipeline> {
+        let index = self.active_transport_index()?;
+        Some(&mut self.windows[index].pipeline)
+    }
+
+    pub fn active_viewer_id(&self) -> Option<usize> {
+        self.active_viewer_index()
+            .map(|index| self.windows[index].id)
+    }
+
+    pub fn active_viewer_has_ring(&self) -> bool {
+        self.active_viewer_index()
+            .is_some_and(|index| self.windows[index].state.has_ring())
+    }
+
+    pub fn step_active_viewer(&mut self, delta: isize) {
+        if let Some(index) = self.active_viewer_index() {
+            self.windows[index].state.step(delta);
+            self.refresh_active();
+        }
+    }
+
+    /// Route one key press to the active window.
+    pub fn handle_key(&mut self, key: tinshell_ui::Key, modifiers: tinshell_ui::Modifiers) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        match self.windows[index].state.handle_key(key, modifiers) {
+            KeyOutcome::Unhandled => false,
+            KeyOutcome::Consumed => {
+                self.refresh_active();
+                true
+            }
+            KeyOutcome::ToggleTransport => {
+                self.windows[index].pipeline.toggle();
+                self.pump();
+                true
+            }
+        }
+    }
+
+    /// Handle a pointer motion over the active window.
+    pub fn handle_motion(&mut self) {
+        let auto_hide = self.auto_hide_ms();
+        let now = self.now_ms;
+        if let Some(index) = self.active_index() {
+            self.windows[index].state.on_motion(now, auto_hide);
+        }
+    }
+
+    pub fn handle_scroll(&mut self, dy: f64, touchpad_unit: bool) -> bool {
+        let Some(index) = self.active_index() else {
+            return false;
+        };
+        self.windows[index].state.apply_scroll(dy, touchpad_unit)
+    }
+
+    /// Commit the filename editor on the active viewer.
+    pub fn finish_edit(&mut self, commit: bool) -> EditOutcome {
+        let Some(index) = self.active_viewer_index() else {
+            return EditOutcome::Unchanged;
+        };
+        let id = self.windows[index].id;
+        let outcome = self.windows[index].state.end_edit(commit);
+        if let EditOutcome::Load(path) = &outcome {
+            self.load_into(id, path);
+        }
+        outcome
+    }
+
+    pub fn preview_settings(&self) -> PreviewSettings {
+        self.preview.settings()
+    }
+
+    pub fn preview_set_mode(&mut self, mode: PreviewMode) -> PreviewSettings {
+        self.preview.set_mode(mode)
+    }
+
+    pub fn preview_toggle(&mut self) -> PreviewSettings {
+        self.preview.toggle()
+    }
+
+    pub fn preview_set_enabled(&mut self, enabled: bool) -> PreviewSettings {
+        self.preview.set_enabled(enabled)
+    }
+
+    pub fn preview_set_width(&mut self, width: i64) -> PreviewSettings {
+        self.preview.set_width(width)
+    }
+
+    pub fn pipeline_volume(&self) -> f64 {
+        self.active_transport_index()
+            .map_or(100.0, |index| self.windows[index].pipeline.volume())
+    }
+
+    pub fn pipeline_set_volume(&mut self, volume: f64) {
+        if let Some(index) = self.active_transport_index() {
+            self.windows[index].pipeline.set_volume(volume);
+        }
+        self.pump();
+    }
+
+    pub fn schedule_preload(&mut self, id: usize, target: String) {
+        let due = self.now_ms + crate::window::PRELOAD_DELAY_MS as f64;
+        let _ = id;
+        self.preloads.push_back((target, due));
+    }
+
+    /// Return `path`'s decoded still, decoding and caching it on first use.
+    pub fn cached_still(
+        &mut self,
+        path: &str,
+    ) -> Result<Rc<cairo::ImageSurface>, crate::cache::StillCacheError> {
+        if let Some(hit) = self.still_cache.get(path) {
+            return Ok(hit);
+        }
+        let surface = tinshell_ui::load_still(std::path::Path::new(path))
+            .map_err(|error| crate::cache::StillCacheError::Decode(error.to_string()))?;
+        let surface = Rc::new(surface);
+        self.still_cache.insert(path, Rc::clone(&surface));
+        Ok(surface)
+    }
+
+    pub fn clear_still_cache(&mut self) {
+        self.still_cache.clear();
     }
 }
 
@@ -57,5 +830,216 @@ impl ConfigApp for MediaApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::SimulatedBackend;
+    use std::path::{Path, PathBuf};
+    use tinshell_app::AppIdentity;
+    use tinshell_paths::{MapEnv, Paths};
+    use tinshell_ui::{Key, Modifiers};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-media-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn app(dir: &Path) -> MediaApp {
+        let map = MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
+        let paths = Paths::resolve(&map).unwrap();
+        let env = AppEnv {
+            identity: AppIdentity::development("media", "media"),
+            paths,
+        };
+        MediaApp::mount_with_factory(
+            env,
+            &[],
+            Box::new(|| Box::new(SimulatedBackend::new(Some(60_000_000_000)))),
+        )
+        .unwrap()
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        tinshell_ui::HeadlessSurface::render_png(
+            tinshell_ui::RenderTarget::new(4.0, 2.0, 1.0),
+            |canvas| {
+                canvas.fill_rect(
+                    tinshell_draw::Rect::new(0.0, 0.0, 4.0, 2.0),
+                    tinshell_draw::Paint::new(1.0, 0.0, 0.0, 1.0),
+                );
+            },
+        )
+        .unwrap()
+    }
+
+    fn photo(dir: &Path) -> String {
+        let path = dir.join("photo.png");
+        std::fs::write(&path, png_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn audio(dir: &Path, name: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, b"fixture").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn active_transport_falls_back_when_the_active_window_is_a_viewer() {
+        let dir = scratch("active");
+        let track = audio(&dir, "a.mp3");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let transport = state.active_window_id().unwrap();
+        state.new_surface(Some(&image)).unwrap();
+        let viewer = state.active_window_id().unwrap();
+        assert_ne!(transport, viewer);
+        assert_eq!(state.active_viewer_id(), Some(viewer));
+        assert_eq!(state.active_transport_id(), Some(transport));
+        assert_eq!(state.active_status().unwrap().title, "a");
+
+        assert!(state.close_active());
+        assert_eq!(state.active_window_id(), Some(transport));
+        assert_eq!(state.active_viewer_id(), None);
+        assert_eq!(state.active_transport_id(), Some(transport));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_routing_zoom_scroll_motion_and_space_follow_the_window_mode() {
+        let dir = scratch("input");
+        let image = photo(&dir);
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        state.window_state_mut(id).unwrap().configure(4.0, 2.0, 1.0);
+        assert!(state.handle_key(Key::Character('+'), Modifiers::default()));
+        assert_eq!(state.window_state(id).unwrap().zoom_label(), "125%");
+        assert!(state.handle_key(Key::Right, Modifiers::default()));
+        assert!(!state.handle_key(Key::Character(' '), Modifiers::default()));
+        assert!(state.handle_scroll(-0.15, true));
+
+        state.open_path(Some(&track)).unwrap();
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Transport
+        );
+        state.handle_motion();
+        assert!(state.window_state(id).unwrap().controls.visible);
+        assert!(state.handle_key(Key::Character(' '), Modifiers::default()));
+        assert!(
+            state
+                .active_status()
+                .map(|status| status.pause)
+                .unwrap_or(false)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn controls_tick_fades_out_after_the_auto_hide_timeout() {
+        let dir = scratch("fade");
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        state.now_ms = 0.0;
+        state.handle_motion();
+        state.tick(150.0);
+        assert_eq!(state.window_state(id).unwrap().controls.opacity, 1.0);
+        state.tick(3100.0);
+        assert_eq!(
+            state.window_state(id).unwrap().controls.hide_deadline_ms,
+            None
+        );
+        state.tick(3300.0);
+        state.tick(3350.0);
+        assert!(!state.window_state(id).unwrap().controls.visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_still_decodes_once_and_last_close_clears_it() {
+        let dir = scratch("cache");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        let first = state.cached_still(&image).unwrap();
+        let second = state.cached_still(&image).unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(state.still_cache.len(), 1);
+        state.open_path(Some(&image)).unwrap();
+        assert!(state.close_active());
+        assert!(state.still_cache.is_empty());
+        assert!(state.cached_still("/no/such/file.png").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mpris_commands_apply_to_the_active_transport() {
+        let dir = scratch("mpris-cmd");
+        let a = audio(&dir, "a.mp3");
+        let b = audio(&dir, "b.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&a)).unwrap();
+        state.apply_mpris_command(MprisCommand::SetVolume(40.0));
+        assert_eq!(state.active_status().unwrap().volume, 40.0);
+        state.apply_mpris_command(MprisCommand::SetSpeed(1.25));
+        assert_eq!(state.active_status().unwrap().speed, 1.25);
+        state.apply_mpris_command(MprisCommand::Pause);
+        assert!(state.active_status().unwrap().pause);
+        state.apply_mpris_command(MprisCommand::Play);
+        assert!(!state.active_status().unwrap().pause);
+        state.apply_mpris_command(MprisCommand::SeekOffset(5_000_000));
+        assert!((state.active_status().unwrap().time_pos.unwrap() - 5.0).abs() < 1e-9);
+        state.apply_mpris_command(MprisCommand::SetPosition(7_000_000));
+        assert!((state.active_status().unwrap().time_pos.unwrap() - 7.0).abs() < 1e-9);
+        state.apply_mpris_command(MprisCommand::Next);
+        assert_eq!(state.active_status().unwrap().playlist.len(), 1);
+        state.apply_mpris_command(MprisCommand::OpenUri(format!("file://{b}")));
+        assert_eq!(state.active_status().unwrap().title, "b");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filename_edit_commit_loads_through_the_app() {
+        let dir = scratch("edit-app");
+        let image = photo(&dir);
+        let other = dir.join("other.png");
+        std::fs::write(&other, png_bytes()).unwrap();
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state_mut(id).unwrap().begin_edit());
+        let edited = other.to_string_lossy().into_owned();
+        state.window_state_mut(id).unwrap().edit_input(&edited);
+        assert_eq!(state.finish_edit(true), EditOutcome::Load(edited.clone()));
+        assert_eq!(state.window_state(id).unwrap().path, edited);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

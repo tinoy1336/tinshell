@@ -1,27 +1,41 @@
-//! Media app: viewer and transport windows, playback pipeline contracts,
-//! playlists, MPRIS identity, zoom arithmetic and command routes.
+//! Media app: viewer and transport windows, playback pipeline model, animated
+//! images, preview preference, MPRIS identity and command routes.
 
 pub mod active;
 pub mod animated;
 pub mod app;
+pub mod cache;
 pub mod classify;
 pub mod commands;
 pub mod config;
 pub mod mpris;
+pub mod path;
 pub mod pipeline;
+pub mod preview;
+pub mod render;
 pub mod style;
 pub mod types;
 pub mod window;
 pub mod zoom;
 
 pub use active::ActiveMedia;
-pub use app::MediaApp;
+pub use app::{BackendFactory, MediaApp, MediaWindow};
+pub use cache::StillCache;
 pub use classify::{MediaKind, is_still_image, media_kind};
-pub use config::{defaults, open, schema};
-pub use pipeline::{GST_DECODER_RANK, PipelineConfig};
+pub use config::{defaults, open, prune_removed_keys, schema};
+pub use pipeline::{
+    BackendEvent, Frame, GST_DECODER_RANK, MediaEvent, Pipeline, PipelineConfig, PlaybackBackend,
+    SimulatedBackend, StreamTags, UnavailableBackend, file_uri, format_time, to_uri_with_home,
+};
+pub use preview::{PreviewMode, PreviewSettings, PreviewStore};
+pub use render::{MediaHover, MediaRenderInput, draw_media_window, media_hit_map};
 pub use style::MediaStyle;
-pub use types::{MediaStatus, PlaylistEntry};
-pub use window::{MediaWindowMode, MediaWindowSpec, window_title};
+pub use types::{MediaStatus, MediaTransport, PlaylistEntry};
+pub use window::{
+    ControlsState, EditOutcome, KeyOutcome, MediaWindowMode, MediaWindowSpec, MediaWindowState,
+    RingLoad, Target, resolve_target, ring_for, window_title,
+};
 pub use zoom::{
-    ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, Zoom, ZoomLabel, fit_scale, stepped_zoom, zoom_label,
+    ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, Zoom, ZoomAction, ZoomLabel, fit_scale, parse_zoom_action,
+    stepped_zoom, zoom_label, zoomed_extent,
 };
