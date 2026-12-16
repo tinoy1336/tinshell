@@ -707,15 +707,15 @@ mod tests {
 
     #[test]
     fn paths_uris_and_dates_are_stable() {
-        assert_eq!(absolute_path("~/a/../b", "/home/t"), "/home/t/b");
+        assert_eq!(absolute_path("~/a/../b", "/tmp/t"), "/tmp/t/b");
         assert_eq!(
-            absolute_path("file:///home/t/My%20File.txt", "/home/t"),
-            "/home/t/My File.txt"
+            absolute_path("file:///tmp/t/My%20File.txt", "/tmp/t"),
+            "/tmp/t/My File.txt"
         );
-        assert_eq!(path_to_uri("/home/t/a b.txt"), "file:///home/t/a%20b.txt");
+        assert_eq!(path_to_uri("/tmp/t/a b.txt"), "file:///tmp/t/a%20b.txt");
         assert_eq!(dirname("/"), "/");
-        assert_eq!(dirname("/home/t"), "/home");
-        assert_eq!(basename("/home/t/notes.txt"), "notes.txt");
+        assert_eq!(dirname("/tmp/t"), "/tmp");
+        assert_eq!(basename("/tmp/t/notes.txt"), "notes.txt");
         assert_eq!(format_date_in_year(0, 2026), "");
         assert_eq!(format_date_in_year(1_735_689_600_000, 2026), "01 Jan 2025");
         assert_eq!(format_date_in_year(1_735_689_600_000, 2025), "01 Jan");

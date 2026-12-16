@@ -127,12 +127,12 @@ mod tests {
                 current: true,
             })]
         );
-        let nested = path_bar_items("/home/tester/docs");
+        let nested = path_bar_items("/tmp/tester/docs");
         assert_eq!(nested.len(), 7);
         match &nested[2] {
             PathBarItem::Segment(segment) => {
-                assert_eq!(segment.label, "home");
-                assert_eq!(segment.target, "/home");
+                assert_eq!(segment.label, "tmp");
+                assert_eq!(segment.target, "/tmp");
                 assert!(!segment.current);
             }
             other => panic!("expected segment, got {other:?}"),
@@ -140,7 +140,7 @@ mod tests {
         match &nested[6] {
             PathBarItem::Segment(segment) => {
                 assert_eq!(segment.label, "docs");
-                assert_eq!(segment.target, "/home/tester/docs");
+                assert_eq!(segment.target, "/tmp/tester/docs");
                 assert!(segment.current);
             }
             other => panic!("expected segment, got {other:?}"),
@@ -150,15 +150,15 @@ mod tests {
     #[test]
     fn edit_mode_prefills_the_path_and_returns_to_breadcrumbs() {
         let mut bar = PathBarState::new();
-        bar.set_path("/home/tester");
+        bar.set_path("/tmp/tester");
         bar.begin_edit();
         assert!(bar.is_editing());
-        assert_eq!(bar.input().text(), "/home/tester");
-        assert_eq!(bar.input().selection(), Some((0, 12)));
+        assert_eq!(bar.input().text(), "/tmp/tester");
+        assert_eq!(bar.input().selection(), Some((0, 11)));
         bar.input_mut().set_text("/tmp");
         bar.end_edit();
         assert!(!bar.is_editing());
         assert!(bar.input().text().is_empty());
-        assert_eq!(bar.path(), "/home/tester");
+        assert_eq!(bar.path(), "/tmp/tester");
     }
 }

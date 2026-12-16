@@ -1,7 +1,7 @@
 //! Renders the captured notification states as deterministic PNGs.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tinshell_config::ConfigStore;
 use tinshell_notifications::parity::{NotificationScenario, render_scenario};
@@ -10,8 +10,8 @@ use tinshell_notifications::style::NotificationStyle;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = PathBuf::from("/tmp/pix1-scratch/renders");
     let mut only: Option<String> = None;
-    let mut image =
-        PathBuf::from("/home/tinoy/dev/tinshell-rs/harness/fixtures/clipboard/fixture-image.png");
+    let mut image = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../harness/fixtures/clipboard/fixture-image.png");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
