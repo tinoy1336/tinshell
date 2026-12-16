@@ -72,6 +72,10 @@ pub struct ChooserWindow {
     pub preview_session: PreviewSession,
     pub preview_settings: PreviewSettings,
     pub path: String,
+    /// Path shown in the breadcrumb bar when a renderer stages fixtures elsewhere.
+    pub display_path: Option<String>,
+    /// Free-space byte count shown in the status line for a staged fixture root.
+    pub fixture_free_bytes: Option<u64>,
     pub entries: Vec<DirEntry>,
     pub error: Option<String>,
     pub loading: bool,
@@ -169,6 +173,8 @@ impl ChooserWindow {
             preview_session,
             preview_settings,
             path: String::new(),
+            display_path: None,
+            fixture_free_bytes: None,
             entries: Vec::new(),
             error: None,
             loading: true,
@@ -763,7 +769,12 @@ impl ChooserWindow {
         }
         let count = self.visible_entries().len();
         parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
-        if let Some((free, _)) = free_space(&self.path).filter(|(_, total)| *total > 0) {
+        let free = self.fixture_free_bytes.or_else(|| {
+            free_space(&self.path)
+                .filter(|(_, total)| *total > 0)
+                .map(|(free, _)| free)
+        });
+        if let Some(free) = free {
             parts.push(format!("{} free", crate::fs::format_bytes(free)));
         }
         parts.join("  \u{00b7}  ")

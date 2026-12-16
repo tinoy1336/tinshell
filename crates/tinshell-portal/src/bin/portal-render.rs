@@ -163,7 +163,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     ];
     for (name, mode, options) in scenarios {
-        let window = ChooserWindow::new(mode, options, PortalSettings::defaults(), &paths);
+        let mut window = ChooserWindow::new(mode, options, PortalSettings::defaults(), &paths);
+        let actual_root = root.to_string_lossy();
+        if let Some(suffix) = window.path.strip_prefix(actual_root.as_ref()) {
+            window.display_path = Some(format!("/tmp/tinshell-harness-portal{suffix}"));
+            window.fixture_free_bytes = Some(64 * 1024 * 1024);
+        }
         let png = HeadlessSurface::render_png(RenderTarget::new(630.0, 420.0, 2.0), |canvas| {
             draw_chooser(canvas, &window, &ChooserHover::default());
         })?;

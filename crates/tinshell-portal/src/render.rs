@@ -181,11 +181,11 @@ impl ChooserLayout {
         let surface = Rect::new(0.0, 0.0, width, height);
         let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
         let header_content = Rect::new(8.0, 6.0, width - 16.0, 34.0);
-        let back_button = Rect::new(8.0, 6.0, 32.0, 34.0);
-        let forward_button = Rect::new(42.0, 6.0, 32.0, 34.0);
-        let up_button = Rect::new(76.0, 6.0, 32.0, 34.0);
-        let hidden_button = Rect::new(width - 74.0, 6.0, 32.0, 34.0);
-        let reload_button = Rect::new(width - 40.0, 6.0, 32.0, 34.0);
+        let back_button = Rect::new(7.0, 6.0, 32.0, 34.0);
+        let forward_button = Rect::new(41.0, 6.0, 32.0, 34.0);
+        let up_button = Rect::new(75.0, 6.0, 32.0, 34.0);
+        let hidden_button = Rect::new(width - 75.0, 6.0, 32.0, 34.0);
+        let reload_button = Rect::new(width - 41.0, 6.0, 32.0, 34.0);
         let path_area = Rect::new(110.0, 6.0, (width - 126.0).max(0.0), 34.0);
         let has_filter = window.active_filter_name().is_some();
         let inner_action_height = if has_filter { 39.0 } else { 37.0 };
@@ -302,9 +302,9 @@ fn compute_columns(listing: Rect) -> ColumnLayout {
         (size_column.x - listing.x).max(0.0),
         listing.height - 28.0,
     );
-    let name_header = Rect::new(listing.x + 6.0, listing.y + 2.0, 51.0, 24.0);
-    let size_header = Rect::new(size_column.x + 6.0, listing.y + 2.0, 51.0, 24.0);
-    let modified_header = Rect::new(modified_column.x + 6.0, listing.y + 2.0, 101.0, 24.0);
+    let name_header = Rect::new(listing.x + 6.0, listing.y + 1.8, 140.0, 24.0);
+    let size_header = Rect::new(size_column.x + 6.0, listing.y + 1.8, 120.0, 24.0);
+    let modified_header = Rect::new(modified_column.x + 6.0, listing.y + 1.8, 180.0, 24.0);
     ColumnLayout {
         header,
         name_header,
@@ -499,15 +499,22 @@ fn draw_glyph_button(
         canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
     }
     let colour = if disabled { palette.dim } else { palette.ink };
-    draw_centered_glyph(
-        canvas,
-        rect.x + rect.width / 2.0,
-        rect.y + 3.0,
-        rect.height - 6.0,
-        glyph,
-        GLYPH_FONT_SIZE,
-        colour,
-    );
+    let draw = |painter: &Canvas| {
+        draw_centered_glyph(
+            painter,
+            rect.x + rect.width / 2.0 + 0.2,
+            rect.y + 3.0,
+            rect.height - 6.0,
+            glyph,
+            GLYPH_FONT_SIZE,
+            colour,
+        );
+    };
+    if disabled {
+        canvas.paint_group(0.5, draw);
+    } else {
+        draw(canvas);
+    }
     let _ = style;
 }
 
@@ -551,7 +558,9 @@ fn draw_path_bar(
     );
     x = home.right();
     let parts: Vec<&str> = window
-        .path
+        .display_path
+        .as_deref()
+        .unwrap_or(&window.path)
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
@@ -615,7 +624,7 @@ fn draw_places(
         }
         draw_centered_glyph(
             canvas,
-            19.0,
+            20.0,
             53.0 + index as f64 * 48.0,
             31.0,
             &place.glyph,
@@ -726,8 +735,8 @@ fn draw_listing(
         let glyph_layout = canvas.pango_layout_logical(glyph_for(entry), &icon_style);
         let glyph_metrics = canvas.layout_metrics(&glyph_layout);
         canvas.draw_layout(
-            icon_rect.x + (icon_rect.width - glyph_metrics.logical_width) / 2.0,
-            icon_rect.y + (icon_rect.height - glyph_metrics.logical_height) / 2.0,
+            icon_rect.x + (icon_rect.width - glyph_metrics.logical_width) / 2.0 - 0.5,
+            icon_rect.y + (icon_rect.height - glyph_metrics.logical_height) / 2.0 - 0.5,
             &glyph_layout,
         );
         let name_rect = Rect::new(
@@ -875,7 +884,7 @@ fn draw_action_bar(
     };
     draw_centered_glyph(
         canvas,
-        layout.preview_toggle.x + 16.0,
+        layout.preview_toggle.x + 15.0,
         action_y + 3.0,
         button_h - 6.0,
         preview_glyph,
@@ -1228,8 +1237,8 @@ mod tests {
         assert!(layout.hidden_button.x < layout.reload_button.x);
         assert!(layout.cancel_button.right() < layout.accept_button.x);
         assert!(layout.preview.is_none());
-        assert_eq!(layout.columns.size_header.width, 51.0);
-        assert_eq!(layout.columns.modified_header.width, 101.0);
+        assert_eq!(layout.columns.size_header.width, 120.0);
+        assert_eq!(layout.columns.modified_header.width, 180.0);
         let row = layout.row_rect(0, 0.0);
         assert_eq!(row.y, layout.listing.y + 28.0);
         let _ = std::fs::remove_dir_all(dir);
