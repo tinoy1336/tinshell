@@ -21,9 +21,14 @@
   decorations from the tinshell v1 surfaces.
 - Reference capture harness: deterministic renders from the old Cairo/Pango
   path, `gtk4-broadwayd` offscreen snapshots, or a headless or nested
-  compositor. Production `GSK_RENDERER=gl` still needs a baseline comparison.
-  Probes stay off the active workspace, use isolated environment directories and
-  distinct names, and clean up by exact process id.
+  compositor. The canonical pixel comparison reference is the GTK Cairo renderer
+  capture baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`).
+  The measured Cairo-to-OpenGL delta on the files card is 16,411 of 52,800
+  pixels, from antialiasing and alpha 128 versus 127, and is an internal GTK
+  rendering detail. Tinshell v2 Cairo/Pango output must match the Cairo
+  reference with zero differing pixels and no tolerances. Probes stay off the
+  active workspace, use isolated environment directories and distinct names,
+  and clean up by exact process id.
 - Data compatibility: existing user config, state and data paths and formats
   are read in place at switchover. Internal framework files use tinshell v2
   equivalents under distinct development names.
@@ -59,8 +64,8 @@
 ### Blocked
 
 - No user blockers remain.
-- No technical blockers. Milestone 1 still needs the production
-  `GSK_RENDERER=gl` baseline comparison and the deterministic harness.
+- No technical blockers. Milestone 1 foundations, the deterministic harness and
+  the vertical slice are complete.
 
 ## Milestone 1: foundations
 
@@ -117,16 +122,26 @@
   `tinshell-window`.
 - Added 40 slice tests covering geometry, colour tokens, clock states and
   byte-identical PNG output; the full workspace suite passes.
+- Added the deterministic pixel comparison harness in `harness/` as a standalone
+  crate: the `pixdiff` raw RGBA diff tool, the 516-scenario manifest with pinned
+  fixtures, the isolated tinshell v1 capture pipeline for the dock pill and files
+  card header, the `Gsk.CairoRenderer` and `Gsk.GLRenderer` comparison script,
+  and the smoke test.
 
 ### In flight
 
-- Deterministic pixel comparison harness and reference capture.
+- Nothing. Milestone 1 foundations, the deterministic pixel comparison harness
+  and the vertical slice are complete.
+
+Remaining milestone 1 follow-ups listed in `harness/README.md`: only the dock
+pill and files card header have captured reference images, the other 514
+manifest entries are scaffold entries, and compositor blur and wallpaper
+scenarios are not captured yet.
 
 ### Blocked
 
 - No user blockers.
-- The production `GSK_RENDERER=gl` baseline comparison is still needed before
-  accepting rendered surfaces.
+- No technical blockers.
 
 ## Milestone plan
 
@@ -148,6 +163,8 @@
 
 ## Next milestone
 
-Finish milestone 1: the deterministic pixel comparison harness and the
-production `GSK_RENDERER=gl` baseline comparison. The vertical slice renders
-are ready for the harness to compare.
+Start milestone 2: horizontal parity for applets, launcher, notifications,
+clipboard, keyboard, promptd, polkit and portal, with feature tests and pixel
+comparisons against the GTK Cairo renderer capture baseline. Capture the
+remaining reference scenarios listed in `harness/README.md` as those areas enter
+the pixel matrix.

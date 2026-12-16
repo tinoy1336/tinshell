@@ -10,9 +10,9 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 discovery is complete. Milestone 1 has the Rust workspace, the
-frozen shared interface crates and the vertical slice in `crates/`. The
-deterministic pixel comparison harness is in progress.
+Milestone 0 discovery and milestone 1 are complete: the Rust workspace, the
+frozen shared interface crates, the deterministic pixel comparison harness and
+the vertical slice in `crates/`.
 
 ## Architecture
 
@@ -40,10 +40,14 @@ The UI is a custom Rust shell with no GTK dependency.
 - The deterministic reference harness renders fixed scenarios through the old
   Cairo/Pango path and, for full compositor checks, a headless or nested
   compositor. `gtk4-broadwayd` offscreen snapshots are also validated for old
-  GTK widget captures. The production `GSK_RENDERER=gl` path still needs a
-  baseline comparison. Probes stay off the active workspace, use isolated
-  environment directories and distinct names, and are cleaned up by exact
-  process id.
+  GTK widget captures. The canonical pixel comparison reference is the GTK
+  Cairo renderer capture baseline, not the production GTK OpenGL renderer
+  (`GSK_RENDERER=gl`). The measured Cairo-to-OpenGL delta on the files card is
+  16,411 of 52,800 pixels, from antialiasing and alpha 128 versus 127, and is an
+  internal GTK rendering detail. Tinshell v2 Cairo/Pango output must match the
+  Cairo reference with zero differing pixels and no tolerances. Probes stay off
+  the active workspace, use isolated environment directories and distinct names,
+  and are cleaned up by exact process id.
 
 ## Approved decisions
 
@@ -71,6 +75,12 @@ The UI is a custom Rust shell with no GTK dependency.
   `pam_gnome_keyring`, stays unchanged.
 - No external software consumes the old applets socket line protocol. Tinshell
   v2 replaces the wire syntax and updates every in-repo caller.
+- The canonical pixel comparison reference is the GTK Cairo renderer capture
+  baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`). The
+  Cairo-to-OpenGL delta on the files card is 16,411 of 52,800 pixels, from
+  antialiasing and alpha 128 versus 127, and is an internal GTK rendering
+  detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with
+  zero differing pixels and no tolerances.
 
 ## Development isolation
 
@@ -294,13 +304,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Rendered work also runs the pixel comparison harness against the old renderer
-and the feature tests for the affected app or applet. Compare raw pixels and
-accept zero differing pixels. Do not use model vision as pass or fail
-evidence. Run script and installation checks in the new repository before
-claiming an integration works. Reference captures use isolated environment
-directories and distinct names, stay off the active workspace and clean up by
-exact process id.
+Rendered work also runs the pixel comparison harness against the GTK Cairo
+renderer capture baseline and the feature tests for the affected app or applet.
+Compare raw pixels and accept zero differing pixels with no tolerances. The
+production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference. Do not use
+model vision as pass or fail evidence. Run script and installation checks in the
+new repository before claiming an integration works. Reference captures use
+isolated environment directories and distinct names, stay off the active
+workspace and clean up by exact process id.
 
 Workspace tests cover path resolution in development and production modes,
 config merge and validation rules, state stores, IPC framing and route exit

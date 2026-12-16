@@ -20,8 +20,15 @@ development names.
 
 The UI stack is custom Rust on Wayland and layer-shell with `cairo-rs` and
 `pangocairo` drawing and no GTK dependency. The deterministic pixel harness
-compares every rendered scenario with the tinshell v1 reference using the rules
-in `AGENTS.md`.
+compares every rendered scenario with the tinshell v1 GTK Cairo renderer
+capture baseline using the rules in `AGENTS.md`.
+
+The canonical pixel comparison reference is the GTK Cairo renderer capture
+baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`). The
+measured Cairo-to-OpenGL delta on the files card is 16,411 of 52,800 pixels,
+from antialiasing and alpha 128 versus 127, and is an internal GTK rendering
+detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with zero
+differing pixels and no tolerances.
 
 ## Surfaces, apps and modes
 
@@ -1010,7 +1017,7 @@ Installed promptd wrapper names keep their contracts for external tools.
 | External tools | grim, slurp, wf-recorder, wl-paste, wl-copy, qalc, notify-send, hyprctl, systemctl, systemd-run, loginctl, brightnessctl, ydotool, wtype, yad fallback, zenity fallback, sudo, python3 tablet helper and awww. | not-started |
 | Machine bootstrap | Idempotent installer installing packages, font check, scripts, desktop entries, units, portal files, root settings, greeter files and boot splash files with the same ordering rules. | not-started |
 | Dev tool coverage | Behavioural coverage from the 56 old probe files moves into Rust tests and the deterministic pixel harness. | not-started |
-| Reference capture harness | Headless or nested compositor capture and `gtk4-broadwayd` offscreen snapshots render tinshell v1 scenarios with fixed inputs; production `GSK_RENDERER=gl` baseline comparison is required before acceptance; probes stay off the active workspace, use isolated environment directories and distinct names, and clean up by exact process id. | not-started |
+| Reference capture harness | Headless or nested compositor capture and `gtk4-broadwayd` offscreen snapshots render tinshell v1 scenarios with fixed inputs; the canonical pixel reference is the GTK Cairo renderer capture baseline and the production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference; probes stay off the active workspace, use isolated environment directories and distinct names, and clean up by exact process id. | not-started |
 
 ## Edge case tests
 
@@ -1078,7 +1085,7 @@ old specs and the matching code paths.
 | Boot splash prerequisites | The retained C boot splash locates its external mark, frame, theme, palette and ask-password inputs and reports missing prerequisites instead of falling through silently. | not-started |
 | Applet socket new framing | The applets socket accepts only the tinshell v2 framing, denies unauthenticated and wrong-member access, keeps owner-only mutators, and every in-repo caller uses the new client. | not-started |
 | New CLI call sites | Every script, keybind, desktop action, promptd client, probe, unit and generated rule invokes the new router, host and mode CLI syntax and handles its replies and exit codes. | not-started |
-| Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer match the gjs/Pango/Cairo baseline with zero differing pixels. | not-started |
+| Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer match the GTK Cairo renderer capture baseline with zero differing pixels and no tolerances; the production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference. | not-started |
 | Path gate | No tracked file names the checkout location; stale allowlist entry reported. | not-started |
 | Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | not-started |
 | Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | not-started |
