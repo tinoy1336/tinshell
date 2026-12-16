@@ -1,6 +1,7 @@
 //! Launcher query sources. Each source lives in its own file.
 
 pub mod applications;
+pub mod bang_preview;
 pub mod bangs;
 pub mod calc;
 pub mod emoji;
@@ -9,6 +10,7 @@ pub mod path;
 pub mod time;
 pub mod units;
 pub mod url;
+pub mod xdg_row;
 
 use crate::types::LauncherSource;
 

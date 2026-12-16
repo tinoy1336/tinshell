@@ -1,7 +1,199 @@
-//! path launcher source.
+//! Path source: an existing path opens with xdg-open; a missing path offers
+//! create rows when its parent exists.
 
-use crate::types::{LauncherRow, LauncherSource};
+use std::path::Path;
 
+use crate::combiner::SourceContext;
+use crate::path_util::{expand_path, is_glob_query, is_path_shaped};
+use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
+
+use super::applications::{AppIndex, file_rows};
+use super::xdg_row::xdg_open_row;
+
+/// File kind used by the path source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Directory,
+    File,
+    Other,
+}
+
+/// File type at a path. `follow` resolves symlinks.
+pub fn file_type_at(path: &str, follow: bool) -> Option<FileKind> {
+    let metadata = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    }
+    .ok()?;
+    if metadata.file_type().is_symlink() {
+        return Some(FileKind::Other);
+    }
+    if metadata.is_dir() {
+        Some(FileKind::Directory)
+    } else if metadata.is_file() {
+        Some(FileKind::File)
+    } else {
+        Some(FileKind::Other)
+    }
+}
+
+/// Content type by common extension, for handler lookup and file rows.
+pub fn content_type_for(path: &str) -> Option<String> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_lowercase);
+    let mime = match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("md") => "text/markdown",
+        Some("txt") => "text/plain",
+        Some("html") | Some("htm") => "text/html",
+        Some("json") => "application/json",
+        Some("mp3") => "audio/mpeg",
+        Some("mp4") => "video/mp4",
+        Some("mkv") => "video/x-matroska",
+        Some("zip") => "application/zip",
+        Some(_) => "application/octet-stream",
+        None => return None,
+    };
+    Some(mime.to_string())
+}
+
+/// Handler name for a content type, or null when nothing handles it.
+fn handler_name(index: &AppIndex, content_type: &str) -> Option<String> {
+    index.handler_for_mime(content_type).map(|entry| {
+        if entry.name.is_empty() {
+            entry.display.clone()
+        } else {
+            entry.name.clone()
+        }
+    })
+}
+
+fn description(index: &AppIndex, is_directory: bool, content_type: Option<&str>) -> String {
+    let fallback = if is_directory {
+        "open with the file manager"
+    } else {
+        "open with the default application"
+    };
+    let Some(content_type) = content_type else {
+        return fallback.to_string();
+    };
+    match handler_name(index, content_type) {
+        Some(name) => format!("open with {name}"),
+        None => {
+            if is_directory {
+                "no application handles directories".to_string()
+            } else {
+                format!("no application handles {content_type}")
+            }
+        }
+    }
+}
+
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(index) if index > 0 => path[..index].to_string(),
+        _ => "/".to_string(),
+    }
+}
+
+fn basename(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+fn create_row(path: &str, kind: &str) -> LauncherRow {
+    let is_directory = kind == "directory";
+    let title = if is_directory {
+        format!("Create directory — {path}")
+    } else {
+        format!("Create file — {path}")
+    };
+    let description = if is_directory {
+        "make the directory, then open it"
+    } else {
+        "make an empty file, then open it"
+    };
+    LauncherRow::new(format!("create:{kind}:{path}"), title, RowCategory::Path)
+        .description(description)
+        .icon(if is_directory {
+            "folder-new"
+        } else {
+            "document-new"
+        })
+        .action(RowAction::CreateOpen {
+            path: path.to_string(),
+            directory: is_directory,
+        })
+}
+
+fn create_rows(input: &str, path: &str) -> Vec<LauncherRow> {
+    if is_glob_query(input) {
+        return Vec::new();
+    }
+    let parent = parent_of(path);
+    if file_type_at(&parent, false) != Some(FileKind::Directory) {
+        return Vec::new();
+    }
+    let base = basename(path);
+    if base.is_empty() || base == "." || base == ".." {
+        return Vec::new();
+    }
+    let directory = create_row(path, "directory");
+    let file = create_row(path, "file");
+    let has_extension = base
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| !ext.is_empty() && !ext.contains('/'));
+    let reads_as_directory = input.trim().ends_with('/') || !has_extension;
+    if reads_as_directory {
+        vec![directory, file]
+    } else {
+        vec![file, directory]
+    }
+}
+
+/// Rows for a path-shaped query.
+pub fn path_rows(input: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
+    let q = input.trim();
+    if !is_path_shaped(q) {
+        return Vec::new();
+    }
+    let path = expand_path(q, &ctx.home, &ctx.cwd);
+    let Some(kind) = file_type_at(&path, false) else {
+        return create_rows(q, &path);
+    };
+    if kind == FileKind::Directory {
+        let description = description(ctx.apps, true, Some("inode/directory"));
+        return vec![xdg_open_row(
+            &path,
+            None,
+            description,
+            "folder",
+            RowCategory::Path,
+            false,
+        )];
+    }
+    let content_type = content_type_for(&path);
+    let description = description(ctx.apps, false, content_type.as_deref());
+    let mut rows = vec![xdg_open_row(
+        &path,
+        None,
+        description,
+        "file",
+        RowCategory::Path,
+        false,
+    )];
+    rows.extend(file_rows(ctx.apps, &path, content_type.as_deref()));
+    rows
+}
+
+/// Path source adapter.
 pub struct PathSource;
 
 impl LauncherSource for PathSource {
@@ -9,7 +201,29 @@ impl LauncherSource for PathSource {
         "path"
     }
 
-    fn query(&self, _query: &str) -> Vec<LauncherRow> {
-        Vec::new()
+    fn query(&self, query: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
+        path_rows(query, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types_cover_common_extensions() {
+        assert_eq!(content_type_for("/tmp/a.png").as_deref(), Some("image/png"));
+        assert_eq!(
+            content_type_for("/tmp/a.txt").as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(content_type_for("/tmp/a").as_deref(), None);
+    }
+
+    #[test]
+    fn parent_and_basename_handle_root() {
+        assert_eq!(parent_of("/x"), "/");
+        assert_eq!(parent_of("/a/b"), "/a");
+        assert_eq!(basename("/a/b"), "b");
     }
 }

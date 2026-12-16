@@ -1,7 +1,426 @@
-//! applications launcher source.
+//! Desktop entry index and application search.
 
-use crate::types::{LauncherRow, LauncherSource};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use crate::exec_fields::{ExecFields, expand_exec};
+use crate::text::{fuzzy_score, rank};
+use crate::text_tools::percent_encode;
+use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
+
+const APP_LIMIT: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEntry {
+    pub desktop_id: String,
+    pub desktop_path: PathBuf,
+    pub name: String,
+    pub display: String,
+    pub description: String,
+    pub keywords: String,
+    pub generic: String,
+    pub mime_type: String,
+    pub icon_name: Option<String>,
+    pub exec: String,
+    pub terminal: bool,
+}
+
+/// Indexed visible desktop entries.
+#[derive(Debug, Clone, Default)]
+pub struct AppIndex {
+    pub entries: Vec<AppEntry>,
+}
+
+fn parse_bool(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("true")
+}
+
+fn desktop_dirs(paths: &tinshell_paths::Paths) -> Vec<PathBuf> {
+    let mut dirs = vec![paths.data_home.join("applications")];
+    if let Ok(extra) = std::env::var("XDG_DATA_DIRS")
+        && !extra.is_empty()
+    {
+        for part in extra.split(':') {
+            if !part.is_empty() {
+                dirs.push(PathBuf::from(part).join("applications"));
+            }
+        }
+    } else {
+        dirs.push(PathBuf::from("/usr/local/share/applications"));
+        dirs.push(PathBuf::from("/usr/share/applications"));
+    }
+    dirs
+}
+
+fn parse_desktop_file(path: &Path, desktop_id: &str, desktops: &[String]) -> Option<AppEntry> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let mut values: HashMap<String, String> = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.contains('[') {
+            continue;
+        }
+        values.insert(key.to_string(), value.trim().to_string());
+    }
+    if values.get("Type").is_some_and(|kind| kind != "Application") {
+        return None;
+    }
+    if values
+        .get("NoDisplay")
+        .is_some_and(|value| parse_bool(value))
+        || values.get("Hidden").is_some_and(|value| parse_bool(value))
+    {
+        return None;
+    }
+    if let Some(only) = values.get("OnlyShowIn") {
+        let listed: Vec<&str> = only.split(';').filter(|item| !item.is_empty()).collect();
+        if !listed.is_empty() && !listed.iter().any(|item| desktops.iter().any(|d| d == item)) {
+            return None;
+        }
+    }
+    if let Some(not) = values.get("NotShowIn") {
+        let listed: Vec<&str> = not.split(';').filter(|item| !item.is_empty()).collect();
+        if listed.iter().any(|item| desktops.iter().any(|d| d == item)) {
+            return None;
+        }
+    }
+    let name = values.get("Name").cloned().unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let display = values.get("Name").cloned().unwrap_or_else(|| name.clone());
+    let icon_name = values
+        .get("Icon")
+        .cloned()
+        .filter(|icon| !icon.is_empty() && !icon.starts_with('/'));
+    Some(AppEntry {
+        desktop_id: desktop_id.to_string(),
+        desktop_path: path.to_path_buf(),
+        name,
+        display,
+        description: values.get("Comment").cloned().unwrap_or_default(),
+        keywords: values.get("Keywords").cloned().unwrap_or_default(),
+        generic: values.get("GenericName").cloned().unwrap_or_default(),
+        mime_type: values.get("MimeType").cloned().unwrap_or_default(),
+        icon_name,
+        exec: values.get("Exec").cloned().unwrap_or_default(),
+        terminal: values
+            .get("Terminal")
+            .is_some_and(|value| parse_bool(value)),
+    })
+}
+
+fn walk_desktop_dir(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    items.sort();
+    for path in items {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            walk_desktop_dir(&path, &format!("{prefix}{name}-"), out);
+        } else if name.ends_with(".desktop") {
+            let id = format!("{prefix}{name}");
+            out.push((path, id));
+        }
+    }
+}
+
+impl AppIndex {
+    /// Index desktop entries from the resolved data directories.
+    pub fn load(paths: &tinshell_paths::Paths) -> Self {
+        let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_else(|_| "Hyprland".to_string())
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut files = Vec::new();
+        for dir in desktop_dirs(paths) {
+            walk_desktop_dir(&dir, "", &mut files);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let entries = files
+            .into_iter()
+            .filter(|(_, id)| seen.insert(id.clone()))
+            .filter_map(|(path, id)| parse_desktop_file(&path, &id, &desktops))
+            .collect();
+        Self { entries }
+    }
+
+    /// Index `.desktop` files under one directory, for isolated fixtures.
+    pub fn from_dir(dir: &Path) -> Self {
+        let desktops = vec!["Hyprland".to_string(), "GNOME".to_string()];
+        let mut files = Vec::new();
+        walk_desktop_dir(dir, "", &mut files);
+        let entries = files
+            .into_iter()
+            .filter_map(|(path, id)| parse_desktop_file(&path, &id, &desktops))
+            .collect();
+        Self { entries }
+    }
+
+    pub fn find(&self, desktop_id: &str) -> Option<&AppEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.desktop_id == desktop_id)
+    }
+
+    pub fn handler_for_mime(&self, mime: &str) -> Option<&AppEntry> {
+        self.entries.iter().find(|entry| {
+            entry
+                .mime_type
+                .split(';')
+                .any(|candidate| candidate.trim() == mime)
+        })
+    }
+
+    pub fn handler_for_scheme(&self, scheme: &str) -> Option<&AppEntry> {
+        let needle = format!("x-scheme-handler/{scheme}");
+        self.handler_for_mime(&needle)
+    }
+}
+
+/// Shell parse one Exec command line into argv.
+pub fn exec_argv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for (index, ch) in path.chars().enumerate() {
+        if ch == '/' {
+            out.push('/');
+        } else {
+            let _ = index;
+            let mut buffer = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buffer);
+            out.push_str(&percent_encode(encoded));
+        }
+    }
+    out
+}
+
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Command line for an entry, or null when it declares no Exec.
+pub fn command_for(entry: &AppEntry, file: Option<&str>) -> Option<String> {
+    if entry.exec.trim().is_empty() {
+        return None;
+    }
+    let argv = exec_argv(&entry.exec);
+    let uri = file.map(file_uri);
+    let fields = ExecFields {
+        files: file.map(|path| vec![path.to_string()]).unwrap_or_default(),
+        urls: uri.into_iter().collect(),
+        name: Some(entry.name.clone()),
+        icon_name: entry.icon_name.clone(),
+        desktop_path: Some(entry.desktop_path.to_string_lossy().into_owned()),
+    };
+    let expanded = expand_exec(&argv, &fields);
+    if expanded.is_empty() {
+        return None;
+    }
+    Some(
+        expanded
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+pub fn supports_files(entry: &AppEntry) -> bool {
+    entry
+        .exec
+        .split_whitespace()
+        .any(|token| token == "%f" || token == "%F" || token.contains("%f") || token.contains("%F"))
+}
+
+/// Rows for applications that accept a file, relevance sorted.
+pub fn file_rows(index: &AppIndex, path: &str, content_type: Option<&str>) -> Vec<LauncherRow> {
+    let relevance = |entry: &AppEntry| -> u8 {
+        if let Some(content_type) = content_type
+            && entry
+                .mime_type
+                .split(';')
+                .any(|mime| mime.trim() == content_type)
+        {
+            return 0;
+        }
+        if entry.mime_type.is_empty() { 1 } else { 2 }
+    };
+    let mut entries: Vec<&AppEntry> = index
+        .entries
+        .iter()
+        .filter(|entry| supports_files(entry))
+        .collect();
+    entries.sort_by_key(|entry| relevance(entry));
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let command = command_for(entry, Some(path))?;
+            let basename = Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string());
+            let icon = entry
+                .icon_name
+                .clone()
+                .unwrap_or_else(|| "application-x-executable".to_string());
+            let mut row = LauncherRow::new(
+                format!("file:{}:{}", entry.desktop_id, path),
+                format!("Open with {}", entry.display),
+                RowCategory::App,
+            )
+            .description(basename)
+            .icon(icon)
+            .action(RowAction::Launch {
+                command: command.clone(),
+                desktop_id: entry.desktop_id.clone(),
+                float: false,
+                prime: false,
+            });
+            row.run_prime = Some(Box::new(RowAction::Launch {
+                command,
+                desktop_id: entry.desktop_id.clone(),
+                float: false,
+                prime: true,
+            }));
+            let stack_command = command_for(entry, Some(path))?;
+            row.run_stack = Some(Box::new(RowAction::Launch {
+                command: stack_command,
+                desktop_id: entry.desktop_id.clone(),
+                float: true,
+                prime: false,
+            }));
+            Some(row)
+        })
+        .collect()
+}
+
+fn score_entry(entry: &AppEntry, query: &str) -> f64 {
+    let name = fuzzy_score(query, &entry.name);
+    let display = fuzzy_score(query, &entry.display);
+    let keywords = fuzzy_score(query, &entry.keywords);
+    let generic = fuzzy_score(query, &entry.generic);
+    let description = fuzzy_score(query, &entry.description);
+    name.max(display) * 10.0 + keywords + generic + description
+}
+
+impl AppIndex {
+    /// Search visible entries, best-first, limited to 60 rows.
+    pub fn search(&self, input: &str) -> Vec<LauncherRow> {
+        let q = input.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let ranked = rank(&self.entries, |entry| score_entry(entry, q));
+        ranked
+            .into_iter()
+            .take(APP_LIMIT)
+            .filter_map(|(index, _)| self.entry_row(&self.entries[index]))
+            .collect()
+    }
+
+    fn entry_row(&self, entry: &AppEntry) -> Option<LauncherRow> {
+        let command = command_for(entry, None)?;
+        let icon = entry
+            .icon_name
+            .clone()
+            .unwrap_or_else(|| "application-x-executable".to_string());
+        let title = if entry.display.is_empty() {
+            entry.name.clone()
+        } else {
+            entry.display.clone()
+        };
+        let mut row =
+            LauncherRow::new(format!("app:{}", entry.desktop_id), title, RowCategory::App)
+                .with_description(
+                    (!entry.description.is_empty()).then(|| entry.description.clone()),
+                )
+                .icon(icon)
+                .action(RowAction::Launch {
+                    command: command.clone(),
+                    desktop_id: entry.desktop_id.clone(),
+                    float: false,
+                    prime: false,
+                });
+        row.run_prime = Some(Box::new(RowAction::Launch {
+            command: command.clone(),
+            desktop_id: entry.desktop_id.clone(),
+            float: false,
+            prime: true,
+        }));
+        row.run_stack = Some(Box::new(RowAction::Launch {
+            command,
+            desktop_id: entry.desktop_id.clone(),
+            float: true,
+            prime: false,
+        }));
+        Some(row)
+    }
+}
+
+/// Applications source adapter.
 pub struct ApplicationsSource;
 
 impl LauncherSource for ApplicationsSource {
@@ -9,7 +428,106 @@ impl LauncherSource for ApplicationsSource {
         "applications"
     }
 
-    fn query(&self, _query: &str) -> Vec<LauncherRow> {
-        Vec::new()
+    fn query(&self, query: &str, ctx: &crate::combiner::SourceContext<'_>) -> Vec<LauncherRow> {
+        if !crate::config::bool_value(ctx.config, "sources.applications", true) {
+            return Vec::new();
+        }
+        ctx.apps.search(query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn fixture_dir() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-launcher-apps-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("applications")).unwrap();
+        fs::write(
+            dir.join("applications/firefox.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Firefox\nGenericName=Web Browser\nComment=Browse the web\nKeywords=internet;web;\nIcon=firefox\nMimeType=text/html;x-scheme-handler/https;\nExec=firefox %f %u\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("applications/editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Text Editor\nComment=Edit text files\nExec=/usr/bin/editor --new-window %F\nMimeType=text/plain;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("applications/hidden.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Hidden App\nNoDisplay=true\nExec=hidden\n",
+        )
+        .unwrap();
+        dir.join("applications")
+    }
+
+    #[test]
+    fn index_filters_hidden_and_indexes_fields() {
+        let dir = fixture_dir();
+        let index = AppIndex::from_dir(&dir);
+        assert_eq!(index.entries.len(), 2);
+        let firefox = index.find("firefox.desktop").unwrap();
+        assert_eq!(firefox.display, "Firefox");
+        assert_eq!(firefox.description, "Browse the web");
+        assert_eq!(firefox.icon_name.as_deref(), Some("firefox"));
+        assert!(supports_files(firefox));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn search_ranks_name_over_description_and_caps() {
+        let dir = fixture_dir();
+        let index = AppIndex::from_dir(&dir);
+        let rows = index.search("fire");
+        assert_eq!(rows[0].title, "Firefox");
+        assert_eq!(rows[0].category, RowCategory::App);
+        assert!(matches!(rows[0].action, RowAction::Launch { .. }));
+        assert!(rows[0].run_prime.is_some());
+        assert!(rows[0].run_stack.is_some());
+        assert!(index.search("   ").is_empty());
+        assert!(index.search("nope").is_empty());
+        let editor = index.search("edit");
+        assert!(!editor.is_empty());
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn exec_fields_expand_in_launch_command() {
+        let dir = fixture_dir();
+        let index = AppIndex::from_dir(&dir);
+        let editor = index.find("editor.desktop").unwrap();
+        let command = command_for(editor, Some("/tmp/a b.txt")).unwrap();
+        assert!(command.contains("'/usr/bin/editor'"));
+        assert!(command.contains("'--new-window'"));
+        assert!(command.contains("'/tmp/a b.txt'"));
+        let no_file = command_for(editor, None).unwrap();
+        assert!(!no_file.contains("a b"));
+        let rows = file_rows(&index, "/tmp/a b.txt", Some("text/plain"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Open with Text Editor");
+        assert_eq!(rows[0].description.as_deref(), Some("a b.txt"));
+        assert_eq!(rows[1].title, "Open with Firefox");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn scheme_and_mime_handlers_resolve() {
+        let dir = fixture_dir();
+        let index = AppIndex::from_dir(&dir);
+        assert_eq!(
+            index.handler_for_scheme("https").unwrap().display,
+            "Firefox"
+        );
+        assert_eq!(
+            index.handler_for_mime("text/plain").unwrap().display,
+            "Text Editor"
+        );
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

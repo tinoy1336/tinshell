@@ -1,10 +1,23 @@
-//! Launcher emoji recents state.
+//! Emoji usage state with recency and frequency ranking.
+//!
+//! The file keeps the version 1 emoji map: glyph to `{count, last}` with
+//! `last` in epoch milliseconds. A legacy `recents` array migrates once.
 
-use serde_json::Value;
+use std::cmp::Reverse;
+use std::fs;
+
+use serde_json::{Map, Value, json};
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
 
-/// Emoji usage state stored under the `emoji` app directory.
+/// One glyph's usage record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecencyEntry {
+    pub count: u64,
+    pub last: u64,
+}
+
+/// Launcher emoji usage state stored under the `emoji` app directory.
 pub struct LauncherState {
     pub store: StateStore,
 }
@@ -15,27 +28,210 @@ impl LauncherState {
     }
 
     pub fn at_path(path: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            store: StateStore::new(path, 1, vec![StateKey::new("recents", Value::is_array)]),
+        let path = path.into();
+        let mut store = StateStore::new(
+            path.clone(),
+            1,
+            vec![StateKey::new("emoji", Value::is_object)],
+        );
+        if store.get("emoji").is_none()
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&raw)
+            && let Some(Value::Array(items)) = object.get("recents")
+        {
+            let mut map = Map::new();
+            for (index, value) in items.iter().filter_map(Value::as_str).enumerate() {
+                if !map.contains_key(value) {
+                    map.insert(value.to_string(), json!({"count": 1, "last": index as u64}));
+                }
+            }
+            if !map.is_empty() {
+                store.set("emoji", Value::Object(map));
+            }
         }
+        Self { store }
     }
 
-    pub fn recents(&self) -> Vec<String> {
-        self.store
-            .get("recents")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
+    /// Usage records in file order.
+    pub fn entries(&self) -> Vec<(String, RecencyEntry)> {
+        let Some(Value::Object(map)) = self.store.get("emoji") else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(glyph, value)| {
+                let count = value.get("count").and_then(Value::as_u64)?;
+                let last = value.get("last").and_then(Value::as_u64)?;
+                Some((glyph.clone(), RecencyEntry { count, last }))
             })
-            .unwrap_or_default()
+            .collect()
     }
 
+    fn map_value(entries: &[(String, RecencyEntry)]) -> Value {
+        let mut map = Map::new();
+        for (glyph, entry) in entries {
+            map.insert(
+                glyph.clone(),
+                json!({"count": entry.count, "last": entry.last}),
+            );
+        }
+        Value::Object(map)
+    }
+
+    /// Glyphs ordered by most recent use.
+    pub fn recent_glyphs(&self, limit: usize) -> Vec<String> {
+        let mut entries = self.entries();
+        entries.sort_by_key(|entry| Reverse(entry.1.last));
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(glyph, _)| glyph)
+            .collect()
+    }
+
+    /// Glyphs ordered by frequency weighted with recency.
+    pub fn top_glyphs(&self, limit: usize, now_ms: u64) -> Vec<String> {
+        let mut entries = self.entries();
+        let score = |entry: &RecencyEntry| {
+            let age_days = now_ms.saturating_sub(entry.last) as f64 / 86_400_000.0;
+            entry.count as f64 + 1.0 / (1.0 + age_days)
+        };
+        entries.sort_by(|a, b| {
+            score(&b.1)
+                .partial_cmp(&score(&a.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(glyph, _)| glyph)
+            .collect()
+    }
+
+    /// Increment one glyph, cap the map by oldest timestamp and persist.
+    pub fn record_glyph(&mut self, glyph: &str, max_entries: usize, now_ms: u64) -> bool {
+        let cap = max_entries.max(1);
+        let mut entries = self.entries();
+        if let Some((_, entry)) = entries.iter_mut().find(|(g, _)| g == glyph) {
+            entry.count += 1;
+            entry.last = now_ms;
+        } else {
+            entries.push((
+                glyph.to_string(),
+                RecencyEntry {
+                    count: 1,
+                    last: now_ms,
+                },
+            ));
+        }
+        if entries.len() > cap {
+            entries.sort_by_key(|entry| Reverse(entry.1.last));
+            entries.truncate(cap);
+        }
+        self.store.set("emoji", Self::map_value(&entries))
+    }
+
+    /// Recent glyphs with the default strip limit.
+    pub fn recents(&self) -> Vec<String> {
+        self.recent_glyphs(16)
+    }
+
+    /// Replace the recency map with a sequence of glyphs. Later entries are
+    /// newer, matching the recents-list migration.
     pub fn set_recents(&mut self, recents: Vec<String>) -> bool {
-        let values: Vec<Value> = recents.into_iter().map(Value::String).collect();
-        self.store.set("recents", Value::Array(values))
+        let entries: Vec<(String, RecencyEntry)> = recents
+            .into_iter()
+            .enumerate()
+            .map(|(index, glyph)| {
+                (
+                    glyph,
+                    RecencyEntry {
+                        count: 1,
+                        last: index as u64,
+                    },
+                )
+            })
+            .collect();
+        self.store.set("emoji", Self::map_value(&entries))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_file(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-launcher-state-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{name}.json"))
+    }
+
+    #[test]
+    fn old_emoji_map_round_trips_count_and_timestamp() {
+        let path = temp_file("oldmap");
+        fs::write(
+            &path,
+            r#"{"version":1,"emoji":{"😀":{"count":2,"last":1000},"🚀":{"count":1,"last":2000}}}"#,
+        )
+        .unwrap();
+        let mut state = LauncherState::at_path(path.clone());
+        assert_eq!(state.recent_glyphs(10), vec!["🚀", "😀"]);
+        assert!(state.record_glyph("😀", 50, 3000));
+        assert_eq!(state.recent_glyphs(10), vec!["😀", "🚀"]);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["emoji"]["😀"]["count"], 3);
+        assert_eq!(parsed["emoji"]["😀"]["last"], 3000);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cap_drops_oldest_and_frecency_prefers_frequent_recent() {
+        let path = temp_file("cap");
+        let mut state = LauncherState::at_path(path.clone());
+        assert!(state.record_glyph("a", 2, 100));
+        assert!(state.record_glyph("b", 2, 200));
+        assert!(state.record_glyph("a", 2, 300));
+        assert!(state.record_glyph("c", 2, 400));
+        let entries = state.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|(glyph, _)| glyph == "a"));
+        assert!(entries.iter().any(|(glyph, _)| glyph == "c"));
+        assert_eq!(state.top_glyphs(2, 400), vec!["a", "c"]);
+        assert_eq!(state.recent_glyphs(2), vec!["c", "a"]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_recents_array_migrates_into_emoji_map() {
+        let path = temp_file("migrate");
+        fs::write(&path, r#"{"version":1,"recents":["😀","🚀"]}"#).unwrap();
+        let state = LauncherState::at_path(path.clone());
+        assert_eq!(state.recent_glyphs(10), vec!["🚀", "😀"]);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(parsed["emoji"].is_object());
+        assert_eq!(parsed["emoji"]["😀"]["count"], 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_entries_are_dropped() {
+        let path = temp_file("invalid");
+        fs::write(
+            &path,
+            r#"{"version":1,"emoji":{"😀":{"count":2,"last":"bad"},"🚀":{"count":1,"last":5}}}"#,
+        )
+        .unwrap();
+        let state = LauncherState::at_path(path.clone());
+        assert_eq!(state.recent_glyphs(10), vec!["🚀"]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

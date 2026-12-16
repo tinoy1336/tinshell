@@ -1,0 +1,1990 @@
+//! Launcher window model: query state, selection, scrolling, input and
+//! deterministic Cairo/Pango rendering.
+
+use tinshell_config::ConfigStore;
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_ui::geometry::Size;
+use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::text::{TextAlign, draw_text, style_text};
+use tinshell_ui::{HeadlessSurface, RenderTarget, TextInput, UiStyle};
+
+use crate::bang_token::{path_bang_argument, splice_bang_token};
+use crate::combiner::{Combiner, ResultBatch, SourceContext};
+use crate::config;
+use crate::insert::TargetInfo;
+use crate::path_util::{PathAutofill, is_path_shaped};
+use crate::row_caps::{CAP_PX_DESC, CAP_PX_TITLE, cap_chars, description_lines};
+use crate::scroll::{
+    ROW_PITCH_FALLBACK_PX, ScrollDecision, ScrollUnit, clamp_offset, offset_for_selection,
+    scroll_decision, step_selection, viewport_pixels, viewport_rows,
+};
+use crate::sources::emoji::{EMOJI_ROW_PITCH, emoji_grid_height, emoji_scroll_top};
+use crate::text_tools::parse_colour;
+use crate::types::{LauncherRow, RowAction, RowCategory};
+
+const CARD_PADDING: f64 = 6.0;
+const ENTRY_HEIGHT: f64 = 34.0;
+const ROW_RADIUS: f64 = 12.0;
+const PANEL_RADIUS: f64 = 14.0;
+const ROW_GAP: f64 = 6.0;
+const ROW_CONTENT_HEIGHT: f64 = 38.0;
+const PREVIEW_CONTENT_HEIGHT: f64 = 90.0;
+const DESC_LINE_HEIGHT: f64 = 15.0;
+const ROW_ICON_SIZE: f64 = 16.0;
+const ROW_SPACING: f64 = 10.0;
+const ROW_PAD_X: f64 = 12.0;
+const ROW_PAD_Y: f64 = 6.0;
+const EMOJI_CELL_HEIGHT: f64 = 42.0;
+const EMOJI_GAP: f64 = 4.0;
+const CARD_RADIUS: f64 = PANEL_RADIUS;
+
+/// One activation result for the host to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activation {
+    pub action: RowAction,
+    pub hide: bool,
+    pub selected: usize,
+    pub count: usize,
+    pub ran: bool,
+}
+
+/// Keyboard outcome.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyOutcome {
+    Handled,
+    Unhandled,
+    Hide,
+    Activate(Activation),
+}
+
+/// Positioned row in the card layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowSlot {
+    pub index: usize,
+    pub rect: Rect,
+    pub block_top: f64,
+    pub block_height: f64,
+    pub prime_rect: Option<Rect>,
+    pub emoji_cells: Vec<(usize, Rect)>,
+    pub grid_rect: Option<Rect>,
+    pub grid_viewport: Option<Rect>,
+}
+
+/// Complete card geometry for one render pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LauncherLayout {
+    pub surface: Size,
+    pub card: Rect,
+    pub entry_row: Rect,
+    pub entry_icon: Rect,
+    pub entry_text: Rect,
+    pub entry_cursor: Rect,
+    pub spinner: Rect,
+    pub list: Rect,
+    pub list_content_height: f64,
+    pub list_viewport_height: f64,
+    pub row_pitch: f64,
+    pub rows: Vec<RowSlot>,
+}
+
+impl LauncherLayout {
+    pub fn card_height(&self) -> f64 {
+        self.card.height
+    }
+
+    pub fn list_offset_px(&self, offset: f64) -> f64 {
+        offset * self.row_pitch
+    }
+}
+
+/// Launcher window state.
+pub struct LauncherWindow {
+    pub visible: bool,
+    pub input: TextInput,
+    pub combiner: Combiner,
+    pub results: Vec<LauncherRow>,
+    pub selected: usize,
+    pub scroll_offset: f64,
+    pub emoji_selected: usize,
+    pub emoji_scroll_row: usize,
+    pub pending_glyphs: Vec<String>,
+    pub history: Vec<String>,
+    pub target_before: Option<TargetInfo>,
+    pub busy: bool,
+    pub shift_held: bool,
+    pub ctrl_held: bool,
+    pub autofill: PathAutofill,
+    pub selection_start: Option<usize>,
+    pub selection_end: Option<usize>,
+    pub hovered_row: Option<usize>,
+    pub hovered_prime: Option<usize>,
+    pub hovered_emoji: Option<usize>,
+    pub focused: bool,
+    pub show_cursor: bool,
+    pub pending_insertion: Option<String>,
+    pub pending_records: Vec<String>,
+    pub pending_clipboard: Option<String>,
+    pub last_activation: Option<Activation>,
+    pub click_count: u32,
+    card_width_override: Option<f64>,
+}
+
+impl Default for LauncherWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LauncherWindow {
+    pub fn new() -> Self {
+        Self {
+            visible: false,
+            input: TextInput::new(),
+            combiner: Combiner::new(),
+            results: Vec::new(),
+            selected: 0,
+            scroll_offset: 0.0,
+            emoji_selected: 0,
+            emoji_scroll_row: 0,
+            pending_glyphs: Vec::new(),
+            history: Vec::new(),
+            target_before: None,
+            busy: false,
+            shift_held: false,
+            ctrl_held: false,
+            autofill: PathAutofill::new(),
+            selection_start: None,
+            selection_end: None,
+            hovered_row: None,
+            hovered_prime: None,
+            hovered_emoji: None,
+            focused: true,
+            show_cursor: true,
+            pending_insertion: None,
+            pending_records: Vec::new(),
+            pending_clipboard: None,
+            last_activation: None,
+            click_count: 0,
+            card_width_override: None,
+        }
+    }
+
+    pub fn with_card_width(mut self, width: f64) -> Self {
+        self.card_width_override = Some(width);
+        self
+    }
+
+    pub fn show(&mut self, ctx: &SourceContext<'_>) {
+        self.input.set_text("");
+        self.selected = 0;
+        self.results.clear();
+        self.scroll_offset = 0.0;
+        self.busy = false;
+        self.emoji_selected = 0;
+        self.emoji_scroll_row = 0;
+        self.pending_glyphs.clear();
+        self.pending_insertion = None;
+        self.pending_records.clear();
+        self.selection_start = None;
+        self.selection_end = None;
+        self.shift_held = false;
+        self.ctrl_held = false;
+        if self.combiner.is_emoji_mode() {
+            self.combiner.set_emoji_mode(false, ctx);
+        }
+        let batch = self.combiner.query_did_change("", ctx);
+        self.apply_batch(batch);
+        self.visible = true;
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.shift_held = false;
+        self.ctrl_held = false;
+        self.combiner.cancel();
+        self.pending_glyphs.clear();
+        self.selection_start = None;
+        self.selection_end = None;
+        self.target_before = None;
+    }
+
+    pub fn toggle(&mut self, ctx: &SourceContext<'_>) -> bool {
+        if self.visible {
+            self.hide();
+            false
+        } else {
+            self.show(ctx);
+            true
+        }
+    }
+
+    /// The emoji keybind contract: closed opens in emoji mode, open in emoji
+    /// mode closes, open in another mode switches to emoji mode.
+    pub fn emoji_mode(&mut self, ctx: &SourceContext<'_>) {
+        if !self.visible {
+            self.show(ctx);
+            if let Some(batch) = self.combiner.set_emoji_mode(true, ctx) {
+                self.apply_batch(batch);
+            }
+            return;
+        }
+        if self.combiner.is_emoji_mode() {
+            self.hide();
+        } else if let Some(batch) = self.combiner.set_emoji_mode(true, ctx) {
+            self.apply_batch(batch);
+        }
+    }
+
+    pub fn set_query(&mut self, text: &str, ctx: &SourceContext<'_>) {
+        self.input.set_text(text);
+        self.autofill.reset();
+        self.selection_start = None;
+        self.selection_end = None;
+        let batch = self.combiner.query_did_change(text, ctx);
+        self.apply_batch(batch);
+    }
+
+    pub fn apply_batch(&mut self, batch: ResultBatch) {
+        let previous = self.selected;
+        let fresh = !batch.incremental;
+        self.results = batch.results;
+        let mut next = if batch.incremental { previous } else { 0 };
+        if next >= self.results.len() {
+            next = self.results.len().saturating_sub(1);
+        }
+        if batch.emoji_mode
+            && !self.results.is_empty()
+            && !self.results[self.results.len() - 1]
+                .emoji_entries
+                .is_empty()
+        {
+            next = self.results.len() - 1;
+        }
+        self.selected = next;
+        if fresh {
+            self.emoji_selected = 0;
+            self.emoji_scroll_row = 0;
+        }
+        self.follow_selection(false);
+    }
+
+    pub fn emoji_row_index(&self) -> Option<usize> {
+        self.results
+            .last()
+            .and_then(|row| (!row.emoji_entries.is_empty()).then(|| self.results.len() - 1))
+    }
+
+    pub fn emoji_grid_active(&self) -> bool {
+        self.emoji_row_index() == Some(self.selected)
+    }
+
+    pub fn emoji_grid_rows(&self, store: &ConfigStore) -> usize {
+        let Some(index) = self.emoji_row_index() else {
+            return 0;
+        };
+        let columns = config::emoji_columns(store).max(1);
+        self.results[index].emoji_entries.len().div_ceil(columns)
+    }
+
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.results.is_empty() {
+            return;
+        }
+        let len = self.results.len() as i64;
+        self.selected = (((self.selected as i64 + delta as i64) % len + len) % len) as usize;
+        self.follow_selection(false);
+    }
+
+    pub fn move_emoji_selection(&mut self, delta: i32, store: &ConfigStore) {
+        let Some(index) = self.emoji_row_index() else {
+            return;
+        };
+        let len = self.results[index].emoji_entries.len();
+        if len == 0 {
+            return;
+        }
+        let len_i = len as i64;
+        self.emoji_selected =
+            (((self.emoji_selected as i64 + delta as i64) % len_i + len_i) % len_i) as usize;
+        self.sync_emoji_scroll(store);
+    }
+
+    pub fn sync_emoji_scroll(&mut self, store: &ConfigStore) {
+        let Some(index) = self.emoji_row_index() else {
+            return;
+        };
+        let total = self.results[index].emoji_entries.len();
+        self.emoji_scroll_row = emoji_scroll_top(
+            self.emoji_selected,
+            total,
+            config::emoji_columns(store),
+            config::emoji_visible_rows(store),
+            self.emoji_scroll_row,
+        );
+    }
+
+    fn list_pitch(&self, store: &ConfigStore) -> f64 {
+        let Some(first) = self.results.first() else {
+            return ROW_PITCH_FALLBACK_PX;
+        };
+        self.block_height(first, store)
+    }
+
+    fn viewport_row_count(&self, store: &ConfigStore) -> usize {
+        viewport_rows(config::list_height(store), self.results.len())
+    }
+
+    fn viewport_height(&self, store: &ConfigStore) -> f64 {
+        let pitch = self.list_pitch(store);
+        viewport_pixels(config::list_height(store), pitch)
+    }
+
+    pub fn follow_selection(&mut self, _animate: bool) {
+        if self.results.is_empty() {
+            return;
+        }
+        // Config list height is fixed at 5 unless a caller overrides; the
+        // window stores a row pitch-independent offset.
+        let viewport = 5usize.min(self.results.len()).max(1);
+        let target = offset_for_selection(
+            self.selected,
+            self.scroll_offset,
+            viewport,
+            self.results.len(),
+        );
+        if (target - self.scroll_offset).abs() > f64::EPSILON {
+            self.scroll_offset = target;
+        }
+    }
+
+    pub fn follow_selection_with_config(&mut self, store: &ConfigStore) {
+        if self.results.is_empty() {
+            return;
+        }
+        let viewport = self.viewport_row_count(store);
+        let target = offset_for_selection(
+            self.selected,
+            self.scroll_offset,
+            viewport,
+            self.results.len(),
+        );
+        self.scroll_offset = target;
+    }
+
+    pub fn emoji_grid_rows_for(&self, store: &ConfigStore) -> usize {
+        self.emoji_grid_rows(store)
+    }
+
+    pub fn apply_list_scroll(&mut self, unit: ScrollUnit, dy: f64, store: &ConfigStore) -> bool {
+        let decision = scroll_decision(unit, dy, self.emoji_grid_active());
+        match decision {
+            ScrollDecision::Ignore => true,
+            ScrollDecision::Continuous => false,
+            ScrollDecision::Step(steps) => {
+                if self.results.is_empty() {
+                    return false;
+                }
+                self.selected = step_selection(self.selected, steps, self.results.len());
+                self.follow_selection_with_config(store);
+                true
+            }
+        }
+    }
+
+    pub fn apply_emoji_scroll(&mut self, unit: ScrollUnit, dy: f64, store: &ConfigStore) -> bool {
+        let decision = scroll_decision(unit, dy, false);
+        match decision {
+            ScrollDecision::Ignore => true,
+            ScrollDecision::Continuous => false,
+            ScrollDecision::Step(steps) => {
+                let rows = self.emoji_grid_rows_for(store);
+                let visible = config::emoji_visible_rows(store);
+                let next = clamp_offset(self.emoji_scroll_row as f64 + steps as f64, rows, visible);
+                self.emoji_scroll_row = next as usize;
+                true
+            }
+        }
+    }
+
+    fn block_height(&self, row: &LauncherRow, store: &ConfigStore) -> f64 {
+        if !row.emoji_entries.is_empty() {
+            let columns = config::emoji_columns(store).max(1);
+            let total_rows = row.emoji_entries.len().div_ceil(columns);
+            let visible = config::emoji_visible_rows(store);
+            let grid_h = total_rows.min(visible) as f64 * EMOJI_ROW_PITCH;
+            let pending = if self.pending_glyphs.is_empty() {
+                0.0
+            } else {
+                18.0 + 6.0
+            };
+            return ROW_GAP + 6.0 + 18.0 + 6.0 + pending + grid_h + 8.0;
+        }
+        if row.preview {
+            ROW_GAP + PREVIEW_CONTENT_HEIGHT
+        } else {
+            ROW_GAP + ROW_CONTENT_HEIGHT
+        }
+    }
+
+    fn content_height(&self, store: &ConfigStore) -> f64 {
+        self.results
+            .iter()
+            .map(|row| self.block_height(row, store))
+            .sum()
+    }
+
+    /// Compute the complete geometry for a surface size.
+    pub fn layout(&self, width: f64, height: f64, store: &ConfigStore) -> LauncherLayout {
+        let card_width = self
+            .card_width_override
+            .unwrap_or_else(|| config::card_width(store, width));
+        let pitch = self.list_pitch(store);
+        let content_height = self.content_height(store);
+        let viewport_px = self.viewport_height(store);
+        let list_viewport_height = if self.results.is_empty() {
+            0.0
+        } else {
+            content_height.min(viewport_px)
+        };
+        let card_height = CARD_PADDING * 2.0 + ENTRY_HEIGHT + list_viewport_height;
+        let card_x = ((width - card_width) / 2.0).round();
+        let card_y = ((height - card_height) / 2.0).round();
+        let card = Rect::new(card_x, card_y, card_width, card_height);
+        let entry_row = Rect::new(
+            card.x + CARD_PADDING,
+            card.y + CARD_PADDING,
+            card.width - CARD_PADDING * 2.0,
+            ENTRY_HEIGHT,
+        );
+        let entry_icon = Rect::new(
+            entry_row.x + ROW_PAD_X,
+            entry_row.y + (ENTRY_HEIGHT - 16.0) / 2.0 + 1.0,
+            16.0,
+            16.0,
+        );
+        let text_left = entry_icon.x + 16.0 + 14.0;
+        let spinner_width = 20.0;
+        let entry_text = Rect::new(
+            text_left,
+            entry_row.y,
+            (entry_row.right() - ROW_PAD_X - spinner_width - text_left).max(0.0),
+            entry_row.height,
+        );
+        let cursor_width = 1.5;
+        let cursor_x = entry_text.x;
+        let entry_cursor = Rect::new(
+            cursor_x,
+            entry_row.y + (entry_row.height - 20.0) / 2.0,
+            cursor_width,
+            20.0,
+        );
+        let spinner = Rect::new(
+            entry_row.right() - ROW_PAD_X - 16.0,
+            entry_row.y + (ENTRY_HEIGHT - 16.0) / 2.0,
+            16.0,
+            16.0,
+        );
+        let list = Rect::new(
+            card.x + CARD_PADDING,
+            entry_row.bottom(),
+            card.width - CARD_PADDING * 2.0,
+            list_viewport_height,
+        );
+        let scroll_px = self.scroll_offset * pitch;
+        let mut block_top = -scroll_px;
+        let mut rows = Vec::new();
+        for (index, row) in self.results.iter().enumerate() {
+            let block_height = self.block_height(row, store);
+            let rect = if !row.emoji_entries.is_empty() {
+                Rect::new(
+                    list.x,
+                    list.y + block_top + ROW_GAP,
+                    list.width,
+                    block_height - ROW_GAP,
+                )
+            } else if row.preview {
+                Rect::new(
+                    list.x,
+                    list.y + block_top + ROW_GAP,
+                    list.width,
+                    PREVIEW_CONTENT_HEIGHT,
+                )
+            } else {
+                Rect::new(
+                    list.x,
+                    list.y + block_top + ROW_GAP,
+                    list.width,
+                    ROW_CONTENT_HEIGHT,
+                )
+            };
+            let mut slot = RowSlot {
+                index,
+                rect,
+                block_top: list.y + block_top,
+                block_height,
+                prime_rect: None,
+                emoji_cells: Vec::new(),
+                grid_rect: None,
+                grid_viewport: None,
+            };
+            if row.run_prime.is_some() && row.emoji_entries.is_empty() {
+                let button = Rect::new(
+                    rect.right() - ROW_PAD_X - 20.0,
+                    rect.y + (rect.height - 20.0) / 2.0,
+                    20.0,
+                    20.0,
+                );
+                slot.prime_rect = Some(button);
+            }
+            if !row.emoji_entries.is_empty() {
+                let columns = config::emoji_columns(store).max(1);
+                let pending_h = if self.pending_glyphs.is_empty() {
+                    0.0
+                } else {
+                    18.0 + 6.0
+                };
+                let grid_top = rect.y + 6.0 + 18.0 + 6.0 + pending_h;
+                let grid_inner_x = rect.x + 8.0;
+                let grid_inner_w = (rect.width - 16.0).max(0.0);
+                let total_rows = row.emoji_entries.len().div_ceil(columns);
+                let visible = config::emoji_visible_rows(store);
+                let viewport_h = total_rows.min(visible) as f64 * EMOJI_ROW_PITCH;
+                let grid_rect = Rect::new(grid_inner_x, grid_top, grid_inner_w, viewport_h);
+                let grid_viewport = grid_rect;
+                let cell_w =
+                    ((grid_inner_w - EMOJI_GAP * (columns as f64 - 1.0)) / columns as f64).max(0.0);
+                let mut cells = Vec::new();
+                let first_row = self.emoji_scroll_row;
+                for row_index in first_row..(first_row + visible).min(total_rows) {
+                    for col in 0..columns {
+                        let entry_index = row_index * columns + col;
+                        if entry_index >= row.emoji_entries.len() {
+                            break;
+                        }
+                        let cell_x = grid_inner_x + col as f64 * (cell_w + EMOJI_GAP);
+                        let cell_y = grid_top + row_index as f64 * EMOJI_ROW_PITCH
+                            - first_row as f64 * EMOJI_ROW_PITCH;
+                        cells.push((
+                            entry_index,
+                            Rect::new(cell_x, cell_y, cell_w, EMOJI_CELL_HEIGHT),
+                        ));
+                    }
+                }
+                slot.emoji_cells = cells;
+                slot.grid_rect = Some(grid_rect);
+                slot.grid_viewport = Some(grid_viewport);
+            }
+            rows.push(slot);
+            block_top += block_height;
+        }
+        LauncherLayout {
+            surface: Size::new(width, height),
+            card,
+            entry_row,
+            entry_icon,
+            entry_text,
+            entry_cursor,
+            spinner,
+            list,
+            list_content_height: content_height,
+            list_viewport_height,
+            row_pitch: pitch,
+            rows,
+        }
+    }
+
+    pub fn row_pitch(&self, store: &ConfigStore) -> f64 {
+        let _ = self.list_pitch(store);
+        let width = self
+            .card_width_override
+            .unwrap_or_else(|| config::card_width(store, 1280.0));
+        self.layout(1280.0, 900.0, store)
+            .rows
+            .first()
+            .map(|slot| slot.block_height)
+            .unwrap_or_else(|| {
+                let _ = width;
+                ROW_PITCH_FALLBACK_PX
+            })
+    }
+
+    /// Render the card into an offscreen ARGB32 service.
+    pub fn render_png(
+        &self,
+        target: RenderTarget,
+        store: &ConfigStore,
+    ) -> Result<Vec<u8>, tinshell_ui::UiError> {
+        HeadlessSurface::render_png(target, |canvas| {
+            self.paint(canvas, target.width, target.height, store);
+        })
+    }
+
+    fn paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
+        let layout = self.layout(width, height, store);
+        let style = UiStyle::builtin();
+        canvas.fill_rounded_rect(layout.card, CornerRadii::uniform(CARD_RADIUS), style.panel);
+        self.paint_entry(canvas, &layout, &style, store);
+        if layout.list.height > 0.0 {
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(
+                layout.list.x,
+                layout.list.y,
+                layout.list.width,
+                layout.list.height,
+            );
+            cr.clip();
+            for slot in &layout.rows {
+                if slot.rect.bottom() < layout.list.y || slot.rect.y > layout.list.bottom() {
+                    continue;
+                }
+                self.paint_row(canvas, slot, &style, store);
+            }
+            let _ = cr.restore();
+        }
+    }
+
+    fn paint_entry(
+        &self,
+        canvas: &Canvas,
+        layout: &LauncherLayout,
+        style: &UiStyle,
+        store: &ConfigStore,
+    ) {
+        canvas.fill_rounded_rect(
+            layout.entry_row,
+            CornerRadii::uniform(ROW_RADIUS),
+            style.hover,
+        );
+        let icon = if self.input.text().trim_start().starts_with("!py") {
+            "\u{e73c}"
+        } else {
+            "\u{f002}"
+        };
+        let icon_rgb = style.ink_muted;
+        let _ = tinshell_ui::icon::draw_icon(
+            canvas,
+            layout.entry_icon.x + 8.0,
+            layout.entry_icon.y + 8.0,
+            icon,
+            style,
+            16.0,
+            icon_rgb,
+        );
+        let text_style = style_text(style, 16.0, style.ink, TextStyleWeight::Normal);
+        let text = self.input.text();
+        if let Some((start, end)) = self.selection_range_chars() {
+            let prefix: String = text.chars().take(start).collect();
+            let selected: String = text.chars().skip(start).take(end - start).collect();
+            let metrics = tinshell_ui::text::measure_text(canvas, &prefix, &text_style);
+            let sel_style = style_text(style, 16.0, style.ink_emphasis, TextStyleWeight::Normal);
+            let sel_metrics = tinshell_ui::text::measure_text(canvas, &selected, &sel_style);
+            canvas.fill_rect(
+                Rect::new(
+                    layout.entry_text.x + metrics.logical_width,
+                    layout.entry_text.y + 6.0,
+                    sel_metrics.logical_width,
+                    layout.entry_text.height - 12.0,
+                ),
+                style.selected,
+            );
+            draw_text(
+                canvas,
+                layout.entry_text,
+                text,
+                &text_style,
+                TextAlign::Left,
+            );
+        } else {
+            draw_text(
+                canvas,
+                layout.entry_text,
+                text,
+                &text_style,
+                TextAlign::Left,
+            );
+            if self.focused && self.show_cursor {
+                let prefix: String = text.chars().take(self.input.cursor()).collect();
+                let metrics = tinshell_ui::text::measure_text(canvas, &prefix, &text_style);
+                let cursor_x = layout.entry_text.x + metrics.logical_width + 1.0;
+                canvas.fill_rect(
+                    Rect::new(
+                        cursor_x,
+                        layout.entry_cursor.y,
+                        layout.entry_cursor.width,
+                        layout.entry_cursor.height,
+                    ),
+                    style.accent,
+                );
+            }
+        }
+        if self.busy {
+            let _ = tinshell_ui::icon::draw_icon(
+                canvas,
+                layout.spinner.x + 8.0,
+                layout.spinner.y + 8.0,
+                "\u{f0450}",
+                style,
+                16.0,
+                style.accent,
+            );
+        }
+        let _ = store;
+    }
+
+    fn selection_range_chars(&self) -> Option<(usize, usize)> {
+        let start = self.selection_start?;
+        let end = self.selection_end?;
+        (end > start).then_some((start, end))
+    }
+
+    fn paint_row(&self, canvas: &Canvas, slot: &RowSlot, style: &UiStyle, store: &ConfigStore) {
+        let row = &self.results[slot.index];
+        let selected = slot.index == self.selected;
+        if !row.emoji_entries.is_empty() {
+            self.paint_emoji_row(canvas, slot, row, selected, style, store);
+            return;
+        }
+        let background = if selected {
+            parse_paint(
+                &config::selection_colour(store),
+                Paint::new(0.05, 0.1, 0.2, 0.22),
+            )
+        } else {
+            style.hover
+        };
+        canvas.fill_rounded_rect(slot.rect, CornerRadii::uniform(ROW_RADIUS), background);
+        let mut text_rect = Rect::new(
+            slot.rect.x + ROW_PAD_X,
+            slot.rect.y + ROW_PAD_Y,
+            slot.rect.width - ROW_PAD_X * 2.0,
+            slot.rect.height - ROW_PAD_Y * 2.0,
+        );
+        if let Some(icon) = row.icon.as_deref() {
+            let icon_colour = if selected {
+                style.ink_emphasis
+            } else {
+                style.ink_muted
+            };
+            let _ = tinshell_ui::icon::draw_icon(
+                canvas,
+                text_rect.x + ROW_ICON_SIZE / 2.0,
+                slot.rect.y + slot.rect.height / 2.0,
+                icon_glyph(icon),
+                style,
+                ROW_ICON_SIZE,
+                icon_colour,
+            );
+            let offset = ROW_ICON_SIZE + ROW_SPACING;
+            text_rect = Rect::new(
+                text_rect.x + offset,
+                text_rect.y,
+                (text_rect.width - offset).max(0.0),
+                text_rect.height,
+            );
+        }
+        if let Some(prime_rect) = slot.prime_rect {
+            let offset = 20.0 + 4.0;
+            text_rect = Rect::new(
+                text_rect.x,
+                text_rect.y,
+                (text_rect.width - offset).max(0.0),
+                text_rect.height,
+            );
+            let green = selected && self.ctrl_held;
+            let colour = if green {
+                Paint::from_rgb8(118, 185, 0, 1.0)
+            } else {
+                Paint::from_rgb8(255, 255, 255, 0.6)
+            };
+            let _ = tinshell_ui::icon::draw_icon(
+                canvas,
+                prime_rect.x + prime_rect.width / 2.0,
+                prime_rect.y + prime_rect.height / 2.0,
+                "\u{f0239}",
+                style,
+                16.0,
+                colour,
+            );
+        }
+        let title_colour = if selected {
+            style.ink_emphasis
+        } else {
+            style.ink_muted
+        };
+        let title_style = style_text(style, 12.0, title_colour, TextStyleWeight::Normal);
+        if row.preview {
+            if let Some(description) = row.description.as_deref() {
+                let title_rect = Rect::new(text_rect.x, text_rect.y, text_rect.width, 18.0);
+                draw_text(
+                    canvas,
+                    title_rect,
+                    &truncate_for_width(&row.title, text_rect.width, CAP_PX_TITLE),
+                    &title_style,
+                    TextAlign::Left,
+                );
+                let desc_style = preview_desc_style(style, selected, text_rect.width);
+                let _preview_lines = description_lines(true) as f64 * DESC_LINE_HEIGHT;
+                let desc_rect = Rect::new(
+                    text_rect.x,
+                    text_rect.y + 18.0,
+                    text_rect.width,
+                    text_rect.height - 18.0,
+                );
+                let cr = canvas.context();
+                let _ = cr.save();
+                cr.rectangle(desc_rect.x, desc_rect.y, desc_rect.width, desc_rect.height);
+                cr.clip();
+                let layout = canvas.pango_layout(description, &desc_style);
+                canvas.draw_layout(desc_rect.x, desc_rect.y, &layout);
+                let _ = cr.restore();
+            } else {
+                draw_text(canvas, text_rect, &row.title, &title_style, TextAlign::Left);
+            }
+            return;
+        }
+        if let Some(description) = row.description.as_deref() {
+            let half = text_rect.height / 2.0;
+            let title_rect = Rect::new(text_rect.x, text_rect.y, text_rect.width, half);
+            let desc_rect = Rect::new(text_rect.x, text_rect.y + half, text_rect.width, half);
+            draw_text(
+                canvas,
+                title_rect,
+                &truncate_for_width(&row.title, text_rect.width, CAP_PX_TITLE),
+                &title_style,
+                TextAlign::Left,
+            );
+            let desc_colour = if selected {
+                Paint::from_rgb8(255, 255, 255, 0.8)
+            } else {
+                style.ink_faint
+            };
+            let desc_style = style_text(style, 10.0, desc_colour, TextStyleWeight::Normal);
+            draw_text(
+                canvas,
+                desc_rect,
+                &truncate_for_width(description, text_rect.width, CAP_PX_DESC),
+                &desc_style,
+                TextAlign::Left,
+            );
+        } else {
+            draw_text(
+                canvas,
+                text_rect,
+                &truncate_for_width(&row.title, text_rect.width, CAP_PX_TITLE),
+                &title_style,
+                TextAlign::Left,
+            );
+        }
+    }
+
+    fn paint_emoji_row(
+        &self,
+        canvas: &Canvas,
+        slot: &RowSlot,
+        row: &LauncherRow,
+        selected: bool,
+        style: &UiStyle,
+        store: &ConfigStore,
+    ) {
+        let background = if selected {
+            parse_paint(
+                &config::selection_colour(store),
+                Paint::new(0.05, 0.1, 0.2, 0.22),
+            )
+        } else {
+            style.hover
+        };
+        canvas.fill_rounded_rect(slot.rect, CornerRadii::uniform(ROW_RADIUS), background);
+        let title_rect = Rect::new(
+            slot.rect.x + 8.0 + 6.0,
+            slot.rect.y + 6.0,
+            (slot.rect.width - 16.0 - 12.0).max(0.0),
+            18.0,
+        );
+        let accent = parse_paint(&config::accent_colour(store), style.accent);
+        let title_style = style_text(style, 12.0, accent, TextStyleWeight::Normal);
+        draw_text(
+            canvas,
+            title_rect,
+            &truncate_for_width(&row.title, title_rect.width, CAP_PX_TITLE),
+            &title_style,
+            TextAlign::Left,
+        );
+        if !self.pending_glyphs.is_empty() {
+            let pending_rect = Rect::new(
+                slot.rect.x + 8.0 + 6.0,
+                title_rect.bottom() + 6.0,
+                (slot.rect.width - 16.0 - 12.0).max(0.0),
+                18.0,
+            );
+            let glyphs = self.pending_glyphs.join("");
+            let text = format!("Pending ({}): {glyphs}", self.pending_glyphs.len());
+            let pending_style = style_text(
+                style,
+                12.0,
+                Paint::from_rgb8(255, 255, 255, 0.85),
+                TextStyleWeight::Normal,
+            );
+            draw_text(canvas, pending_rect, &text, &pending_style, TextAlign::Left);
+        }
+        let Some(grid_rect) = slot.grid_rect else {
+            return;
+        };
+        let glyph_size = config::emoji_glyph_size(store);
+        let selected_colour = parse_paint(
+            &config::selection_colour(store),
+            Paint::new(0.05, 0.1, 0.2, 0.22),
+        );
+        let hover_colour =
+            parse_paint(&config::hover_colour(store), Paint::new(1.0, 1.0, 1.0, 0.1));
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(grid_rect.x, grid_rect.y, grid_rect.width, grid_rect.height);
+        cr.clip();
+        let glyph_style = TextStyle {
+            family: style.font_family.clone(),
+            size_px: glyph_size,
+            colour: style.ink,
+            weight: TextStyleWeight::Normal,
+            ellipsize: false,
+            wrap_width: None,
+        };
+        let grid_active = self.emoji_grid_active();
+        for (entry_index, rect) in &slot.emoji_cells {
+            let is_selected = grid_active && *entry_index == self.emoji_selected;
+            let is_hovered = self.hovered_emoji == Some(*entry_index);
+            if is_selected {
+                canvas.fill_rounded_rect(*rect, CornerRadii::uniform(8.0), selected_colour);
+            } else if is_hovered {
+                canvas.fill_rounded_rect(*rect, CornerRadii::uniform(8.0), hover_colour);
+            }
+            if let Some(entry) = row.emoji_entries.get(*entry_index) {
+                let metrics = tinshell_ui::text::measure_text(canvas, &entry.glyph, &glyph_style);
+                let x = rect.x + (rect.width - metrics.logical_width) / 2.0;
+                let y = rect.y + (rect.height - metrics.logical_height) / 2.0;
+                canvas.draw_text(x, y, &entry.glyph, &glyph_style);
+            }
+        }
+        let _ = cr.restore();
+    }
+
+    /// Build the hit map for the current layout.
+    pub fn hit_map(&self, width: f64, height: f64, store: &ConfigStore) -> tinshell_ui::HitMap {
+        let layout = self.layout(width, height, store);
+        let mut hits = tinshell_ui::HitMap::new();
+        hits.push(
+            tinshell_ui::HitRegion::new(tinshell_ui::WidgetId(1), layout.entry_row).focusable(),
+        );
+        for slot in &layout.rows {
+            let id = tinshell_ui::WidgetId(100 + slot.index as u64);
+            hits.push(tinshell_ui::HitRegion::new(id, slot.rect).focusable());
+            if let Some(prime) = slot.prime_rect {
+                hits.push(tinshell_ui::HitRegion::new(
+                    tinshell_ui::WidgetId(10_000 + slot.index as u64),
+                    prime,
+                ));
+            }
+            for (entry_index, rect) in &slot.emoji_cells {
+                hits.push(tinshell_ui::HitRegion::new(
+                    tinshell_ui::WidgetId(20_000 + *entry_index as u64),
+                    *rect,
+                ));
+            }
+        }
+        hits
+    }
+
+    /// Activate one result row.
+    pub fn activate_index(&mut self, index: usize, ctx: &SourceContext<'_>) -> Option<Activation> {
+        let row = self.results.get(index)?.clone();
+        if !row.emoji_entries.is_empty() {
+            if self.selected != index {
+                self.selected = index;
+                return Some(Activation {
+                    action: RowAction::Emoji,
+                    hide: false,
+                    selected: self.selected,
+                    count: self.results.len(),
+                    ran: true,
+                });
+            }
+            self.emoji_confirm();
+            return Some(Activation {
+                action: RowAction::Emoji,
+                hide: !self.visible,
+                selected: self.selected,
+                count: self.results.len(),
+                ran: true,
+            });
+        }
+        let action = row.action.clone();
+        match action.clone() {
+            RowAction::Refuse => {
+                self.last_activation = Some(Activation {
+                    action,
+                    hide: false,
+                    selected: index,
+                    count: self.results.len(),
+                    ran: true,
+                });
+                self.last_activation.clone()
+            }
+            RowAction::ApplyBang(prefix) => {
+                let next = splice_bang_token(self.input.text(), &prefix);
+                self.set_query(&next, ctx);
+                Some(Activation {
+                    action,
+                    hide: false,
+                    selected: self.selected,
+                    count: self.results.len(),
+                    ran: true,
+                })
+            }
+            RowAction::SetQuery(query) => {
+                self.set_query(&query, ctx);
+                Some(Activation {
+                    action,
+                    hide: false,
+                    selected: self.selected,
+                    count: self.results.len(),
+                    ran: true,
+                })
+            }
+            RowAction::Copy(text) => {
+                self.pending_clipboard = Some(text);
+                self.record_history();
+                self.hide();
+                Some(Activation {
+                    action,
+                    hide: true,
+                    selected: index,
+                    count: self.results.len(),
+                    ran: true,
+                })
+            }
+            RowAction::Open(_)
+            | RowAction::Launch { .. }
+            | RowAction::Spawn(_)
+            | RowAction::CreateOpen { .. } => {
+                self.record_history();
+                self.hide();
+                let activation = Activation {
+                    action,
+                    hide: true,
+                    selected: index,
+                    count: self.results.len(),
+                    ran: true,
+                };
+                self.last_activation = Some(activation.clone());
+                Some(activation)
+            }
+            RowAction::Emoji => None,
+        }
+    }
+
+    fn record_history(&mut self) {
+        let query = self.input.text().trim().to_string();
+        if query.is_empty() || self.history.first() == Some(&query) {
+            return;
+        }
+        self.history.insert(0, query);
+        if self.history.len() > 50 {
+            self.history.truncate(50);
+        }
+    }
+
+    pub fn activate_selected(&mut self, ctx: &SourceContext<'_>) -> Activation {
+        let index = self.selected;
+        let count = self.results.len();
+        let ran = self.activate_index(index, ctx).is_some();
+        Activation {
+            action: self
+                .results
+                .get(index)
+                .map(|row| row.action.clone())
+                .unwrap_or(RowAction::Refuse),
+            hide: !self.visible,
+            selected: index,
+            count,
+            ran,
+        }
+    }
+
+    pub fn activate_selected_with(
+        &mut self,
+        pick_prime: bool,
+        ctx: &SourceContext<'_>,
+    ) -> Activation {
+        let Some(row) = self.results.get(self.selected).cloned() else {
+            return Activation {
+                action: RowAction::Refuse,
+                hide: false,
+                selected: self.selected,
+                count: self.results.len(),
+                ran: false,
+            };
+        };
+        let action = if pick_prime {
+            row.run_prime.as_deref().cloned()
+        } else {
+            row.run_stack.as_deref().cloned()
+        };
+        let Some(action) = action else {
+            return self.activate_selected(ctx);
+        };
+        let selected = self.selected;
+        let count = self.results.len();
+        if matches!(
+            action,
+            RowAction::Launch { .. } | RowAction::Open(_) | RowAction::Spawn(_)
+        ) {
+            self.record_history();
+            self.hide();
+        }
+        let activation = Activation {
+            action,
+            hide: true,
+            selected,
+            count,
+            ran: true,
+        };
+        self.last_activation = Some(activation.clone());
+        activation
+    }
+
+    fn emoji_active_entry(&self) -> Option<String> {
+        let index = self.emoji_row_index()?;
+        self.results[index]
+            .emoji_entries
+            .get(self.emoji_selected)
+            .map(|entry| entry.glyph.clone())
+    }
+
+    /// Shift+Enter on the active grid: buffer one glyph and stay open.
+    pub fn emoji_append_pending(&mut self) -> bool {
+        let Some(glyph) = self.emoji_active_entry() else {
+            return false;
+        };
+        self.pending_glyphs.push(glyph.clone());
+        self.pending_records.push(glyph);
+        true
+    }
+
+    fn emoji_pick_selected(&mut self) -> bool {
+        let Some(glyph) = self.emoji_active_entry() else {
+            return false;
+        };
+        self.pending_records.push(glyph.clone());
+        self.pending_insertion = Some(glyph);
+        self.hide();
+        true
+    }
+
+    fn emoji_commit_pending(&mut self) -> bool {
+        if self.pending_glyphs.is_empty() {
+            return false;
+        }
+        let glyphs = self.pending_glyphs.join("");
+        self.pending_glyphs.clear();
+        self.pending_insertion = Some(glyphs);
+        self.hide();
+        true
+    }
+
+    /// Plain Enter or plain click on the emoji grid.
+    pub fn emoji_confirm(&mut self) -> bool {
+        if !self.pending_glyphs.is_empty() {
+            self.emoji_commit_pending()
+        } else {
+            self.emoji_pick_selected()
+        }
+    }
+
+    fn handle_tab(&mut self, shift: bool, ctx: &SourceContext<'_>) -> bool {
+        if let Some(result) =
+            self.autofill
+                .on_tab(self.input.text(), shift, &ctx.home, &path_extract)
+        {
+            self.input.set_text(&result.text);
+            self.selection_start = Some(result.committed_len);
+            self.selection_end = Some(result.text.chars().count());
+            let batch = self.combiner.query_did_change(&result.text, ctx);
+            self.apply_batch(batch);
+            return true;
+        }
+        false
+    }
+
+    /// Dispatch one key event.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &SourceContext<'_>,
+    ) -> KeyOutcome {
+        if !self.visible {
+            return KeyOutcome::Unhandled;
+        }
+        if modifiers.ctrl {
+            self.ctrl_held = true;
+        }
+        if modifiers.shift {
+            self.shift_held = true;
+        }
+        match key {
+            Key::Escape => {
+                self.hide();
+                KeyOutcome::Hide
+            }
+            Key::Enter => {
+                if modifiers.ctrl {
+                    let activation = self.activate_selected_with(true, ctx);
+                    KeyOutcome::Activate(activation)
+                } else if modifiers.shift {
+                    if self.emoji_grid_active() {
+                        self.emoji_append_pending();
+                        KeyOutcome::Handled
+                    } else {
+                        let activation = self.activate_selected_with(false, ctx);
+                        KeyOutcome::Activate(activation)
+                    }
+                } else {
+                    let activation = self.activate_selected(ctx);
+                    if activation.hide {
+                        KeyOutcome::Activate(activation)
+                    } else {
+                        KeyOutcome::Handled
+                    }
+                }
+            }
+            Key::Tab => {
+                if modifiers.shift {
+                    if self.handle_tab(true, ctx) {
+                        return KeyOutcome::Handled;
+                    }
+                    self.move_selection(-1);
+                } else if self.handle_tab(false, ctx) {
+                    return KeyOutcome::Handled;
+                } else {
+                    self.move_selection(1);
+                }
+                KeyOutcome::Handled
+            }
+            Key::Down => {
+                if self.emoji_grid_active() {
+                    self.move_emoji_selection(config::emoji_columns(ctx.config) as i32, ctx.config);
+                } else {
+                    self.move_selection(1);
+                }
+                KeyOutcome::Handled
+            }
+            Key::Up => {
+                if self.emoji_grid_active() {
+                    self.move_emoji_selection(
+                        -(config::emoji_columns(ctx.config) as i32),
+                        ctx.config,
+                    );
+                } else {
+                    self.move_selection(-1);
+                }
+                KeyOutcome::Handled
+            }
+            Key::Left => {
+                if self.emoji_grid_active() {
+                    self.move_emoji_selection(-1, ctx.config);
+                    KeyOutcome::Handled
+                } else {
+                    self.autofill.reset();
+                    self.selection_start = None;
+                    self.selection_end = None;
+                    self.input.handle_key(&key, &modifiers);
+                    KeyOutcome::Handled
+                }
+            }
+            Key::Right => {
+                if self.emoji_grid_active() {
+                    self.move_emoji_selection(1, ctx.config);
+                    KeyOutcome::Handled
+                } else {
+                    if let Some(result) = self.autofill.on_accept(self.input.text(), &path_extract)
+                    {
+                        self.input.set_text(&result.text);
+                        self.selection_start = None;
+                        self.selection_end = None;
+                        KeyOutcome::Handled
+                    } else {
+                        self.selection_start = None;
+                        self.selection_end = None;
+                        self.input.handle_key(&key, &modifiers);
+                        KeyOutcome::Handled
+                    }
+                }
+            }
+            other => {
+                if self.input.handle_key(&other, &modifiers) {
+                    self.selection_start = None;
+                    self.selection_end = None;
+                    let text = self.input.text().to_string();
+                    self.autofill.on_input(&text);
+                    let batch = self.combiner.query_did_change(&text, ctx);
+                    self.apply_batch(batch);
+                    KeyOutcome::Handled
+                } else {
+                    KeyOutcome::Unhandled
+                }
+            }
+        }
+    }
+
+    /// Apply one click at a logical point. Returns an activation when the click
+    /// lands on a row that activates.
+    pub fn click(
+        &mut self,
+        point: tinshell_draw::Point,
+        shift: bool,
+        width: f64,
+        height: f64,
+        ctx: &SourceContext<'_>,
+    ) -> Option<Activation> {
+        let layout = self.layout(width, height, ctx.config);
+        if !point_in(layout.card, point) {
+            self.hide();
+            return None;
+        }
+        for slot in &layout.rows {
+            for (entry_index, rect) in &slot.emoji_cells {
+                if point_in(*rect, point) {
+                    self.emoji_selected = *entry_index;
+                    if shift {
+                        self.emoji_append_pending();
+                        return None;
+                    }
+                    self.emoji_confirm();
+                    return None;
+                }
+            }
+            if let Some(prime) = slot.prime_rect
+                && point_in(prime, point)
+            {
+                self.selected = slot.index;
+                return Some(self.activate_selected_with(true, ctx));
+            }
+            if point_in(slot.rect, point) {
+                self.click_count += 1;
+                if self.click_count > 1 {
+                    return None;
+                }
+                self.selected = slot.index;
+                return self.activate_index(slot.index, ctx);
+            }
+        }
+        None
+    }
+
+    pub fn reset_click_count(&mut self) {
+        self.click_count = 0;
+    }
+
+    pub fn handle_scroll(
+        &mut self,
+        point: tinshell_draw::Point,
+        dy: f64,
+        unit: ScrollUnit,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> bool {
+        let layout = self.layout(width, height, store);
+        for slot in &layout.rows {
+            if let Some(grid) = slot.grid_rect
+                && point_in(grid, point)
+            {
+                return self.apply_emoji_scroll(unit, dy, store);
+            }
+        }
+        if point_in(layout.list, point) {
+            return self.apply_list_scroll(unit, dy, store);
+        }
+        false
+    }
+
+    /// JSON for `launcher debug entry`.
+    pub fn debug_entry(&self) -> String {
+        let text = self.input.text().to_string();
+        let (start, end) = match self.selection_range_chars() {
+            Some((start, end)) => (start as i64, end as i64),
+            None => (-1, -1),
+        };
+        serde_json::json!({
+            "text": text,
+            "cursor": self.input.cursor(),
+            "selectionStart": start,
+            "selectionEnd": end,
+        })
+        .to_string()
+    }
+
+    /// Run a hidden debug query. Errors are returned as the JSON payload.
+    pub fn start_debug_query(
+        &mut self,
+        text: &str,
+        ctx: &SourceContext<'_>,
+    ) -> Result<(), &'static str> {
+        if self.visible {
+            return Err("launcher is open");
+        }
+        if text.trim().is_empty() {
+            return Err("empty query");
+        }
+        let batch = self.combiner.query_did_change(text, ctx);
+        self.apply_batch(batch);
+        Ok(())
+    }
+
+    /// Serialize the settled query state for `launcher debug query`.
+    pub fn debug_snapshot(&self, ctx: &SourceContext<'_>, width: f64, height: f64) -> String {
+        let layout = self.layout(width, height, ctx.config);
+        let natural = layout.card.height;
+        serde_json::json!({
+            "rows": self.results.iter().map(|row| serde_json::json!({
+                "title": row.title,
+                "description": row.description.clone().unwrap_or_default(),
+                "preview": row.preview,
+            })).collect::<Vec<_>>(),
+            "selected": self.selected,
+            "offset": json_num(self.scroll_offset),
+            "viewportPx": json_num(self.viewport_height(ctx.config)),
+            "listHeight": config::list_height(ctx.config),
+            "adjustment": json_num(layout.list_offset_px(self.scroll_offset)),
+            "cardHeight": json_num(natural),
+            "naturalHeight": json_num(natural),
+            "shownHeight": json_num(height),
+        })
+        .to_string()
+    }
+
+    /// JSON for `launcher debug query`.
+    pub fn debug_query(
+        &mut self,
+        text: &str,
+        ctx: &SourceContext<'_>,
+        width: f64,
+        height: f64,
+    ) -> String {
+        if let Err(error) = self.start_debug_query(text, ctx) {
+            return serde_json::json!({ "error": error }).to_string();
+        }
+        self.debug_snapshot(ctx, width, height)
+    }
+
+    /// JSON for `launcher debug scroll`.
+    pub fn debug_scroll(
+        &mut self,
+        unit: &str,
+        dy: f64,
+        target: &str,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> String {
+        let mut consumed = false;
+        if unit != "status" {
+            let scroll_unit = if unit == "wheel" {
+                ScrollUnit::Wheel
+            } else {
+                ScrollUnit::Surface
+            };
+            consumed = if target == "grid" {
+                self.apply_emoji_scroll(scroll_unit, dy, store)
+            } else {
+                self.apply_list_scroll(scroll_unit, dy, store)
+            };
+        }
+        let layout = self.layout(width, height, store);
+        let grid_rows = self.emoji_grid_rows_for(store);
+        let grid_viewport = emoji_grid_height(config::emoji_visible_rows(store));
+        let rows = if target == "grid" {
+            grid_rows
+        } else {
+            self.results.len()
+        };
+        let offset = if target == "grid" {
+            self.emoji_scroll_row as f64
+        } else {
+            self.scroll_offset
+        };
+        let adjustment = if target == "grid" {
+            self.emoji_scroll_row as f64 * EMOJI_ROW_PITCH
+        } else {
+            layout.list_offset_px(self.scroll_offset)
+        };
+        let viewport_px = if target == "grid" {
+            grid_viewport
+        } else {
+            self.viewport_height(store)
+        };
+        serde_json::json!({
+            "target": target,
+            "consumed": consumed,
+            "selected": self.selected,
+            "rows": rows,
+            "offset": json_num(offset),
+            "adjustment": json_num(adjustment),
+            "viewportPx": json_num(viewport_px),
+            "cardHeight": json_num(layout.card.height),
+            "grid": {
+                "rows": grid_rows,
+                "offset": self.emoji_scroll_row,
+                "adjustment": json_num(self.emoji_scroll_row as f64 * EMOJI_ROW_PITCH),
+                "viewportPx": json_num(grid_viewport),
+            },
+        })
+        .to_string()
+    }
+
+    /// Am I over the card at this point?
+    pub fn point_in_card(
+        &self,
+        point: tinshell_draw::Point,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> bool {
+        point_in(self.layout(width, height, store).card, point)
+    }
+}
+
+fn path_extract(text: &str) -> Option<String> {
+    if let Some(arg) = path_bang_argument(text) {
+        return Some(arg);
+    }
+    if is_path_shaped(text) {
+        return Some(text.trim().to_string());
+    }
+    None
+}
+
+fn json_num(value: f64) -> serde_json::Value {
+    if value.fract() == 0.0 && value.abs() < 9e15 {
+        serde_json::Value::from(value as i64)
+    } else {
+        serde_json::Value::from(value)
+    }
+}
+
+fn point_in(rect: Rect, point: tinshell_draw::Point) -> bool {
+    point.x >= rect.x && point.x < rect.right() && point.y >= rect.y && point.y < rect.bottom()
+}
+
+fn parse_paint(text: &str, fallback: Paint) -> Paint {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && let Some(info) = parse_colour(hex)
+    {
+        return Paint::from_rgb8(info.r, info.g, info.b, info.a);
+    }
+    if let Some(info) = parse_colour(trimmed) {
+        return Paint::from_rgb8(info.r, info.g, info.b, info.a);
+    }
+    fallback
+}
+
+fn icon_glyph(name: &str) -> &'static str {
+    match name {
+        "insert-link" => "\u{f0c1}",
+        "folder" | "folder-new" | "folder-new-symbolic" => "\u{e5ff}",
+        "file" | "document-new" | "text-x-generic" => "\u{f15c}",
+        "firefox" => "\u{e745}",
+        "chromium" => "\u{f268}",
+        "accessories-calculator" => "\u{f1ec}",
+        "x-office-calendar" | "appointment-soon" | "clock" => "\u{f073}",
+        "utilities-terminal" => "\u{f120}",
+        "dialog-warning" => "\u{f071}",
+        "dialog-password" | "security-high" => "\u{f023}",
+        "network-server" => "\u{f233}",
+        "camera-photo" => "\u{f030}",
+        "applications-graphics" => "\u{f1fc}",
+        "applications-development" => "\u{f121}",
+        "applications-multimedia" | "video-x-generic" => "\u{f03d}",
+        "package-x-generic" => "\u{f1b2}",
+        "system-search" | "help-browser" => "\u{f002}",
+        "window-close" => "\u{f00d}",
+        "audio-volume-high" => "\u{f028}",
+        "document-open-recent" => "\u{f1da}",
+        "vscode" => "\u{e70c}",
+        _ => "\u{f2db}",
+    }
+}
+
+fn truncate_for_width(text: &str, width: f64, px_per_char: f64) -> String {
+    let cap = cap_chars(width, px_per_char);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= cap {
+        return text.to_string();
+    }
+    let mut out: String = chars.into_iter().take(cap.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn preview_desc_style(style: &UiStyle, selected: bool, width: f64) -> TextStyle {
+    let colour = if selected {
+        Paint::from_rgb8(255, 255, 255, 0.8)
+    } else {
+        style.ink_faint
+    };
+    let mut text = style_text(style, 10.0, colour, TextStyleWeight::Normal);
+    text.wrap_width = Some(width.max(1.0));
+    text.ellipsize = true;
+    text
+}
+
+/// Cubic ease-in-out for the card height animation.
+pub fn ease_cubic_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Card height at animation progress `t` from `from` to `to`.
+pub fn animated_height(from: f64, to: f64, t: f64) -> f64 {
+    (from + (to - from) * ease_cubic_in_out(t)).round()
+}
+
+/// Whether a result row belongs to the emoji section.
+pub fn is_emoji_row(row: &LauncherRow) -> bool {
+    row.category == RowCategory::Emoji
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combiner::test_support::Fixture;
+    use crate::types::EmojiEntry;
+    use tinshell_draw::Point;
+
+    fn emoji_row(count: usize) -> LauncherRow {
+        let mut row = LauncherRow::new(
+            "emoji-section",
+            format!("Emoji - {count} recents"),
+            RowCategory::Emoji,
+        )
+        .action(RowAction::Emoji);
+        row.emoji_entries = (0..count)
+            .map(|index| EmojiEntry {
+                glyph: "😀".into(),
+                name: format!("smile {index}"),
+                keywords: vec![],
+            })
+            .collect();
+        row
+    }
+
+    fn app_row(index: usize) -> LauncherRow {
+        let mut row = LauncherRow::new(
+            format!("app:{index}"),
+            format!("App {index}"),
+            RowCategory::App,
+        )
+        .description("A sample application")
+        .icon("applications-development")
+        .action(RowAction::Spawn(vec!["app".into()]));
+        row.run_prime = Some(Box::new(RowAction::Spawn(vec!["prime".into()])));
+        row.run_stack = Some(Box::new(RowAction::Spawn(vec!["stack".into()])));
+        row
+    }
+
+    #[test]
+    fn layout_centres_card_and_caps_list_height() {
+        let fixture = Fixture::new("window-layout");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        let empty = window.layout(620.0, 420.0, &fixture.config);
+        assert_eq!(empty.card.width, 186.0);
+        assert_eq!(empty.card.x, 217.0);
+        assert_eq!(empty.card.height, 46.0);
+        assert_eq!(empty.list.height, 0.0);
+        assert_eq!(empty.card.y, 187.0);
+
+        window.results = (0..10).map(app_row).collect();
+        let layout = window.layout(620.0, 420.0, &fixture.config);
+        assert_eq!(layout.row_pitch, 44.0);
+        assert_eq!(layout.list_viewport_height, 5.0 * 44.0);
+        assert_eq!(layout.list.height, 220.0);
+        assert_eq!(layout.card.height, 12.0 + 34.0 + 220.0);
+        assert_eq!(layout.card.x + layout.card.width / 2.0, 310.0);
+        assert_eq!(layout.card.y + layout.card.height / 2.0, 210.0);
+        assert!(layout.rows[0].prime_rect.is_some());
+    }
+
+    #[test]
+    fn emoji_layout_uses_pitch_and_visible_rows() {
+        let fixture = Fixture::new("window-emoji-layout");
+        let mut window = LauncherWindow::new();
+        window.results = vec![emoji_row(40)];
+        window.selected = 0;
+        let layout = window.layout(620.0, 420.0, &fixture.config);
+        let slot = &layout.rows[0];
+        assert_eq!(slot.emoji_cells.len(), 32);
+        assert_eq!(slot.grid_rect.unwrap().height, 4.0 * EMOJI_ROW_PITCH);
+        assert_eq!(window.emoji_grid_rows(&fixture.config), 5);
+        window.emoji_scroll_row = 1;
+        let scrolled = window.layout(620.0, 420.0, &fixture.config);
+        assert_eq!(scrolled.rows[0].emoji_cells.len(), 32);
+        assert_eq!(scrolled.rows[0].emoji_cells[0].0, 8);
+        assert_eq!(scrolled.rows[0].emoji_cells[0].1.y, slot.emoji_cells[0].1.y);
+    }
+
+    #[test]
+    fn navigation_wraps_and_emoji_grid_moves_by_rows() {
+        let fixture = Fixture::new("window-nav");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results = vec![emoji_row(80)];
+        window.selected = 0;
+        window.move_emoji_selection(-1, &fixture.config);
+        assert_eq!(window.emoji_selected, 79);
+        window.move_emoji_selection(1, &fixture.config);
+        assert_eq!(window.emoji_selected, 0);
+        window.move_emoji_selection(40, &fixture.config);
+        assert_eq!(window.emoji_selected, 40);
+        assert_eq!(window.emoji_scroll_row, 2);
+        window.results = (0..3).map(app_row).collect();
+        window.selected = 0;
+        window.move_selection(-1);
+        assert_eq!(window.selected, 2);
+        window.move_selection(1);
+        assert_eq!(window.selected, 0);
+    }
+
+    #[test]
+    fn shift_enter_buffers_and_plain_enter_commits_emoji() {
+        let fixture = Fixture::new("window-emoji-commit");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results = vec![emoji_row(8)];
+        window.selected = 0;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        window.handle_key(Key::Enter, shift, &ctx);
+        assert_eq!(window.pending_glyphs, vec!["😀"]);
+        assert!(window.visible);
+        window.emoji_selected = 1;
+        window.handle_key(Key::Enter, Modifiers::default(), &ctx);
+        assert_eq!(window.pending_insertion.as_deref(), Some("😀"));
+        assert!(!window.visible);
+        assert_eq!(window.pending_records.len(), 1);
+    }
+
+    #[test]
+    fn wheel_scroll_steps_list_selection_and_hands_continuous_to_scroller() {
+        let fixture = Fixture::new("window-scroll");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results = (0..10).map(app_row).collect();
+        window.selected = 0;
+        assert!(window.apply_list_scroll(ScrollUnit::Wheel, 1.0, &fixture.config));
+        assert_eq!(window.selected, 1);
+        assert!(!window.apply_list_scroll(ScrollUnit::Surface, -40.0, &fixture.config));
+        let grid = window.apply_emoji_scroll(ScrollUnit::Wheel, 1.0, &fixture.config);
+        assert!(grid);
+        assert_eq!(window.emoji_scroll_row, 0);
+    }
+
+    #[test]
+    fn debug_scroll_reports_list_and_grid_numbers() {
+        let fixture = Fixture::new("window-debug-scroll");
+        let mut window = LauncherWindow::new();
+        window.results = vec![emoji_row(80)];
+        window.selected = 0;
+        let json: serde_json::Value = serde_json::from_str(&window.debug_scroll(
+            "wheel",
+            1.0,
+            "grid",
+            620.0,
+            420.0,
+            &fixture.config,
+        ))
+        .unwrap();
+        assert_eq!(json["consumed"], true);
+        assert_eq!(json["rows"], 10);
+        assert_eq!(json["offset"], 1);
+        window.results = (0..10).map(app_row).collect();
+        window.selected = 0;
+        let surface: serde_json::Value = serde_json::from_str(&window.debug_scroll(
+            "surface",
+            -40.0,
+            "list",
+            620.0,
+            420.0,
+            &fixture.config,
+        ))
+        .unwrap();
+        assert_eq!(surface["consumed"], false);
+        let list: serde_json::Value = serde_json::from_str(&window.debug_scroll(
+            "wheel",
+            1.0,
+            "list",
+            620.0,
+            420.0,
+            &fixture.config,
+        ))
+        .unwrap();
+        assert_eq!(list["selected"], 1);
+        assert_eq!(list["consumed"], true);
+    }
+
+    #[test]
+    fn escape_closes_and_discards_pending_buffer() {
+        let fixture = Fixture::new("window-escape");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results = vec![emoji_row(4)];
+        window.selected = 0;
+        window.emoji_append_pending();
+        assert!(window.visible);
+        let outcome = window.handle_key(Key::Escape, Modifiers::default(), &ctx);
+        assert_eq!(outcome, KeyOutcome::Hide);
+        assert!(!window.visible);
+        assert!(window.pending_glyphs.is_empty());
+    }
+
+    #[test]
+    fn click_outside_closes_and_row_click_activates() {
+        let fixture = Fixture::new("window-click");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results = (0..3).map(app_row).collect();
+        window.click(Point::new(1.0, 1.0), false, 620.0, 420.0, &ctx);
+        assert!(!window.visible);
+        window.show(&ctx);
+        window.results = (0..3).map(app_row).collect();
+        let layout = window.layout(620.0, 420.0, &fixture.config);
+        let centre = Point::new(layout.rows[1].rect.x + 5.0, layout.rows[1].rect.y + 5.0);
+        let activation = window.click(centre, false, 620.0, 420.0, &ctx).unwrap();
+        assert_eq!(activation.selected, 1);
+        assert_eq!(activation.action, RowAction::Spawn(vec!["app".into()]));
+        assert!(!window.visible);
+    }
+
+    #[test]
+    fn tab_autofill_rewrites_bang_argument_with_ghost_selection() {
+        let fixture = Fixture::new("window-autofill");
+        std::fs::create_dir_all(fixture.dir.join("apps/media")).unwrap();
+        std::fs::write(fixture.dir.join("apps/media/ensure-open.sh"), "").unwrap();
+        std::fs::create_dir_all(fixture.dir.join("home/bio")).unwrap();
+        std::fs::write(fixture.dir.join("home/bio/Chapter 1.pdf"), "x").unwrap();
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.set_query("!p ~/bio/chap", &ctx);
+        let outcome = window.handle_key(Key::Tab, Modifiers::default(), &ctx);
+        assert_eq!(outcome, KeyOutcome::Handled);
+        assert!(window.input.text().contains("Chapter 1.pdf"));
+        assert!(window.selection_start.is_some());
+        let debug: serde_json::Value = serde_json::from_str(&window.debug_entry()).unwrap();
+        assert!(debug["selectionEnd"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn rendered_states_are_deterministic_pngs() {
+        let fixture = Fixture::new("window-render");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        let target = RenderTarget::new(620.0, 420.0, 1.0);
+        let empty = window.render_png(target, &fixture.config).unwrap();
+        assert!(empty.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(empty, window.render_png(target, &fixture.config).unwrap());
+
+        window.set_query("1 cup to ml", &ctx);
+        let results = window.render_png(target, &fixture.config).unwrap();
+        assert_ne!(results, empty);
+        assert_eq!(results, window.render_png(target, &fixture.config).unwrap());
+
+        window.results = vec![app_row(0).preview()];
+        window.results[0].title = "ArchWiki: greetd".into();
+        window.results[0].description =
+            Some("greetd is a minimal and flexible login manager daemon.".into());
+        assert_eq!(
+            window.render_png(target, &fixture.config).unwrap(),
+            window.render_png(target, &fixture.config).unwrap()
+        );
+
+        window.results = vec![emoji_row(40)];
+        window.selected = 0;
+        window.emoji_scroll_row = 1;
+        window.pending_glyphs = vec!["😀".into()];
+        let grid = window.render_png(target, &fixture.config).unwrap();
+        assert_eq!(grid, window.render_png(target, &fixture.config).unwrap());
+
+        window.results = (0..12).map(app_row).collect();
+        window.selected = 8;
+        window.follow_selection_with_config(&fixture.config);
+        assert!(window.scroll_offset > 0.0);
+        let scrolled = window
+            .render_png(RenderTarget::new(620.0, 420.0, 2.0), &fixture.config)
+            .unwrap();
+        assert_eq!(
+            scrolled,
+            window
+                .render_png(RenderTarget::new(620.0, 420.0, 2.0), &fixture.config)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rendered_history_and_busy_states_are_deterministic() {
+        let fixture = Fixture::new("window-render-history");
+        let mut window = LauncherWindow::new();
+        window.history = vec!["firefox".into(), "1 cup to ml".into()];
+        window.results = crate::sources::history::history_rows("fire", &window.history);
+        window.selected = 0;
+        let target = RenderTarget::new(620.0, 420.0, 1.0);
+        let history_png = window.render_png(target, &fixture.config).unwrap();
+        assert_eq!(
+            history_png,
+            window.render_png(target, &fixture.config).unwrap()
+        );
+        window.results = vec![app_row(0)];
+        window.busy = false;
+        let idle = window.render_png(target, &fixture.config).unwrap();
+        window.busy = true;
+        let busy = window.render_png(target, &fixture.config).unwrap();
+        assert_ne!(idle, busy);
+        assert_eq!(busy, window.render_png(target, &fixture.config).unwrap());
+    }
+
+    #[test]
+    fn appearance_selection_colour_lands_in_the_render() {
+        let mut fixture = Fixture::new("window-render-appearance");
+        let mut window = LauncherWindow::new();
+        window.visible = true;
+        window.results = vec![app_row(0)];
+        window.selected = 0;
+        let target = RenderTarget::new(400.0, 300.0, 1.0);
+        let base = window.render_png(target, &fixture.config).unwrap();
+        fixture
+            .config
+            .set(
+                "appearance.selectionColour",
+                serde_json::json!("rgba(255, 0, 0, 0.5)"),
+            )
+            .unwrap();
+        let red = window.render_png(target, &fixture.config).unwrap();
+        assert_ne!(base, red);
+        assert_eq!(red, window.render_png(target, &fixture.config).unwrap());
+    }
+}
