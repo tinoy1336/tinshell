@@ -1,0 +1,1183 @@
+//! Browser window state, navigation history, selection, shortcuts and the
+//! multi-window registry.
+
+use serde_json::Value;
+use tinshell_config::ConfigStore;
+use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
+use tinshell_ui::input::{Key, Modifiers};
+
+use crate::actions::{PromptRequest, RowAction, row_action};
+use crate::fs::{
+    DirEntry, FreeSpace, SortKey, SortOrder, SortPolicy, absolute_path, check_dir, clean_name,
+    delete_path, dirname, free_space, mkdir_path, rename_path, trash_path,
+};
+use crate::listing::{DirectoryMonitor, ListingHub, ListingMessage, ReloadDebounce};
+use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView};
+use crate::style::FilesStyle;
+
+/// Listing row height in logical pixels.
+pub const ROW_HEIGHT: f64 = 34.0;
+/// Column header height in logical pixels.
+pub const COLUMN_HEADER_HEIGHT: f64 = 32.0;
+/// Header height including its bottom hairline.
+pub const HEADER_HEIGHT: f64 = 45.0;
+/// Status bar height.
+pub const STATUS_HEIGHT: f64 = 26.0;
+
+/// Trash settings read from config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrashConfig {
+    pub use_trash: bool,
+    pub confirm: bool,
+}
+
+impl TrashConfig {
+    pub fn from_store(store: &ConfigStore) -> Self {
+        Self {
+            use_trash: store
+                .get("trash.useTrash")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            confirm: store
+                .get("trash.confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        }
+    }
+}
+
+/// Settings sampled when a browser window is created.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserOptions {
+    pub width: f64,
+    pub height: f64,
+    pub style: FilesStyle,
+    pub home: String,
+    pub data_home: String,
+    pub preview_settings: PreviewSettings,
+    pub policy: SortPolicy,
+    pub show_hidden: bool,
+    pub trash: TrashConfig,
+    pub reload_debounce_ms: u64,
+}
+
+/// Header and path bar controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserControl {
+    Back,
+    Forward,
+    Up,
+    NewFolder,
+    NewWindow,
+    Hidden,
+    Preview,
+    Reload,
+}
+
+impl BrowserControl {
+    pub const ALL: [BrowserControl; 8] = [
+        BrowserControl::Back,
+        BrowserControl::Forward,
+        BrowserControl::Up,
+        BrowserControl::NewFolder,
+        BrowserControl::NewWindow,
+        BrowserControl::Hidden,
+        BrowserControl::Preview,
+        BrowserControl::Reload,
+    ];
+
+    pub fn id(self) -> u64 {
+        match self {
+            BrowserControl::Back => 1,
+            BrowserControl::Forward => 2,
+            BrowserControl::Up => 3,
+            BrowserControl::NewFolder => 4,
+            BrowserControl::NewWindow => 5,
+            BrowserControl::Hidden => 6,
+            BrowserControl::Preview => 7,
+            BrowserControl::Reload => 8,
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            BrowserControl::Back => "\u{f004d}",
+            BrowserControl::Forward => "\u{f0054}",
+            BrowserControl::Up => "\u{f005d}",
+            BrowserControl::NewFolder => "\u{f0257}",
+            BrowserControl::NewWindow => "\u{f0334}",
+            BrowserControl::Hidden => "\u{f178a}",
+            BrowserControl::Preview => "\u{f0208}",
+            BrowserControl::Reload => "\u{f0453}",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            BrowserControl::Back => "back (Alt+Left)",
+            BrowserControl::Forward => "forward (Alt+Right)",
+            BrowserControl::Up => "parent directory (Backspace / Alt+Up)",
+            BrowserControl::NewFolder => "new folder (Ctrl+N)",
+            BrowserControl::NewWindow => "new window (Ctrl+Shift+N)",
+            BrowserControl::Hidden => "show hidden files (Ctrl+H)",
+            BrowserControl::Preview => "show the preview pane",
+            BrowserControl::Reload => "reload (Ctrl+R)",
+        }
+    }
+}
+
+/// What a key press asked the app to do beyond the window's own state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserKeyOutcome {
+    None,
+    Handled,
+    ToggleHidden,
+    NewFolderPrompt,
+    NewWindow(String),
+    TrashSelected,
+    Open(RowAction),
+}
+
+/// What a header control click asked the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlOutcome {
+    Handled,
+    ToggleHidden,
+    NewFolderPrompt,
+    NewWindow(String),
+}
+
+/// One browser window.
+pub struct BrowserWindow {
+    pub id: u64,
+    pub frame: CardFrame,
+    pub width: f64,
+    pub height: f64,
+    pub style: FilesStyle,
+    pub home: String,
+    pub data_home: String,
+    pub path: String,
+    pub items: Vec<DirEntry>,
+    pub rows: Vec<DirEntry>,
+    pub error: Option<String>,
+    pub generation: u64,
+    pub loading: bool,
+    pub destroyed: bool,
+    pub order: SortOrder,
+    pub policy: SortPolicy,
+    pub show_hidden: bool,
+    pub trash: TrashConfig,
+    pub selection: Option<usize>,
+    pub hover_row: Option<usize>,
+    pub free_space: Option<FreeSpace>,
+    pub back_stack: Vec<String>,
+    pub forward_stack: Vec<String>,
+    pub pending_reveal: Option<String>,
+    pub path_bar: PathBarState,
+    pub scroll: tinshell_ui::ScrollState,
+    pub preview: PreviewView,
+    pub preview_session: PreviewSession,
+    pub preview_settings: PreviewSettings,
+    pub header_state: CardHeaderState,
+    pub hover_control: Option<BrowserControl>,
+    pub pressed_control: Option<BrowserControl>,
+    pub status: CardStatusBar,
+    pub monitor: DirectoryMonitor,
+    pub debounce: ReloadDebounce,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl BrowserWindow {
+    /// Build one window for `path`; the caller starts the listing with
+    /// [`BrowserWindow::start_listing`].
+    pub fn new(id: u64, path: impl Into<String>, options: BrowserOptions) -> Self {
+        let path = path.into();
+        let frame = CardFrame::new(
+            CardFrameSpec::new("files", "files", options.width, options.height)
+                .min_size(520.0, 360.0),
+        );
+        let mut frame = frame;
+        frame.set_title(path.clone());
+        let mut path_bar = PathBarState::new();
+        path_bar.set_path(path.clone());
+        let preview_session = PreviewSession::seeded(options.preview_settings);
+        let mut preview = PreviewView::new();
+        preview.sync_layout(preview_session, options.preview_settings);
+        let monitor = DirectoryMonitor::new(&path);
+        let mut window = Self {
+            id,
+            frame,
+            width: options.width,
+            height: options.height,
+            style: options.style,
+            home: options.home,
+            data_home: options.data_home,
+            path,
+            items: Vec::new(),
+            rows: Vec::new(),
+            error: None,
+            generation: 0,
+            loading: false,
+            destroyed: false,
+            order: SortOrder::default(),
+            policy: options.policy,
+            show_hidden: options.show_hidden,
+            trash: options.trash,
+            selection: None,
+            hover_row: None,
+            free_space: None,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            pending_reveal: None,
+            path_bar,
+            scroll: tinshell_ui::ScrollState::default(),
+            preview,
+            preview_session,
+            preview_settings: options.preview_settings,
+            header_state: CardHeaderState::default(),
+            hover_control: None,
+            pressed_control: None,
+            status: CardStatusBar::new(),
+            monitor,
+            debounce: ReloadDebounce::new(options.reload_debounce_ms),
+            cancel: None,
+        };
+        window.update_status();
+        window
+    }
+
+    /// Query free space and start the first listing for the current path.
+    pub fn start_listing(&mut self, hub: &ListingHub) {
+        self.free_space = free_space(&self.path);
+        self.monitor = DirectoryMonitor::new(&self.path);
+        self.reload(hub);
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.preview.is_full()
+    }
+
+    fn cancel_listing(&mut self) {
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn start_worker(&mut self, hub: &ListingHub) {
+        self.loading = true;
+        match hub.start(self.id, self.generation, &self.path) {
+            Ok(cancel) => self.cancel = Some(cancel),
+            Err(message) => {
+                self.loading = false;
+                self.error = Some(message);
+                self.update_status();
+            }
+        }
+    }
+
+    /// Re-enumerate the current directory.
+    pub fn reload(&mut self, hub: &ListingHub) {
+        if self.destroyed {
+            return;
+        }
+        self.generation += 1;
+        self.cancel_listing();
+        self.debounce.cancel();
+        self.start_worker(hub);
+    }
+
+    /// Show a resolved path without touching history.
+    pub fn set_path(&mut self, path: &str, hub: &ListingHub) {
+        if self.destroyed {
+            return;
+        }
+        self.cancel_listing();
+        self.generation += 1;
+        self.debounce.cancel();
+        self.path = path.to_string();
+        self.monitor = DirectoryMonitor::new(path);
+        self.free_space = free_space(path);
+        self.frame.set_title(path);
+        self.path_bar.set_path(path);
+        self.start_worker(hub);
+    }
+
+    /// Navigate to a path, recording history.
+    pub fn navigate(&mut self, path: &str, hub: &ListingHub) {
+        if path == self.path {
+            return;
+        }
+        if !self.path.is_empty() {
+            self.back_stack.push(self.path.clone());
+        }
+        self.forward_stack.clear();
+        self.set_path(path, hub);
+    }
+
+    pub fn back(&mut self, hub: &ListingHub) {
+        let Some(target) = self.back_stack.pop() else {
+            return;
+        };
+        self.forward_stack.push(self.path.clone());
+        self.set_path(&target, hub);
+    }
+
+    pub fn forward(&mut self, hub: &ListingHub) {
+        let Some(target) = self.forward_stack.pop() else {
+            return;
+        };
+        self.back_stack.push(self.path.clone());
+        self.set_path(&target, hub);
+    }
+
+    pub fn up(&mut self, hub: &ListingHub) {
+        let parent = dirname(&self.path);
+        if parent == self.path {
+            return;
+        }
+        self.navigate(&parent, hub);
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    /// Navigate from a typed path after resolving and checking it.
+    pub fn commit_typed_path(&mut self, text: &str, hub: &ListingHub) -> bool {
+        let target = absolute_path(text, &self.home);
+        if let Err(error) = check_dir(&target) {
+            let message = if error.is_empty() {
+                "cannot open directory".to_string()
+            } else {
+                error
+            };
+            self.set_error(Some(message));
+            return false;
+        }
+        self.navigate(&target, hub);
+        true
+    }
+
+    /// Apply a finished background listing. Stale generations are discarded.
+    pub fn apply_listing(&mut self, message: ListingMessage) {
+        if self.destroyed || message.window_id != self.id || message.generation != self.generation {
+            return;
+        }
+        self.loading = false;
+        match message.result {
+            Ok(items) => {
+                self.items = items;
+                self.error = None;
+            }
+            Err(crate::fs::ListError::Cancelled) => return,
+            Err(crate::fs::ListError::Failed(message)) => {
+                self.items.clear();
+                self.error = Some(message);
+            }
+        }
+        self.rerender();
+    }
+
+    /// Advance the directory monitor and debounce timer.
+    pub fn tick(&mut self, now_ms: u64, hub: &ListingHub) {
+        if self.destroyed {
+            return;
+        }
+        if self.monitor.changed() {
+            self.debounce.schedule(now_ms);
+        }
+        if self.debounce.due(now_ms) {
+            self.reload(hub);
+        }
+    }
+
+    /// Apply live config, state and preview settings to this window.
+    pub fn sync_live(
+        &mut self,
+        policy: SortPolicy,
+        show_hidden: bool,
+        preview_settings: PreviewSettings,
+        trash: TrashConfig,
+    ) {
+        if self.destroyed {
+            return;
+        }
+        let view_changed = self.policy != policy || self.show_hidden != show_hidden;
+        let preview_changed = self.preview_settings != preview_settings;
+        self.policy = policy;
+        self.show_hidden = show_hidden;
+        self.trash = trash;
+        self.preview_settings = preview_settings;
+        if view_changed {
+            self.rerender();
+        } else if preview_changed {
+            self.sync_preview_layout();
+            self.follow_preview();
+            self.update_status();
+        }
+    }
+
+    pub fn set_show_hidden(&mut self, show_hidden: bool) {
+        if self.show_hidden == show_hidden {
+            return;
+        }
+        self.show_hidden = show_hidden;
+        self.rerender();
+    }
+
+    fn sync_preview_layout(&mut self) {
+        self.preview
+            .sync_layout(self.preview_session, self.preview_settings);
+    }
+
+    fn follow_preview(&mut self) {
+        if !self.preview.enabled {
+            self.preview.clear();
+            return;
+        }
+        let selected = self.selected().cloned();
+        self.preview.follow(selected.as_ref());
+    }
+
+    /// Re-filter and sort the cached listing, then restore selection.
+    pub fn rerender(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        let prev_path = self.selected().map(|entry| entry.path.clone());
+        let visible = self.policy.visible_columns();
+        if !visible.contains(&self.order.key) {
+            self.order.key = SortKey::Name;
+        }
+        self.rows.clear();
+        self.rows.extend(
+            self.items
+                .iter()
+                .filter(|entry| self.show_hidden || !entry.hidden)
+                .cloned(),
+        );
+        let order = self.order;
+        let policy = self.policy;
+        self.rows
+            .sort_by(|left, right| policy.compare(left, right, order));
+        self.sync_preview_layout();
+        let mut next = None;
+        if let Some(target) = self.pending_reveal.take() {
+            next = self.rows.iter().position(|entry| entry.path == target);
+        }
+        if next.is_none()
+            && let Some(prev) = prev_path
+        {
+            next = self.rows.iter().position(|entry| entry.path == prev);
+        }
+        if next.is_none() && !self.rows.is_empty() {
+            next = Some(0);
+        }
+        self.selection = next;
+        self.hover_row = None;
+        self.update_scroll_bounds();
+        self.follow_preview();
+        self.update_status();
+    }
+
+    fn viewport_height(&self) -> f64 {
+        (self.height - HEADER_HEIGHT - STATUS_HEIGHT - COLUMN_HEADER_HEIGHT).max(0.0)
+    }
+
+    fn update_scroll_bounds(&mut self) {
+        let content = self.rows.len() as f64 * ROW_HEIGHT;
+        let viewport = self.viewport_height();
+        self.scroll.resize(content, viewport);
+    }
+
+    pub fn selected(&self) -> Option<&DirEntry> {
+        self.selection.and_then(|index| self.rows.get(index))
+    }
+
+    pub fn selected_path(&self) -> Option<&str> {
+        self.selected().map(|entry| entry.path.as_str())
+    }
+
+    /// Select one row by index and move the preview to it.
+    pub fn select(&mut self, index: Option<usize>) {
+        let next = index.and_then(|candidate| {
+            if self.rows.is_empty() {
+                None
+            } else {
+                Some(candidate.min(self.rows.len() - 1))
+            }
+        });
+        self.selection = next;
+        if let Some(index) = next {
+            self.scroll.ensure_visible(index, ROW_HEIGHT);
+        }
+        self.follow_preview();
+        self.update_status();
+    }
+
+    pub fn click_row(&mut self, index: usize) {
+        self.select(Some(index));
+    }
+
+    /// Step selection by `delta`, clamped to the rows.
+    pub fn step_selection(&mut self, delta: isize) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let current = self.selection.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, self.rows.len() as isize - 1);
+        self.select(Some(next as usize));
+        true
+    }
+
+    /// Enter on the selected row.
+    pub fn open_selected(&mut self, hub: &ListingHub) -> Option<RowAction> {
+        let entry = self.selected()?.clone();
+        self.open_entry(&entry, hub)
+    }
+
+    /// Activate one row: directories navigate, other rows return a launch action.
+    pub fn open_entry(&mut self, entry: &DirEntry, hub: &ListingHub) -> Option<RowAction> {
+        let action = row_action(entry);
+        if let RowAction::Navigate(target) = &action {
+            self.navigate(target, hub);
+            return None;
+        }
+        Some(action)
+    }
+
+    /// Activate a row by index.
+    pub fn activate_row(&mut self, index: usize, hub: &ListingHub) -> Option<RowAction> {
+        self.select(Some(index));
+        self.open_selected(hub)
+    }
+
+    /// Sort by one column; a second click inverts the direction.
+    pub fn sort_by_column(&mut self, key: SortKey) {
+        if !self.policy.visible_columns().contains(&key) {
+            return;
+        }
+        if self.order.key == key {
+            self.order.ascending = !self.order.ascending;
+        } else {
+            self.order = SortOrder {
+                key,
+                ascending: true,
+            };
+        }
+        self.rerender();
+    }
+
+    pub fn toggle_preview(&mut self, store: &mut PreviewStore) {
+        self.preview_session.toggle(store);
+        self.preview_settings = store.settings();
+        self.sync_preview_layout();
+        self.follow_preview();
+    }
+
+    pub fn set_error(&mut self, message: Option<String>) {
+        self.error = message;
+        self.update_status();
+    }
+
+    /// Status line text: error, or selection, count and free space.
+    pub fn status_text(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("error: {error}");
+        }
+        let mut parts = Vec::new();
+        if let Some(selected) = self.selected() {
+            let mut lead = selected.display_name.clone();
+            if selected.is_dir {
+                lead.push('/');
+            }
+            parts.push(lead);
+        }
+        parts.push(format!(
+            "{} item{}",
+            self.rows.len(),
+            if self.rows.len() == 1 { "" } else { "s" }
+        ));
+        if let Some(space) = self.free_space
+            && space.total > 0
+        {
+            parts.push(format!("{} free", crate::fs::format_bytes(space.free)));
+        }
+        parts.join("  ·  ")
+    }
+
+    pub fn empty_text(&self) -> &'static str {
+        if self.error.is_some() {
+            "cannot read this folder"
+        } else {
+            "empty folder"
+        }
+    }
+
+    pub fn update_status(&mut self) {
+        self.status.set_text(self.status_text());
+    }
+
+    /// Create a directory in the current directory.
+    pub fn mkdir(&mut self, name: &str, hub: &ListingHub) -> Result<(), String> {
+        let clean = clean_name(name);
+        if clean.is_empty() {
+            return Err("invalid name".to_string());
+        }
+        let target = crate::fs::join(&self.path, &clean);
+        mkdir_path(&target)?;
+        self.reload(hub);
+        Ok(())
+    }
+
+    /// Rename the selected entry.
+    pub fn rename_selected(&mut self, new_name: &str, hub: &ListingHub) -> Result<(), String> {
+        let Some(selected) = self.selected().cloned() else {
+            return Err("nothing selected".to_string());
+        };
+        rename_path(&selected.path, new_name)?;
+        self.reload(hub);
+        Ok(())
+    }
+
+    /// Move or delete one path and reload on success.
+    pub fn remove_entry(
+        &mut self,
+        path: &str,
+        use_trash: bool,
+        hub: &ListingHub,
+    ) -> Result<(), String> {
+        let result = if use_trash {
+            trash_path(path, &self.data_home)
+        } else {
+            delete_path(path)
+        };
+        match result {
+            Ok(()) => {
+                self.reload(hub);
+                Ok(())
+            }
+            Err(error) => {
+                self.set_error(Some(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+    /// Navigate to a target's parent and select it after the listing lands.
+    pub fn reveal(&mut self, target: &str, hub: &ListingHub) -> Result<(), String> {
+        let absolute = absolute_path(target, &self.home);
+        let parent = dirname(&absolute);
+        self.pending_reveal = Some(absolute);
+        if self.path == parent {
+            self.reload(hub);
+        } else {
+            self.navigate(&parent, hub);
+        }
+        Ok(())
+    }
+
+    /// Build the prompt request for trashing the selected entry.
+    pub fn trash_prompt(&self) -> Option<PromptRequest> {
+        let selected = self.selected()?;
+        Some(PromptRequest::ConfirmTrash {
+            window_id: self.id,
+            path: selected.path.clone(),
+            display_name: selected.display_name.clone(),
+            is_dir: selected.is_dir,
+            use_trash: self.trash.use_trash,
+        })
+    }
+
+    /// Build the prompt request for the new-folder dialog.
+    pub fn new_folder_prompt(&self) -> PromptRequest {
+        PromptRequest::NewFolder {
+            window_id: self.id,
+            dir: self.path.clone(),
+        }
+    }
+
+    /// Control click: run internal controls and report app-level ones.
+    pub fn click_control(
+        &mut self,
+        control: BrowserControl,
+        hub: &ListingHub,
+        preview_store: &mut PreviewStore,
+    ) -> ControlOutcome {
+        match control {
+            BrowserControl::Back => {
+                self.back(hub);
+                ControlOutcome::Handled
+            }
+            BrowserControl::Forward => {
+                self.forward(hub);
+                ControlOutcome::Handled
+            }
+            BrowserControl::Up => {
+                self.up(hub);
+                ControlOutcome::Handled
+            }
+            BrowserControl::Reload => {
+                self.reload(hub);
+                ControlOutcome::Handled
+            }
+            BrowserControl::Preview => {
+                self.toggle_preview(preview_store);
+                ControlOutcome::Handled
+            }
+            BrowserControl::Hidden => ControlOutcome::ToggleHidden,
+            BrowserControl::NewFolder => ControlOutcome::NewFolderPrompt,
+            BrowserControl::NewWindow => ControlOutcome::NewWindow(self.path.clone()),
+        }
+    }
+
+    /// Window-level key handling: path edit keys, list keys and shortcuts.
+    pub fn handle_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        hub: &ListingHub,
+    ) -> BrowserKeyOutcome {
+        if self.path_bar.is_editing() {
+            return self.handle_path_edit_key(key, modifiers, hub);
+        }
+        if modifiers.ctrl && modifiers.shift && matches!(key, Key::Character('N')) {
+            return BrowserKeyOutcome::NewWindow(self.path.clone());
+        }
+        if modifiers.ctrl && !modifiers.shift && key == Key::Character('n') {
+            return BrowserKeyOutcome::NewFolderPrompt;
+        }
+        if modifiers.ctrl && modifiers.shift && key == Key::Character('n') {
+            return BrowserKeyOutcome::NewWindow(self.path.clone());
+        }
+        if modifiers.ctrl && key == Key::Character('h') {
+            return BrowserKeyOutcome::ToggleHidden;
+        }
+        if modifiers.ctrl && key == Key::Character('r') {
+            self.reload(hub);
+            return BrowserKeyOutcome::Handled;
+        }
+        if modifiers.ctrl && key == Key::Character('l') {
+            self.path_bar.begin_edit();
+            return BrowserKeyOutcome::Handled;
+        }
+        if modifiers.alt && key == Key::Left {
+            self.back(hub);
+            return BrowserKeyOutcome::Handled;
+        }
+        if modifiers.alt && key == Key::Right {
+            self.forward(hub);
+            return BrowserKeyOutcome::Handled;
+        }
+        if modifiers.alt && key == Key::Up {
+            self.up(hub);
+            return BrowserKeyOutcome::Handled;
+        }
+        if !modifiers.ctrl && !modifiers.alt && key == Key::Backspace {
+            self.up(hub);
+            return BrowserKeyOutcome::Handled;
+        }
+        if !modifiers.ctrl && !modifiers.alt && key == Key::Delete {
+            return BrowserKeyOutcome::TrashSelected;
+        }
+        if modifiers.ctrl || modifiers.alt {
+            return BrowserKeyOutcome::None;
+        }
+        match key {
+            Key::Down => {
+                self.step_selection(1);
+                BrowserKeyOutcome::Handled
+            }
+            Key::Up => {
+                self.step_selection(-1);
+                BrowserKeyOutcome::Handled
+            }
+            Key::Home => {
+                self.select(Some(0));
+                BrowserKeyOutcome::Handled
+            }
+            Key::End => {
+                if let Some(last) = self.rows.len().checked_sub(1) {
+                    self.select(Some(last));
+                }
+                BrowserKeyOutcome::Handled
+            }
+            Key::PageDown => {
+                let step = (self.viewport_height() / ROW_HEIGHT).floor().max(1.0) as isize;
+                self.step_selection(step);
+                BrowserKeyOutcome::Handled
+            }
+            Key::PageUp => {
+                let step = (self.viewport_height() / ROW_HEIGHT).floor().max(1.0) as isize;
+                self.step_selection(-step);
+                BrowserKeyOutcome::Handled
+            }
+            Key::Enter => match self.open_selected(hub) {
+                Some(action) => BrowserKeyOutcome::Open(action),
+                None => BrowserKeyOutcome::Handled,
+            },
+            Key::Escape => BrowserKeyOutcome::None,
+            _ => BrowserKeyOutcome::None,
+        }
+    }
+
+    fn handle_path_edit_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        hub: &ListingHub,
+    ) -> BrowserKeyOutcome {
+        if modifiers.ctrl || modifiers.alt {
+            return BrowserKeyOutcome::None;
+        }
+        match key {
+            Key::Enter => {
+                let text = self.path_bar.input().text().to_string();
+                if self.commit_typed_path(&text, hub) {
+                    self.path_bar.end_edit();
+                }
+                BrowserKeyOutcome::Handled
+            }
+            Key::Escape => {
+                self.path_bar.end_edit();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Backspace => {
+                self.path_bar.input_mut().backspace();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Delete => {
+                self.path_bar.input_mut().delete();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Left => {
+                self.path_bar.input_mut().move_left();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Right => {
+                self.path_bar.input_mut().move_right();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Home => {
+                self.path_bar.input_mut().move_home();
+                BrowserKeyOutcome::Handled
+            }
+            Key::End => {
+                self.path_bar.input_mut().move_end();
+                BrowserKeyOutcome::Handled
+            }
+            Key::Character(ch) => {
+                self.path_bar.input_mut().insert_char(ch);
+                BrowserKeyOutcome::Handled
+            }
+            _ => BrowserKeyOutcome::Handled,
+        }
+    }
+
+    /// Handle a click on the path bar tail, entering edit mode.
+    pub fn click_path_tail(&mut self) {
+        self.path_bar.begin_edit();
+    }
+
+    /// Navigate from a path bar segment target.
+    pub fn navigate_segment(&mut self, target: &str, hub: &ListingHub) {
+        self.navigate(target, hub);
+    }
+
+    /// The previewed entry when the preview's open action fires, checked
+    /// against the path the pane holds.
+    pub fn preview_open_target(&self, path: &str) -> Option<DirEntry> {
+        self.preview.open_target(path)
+    }
+
+    /// Run the preview's open action for `path`, navigating directly or
+    /// returning a launch action.
+    pub fn preview_open_action(&mut self, path: &str, hub: &ListingHub) -> Option<RowAction> {
+        let entry = self.preview_open_target(path)?;
+        let action = row_action(&entry);
+        if let RowAction::Navigate(target) = &action {
+            self.navigate(target, hub);
+            return None;
+        }
+        Some(action)
+    }
+
+    /// Release playback/decoded state and mark the window destroyed.
+    pub fn teardown(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        self.cancel_listing();
+        self.monitor.cancel();
+        self.debounce.cancel();
+        self.preview.clear();
+        self.items.clear();
+        self.rows.clear();
+        self.rows.shrink_to_fit();
+        self.items.shrink_to_fit();
+        self.frame.close();
+        self.frame.destroy();
+    }
+}
+
+/// Open browser windows, oldest first.
+pub struct BrowserRegistry {
+    windows: Vec<BrowserWindow>,
+    active: Option<u64>,
+    next_id: u64,
+}
+
+impl Default for BrowserRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrowserRegistry {
+    pub fn new() -> Self {
+        Self {
+            windows: Vec::new(),
+            active: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn push(&mut self, window: BrowserWindow) {
+        let id = window.id;
+        self.windows.push(window);
+        self.active = Some(id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub fn focus(&mut self, id: u64) {
+        if self.windows.iter().any(|window| window.id == id) {
+            self.active = Some(id);
+        }
+    }
+
+    pub fn active(&self) -> Option<&BrowserWindow> {
+        self.active
+            .and_then(|id| self.windows.iter().find(|window| window.id == id))
+            .or_else(|| self.windows.last())
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut BrowserWindow> {
+        let id = self
+            .active
+            .filter(|id| self.windows.iter().any(|window| window.id == *id))
+            .or_else(|| self.windows.last().map(|window| window.id));
+        id.and_then(|id| self.windows.iter_mut().find(|window| window.id == id))
+    }
+
+    pub fn get(&self, id: u64) -> Option<&BrowserWindow> {
+        self.windows.iter().find(|window| window.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut BrowserWindow> {
+        self.windows.iter_mut().find(|window| window.id == id)
+    }
+
+    pub fn windows(&self) -> &[BrowserWindow] {
+        &self.windows
+    }
+
+    pub fn windows_mut(&mut self) -> &mut [BrowserWindow] {
+        &mut self.windows
+    }
+
+    /// Remove one window after teardown, moving focus to the newest survivor.
+    pub fn remove(&mut self, id: u64) -> Option<BrowserWindow> {
+        let index = self.windows.iter().position(|window| window.id == id)?;
+        let window = self.windows.remove(index);
+        if self.active == Some(id) {
+            self.active = self.windows.last().map(|window| window.id);
+        }
+        Some(window)
+    }
+
+    /// Close the active window through its teardown path.
+    pub fn close_active(&mut self) -> bool {
+        let Some(id) = self.active().map(|window| window.id) else {
+            return false;
+        };
+        if let Some(mut window) = self.remove(id) {
+            window.teardown();
+        }
+        true
+    }
+
+    /// Close every window.
+    pub fn close_all(&mut self) {
+        let ids: Vec<u64> = self.windows.iter().map(|window| window.id).collect();
+        for id in ids {
+            if let Some(mut window) = self.remove(id) {
+                window.teardown();
+            }
+        }
+        self.active = None;
+    }
+
+    pub fn set_error_for(&mut self, id: u64, message: impl Into<String>) {
+        if let Some(window) = self.get_mut(id) {
+            window.set_error(Some(message.into()));
+        }
+    }
+
+    pub fn apply_listing(&mut self, message: ListingMessage) {
+        if let Some(window) = self.get_mut(message.window_id) {
+            window.apply_listing(message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::{EntryKind, SortPolicy};
+    use tinshell_ui::input::Key;
+
+    fn options() -> BrowserOptions {
+        BrowserOptions {
+            width: 620.0,
+            height: 390.0,
+            style: FilesStyle::default(),
+            home: "/home/tester".into(),
+            data_home: "/home/tester/.local/share".into(),
+            preview_settings: PreviewSettings::default(),
+            policy: SortPolicy {
+                dirs_first: true,
+                show_size: true,
+                show_modified: true,
+            },
+            show_hidden: false,
+            trash: TrashConfig {
+                use_trash: true,
+                confirm: true,
+            },
+            reload_debounce_ms: 300,
+        }
+    }
+
+    fn entry(name: &str, is_dir: bool) -> DirEntry {
+        DirEntry {
+            name: name.into(),
+            display_name: name.into(),
+            path: format!("/tmp/demo/{name}"),
+            kind: if is_dir {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            is_dir,
+            is_symlink: false,
+            is_executable: false,
+            hidden: name.starts_with('.'),
+            size: 1,
+            modified_ms: 10,
+        }
+    }
+
+    #[test]
+    fn teardown_releases_rows_preview_and_frame_state() {
+        let mut window = BrowserWindow::new(1, "/tmp/demo", options());
+        window.items = vec![entry("alpha", true), entry("note.txt", false)];
+        window.rerender();
+        window.select(Some(1));
+        window.policy.show_size = false;
+        assert_eq!(window.rows.len(), 2);
+        window.teardown();
+        assert!(window.destroyed);
+        assert!(window.rows.is_empty());
+        assert!(window.items.is_empty());
+        assert!(window.preview.current.is_none());
+        assert!(matches!(
+            window.preview.content,
+            crate::preview::PreviewContent::Empty
+        ));
+        assert!(window.frame.is_destroyed());
+        assert_eq!(window.monitor.path(), None);
+        window.teardown();
+    }
+
+    #[test]
+    fn key_map_covers_shortcuts_path_edit_and_selection() {
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, "/tmp/demo", options());
+        window.items = vec![entry("alpha", true), entry("note.txt", false)];
+        window.rerender();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            window.handle_key(Key::Character('h'), ctrl, &hub),
+            BrowserKeyOutcome::ToggleHidden
+        );
+        assert_eq!(
+            window.handle_key(Key::Character('n'), ctrl, &hub),
+            BrowserKeyOutcome::NewFolderPrompt
+        );
+        assert_eq!(
+            window.handle_key(Key::Character('N'), ctrl_shift, &hub),
+            BrowserKeyOutcome::NewWindow("/tmp/demo".to_string())
+        );
+        assert_eq!(
+            window.handle_key(Key::Down, Modifiers::default(), &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(window.selected().unwrap().name, "note.txt");
+        assert_eq!(
+            window.handle_key(Key::Up, Modifiers::default(), &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert_eq!(window.selected().unwrap().name, "alpha");
+        assert!(window.step_selection(-1));
+        assert_eq!(window.selected().unwrap().name, "alpha");
+        assert_eq!(
+            window.handle_key(Key::Character('l'), ctrl, &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(window.path_bar.is_editing());
+        assert_eq!(
+            window.handle_key(Key::Character('x'), Modifiers::default(), &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(window.path_bar.input().text().ends_with('x'));
+        assert_eq!(
+            window.handle_key(Key::Escape, Modifiers::default(), &hub),
+            BrowserKeyOutcome::Handled
+        );
+        assert!(!window.path_bar.is_editing());
+        window.set_error(Some("boom".into()));
+        assert_eq!(window.status_text(), "error: boom");
+        window.set_error(None);
+        assert!(window.status_text().contains("2 items"));
+    }
+}

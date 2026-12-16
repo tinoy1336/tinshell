@@ -1,4 +1,13 @@
-//! Directory listing entry model and sort policy.
+//! Directory entries, sorting, formatting, path helpers and filesystem
+//! operations for the file browser.
+
+use std::cmp::Ordering;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tinshell_config::ConfigStore;
@@ -16,11 +25,45 @@ pub enum EntryKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
+    pub display_name: String,
     pub path: String,
     pub kind: EntryKind,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_executable: bool,
     pub hidden: bool,
-    pub size: Option<u64>,
-    pub modified: Option<u64>,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+impl DirEntry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Directory
+    }
+}
+
+/// Column a listing sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+}
+
+/// Listing sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortOrder {
+    pub key: SortKey,
+    pub ascending: bool,
+}
+
+impl Default for SortOrder {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Name,
+            ascending: true,
+        }
+    }
 }
 
 /// Sort and column preferences read from the live files config.
@@ -51,31 +94,836 @@ impl SortPolicy {
 
     /// Sort entries by name, directories before files when configured.
     pub fn sort(&self, entries: &mut [DirEntry]) {
-        entries.sort_by(|left, right| {
-            if self.dirs_first {
-                let left_dir = left.kind == EntryKind::Directory;
-                let right_dir = right.kind == EntryKind::Directory;
-                if left_dir != right_dir {
-                    return right_dir.cmp(&left_dir);
-                }
+        self.sort_with(entries, SortOrder::default());
+    }
+
+    /// Sort entries by the chosen column and direction.
+    pub fn sort_with(&self, entries: &mut [DirEntry], order: SortOrder) {
+        entries.sort_by(|left, right| self.compare(left, right, order));
+    }
+
+    pub fn compare(&self, left: &DirEntry, right: &DirEntry, order: SortOrder) -> Ordering {
+        if self.dirs_first && left.is_dir != right.is_dir {
+            return if left.is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        if order.key != SortKey::Name {
+            let by_key = match order.key {
+                SortKey::Size => left.size.cmp(&right.size),
+                SortKey::Modified => left.modified_ms.cmp(&right.modified_ms),
+                SortKey::Name => Ordering::Equal,
+            };
+            let signed = if order.ascending {
+                by_key
+            } else {
+                by_key.reverse()
+            };
+            if signed != Ordering::Equal {
+                return signed;
             }
-            left.name.cmp(&right.name)
+        }
+        let by_name = compare_names(&left.display_name, &right.display_name);
+        if order.key == SortKey::Name && !order.ascending {
+            by_name.reverse()
+        } else {
+            by_name
+        }
+    }
+
+    /// Column keys currently on screen; the name column is always present.
+    pub fn visible_columns(&self) -> Vec<SortKey> {
+        let mut keys = vec![SortKey::Name];
+        if self.show_size {
+            keys.push(SortKey::Size);
+        }
+        if self.show_modified {
+            keys.push(SortKey::Modified);
+        }
+        keys
+    }
+}
+
+fn compare_names(left: &str, right: &str) -> Ordering {
+    left.to_lowercase()
+        .cmp(&right.to_lowercase())
+        .then_with(|| left.cmp(right))
+}
+
+/// Free and total bytes for a filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeSpace {
+    pub free: u64,
+    pub total: u64,
+}
+
+/// One directory listing failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    Cancelled,
+    Failed(String),
+}
+
+/// List a directory. Symlinks stay symlinks and dot entries are dropped.
+pub fn list_dir(dir: &str) -> Result<Vec<DirEntry>, String> {
+    match list_dir_cancellable(dir, &AtomicBool::new(false)) {
+        Ok(entries) => Ok(entries),
+        Err(ListError::Cancelled) => Err("cancelled".to_string()),
+        Err(ListError::Failed(message)) => Err(message),
+    }
+}
+
+/// List a directory and stop early when `cancel` is set.
+pub fn list_dir_cancellable(dir: &str, cancel: &AtomicBool) -> Result<Vec<DirEntry>, ListError> {
+    let read = fs::read_dir(dir).map_err(|error| ListError::Failed(friendly_error_for(&error)))?;
+    let mut items = Vec::new();
+    for entry in read {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            return Err(ListError::Cancelled);
+        }
+        let entry = entry.map_err(|error| ListError::Failed(friendly_error_for(&error)))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let path = join(dir, &name);
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(ListError::Failed(friendly_error_for(&error)));
+            }
+        };
+        let file_type = meta.file_type();
+        let is_dir = file_type.is_dir();
+        let is_symlink = file_type.is_symlink();
+        let kind = if is_dir {
+            EntryKind::Directory
+        } else if is_symlink {
+            EntryKind::Symlink
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        let mode = meta.permissions().mode();
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs().saturating_mul(1000))
+            .unwrap_or(0);
+        items.push(DirEntry {
+            display_name: name.clone(),
+            hidden: name.starts_with('.'),
+            name,
+            path,
+            kind,
+            is_dir,
+            is_symlink,
+            is_executable: mode & 0o111 != 0,
+            size: meta.len(),
+            modified_ms,
         });
     }
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err(ListError::Cancelled);
+    }
+    Ok(items)
+}
+
+/// Size label for a listing row; directories show no size.
+pub fn listing_size_text(entry: &DirEntry) -> String {
+    if entry.is_dir {
+        String::new()
+    } else {
+        format_bytes(entry.size)
+    }
+}
+
+/// Modified label for a listing row.
+pub fn listing_modified_text(entry: &DirEntry) -> String {
+    if entry.modified_ms == 0 {
+        String::new()
+    } else {
+        format_date(entry.modified_ms)
+    }
+}
+
+/// Format a byte count for the status bar and size column.
+pub fn format_bytes(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut index = 0usize;
+    loop {
+        value /= 1024.0;
+        if value < 1024.0 || index == units.len() - 1 {
+            break;
+        }
+        index += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", units[index])
+    } else {
+        format!("{value:.1} {}", units[index])
+    }
+}
+
+/// Format a byte count for the preview details pane.
+pub fn format_details_bytes(n: u64) -> String {
+    if n == 0 {
+        return "0 B".to_string();
+    }
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64 / 1024.0;
+    let mut index = 0usize;
+    while value >= 1024.0 && index < units.len() - 1 {
+        value /= 1024.0;
+        index += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", units[index])
+    } else {
+        format!("{value:.0} {}", units[index])
+    }
+}
+
+/// Format an epoch-millisecond timestamp for a listing column.
+pub fn format_date(ms: u64) -> String {
+    let year = utc_year(now_ms());
+    format_date_in_year(ms, year)
+}
+
+/// Format an epoch-millisecond timestamp against a fixed current year.
+pub fn format_date_in_year(ms: u64, current_year: i64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let (year, month, day, _, _, _) = utc_parts(ms);
+    if year == current_year {
+        format!("{day:02} {}", month_name(month))
+    } else {
+        format!("{day:02} {} {year}", month_name(month))
+    }
+}
+
+/// Format a modification time for the preview details pane.
+pub fn format_modified(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let (year, month, day, hour, minute, _) = utc_parts(ms);
+    Some(format!(
+        "{day:2} {} {year} {hour:02}:{minute:02}",
+        month_name(month)
+    ))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn utc_year(ms: u64) -> i64 {
+    utc_parts(ms).0
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "Jan",
+    }
+}
+
+/// Civil UTC date and time from epoch milliseconds.
+fn utc_parts(ms: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = (ms / 1000) as i64;
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let hour = (day_seconds / 3600) as u32;
+    let minute = ((day_seconds % 3600) / 60) as u32;
+    let second = (day_seconds % 60) as u32;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (year + i64::from(month <= 2), month, day)
+}
+
+/// Glyph shown beside an entry name.
+pub fn glyph_for(entry: &DirEntry) -> &'static str {
+    if entry.is_dir {
+        return GLYPH_FOLDER;
+    }
+    if entry.is_symlink {
+        return GLYPH_LINK;
+    }
+    if entry.is_executable {
+        return GLYPH_EXEC;
+    }
+    let Some(dot) = entry.name.rfind('.') else {
+        return GLYPH_FILE;
+    };
+    if dot == 0 {
+        return GLYPH_FILE;
+    }
+    let ext = entry.name[dot + 1..].to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => GLYPH_JPG,
+        "png" => GLYPH_PNG,
+        "gif" => GLYPH_GIF,
+        "bmp" | "webp" | "svg" | "tiff" | "tif" | "ico" | "heic" | "avif" => GLYPH_IMAGE,
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => GLYPH_AUDIO,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" | "flv" => GLYPH_VIDEO,
+        "zip" | "7z" | "rar" => GLYPH_ZIP,
+        "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" => GLYPH_ARCHIVE,
+        "pdf" => GLYPH_PDF,
+        "md" | "txt" | "log" | "rtf" => GLYPH_TEXT,
+        "doc" | "docx" | "odt" => GLYPH_WORD,
+        "xls" | "xlsx" | "ods" | "csv" => GLYPH_XLS,
+        "ppt" | "pptx" | "odp" => GLYPH_PPT,
+        "html" | "htm" => GLYPH_HTML,
+        "css" | "scss" => GLYPH_CSS,
+        "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => GLYPH_JS,
+        "py" | "pyw" => GLYPH_PY,
+        "c" | "h" => GLYPH_C,
+        "cpp" | "hpp" | "cc" | "cxx" => GLYPH_CPP,
+        "go" => GLYPH_GO,
+        "rs" | "zig" | "json" | "yaml" | "yml" | "toml" | "xml" | "sh" | "bash" | "zsh"
+        | "fish" | "lua" | "pl" | "rb" | "php" | "java" | "kt" | "swift" => GLYPH_CODE,
+        "db" | "sqlite" | "sqlite3" | "sql" => GLYPH_DB,
+        _ => GLYPH_FILE,
+    }
+}
+
+/// Media kind a path names, from its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    AnimatedImage,
+    Audio,
+    Video,
+    Other,
+}
+
+pub fn media_kind(path: &str) -> MediaKind {
+    let name = basename(path);
+    let Some(dot) = name.rfind('.') else {
+        return MediaKind::Other;
+    };
+    if dot == 0 {
+        return MediaKind::Other;
+    }
+    match name[dot + 1..].to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" | "bmp" | "svg" | "tif" | "tiff" | "ico" | "heic" | "avif"
+        | "jxl" => MediaKind::Image,
+        "gif" | "webp" => MediaKind::AnimatedImage,
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => MediaKind::Audio,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" | "flv" => MediaKind::Video,
+        _ => MediaKind::Other,
+    }
+}
+
+/// True for an image a still consumer renders, including animated formats.
+pub fn is_still_image(path: &str) -> bool {
+    matches!(
+        media_kind(path),
+        MediaKind::Image | MediaKind::AnimatedImage
+    )
+}
+
+/// Guess a content type from the file name.
+pub fn guess_mime(path: &str) -> String {
+    let name = basename(path);
+    let lower = name.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return "application/octet-stream".to_string();
+    };
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/vnd.microsoft.icon",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "opus" => "audio/opus",
+        "mp4" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "xz" => "application/x-xz",
+        "zst" => "application/zstd",
+        "sh" | "bash" => "application/x-shellscript",
+        "c" | "h" => "text/x-csrc",
+        "cpp" | "hpp" | "cc" | "cxx" => "text/x-c++src",
+        "rs" => "text/rust",
+        "py" => "text/x-python",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+pub const GLYPH_FOLDER: &str = "\u{f024b}";
+pub const GLYPH_FILE: &str = "\u{f0214}";
+pub const GLYPH_TEXT: &str = "\u{f0219}";
+pub const GLYPH_IMAGE: &str = "\u{f021f}";
+pub const GLYPH_AUDIO: &str = "\u{f0223}";
+pub const GLYPH_VIDEO: &str = "\u{f022b}";
+pub const GLYPH_ARCHIVE: &str = "\u{f003c}";
+pub const GLYPH_PDF: &str = "\u{f0226}";
+pub const GLYPH_CODE: &str = "\u{f022e}";
+pub const GLYPH_EXEC: &str = "\u{f08c6}";
+pub const GLYPH_LINK: &str = "\u{f0337}";
+pub const GLYPH_DB: &str = "\u{f01bc}";
+pub const GLYPH_HTML: &str = "\u{f031d}";
+pub const GLYPH_CSS: &str = "\u{f031c}";
+pub const GLYPH_JS: &str = "\u{f031e}";
+pub const GLYPH_PY: &str = "\u{f0320}";
+pub const GLYPH_C: &str = "\u{f0671}";
+pub const GLYPH_CPP: &str = "\u{f0672}";
+pub const GLYPH_GO: &str = "\u{f07d3}";
+pub const GLYPH_JPG: &str = "\u{f0225}";
+pub const GLYPH_PNG: &str = "\u{f0e2d}";
+pub const GLYPH_GIF: &str = "\u{f0d78}";
+pub const GLYPH_ZIP: &str = "\u{f05c4}";
+pub const GLYPH_WORD: &str = "\u{f022c}";
+pub const GLYPH_XLS: &str = "\u{f021b}";
+pub const GLYPH_PPT: &str = "\u{f0227}";
+
+/// Clean a directory or file name: strip slashes and NULs, then trim.
+pub fn clean_name(name: &str) -> String {
+    name.replace(['/', '\0'], "").trim().to_string()
+}
+
+/// A valid single path component for a rename.
+pub fn valid_rename_target(name: &str) -> bool {
+    let clean = name.trim();
+    !clean.is_empty()
+        && clean != "."
+        && clean != ".."
+        && !clean.contains('/')
+        && !clean.contains('\0')
+}
+
+/// Reduce an error message to one status-bar line.
+pub fn friendly_error(message: &str) -> String {
+    let mut clean = message.trim().to_string();
+    if let Some(pos) = find_ci(&clean, "ErrorEnum:") {
+        clean = clean[pos + "ErrorEnum:".len()..].trim().to_string();
+    }
+    if let Some(pos) = find_ci(&clean, "Error calling method") {
+        let rest = &clean[pos + "Error calling method".len()..];
+        if let Some(colon) = rest.find(':') {
+            clean = rest[colon + 1..].trim().to_string();
+        }
+    }
+    if let Some(pos) = find_ci(&clean, "g-file-error-quark:") {
+        clean = clean[pos + "g-file-error-quark:".len()..]
+            .trim()
+            .to_string();
+    }
+    let short: String = clean.chars().take(140).collect();
+    if short.is_empty() {
+        "operation failed".to_string()
+    } else {
+        short
+    }
+}
+
+pub fn friendly_error_for(error: &std::io::Error) -> String {
+    let text = match error.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "File exists".to_string(),
+        _ => error.to_string(),
+    };
+    friendly_error(&text)
+}
+
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let lower = haystack.to_lowercase();
+    lower.find(&needle.to_lowercase())
+}
+
+/// Expand a leading tilde to the home directory; other text is unchanged.
+pub fn expand_tilde(input: &str, home: &str) -> String {
+    if let Some(rest) = input.strip_prefix('~') {
+        format!("{home}{rest}")
+    } else {
+        input.to_string()
+    }
+}
+
+/// Resolve a typed path to an absolute canonical form.
+pub fn absolute_path(raw: &str, home: &str) -> String {
+    let trimmed = raw.trim();
+    let mut text = if trimmed.is_empty() {
+        "~".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(rest) = text.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        text = percent_decode(rest);
+    }
+    let expanded = expand_tilde(&text, home);
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| home.to_string());
+    canonicalize_filename(&expanded, &cwd)
+}
+
+fn canonicalize_filename(input: &str, cwd: &str) -> String {
+    let absolute = if input.starts_with('/') {
+        input.to_string()
+    } else if cwd.is_empty() {
+        format!("/{input}")
+    } else {
+        format!("{cwd}/{input}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in absolute.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+pub fn join(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Parent directory path; the root is its own parent.
+pub fn dirname(path: &str) -> String {
+    if path == "/" {
+        return "/".to_string();
+    }
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(index) => trimmed[..index].to_string(),
+        None => ".".to_string(),
+    }
+}
+
+pub fn basename(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(index) => trimmed[index + 1..].to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for &byte in path.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Gate a path before navigating: only a readable directory passes.
+pub fn check_dir(path: &str) -> Result<(), String> {
+    fs::read_dir(path)
+        .map(|_| ())
+        .map_err(|error| friendly_error_for(&error))
+}
+
+/// Query free and total bytes for the filesystem holding `path`.
+pub fn free_space(path: &str) -> Option<FreeSpace> {
+    let output = Command::new("df")
+        .args(["-B1", "--output=avail,size", "--", path])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let mut parts = line.split_whitespace();
+    if line.trim_start().starts_with("Avail") {
+        return None;
+    }
+    let free = parts.next()?.parse::<u64>().ok()?;
+    let total = parts.next()?.parse::<u64>().ok()?;
+    if total == 0 {
+        return None;
+    }
+    Some(FreeSpace { free, total })
+}
+
+/// Create one directory at `path`.
+pub fn mkdir_path(path: &str) -> Result<(), String> {
+    fs::create_dir(path).map_err(|error| friendly_error_for(&error))
+}
+
+/// Rename one entry inside its parent directory.
+pub fn rename_path(from: &str, new_name: &str) -> Result<(), String> {
+    if !valid_rename_target(new_name) {
+        return Err("invalid name".to_string());
+    }
+    let clean = new_name.trim();
+    let target = join(&dirname(from), clean);
+    if target == from {
+        return Ok(());
+    }
+    match fs::rename(from, &target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.is_dir() {
+                    return Err("File exists".to_string());
+                }
+                fs::remove_file(&target).map_err(|error| friendly_error_for(&error))?;
+            }
+            fs::rename(from, &target).map_err(|error| friendly_error_for(&error))
+        }
+    }
+}
+
+const INTERNAL_MOUNT_TYPES: &[&str] = &[
+    "tmpfs",
+    "devtmpfs",
+    "proc",
+    "sysfs",
+    "rootfs",
+    "devpts",
+    "cgroup",
+    "cgroup2",
+    "mqueue",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "pstore",
+    "bpf",
+    "configfs",
+    "fusectl",
+    "efivarfs",
+    "autofs",
+    "ramfs",
+];
+
+fn mount_type_for(path: &str) -> Option<String> {
+    let text = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let mount_point = fields.nth(4)?;
+        let rest: Vec<&str> = fields.collect();
+        let sep = rest.iter().position(|field| *field == "-")?;
+        let fstype = *rest.get(sep + 1)?;
+        let decoded = percent_decode(mount_point);
+        let matches = if decoded == "/" {
+            path.starts_with('/')
+        } else {
+            path == decoded || path.starts_with(&format!("{decoded}/"))
+        };
+        if matches && best.as_ref().is_none_or(|(len, _)| decoded.len() > *len) {
+            best = Some((decoded.len(), fstype.to_string()));
+        }
+    }
+    best.map(|(_, fstype)| fstype)
+}
+
+/// Move one entry into the freedesktop trash directory under `data_home`.
+pub fn trash_path(path: &str, data_home: &str) -> Result<(), String> {
+    if let Some(mount_type) = mount_type_for(path)
+        && INTERNAL_MOUNT_TYPES.contains(&mount_type.as_str())
+    {
+        return Err("Trashing on system internal mounts is not supported".to_string());
+    }
+    trash_into(path, &join(data_home, "Trash"))
+}
+
+/// Move one entry into an explicit trash root holding `files` and `info`.
+pub fn trash_into(path: &str, trash_root: &str) -> Result<(), String> {
+    let files_dir = join(trash_root, "files");
+    let info_dir = join(trash_root, "info");
+    fs::create_dir_all(&files_dir).map_err(|error| friendly_error_for(&error))?;
+    fs::create_dir_all(&info_dir).map_err(|error| friendly_error_for(&error))?;
+    let original_name = basename(path);
+    let mut candidate = original_name.clone();
+    if Path::new(&join(&files_dir, &candidate)).exists()
+        || Path::new(&join(&info_dir, &format!("{candidate}.trashinfo"))).exists()
+    {
+        let mut counter = 2u32;
+        loop {
+            candidate = format!("{original_name}.{counter}");
+            if !Path::new(&join(&files_dir, &candidate)).exists()
+                && !Path::new(&join(&info_dir, &format!("{candidate}.trashinfo"))).exists()
+            {
+                break;
+            }
+            counter += 1;
+        }
+    }
+    let target = join(&files_dir, &candidate);
+    let info_path = join(&info_dir, &format!("{candidate}.trashinfo"));
+    let now = now_ms();
+    let (year, month, day, hour, minute, second) = utc_parts(now);
+    let info = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}\n",
+        percent_encode_path(path)
+    );
+    fs::write(&info_path, info).map_err(|error| friendly_error_for(&error))?;
+    if let Err(error) = fs::rename(path, &target) {
+        let _ = fs::remove_file(&info_path);
+        return Err(friendly_error_for(&error));
+    }
+    Ok(())
+}
+
+/// Delete one entry permanently without following symlinks.
+pub fn delete_path(path: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|error| friendly_error_for(&error))?;
+    let result = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(|error| friendly_error_for(&error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-files-fs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn entry(name: &str, kind: EntryKind) -> DirEntry {
         DirEntry {
             name: name.into(),
+            display_name: name.into(),
             path: format!("/tmp/{name}"),
             kind,
+            is_dir: kind == EntryKind::Directory,
+            is_symlink: kind == EntryKind::Symlink,
+            is_executable: false,
             hidden: name.starts_with('.'),
-            size: None,
-            modified: None,
+            size: 0,
+            modified_ms: 0,
         }
     }
 
@@ -98,5 +946,271 @@ mod tests {
         policy.sort(&mut entries);
         let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b.txt", "z.txt"]);
+    }
+
+    #[test]
+    fn sort_orders_by_size_and_modified_with_name_tiebreak() {
+        let mut first = entry("a.txt", EntryKind::File);
+        first.size = 10;
+        first.modified_ms = 1000;
+        let mut second = entry("b.txt", EntryKind::File);
+        second.size = 20;
+        second.modified_ms = 1000;
+        let mut third = entry("c.txt", EntryKind::File);
+        third.size = 20;
+        third.modified_ms = 2000;
+        let dir = entry("folder", EntryKind::Directory);
+        let policy = SortPolicy {
+            dirs_first: true,
+            show_size: true,
+            show_modified: true,
+        };
+        let mut entries = vec![first.clone(), second.clone(), third.clone(), dir.clone()];
+        policy.sort_with(
+            &mut entries,
+            SortOrder {
+                key: SortKey::Size,
+                ascending: false,
+            },
+        );
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["folder", "b.txt", "c.txt", "a.txt"]);
+        let mut entries = vec![first, second, third, dir];
+        policy.sort_with(
+            &mut entries,
+            SortOrder {
+                key: SortKey::Modified,
+                ascending: true,
+            },
+        );
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["folder", "a.txt", "b.txt", "c.txt"]);
+        let mut entries = vec![
+            entry("zeta", EntryKind::File),
+            entry("Alpha", EntryKind::File),
+            entry("beta", EntryKind::File),
+        ];
+        policy.sort_with(
+            &mut entries,
+            SortOrder {
+                key: SortKey::Name,
+                ascending: false,
+            },
+        );
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["zeta", "beta", "Alpha"]);
+    }
+
+    #[test]
+    fn listing_keeps_symlinks_hidden_entries_and_reports_errors() {
+        let dir = scratch("listing");
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join("note.txt"), b"hello").unwrap();
+        fs::write(dir.join(".secret"), b"x").unwrap();
+        let mut executable = fs::File::create(dir.join("run.sh")).unwrap();
+        use std::io::Write;
+        executable.write_all(b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(dir.join("note.txt"), dir.join("link")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let entries = list_dir(&path).unwrap();
+        let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"sub"));
+        assert!(names.contains(&"note.txt"));
+        assert!(names.contains(&".secret"));
+        assert!(names.contains(&"link"));
+        let link = entries.iter().find(|item| item.name == "link").unwrap();
+        assert!(link.is_symlink);
+        assert!(!link.is_dir);
+        assert_eq!(glyph_for(link), GLYPH_LINK);
+        let hidden = entries.iter().find(|item| item.name == ".secret").unwrap();
+        assert!(hidden.hidden);
+        let script = entries.iter().find(|item| item.name == "run.sh").unwrap();
+        assert!(script.is_executable);
+        assert_eq!(glyph_for(script), GLYPH_EXEC);
+        let folder = entries.iter().find(|item| item.name == "sub").unwrap();
+        assert!(folder.is_dir);
+        assert_eq!(glyph_for(folder), GLYPH_FOLDER);
+        assert_eq!(listing_size_text(folder), "");
+        let note = entries.iter().find(|item| item.name == "note.txt").unwrap();
+        assert_eq!(note.size, 5);
+        assert_eq!(listing_size_text(note), "5 B");
+        assert_eq!(glyph_for(note), GLYPH_TEXT);
+        assert_eq!(
+            dir.join("missing").to_string_lossy(),
+            format!("{path}/missing")
+        );
+        let missing = list_dir(&format!("{path}/missing")).unwrap_err();
+        assert_eq!(missing, "No such file or directory");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellable_listing_stops_when_cancelled() {
+        let dir = scratch("cancel");
+        for index in 0..10 {
+            fs::write(dir.join(format!("f{index}")), b"x").unwrap();
+        }
+        let cancel = AtomicBool::new(true);
+        let result = list_dir_cancellable(&dir.to_string_lossy(), &cancel);
+        assert_eq!(result, Err(ListError::Cancelled));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn formats_bytes_dates_and_glyphs() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GiB");
+        assert_eq!(format_bytes(150 * 1024), "150 KiB");
+        assert_eq!(format_details_bytes(1536), "1.5 KiB");
+        assert_eq!(format_details_bytes(12 * 1024 * 1024), "12 MiB");
+        assert_eq!(format_date_in_year(0, 2026), "");
+        assert_eq!(format_date_in_year(1_735_689_600_000, 2026), "01 Jan 2025");
+        assert_eq!(format_date_in_year(1_735_689_600_000, 2025), "01 Jan");
+        assert_eq!(
+            format_modified(1_735_689_600_000),
+            Some(" 1 Jan 2025 00:00".to_string())
+        );
+        let mut item = entry("photo.PNG", EntryKind::File);
+        item.size = 15;
+        assert_eq!(glyph_for(&item), GLYPH_PNG);
+        item.name = "clip.gif".into();
+        item.display_name = "clip.gif".into();
+        assert_eq!(glyph_for(&item), GLYPH_GIF);
+        item.name = "movie.mkv".into();
+        assert_eq!(glyph_for(&item), GLYPH_VIDEO);
+        item.name = "archive.rs".into();
+        assert_eq!(glyph_for(&item), GLYPH_CODE);
+        item.name = "unknown.zzz".into();
+        assert_eq!(glyph_for(&item), GLYPH_FILE);
+        item.name = ".bashrc".into();
+        assert_eq!(glyph_for(&item), GLYPH_FILE);
+        assert_eq!(guess_mime("/tmp/photo.PNG"), "image/png");
+        assert_eq!(guess_mime("/tmp/readme.md"), "text/plain");
+        assert_eq!(guess_mime("/tmp/.bashrc"), "application/octet-stream");
+        assert!(is_still_image("/tmp/a.gif"));
+        assert!(!is_still_image("/tmp/a.mp4"));
+    }
+
+    #[test]
+    fn path_helpers_expand_tilde_uris_and_parents() {
+        let fake_cwd = "/work";
+        assert_eq!(absolute_path("~/a/../b", "/home/t"), "/home/t/b");
+        assert_eq!(
+            canonicalize_filename("/home/t/./a//b/..", fake_cwd),
+            "/home/t/a"
+        );
+        assert_eq!(canonicalize_filename("/../..", fake_cwd), "/");
+        assert_eq!(expand_tilde("~/x", "/home/t"), "/home/t/x");
+        assert_eq!(expand_tilde("~", "/home/t"), "/home/t");
+        assert_eq!(
+            absolute_path("file:///home/t/My%20File.txt", "/home/t"),
+            "/home/t/My File.txt"
+        );
+        assert_eq!(dirname("/"), "/");
+        assert_eq!(dirname("/home/t"), "/home");
+        assert_eq!(dirname("/home/t/"), "/home");
+        assert_eq!(basename("/home/t/notes.txt"), "notes.txt");
+        assert_eq!(basename("/"), "/");
+        assert_eq!(join("/", "x"), "/x");
+        assert_eq!(join("/tmp", "x"), "/tmp/x");
+        assert_eq!(percent_encode_path("/a b/c"), "/a%20b/c");
+        assert_eq!(percent_decode("/a%20b/c"), "/a b/c");
+    }
+
+    #[test]
+    fn mutations_create_rename_and_delete_generated_entries() {
+        let dir = scratch("mutations");
+        let root = dir.to_string_lossy().into_owned();
+        mkdir_path(&join(&root, "made")).unwrap();
+        assert!(Path::new(&join(&root, "made")).is_dir());
+        assert!(mkdir_path(&join(&root, "made")).is_err());
+        assert_eq!(
+            mkdir_path(&join(&root, "missing/x")).unwrap_err(),
+            "No such file or directory"
+        );
+        fs::write(join(&root, "a.txt"), b"one").unwrap();
+        fs::write(join(&root, "b.txt"), b"two").unwrap();
+        rename_path(&join(&root, "a.txt"), "renamed.txt").unwrap();
+        assert!(!Path::new(&join(&root, "a.txt")).exists());
+        assert!(Path::new(&join(&root, "renamed.txt")).exists());
+        assert_eq!(
+            rename_path(&join(&root, "renamed.txt"), "bad/name").unwrap_err(),
+            "invalid name"
+        );
+        assert_eq!(
+            rename_path(&join(&root, "renamed.txt"), "").unwrap_err(),
+            "invalid name"
+        );
+        assert_eq!(
+            rename_path(&join(&root, "renamed.txt"), "..").unwrap_err(),
+            "invalid name"
+        );
+        rename_path(&join(&root, "renamed.txt"), "b.txt").unwrap();
+        assert_eq!(fs::read(join(&root, "b.txt")).unwrap(), b"one");
+        delete_path(&join(&root, "b.txt")).unwrap();
+        assert!(!Path::new(&join(&root, "b.txt")).exists());
+        delete_path(&join(&root, "made")).unwrap();
+        assert!(!Path::new(&join(&root, "made")).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trash_into_writes_trashinfo_and_avoids_name_collisions() {
+        let dir = scratch("trash");
+        let trash_root = dir.join("Trash");
+        let trash_root_str = trash_root.to_string_lossy().into_owned();
+        let one = dir.join("draft.txt");
+        fs::write(&one, b"one").unwrap();
+        trash_into(&one.to_string_lossy(), &trash_root_str).unwrap();
+        assert!(!one.exists());
+        assert_eq!(
+            fs::read(trash_root.join("files").join("draft.txt")).unwrap(),
+            b"one"
+        );
+        let info = fs::read_to_string(trash_root.join("info").join("draft.txt.trashinfo")).unwrap();
+        assert!(info.starts_with("[Trash Info]\nPath="));
+        assert!(info.contains(&percent_encode_path(&one.to_string_lossy())));
+        assert!(info.contains("DeletionDate="));
+
+        let two = dir.join("draft.txt");
+        fs::write(&two, b"two").unwrap();
+        trash_into(&two.to_string_lossy(), &trash_root_str).unwrap();
+        assert_eq!(
+            fs::read(trash_root.join("files").join("draft.txt.2")).unwrap(),
+            b"two"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn system_internal_mount_refuses_trash() {
+        let dir = scratch("trash-mount");
+        let file = dir.join("item.txt");
+        fs::write(&file, b"x").unwrap();
+        let result = trash_path(&file.to_string_lossy(), &dir.to_string_lossy());
+        if mount_type_for(&file.to_string_lossy()).as_deref() == Some("tmpfs") {
+            assert_eq!(
+                result.unwrap_err(),
+                "Trashing on system internal mounts is not supported"
+            );
+            assert!(file.exists());
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn free_space_reports_positive_totals_for_generated_dir() {
+        let dir = scratch("free-space");
+        let space = free_space(&dir.to_string_lossy());
+        if let Some(space) = space {
+            assert!(space.total > 0);
+            assert!(space.free <= space.total);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

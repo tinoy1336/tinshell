@@ -1,4 +1,5 @@
-//! Files view state: the hidden-entries filter.
+//! Files view state: the hidden-entries filter and legacy config key
+//! migration.
 
 use std::path::Path;
 
@@ -30,9 +31,14 @@ impl FilesState {
         self.store.reload();
     }
 
+    /// Value held by the state store itself, ignoring the legacy config key.
+    pub fn stored_show_hidden(&self) -> Option<bool> {
+        self.store.get("showHidden").and_then(Value::as_bool)
+    }
+
     /// Stored hidden filter, or the legacy `view.showHidden` config value.
     pub fn show_hidden(&self, config: &ConfigStore) -> bool {
-        if let Some(stored) = self.store.get("showHidden").and_then(Value::as_bool) {
+        if let Some(stored) = self.stored_show_hidden() {
             return stored;
         }
         config
@@ -46,10 +52,35 @@ impl FilesState {
     }
 }
 
+/// Adopt a legacy `view.showHidden` value into the state store when the store
+/// holds none, then prune the removed view keys from the live config file so
+/// the closed schema accepts the next reload.
+pub fn migrate_legacy_view_keys(config: &mut ConfigStore, state: &mut FilesState) {
+    if state.stored_show_hidden().is_none()
+        && let Some(legacy) = config.get("view.showHidden").and_then(Value::as_bool)
+    {
+        state.set_show_hidden(legacy);
+    }
+    let has_removed = config
+        .get("view")
+        .and_then(Value::as_object)
+        .is_some_and(|view| view.contains_key("showHidden") || view.contains_key("iconStyle"));
+    if !has_removed {
+        return;
+    }
+    let removed_hidden = config.delete_live("view.showHidden");
+    let removed_style = config.delete_live("view.iconStyle");
+    if removed_hidden || removed_style {
+        let live = config.all().clone();
+        let _ = config.queue_write(&live, &[]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config;
+    use serde_json::json;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -113,5 +144,49 @@ mod tests {
         assert!(fresh.show_hidden(&legacy));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(fresh_dir);
+    }
+
+    #[test]
+    fn migration_adopts_legacy_filter_prunes_keys_and_reload_succeeds() {
+        let dir = scratch("migrate");
+        let paths = paths_at(&dir);
+        let config_path = paths.config_file("files");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&json!({
+                "window": {"width": 700},
+                "view": {
+                    "sortDirsFirst": false,
+                    "showHidden": true,
+                    "iconStyle": "glyphs"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut config =
+            ConfigStore::for_app(&paths, "files", config::schema(), config::defaults());
+        let mut state = FilesState::for_paths(&paths);
+        assert!(state.stored_show_hidden().is_none());
+        migrate_legacy_view_keys(&mut config, &mut state);
+        assert_eq!(state.stored_show_hidden(), Some(true));
+        assert!(config.get("view.showHidden").is_none());
+        assert!(config.get("view.iconStyle").is_none());
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert!(on_disk["view"].get("showHidden").is_none());
+        assert!(on_disk["view"].get("iconStyle").is_none());
+        assert_eq!(on_disk["view"]["sortDirsFirst"], json!(false));
+        assert_eq!(on_disk["window"]["width"], json!(700));
+        config
+            .reload()
+            .expect("pruned file passes the closed schema");
+
+        let mut second = FilesState::for_paths(&paths);
+        second.set_show_hidden(false);
+        migrate_legacy_view_keys(&mut config, &mut second);
+        assert_eq!(second.stored_show_hidden(), Some(false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
