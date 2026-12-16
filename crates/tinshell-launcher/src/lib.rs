@@ -9,6 +9,7 @@ pub mod config;
 pub mod exec_fields;
 pub mod host;
 pub mod insert;
+pub mod parity;
 pub mod path_util;
 pub mod row_caps;
 pub mod scroll;

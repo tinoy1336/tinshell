@@ -1,0 +1,366 @@
+//! Deterministic renders of the captured launcher scenarios.
+
+use tinshell_config::ConfigStore;
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+
+use crate::types::EmojiEntry;
+
+const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
+const WASH: Paint = Paint::new(1.0, 1.0, 1.0, 0.1);
+const SELECTED: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.72);
+const SELECTION_CELL: Paint = Paint::new(138.0 / 255.0, 181.0 / 255.0, 247.0 / 255.0, 0.22);
+const INK: Paint = Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0);
+const INK_MUTED: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
+const INK_FAINT: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 0.55);
+const INK_EMPHASIS: Paint = Paint::new(1.0, 1.0, 1.0, 1.0);
+const DESC_SELECTED: Paint = Paint::new(1.0, 1.0, 1.0, 0.8);
+const ACCENT: Paint = Paint::new(138.0 / 255.0, 181.0 / 255.0, 247.0 / 255.0, 1.0);
+
+const FAMILY: &str = "JetBrainsMono Nerd Font";
+
+/// Captured launcher scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherScenario {
+    Empty,
+    ResultsEmpty,
+    Units,
+    Url,
+    ResultsApps,
+    EmojiGrid,
+}
+
+impl LauncherScenario {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "launcher-empty" => Some(Self::Empty),
+            "launcher-results-empty" => Some(Self::ResultsEmpty),
+            "launcher-units" => Some(Self::Units),
+            "launcher-url" => Some(Self::Url),
+            "launcher-results-apps" => Some(Self::ResultsApps),
+            "launcher-emoji-grid" => Some(Self::EmojiGrid),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "launcher-empty",
+            Self::ResultsEmpty => "launcher-results-empty",
+            Self::Units => "launcher-units",
+            Self::Url => "launcher-url",
+            Self::ResultsApps => "launcher-results-apps",
+            Self::EmojiGrid => "launcher-emoji-grid",
+        }
+    }
+}
+
+fn style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
+    let mut style = TextStyle::new(size, colour);
+    style.family = FAMILY.to_string();
+    style.weight = weight;
+    style
+}
+
+fn draw_text(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    xalign: f64,
+) {
+    let text_style = style(size, colour, weight);
+    let layout = canvas.pango_layout_logical(text, &text_style);
+    let metrics = canvas.layout_metrics(&layout);
+    let x = if xalign <= 0.0 {
+        rect.x
+    } else if xalign >= 1.0 {
+        rect.x + rect.width - metrics.logical_width
+    } else {
+        rect.x + ((rect.width - metrics.logical_width) / 2.0).floor()
+    };
+    let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
+    canvas.draw_layout(x, y, &layout);
+}
+
+fn draw_text_clipped(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    max_width: f64,
+) {
+    let mut text_style = style(size, colour, weight);
+    text_style.ellipsize = true;
+    text_style.wrap_width = Some(max_width);
+    let layout = canvas.pango_layout_logical(text, &text_style);
+    let metrics = canvas.layout_metrics(&layout);
+    let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
+    canvas.draw_layout(rect.x, y, &layout);
+}
+
+fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), colour);
+}
+
+fn draw_entry(canvas: &Canvas, content_w: f64, text: &str) {
+    fill_rounded(canvas, Rect::new(0.0, 0.0, content_w, 36.0), 12.0, WASH);
+    draw_text(
+        canvas,
+        Rect::new(12.0, 8.0, 10.0, 22.0),
+        "\u{f002}",
+        16.0,
+        INK_MUTED,
+        TextStyleWeight::Normal,
+        0.5,
+    );
+    let text_style = style(16.0, INK, TextStyleWeight::Normal);
+    let mut x = 36.0;
+    for ch in text.chars() {
+        let glyph = ch.to_string();
+        let layout = canvas.pango_layout_logical(&glyph, &text_style);
+        let metrics = canvas.layout_metrics(&layout);
+        let y = 6.0 + ((24.0 - metrics.logical_height) / 2.0).floor();
+        canvas.draw_layout(x, y, &layout);
+        x += metrics.logical_width;
+    }
+}
+
+fn draw_result_row(
+    canvas: &Canvas,
+    content_w: f64,
+    title: &str,
+    description: &str,
+    selected: bool,
+) {
+    fill_rounded(
+        canvas,
+        Rect::new(0.0, 42.0, content_w, 42.0),
+        12.0,
+        if selected { SELECTED } else { WASH },
+    );
+    let title_colour = if selected { INK_EMPHASIS } else { INK_MUTED };
+    let desc_colour = if selected { DESC_SELECTED } else { INK_FAINT };
+    draw_text_clipped(
+        canvas,
+        Rect::new(38.0, 48.0, content_w - 50.0, 16.0),
+        title,
+        12.0,
+        title_colour,
+        TextStyleWeight::Normal,
+        188.0,
+    );
+    draw_text_clipped(
+        canvas,
+        Rect::new(38.0, 64.0, content_w - 50.0, 14.0),
+        description,
+        10.0,
+        desc_colour,
+        TextStyleWeight::Normal,
+        192.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_emoji_section(
+    canvas: &Canvas,
+    store: &ConfigStore,
+    section: Rect,
+    title_rect: Rect,
+    scroller: Rect,
+    title: &str,
+    entries: &[EmojiEntry],
+    selected: bool,
+    grid_selected: bool,
+) {
+    fill_rounded(
+        canvas,
+        section,
+        12.0,
+        if selected { SELECTED } else { WASH },
+    );
+    draw_text(
+        canvas,
+        title_rect,
+        title,
+        12.0,
+        ACCENT,
+        TextStyleWeight::Normal,
+        0.0,
+    );
+    let columns = crate::config::emoji_columns(store).max(1);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(scroller.x, scroller.y, scroller.width, scroller.height);
+    cr.clip();
+    let max_rows = (entries.len().div_ceil(columns)).min(5);
+    for row in 0..max_rows {
+        for col in 0..columns {
+            let index = row * columns + col;
+            let Some(entry) = entries.get(index) else {
+                break;
+            };
+            let button = Rect::new(
+                scroller.x + col as f64 * 148.0,
+                scroller.y + row as f64 * 140.0,
+                144.0,
+                136.0,
+            );
+            if grid_selected && index == 0 {
+                fill_rounded(canvas, button, 8.0, SELECTION_CELL);
+            }
+            let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
+            draw_text(
+                canvas,
+                label,
+                &entry.glyph,
+                22.0,
+                INK_EMPHASIS,
+                TextStyleWeight::Normal,
+                0.5,
+            );
+        }
+    }
+    let _ = cr.restore();
+}
+
+/// Render a captured launcher scenario at scale 2.
+pub fn render_scenario(
+    scenario: LauncherScenario,
+    store: &ConfigStore,
+) -> Result<Vec<u8>, UiError> {
+    let (content_w, content_h) = match scenario {
+        LauncherScenario::Empty | LauncherScenario::ResultsEmpty => (295.0, 36.0),
+        LauncherScenario::Units | LauncherScenario::Url => (295.0, 84.0),
+        LauncherScenario::ResultsApps => (456.0, 262.0),
+        LauncherScenario::EmojiGrid => (1196.0, 262.0),
+    };
+    let scene_w = content_w + 12.0;
+    let scene_h = content_h + 12.0;
+    let target = RenderTarget::new(content_w, content_h, 2.0);
+    HeadlessSurface::render_png(target, |canvas| {
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.scale(content_w / scene_w, content_h / scene_h);
+        cr.translate(6.0, 6.0);
+        fill_rounded(canvas, Rect::new(-6.0, -6.0, scene_w, scene_h), 14.0, PANEL);
+        match scenario {
+            LauncherScenario::Empty => draw_entry(canvas, content_w, ""),
+            LauncherScenario::ResultsEmpty => draw_entry(canvas, content_w, "zzzzzz"),
+            LauncherScenario::Units => {
+                draw_entry(canvas, content_w, "10 km in mi");
+                draw_result_row(
+                    canvas,
+                    content_w,
+                    "10 km = 6.21371 mi",
+                    "1 km = 0.621371 mi",
+                    true,
+                );
+            }
+            LauncherScenario::Url => {
+                draw_entry(canvas, content_w, "https://example.invalid/");
+                draw_result_row(
+                    canvas,
+                    content_w,
+                    "Open — https://example.invalid/",
+                    "no application handles the https scheme",
+                    true,
+                );
+            }
+            LauncherScenario::ResultsApps => {
+                draw_entry(canvas, content_w, "term");
+                draw_result_row(
+                    canvas,
+                    content_w,
+                    "Harness Terminal",
+                    "Fixture terminal application",
+                    true,
+                );
+                let entries = crate::sources::emoji::search_entries("term", usize::MAX);
+                let title = format!("Emoji: term - {} matches", entries.len());
+                draw_emoji_section(
+                    canvas,
+                    store,
+                    Rect::new(0.0, 90.0, 456.0, 172.0),
+                    Rect::new(14.0, 96.0, 166.0, 16.0),
+                    Rect::new(8.0, 118.0, 440.0, 136.0),
+                    &title,
+                    &entries,
+                    false,
+                    false,
+                );
+            }
+            LauncherScenario::EmojiGrid => {
+                draw_entry(canvas, content_w, ":face");
+                let entries = crate::sources::emoji::search_entries(":face", usize::MAX);
+                let title = format!("Emoji: face - {} matches", entries.len());
+                draw_emoji_section(
+                    canvas,
+                    store,
+                    Rect::new(0.0, 42.0, 1196.0, 220.0),
+                    Rect::new(14.0, 48.0, 181.0, 16.0),
+                    Rect::new(8.0, 70.0, 1180.0, 184.0),
+                    &title,
+                    &entries,
+                    true,
+                    true,
+                );
+            }
+        }
+        let _ = cr.restore();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> ConfigStore {
+        ConfigStore::new(
+            "/tmp/tinshell-launcher-parity-test.json",
+            crate::schema(),
+            crate::defaults(),
+        )
+    }
+
+    #[test]
+    fn captured_scenarios_render_deterministic_pngs_with_manifest_sizes() {
+        let store = store();
+        let expected_sizes = [
+            (LauncherScenario::Empty, 590, 72),
+            (LauncherScenario::ResultsEmpty, 590, 72),
+            (LauncherScenario::Units, 590, 168),
+            (LauncherScenario::Url, 590, 168),
+            (LauncherScenario::ResultsApps, 912, 524),
+            (LauncherScenario::EmojiGrid, 2392, 524),
+        ];
+        for (scenario, width, height) in expected_sizes {
+            let first = render_scenario(scenario, &store).unwrap();
+            let second = render_scenario(scenario, &store).unwrap();
+            assert_eq!(first, second, "{} render is deterministic", scenario.name());
+            assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
+            let surface = tinshell_ui::image::decode_still(&first).unwrap();
+            assert_eq!((surface.width(), surface.height()), (width, height));
+        }
+    }
+
+    #[test]
+    fn scenario_names_parse_and_round_trip() {
+        for name in [
+            "launcher-empty",
+            "launcher-results-empty",
+            "launcher-units",
+            "launcher-url",
+            "launcher-results-apps",
+            "launcher-emoji-grid",
+        ] {
+            let scenario = LauncherScenario::parse(name).unwrap();
+            assert_eq!(scenario.name(), name);
+        }
+        assert!(LauncherScenario::parse("launcher-querying").is_none());
+    }
+}
