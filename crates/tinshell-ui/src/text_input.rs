@@ -7,12 +7,27 @@ use crate::style::UiStyle;
 use crate::text::{TextAlign, draw_text, measure_text, style_text};
 
 /// Single-line editable text field.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextInput {
     text: String,
     cursor: usize,
+    anchor: Option<usize>,
     pub masked: bool,
+    pub mask_char: char,
     pub placeholder: String,
+}
+
+impl Default for TextInput {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            masked: false,
+            mask_char: '\u{2022}',
+            placeholder: String::new(),
+        }
+    }
 }
 
 impl TextInput {
@@ -26,7 +41,9 @@ impl TextInput {
         Self {
             text,
             cursor,
+            anchor: None,
             masked: false,
+            mask_char: '\u{2022}',
             placeholder: String::new(),
         }
     }
@@ -39,14 +56,49 @@ impl TextInput {
         self.cursor
     }
 
+    /// Ordered selection endpoints in character indices.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            None
+        } else if anchor < self.cursor {
+            Some((anchor, self.cursor))
+        } else {
+            Some((self.cursor, anchor))
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.char_count();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        let start_byte = self.byte_index(start);
+        let end_byte = self.byte_index(end);
+        self.text.replace_range(start_byte..end_byte, "");
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.cursor = self.text.chars().count();
+        self.anchor = None;
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.anchor = None;
     }
 
     pub fn char_count(&self) -> usize {
@@ -61,15 +113,22 @@ impl TextInput {
             .unwrap_or(self.text.len())
     }
 
-    /// Insert one character at the cursor.
+    /// Insert one character at the cursor, replacing any selection.
     pub fn insert_char(&mut self, ch: char) {
+        if self.selection().is_some() {
+            self.delete_selection();
+        }
         let index = self.byte_index(self.cursor);
         self.text.insert(index, ch);
         self.cursor += 1;
+        self.anchor = None;
     }
 
     /// Remove the character before the cursor.
     pub fn backspace(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
         if self.cursor == 0 {
             return false;
         }
@@ -81,6 +140,9 @@ impl TextInput {
 
     /// Remove the character after the cursor.
     pub fn delete(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
         if self.cursor >= self.char_count() {
             return false;
         }
@@ -138,10 +200,20 @@ impl TextInput {
         }
     }
 
-    /// Text as painted: masked fields show one dot per character.
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    pub fn mask_char(mut self, mask_char: char) -> Self {
+        self.mask_char = mask_char;
+        self
+    }
+
+    /// Text as painted: masked fields show one mask character per character.
     pub fn visible_text(&self) -> String {
         if self.masked {
-            "\u{2022}".repeat(self.char_count())
+            self.mask_char.to_string().repeat(self.char_count())
         } else {
             self.text.clone()
         }

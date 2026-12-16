@@ -23,6 +23,11 @@ members = [
   "crates/tinshell-promptd",
   "crates/tinshell-polkit",
   "crates/tinshell-portal",
+  "crates/tinshell-notes",
+  "crates/tinshell-files",
+  "crates/tinshell-annotate",
+  "crates/tinshell-media",
+  "crates/tinshell-greeter",
 ]
 
 [workspace.package]

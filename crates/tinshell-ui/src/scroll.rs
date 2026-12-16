@@ -42,6 +42,30 @@ impl ScrollState {
         self.offset = self.offset.clamp(0.0, self.max_offset());
     }
 
+    /// Jump to an offset, clamped to the content bounds.
+    pub fn scroll_to(&mut self, offset: f64) -> bool {
+        let next = offset.clamp(0.0, self.max_offset());
+        let changed = (next - self.offset).abs() > f64::EPSILON;
+        self.offset = next;
+        changed
+    }
+
+    /// Scroll the least amount that makes row `index` visible.
+    pub fn ensure_visible(&mut self, index: usize, row_height: f64) -> bool {
+        if row_height <= 0.0 {
+            return false;
+        }
+        let top = index as f64 * row_height;
+        let bottom = top + row_height;
+        if top < self.offset {
+            self.scroll_to(top)
+        } else if bottom > self.offset + self.viewport {
+            self.scroll_to(bottom - self.viewport)
+        } else {
+            false
+        }
+    }
+
     /// Index range of rows visible at `row_height`.
     pub fn visible_range(&self, row_height: f64) -> (usize, usize) {
         if row_height <= 0.0 || self.viewport <= 0.0 {
@@ -84,6 +108,18 @@ pub fn draw_scrollbar(canvas: &Canvas, style: &UiStyle, track: Rect, state: &Scr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_visible_moves_the_minimum_offset() {
+        let mut state = ScrollState::new(200.0, 50.0);
+        assert!(!state.ensure_visible(1, 20.0));
+        assert!(state.ensure_visible(5, 20.0));
+        assert_eq!(state.offset, 70.0);
+        assert!(state.ensure_visible(0, 20.0));
+        assert_eq!(state.offset, 0.0);
+        assert!(state.scroll_to(500.0));
+        assert_eq!(state.offset, 150.0);
+    }
 
     #[test]
     fn scroll_clamps_to_content_and_reports_visible_rows() {

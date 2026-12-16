@@ -86,10 +86,11 @@ impl<S> Service<S> {
             return (Response::new(request.id, reply), false);
         }
         let quit = matches!(request.call, Call::Quit);
+        let loaded = self.hooks.loaded_apps(&self.state);
         let reply = match &request.call {
             Call::Invoke { argv } => self.registry.invoke(&mut self.state, argv),
             Call::ListNamespaces => Reply::json(json!({"namespaces": self.registry.namespaces()})),
-            Call::LazyStatus => Reply::json(json!({"loaded": []})),
+            Call::LazyStatus => Reply::json(json!({"loaded": loaded})),
             Call::Ping => Reply::text("pong"),
             Call::Quit => Reply::text("ok"),
         };
@@ -114,6 +115,7 @@ impl<S> Service<S> {
             return false;
         }
         let quit = matches!(request.call, Call::Quit);
+        let loaded = self.hooks.loaded_apps(&self.state);
         match &request.call {
             Call::Invoke { argv } => {
                 let _ = self.registry.dispatch(&mut self.state, argv, responder);
@@ -124,7 +126,7 @@ impl<S> Service<S> {
                 ));
             }
             Call::LazyStatus => {
-                let _ = responder.respond_reply(Reply::json(json!({"loaded": []})));
+                let _ = responder.respond_reply(Reply::json(json!({"loaded": loaded})));
             }
             Call::Ping => {
                 let _ = responder.respond_reply(Reply::text("pong"));
@@ -218,6 +220,14 @@ mod tests {
         assert_eq!(list.0.reply, Reply::json(json!({"namespaces": ["demo"]})));
         let lazy = service.handle_request(&Request::new(2, Call::LazyStatus));
         assert_eq!(lazy.0.reply, Reply::json(json!({"loaded": []})));
+    }
+
+    #[test]
+    fn lazy_status_reports_loaded_apps_from_hooks() {
+        let mut service = service();
+        service.set_hooks(ServiceHooks::new().with_loaded_apps(|_| vec!["notes".into()]));
+        let lazy = service.handle_request(&Request::new(1, Call::LazyStatus));
+        assert_eq!(lazy.0.reply, Reply::json(json!({"loaded": ["notes"]})));
     }
 
     #[test]

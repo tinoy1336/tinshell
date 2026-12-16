@@ -1132,3 +1132,65 @@ pixel result.
 - Widgets draw through `UiStyle` and `tinshell-draw`, register interaction in
   `HitMap`, route events through `UiInput` and render deterministically
   through `HeadlessSurface`.
+
+## Milestone 3 crate map and work packages
+
+These rows track the milestone 3 lazy app and greeter scaffolds. A scaffold row
+records the crate, config and state shapes, command routes and shared
+interfaces present with compile-time tests. Feature rows above stay
+`not-started` until each behaviour has a passing feature test and, for rendered
+output, a zero-diff pixel result.
+
+| Work package | Crate and owned paths | Contract and tests |
+| --- | --- | --- |
+| Shared card framework and editing primitives | `tinshell-ui/src/card/**`, `src/text_buffer.rs`, `src/input.rs`, `src/scroll.rs`, `src/text_input.rs` | Card frame, geometry, header controls, status bar, action bar, tri-state key bindings, path bar state and colour parsing. Focus cycle, multi-line text buffer, scroll visibility and text input selection and mask helpers. Tests: `header_slots_place_leading_title_and_trailing_controls`, `geometry_stacks_header_body_status_and_actions`, `tri_state_modifiers_and_first_match_win`, `edit_mode_prefills_the_path_and_returns_to_breadcrumbs`, `focus_cycle_wraps_through_focusable_regions`, `unicode_insert_delete_and_selection_work`, `line_navigation_and_splice_preserve_indices`, `ensure_visible_moves_the_minimum_offset`, `appearance_derives_ink_levels_and_card_alpha`. |
+| Shared lazy lifecycle and restore | `tinshell-app/src/lazy.rs`, `src/hooks.rs`, `src/service.rs` | `LazyAppSpec`, `LazyHost`, `LoadedMemory`, `RestoreClaim`, restore plan and `ServiceHooks::with_loaded_apps`. Tests: `lazy_host_loads_clamps_grace_and_unloads_on_deadline`, `lazy_status_reports_loaded_apps_from_hooks`, `restore_claim_is_exclusive_reclaims_dead_pids_and_releases`, `restore_adopts_candidates_and_drops_after_two_failures`, `island_restore_skips_durable_signal_when_memory_file_exists_and_does_not_write_empty_file`, `loaded_memory_reports_missing_corrupt_and_valid_files`. |
+| Shared greetd and authentication | `tinshell-services/src/greetd.rs`, `src/auth.rs` | greetd request and response wire types, native-endian length framing, one connection per request, `GreeterTransport`, `GreetdClient`, `GreetdSession`, `Authenticator`, `PamAuthenticator` and PAM service names. Tests: `json_shapes_match_the_greetd_wire_tags`, `frames_carry_native_endian_length_prefix`, `client_exchanges_one_frame_per_connection`, `missing_socket_and_oversized_length_are_errors`, `service_names_match_the_pam_stack`, `authenticator_trait_accepts_a_stub_backend`. |
+| Notes | `crates/tinshell-notes/**` | Copied `config.defaults.json` and open-root `config.schema.json`; config tiers and bounds; style view; session state keys `notes`, `closed`, `named` with legacy closed-entry shapes; history model, constants and FNV path key; history file path; session tracker; note window descriptor; `notes` command routes with ping and config working. Tests: `defaults_match_shipped_notes_values`, `schema_is_open_at_root_and_enforces_bounds`, `notes_closed_and_named_round_trip`, `invalid_persisted_values_are_dropped_on_reload`, `path_key_is_twelve_hex_digits`, `history_model_round_trips_json_field_names`, `map_title_uses_basename_without_markdown_suffix`, `every_notes_route_is_registered_and_ping_config_work`. |
+| Files | `crates/tinshell-files/**` | Copied closed-root config trio; defaults and tiers; style view; hidden-filter state with legacy `view.showHidden` read; entry model and sort policy; preview pane state; browser window descriptor; `files` command routes with ping, `toggle-hidden` and config working. Tests: `defaults_match_shipped_files_values`, `schema_is_closed_and_enforces_bounds`, `hidden_filter_persists_and_legacy_config_value_is_read`, `sort_policy_reads_config_and_orders_directories_first`, `toggling_off_clears_the_previewed_item`, `every_files_route_is_registered_and_basic_commands_work`. |
+| Annotate | `crates/tinshell-annotate/**` | Copied open-root config trio; defaults and tiers; style view; colour history state with case-insensitive dedupe and six-colour cap; tool and stroke model; export path helper; editor window descriptor; `annotate` command routes with ping and config working. Tests: `defaults_match_shipped_annotate_values`, `schema_is_open_at_root_and_keeps_tiers`, `history_seeds_from_config_and_records_reused_colours`, `dedupe_is_case_insensitive_and_capped`, `tool_names_and_colours_match_expected_spellings`, `stroke_serializes_with_old_type_tags`, `export_path_replaces_extension_with_annotated_png`, `every_annotate_route_is_registered_and_basic_commands_work`. |
+| Media | `crates/tinshell-media/**` | Copied closed-root config trio; defaults and timing bounds; style view; media-kind and still-image predicate; transport contracts and status shape; pipeline constants for playbin3, decoder ranks and poll clamp; animated frame timing and scaling; zoom arithmetic; MPRIS identity; cascade titles and pinned window descriptor; active transport selection; `media` command routes with ping and config working. Tests: `defaults_match_shipped_media_values`, `schema_is_closed_and_enforces_bounds`, `extensions_map_to_media_kinds`, `status_serializes_with_camel_case_keys`, `playlist_entry_omits_false_flags_and_absent_title`, `poll_period_clamps_to_the_minimum_and_reads_config`, `clock_tracks_frames_and_minimum_delay`, `scaled_size_fits_within_cap_without_upscaling`, `fit_and_steps_follow_the_old_model`, `titles_cascade_by_window_index`, `playback_status_maps_from_transport_state`, `playing_window_wins_over_focused_and_close_clears_both`, `every_media_route_is_registered_and_basic_commands_work`. |
+| Greeter | `crates/tinshell-greeter/**` | Copied greeter config defaults and schema; deployed config store and dock config resolution; boot splash defaults and schema inputs; run modes; last-user state; login card state; greetd response steps and PAM notice precedence; PAM failure wording; lock surface fallback; strip local and session domains with logind power actions and no-sink volume policy; preview submission; theme palette; deployment seed rule; window descriptors; `greeter` ping and build report routes. Tests: `defaults_match_shipped_greeter_values`, `schema_is_closed_and_bounds_widths_and_applets`, `settings_read_live_config_over_defaults`, `dock_config_view_prefers_live_then_deployed_then_none`, `preview_accepts_one_login_and_lock_and_ignores_other_values`, `from_env_reads_mode_and_preview_variables`, `last_user_round_trips_and_empty_write_is_ignored`, `submission_validates_user_session_and_busy_state`, `auth_failure_sets_error_state_and_caps_lock_suffix`, `responses_map_to_card_steps`, `specific_pam_notice_survives_the_following_credential_line`, `card_failure_uses_minimal_surface_and_strip_failure_keeps_card`, `local_and_session_domains_are_split`, `power_actions_map_to_logind_methods`, `preview_message_names_session_and_user`, `login_layer_uses_greeter_namespace_overlay_and_exclusive_keyboard`, `lock_and_preview_descriptors_use_greeter_app_id`, `seed_preserves_existing_unless_forced`, `boot_defaults_match_shipped_values_and_schema_bounds`, `greeter_registers_ping_and_build_report`, `mirrored_defaults_match_the_dock_menu_tokens`, `credential_failures_use_retry_wording`, `expired_and_locked_accounts_get_actionable_lines`, `stack_failures_keep_raw_evidence_and_unknown_codes_stay_visible`. |
+
+### Milestone 3 shared contracts
+
+- Card windows use `CardFrameSpec`/`CardFrame` with pinned size rules and the
+  resolved XDG app id through `CardFrame::window_spec`. `CardGeometry` splits
+  header, body, status line and action bar. Header controls, status text,
+  actions, path bar and appearance colours draw and lay out through
+  `tinshell_ui::card`.
+- Editing primitives are `FocusCycle`, `UiInput::{focus_next, focus_previous}`,
+  `TextBuffer`, `ScrollState::{scroll_to, ensure_visible}` and the `TextInput`
+  selection and mask-character helpers.
+- Lazy apps use `LazyHost` with `LazyAppSpec` mount, unmount and restore
+  callbacks. The 60 s unload grace clamps to the uint32 millisecond range;
+  non-finite or zero grace leaves no timer. `LoadedMemory` writes the per-owner
+  loaded-set file; `RestoreClaim` creates exclusive claim files, reclaims dead
+  process ids, releases on unload and drops an app after two failed restores.
+  `ServiceHooks::with_loaded_apps` answers `Call::LazyStatus`.
+- Greetd uses `tinshell_services::greetd` framing and client types; test and
+  alternate transports implement `GreeterTransport`. The lock screen uses the
+  `Authenticator` interface with `astal-auth`; login uses greetd's `greetd` PAM
+  service.
+- Greeter config lives under `paths.greeter_dir`; deploy seeds an absent
+  `config.json` and preserves an existing file unless forced. Payload files are
+  replaced on deploy. Preview mode accepts `1`, `login` and `lock`; the old
+  harness mode is replaced by the Rust test and pixel harness. Greeter local
+  domains bind in process, session domains read the applets socket, power
+  actions call logind directly, and volume reports no sink before login.
+
+### Milestone 3 ownership boundaries
+
+- One worker owns each app crate directory. Shared crate changes go through the
+  lead rather than into an app worker's edit.
+- The resident host registers `<lazy-app> quit` through `LazyHost`. App crates
+  register only their app command rows; config routes come from
+  `register_config_commands` with `config all` for all four lazy apps.
+- `tinshell_media::classify` owns the extension predicate. Annotate, files and
+  portal import it instead of defining another table.
+- The shared preview preference remains in the `media-preview` state store.
+  Files and media read it from `tinshell_portal::preview` until a shared
+  relocation is assigned; do not add a second store.
+- Greeter dock config resolution prefers the live dock config once that file is
+  readable and otherwise uses the deployed dock directory under
+  `paths.greeter_dir`; neither present omits the strip.

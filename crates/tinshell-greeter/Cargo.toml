@@ -1,0 +1,24 @@
+[package]
+name = "tinshell-greeter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tinshell-app = { path = "../tinshell-app" }
+tinshell-applets = { path = "../tinshell-applets" }
+tinshell-config = { path = "../tinshell-config" }
+tinshell-dock = { path = "../tinshell-dock" }
+tinshell-draw = { path = "../tinshell-draw" }
+tinshell-fs = { path = "../tinshell-fs" }
+tinshell-ipc = { path = "../tinshell-ipc" }
+tinshell-paths = { path = "../tinshell-paths" }
+tinshell-services = { path = "../tinshell-services" }
+tinshell-ui = { path = "../tinshell-ui" }
+tinshell-window = { path = "../tinshell-window" }
+
+[lints]
+workspace = true

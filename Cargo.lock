@@ -784,6 +784,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-annotate"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+ "tinshell-window",
+]
+
+[[package]]
 name = "tinshell-app"
 version = "0.1.0"
 dependencies = [
@@ -794,6 +811,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tinshell-config",
+ "tinshell-fs",
  "tinshell-ipc",
  "tinshell-log",
  "tinshell-paths",
@@ -886,8 +904,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-files"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+ "tinshell-window",
+]
+
+[[package]]
 name = "tinshell-fs"
 version = "0.1.0"
+
+[[package]]
+name = "tinshell-greeter"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-applets",
+ "tinshell-config",
+ "tinshell-dock",
+ "tinshell-draw",
+ "tinshell-fs",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-services",
+ "tinshell-ui",
+ "tinshell-window",
+]
 
 [[package]]
 name = "tinshell-ipc"
@@ -939,6 +994,40 @@ name = "tinshell-log"
 version = "0.1.0"
 dependencies = [
  "tinshell-paths",
+]
+
+[[package]]
+name = "tinshell-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-services",
+ "tinshell-ui",
+ "tinshell-window",
+]
+
+[[package]]
+name = "tinshell-notes"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]

@@ -9,7 +9,9 @@
 //! Production names match the names other software already knows. Development
 //! names carry a tag and never match production names.
 
+pub mod auth;
 pub mod dbus;
+pub mod greetd;
 pub mod hyprland;
 pub mod pam;
 pub mod settings;

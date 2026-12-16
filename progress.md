@@ -201,6 +201,52 @@ scenarios are not captured yet.
 - No user blockers.
 - No technical blockers.
 
+## Milestone 3: lazy apps and greeter scaffold
+
+### Done
+
+- Extended `crates/tinshell-ui` with the shared card window framework:
+  `CardFrameSpec`, `CardFrame`, `CardGeometry`, header slots and glyph
+  controls with optical ink centring, status bar, action bar, tri-state key
+  bindings, path bar state and appearance colour parsing. Added `FocusCycle`,
+  `TextBuffer`, `ScrollState::{scroll_to, ensure_visible}` and `TextInput`
+  selection and mask-character helpers.
+- Extended `crates/tinshell-app` with `LazyHost`, `LazyAppSpec`, `LoadedMemory`,
+  `RestoreClaim`, `RestoreReport` and restore claim helpers. The lifecycle keeps
+  the 60 s grace, uint32 clamp, non-finite or zero grace as no unload,
+  per-owner loaded-set memory, exclusive claims, dead-pid reclaim, unload
+  release, two-failure drop and the island file-absent rule.
+  `ServiceHooks::with_loaded_apps` answers `Call::LazyStatus`.
+- Extended `crates/tinshell-services` with the greetd protocol types, native
+  endian length framing, `GreeterTransport`, `GreetdClient`, `GreetdSession`
+  and the `Authenticator`/`PamAuthenticator` interface with the `astal-auth`
+  lock service and `greetd` login service names.
+- Added app scaffolds for milestone 3: `tinshell-notes`, `tinshell-files`,
+  `tinshell-annotate`, `tinshell-media` and `tinshell-greeter`, with copied
+  config defaults and schemas, typed style views, state stores, module layouts,
+  command route tables with ping and config handlers, and compile-time tests.
+- Applied the approved greeter decisions: preview accepts `1`, `login` and
+  `lock`; the old harness mode is replaced by the Rust test and pixel harness;
+  config deploy seeds an absent file and preserves an existing one; the local
+  strip domains and no-sink volume policy are recorded in the strip module.
+- Updated the root workspace membership and `Cargo.lock` for the five new
+  app crates.
+- Documented the milestone 3 crate map, shared contracts and work-package
+  boundaries in `AGENTS.md`, `parity.md` and this file.
+- Verified the milestone 3 crates with `cargo fmt --check`, the workspace with
+  `cargo clippy --offline --all-targets -- -D warnings`, and the full workspace
+test suite.
+
+### In flight
+
+- Downstream workers implement full behaviour and pixel comparisons for notes,
+  files, annotate, media and greeter on these scaffolds.
+
+### Blocked
+
+- No user blockers.
+- No technical blockers.
+
 ## Milestone plan
 
 1. Foundations: workspace layout, config store, new CLI and IPC, theme, drawing
@@ -221,8 +267,7 @@ scenarios are not captured yet.
 
 ## Next milestone
 
-Start milestone 2: horizontal parity for applets, launcher, notifications,
-clipboard, keyboard, promptd, polkit and portal, with feature tests and pixel
-comparisons against the GTK Cairo renderer capture baseline. Capture the
-remaining reference scenarios listed in `harness/README.md` as those areas enter
-the pixel matrix.
+Start full milestone 3 implementation for notes, files, annotate, media and
+greeter on the scaffolds, with feature tests and pixel comparisons against the
+GTK Cairo renderer capture baseline. Capture the remaining reference scenarios
+listed in `harness/README.md` as those areas enter the pixel matrix.

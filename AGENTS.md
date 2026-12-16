@@ -10,9 +10,9 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 discovery and milestone 1 are complete: the Rust workspace, the
-frozen shared interface crates, the deterministic pixel comparison harness and
-the vertical slice in `crates/`.
+Milestone 0 discovery, milestone 1 foundations and the milestone 2 app
+scaffolds are complete. Milestone 3 adds the lazy app and greeter scaffolds on
+the shared runtime, widget toolkit and service crates.
 
 ## Architecture
 
@@ -178,7 +178,7 @@ abstractions, and service clients.
 | `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input regions, floating size rules, session-lock and input-panel descriptors. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
-| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, Hyprland command and event socket protocols, and systemd user unit command builders. |
+| `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, and systemd user unit command builders. |
 | `tinshell-slice` | Milestone 1 vertical slice: dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and the isolated Wayland host entry. |
 | `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the new IPC protocol, shared `config get|set|reload|all` handlers, IPC listener and request bridge, deployment identity and paths, and Wayland layer-shell and XDG card window hosting through `tinshell-window`. |
 | `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing, buttons, rows, scrolling lists, menus, text input editing, popup placement and deterministic headless PNG rendering. |
@@ -191,6 +191,11 @@ abstractions, and service clients.
 | `tinshell-promptd` | Promptd app scaffold: closed config schema, prompt payload models, command routes. |
 | `tinshell-polkit` | Polkit app scaffold: agent registration state with `unix-session` subject kind, command routes and external service names. |
 | `tinshell-portal` | Portal app scaffold: config, FileChooser option model, impl name from service names, command routes. |
+| `tinshell-notes` | Notes app scaffold: open-root config, session state (`notes`, `closed`, `named`), history model and file paths, note window descriptor, command routes. |
+| `tinshell-files` | Files app scaffold: closed-root config, hidden-filter state, directory entry and sort policy, preview pane state, browser window descriptor, command routes. |
+| `tinshell-annotate` | Annotate app scaffold: open-root config, colour history state, tool and stroke model, export path helper, editor window descriptor, command routes. |
+| `tinshell-media` | Media app scaffold: closed-root config, media-kind predicate, playback transport contracts, pipeline constraints, animated frame timing, zoom arithmetic, MPRIS identity, cascade titles, active transport selection, command routes. |
+| `tinshell-greeter` | Greeter app scaffold: deployed config and dock config view, run modes, last-user state, login card state, greetd response handling, PAM failure wording, lock surface fallback, strip domains, logind power actions, deployment seed rule, boot splash contract and descriptors. |
 
 ### Shared app runtime and UI framework
 
@@ -215,6 +220,10 @@ abstractions, and service clients.
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
 - `register_config_commands` implements `config get|set|reload` and optional
   `config all` over `ConfigApp` using `coerce_array_aware_value`.
+- `lazy` owns the lazy app lifecycle: `LazyAppSpec` and `LazyHost` mount,
+  unmount, idle-unload and restore; `LoadedMemory` and `RestoreClaim` own the
+  per-owner loaded-set files and exclusive restore claims. `ServiceHooks::with_loaded_apps`
+  feeds `Call::LazyStatus`.
 
 `crates/tinshell-ui` owns drawing and interaction primitives app code uses:
 
@@ -225,9 +234,21 @@ abstractions, and service clients.
 - `HitMap` stores ordered interactive regions in topmost-last order.
   `UiInput::dispatch` routes pointer hover, press, release, click, scroll and
   key events and drives focus. Touch motion never updates pointer hover.
-- `text`, `icon`, `button`, `row`, `scroll`, `menu`, `text_input` and `popup`
-  provide the shared widgets and placement arithmetic. `ScrollState` exposes
+- `text`, `icon`, `button`, `row`, `scroll`, `menu`, `text_input`, `text_buffer`
+  and `popup` provide the shared widgets and placement arithmetic.
+  `ScrollState` exposes
   offset clamping, visible row ranges and scrollbar thumb geometry.
+- `card` provides the shared floating card window framework: `CardFrameSpec`
+  and `CardFrame` hold the pinned size, title and lifecycle; `CardGeometry`
+  splits header, body, status line and action bar; `CardHeaderSpec`,
+  `layout_header`, `HeaderControl`, `GlyphButtonState` and `draw_header` draw
+  toolbar controls with optical glyph centring; `CardStatusBar`,
+  `CardAction`/`CardActionBarLayout`, `CardKeys`/`CardKeyBinding`,
+  `PathBarState` and `CardPalette`/`parse_colour` cover the rest of the family.
+- `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
+  focusable hit regions. `TextBuffer` owns multi-line editing with selection and
+  line navigation. `TextInput` carries selection, a configurable mask character
+  and masked rendering.
 - `HeadlessSurface::render` and `render_png` render logical frames at a chosen
   scale to ARGB32 with stable PNG bytes for the comparison harness.
 
@@ -317,6 +338,58 @@ Preserve these contracts from the old system:
   development names. Keep the rest of the invariants recorded in `parity.md`.
 
 For details, use `parity.md`, `non-parity.md` and `parity-open-questions.md`.
+
+### Milestone 3 shared contracts and crate map
+
+New shared interfaces are additive:
+
+- `tinshell-ui::card` owns card window geometry, header controls, status bar,
+  action bar, key bindings, path bar state and appearance colour parsing.
+  Card apps build a `CardFrame` from `CardFrameSpec` and draw through
+  `tinshell-draw`. `FocusCycle`, `TextBuffer`, `ScrollState::{scroll_to,
+  ensure_visible}` and the `TextInput` selection helpers are shared editing
+  primitives.
+- `tinshell-app::lazy` owns `LazyAppSpec`, `LazyHost`, `LoadedMemory`,
+  `RestoreClaim`, `take_restore_claim`, `release_restore_claim` and
+  `RestoreReport`. It implements the 60 s default grace, the uint32 clamp,
+  non-finite or zero grace as no unload, per-owner loaded-set memory,
+  exclusive claims, dead-pid reclaim, unload release, two-failure drop and the
+  island file-absent rule. `ServiceHooks::with_loaded_apps` answers
+  `Call::LazyStatus`.
+- `tinshell-services::greetd` owns greetd request and response types, native
+  endian length framing, `GreeterTransport`, `GreetdClient` and
+  `GreetdSession`. `tinshell-services::auth` owns `Authenticator`,
+  `PamAuthenticator`, `LOCK_PAM_SERVICE` (`astal-auth`) and
+  `GREETER_LOGIN_SERVICE` (`greetd`).
+
+New app crates and work packages:
+
+| Work package | Owned paths | Contract |
+| --- | --- | --- |
+| Notes | `crates/tinshell-notes/**` | Config defaults and open-root schema, session state keys, history model and file naming, note window descriptor, `notes` command routes. |
+| Files | `crates/tinshell-files/**` | Config defaults and closed-root schema, hidden-filter state and legacy config read, entry model and sort policy, preview pane state, browser window descriptor, `files` command routes. |
+| Annotate | `crates/tinshell-annotate/**` | Config defaults and open-root schema, colour history state, tool and stroke model, export path helper, editor window descriptor, `annotate` command routes. |
+| Media | `crates/tinshell-media/**` | Config defaults and closed-root schema, `classify` extension predicate, transport contracts, pipeline constraints, animated timing, zoom arithmetic, MPRIS identity, cascade titles, active transport selection, `media` command routes. |
+| Greeter | `crates/tinshell-greeter/**` | Greeter config and dock config view, run modes (`1`, `login`, `lock` preview accepted; old harness mode removed), last-user state, login card state, greetd response handling, PAM failure wording, lock surface fallback, strip domains and logind power actions, deployment seed rule, boot splash config inputs and descriptors. |
+| Shared UI | `crates/tinshell-ui/**` | Card framework and editing primitives. Shared edits are coordinated before app workers edit their crates. |
+| Shared runtime | `crates/tinshell-app/**` | Lazy lifecycle, restore claims and loaded-set memory. Shared edits are coordinated before app workers edit their crates. |
+| Shared services | `crates/tinshell-services/**` | greetd protocol, authentication interface and existing service clients. Shared edits are coordinated before app workers edit their crates. |
+
+Ownership rules for parallel work:
+
+- Each app worker edits only its own crate directory. Shared crate changes are
+  requested from the lead rather than added per app.
+- The resident host registers `<lazy-app> quit` through `LazyHost`; app crates
+  register only the app command rows in `parity.md`.
+- `tinshell_media::classify` is the one media-kind predicate for annotate,
+  media, files and portal; do not add a second extension table.
+- Greeter config lives only at `paths.greeter_dir`: deploy seeds an absent
+  `config.json` and preserves an existing one unless forced. Payload files
+  (greetd config, compositor config, handoff script, PAM file) are replaced on
+  deploy. Greeter dock configuration prefers the live dock file and falls back
+  to the deployed dock directory; neither present omits the strip.
+- The shared preview preference remains in the `media-preview` state store. Do
+  not add a second store for it.
 
 ## Writing style
 

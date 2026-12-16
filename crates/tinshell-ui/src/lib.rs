@@ -8,6 +8,7 @@
 //! ARGB32 PNG bytes for the comparison harness.
 
 pub mod button;
+pub mod card;
 pub mod geometry;
 pub mod headless;
 pub mod hit;
@@ -21,16 +22,23 @@ pub mod row;
 pub mod scroll;
 pub mod style;
 pub mod text;
+pub mod text_buffer;
 pub mod text_input;
 
 pub use button::{Button, ButtonState};
+pub use card::{
+    CardAction, CardActionBarLayout, CardActionBarState, CardFrame, CardFrameSpec, CardGeometry,
+    CardHeaderLayout, CardHeaderSpec, CardHeaderState, CardKeyBinding, CardKeys, CardPalette,
+    CardStatusBar, GlyphButtonState, HeaderControl, PathBarItem, PathBarState, PathSegment,
+};
 pub use geometry::{Insets, Size};
 pub use headless::{HeadlessSurface, RenderTarget, UiError};
 pub use hit::{HitMap, HitRegion, WidgetId};
 pub use icon::{draw_icon, find_icon, find_icon_in};
 pub use image::{ImageError, decode_still, fit_rect, load_still, paint_image, paint_image_region};
 pub use input::{
-    InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers, PointerButton, UiInput,
+    FocusCycle, InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers, PointerButton,
+    UiInput,
 };
 pub use layout::{Column, Row};
 pub use menu::{Menu, MenuItem};
@@ -41,6 +49,7 @@ pub use row::RowItem;
 pub use scroll::ScrollState;
 pub use style::UiStyle;
 pub use text::{TextAlign, draw_text, draw_text_centered, measure_text};
+pub use text_buffer::TextBuffer;
 pub use text_input::TextInput;
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, LayoutMetrics, LineCapStyle,

@@ -5,6 +5,7 @@ use std::time::Duration;
 type PollFn<S> = Box<dyn FnMut(&mut S)>;
 type DeadlineFn<S> = Box<dyn FnMut(&S) -> Option<u64>>;
 type TickFn<S> = Box<dyn FnMut(&mut S, u64)>;
+type LoadedAppsFn<S> = Box<dyn FnMut(&S) -> Vec<String>>;
 
 /// Callbacks an app attaches to [`crate::Service`] for its daemons, capture
 /// polling and deadline-driven timers.
@@ -12,6 +13,7 @@ pub struct ServiceHooks<S> {
     pub(crate) poll: Option<PollFn<S>>,
     pub(crate) deadline: Option<DeadlineFn<S>>,
     pub(crate) tick: Option<TickFn<S>>,
+    pub(crate) loaded_apps: Option<LoadedAppsFn<S>>,
 }
 
 impl<S> Default for ServiceHooks<S> {
@@ -20,6 +22,7 @@ impl<S> Default for ServiceHooks<S> {
             poll: None,
             deadline: None,
             tick: None,
+            loaded_apps: None,
         }
     }
 }
@@ -49,6 +52,12 @@ impl<S> ServiceHooks<S> {
         self
     }
 
+    /// Loaded lazy app names reported by `lazy status` and `LazyStatus`.
+    pub fn with_loaded_apps(mut self, loaded: impl FnMut(&S) -> Vec<String> + 'static) -> Self {
+        self.loaded_apps = Some(Box::new(loaded));
+        self
+    }
+
     pub(crate) fn poll_services(&mut self, state: &mut S) {
         if let Some(poll) = &mut self.poll {
             poll(state);
@@ -63,6 +72,13 @@ impl<S> ServiceHooks<S> {
         if let Some(tick) = &mut self.tick {
             tick(state, now_ms);
         }
+    }
+
+    pub(crate) fn loaded_apps(&mut self, state: &S) -> Vec<String> {
+        self.loaded_apps
+            .as_mut()
+            .map(|loaded| loaded(state))
+            .unwrap_or_default()
     }
 
     pub(crate) fn cap_timeout(

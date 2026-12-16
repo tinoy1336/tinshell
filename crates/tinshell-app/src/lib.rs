@@ -13,6 +13,7 @@ pub mod hooks;
 pub mod host;
 pub mod identity;
 pub mod ipc;
+pub mod lazy;
 pub mod runtime;
 pub mod service;
 pub mod timers;
@@ -27,6 +28,11 @@ pub use hooks::ServiceHooks;
 pub use host::HostError;
 pub use identity::{AppEnv, AppError, AppIdentity, AppPaths};
 pub use ipc::{serve_one, spawn_connection};
+pub use lazy::{
+    DEFAULT_GRACE_MS, LazyAppSpec, LazyHost, LazyMount, LazyRestoreIf, LazyUnmount, LoadedMemory,
+    LoadedMemoryRead, RestoreClaim, RestoreReport, read_restore_claim, release_restore_claim,
+    take_restore_claim,
+};
 pub use runtime::{Runtime, RuntimeError, RuntimeHandle};
 pub use service::{Service, ServiceError};
 pub use timers::{MAX_TIMER_MS, TimerId, TimerQueue};

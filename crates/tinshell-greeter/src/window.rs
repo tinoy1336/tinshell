@@ -1,0 +1,102 @@
+//! Greeter window descriptors: login layer surface, lock surfaces and the
+//! preview window.
+
+use tinshell_paths::Deployment;
+use tinshell_window::{
+    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SessionLockSpec,
+    WindowIdentity, WindowSizeRules, WindowSpec,
+};
+
+/// Production greeter app id.
+pub const GREETER_APP_ID: &str = "io.Astal.greeter";
+/// Preview window title.
+pub const PREVIEW_TITLE: &str = "tinshell-greeter-preview";
+
+/// Resolved app id for the deployed deployment.
+pub fn greeter_app_id(identity: &WindowIdentity) -> String {
+    match identity.deployment() {
+        Deployment::Production => GREETER_APP_ID.to_string(),
+        Deployment::Development => format!("{GREETER_APP_ID}.v2dev.{}", identity.instance()),
+    }
+}
+
+/// Fullscreen layer surface for the login screen.
+pub fn login_window_spec(identity: &WindowIdentity) -> WindowSpec {
+    let namespace = identity.layer_namespace(LayerNamespace::Greeter);
+    let spec = LayerSurfaceSpec::new(namespace, Layer::Overlay)
+        .anchors(Anchors::FULLSCREEN)
+        .keyboard(KeyboardInteractivity::Exclusive)
+        .exclusive_zone(-1);
+    WindowSpec::layer(spec)
+}
+
+/// Session-lock descriptor for one output.
+pub fn lock_window_spec(identity: &WindowIdentity, outputs: Vec<String>) -> WindowSpec {
+    WindowSpec::session_lock(SessionLockSpec {
+        app_id: greeter_app_id(identity),
+        outputs,
+    })
+}
+
+/// Plain XDG window for preview mode.
+pub fn preview_window_spec(identity: &WindowIdentity, width: f64, height: f64) -> WindowSpec {
+    WindowSpec::xdg(
+        greeter_app_id(identity),
+        PREVIEW_TITLE,
+        WindowSizeRules::pinned(
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tinshell_window::WindowKind;
+
+    #[test]
+    fn login_layer_uses_greeter_namespace_overlay_and_exclusive_keyboard() {
+        let spec = login_window_spec(&WindowIdentity::production());
+        match spec.kind {
+            WindowKind::Layer(layer) => {
+                assert_eq!(layer.namespace, "greeter");
+                assert_eq!(layer.layer, Layer::Overlay);
+                assert_eq!(layer.anchors, Anchors::FULLSCREEN);
+                assert_eq!(layer.keyboard, KeyboardInteractivity::Exclusive);
+                assert_eq!(layer.exclusive_zone, -1);
+            }
+            other => panic!("expected layer window, got {other:?}"),
+        }
+        let dev = login_window_spec(&WindowIdentity::development("greeter"));
+        match dev.kind {
+            WindowKind::Layer(layer) => assert!(layer.namespace.starts_with("tinshell-v2-dev-")),
+            other => panic!("expected layer window, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lock_and_preview_descriptors_use_greeter_app_id() {
+        let lock = lock_window_spec(&WindowIdentity::production(), vec!["DP-1".into()]);
+        assert_eq!(
+            lock.kind,
+            WindowKind::SessionLock(SessionLockSpec {
+                app_id: "io.Astal.greeter".into(),
+                outputs: vec!["DP-1".into()],
+            })
+        );
+        let preview = preview_window_spec(&WindowIdentity::development("preview"), 440.0, 600.0);
+        match preview.kind {
+            WindowKind::Xdg {
+                app_id,
+                title,
+                size,
+            } => {
+                assert_eq!(app_id, "io.Astal.greeter.v2dev.preview");
+                assert_eq!(title, PREVIEW_TITLE);
+                assert_eq!(size.resolve(None, None), (440, 600));
+            }
+            other => panic!("expected xdg window, got {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "properties": {
+    "appearance": {
+      "type": "object",
+      "properties": {
+        "cardColour": {
+          "type": "string"
+        },
+        "cardAlpha": {
+          "type": "number"
+        },
+        "selectionColour": {
+          "type": "string"
+        },
+        "textColour": {
+          "type": "string"
+        },
+        "accentColour": {
+          "type": "string"
+        },
+        "hoverColour": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "x-tier": "restart"
+    },
+    "window": {
+      "type": "object",
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 400
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240
+        }
+      },
+      "additionalProperties": false,
+      "x-tier": "restart"
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "autoHideMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pollIntervalMs": {
+          "type": "integer",
+          "minimum": 250
+        }
+      },
+      "additionalProperties": false,
+      "x-tier": "restart"
+    }
+  },
+  "additionalProperties": false
+}

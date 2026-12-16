@@ -140,6 +140,61 @@ pub struct KeyEvent {
     pub pressed: bool,
 }
 
+/// Focus order derived from the focusable regions of a hit map.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FocusCycle {
+    order: Vec<WidgetId>,
+}
+
+impl FocusCycle {
+    /// Collect focusable hit regions in registration order.
+    pub fn from_hits(hits: &HitMap) -> Self {
+        let order = hits
+            .regions()
+            .iter()
+            .filter(|region| region.focusable)
+            .map(|region| region.id)
+            .collect();
+        Self { order }
+    }
+
+    pub fn order(&self) -> &[WidgetId] {
+        &self.order
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    /// Next focusable widget after `current`, wrapping at the end.
+    pub fn next(&self, current: Option<WidgetId>) -> Option<WidgetId> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let Some(current) = current else {
+            return self.order.first().copied();
+        };
+        match self.order.iter().position(|id| *id == current) {
+            Some(index) => Some(self.order[(index + 1) % self.order.len()]),
+            None => self.order.first().copied(),
+        }
+    }
+
+    /// Previous focusable widget before `current`, wrapping at the start.
+    pub fn previous(&self, current: Option<WidgetId>) -> Option<WidgetId> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let Some(current) = current else {
+            return self.order.last().copied();
+        };
+        match self.order.iter().position(|id| *id == current) {
+            Some(index) => Some(self.order[(index + self.order.len() - 1) % self.order.len()]),
+            None => self.order.last().copied(),
+        }
+    }
+}
+
 /// Persistent hover, focus, press and touch state for one UI surface.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UiInput {
@@ -160,6 +215,20 @@ impl UiInput {
         self.pointer
             .and_then(|point| hits.hit(point))
             .is_some_and(|hit| hit == id)
+    }
+
+    /// Move focus to the next focusable region in `hits`.
+    pub fn focus_next(&mut self, hits: &HitMap) -> Option<WidgetId> {
+        let cycle = FocusCycle::from_hits(hits);
+        self.focused = cycle.next(self.focused);
+        self.focused
+    }
+
+    /// Move focus to the previous focusable region in `hits`.
+    pub fn focus_previous(&mut self, hits: &HitMap) -> Option<WidgetId> {
+        let cycle = FocusCycle::from_hits(hits);
+        self.focused = cycle.previous(self.focused);
+        self.focused
     }
 
     /// Route one event through the current frame hit map.
@@ -238,6 +307,21 @@ mod tests {
         map.push(HitRegion::new(WidgetId(1), Rect::new(0.0, 0.0, 100.0, 100.0)).scrollable());
         map.push(HitRegion::new(WidgetId(2), Rect::new(10.0, 10.0, 20.0, 20.0)).focusable());
         map
+    }
+
+    #[test]
+    fn focus_cycle_wraps_through_focusable_regions() {
+        let map = map();
+        let cycle = FocusCycle::from_hits(&map);
+        assert_eq!(cycle.order(), &[WidgetId(2)]);
+        assert_eq!(cycle.next(None), Some(WidgetId(2)));
+        assert_eq!(cycle.next(Some(WidgetId(2))), Some(WidgetId(2)));
+        let mut input = UiInput::new();
+        assert_eq!(input.focus_next(&map), Some(WidgetId(2)));
+        assert_eq!(input.focus_previous(&map), Some(WidgetId(2)));
+        let empty = HitMap::new();
+        input.focused = None;
+        assert_eq!(input.focus_next(&empty), None);
     }
 
     #[test]
