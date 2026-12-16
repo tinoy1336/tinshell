@@ -1,0 +1,446 @@
+//! FileChooser request lifecycle and deferred replies.
+
+use std::collections::BTreeMap;
+
+use tinshell_paths::Paths;
+use tinshell_services::ServiceNames;
+
+use crate::chooser::{ChooserMode, ChooserOptions};
+use crate::config::PortalSettings;
+use crate::dbus::DbusValue;
+use crate::window::ChooserWindow;
+
+/// Backend error reported through the connection layer.
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    #[error("request failed: {0}")]
+    Failed(String),
+}
+
+/// One queued method reply to send on the bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedReply {
+    pub destination: String,
+    pub reply_serial: u32,
+    pub code: u32,
+    pub uris: Option<Vec<String>>,
+}
+
+/// One active FileChooser method call.
+pub struct ActiveRequest {
+    pub mode: ChooserMode,
+    pub handle: String,
+    pub app_id: String,
+    pub parent_window: String,
+    pub destination: String,
+    pub reply_serial: u32,
+    pub window: ChooserWindow,
+}
+
+/// Active requests and queued replies for the portal backend.
+pub struct PortalBackend {
+    names: ServiceNames,
+    paths: Paths,
+    active: BTreeMap<String, ActiveRequest>,
+    replies: Vec<QueuedReply>,
+}
+
+impl PortalBackend {
+    /// Create a backend for one resolved environment.
+    pub fn new(names: ServiceNames, paths: Paths) -> Self {
+        Self {
+            names,
+            paths,
+            active: BTreeMap::new(),
+            replies: Vec::new(),
+        }
+    }
+
+    pub fn names(&self) -> &ServiceNames {
+        &self.names
+    }
+
+    /// Read the current config for a new dialog, so a reload takes effect
+    /// without restarting the backend.
+    pub fn settings(&self) -> PortalSettings {
+        PortalSettings::from_store(&crate::config::open(&self.paths))
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    pub fn active_handles(&self) -> Vec<String> {
+        self.active.keys().cloned().collect()
+    }
+
+    pub fn request(&self, handle: &str) -> Option<&ActiveRequest> {
+        self.active.get(handle)
+    }
+
+    pub fn window(&self, handle: &str) -> Option<&ChooserWindow> {
+        self.active.get(handle).map(|request| &request.window)
+    }
+
+    pub fn window_mut(&mut self, handle: &str) -> Option<&mut ChooserWindow> {
+        self.active
+            .get_mut(handle)
+            .map(|request| &mut request.window)
+    }
+
+    /// Start one FileChooser request. A duplicate or invalid handle answers
+    /// code 2 immediately, like a failed Request object registration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_request(
+        &mut self,
+        mode: ChooserMode,
+        handle: String,
+        app_id: String,
+        parent_window: String,
+        title: String,
+        options: &BTreeMap<String, DbusValue>,
+        destination: String,
+        reply_serial: u32,
+    ) -> Result<(), BackendError> {
+        if !valid_object_path(&handle) || self.active.contains_key(&handle) {
+            self.replies.push(QueuedReply {
+                destination,
+                reply_serial,
+                code: 2,
+                uris: None,
+            });
+            return Ok(());
+        }
+        let mut parsed = ChooserOptions::parse(mode, options);
+        if !title.is_empty() {
+            parsed.title = title;
+        }
+        let window = ChooserWindow::new(mode, parsed, self.settings(), &self.paths);
+        self.active.insert(
+            handle.clone(),
+            ActiveRequest {
+                mode,
+                handle,
+                app_id,
+                parent_window,
+                destination,
+                reply_serial,
+                window,
+            },
+        );
+        Ok(())
+    }
+
+    /// Answer a `Close()` call by cancelling the matching dialog.
+    pub fn close_handle(&mut self, handle: &str) -> bool {
+        let Some(request) = self.active.get_mut(handle) else {
+            return false;
+        };
+        if request.window.response().is_none() {
+            request.window.close();
+        }
+        self.sync_handle(handle);
+        true
+    }
+
+    /// Run the accept action and queue any reply it produced.
+    pub fn accept(&mut self, handle: &str) -> bool {
+        let Some(request) = self.active.get_mut(handle) else {
+            return false;
+        };
+        let _ = request.window.try_accept();
+        self.sync_handle(handle);
+        true
+    }
+
+    /// Queue a reply if the window has responded, and remove the request.
+    pub fn sync_handle(&mut self, handle: &str) {
+        let Some(request) = self.active.get(handle) else {
+            return;
+        };
+        let Some(response) = request.window.response() else {
+            return;
+        };
+        let reply = QueuedReply {
+            destination: request.destination.clone(),
+            reply_serial: request.reply_serial,
+            code: response.code,
+            uris: (response.code == 0).then(|| response.uris.clone()),
+        };
+        self.active.remove(handle);
+        self.replies.push(reply);
+    }
+
+    /// Destroy a dialog through the teardown backstop.
+    pub fn destroy_window(&mut self, handle: &str) -> bool {
+        let Some(request) = self.active.get_mut(handle) else {
+            return false;
+        };
+        request.window.destroy();
+        self.sync_handle(handle);
+        true
+    }
+
+    /// Remove queued replies for transmission.
+    pub fn take_replies(&mut self) -> Vec<QueuedReply> {
+        std::mem::take(&mut self.replies)
+    }
+}
+
+fn valid_object_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.ends_with('/') {
+        return false;
+    }
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn backend(name: &str) -> (PortalBackend, std::path::PathBuf) {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-request-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", home.to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap();
+        (
+            PortalBackend::new(ServiceNames::development("portal"), paths),
+            dir,
+        )
+    }
+
+    fn options(folder: &str) -> BTreeMap<String, DbusValue> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "current_folder".to_string(),
+            DbusValue::Array(folder.bytes().map(DbusValue::Byte).collect()),
+        );
+        map
+    }
+
+    const HANDLE: &str = "/org/freedesktop/portal/desktop/request/1_2/token";
+
+    #[test]
+    fn request_is_deferred_until_accept_and_replies_once() {
+        let (mut backend, dir) = backend("deferred");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        std::fs::write(backend.paths().home.join("pick.txt"), b"x").unwrap();
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                "".to_string(),
+                "Pick a file".to_string(),
+                &options(&home),
+                ":1.9".to_string(),
+                41,
+            )
+            .unwrap();
+        assert!(backend.take_replies().is_empty());
+        assert_eq!(backend.active_handles(), vec![HANDLE.to_string()]);
+        let request = backend.request(HANDLE).unwrap();
+        assert_eq!(request.app_id, "app");
+        assert_eq!(request.destination, ":1.9");
+        assert_eq!(request.reply_serial, 41);
+        assert_eq!(request.window.title(), "Pick a file");
+
+        {
+            let window = backend.window_mut(HANDLE).unwrap();
+            let index = window
+                .visible_entries()
+                .iter()
+                .position(|entry| entry.name == "pick.txt")
+                .unwrap();
+            window.select_row(index, false, false);
+        }
+        backend.accept(HANDLE);
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].destination, ":1.9");
+        assert_eq!(replies[0].reply_serial, 41);
+        assert_eq!(replies[0].code, 0);
+        assert!(replies[0].uris.as_ref().unwrap()[0].ends_with("/pick.txt"));
+        assert!(backend.active_handles().is_empty());
+        // A late second accept has no request to answer.
+        assert!(!backend.accept(HANDLE));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn close_cancels_with_code_one_and_unknown_close_is_ignored() {
+        let (mut backend, dir) = backend("close");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                "".to_string(),
+                "".to_string(),
+                &options(&home),
+                ":1.7".to_string(),
+                12,
+            )
+            .unwrap();
+        assert!(backend.close_handle(HANDLE));
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 1);
+        assert!(replies[0].uris.is_none());
+        assert!(backend.active_handles().is_empty());
+        assert!(!backend.close_handle("/unknown"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_and_malformed_handles_answer_code_two() {
+        let (mut backend, dir) = backend("duplicate");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        for handle in [HANDLE, "not-a-path", "/bad//path"] {
+            backend
+                .start_request(
+                    ChooserMode::OpenFile,
+                    handle.to_string(),
+                    "app".to_string(),
+                    "".to_string(),
+                    "".to_string(),
+                    &options(&home),
+                    ":1.3".to_string(),
+                    5,
+                )
+                .unwrap();
+        }
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 2);
+        assert!(
+            replies
+                .iter()
+                .all(|reply| reply.code == 2 && reply.uris.is_none())
+        );
+        // A duplicate active handle also answers code 2 and leaves the first one.
+        backend
+            .start_request(
+                ChooserMode::SaveFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                "".to_string(),
+                "".to_string(),
+                &options(&home),
+                ":1.3".to_string(),
+                6,
+            )
+            .unwrap();
+        let replies = backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 2);
+        assert_eq!(backend.active_handles().len(), 1);
+        backend.close_handle(HANDLE);
+        assert_eq!(backend.take_replies()[0].code, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_dialogs_read_the_live_config() {
+        let (mut backend, dir) = backend("settings");
+        let config_file = backend.paths().config_file("portal");
+        std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+        std::fs::write(&config_file, r#"{"window":{"defaultWidth":700}}"#).unwrap();
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        let handle = "/org/freedesktop/portal/desktop/request/1_2/token_cfg";
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                handle.to_string(),
+                "app".to_string(),
+                "".to_string(),
+                "".to_string(),
+                &options(&home),
+                ":1.1".to_string(),
+                2,
+            )
+            .unwrap();
+        let window = backend.window(handle).unwrap();
+        assert_eq!(window.settings.window.default_width, 700.0);
+        assert_eq!(window.settings.window.default_height, 420.0);
+        let rendered = crate::render::ChooserLayout::compute(window);
+        assert_eq!(rendered.surface.width, 700.0);
+        backend.close_handle(handle);
+        let _ = backend.take_replies();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn title_argument_overrides_options_and_destroy_answers_code_two() {
+        let (mut backend, dir) = backend("title");
+        let home = backend.paths().home.to_string_lossy().into_owned();
+        let mut opts = options(&home);
+        opts.insert(
+            "title".to_string(),
+            DbusValue::Str("from options".to_string()),
+        );
+        opts.insert("directory".to_string(), DbusValue::Bool(true));
+        backend
+            .start_request(
+                ChooserMode::OpenFile,
+                HANDLE.to_string(),
+                "app".to_string(),
+                "".to_string(),
+                "from argument".to_string(),
+                &opts,
+                ":1.1".to_string(),
+                2,
+            )
+            .unwrap();
+        let window = backend.window(HANDLE).unwrap();
+        assert_eq!(window.title(), "from argument");
+        assert!(window.select_folder());
+        assert!(backend.destroy_window(HANDLE));
+        let replies = backend.take_replies();
+        assert_eq!(replies[0].code, 2);
+        assert!(replies[0].uris.is_none());
+        let _ = json!(null);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

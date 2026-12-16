@@ -14,13 +14,7 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
 ];
 
 pub fn register(registry: &mut CommandRegistry<PortalApp>) {
-    for path in COMMAND_PATHS {
-        if *path == ["ping"] {
-            registry.register(path, ping);
-        } else {
-            registry.register_stub(path);
-        }
-    }
+    registry.register(&["ping"], ping);
 }
 
 fn ping(app: &mut PortalApp, _args: &[String]) -> Reply {

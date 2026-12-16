@@ -10,6 +10,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tinshell-app = { path = "../tinshell-app" }
 tinshell-config = { path = "../tinshell-config" }
+tinshell-draw = { path = "../tinshell-draw" }
+tinshell-theme = { path = "../tinshell-theme" }
 tinshell-ipc = { path = "../tinshell-ipc" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-state = { path = "../tinshell-state" }

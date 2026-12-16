@@ -1,0 +1,1267 @@
+//! Chooser dialog state: navigation, listing, selection, filters, save names,
+//! overwrite guards and the once-only response.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use tinshell_paths::Paths;
+use tinshell_ui::text_input::TextInput;
+use tinshell_ui::{Key, Modifiers};
+
+use crate::chooser::{ChooserMode, ChooserOptions};
+use crate::config::PortalSettings;
+use crate::fs::{
+    DirEntry, Place, SortKey, SortOrder, absolute_path, basename, build_places, check_dir, dirname,
+    guess_mime, join, list_dir, path_to_uri, sort_entries,
+};
+use crate::preview::{
+    PREVIEW_MIN_WIDTH, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
+};
+
+/// A modal alert or overwrite confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Modal {
+    Alert {
+        message: String,
+    },
+    ConfirmOverwrite {
+        target: String,
+        detail: String,
+        pending: PendingAccept,
+    },
+}
+
+/// What accepting the overwrite confirmation will submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAccept {
+    Save,
+    SaveMany,
+}
+
+/// Field that currently owns typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    List,
+    Name,
+    Path,
+}
+
+/// The once-only response of one dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChooserResponse {
+    pub code: u32,
+    pub uris: Vec<String>,
+}
+
+/// What a key press did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Handled,
+    Ignored,
+}
+
+/// State of one FileChooser dialog window.
+pub struct ChooserWindow {
+    pub mode: ChooserMode,
+    pub options: ChooserOptions,
+    pub settings: PortalSettings,
+    pub home: String,
+    pub places: Vec<Place>,
+    pub preview_store: PreviewStore,
+    pub preview_session: PreviewSession,
+    pub preview_settings: PreviewSettings,
+    pub path: String,
+    pub entries: Vec<DirEntry>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub hidden: bool,
+    pub sort: SortOrder,
+    pub cursor: Option<String>,
+    pub picked: BTreeSet<String>,
+    pub pick_anchor: Option<usize>,
+    pub name_input: TextInput,
+    pub path_input: TextInput,
+    pub path_editing: bool,
+    pub focus: Focus,
+    pub active_filter: Option<usize>,
+    pub modal: Option<Modal>,
+    pub preview_path: Option<String>,
+    pub scroll_offset: f64,
+    back_stack: Vec<String>,
+    fwd_stack: Vec<String>,
+    pending_select: Option<String>,
+    responded: Option<ChooserResponse>,
+    destroyed: bool,
+}
+
+impl ChooserWindow {
+    /// Build a chooser and list its start folder.
+    pub fn new(
+        mode: ChooserMode,
+        options: ChooserOptions,
+        settings: PortalSettings,
+        paths: &Paths,
+    ) -> Self {
+        let filters = options.filters.len();
+        let active_filter = if filters > 0 {
+            let wanted = options
+                .active_filter
+                .as_ref()
+                .map(|filter| filter.name.as_str())
+                .unwrap_or("");
+            let found = options
+                .filters
+                .iter()
+                .position(|filter| filter.name == wanted)
+                .unwrap_or(0);
+            Some(found)
+        } else {
+            None
+        };
+        let preview_store = PreviewStore::for_paths(paths);
+        let preview_settings = preview_store.settings();
+        let preview_session = PreviewSession::seeded(preview_settings);
+        let home = paths.home.to_string_lossy().into_owned();
+        let mut name_input = TextInput::new();
+        if mode.is_save() {
+            let initial = options
+                .current_name
+                .clone()
+                .or_else(|| {
+                    options
+                        .current_file
+                        .as_deref()
+                        .map(|path| basename(&absolute_path(path, &home)))
+                })
+                .unwrap_or_default();
+            if !initial.is_empty() {
+                name_input.set_text(initial);
+            }
+        }
+        let pending_select = options
+            .current_file
+            .as_deref()
+            .map(|path| absolute_path(path, &home));
+        let mut window = Self {
+            mode,
+            options,
+            settings,
+            places: build_places(paths),
+            home,
+            preview_store,
+            preview_session,
+            preview_settings,
+            path: String::new(),
+            entries: Vec::new(),
+            error: None,
+            loading: true,
+            hidden: false,
+            sort: SortOrder::default(),
+            cursor: None,
+            picked: BTreeSet::new(),
+            pick_anchor: None,
+            name_input,
+            path_input: TextInput::new(),
+            path_editing: false,
+            focus: if mode.is_save() {
+                Focus::Name
+            } else {
+                Focus::List
+            },
+            active_filter,
+            modal: None,
+            preview_path: None,
+            scroll_offset: 0.0,
+            back_stack: Vec::new(),
+            fwd_stack: Vec::new(),
+            pending_select,
+            responded: None,
+            destroyed: false,
+        };
+        let start = window.start_folder();
+        window.show_dir(&start);
+        if !window.is_save() {
+            window.focus = Focus::List;
+        }
+        window
+    }
+
+    fn start_folder(&self) -> String {
+        if let Some(folder) = &self.options.current_folder
+            && Path::new(folder).is_dir()
+        {
+            return folder.clone();
+        }
+        if let Some(file) = &self.options.current_file {
+            return dirname(&absolute_path(file, &self.home));
+        }
+        self.home.clone()
+    }
+
+    pub fn is_save(&self) -> bool {
+        self.mode.is_save()
+    }
+
+    pub fn select_folder(&self) -> bool {
+        self.mode == ChooserMode::OpenFile && self.options.directory
+    }
+
+    pub fn multi_select(&self) -> bool {
+        self.mode == ChooserMode::SaveFiles
+            || (self.mode == ChooserMode::OpenFile && self.options.multiple)
+    }
+
+    pub fn title(&self) -> &str {
+        if self.options.title.is_empty() {
+            "Open File"
+        } else {
+            &self.options.title
+        }
+    }
+
+    pub fn accept_text(&self) -> String {
+        self.options.accept_label(self.mode)
+    }
+
+    pub fn response(&self) -> Option<&ChooserResponse> {
+        self.responded.as_ref()
+    }
+
+    pub fn take_response(&mut self) -> Option<ChooserResponse> {
+        self.responded.take()
+    }
+
+    pub fn was_destroyed(&self) -> bool {
+        self.destroyed
+    }
+
+    pub fn active_filter(&self) -> Option<&crate::chooser::Filter> {
+        self.active_filter
+            .and_then(|index| self.options.filters.get(index))
+    }
+
+    pub fn active_filter_name(&self) -> Option<&str> {
+        self.active_filter().map(|filter| filter.name.as_str())
+    }
+
+    /// Visible rows in render order.
+    pub fn visible_entries(&self) -> Vec<DirEntry> {
+        let mut rows: Vec<DirEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                if self.select_folder() && !entry.is_dir {
+                    return false;
+                }
+                if !self.hidden && entry.hidden {
+                    return false;
+                }
+                self.matches_filter(entry)
+            })
+            .cloned()
+            .collect();
+        sort_entries(&mut rows, self.sort, true);
+        rows
+    }
+
+    fn matches_filter(&self, entry: &DirEntry) -> bool {
+        let Some(filter) = self.active_filter() else {
+            return true;
+        };
+        let path = entry.path.clone();
+        filter.matches(&entry.name, entry.is_dir, || guess_mime(&path))
+    }
+
+    /// Show a directory and re-list it.
+    pub fn show_dir(&mut self, target: &str) {
+        self.path = target.to_string();
+        self.path_input.set_text(target);
+        self.error = None;
+        self.reload_now();
+    }
+
+    /// Mark the listing as loading before an asynchronous enumeration result.
+    pub fn begin_reload(&mut self) {
+        self.loading = true;
+        self.entries.clear();
+        self.cursor = None;
+        self.picked.clear();
+        self.pick_anchor = None;
+    }
+
+    /// Finish the pending enumeration.
+    pub fn finish_reload(&mut self) {
+        match list_dir(&self.path) {
+            Ok(items) => {
+                self.entries = items;
+                self.error = None;
+            }
+            Err(message) => {
+                self.entries.clear();
+                self.error = Some(message);
+            }
+        }
+        self.loading = false;
+        self.apply_pending_select();
+    }
+
+    /// Synchronously list the current directory.
+    pub fn reload_now(&mut self) {
+        self.begin_reload();
+        self.finish_reload();
+    }
+
+    fn apply_pending_select(&mut self) {
+        let Some(pending) = self.pending_select.clone() else {
+            return;
+        };
+        let rows = self.visible_entries();
+        if let Some(index) = rows.iter().position(|entry| entry.path == pending) {
+            self.pending_select = None;
+            self.cursor = Some(pending.clone());
+            self.picked.clear();
+            self.picked.insert(pending);
+            self.pick_anchor = Some(index);
+            self.follow_current_item();
+        } else if !rows.is_empty() {
+            self.pending_select = None;
+        }
+    }
+
+    /// Navigate with optional history push.
+    pub fn navigate(&mut self, target: &str, push: bool) {
+        let current = self.path.clone();
+        if push {
+            if target != current && !current.is_empty() {
+                self.back_stack.push(current);
+            }
+            self.fwd_stack.clear();
+        }
+        self.show_dir(target);
+    }
+
+    pub fn back(&mut self) {
+        if let Some(target) = self.back_stack.pop() {
+            self.fwd_stack.push(self.path.clone());
+            self.show_dir(&target);
+        }
+    }
+
+    pub fn forward(&mut self) {
+        if let Some(target) = self.fwd_stack.pop() {
+            self.back_stack.push(self.path.clone());
+            self.show_dir(&target);
+        }
+    }
+
+    pub fn up(&mut self) {
+        let parent = dirname(&self.path);
+        if parent != self.path {
+            self.navigate(&parent, true);
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.fwd_stack.is_empty()
+    }
+
+    /// Enter a typed path. Refusals land on the status line and keep the entry.
+    pub fn commit_typed_path(&mut self, text: &str) -> bool {
+        let target = absolute_path(text, &self.home);
+        if let Err(message) = check_dir(&target) {
+            self.set_error(Some(message));
+            return false;
+        }
+        self.navigate(&target, true);
+        true
+    }
+
+    pub fn set_error(&mut self, message: Option<String>) {
+        self.error = message;
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        self.hidden = !self.hidden;
+    }
+
+    pub fn set_filter(&mut self, index: usize) {
+        if index < self.options.filters.len() {
+            self.active_filter = Some(index);
+        }
+    }
+
+    pub fn set_sort(&mut self, key: SortKey) {
+        if self.sort.key == key {
+            self.sort.ascending = !self.sort.ascending;
+        } else {
+            self.sort = SortOrder {
+                key,
+                ascending: true,
+            };
+        }
+    }
+
+    pub fn begin_path_edit(&mut self) {
+        self.path_editing = true;
+        self.path_input.set_text(self.path.clone());
+        self.focus = Focus::Path;
+    }
+
+    pub fn end_path_edit(&mut self) {
+        self.path_editing = false;
+        if self.focus == Focus::Path {
+            self.focus = if self.is_save() {
+                Focus::Name
+            } else {
+                Focus::List
+            };
+        }
+    }
+
+    /// Click or keyboard selection of one visible row.
+    pub fn select_row(&mut self, index: usize, ctrl: bool, shift: bool) -> bool {
+        let rows = self.visible_entries();
+        let Some(entry) = rows.get(index).cloned() else {
+            return false;
+        };
+        if self.multi_select() && ctrl {
+            if self.picked.contains(&entry.path) {
+                self.picked.remove(&entry.path);
+            } else {
+                self.picked.insert(entry.path.clone());
+            }
+            self.pick_anchor = Some(index);
+            self.follow_current_item();
+            return true;
+        }
+        if self.multi_select() && shift {
+            let from = self.pick_anchor.unwrap_or(index);
+            let (low, high) = if from <= index {
+                (from, index)
+            } else {
+                (index, from)
+            };
+            self.picked.clear();
+            for row in &rows[low..=high] {
+                self.picked.insert(row.path.clone());
+            }
+            self.follow_current_item();
+            return true;
+        }
+        self.set_cursor_index(&rows, index);
+        true
+    }
+
+    fn set_cursor_index(&mut self, rows: &[DirEntry], index: usize) {
+        let Some(entry) = rows.get(index).cloned() else {
+            return;
+        };
+        self.cursor = Some(entry.path.clone());
+        self.picked.clear();
+        self.picked.insert(entry.path.clone());
+        self.pick_anchor = Some(index);
+        if self.is_save() && !entry.is_dir && self.name_input.text() != entry.name {
+            self.name_input.set_text(entry.name.clone());
+        }
+        self.follow_current_item();
+    }
+
+    pub fn select_all(&mut self) {
+        if !self.multi_select() {
+            return;
+        }
+        let rows = self.visible_entries();
+        self.picked.clear();
+        for row in rows {
+            self.picked.insert(row.path);
+        }
+        self.follow_current_item();
+    }
+
+    pub fn activate_row(&mut self, index: usize) {
+        let rows = self.visible_entries();
+        let Some(entry) = rows.get(index).cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            self.navigate(&entry.path, true);
+            return;
+        }
+        if self.is_save() {
+            self.name_input.set_text(entry.name.clone());
+            self.follow_current_item();
+            return;
+        }
+        let _ = self.try_accept();
+    }
+
+    pub fn picked_entries(&self) -> Vec<DirEntry> {
+        let rows = self.visible_entries();
+        rows.into_iter()
+            .filter(|entry| self.picked.contains(&entry.path))
+            .collect()
+    }
+
+    pub fn current_item_path(&self) -> Option<String> {
+        if self.select_folder() {
+            return None;
+        }
+        if self.is_save() {
+            let target = self.save_target_path()?;
+            return Path::new(&target).exists().then_some(target);
+        }
+        self.picked_entries()
+            .into_iter()
+            .next()
+            .map(|entry| entry.path)
+    }
+
+    fn follow_current_item(&mut self) {
+        if !self.preview_session.enabled {
+            self.preview_path = None;
+            return;
+        }
+        let path = self.current_item_path();
+        self.preview_path = path;
+    }
+
+    pub fn save_target_path(&self) -> Option<String> {
+        let name = self.name_input.text().trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(join(&self.path, name))
+        }
+    }
+
+    pub fn collect_uris(&self) -> Vec<String> {
+        if self.select_folder() {
+            return vec![path_to_uri(&self.path)];
+        }
+        if self.mode == ChooserMode::SaveFiles && !self.options.input_files.is_empty() {
+            return self
+                .options
+                .input_files
+                .iter()
+                .map(|name| path_to_uri(&join(&self.path, name)))
+                .collect();
+        }
+        if self.mode == ChooserMode::SaveFile {
+            return self
+                .save_target_path()
+                .map(|target| vec![path_to_uri(&target)])
+                .unwrap_or_default();
+        }
+        self.picked_entries()
+            .into_iter()
+            .map(|entry| path_to_uri(&entry.path))
+            .collect()
+    }
+
+    /// Attempt to finish the dialog. Sets modal state on validation failure and
+    /// submits a success response when allowed.
+    pub fn try_accept(&mut self) -> bool {
+        if self.responded.is_some() {
+            return true;
+        }
+        if self.select_folder() {
+            self.respond(0, self.collect_uris());
+            return true;
+        }
+        if self.mode == ChooserMode::OpenFile {
+            let selected = self.picked_entries();
+            if selected.is_empty() {
+                let message = if self.multi_select() {
+                    "Please select at least one file."
+                } else {
+                    "Please select a file."
+                };
+                self.modal = Some(Modal::Alert {
+                    message: message.to_string(),
+                });
+                return true;
+            }
+            let uris = self.collect_uris();
+            self.respond(0, uris);
+            return true;
+        }
+        if self.mode == ChooserMode::SaveFiles && !self.options.input_files.is_empty() {
+            let folder = self.path.clone();
+            let clashes: Vec<String> = self
+                .options
+                .input_files
+                .iter()
+                .filter(|name| Path::new(&join(&folder, name)).exists())
+                .cloned()
+                .collect();
+            if !clashes.is_empty() {
+                let detail = if clashes.len() == 1 {
+                    "Do you want to replace it?".to_string()
+                } else {
+                    format!(
+                        "{} of the {} files already exist. Replace them?",
+                        clashes.len(),
+                        self.options.input_files.len()
+                    )
+                };
+                let target = join(&folder, &clashes[0]);
+                self.modal = Some(Modal::ConfirmOverwrite {
+                    target,
+                    detail,
+                    pending: PendingAccept::SaveMany,
+                });
+                return true;
+            }
+            let uris = self.collect_uris();
+            self.respond(0, uris);
+            return true;
+        }
+        let name = self.name_input.text().trim().to_string();
+        if name.is_empty() {
+            self.modal = Some(Modal::Alert {
+                message: "Please enter a file name.".to_string(),
+            });
+            return true;
+        }
+        if name.contains('/') {
+            self.modal = Some(Modal::Alert {
+                message: "A file name cannot contain a slash.".to_string(),
+            });
+            return true;
+        }
+        let target = join(&self.path, &name);
+        if Path::new(&target).exists() {
+            if Path::new(&target).is_dir() {
+                self.navigate(&target, true);
+                return true;
+            }
+            self.modal = Some(Modal::ConfirmOverwrite {
+                target,
+                detail: "Do you want to replace it?".to_string(),
+                pending: PendingAccept::Save,
+            });
+            return true;
+        }
+        let uri = path_to_uri(&target);
+        self.respond(0, vec![uri]);
+        true
+    }
+
+    pub fn modal_ok(&mut self) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        match modal {
+            Modal::Alert { .. } => {}
+            Modal::ConfirmOverwrite { pending, .. } => match pending {
+                PendingAccept::Save => {
+                    let uris = self.collect_uris();
+                    self.respond(0, uris);
+                }
+                PendingAccept::SaveMany => {
+                    let uris = self.collect_uris();
+                    self.respond(0, uris);
+                }
+            },
+        }
+    }
+
+    pub fn modal_cancel(&mut self) {
+        self.modal = None;
+    }
+
+    /// Emit the response unless one was already sent.
+    pub fn respond(&mut self, code: u32, uris: Vec<String>) -> bool {
+        if self.responded.is_some() {
+            return false;
+        }
+        self.responded = Some(ChooserResponse { code, uris });
+        self.modal = None;
+        self.preview_path = None;
+        self.destroyed = true;
+        true
+    }
+
+    /// Cancel and answer code 1 once.
+    pub fn close(&mut self) {
+        self.respond(1, Vec::new());
+    }
+
+    /// Window teardown backstop answers code 2 when no reply was sent.
+    pub fn destroy(&mut self) {
+        self.respond(2, Vec::new());
+        self.destroyed = true;
+    }
+
+    pub fn toggle_preview(&mut self) {
+        self.preview_session.toggle(&mut self.preview_store);
+        self.preview_settings = self.preview_store.settings();
+        self.follow_current_item();
+    }
+
+    pub fn preview_open(&mut self, path: &str) {
+        if self.current_item_path().as_deref() == Some(path) {
+            let _ = self.try_accept();
+        }
+    }
+
+    pub fn divider_drag(&mut self, asked_width: f64) -> f64 {
+        let outcome = divider_drag(
+            asked_width,
+            &mut self.preview_session,
+            &mut self.preview_store,
+        );
+        self.preview_settings = self.preview_store.settings();
+        if outcome.folded {
+            self.preview_path = None;
+        } else {
+            self.follow_current_item();
+        }
+        outcome.width
+    }
+
+    pub fn preview_width(&self) -> f64 {
+        self.preview_settings.width.max(PREVIEW_MIN_WIDTH)
+    }
+
+    pub fn status_text(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("error: {error}");
+        }
+        let picked = self.picked_entries();
+        let mut parts: Vec<String> = Vec::new();
+        if picked.len() == 1 {
+            let entry = &picked[0];
+            parts.push(format!(
+                "{}{}",
+                entry.display_name,
+                if entry.is_dir { "/" } else { "" }
+            ));
+        } else if picked.len() > 1 {
+            parts.push(format!("{} selected", picked.len()));
+        }
+        let count = self.visible_entries().len();
+        parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
+        parts.join("  \u{00b7}  ")
+    }
+
+    pub fn empty_text(&self) -> &'static str {
+        if self.loading {
+            ""
+        } else if self.error.is_some() {
+            "cannot read this folder"
+        } else {
+            "empty folder"
+        }
+    }
+
+    /// Route one key press through the dialog.
+    pub fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> KeyOutcome {
+        if self.modal.is_some() {
+            match key {
+                Key::Escape => {
+                    self.modal_cancel();
+                    return KeyOutcome::Handled;
+                }
+                Key::Enter => {
+                    self.modal_ok();
+                    return KeyOutcome::Handled;
+                }
+                _ => return KeyOutcome::Ignored,
+            }
+        }
+        if self.path_editing {
+            match key {
+                Key::Enter => {
+                    let text = self.path_input.text().to_string();
+                    if self.commit_typed_path(&text) {
+                        self.end_path_edit();
+                    }
+                    return KeyOutcome::Handled;
+                }
+                Key::Escape => {
+                    self.end_path_edit();
+                    return KeyOutcome::Handled;
+                }
+                Key::Tab => return KeyOutcome::Handled,
+                other => {
+                    if self.path_input.handle_key(&other, &modifiers) {
+                        return KeyOutcome::Handled;
+                    }
+                    return KeyOutcome::Ignored;
+                }
+            }
+        }
+        if key == Key::Escape {
+            self.close();
+            return KeyOutcome::Handled;
+        }
+        if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+            match key {
+                Key::Character('l') => {
+                    self.begin_path_edit();
+                    return KeyOutcome::Handled;
+                }
+                Key::Character('h') => {
+                    self.toggle_hidden();
+                    return KeyOutcome::Handled;
+                }
+                Key::Character('r') => {
+                    self.reload_now();
+                    return KeyOutcome::Handled;
+                }
+                Key::Character('a') if self.multi_select() && self.focus != Focus::Name => {
+                    self.select_all();
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if modifiers.alt {
+            match key {
+                Key::Up => {
+                    self.up();
+                    return KeyOutcome::Handled;
+                }
+                Key::Left => {
+                    self.back();
+                    return KeyOutcome::Handled;
+                }
+                Key::Right => {
+                    self.forward();
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if key == Key::Backspace && self.focus == Focus::Name && self.is_save() {
+            if self.name_input.backspace() {
+                self.follow_current_item();
+            }
+            return KeyOutcome::Handled;
+        }
+        if key == Key::Backspace && !modifiers.ctrl && !modifiers.alt {
+            self.up();
+            return KeyOutcome::Handled;
+        }
+        if key == Key::Enter {
+            if self.focus == Focus::Name && self.is_save() {
+                self.try_accept();
+            } else {
+                let rows = self.visible_entries();
+                if let Some(path) = &self.cursor {
+                    if let Some(index) = rows.iter().position(|entry| &entry.path == path) {
+                        self.activate_row(index);
+                    } else {
+                        let _ = self.try_accept();
+                    }
+                } else {
+                    let _ = self.try_accept();
+                }
+            }
+            return KeyOutcome::Handled;
+        }
+        if self.focus == Focus::Name
+            && self.is_save()
+            && self.name_input.handle_key(&key, &modifiers)
+        {
+            self.follow_current_item();
+            return KeyOutcome::Handled;
+        }
+        let rows = self.visible_entries();
+        if rows.is_empty() {
+            return KeyOutcome::Ignored;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|path| rows.iter().position(|entry| &entry.path == path));
+        let last = rows.len() - 1;
+        let next = match key {
+            Key::Up => current.map(|index| index.saturating_sub(1)).unwrap_or(0),
+            Key::Down => current.map(|index| (index + 1).min(last)).unwrap_or(0),
+            Key::Home => 0,
+            Key::End => last,
+            Key::PageUp => current.map(|index| index.saturating_sub(10)).unwrap_or(0),
+            Key::PageDown => current.map(|index| (index + 10).min(last)).unwrap_or(last),
+            _ => return KeyOutcome::Ignored,
+        };
+        self.set_cursor_index(&rows, next);
+        KeyOutcome::Handled
+    }
+}
+
+impl Modal {
+    /// Prompt text shown for this modal.
+    pub fn message(&self) -> String {
+        match self {
+            Modal::Alert { message } => message.clone(),
+            Modal::ConfirmOverwrite { target, detail, .. } => format!(
+                "A file named \"{}\" already exists. {detail}",
+                basename(target)
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::field_reassign_with_default)]
+    use super::*;
+    use crate::chooser::{Filter, FilterRule, FilterRuleKind};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_paths::MapEnv;
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-window-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn paths_for(dir: &std::path::Path) -> Paths {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        Paths::resolve(
+            &MapEnv::new()
+                .with("HOME", home.to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap()
+    }
+
+    fn window(mode: ChooserMode, options: ChooserOptions, paths: &Paths) -> ChooserWindow {
+        ChooserWindow::new(mode, options, PortalSettings::defaults(), paths)
+    }
+
+    #[test]
+    fn navigation_history_and_typed_path_commit() {
+        let dir = temp_dir("nav");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::create_dir_all(home.join("alpha/beta")).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let beta = home.join("alpha/beta").to_string_lossy().into_owned();
+        let alpha = home.join("alpha").to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut win = window(ChooserMode::OpenFile, options, &paths);
+        assert_eq!(win.path, home_text);
+        win.navigate(&alpha, true);
+        win.navigate(&beta, true);
+        assert!(win.can_go_back());
+        win.back();
+        assert_eq!(win.path, alpha);
+        assert!(win.can_go_forward());
+        win.forward();
+        assert_eq!(win.path, beta);
+        win.up();
+        assert_eq!(win.path, alpha);
+        assert!(win.commit_typed_path("~/alpha"));
+        assert_eq!(win.path, alpha);
+        assert!(!win.commit_typed_path("~/missing"));
+        assert!(win.error.is_some());
+        assert!(!win.error.as_ref().unwrap().contains("error"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_accept_requires_selection_and_hides_hidden_and_filters() {
+        let dir = temp_dir("open");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("photo.png"), b"png").unwrap();
+        std::fs::write(home.join("notes.txt"), b"txt").unwrap();
+        std::fs::write(home.join(".secret"), b"x").unwrap();
+        std::fs::create_dir(home.join("sub")).unwrap();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        let mut win = window(ChooserMode::OpenFile, options, &paths);
+        let visible: Vec<String> = win
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(visible, vec!["sub", "notes.txt", "photo.png"]);
+        win.toggle_hidden();
+        assert!(
+            win.visible_entries()
+                .iter()
+                .any(|entry| entry.name == ".secret")
+        );
+
+        let mut filter_options = ChooserOptions::default();
+        filter_options.current_folder = Some(home.to_string_lossy().into_owned());
+        filter_options.filters = vec![Filter {
+            name: "PNG".into(),
+            rules: vec![FilterRule {
+                kind: FilterRuleKind::Glob,
+                pattern: "*.png".into(),
+            }],
+        }];
+        let filtered = window(ChooserMode::OpenFile, filter_options, &paths);
+        let visible: Vec<String> = filtered
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(visible, vec!["sub", "photo.png"]);
+        assert_eq!(filtered.active_filter_name(), Some("PNG"));
+
+        // No selection: accepting raises an alert and replies nothing.
+        let mut plain = window(
+            ChooserMode::OpenFile,
+            {
+                let mut options = ChooserOptions::default();
+                options.current_folder = Some(home.to_string_lossy().into_owned());
+                options
+            },
+            &paths,
+        );
+        plain.try_accept();
+        assert!(matches!(plain.modal, Some(Modal::Alert { .. })));
+        assert!(plain.response().is_none());
+        plain.modal_ok();
+        assert!(plain.modal.is_none());
+        let index = plain
+            .visible_entries()
+            .iter()
+            .position(|entry| entry.name == "photo.png")
+            .unwrap();
+        plain.select_row(index, false, false);
+        plain.try_accept();
+        let response = plain.response().unwrap();
+        assert_eq!(response.code, 0);
+        assert_eq!(response.uris.len(), 1);
+        assert!(response.uris[0].ends_with("/photo.png"));
+        assert!(response.uris[0].starts_with("file://"));
+        // A second accept cannot replace the first response.
+        assert!(!plain.respond(1, Vec::new()));
+        assert_eq!(plain.response().unwrap().code, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn directory_mode_and_multiple_selection_collect_uris() {
+        let dir = temp_dir("dir");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("a.txt"), b"a").unwrap();
+        std::fs::write(home.join("b.txt"), b"b").unwrap();
+        std::fs::create_dir(home.join("sub")).unwrap();
+
+        let mut dir_options = ChooserOptions::default();
+        dir_options.directory = true;
+        dir_options.current_folder = Some(home.to_string_lossy().into_owned());
+        let mut dir_win = window(ChooserMode::OpenFile, dir_options, &paths);
+        assert_eq!(dir_win.visible_entries().len(), 1);
+        dir_win.try_accept();
+        let response = dir_win.response().unwrap();
+        assert_eq!(response.uris.len(), 1);
+        assert_eq!(response.uris[0], path_to_uri(&home.to_string_lossy()));
+
+        let mut multi_options = ChooserOptions::default();
+        multi_options.multiple = true;
+        multi_options.current_folder = Some(home.to_string_lossy().into_owned());
+        let mut multi = window(ChooserMode::OpenFile, multi_options, &paths);
+        multi.select_all();
+        let uris = multi.collect_uris();
+        assert_eq!(uris.len(), 3);
+        let rows = multi.visible_entries();
+        let first = rows.iter().position(|entry| entry.name == "a.txt").unwrap();
+        let second = rows.iter().position(|entry| entry.name == "b.txt").unwrap();
+        multi.picked.clear();
+        multi.select_row(first, true, false);
+        multi.select_row(second, false, true);
+        assert_eq!(multi.picked.len(), 2);
+        assert!(multi.status_text().contains("2 selected"));
+        multi.select_row(first, true, false);
+        assert_eq!(multi.picked.len(), 1);
+        assert!(multi.status_text().contains("b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_mode_validates_names_and_confirms_overwrite() {
+        let dir = temp_dir("save");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("exists.txt"), b"old").unwrap();
+        std::fs::create_dir(home.join("folder")).unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut win = window(ChooserMode::SaveFile, options, &paths);
+
+        win.name_input.clear();
+        win.try_accept();
+        assert_eq!(
+            win.modal.as_ref().map(|modal| modal.message()),
+            Some("Please enter a file name.".to_string())
+        );
+        win.modal_ok();
+
+        win.name_input.set_text("a/b");
+        win.try_accept();
+        assert_eq!(
+            win.modal.as_ref().map(|modal| modal.message()),
+            Some("A file name cannot contain a slash.".to_string())
+        );
+        win.modal_ok();
+
+        win.name_input.set_text("folder");
+        win.try_accept();
+        assert_eq!(win.path, join(&home_text, "folder"));
+        assert!(win.response().is_none());
+
+        win.name_input.set_text("fresh.txt");
+        win.try_accept();
+        assert_eq!(win.response().unwrap().code, 0);
+        assert!(win.response().unwrap().uris[0].ends_with("/fresh.txt"));
+
+        win.name_input.set_text("exists.txt");
+        // A fresh window because the first one already answered.
+        let mut second_options = ChooserOptions::default();
+        second_options.current_folder = Some(home_text.clone());
+        let mut second = window(ChooserMode::SaveFile, second_options, &paths);
+        second.name_input.set_text("exists.txt");
+        second.try_accept();
+        let message = second.modal.as_ref().unwrap().message();
+        assert!(message.contains("exists.txt"));
+        assert!(message.contains("replace it"));
+        second.modal_cancel();
+        assert!(second.response().is_none());
+        second.try_accept();
+        second.modal_ok();
+        assert_eq!(second.response().unwrap().code, 0);
+        assert!(second.response().unwrap().uris[0].ends_with("/exists.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_files_checks_collisions_once_and_uses_request_names() {
+        let dir = temp_dir("savemany");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("one.txt"), b"old").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        options.input_files = vec!["one.txt".to_string(), "two.txt".to_string()];
+        let mut win = window(ChooserMode::SaveFiles, options, &paths);
+        assert!(win.multi_select());
+        win.try_accept();
+        let message = win.modal.as_ref().unwrap().message();
+        assert!(message.contains("one.txt"));
+        assert!(message.contains("replace"));
+        win.modal_ok();
+        let response = win.response().unwrap();
+        assert_eq!(response.code, 0);
+        assert_eq!(response.uris.len(), 2);
+        assert!(response.uris[0].ends_with("/one.txt"));
+        assert!(response.uris[1].ends_with("/two.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_drive_escape_hidden_reload_and_path_edit() {
+        let dir = temp_dir("keys");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("a.txt"), b"a").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut win = window(ChooserMode::OpenFile, options, &paths);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            win.handle_key(Key::Character('h'), ctrl),
+            KeyOutcome::Handled
+        );
+        assert!(win.hidden);
+        assert_eq!(
+            win.handle_key(Key::Character('l'), ctrl),
+            KeyOutcome::Handled
+        );
+        assert!(win.path_editing);
+        win.path_input.set_text("~/missing");
+        assert_eq!(
+            win.handle_key(Key::Enter, Modifiers::default()),
+            KeyOutcome::Handled
+        );
+        assert!(win.path_editing);
+        assert!(win.error.is_some());
+        win.path_input.set_text("~");
+        assert_eq!(
+            win.handle_key(Key::Enter, Modifiers::default()),
+            KeyOutcome::Handled
+        );
+        assert!(!win.path_editing);
+        assert_eq!(
+            win.handle_key(Key::Escape, Modifiers::default()),
+            KeyOutcome::Handled
+        );
+        assert_eq!(win.response().unwrap().code, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_follows_selection_and_toggle_writes_shared_state() {
+        let dir = temp_dir("preview");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("a.txt"), b"a").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut win = window(ChooserMode::OpenFile, options, &paths);
+        assert!(!win.preview_session.enabled);
+        assert!(win.preview_path.is_none());
+        let index = win
+            .visible_entries()
+            .iter()
+            .position(|entry| entry.name == "a.txt")
+            .unwrap();
+        win.select_row(index, false, false);
+        win.toggle_preview();
+        assert!(win.preview_session.enabled);
+        assert!(win.preview_path.as_ref().unwrap().ends_with("/a.txt"));
+        let stored = win.preview_store.settings();
+        assert!(stored.enabled);
+        assert_eq!(win.divider_drag(150.0), 200.0);
+        assert_eq!(win.divider_drag(90.0), 200.0);
+        assert!(!win.preview_session.enabled);
+        assert_eq!(win.preview_store.settings().width, 260.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

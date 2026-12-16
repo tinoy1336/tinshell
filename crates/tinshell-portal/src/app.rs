@@ -5,11 +5,13 @@ use tinshell_config::ConfigStore;
 
 use crate::commands;
 use crate::config;
+use crate::request::PortalBackend;
 
 /// One portal backend instance.
 pub struct PortalApp {
     pub env: AppEnv,
     pub config: ConfigStore,
+    pub backend: PortalBackend,
     pub chooser_open: bool,
 }
 
@@ -21,9 +23,12 @@ impl PortalApp {
                 args.join(" ")
             )));
         }
+        let config = config::open(&env.paths);
+        let backend = PortalBackend::new(env.identity.service_names().clone(), env.paths.clone());
         Ok(Self {
-            config: config::open(&env.paths),
+            config,
             env,
+            backend,
             chooser_open: false,
         })
     }
@@ -38,6 +43,11 @@ impl PortalApp {
     /// Impl bus name owned by this process.
     pub fn impl_name(&self) -> &str {
         &self.env.identity.service_names().portal_backend_bus
+    }
+
+    /// Object path registered on the impl bus.
+    pub fn object_path(&self) -> &str {
+        &self.env.identity.service_names().portal_object_path
     }
 }
 
