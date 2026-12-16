@@ -173,6 +173,7 @@ pub struct DialogState {
     pub kind: Option<DialogKind>,
     pub title: String,
     pub body: Option<String>,
+    pub approve_error: Option<String>,
     pub note: Option<NoteLine>,
     pub commands: Vec<ApproveCommand>,
     pub choice_options: Vec<String>,
@@ -231,6 +232,7 @@ impl DialogState {
             kind: None,
             title: String::new(),
             body: None,
+            approve_error: None,
             note: None,
             commands: Vec::new(),
             choice_options: Vec::new(),
@@ -323,6 +325,7 @@ impl DialogState {
     }
 
     fn reset_common(&mut self) {
+        self.approve_error = None;
         self.note = None;
         self.commands.clear();
         self.choice_options.clear();
@@ -365,6 +368,7 @@ impl DialogState {
         self.validating = false;
         self.spinner_visible = false;
         self.locked = false;
+        self.approve_error = None;
         self.note = None;
         self.commands.clear();
         self.choice_options.clear();
@@ -503,6 +507,7 @@ impl DialogState {
             .justification
             .clone()
             .filter(|text| !text.is_empty());
+        self.approve_error = payload.error.clone().filter(|text| !text.is_empty());
         self.commands = payload.commands.clone();
         self.attempts = 0;
         self.entry_masked = true;
@@ -1455,6 +1460,32 @@ mod tests {
     }
 
     #[test]
+    fn approve_payload_error_is_kept_and_cleared_between_dialogs() {
+        let mut state = DialogState::with_home(PathBuf::from("/tmp"));
+        let mut payload = approve(Some(false));
+        payload.error = Some("Previous approval failed".into());
+        state.open_approve(payload, 0).unwrap();
+        assert_eq!(
+            state.approve_error.as_deref(),
+            Some("Previous approval failed")
+        );
+        state.cancel(0);
+        assert!(state.approve_error.is_none());
+        state
+            .open_confirm(
+                ConfirmPayload {
+                    title: "Next".into(),
+                    body: None,
+                    ok_label: None,
+                    cancel_label: None,
+                },
+                10,
+            )
+            .unwrap();
+        assert!(state.approve_error.is_none());
+    }
+
+    #[test]
     fn confirm_choice_and_form_return_expected_outcomes() {
         let (mut ctrl, dir) = controller(
             PathBuf::from("/tmp"),
@@ -1716,6 +1747,36 @@ mod tests {
         assert_eq!(ctrl.state().note.as_ref().unwrap().text, CACHE_EXPIRED_NOTE);
         assert_eq!(*probe.calls.borrow(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_recheck_locks_dialog_and_blocks_escape() {
+        let mut state = DialogState::with_home(PathBuf::from("/tmp"));
+        let step = state.open_approve(approve(None), 0).unwrap();
+        let StateStep::ProbeCache { id, purpose } = step else {
+            panic!("expected initial cache probe");
+        };
+        state.finish_cache_probe(id, purpose, true, 0);
+        assert!(state.cache_mode);
+        let step = state.submit(100);
+        let StateStep::ProbeCache { id, purpose } = step else {
+            panic!("expected submit cache probe");
+        };
+        assert_eq!(purpose, CacheProbePurpose::Submit);
+        assert!(state.validating);
+        assert!(state.locked);
+        assert!(state.spinner_visible);
+        assert_eq!(
+            state.key(Key::Escape, Modifiers::default(), 100),
+            StateStep::None
+        );
+        assert_eq!(state.cancel(100), StateStep::None);
+        assert_eq!(
+            state.finish_cache_probe(id, purpose, true, 100),
+            StateStep::Finished(PromptOutcome::Approve(ApproveResult::Approve {
+                password_file: None
+            }))
+        );
     }
 
     #[test]

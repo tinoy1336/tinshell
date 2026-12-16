@@ -151,6 +151,7 @@ pub struct DialogLayout {
     pub card: Rect,
     pub title: Rect,
     pub body: Option<Rect>,
+    pub approve_error: Option<Rect>,
     pub note: Option<Rect>,
     pub list: Option<Rect>,
     pub list_content: f64,
@@ -253,6 +254,18 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
         y += 4.0;
         let height = wrap_height(canvas, text, content_width, 12.0, body_paint());
         body = Some(Rect::new(content_x, y, content_width, height));
+        y += height;
+    }
+
+    let mut approve_error = None;
+    if let Some(text) = state
+        .approve_error
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        y += 6.0;
+        let height = wrap_height(canvas, text, content_width, 11.0, error_paint());
+        approve_error = Some(Rect::new(content_x, y, content_width, height));
         y += height;
     }
 
@@ -521,6 +534,7 @@ fn dialog_layout_with_canvas(state: &DialogState, canvas: &Canvas) -> DialogLayo
         card: Rect::new(0.0, 0.0, card_width, y),
         title,
         body,
+        approve_error,
         note,
         list,
         list_content,
@@ -686,6 +700,10 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
 
     if let (Some(rect), Some(text)) = (layout.body, state.body.as_deref()) {
         let style = wrap_style(12.0, body_paint(), rect.width);
+        draw_wrapped(canvas, rect, text, &style);
+    }
+    if let (Some(rect), Some(text)) = (layout.approve_error, state.approve_error.as_deref()) {
+        let style = wrap_style(11.0, error_paint(), rect.width);
         draw_wrapped(canvas, rect, text, &style);
     }
     if let (Some(rect), Some(line)) = (layout.note, state.note.as_ref()) {
@@ -921,6 +939,26 @@ mod tests {
         state
     }
 
+    fn approve_error_state(message: &str) -> DialogState {
+        let mut state = state();
+        state
+            .open_approve(
+                ApprovePayload {
+                    title: Some("Run commands?".into()),
+                    commands: vec![ApproveCommand {
+                        command: "echo ok".into(),
+                        justification: None,
+                    }],
+                    justification: Some("Apply the update".into()),
+                    error: Some(message.to_string()),
+                    cache_valid: Some(false),
+                },
+                0,
+            )
+            .unwrap();
+        state
+    }
+
     fn confirm_state() -> DialogState {
         let mut state = state();
         state
@@ -1089,6 +1127,10 @@ mod tests {
             ("promptd-approve-validating", validating_state()),
             ("promptd-approve-expired", expired_cache_state()),
             ("promptd-approve-error", error_state()),
+            (
+                "promptd-approve-payload-error",
+                approve_error_state("Previous approval failed"),
+            ),
             ("promptd-confirm", confirm_state()),
             ("promptd-choice", choice_state(4)),
             ("promptd-choice-scroll", choice_state(30)),
@@ -1194,6 +1236,23 @@ mod tests {
         let offset = (bottom_y * frame.stride + centre_x * 4) as usize;
         let alpha = frame.data[offset + 3];
         assert!((120..=136).contains(&alpha), "card panel alpha was {alpha}");
+    }
+
+    #[test]
+    fn approve_payload_error_renders_as_visible_text() {
+        let with_error = approve_error_state("Previous approval failed");
+        let layout = dialog_layout(&with_error);
+        let rect = layout.approve_error.expect("error line has a layout rect");
+        assert_eq!(rect.x, CARD_PADDING);
+        assert_eq!(rect.width, DIALOG_WIDTH - CARD_PADDING * 2.0);
+        assert!(rect.height > 0.0);
+        let mut without_error = approve_error_state("Previous approval failed");
+        without_error.approve_error = None;
+        assert!(layout.height > dialog_layout(&without_error).height);
+        let with_png = render_dialog_png(&with_error, 2.0).unwrap();
+        let without_png = render_dialog_png(&without_error, 2.0).unwrap();
+        assert_ne!(with_png, without_png);
+        let _ = expect_png("promptd-approve-payload-error", &with_error);
     }
 
     #[test]

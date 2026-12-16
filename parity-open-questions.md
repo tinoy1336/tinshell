@@ -224,3 +224,56 @@ owner-only mutators. `common/applets/socket-protocol.ts:1-70` defines
 `TINSHELL_APPLETS_SOCKET` and version 1 of the line protocol.
 `common/shell/route-map.conf` has no `applets` entry, so the applet backend is
 reached over the socket rather than an external route.
+
+### Q17: Promptd password validation path
+
+Ruling: promptd approval password validation uses libpam directly through the
+`astal-auth` service. The `sudo -S -k -v` wording in tinshell v1
+`apps/promptd/AGENTS.md` is stale and is not carried over.
+
+Evidence: `apps/promptd/Prompt.tsx:360-400` validates with
+`AstalAuth.Pam.authenticate` and records that `sudo -S -k -v` re-prompts after a
+rejection and counts a second failure in `pam_faillock`.
+`apps/promptd/AGENTS.md:90` instead says validation runs `sudo -S -k -v`.
+Tinshell v2 `crates/tinshell-promptd/src/system.rs:108-140` calls
+`tinshell_services::pam` with service `astal-auth`.
+
+### Q18: Promptd path placeholder seeding
+
+Ruling: only text mode seeds a path-shaped placeholder as entry text. Masked
+and number modes never seed.
+
+Evidence: `apps/promptd/Prompt.tsx:665-666` excludes only masked mode, while
+`apps/promptd/AGENTS.md:62` says masked and number modes never seed. Tinshell v2
+`crates/tinshell-promptd/src/state.rs:424-429` seeds only `InputMode::Text`,
+covered by `path_placeholder_seeds_text_mode_only` at
+`crates/tinshell-promptd/src/state.rs:1442`.
+
+### Q19: Promptd approve payload error text
+
+Ruling: tinshell v2 renders the approve payload `error` field as visible error
+text when provided. Tinshell v1 accepted and ignored the field.
+
+Evidence: `apps/promptd/AGENTS.md:29` lists `error?` in the `approve` payload
+shape, but `apps/promptd/Prompt.tsx:677-720` never reads `req.error`.
+Tinshell v2 parses the field in `crates/tinshell-promptd/src/dialog.rs`, stores
+it in `DialogState::approve_error` at
+`crates/tinshell-promptd/src/state.rs:510`, and draws it under the body in
+`crates/tinshell-promptd/src/render.rs:705`. Covered by
+`approve_payload_error_is_kept_and_cleared_between_dialogs` at
+`crates/tinshell-promptd/src/state.rs:1463` and
+`approve_payload_error_renders_as_visible_text` at
+`crates/tinshell-promptd/src/render.rs:1242`.
+
+### Q20: Promptd cache re-check lock
+
+Ruling: the dialog stays locked during the cache re-check before approval, and
+Escape does not cancel it while the probe runs.
+
+Evidence: `apps/promptd/Prompt.tsx:439` calls `setValidatingUI(true)` for the
+final cache re-check without setting the `validating` latch, so `cancel` at
+line 506 still runs past the `validating` check at line 512. Tinshell v2 sets `validating`, `locked` and
+`spinner_visible` before emitting `CacheProbePurpose::Submit` at
+`crates/tinshell-promptd/src/state.rs:916-922`, covered by
+`cache_recheck_locks_dialog_and_blocks_escape` at
+`crates/tinshell-promptd/src/state.rs:1753`.

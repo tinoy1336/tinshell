@@ -514,7 +514,7 @@ mod tests {
                 "payload needs a non-empty commands array"
             )
         );
-        let payload = r#"{"title":"Run?","commands":[{"command":"echo ok","justification":"why"}],"cacheValid":true}"#;
+        let payload = r#"{"title":"Run?","commands":[{"command":"echo ok","justification":"why"}],"error":"Previous attempt failed","cacheValid":true}"#;
         let reply = invoke(&mut app, &["promptd", "approve", &b64(payload)]);
         assert_eq!(
             reply,
@@ -523,6 +523,10 @@ mod tests {
         let calls = calls.borrow();
         assert_eq!(calls.approve.len(), 1);
         assert_eq!(calls.approve[0].cache_valid, Some(true));
+        assert_eq!(
+            calls.approve[0].error.as_deref(),
+            Some("Previous attempt failed")
+        );
         assert_eq!(calls.approve[0].commands[0].command, "echo ok");
     }
 

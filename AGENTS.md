@@ -66,6 +66,10 @@ The UI is a custom Rust shell with no GTK dependency.
 - Tinshell v2 designs new CLI syntax and IPC. Every in-repo caller, including
   scripts, keybinds, clients, probes, units and generated rules, is updated to
   it. Installed promptd wrapper names keep their contracts for external tools.
+- Promptd approval password validation uses libpam through the `astal-auth`
+  service. Path-shaped placeholders seed text mode only. Approve payload
+  `error` text renders in the dialog. The dialog stays locked during the cache
+  re-check and Escape is blocked.
 - The C boot splash program and its external asset contract stay. Asset
   prerequisites are listed in `parity.md`.
 - The palette repository, revision and digest pin stay, along with the emoji

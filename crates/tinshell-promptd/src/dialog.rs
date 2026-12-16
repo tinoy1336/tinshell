@@ -283,11 +283,18 @@ mod tests {
     #[test]
     fn payloads_round_trip_through_json() {
         let approve: ApprovePayload = serde_json::from_str(
-            r#"{"title":"Run?","commands":[{"command":"pacman -Syu","justification":"update"}],"cacheValid":true}"#,
+            r#"{"title":"Run?","commands":[{"command":"pacman -Syu","justification":"update"}],"error":"Previous attempt failed","cacheValid":true}"#,
         )
         .unwrap();
         assert_eq!(approve.commands.len(), 1);
+        assert_eq!(approve.error.as_deref(), Some("Previous attempt failed"));
         assert_eq!(approve.cache_valid, Some(true));
+        let parsed = parse_approve(&json!({
+            "commands": [{"command": "echo ok"}],
+            "error": "Previous attempt failed"
+        }))
+        .unwrap();
+        assert_eq!(parsed.error.as_deref(), Some("Previous attempt failed"));
         let input: InputPayload =
             serde_json::from_str(r#"{"title":"Password","mode":"masked"}"#).unwrap();
         assert_eq!(input.mode, InputMode::Masked);
