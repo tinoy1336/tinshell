@@ -7,6 +7,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 use crate::domains::power::PowerAction;
 
 pub const POWER_GLYPH: &str = "\u{f011}";
@@ -373,6 +374,16 @@ impl Applet for PowerApplet {
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
     }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "system" && update.member == "systemUptime" {
+            if update.value.is_null() {
+                self.apply_uptime(None);
+            } else if let Some(seconds) = update.value.as_f64() {
+                self.apply_uptime(Some(seconds));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -488,5 +499,22 @@ mod tests {
         assert_ne!(fallback, readout);
         applet.apply_uptime(Some(3.0 * 3600.0));
         assert_ne!(readout, png(&applet, 1.0));
+    }
+
+    #[test]
+    fn backend_uptime_update_changes_readout_and_null_clears() {
+        let mut applet = PowerApplet::new();
+        applet.on_backend_update(&BackendUpdate::new(
+            "system",
+            "systemUptime",
+            serde_json::json!(3600),
+        ));
+        assert_eq!(applet.uptime(), "1h");
+        applet.on_backend_update(&BackendUpdate::new(
+            "system",
+            "systemUptime",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(applet.uptime(), "");
     }
 }

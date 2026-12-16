@@ -15,7 +15,7 @@ use tinshell_paths::{Paths, SystemEnv};
 use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::{Domain, DomainEvent, unknown};
 
 pub const STORE_APP: &str = "power";
 pub const STORE_KEY: &str = "sleepInhibit";
@@ -157,11 +157,17 @@ struct PowerState {
     store: StateStore,
     lock: InhibitLock,
     generation: u64,
+    events: Vec<DomainEvent>,
 }
 
 impl PowerState {
     fn persist(&mut self, on: bool) {
         self.store.set(STORE_KEY, Value::Bool(on));
+    }
+
+    fn record_inhibit(&mut self, active: bool) {
+        self.events
+            .push(DomainEvent::new("isInhibitActive", Value::Bool(active)));
     }
 
     fn begin_inhibit(&mut self, persist: bool) {
@@ -182,11 +188,13 @@ impl PowerState {
         match result {
             Ok(handle) => {
                 self.lock = InhibitLock::Held(handle);
+                self.record_inhibit(true);
             }
             Err(_) => {
                 if matches!(self.lock, InhibitLock::Pending) {
                     self.lock = InhibitLock::None;
                     self.persist(false);
+                    self.record_inhibit(false);
                 }
             }
         }
@@ -199,6 +207,7 @@ impl PowerState {
             self.provider.release_inhibit(handle);
         }
         self.persist(false);
+        self.record_inhibit(false);
     }
 
     fn execute(&mut self, action: PowerAction) -> Result<(), String> {
@@ -260,6 +269,7 @@ impl PowerDomain {
                 store: store_at(store_path),
                 lock: InhibitLock::None,
                 generation: 0,
+                events: Vec::new(),
             }),
         }
     }
@@ -270,6 +280,7 @@ impl PowerDomain {
             store: default_store(),
             lock: InhibitLock::None,
             generation: 0,
+            events: Vec::new(),
         })
     }
 }
@@ -292,6 +303,10 @@ impl Domain for PowerDomain {
             "isInhibitActive",
             "restoreInhibitState",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        std::mem::take(&mut self.state().events)
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -522,6 +537,26 @@ mod tests {
         assert_eq!(state.lock, InhibitLock::Pending);
         state.complete_inhibit(before, Ok(7));
         assert_eq!(state.lock, InhibitLock::Held(7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn take_events_reports_inhibit_transitions() {
+        let (dir, path) = temp_path("events");
+        let mut domain = PowerDomain::with_provider(Box::new(FakePower::default()), path);
+        assert!(domain.take_events().is_empty());
+        domain
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "isInhibitActive");
+        assert_eq!(events[0].value, Value::Bool(true));
+        domain
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        let events = domain.take_events();
+        assert_eq!(events[0].value, Value::Bool(false));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

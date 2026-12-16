@@ -9,6 +9,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, OverlapRing, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 use crate::domains::wifi::{WifiActionResult, WifiNetwork, WifiStatus};
 
 pub const SCAN_WINDOW_MS: u64 = 2800;
@@ -420,6 +421,7 @@ pub struct WifiApplet {
     pub scanning: bool,
     pub menu_scan: bool,
     scan_remaining_ms: Option<u64>,
+    last_tick_ms: Option<u64>,
 }
 
 impl WifiApplet {
@@ -435,6 +437,7 @@ impl WifiApplet {
             scanning: false,
             menu_scan: false,
             scan_remaining_ms: None,
+            last_tick_ms: None,
         }
     }
 
@@ -640,6 +643,34 @@ impl Applet for WifiApplet {
 
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
+    }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "wifi"
+            && update.member == "wifiStatus"
+            && let Ok(status) = serde_json::from_value::<WifiStatus>(update.value.clone())
+        {
+            self.set_status(status, false);
+        } else if update.domain == "network"
+            && update.member == "netState"
+            && let Ok(state) =
+                serde_json::from_value::<crate::domains::network::NetState>(update.value.clone())
+        {
+            self.set_rates(WifiRates {
+                down_ring: state.down_ring,
+                up_ring: state.up_ring,
+            });
+        }
+    }
+
+    fn tick(&mut self, now_ms: u64) {
+        if let Some(previous) = self.last_tick_ms {
+            let elapsed = now_ms.saturating_sub(previous);
+            if elapsed > 0 {
+                self.tick_scan(elapsed);
+            }
+        }
+        self.last_tick_ms = Some(now_ms);
     }
 }
 
@@ -1624,5 +1655,34 @@ mod tests {
             })
             .unwrap();
         pixel
+    }
+
+    #[test]
+    fn backend_updates_set_status_rates_and_tick_closes_scan() {
+        let mut applet = WifiApplet::new();
+        assert!(applet.start_scan());
+        applet.on_backend_update(&BackendUpdate::new(
+            "wifi",
+            "wifiStatus",
+            serde_json::json!({"enabled": true, "connected": true, "signal": 80, "connectivity": "full"}),
+        ));
+        assert!(applet.status().enabled);
+        assert!(!applet.hidden());
+        applet.on_backend_update(&BackendUpdate::new(
+            "network",
+            "netState",
+            serde_json::json!({"down": 10, "up": 5, "downRing": 40, "upRing": 20}),
+        ));
+        assert_eq!(
+            applet.rates,
+            WifiRates {
+                down_ring: 40.0,
+                up_ring: 20.0
+            }
+        );
+        applet.tick(1000);
+        assert!(applet.scanning);
+        applet.tick(1000 + SCAN_WINDOW_MS + 1);
+        assert!(!applet.scanning);
     }
 }

@@ -8,6 +8,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 use crate::domains::power::PowerAction;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,6 +361,15 @@ impl Applet for LockSessionApplet {
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
     }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "power"
+            && update.member == "isInhibitActive"
+            && let Some(active) = update.value.as_bool()
+        {
+            self.set_inhibit_active(active);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -469,5 +479,23 @@ mod tests {
         assert_ne!(allowed, png(&applet, 0.0));
         applet.set_inhibit_active(true);
         assert_ne!(allowed, png(&applet, 1.0));
+    }
+
+    #[test]
+    fn backend_inhibit_update_changes_sleep_glyph() {
+        let mut applet = LockSessionApplet::new();
+        applet.on_backend_update(&BackendUpdate::new(
+            "power",
+            "isInhibitActive",
+            serde_json::json!(true),
+        ));
+        assert!(applet.inhibit_active());
+        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_blocked);
+        applet.on_backend_update(&BackendUpdate::new(
+            "power",
+            "isInhibitActive",
+            serde_json::json!(false),
+        ));
+        assert!(!applet.inhibit_active());
     }
 }

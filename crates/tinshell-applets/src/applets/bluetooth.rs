@@ -8,6 +8,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 use crate::domains::bluetooth::{BluetoothActionResult, BluetoothDevice, BluetoothStatus};
 
 pub const POLL_MS: u64 = 30_000;
@@ -333,6 +334,7 @@ pub struct BluetoothApplet {
     status: BluetoothStatus,
     last_persisted: Option<bool>,
     pub restore_settled: bool,
+    discovering: bool,
 }
 
 impl BluetoothApplet {
@@ -349,6 +351,7 @@ impl BluetoothApplet {
             },
             last_persisted: None,
             restore_settled: false,
+            discovering: false,
         }
     }
 
@@ -509,6 +512,19 @@ impl Applet for BluetoothApplet {
 
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
+    }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "bluetooth" && update.member == "bluetoothStatus" {
+            if let Ok(status) = serde_json::from_value::<BluetoothStatus>(update.value.clone()) {
+                self.refresh(status, self.discovering, false);
+            }
+        } else if update.domain == "bluetooth"
+            && update.member == "adapterDiscovering"
+            && let Some(discovering) = update.value.as_bool()
+        {
+            self.discovering = discovering;
+        }
     }
 }
 
@@ -1154,5 +1170,23 @@ mod tests {
             false,
         );
         assert_ne!(disabled, png(&connected, 1.0));
+    }
+
+    #[test]
+    fn backend_updates_apply_status_and_discovery_flag() {
+        let mut applet = BluetoothApplet::new();
+        applet.on_backend_update(&BackendUpdate::new(
+            "bluetooth",
+            "adapterDiscovering",
+            serde_json::json!(true),
+        ));
+        applet.on_backend_update(&BackendUpdate::new(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": true}),
+        ));
+        assert!(applet.status().enabled);
+        assert!(applet.status().connected);
+        assert_eq!(applet.initial_step(), 1);
     }
 }

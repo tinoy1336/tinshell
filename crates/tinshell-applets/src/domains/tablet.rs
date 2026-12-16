@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
-use super::{Domain, unknown};
+use super::{Domain, DomainEvent, unknown};
 
 pub const DEFAULT_SWITCH_DEVICE: &str = "/dev/input/event15";
 pub const DEFAULT_ACCEL_DEVICE: &str = "iio:device2";
@@ -384,6 +384,7 @@ fn spawn_helper(device: String, accel: String, poll: bool, shared: Arc<Mutex<Tab
 struct TabletState {
     watchdog: Arc<Mutex<TabletWatchdog>>,
     started: bool,
+    last_published: bool,
 }
 
 impl Default for TabletState {
@@ -391,6 +392,7 @@ impl Default for TabletState {
         Self {
             watchdog: Arc::new(Mutex::new(TabletWatchdog::new(TabletFallback::SwitchOnly))),
             started: false,
+            last_published: false,
         }
     }
 }
@@ -405,10 +407,12 @@ pub const TabletDomain: TabletDomain = TabletDomain { inner: None };
 
 impl TabletDomain {
     pub fn with_watchdog(watchdog: TabletWatchdog) -> Self {
+        let initial = watchdog.effective_tablet();
         Self {
             inner: Some(TabletState {
                 watchdog: Arc::new(Mutex::new(watchdog)),
                 started: false,
+                last_published: initial,
             }),
         }
     }
@@ -430,6 +434,23 @@ impl Domain for TabletDomain {
             "setTabletOverride",
             "tabletInfo",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        let state = self.state();
+        let current = state
+            .watchdog
+            .lock()
+            .map(|watchdog| watchdog.effective_tablet())
+            .unwrap_or(false);
+        if current == state.last_published {
+            return Vec::new();
+        }
+        state.last_published = current;
+        vec![DomainEvent::new(
+            "onTabletChange",
+            serde_json::json!({"event": [current]}),
+        )]
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -673,5 +694,24 @@ mod tests {
             domain.call("bogus", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+
+    #[test]
+    fn take_events_reports_effective_tablet_changes_once() {
+        let mut domain = TabletDomain::default();
+        assert!(domain.take_events().is_empty());
+        domain
+            .call("setTabletOverride", &[Value::String("on".into())])
+            .unwrap();
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "onTabletChange");
+        assert_eq!(events[0].value, serde_json::json!({"event": [true]}));
+        assert!(domain.take_events().is_empty());
+        domain
+            .call("setTabletOverride", &[Value::String("off".into())])
+            .unwrap();
+        let events = domain.take_events();
+        assert_eq!(events[0].value, serde_json::json!({"event": [false]}));
     }
 }

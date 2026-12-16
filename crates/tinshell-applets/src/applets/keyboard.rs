@@ -8,6 +8,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShowMode {
@@ -386,6 +387,22 @@ impl Applet for KeyboardApplet {
     fn draw_icon(&self, icon: &AppletIcon<'_>) {
         self.draw_at(icon.canvas, icon.center.0, icon.center.1, icon.size, 1.0);
     }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "tablet" && update.member == "onTabletChange" {
+            let tablet = update.value.as_bool().or_else(|| {
+                update
+                    .value
+                    .get("event")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(Value::as_bool)
+            });
+            if let Some(tablet) = tablet {
+                self.set_tablet_active(tablet);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -530,5 +547,27 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(png(&custom, 1.0), png(&applet, 1.0));
+    }
+
+    #[test]
+    fn backend_tablet_update_activates_the_applet() {
+        let mut applet = KeyboardApplet::with_config(KeyboardAppletConfig {
+            settings: KeyboardAppletSettings {
+                enabled: true,
+                show_mode: "hide".into(),
+            },
+            ..Default::default()
+        });
+        assert!(applet.deactivated());
+        applet.on_backend_update(&BackendUpdate::new(
+            "tablet",
+            "onTabletChange",
+            serde_json::json!({"event": [true]}),
+        ));
+        assert!(!applet.deactivated());
+        assert_eq!(
+            applet.on_select(0).command,
+            Some(KeyboardStepCommand::ShowMode(ShowMode::Hide))
+        );
     }
 }

@@ -8,6 +8,7 @@ use serde_json::Value;
 use tinshell_draw::{Canvas, Paint, TextStyleWeight};
 
 use crate::applet::{Applet, AppletIcon};
+use crate::backend::BackendUpdate;
 use crate::domains::workspaces::event_workspace_id;
 
 pub const MAX_WS: i64 = 11;
@@ -311,6 +312,50 @@ impl Applet for WorkspacesApplet {
             false,
         );
     }
+
+    fn on_backend_update(&mut self, update: &BackendUpdate) {
+        if update.domain == "workspaces" {
+            if update.member == "fetchWorkspaceState" {
+                let active = update
+                    .value
+                    .get("event")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("active"))
+                    .or_else(|| update.value.get("active"))
+                    .and_then(Value::as_i64);
+                if let Some(active) = active {
+                    self.apply_active(active);
+                }
+            } else if update.member == "onWorkspaceEvents" {
+                let id = update
+                    .value
+                    .get("event")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(Value::as_i64)
+                    .or_else(|| update.value.as_i64());
+                if let Some(id) = id {
+                    self.apply_active(id);
+                }
+            }
+        } else if update.domain == "tablet"
+            && update.member == "onTabletChange"
+            && let Some(tablet) = parse_event_bool(&update.value)
+        {
+            self.set_tablet_active(tablet);
+        }
+    }
+}
+
+fn parse_event_bool(value: &Value) -> Option<bool> {
+    value.as_bool().or_else(|| {
+        value
+            .get("event")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_bool)
+    })
 }
 
 #[cfg(test)]
@@ -438,5 +483,29 @@ mod tests {
             png(&applet, 55.0, false),
             png(&applet, value_from_ws(7) - 5.0, false)
         );
+    }
+
+    #[test]
+    fn backend_updates_drive_workspace_and_tablet_state() {
+        let mut applet = WorkspacesApplet::new();
+        applet.on_backend_update(&BackendUpdate::new(
+            "workspaces",
+            "fetchWorkspaceState",
+            serde_json::json!({"event": [{"active": 6}]}),
+        ));
+        assert_eq!(applet.active(), 6);
+        applet.on_backend_update(&BackendUpdate::new(
+            "workspaces",
+            "onWorkspaceEvents",
+            serde_json::json!({"event": [8]}),
+        ));
+        assert_eq!(applet.active(), 8);
+        applet.on_backend_update(&BackendUpdate::new(
+            "tablet",
+            "onTabletChange",
+            serde_json::json!({"event": [true]}),
+        ));
+        assert!(!applet.deactivated());
+        assert!(applet.poll_running);
     }
 }
