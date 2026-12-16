@@ -227,16 +227,29 @@ fn draw_card_layer(
             let _ = cr.restore();
         }
     }
-    canvas.paint_group(0.92, |group| {
-        draw_wrapped(
-            group,
-            card.body_rect,
-            card.body,
-            13.0,
-            body_ink,
-            TextStyleWeight::Normal,
+    {
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.new_path();
+        cr.rectangle(
+            card.body_rect.x,
+            card.body_rect.y.max(50.0),
+            card.body_rect.width,
+            card.body_rect.height,
         );
-    });
+        cr.clip();
+        canvas.paint_group(0.92, |group| {
+            draw_wrapped(
+                group,
+                card.body_rect,
+                card.body,
+                13.0,
+                body_ink,
+                TextStyleWeight::Normal,
+            );
+        });
+        let _ = cr.restore();
+    }
     if let Some((button, label)) = card.action {
         rounded(canvas, button, 12.0, paint(style, style.action_bg));
         draw_text(
@@ -373,7 +386,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
 }
 
 fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
-    let _ = canvas.draw_glyph(
+    let _ = canvas.draw_glyph_untransformed(
         rect.x + rect.width / 2.0,
         rect.y + rect.height / 2.0,
         glyph,
@@ -381,7 +394,6 @@ fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, si
         size,
         colour,
         TextStyleWeight::Normal,
-        None,
     );
 }
 
@@ -511,7 +523,11 @@ pub fn render_scenario(
                 let scene_h = height + 16.0;
                 cr.scale(width / scene_w, height / scene_h);
                 let panel = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
-                rounded(canvas, Rect::new(0.0, 0.0, scene_w, scene_h), 14.0, panel);
+                canvas.fill_rounded_rect_masked(
+                    Rect::new(0.0, 0.0, scene_w, scene_h),
+                    CornerRadii::uniform(14.0),
+                    panel,
+                );
                 let ink = paint(style, style.ink);
                 let muted = paint(style, style.muted);
                 draw_text(
@@ -548,16 +564,17 @@ pub fn render_scenario(
                     16.0,
                 );
                 if scenario == NotificationScenario::CentreEmpty {
-                    let empty = Paint::new(muted.r, muted.g, muted.b, 0.5);
-                    draw_text(
-                        canvas,
-                        Rect::new(138.0, 116.0, 224.0, 31.0),
-                        "No Notifications",
-                        DEFAULT_FONT_SIZE,
-                        empty,
-                        TextStyleWeight::Normal,
-                        0.5,
-                    );
+                    canvas.paint_group(0.5, |group| {
+                        draw_text(
+                            group,
+                            Rect::new(138.0, 116.0, 224.0, 31.0),
+                            "No Notifications",
+                            DEFAULT_FONT_SIZE,
+                            muted,
+                            TextStyleWeight::Normal,
+                            0.5,
+                        );
+                    });
                 } else {
                     // Group header.
                     fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));
