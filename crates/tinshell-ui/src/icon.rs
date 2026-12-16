@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cairo::Error as CairoError;
-use tinshell_draw::{Canvas, GlyphExtents, Paint, TextStyleWeight};
+use tinshell_draw::{Canvas, GlyphExtents, Paint, Rect, TextStyleWeight};
 
 use crate::style::UiStyle;
 
@@ -44,6 +44,136 @@ pub fn icon_search_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("/usr/share/icons"));
     roots.push(PathBuf::from("/usr/share/pixmaps"));
     roots
+}
+
+#[allow(unsafe_code)]
+mod svg_ffi {
+    use std::ffi::c_void;
+
+    #[link(name = "gtk-4")]
+    unsafe extern "C" {
+        pub fn gtk_init_check() -> i32;
+        pub fn gtk_svg_new_from_bytes(bytes: *mut c_void) -> *mut c_void;
+        pub fn gdk_paintable_snapshot(
+            paintable: *mut c_void,
+            snapshot: *mut c_void,
+            width: f64,
+            height: f64,
+        );
+        pub fn gtk_snapshot_new() -> *mut c_void;
+        pub fn gtk_snapshot_free_to_node(snapshot: *mut c_void) -> *mut c_void;
+        pub fn gsk_render_node_draw(node: *mut c_void, cr: *mut c_void);
+        pub fn gsk_render_node_unref(node: *mut c_void);
+    }
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        pub fn g_bytes_new(data: *const c_void, size: usize) -> *mut c_void;
+        pub fn g_bytes_unref(bytes: *mut c_void);
+    }
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        pub fn g_object_unref(object: *mut c_void);
+    }
+    #[repr(C)]
+    pub struct RsvgRectangle {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+    #[link(name = "rsvg-2")]
+    unsafe extern "C" {
+        pub fn rsvg_handle_new_from_file(
+            filename: *const std::ffi::c_char,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+        pub fn rsvg_handle_render_document(
+            handle: *mut c_void,
+            cr: *mut c_void,
+            viewport: *const RsvgRectangle,
+            error: *mut *mut c_void,
+        ) -> i32;
+    }
+}
+
+#[allow(unsafe_code)]
+fn gtk_ready() -> bool {
+    static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READY.get_or_init(|| {
+        // SAFETY: gtk_init_check only initializes GTK state and reports whether
+        // a display was available.
+        unsafe { svg_ffi::gtk_init_check() != 0 }
+    })
+}
+
+#[allow(unsafe_code)]
+fn draw_rsvg_file(canvas: &Canvas, rect: Rect, path: &Path) {
+    let Ok(filename) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(rect.x, rect.y);
+    let viewport = svg_ffi::RsvgRectangle {
+        x: 0.0,
+        y: 0.0,
+        width: rect.width,
+        height: rect.height,
+    };
+    // SAFETY: the handle path is a valid string and the context is alive for
+    // the call; the handle is released before returning.
+    unsafe {
+        let handle = svg_ffi::rsvg_handle_new_from_file(filename.as_ptr(), std::ptr::null_mut());
+        if !handle.is_null() {
+            let _ = svg_ffi::rsvg_handle_render_document(
+                handle,
+                cr.to_raw_none().cast(),
+                &viewport,
+                std::ptr::null_mut(),
+            );
+            svg_ffi::g_object_unref(handle);
+        }
+    }
+    let _ = cr.restore();
+}
+
+/// Draw an SVG icon file through Gtk's vector renderer into `rect`.
+///
+/// Gtk 4.24 rasterizes SVG files as Gsk paths, so the node is built from the
+/// same GtkSvg paintable and drawn under the canvas transform.
+#[allow(unsafe_code)]
+pub fn draw_svg_file(canvas: &Canvas, rect: Rect, path: &Path) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let Ok(data) = fs::read(path) else {
+        return;
+    };
+    if !gtk_ready() {
+        draw_rsvg_file(canvas, rect, path);
+        return;
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(rect.x, rect.y);
+    // SAFETY: the bytes stay alive for the GBytes, GtkSvg refs it during the
+    // call, and each created object is released before returning.
+    unsafe {
+        let bytes = svg_ffi::g_bytes_new(data.as_ptr().cast(), data.len());
+        let svg = svg_ffi::gtk_svg_new_from_bytes(bytes);
+        svg_ffi::g_bytes_unref(bytes);
+        if !svg.is_null() {
+            let snapshot = svg_ffi::gtk_snapshot_new();
+            svg_ffi::gdk_paintable_snapshot(svg, snapshot, rect.width, rect.height);
+            let node = svg_ffi::gtk_snapshot_free_to_node(snapshot);
+            if !node.is_null() {
+                svg_ffi::gsk_render_node_draw(node, cr.to_raw_none().cast());
+                svg_ffi::gsk_render_node_unref(node);
+            }
+            svg_ffi::g_object_unref(svg);
+        }
+    }
+    let _ = cr.restore();
 }
 
 /// Find an icon file in the process icon roots.

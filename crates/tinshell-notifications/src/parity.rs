@@ -78,14 +78,17 @@ fn draw_text(
     let style = text_style(size, colour, weight);
     let layout = canvas.pango_layout_logical(text, &style);
     let metrics = canvas.layout_metrics(&layout);
+    let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout);
+    let pixel_w = f64::from(pixel_w);
+    let pixel_h = f64::from(pixel_h);
     let x = if xalign <= 0.0 {
         rect.x
     } else if xalign >= 1.0 {
         rect.x + rect.width - metrics.logical_width
     } else {
-        rect.x + ((rect.width - metrics.logical_width) / 2.0).floor()
+        rect.x + ((rect.width - pixel_w) / 2.0).floor()
     };
-    let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
+    let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
     canvas.draw_layout(x, y, &layout);
 }
 
@@ -100,8 +103,8 @@ fn draw_wrapped(
     let mut style = text_style(size, colour, weight);
     style.wrap_width = Some(rect.width);
     let layout = canvas.pango_layout_logical(text, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
     canvas.draw_layout(rect.x, y, &layout);
 }
 
@@ -116,7 +119,7 @@ fn rounded_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
 fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
     let cr = canvas.context();
     let _ = cr.save();
-    canvas.rounded_rect_path(rect, CornerRadii::uniform(radius));
+    canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
     cr.clip();
     crate::svg_icon::draw_icon(canvas, rect, icon);
     let _ = cr.restore();
@@ -229,7 +232,11 @@ fn draw_card_layer(
             Paint::new(1.0, 1.0, 1.0, 0.18),
         );
         if let Some(path) = image_path
-            && let Ok(surface) = tinshell_ui::image::load_still(path)
+            && let Ok(surface) = tinshell_ui::image::load_still_capped(
+                path,
+                (style.thumbnail_size * 2.0) as i32,
+                (style.thumbnail_size * 2.0) as i32,
+            )
         {
             let cr = canvas.context();
             let _ = cr.save();
@@ -358,7 +365,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 app_name: Rect::new(139.0, 6.0, 51.0, 31.0),
                 summary: "Build finished",
                 summary_rect: Rect::new(198.0, 6.0, 118.0, 31.0),
-                time_rect: Rect::new(324.0, 6.0, 85.0, 31.0),
+                time_rect: Rect::new(323.0, 6.0, 85.0, 31.0),
                 close_rect: Rect::new(417.0, 6.0, 22.0, 31.0),
                 body: "The fixture build completed with zero errors.",
                 body_rect: Rect::new(117.0, 47.0, 304.0, 35.0),
@@ -384,7 +391,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                     app_name: Rect::new(46.0, 161.0, 51.0, 31.0),
                     summary: "Background update",
                     summary_rect: Rect::new(105.0, 161.0, 143.0, 31.0),
-                    time_rect: Rect::new(256.0, 161.0, 85.0, 31.0),
+                    time_rect: Rect::new(255.0, 161.0, 85.0, 31.0),
                     close_rect: Rect::new(349.0, 161.0, 22.0, 31.0),
                     body: "A low priority fixture notice.",
                     body_rect: Rect::new(24.0, 202.0, 329.0, 18.0),
@@ -551,6 +558,14 @@ pub fn render_scenario(
                     CornerRadii::uniform(14.0),
                     panel,
                 );
+                let matrix = cr.matrix();
+                let x0 = cr.user_to_device(8.0, 0.0).0.ceil();
+                let x1 = cr.user_to_device(scene_w - 8.0, 0.0).0.floor();
+                let _ = cr.save();
+                cr.identity_matrix();
+                cr.rectangle(x0, 0.0, x1 - x0, height * 2.0);
+                cr.clip();
+                cr.set_matrix(matrix);
                 let ink = paint(style, style.ink);
                 let muted = paint(style, style.muted);
                 draw_text(

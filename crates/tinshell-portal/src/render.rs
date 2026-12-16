@@ -342,13 +342,15 @@ fn draw_text(
         let metrics = canvas.layout_metrics(&layout);
         (layout, metrics)
     };
+    let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout);
+    let pixel_w = f64::from(pixel_w);
+    let pixel_h = f64::from(pixel_h);
     let x = match align {
         TextAlign::Left => rect.x,
-        TextAlign::Center => rect.x + (rect.width - metrics.logical_width) / 2.0,
-        TextAlign::Right => rect.right() - metrics.logical_width,
+        TextAlign::Center => rect.x + ((rect.width - pixel_w) / 2.0).floor(),
+        TextAlign::Right => rect.x + rect.width - pixel_w,
     };
-    let line_h = metrics.logical_height.ceil();
-    let y = rect.y + ((rect.height - line_h) / 2.0).floor();
+    let y = rect.y + ((rect.height - pixel_h) / 2.0).floor();
     canvas.draw_layout(x, y, &layout);
     metrics
 }
@@ -368,9 +370,9 @@ fn draw_centered_glyph(
     let ink_cx = metrics.ink_x + metrics.ink_width / 2.0;
     let logical_cx = metrics.logical_x + metrics.logical_width / 2.0;
     let dx = (ink_cx - logical_cx).round();
-    let x = cx - metrics.logical_width / 2.0 - dx;
-    let line_h = metrics.logical_height.ceil();
-    let y = label_y + (((label_h - line_h).max(0.0)) / 2.0).floor();
+    let x = (cx - metrics.logical_width / 2.0 - dx).round();
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = label_y + ((label_h - f64::from(pixel_h)).max(0.0) / 2.0).floor();
     canvas.draw_layout(x, y, &layout);
 }
 
@@ -547,14 +549,17 @@ fn draw_path_bar(
     }
     let mut x = area.x;
     let home = Rect::new(x, 6.0, 24.0, 34.0);
-    draw_centered_glyph(
+    let home_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
+    let home_layout = canvas.pango_layout_logical(GLYPH_HOME, &home_style);
+    let (home_w, home_h) = canvas.layout_pixel_size(&home_layout);
+    let home_label = Rect::new(home.x + 8.0, 9.0, f64::from(home_w), 28.0);
+    let _ = home_h;
+    draw_text(
         canvas,
-        home.x + home.width / 2.0,
-        9.0,
-        28.0,
+        home_label,
         GLYPH_HOME,
-        PATH_FONT_SIZE,
-        palette.ink,
+        &home_style,
+        TextAlign::Center,
     );
     x = home.right();
     let parts: Vec<&str> = window
@@ -684,7 +689,7 @@ fn draw_listing(
             Point::new(216.0, 64.0),
             Point::new(226.0, 64.0),
             Point::new(221.0, 59.0),
-            Paint::from_rgb8(230, 230, 230, 0.174),
+            Paint::new(1.0, 1.0, 1.0, 40.0 / 255.0),
         );
     }
 
@@ -746,12 +751,9 @@ fn draw_listing(
             TextStyleWeight::Normal,
         );
         let glyph_layout = canvas.pango_layout_logical(glyph_for(entry), &icon_style);
-        let glyph_metrics = canvas.layout_metrics(&glyph_layout);
-        canvas.draw_layout(
-            icon_rect.x + (icon_rect.width - glyph_metrics.logical_width) / 2.0 - 0.5,
-            icon_rect.y + (icon_rect.height - glyph_metrics.logical_height) / 2.0 - 0.5,
-            &glyph_layout,
-        );
+        let (_, glyph_h) = canvas.layout_pixel_size(&glyph_layout);
+        let glyph_y = icon_rect.y + ((icon_rect.height - f64::from(glyph_h)) / 2.0).floor();
+        canvas.draw_layout(icon_rect.x, glyph_y, &glyph_layout);
         let name_rect = Rect::new(
             row.x + 30.0,
             row.y + 8.0,
@@ -768,7 +770,7 @@ fn draw_listing(
         );
         let (size_text, date_text) = listing_meta(entry);
         let meta_style = style_text(style, meta_size, palette.text, TextStyleWeight::Normal);
-        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 72.0, 30.0);
+        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 73.0, 30.0);
         draw_text(canvas, size_rect, &size_text, &meta_style, TextAlign::Right);
         let modified_rect = Rect::new(row.x + 337.0 + 7.0, row.y + 8.0, 123.0, 30.0);
         draw_text(
@@ -783,17 +785,17 @@ fn draw_listing(
         let empty_style = style_text(style, 14.0, palette.muted, TextStyleWeight::Normal);
         let text = window.empty_text();
         let layout_obj = canvas.pango_layout_logical(text, &empty_style);
-        let metrics = canvas.layout_metrics(&layout_obj);
-        let w = metrics.logical_width.ceil();
-        let h = metrics.logical_height.ceil();
+        let (w, h) = canvas.layout_pixel_size(&layout_obj);
+        let w = f64::from(w);
+        let h = f64::from(h);
         let area = Rect::new(
             layout.listing.x,
             48.0,
             layout.listing.width,
             layout.status.y - 48.0,
         );
-        let x = area.x + (area.width - w) / 2.0 - if window.error.is_some() { 0.0 } else { 0.5 };
-        let y = area.y + (area.height - h) / 2.0 - 0.55;
+        let x = area.x + ((area.width - w) / 2.0).floor();
+        let y = area.y + ((area.height - h) / 2.0).floor();
         canvas.draw_layout(x, y, &layout_obj);
     }
 }
@@ -873,7 +875,7 @@ fn draw_action_bar(
             let layout_obj = canvas.pango_layout_logical(text, &ink);
             let metrics = canvas.layout_metrics(&layout_obj);
             let target = if metrics.logical_width > inner.width {
-                inner.right() - metrics.logical_width
+                (inner.right() - metrics.logical_width).round()
             } else {
                 inner.x
             };
@@ -881,7 +883,7 @@ fn draw_action_bar(
             let _ = cr.save();
             cr.rectangle(inner.x, inner.y, inner.width, inner.height);
             cr.clip();
-            let y = inner.y + (inner.height - metrics.logical_height) / 2.0 - 1.0;
+            let y = (inner.y + (inner.height - metrics.logical_height) / 2.0 - 1.0).round();
             canvas.draw_layout(target, y, &layout_obj);
             let _ = cr.restore();
             canvas.fill_rect(selection, palette.selection);

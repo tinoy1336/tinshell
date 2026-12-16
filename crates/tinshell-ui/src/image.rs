@@ -36,6 +36,150 @@ pub fn load_still(path: &Path) -> Result<ImageSurface, ImageError> {
     decode_still(&bytes)
 }
 
+/// Scale a surface to fit `max_width` by `max_height`, preserving aspect.
+///
+/// This mirrors the capped still loader: the input is scaled up to the bound
+/// as well as down, so later display scaling samples the capped surface.
+pub fn scale_to_fit(
+    surface: &ImageSurface,
+    max_width: i32,
+    max_height: i32,
+) -> Result<ImageSurface, ImageError> {
+    let width = surface.width();
+    let height = surface.height();
+    if width <= 0 || height <= 0 || max_width <= 0 || max_height <= 0 {
+        return Err(ImageError::Decode("empty image".to_string()));
+    }
+    let ratio =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    let new_width = (f64::from(width) * ratio).round().max(1.0) as i32;
+    let new_height = (f64::from(height) * ratio).round().max(1.0) as i32;
+    if new_width == width && new_height == height {
+        return Ok(surface.clone());
+    }
+    let out = ImageSurface::create(Format::ARgb32, new_width, new_height)
+        .map_err(|error| ImageError::Decode(error.to_string()))?;
+    {
+        let cr =
+            cairo::Context::new(&out).map_err(|error| ImageError::Decode(error.to_string()))?;
+        let pattern = cairo::SurfacePattern::create(surface);
+        pattern.set_extend(cairo::Extend::Pad);
+        pattern.set_filter(cairo::Filter::Bilinear);
+        pattern.set_matrix(cairo::Matrix::new(
+            f64::from(width) / f64::from(new_width),
+            0.0,
+            0.0,
+            f64::from(height) / f64::from(new_height),
+            0.0,
+            0.0,
+        ));
+        let _ = cr.set_source(&pattern);
+        let _ = cr.paint();
+    }
+    out.flush();
+    Ok(out)
+}
+
+#[allow(unsafe_code)]
+mod pixbuf {
+    use std::ffi::{c_char, c_int, c_void};
+
+    #[link(name = "gdk_pixbuf-2.0")]
+    unsafe extern "C" {
+        pub fn gdk_pixbuf_new_from_file_at_scale(
+            filename: *const c_char,
+            width: c_int,
+            height: c_int,
+            preserve_aspect_ratio: c_int,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+        pub fn gdk_pixbuf_get_width(pixbuf: *const c_void) -> c_int;
+        pub fn gdk_pixbuf_get_height(pixbuf: *const c_void) -> c_int;
+        pub fn gdk_pixbuf_get_rowstride(pixbuf: *const c_void) -> c_int;
+        pub fn gdk_pixbuf_get_n_channels(pixbuf: *const c_void) -> c_int;
+        pub fn gdk_pixbuf_get_pixels(pixbuf: *const c_void) -> *const u8;
+    }
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        pub fn g_object_unref(object: *mut c_void);
+    }
+}
+
+/// Read one still image file capped to a bounding box, like the shared loader
+/// the notification card uses for artwork slots.
+#[allow(unsafe_code)]
+pub fn load_still_capped(
+    path: &Path,
+    max_width: i32,
+    max_height: i32,
+) -> Result<ImageSurface, ImageError> {
+    let filename = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|error| ImageError::Io(error.to_string()))?;
+    // SAFETY: the path is a valid C string for the call, and the borrow of the
+    // returned pixbuf ends after its pixels are copied below.
+    unsafe {
+        let handle = pixbuf::gdk_pixbuf_new_from_file_at_scale(
+            filename.as_ptr(),
+            max_width,
+            max_height,
+            1,
+            std::ptr::null_mut(),
+        );
+        if !handle.is_null() {
+            let width = pixbuf::gdk_pixbuf_get_width(handle) as i32;
+            let height = pixbuf::gdk_pixbuf_get_height(handle) as i32;
+            let stride_in = pixbuf::gdk_pixbuf_get_rowstride(handle) as usize;
+            let channels = pixbuf::gdk_pixbuf_get_n_channels(handle) as usize;
+            let pixels = pixbuf::gdk_pixbuf_get_pixels(handle);
+            let result = (|| -> Result<ImageSurface, ImageError> {
+                if width <= 0 || height <= 0 || pixels.is_null() {
+                    return Err(ImageError::Decode("empty pixbuf".to_string()));
+                }
+                let stride = Format::ARgb32
+                    .stride_for_width(width as u32)
+                    .map_err(|error| ImageError::Decode(error.to_string()))?;
+                let mut data = vec![0u8; stride as usize * height as usize];
+                let source = std::slice::from_raw_parts(pixels, stride_in * height as usize);
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        let offset = y * stride_in + x * channels;
+                        let (r, g, b, a) = if channels >= 4 {
+                            (
+                                source[offset],
+                                source[offset + 1],
+                                source[offset + 2],
+                                source[offset + 3],
+                            )
+                        } else {
+                            (source[offset], source[offset + 1], source[offset + 2], 255)
+                        };
+                        let premultiply =
+                            |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
+                        let out = y * stride as usize + x * 4;
+                        if cfg!(target_endian = "little") {
+                            data[out] = premultiply(b);
+                            data[out + 1] = premultiply(g);
+                            data[out + 2] = premultiply(r);
+                            data[out + 3] = a;
+                        } else {
+                            data[out] = a;
+                            data[out + 1] = premultiply(r);
+                            data[out + 2] = premultiply(g);
+                            data[out + 3] = premultiply(b);
+                        }
+                    }
+                }
+                ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride)
+                    .map_err(|error| ImageError::Decode(error.to_string()))
+            })();
+            pixbuf::g_object_unref(handle);
+            return result;
+        }
+    }
+    let surface = load_still(path)?;
+    scale_to_fit(&surface, max_width, max_height)
+}
+
 fn surface_from_rgba(rgba: &image::RgbaImage) -> Result<ImageSurface, ImageError> {
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {

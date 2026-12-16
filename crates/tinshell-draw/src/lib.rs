@@ -1062,13 +1062,18 @@ impl<'a> Canvas<'a> {
         if let Some((shadow_colour, offset)) = shadow {
             shadow_colour.apply(self.cr);
             self.cr.new_path();
-            self.cr.move_to(tx + offset, ty + offset);
+            let _ = self.cr.save();
+            self.cr.translate(tx + offset, ty + offset);
             self.cr.show_text(text)?;
+            let _ = self.cr.restore();
             self.cr.new_path();
         }
         colour.into().apply(self.cr);
-        self.cr.move_to(tx, ty);
+        let _ = self.cr.save();
+        self.cr.new_path();
+        self.cr.translate(tx, ty);
         self.cr.show_text(text)?;
+        let _ = self.cr.restore();
         Ok(extents)
     }
 
@@ -1106,8 +1111,11 @@ impl<'a> Canvas<'a> {
             .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
         self.cr.set_font_size(size_px);
         colour.into().apply(self.cr);
-        self.cr.move_to(tx, ty);
+        let _ = self.cr.save();
+        self.cr.new_path();
+        self.cr.translate(tx, ty);
         self.cr.show_text(text)?;
+        let _ = self.cr.restore();
         Ok(extents)
     }
 
@@ -1131,11 +1139,24 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draw a prepared Pango layout at `(x, y)`.
+    ///
+    /// The origin goes through the context matrix rather than a path point so
+    /// the glyph baseline is quantized once, as Gsk's Cairo renderer does.
     pub fn draw_layout(&self, x: f64, y: f64, layout: &Layout) {
         let options = pango_font_options();
         self.cr.set_font_options(&options);
-        self.cr.move_to(x, y);
+        let _ = self.cr.save();
+        self.cr.new_path();
+        self.cr.translate(x, y);
         show_layout(self.cr, layout);
+        let _ = self.cr.restore();
+    }
+
+    /// Integer logical size of a Pango layout, matching
+    /// `pango_layout_get_pixel_extents`.
+    pub fn layout_pixel_size(&self, layout: &Layout) -> (i32, i32) {
+        let (_, logical) = layout.pixel_extents();
+        (logical.width(), logical.height())
     }
 
     /// Logical width of each line in a Pango layout, in pixels.
@@ -1168,8 +1189,7 @@ impl<'a> Canvas<'a> {
     pub fn draw_text(&self, x: f64, y: f64, text: &str, style: &TextStyle) -> LayoutMetrics {
         let layout = self.pango_layout(text, style);
         let metrics = self.layout_metrics(&layout);
-        self.cr.move_to(x, y);
-        show_layout(self.cr, &layout);
+        self.draw_layout(x, y, &layout);
         metrics
     }
 }

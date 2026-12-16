@@ -1,41 +1,11 @@
 //! Icon-theme lookup and svg rendering through librsvg.
 
 use std::env;
-use std::ffi::{CString, c_char, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tinshell_ui::icon::draw_svg_file;
 use tinshell_ui::{Canvas, Rect};
-
-#[repr(C)]
-struct RsvgRectangle {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-#[allow(unsafe_code)]
-mod ffi {
-    use super::{RsvgRectangle, c_char, c_void};
-    #[link(name = "rsvg-2")]
-    unsafe extern "C" {
-        pub fn rsvg_handle_new_from_file(
-            filename: *const c_char,
-            error: *mut *mut c_void,
-        ) -> *mut c_void;
-        pub fn rsvg_handle_render_document(
-            handle: *mut c_void,
-            cr: *mut c_void,
-            viewport: *const RsvgRectangle,
-            error: *mut *mut c_void,
-        ) -> i32;
-    }
-    #[link(name = "gobject-2.0")]
-    unsafe extern "C" {
-        pub fn g_object_unref(object: *mut c_void);
-    }
-}
 
 pub struct SvgIcon {
     pub path: PathBuf,
@@ -183,34 +153,9 @@ pub fn lookup(name: &str, size: i32) -> Option<SvgIcon> {
 }
 
 /// Render a looked-up icon into `rect`.
-#[allow(unsafe_code)]
 pub fn draw_icon(canvas: &Canvas, rect: Rect, icon: &SvgIcon) {
     if rect.width <= 0.0 || rect.height <= 0.0 || icon.width <= 0.0 || icon.height <= 0.0 {
         return;
     }
-    let Ok(filename) = CString::new(icon.path.to_string_lossy().as_bytes()) else {
-        return;
-    };
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.translate(rect.x, rect.y);
-    cr.scale(rect.width / icon.width, rect.height / icon.height);
-    let viewport = RsvgRectangle {
-        x: 0.0,
-        y: 0.0,
-        width: icon.width,
-        height: icon.height,
-    };
-    let raw_cr = cr.to_raw_none().cast::<c_void>();
-    // SAFETY: the handle is loaded from a valid path, the cairo context stays
-    // alive for the call and the handle is unref'd before returning.
-    unsafe {
-        let handle = ffi::rsvg_handle_new_from_file(filename.as_ptr(), std::ptr::null_mut());
-        if !handle.is_null() {
-            let _ =
-                ffi::rsvg_handle_render_document(handle, raw_cr, &viewport, std::ptr::null_mut());
-            ffi::g_object_unref(handle);
-        }
-    }
-    let _ = cr.restore();
+    draw_svg_file(canvas, rect, &icon.path);
 }
