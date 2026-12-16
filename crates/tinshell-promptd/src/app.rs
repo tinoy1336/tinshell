@@ -3,15 +3,15 @@
 use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
 use tinshell_config::ConfigStore;
 
+use crate::backend::{PromptBackend, UnavailableBackend};
 use crate::commands;
 use crate::config;
 
-/// One promptd instance with its reused dialog window.
+/// One promptd instance with its reused dialog frontend.
 pub struct PromptdApp {
     pub env: AppEnv,
     pub config: ConfigStore,
-    pub open: bool,
-    pub prompt: Option<String>,
+    pub backend: Box<dyn PromptBackend>,
 }
 
 impl PromptdApp {
@@ -25,9 +25,13 @@ impl PromptdApp {
         Ok(Self {
             config: config::open(&env.paths),
             env,
-            open: false,
-            prompt: None,
+            backend: Box::new(UnavailableBackend),
         })
+    }
+
+    /// Replace the dialog frontend.
+    pub fn set_backend(&mut self, backend: impl PromptBackend + 'static) {
+        self.backend = Box::new(backend);
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {

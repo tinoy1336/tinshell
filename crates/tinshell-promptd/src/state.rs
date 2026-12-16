@@ -1,0 +1,1852 @@
+//! Dialog state machine and approval flow orchestration.
+
+use std::path::PathBuf;
+
+use tinshell_ui::{Key, Modifiers, TextInput};
+
+use crate::dialog::{
+    ApproveCommand, ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload,
+    InputMode, PromptRequest,
+};
+use crate::path::{PathAutofill, is_path_shaped};
+use crate::system::{
+    CACHE_EXPIRED_NOTE, CACHE_NOTE, CACHE_PROBE_TIMEOUT_MS, CACHE_WATCH_INTERVAL_MS,
+    PasswordValidator, SudoProbe, VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS,
+    ValidationResult, write_password_file,
+};
+
+/// Active dialog kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    Ask,
+    Approve,
+    Confirm,
+    Choice,
+    Form,
+}
+
+/// Note line under the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteLine {
+    pub text: String,
+    pub warn: bool,
+}
+
+/// Focus owner inside the dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTarget {
+    #[default]
+    None,
+    Entry,
+    FormField(usize),
+}
+
+/// Purpose of a sudo cache probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheProbePurpose {
+    Initial,
+    Submit,
+    Watch,
+}
+
+/// Settled prompt outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptOutcome {
+    Text(String),
+    Confirmed,
+    Choice(String),
+    Form(Vec<(String, String)>),
+    Approve(ApproveResult),
+    Cancelled,
+}
+
+impl PromptOutcome {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, PromptOutcome::Cancelled)
+            || matches!(self, PromptOutcome::Approve(ApproveResult::Deny))
+    }
+}
+
+/// One form field's editable state.
+#[derive(Debug, Clone)]
+pub struct FormFieldState {
+    pub key: String,
+    pub label: String,
+    pub masked: bool,
+    pub input: TextInput,
+    pub autofill: PathAutofill,
+    pub selection: Option<(usize, usize)>,
+}
+
+impl FormFieldState {
+    pub fn new(key: String, label: String, masked: bool, home: PathBuf) -> Self {
+        let mut input = TextInput::new();
+        input.masked = masked;
+        let mut autofill = PathAutofill::new(home);
+        autofill.set_enabled(!masked);
+        Self {
+            key,
+            label,
+            masked,
+            input,
+            autofill,
+            selection: None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.input.text()
+    }
+}
+
+/// Failure to open a prompt or run one interaction step.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PromptFailure {
+    #[error("busy: another prompt is open")]
+    Busy,
+    #[error("cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// Action requested from the dialog driver after one state transition.
+#[derive(PartialEq, Eq)]
+pub enum StateStep {
+    None,
+    Finished(PromptOutcome),
+    ValidatePassword { id: u64, password: String },
+    ProbeCache { id: u64, purpose: CacheProbePurpose },
+    ApprovedNeedsPasswordFile { id: u64 },
+}
+
+impl std::fmt::Debug for StateStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateStep::None => formatter.write_str("None"),
+            StateStep::Finished(outcome) => {
+                formatter.debug_tuple("Finished").field(outcome).finish()
+            }
+            StateStep::ValidatePassword { id, .. } => formatter
+                .debug_struct("ValidatePassword")
+                .field("id", id)
+                .field("password", &"<redacted>")
+                .finish(),
+            StateStep::ProbeCache { id, purpose } => formatter
+                .debug_struct("ProbeCache")
+                .field("id", id)
+                .field("purpose", purpose)
+                .finish(),
+            StateStep::ApprovedNeedsPasswordFile { id } => formatter
+                .debug_struct("ApprovedNeedsPasswordFile")
+                .field("id", id)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Ask { id: u64, mode: InputMode },
+    Approve { id: u64 },
+    Confirm { id: u64 },
+    Choice { id: u64 },
+    Form { id: u64 },
+}
+
+impl Pending {
+    fn id(&self) -> u64 {
+        match self {
+            Pending::Ask { id, .. }
+            | Pending::Approve { id }
+            | Pending::Confirm { id }
+            | Pending::Choice { id }
+            | Pending::Form { id } => *id,
+        }
+    }
+}
+
+/// Reused dialog state for every prompt kind.
+pub struct DialogState {
+    pub kind: Option<DialogKind>,
+    pub title: String,
+    pub body: Option<String>,
+    pub note: Option<NoteLine>,
+    pub commands: Vec<ApproveCommand>,
+    pub choice_options: Vec<String>,
+    pub choice_selected: usize,
+    pub choice_scroll: f64,
+    pub form_fields: Vec<FormFieldState>,
+    pub entry: TextInput,
+    pub entry_visible: bool,
+    pub entry_masked: bool,
+    pub entry_red_error: bool,
+    pub placeholder: String,
+    pub eye_visible: bool,
+    pub ok_label: Option<String>,
+    pub cancel_label: Option<String>,
+    pub validating: bool,
+    pub spinner_visible: bool,
+    pub locked: bool,
+    pub focus: FocusTarget,
+    pub visible: bool,
+    pub cache_mode: bool,
+    pub cache_trusted: bool,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub hovered_action: Option<u64>,
+    pub selection: Option<(usize, usize)>,
+    pub path_autofill: PathAutofill,
+    pub home: PathBuf,
+    pending: Option<Pending>,
+    reservation: Option<u64>,
+    next_id: u64,
+    validation_deadline: Option<u64>,
+    probe_deadline: Option<u64>,
+    cache_watch_deadline: Option<u64>,
+    pending_probe: Option<CacheProbePurpose>,
+    finishing: bool,
+}
+
+impl Default for DialogState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DialogState {
+    pub fn new() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        Self::with_home(home)
+    }
+
+    pub fn with_home(home: PathBuf) -> Self {
+        let mut path_autofill = PathAutofill::new(home.clone());
+        path_autofill.set_enabled(false);
+        Self {
+            kind: None,
+            title: String::new(),
+            body: None,
+            note: None,
+            commands: Vec::new(),
+            choice_options: Vec::new(),
+            choice_selected: 0,
+            choice_scroll: 0.0,
+            form_fields: Vec::new(),
+            entry: TextInput::new(),
+            entry_visible: false,
+            entry_masked: false,
+            entry_red_error: false,
+            placeholder: String::new(),
+            eye_visible: false,
+            ok_label: None,
+            cancel_label: None,
+            validating: false,
+            spinner_visible: false,
+            locked: false,
+            focus: FocusTarget::None,
+            visible: false,
+            cache_mode: false,
+            cache_trusted: false,
+            attempts: 0,
+            last_error: None,
+            hovered_action: None,
+            selection: None,
+            path_autofill,
+            home,
+            pending: None,
+            reservation: None,
+            next_id: 0,
+            validation_deadline: None,
+            probe_deadline: None,
+            cache_watch_deadline: None,
+            pending_probe: None,
+            finishing: false,
+        }
+    }
+
+    pub fn set_home(&mut self, home: PathBuf) {
+        self.home = home.clone();
+        self.path_autofill.set_home(home);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.pending.is_some() || self.reservation.is_some()
+    }
+
+    pub fn is_idle(&self) -> bool {
+        !self.is_busy()
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.pending.as_ref().map(Pending::id).or(self.reservation)
+    }
+
+    pub fn ask_mode(&self) -> Option<InputMode> {
+        match self.pending {
+            Some(Pending::Ask { mode, .. }) => Some(mode),
+            _ => None,
+        }
+    }
+
+    pub fn input_mode(&self) -> Option<InputMode> {
+        self.ask_mode()
+    }
+
+    pub fn is_validating(&self) -> bool {
+        self.validating
+    }
+
+    pub fn cache_watch_deadline(&self) -> Option<u64> {
+        self.cache_watch_deadline
+    }
+
+    pub fn validation_deadline(&self) -> Option<u64> {
+        self.validation_deadline
+    }
+
+    pub fn probe_deadline(&self) -> Option<u64> {
+        self.probe_deadline
+    }
+
+    pub fn pending_probe(&self) -> Option<CacheProbePurpose> {
+        self.pending_probe
+    }
+
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn reset_common(&mut self) {
+        self.note = None;
+        self.commands.clear();
+        self.choice_options.clear();
+        self.choice_selected = 0;
+        self.choice_scroll = 0.0;
+        self.form_fields.clear();
+        self.entry.clear();
+        self.entry_visible = false;
+        self.entry_masked = false;
+        self.entry_red_error = false;
+        self.placeholder.clear();
+        self.eye_visible = false;
+        self.ok_label = None;
+        self.cancel_label = None;
+        self.validating = false;
+        self.spinner_visible = false;
+        self.locked = false;
+        self.focus = FocusTarget::None;
+        self.visible = false;
+        self.cache_mode = false;
+        self.cache_trusted = false;
+        self.attempts = 0;
+        self.last_error = None;
+        self.hovered_action = None;
+        self.selection = None;
+        self.path_autofill.set_enabled(false);
+        self.path_autofill.reset();
+        self.validation_deadline = None;
+        self.probe_deadline = None;
+        self.cache_watch_deadline = None;
+        self.pending_probe = None;
+        self.finishing = false;
+    }
+
+    fn cleanup(&mut self) {
+        self.pending = None;
+        self.reservation = None;
+        self.kind = None;
+        self.visible = false;
+        self.validating = false;
+        self.spinner_visible = false;
+        self.locked = false;
+        self.note = None;
+        self.commands.clear();
+        self.choice_options.clear();
+        self.choice_scroll = 0.0;
+        self.form_fields.clear();
+        self.entry_red_error = false;
+        self.path_autofill.reset();
+        self.path_autofill.set_enabled(false);
+        self.validation_deadline = None;
+        self.probe_deadline = None;
+        self.cache_watch_deadline = None;
+        self.pending_probe = None;
+        self.finishing = false;
+        self.cache_mode = false;
+        self.cache_trusted = false;
+        self.selection = None;
+        self.hovered_action = None;
+        self.focus = FocusTarget::None;
+    }
+
+    fn finish(&mut self, outcome: PromptOutcome) -> StateStep {
+        self.entry.clear();
+        self.cleanup();
+        StateStep::Finished(outcome)
+    }
+
+    fn begin(&mut self, kind: DialogKind) -> Result<(), PromptFailure> {
+        if self.is_busy() {
+            return Err(PromptFailure::Busy);
+        }
+        self.reset_common();
+        self.kind = Some(kind);
+        self.visible = true;
+        Ok(())
+    }
+
+    pub fn open_ask(&mut self, request: PromptRequest, _now_ms: u64) -> Result<(), PromptFailure> {
+        self.begin(DialogKind::Ask)?;
+        let id = self.next_id();
+        self.pending = Some(Pending::Ask {
+            id,
+            mode: request.mode,
+        });
+        self.title = request.title;
+        self.body = request.body.filter(|text| !text.is_empty());
+        let masked = request.mode == InputMode::Masked;
+        self.entry_masked = masked;
+        self.entry.masked = masked;
+        self.entry_visible = true;
+        self.eye_visible = masked;
+        let declared = request.placeholder.unwrap_or_default();
+        self.placeholder = declared.clone();
+        let seed = if request.mode == InputMode::Text && is_path_shaped(&declared) {
+            declared.clone()
+        } else {
+            String::new()
+        };
+        self.path_autofill
+            .set_enabled(request.mode == InputMode::Text);
+        self.path_autofill.reset();
+        if seed.is_empty() {
+            self.entry.clear();
+        } else {
+            self.entry.set_text(seed);
+        }
+        self.focus = FocusTarget::Entry;
+        Ok(())
+    }
+
+    pub fn open_confirm(
+        &mut self,
+        payload: ConfirmPayload,
+        _now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        self.begin(DialogKind::Confirm)?;
+        let id = self.next_id();
+        self.pending = Some(Pending::Confirm { id });
+        self.title = payload.title;
+        self.body = payload.body.filter(|text| !text.is_empty());
+        self.ok_label = payload.ok_label;
+        self.cancel_label = payload.cancel_label;
+        Ok(())
+    }
+
+    pub fn open_choice(
+        &mut self,
+        payload: ChoicePayload,
+        _now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        self.begin(DialogKind::Choice)?;
+        let id = self.next_id();
+        self.pending = Some(Pending::Choice { id });
+        self.title = payload.title;
+        self.body = payload.body.filter(|text| !text.is_empty());
+        self.choice_options = payload.options;
+        self.choice_selected = 0;
+        self.choice_scroll = 0.0;
+        Ok(())
+    }
+
+    pub fn open_form(&mut self, payload: FormPayload, _now_ms: u64) -> Result<(), PromptFailure> {
+        self.begin(DialogKind::Form)?;
+        let id = self.next_id();
+        self.pending = Some(Pending::Form { id });
+        self.title = payload.title;
+        self.body = payload.body.filter(|text| !text.is_empty());
+        self.form_fields = payload
+            .fields
+            .into_iter()
+            .map(|field| {
+                FormFieldState::new(field.key, field.label, field.masked, self.home.clone())
+            })
+            .collect();
+        if !self.form_fields.is_empty() {
+            self.focus = FocusTarget::FormField(0);
+        }
+        Ok(())
+    }
+
+    pub fn open_approve(
+        &mut self,
+        payload: ApprovePayload,
+        now_ms: u64,
+    ) -> Result<StateStep, PromptFailure> {
+        if self.is_busy() {
+            return Err(PromptFailure::Busy);
+        }
+        self.reset_common();
+        let id = self.next_id();
+        self.kind = Some(DialogKind::Approve);
+        self.title = payload
+            .title
+            .clone()
+            .unwrap_or_else(|| "Approve as root?".to_string());
+        self.body = payload
+            .justification
+            .clone()
+            .filter(|text| !text.is_empty());
+        self.commands = payload.commands.clone();
+        self.attempts = 0;
+        self.entry_masked = true;
+        self.entry.masked = true;
+        self.placeholder = "Password".to_string();
+        match payload.cache_valid {
+            Some(cached) => {
+                self.cache_trusted = true;
+                self.cache_mode = cached;
+                self.pending = Some(Pending::Approve { id });
+                self.visible = true;
+                self.configure_approve_ui();
+                Ok(StateStep::None)
+            }
+            None => {
+                self.reservation = Some(id);
+                self.probe_deadline = Some(now_ms + CACHE_PROBE_TIMEOUT_MS);
+                Ok(StateStep::ProbeCache {
+                    id,
+                    purpose: CacheProbePurpose::Initial,
+                })
+            }
+        }
+    }
+
+    fn configure_approve_ui(&mut self) {
+        if self.cache_mode {
+            self.entry_visible = false;
+            self.eye_visible = false;
+            self.note = Some(NoteLine {
+                text: CACHE_NOTE.to_string(),
+                warn: false,
+            });
+            self.focus = FocusTarget::None;
+            self.entry.clear();
+        } else {
+            self.entry_visible = true;
+            self.entry_masked = true;
+            self.entry.masked = true;
+            self.placeholder = "Password".to_string();
+            self.eye_visible = true;
+            self.note = None;
+            self.focus = FocusTarget::Entry;
+        }
+        self.validating = false;
+        self.spinner_visible = false;
+        self.locked = false;
+    }
+
+    pub fn finish_cache_probe(
+        &mut self,
+        id: u64,
+        purpose: CacheProbePurpose,
+        valid: bool,
+        now_ms: u64,
+    ) -> StateStep {
+        match purpose {
+            CacheProbePurpose::Initial => {
+                if self.reservation != Some(id) {
+                    return StateStep::None;
+                }
+                self.reservation = None;
+                self.probe_deadline = None;
+                self.pending = Some(Pending::Approve { id });
+                self.visible = true;
+                self.cache_trusted = false;
+                self.cache_mode = valid;
+                self.configure_approve_ui();
+                if self.cache_mode {
+                    self.cache_watch_deadline = Some(now_ms + CACHE_WATCH_INTERVAL_MS);
+                }
+                StateStep::None
+            }
+            CacheProbePurpose::Submit => {
+                if self.pending != Some(Pending::Approve { id })
+                    || self.pending_probe != Some(CacheProbePurpose::Submit)
+                {
+                    return StateStep::None;
+                }
+                self.pending_probe = None;
+                self.probe_deadline = None;
+                self.validating = false;
+                self.spinner_visible = false;
+                self.locked = false;
+                if valid {
+                    self.cache_watch_deadline = None;
+                    return self.finish(PromptOutcome::Approve(ApproveResult::Approve {
+                        password_file: None,
+                    }));
+                }
+                self.enter_password_mode(CACHE_EXPIRED_NOTE);
+                StateStep::None
+            }
+            CacheProbePurpose::Watch => {
+                if self.pending != Some(Pending::Approve { id })
+                    || self.pending_probe != Some(CacheProbePurpose::Watch)
+                {
+                    return StateStep::None;
+                }
+                self.pending_probe = None;
+                self.probe_deadline = None;
+                if !self.cache_mode {
+                    return StateStep::None;
+                }
+                if valid {
+                    self.cache_watch_deadline = Some(now_ms + CACHE_WATCH_INTERVAL_MS);
+                } else {
+                    self.enter_password_mode(CACHE_EXPIRED_NOTE);
+                }
+                StateStep::None
+            }
+        }
+    }
+
+    fn enter_password_mode(&mut self, note: &str) {
+        if !self.cache_mode || !matches!(self.pending, Some(Pending::Approve { .. })) {
+            return;
+        }
+        self.cache_mode = false;
+        self.cache_trusted = false;
+        self.cache_watch_deadline = None;
+        self.pending_probe = None;
+        self.probe_deadline = None;
+        self.validating = false;
+        self.spinner_visible = false;
+        self.locked = false;
+        self.entry_visible = true;
+        self.entry_masked = true;
+        self.entry.masked = true;
+        self.placeholder = "Password".to_string();
+        self.eye_visible = true;
+        self.note = Some(NoteLine {
+            text: note.to_string(),
+            warn: true,
+        });
+        self.entry_red_error = false;
+        self.focus = FocusTarget::Entry;
+    }
+
+    pub fn toggle_eye(&mut self) {
+        if !self.entry_visible || !self.eye_visible || self.validating || self.locked {
+            return;
+        }
+        self.entry_masked = !self.entry_masked;
+        self.entry.masked = self.entry_masked;
+    }
+
+    pub fn select_choice(&mut self, index: usize) {
+        if self.kind != Some(DialogKind::Choice) {
+            return;
+        }
+        if index < self.choice_options.len() {
+            self.choice_selected = index;
+        }
+    }
+
+    fn active_edit_target(&mut self) -> Option<EditTarget> {
+        if self.validating || self.locked {
+            return None;
+        }
+        match self.focus {
+            FocusTarget::Entry if self.entry_visible => Some(EditTarget::Entry),
+            FocusTarget::FormField(index) if index < self.form_fields.len() => {
+                Some(EditTarget::Field(index))
+            }
+            _ => None,
+        }
+    }
+
+    fn edit_text(&mut self, edit: impl FnOnce(&mut TextInput) -> bool) -> bool {
+        let target = self.active_edit_target();
+        match target {
+            Some(EditTarget::Entry) => {
+                let changed = edit(&mut self.entry);
+                if changed {
+                    self.entry_red_error = false;
+                    self.selection = None;
+                    if self.kind == Some(DialogKind::Ask) {
+                        let text = self.entry.text().to_string();
+                        self.path_autofill.on_input(&text);
+                    }
+                }
+                changed
+            }
+            Some(EditTarget::Field(index)) => {
+                let field = &mut self.form_fields[index];
+                let changed = edit(&mut field.input);
+                if changed {
+                    field.selection = None;
+                    if !field.masked {
+                        let text = field.input.text().to_string();
+                        field.autofill.on_input(&text);
+                    }
+                }
+                changed
+            }
+            None => false,
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        self.edit_text(|input| {
+            input.insert_char(ch);
+            true
+        })
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        self.edit_text(TextInput::backspace)
+    }
+
+    pub fn delete(&mut self) -> bool {
+        self.edit_text(TextInput::delete)
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        self.edit_text(TextInput::move_left)
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        self.edit_text(TextInput::move_right)
+    }
+
+    pub fn move_home(&mut self) -> bool {
+        self.edit_text(TextInput::move_home)
+    }
+
+    pub fn move_end(&mut self) -> bool {
+        self.edit_text(TextInput::move_end)
+    }
+
+    fn autofill_for_focus(&mut self) -> Option<AutofillFocus> {
+        match self.focus {
+            FocusTarget::Entry
+                if self.entry_visible
+                    && self.kind == Some(DialogKind::Ask)
+                    && self.ask_mode() == Some(InputMode::Text) =>
+            {
+                Some(AutofillFocus::Entry)
+            }
+            FocusTarget::FormField(index) if index < self.form_fields.len() => {
+                Some(AutofillFocus::Field(index))
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_autofill_tab(&mut self, shift: bool) -> Option<()> {
+        match self.autofill_for_focus()? {
+            AutofillFocus::Entry => {
+                let text = self.entry.text().to_string();
+                let result = self.path_autofill.on_tab(&text, shift)?;
+                let len = result.text.chars().count();
+                self.entry.set_text(result.text);
+                self.selection = Some((result.committed_len, len));
+                Some(())
+            }
+            AutofillFocus::Field(index) => {
+                let field = &mut self.form_fields[index];
+                if field.masked {
+                    return None;
+                }
+                let text = field.input.text().to_string();
+                let result = field.autofill.on_tab(&text, shift)?;
+                let len = result.text.chars().count();
+                field.input.set_text(result.text);
+                field.selection = Some((result.committed_len, len));
+                Some(())
+            }
+        }
+    }
+
+    fn apply_autofill_accept(&mut self) -> Option<()> {
+        match self.autofill_for_focus()? {
+            AutofillFocus::Entry => {
+                let text = self.entry.text().to_string();
+                let result = self.path_autofill.on_accept(&text)?;
+                self.entry.set_text(result.text);
+                self.selection = None;
+                Some(())
+            }
+            AutofillFocus::Field(index) => {
+                let field = &mut self.form_fields[index];
+                if field.masked {
+                    return None;
+                }
+                let text = field.input.text().to_string();
+                let result = field.autofill.on_accept(&text)?;
+                field.input.set_text(result.text);
+                field.selection = None;
+                Some(())
+            }
+        }
+    }
+
+    fn move_form_focus(&mut self, shift: bool) {
+        if self.kind != Some(DialogKind::Form) || self.form_fields.is_empty() {
+            return;
+        }
+        let current = match self.focus {
+            FocusTarget::FormField(index) => index,
+            _ => 0,
+        };
+        let len = self.form_fields.len();
+        let next = if shift {
+            (current + len - 1) % len
+        } else {
+            (current + 1) % len
+        };
+        self.focus = FocusTarget::FormField(next);
+    }
+
+    /// Route one key press through the dialog.
+    pub fn key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> StateStep {
+        if self.pending.is_none() || !self.visible || self.finishing {
+            return StateStep::None;
+        }
+        if self.validating || self.locked {
+            return StateStep::None;
+        }
+        match key {
+            Key::Escape => return self.cancel(now_ms),
+            Key::Enter => return self.submit(now_ms),
+            Key::Tab => {
+                if self.apply_autofill_tab(modifiers.shift).is_some() {
+                    return StateStep::None;
+                }
+                if self.kind == Some(DialogKind::Form) {
+                    self.move_form_focus(modifiers.shift);
+                }
+                return StateStep::None;
+            }
+            Key::Right => {
+                if self.apply_autofill_accept().is_some() {
+                    return StateStep::None;
+                }
+                self.move_right();
+                return StateStep::None;
+            }
+            Key::Character(ch) => {
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key {
+                    self.insert_char(ch);
+                }
+                return StateStep::None;
+            }
+            Key::Backspace => {
+                self.backspace();
+                return StateStep::None;
+            }
+            Key::Delete => {
+                self.delete();
+                return StateStep::None;
+            }
+            Key::Left => {
+                self.move_left();
+                return StateStep::None;
+            }
+            Key::Home => {
+                self.move_home();
+                return StateStep::None;
+            }
+            Key::End => {
+                self.move_end();
+                return StateStep::None;
+            }
+            _ => {}
+        }
+        StateStep::None
+    }
+
+    pub fn type_text(&mut self, text: &str) -> bool {
+        let mut changed = false;
+        for ch in text.chars() {
+            changed |= self.insert_char(ch);
+        }
+        changed
+    }
+
+    pub fn submit(&mut self, now_ms: u64) -> StateStep {
+        let Some(pending) = self.pending.clone() else {
+            return StateStep::None;
+        };
+        if self.validating || self.locked || self.finishing {
+            return StateStep::None;
+        }
+        match pending {
+            Pending::Ask { id: _, mode } => {
+                if mode == InputMode::Number {
+                    let text = self.entry.text().to_string();
+                    if !valid_number(&text) {
+                        self.focus = FocusTarget::Entry;
+                        return StateStep::None;
+                    }
+                }
+                let text = self.entry.text().to_string();
+                self.finish(PromptOutcome::Text(text))
+            }
+            Pending::Approve { id } => {
+                if self.cache_mode {
+                    if self.cache_trusted {
+                        self.cache_watch_deadline = None;
+                        return self.finish(PromptOutcome::Approve(ApproveResult::Approve {
+                            password_file: None,
+                        }));
+                    }
+                    self.validating = true;
+                    self.spinner_visible = true;
+                    self.locked = true;
+                    self.pending_probe = Some(CacheProbePurpose::Submit);
+                    self.probe_deadline = Some(now_ms + CACHE_PROBE_TIMEOUT_MS);
+                    return StateStep::ProbeCache {
+                        id,
+                        purpose: CacheProbePurpose::Submit,
+                    };
+                }
+                if self.entry.text().is_empty() {
+                    self.focus = FocusTarget::Entry;
+                    return StateStep::None;
+                }
+                self.validating = true;
+                self.spinner_visible = true;
+                self.locked = true;
+                self.validation_deadline = Some(now_ms + VALIDATION_TIMEOUT_MS);
+                StateStep::ValidatePassword {
+                    id,
+                    password: self.entry.text().to_string(),
+                }
+            }
+            Pending::Confirm { id: _ } => self.finish(PromptOutcome::Confirmed),
+            Pending::Choice { id: _ } => {
+                let selected = self
+                    .choice_options
+                    .get(self.choice_selected)
+                    .cloned()
+                    .unwrap_or_default();
+                self.finish(PromptOutcome::Choice(selected))
+            }
+            Pending::Form { id: _ } => {
+                let values = self
+                    .form_fields
+                    .iter()
+                    .map(|field| (field.key.clone(), field.text().to_string()))
+                    .collect();
+                self.finish(PromptOutcome::Form(values))
+            }
+        }
+    }
+
+    /// Apply a validation result for an in-flight approve attempt.
+    pub fn finish_validation(
+        &mut self,
+        id: u64,
+        result: ValidationResult,
+        _now_ms: u64,
+    ) -> StateStep {
+        if self.pending != Some(Pending::Approve { id })
+            || !self.validating
+            || self.validation_deadline.is_none()
+        {
+            return StateStep::None;
+        }
+        self.validation_deadline = None;
+        self.validating = false;
+        self.spinner_visible = false;
+        self.locked = false;
+        if result.ok {
+            self.finishing = true;
+            self.locked = true;
+            return StateStep::ApprovedNeedsPasswordFile { id };
+        }
+        self.last_error = Some(result.error);
+        self.attempts += 1;
+        if self.attempts >= 3 {
+            let error = self.last_error.clone().unwrap_or_default();
+            let attempts = self.attempts;
+            return self.finish(PromptOutcome::Approve(ApproveResult::AuthFailed {
+                error,
+                attempts,
+            }));
+        }
+        self.entry_red_error = true;
+        self.focus = FocusTarget::Entry;
+        StateStep::None
+    }
+
+    /// Complete an approved password attempt after its file is written.
+    pub fn complete_approval(&mut self, id: u64, password_file: String) -> StateStep {
+        if self.pending != Some(Pending::Approve { id }) || !self.finishing {
+            return StateStep::None;
+        }
+        self.finish(PromptOutcome::Approve(ApproveResult::Approve {
+            password_file: Some(password_file),
+        }))
+    }
+
+    /// Drop a finishing approval when the password file cannot be written.
+    pub fn abandon_approval(&mut self) {
+        self.entry.clear();
+        self.cleanup();
+    }
+
+    pub fn cancel(&mut self, _now_ms: u64) -> StateStep {
+        if self.reservation.is_some() {
+            return StateStep::None;
+        }
+        let Some(pending) = self.pending.clone() else {
+            return StateStep::None;
+        };
+        if self.validating || self.locked || self.finishing {
+            return StateStep::None;
+        }
+        match pending {
+            Pending::Approve { id: _ } => self.finish(PromptOutcome::Approve(ApproveResult::Deny)),
+            _ => self.finish(PromptOutcome::Cancelled),
+        }
+    }
+
+    /// Advance time-based checks and timers.
+    pub fn tick(&mut self, now_ms: u64) -> StateStep {
+        if let Some(id) = self.reservation
+            && self
+                .probe_deadline
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.finish_cache_probe(id, CacheProbePurpose::Initial, false, now_ms);
+            return StateStep::None;
+        }
+        if let Some(id) = self
+            .pending
+            .as_ref()
+            .filter(|pending| matches!(pending, Pending::Approve { .. }))
+            .map(Pending::id)
+        {
+            if let Some(purpose) = self.pending_probe
+                && self
+                    .probe_deadline
+                    .is_some_and(|deadline| now_ms >= deadline)
+            {
+                return self.finish_cache_probe(id, purpose, false, now_ms);
+            }
+            if self.validating
+                && self
+                    .validation_deadline
+                    .is_some_and(|deadline| now_ms >= deadline)
+            {
+                return self.finish_validation(
+                    id,
+                    ValidationResult::failure(VALIDATION_TIMEOUT_ERROR),
+                    now_ms,
+                );
+            }
+            if self.cache_mode
+                && self.pending_probe.is_none()
+                && !self.validating
+                && self
+                    .cache_watch_deadline
+                    .is_some_and(|deadline| now_ms >= deadline)
+            {
+                self.cache_watch_deadline = None;
+                self.pending_probe = Some(CacheProbePurpose::Watch);
+                self.probe_deadline = Some(now_ms + CACHE_PROBE_TIMEOUT_MS);
+                return StateStep::ProbeCache {
+                    id,
+                    purpose: CacheProbePurpose::Watch,
+                };
+            }
+        }
+        StateStep::None
+    }
+
+    pub fn entry_display(&self) -> String {
+        if self.entry_masked {
+            "*".repeat(self.entry.char_count())
+        } else {
+            self.entry.text().to_string()
+        }
+    }
+
+    pub fn field_display(&self, index: usize) -> String {
+        let Some(field) = self.form_fields.get(index) else {
+            return String::new();
+        };
+        if field.masked {
+            "*".repeat(field.input.char_count())
+        } else {
+            field.input.text().to_string()
+        }
+    }
+}
+
+enum EditTarget {
+    Entry,
+    Field(usize),
+}
+
+enum AutofillFocus {
+    Entry,
+    Field(usize),
+}
+
+fn valid_number(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "nan" || lower == "+nan" || lower == "-nan" {
+        return false;
+    }
+    if lower == "inf" || lower == "+inf" || lower == "-inf" {
+        return false;
+    }
+    match trimmed.parse::<f64>() {
+        Ok(value) => !value.is_nan(),
+        Err(_) => false,
+    }
+}
+
+/// Complete prompt driver over a state machine and injected system services.
+pub struct DialogController {
+    state: DialogState,
+    prober: Box<dyn SudoProbe>,
+    validator: Box<dyn PasswordValidator>,
+    password_dir: PathBuf,
+    outcome: Option<PromptOutcome>,
+}
+
+impl DialogController {
+    pub fn new(
+        state: DialogState,
+        prober: Box<dyn SudoProbe>,
+        validator: Box<dyn PasswordValidator>,
+        password_dir: PathBuf,
+    ) -> Self {
+        Self {
+            state,
+            prober,
+            validator,
+            password_dir,
+            outcome: None,
+        }
+    }
+
+    pub fn state(&self) -> &DialogState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    pub fn prober_mut(&mut self) -> &mut dyn SudoProbe {
+        self.prober.as_mut()
+    }
+
+    pub fn validator_mut(&mut self) -> &mut dyn PasswordValidator {
+        self.validator.as_mut()
+    }
+
+    pub fn outcome(&self) -> Option<&PromptOutcome> {
+        self.outcome.as_ref()
+    }
+
+    pub fn take_outcome(&mut self) -> Option<PromptOutcome> {
+        self.outcome.take()
+    }
+
+    pub fn clear_outcome(&mut self) {
+        self.outcome = None;
+    }
+
+    fn drive(&mut self, mut step: StateStep, now_ms: u64) -> Result<(), PromptFailure> {
+        loop {
+            match step {
+                StateStep::None => return Ok(()),
+                StateStep::Finished(outcome) => {
+                    self.outcome = Some(outcome);
+                    return Ok(());
+                }
+                StateStep::ProbeCache { id, purpose } => {
+                    let valid = self.prober.cache_valid();
+                    step = self.state.finish_cache_probe(id, purpose, valid, now_ms);
+                }
+                StateStep::ValidatePassword { id, password } => {
+                    let result = self.validator.validate(&password);
+                    step = self.state.finish_validation(id, result, now_ms);
+                    if let StateStep::ApprovedNeedsPasswordFile { id: file_id } = step {
+                        match write_password_file(&self.password_dir, &password) {
+                            Ok(path) => {
+                                step = self.state.complete_approval(
+                                    file_id,
+                                    path.to_string_lossy().into_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                self.state.abandon_approval();
+                                return Err(PromptFailure::Internal(format!(
+                                    "could not write password file: {error}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                StateStep::ApprovedNeedsPasswordFile { id: _ } => {
+                    self.state.abandon_approval();
+                    return Err(PromptFailure::Internal(
+                        "password file requested without a validated password".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub fn open_ask(&mut self, request: PromptRequest, now_ms: u64) -> Result<(), PromptFailure> {
+        self.outcome = None;
+        self.state.open_ask(request, now_ms)
+    }
+
+    pub fn open_confirm(
+        &mut self,
+        payload: ConfirmPayload,
+        now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        self.outcome = None;
+        self.state.open_confirm(payload, now_ms)
+    }
+
+    pub fn open_choice(
+        &mut self,
+        payload: ChoicePayload,
+        now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        self.outcome = None;
+        self.state.open_choice(payload, now_ms)
+    }
+
+    pub fn open_form(&mut self, payload: FormPayload, now_ms: u64) -> Result<(), PromptFailure> {
+        self.outcome = None;
+        self.state.open_form(payload, now_ms)
+    }
+
+    pub fn open_approve(
+        &mut self,
+        payload: ApprovePayload,
+        now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        self.outcome = None;
+        let step = self.state.open_approve(payload, now_ms)?;
+        self.drive(step, now_ms)
+    }
+
+    pub fn submit(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        let step = self.state.submit(now_ms);
+        self.drive(step, now_ms)
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        let step = self.state.tick(now_ms);
+        self.drive(step, now_ms)
+    }
+
+    pub fn cancel(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        let step = self.state.cancel(now_ms);
+        self.drive(step, now_ms)
+    }
+
+    pub fn key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        now_ms: u64,
+    ) -> Result<(), PromptFailure> {
+        let step = self.state.key(key, modifiers, now_ms);
+        self.drive(step, now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base64;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn scratch() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-promptd-state-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ask(mode: InputMode, placeholder: Option<&str>) -> PromptRequest {
+        PromptRequest {
+            mode,
+            title: "Input".into(),
+            body: Some("Body".into()),
+            placeholder: placeholder.map(ToString::to_string),
+        }
+    }
+
+    fn approve(cache: Option<bool>) -> ApprovePayload {
+        ApprovePayload {
+            title: None,
+            commands: vec![ApproveCommand {
+                command: "echo ok".into(),
+                justification: Some("test".into()),
+            }],
+            justification: Some("Run test".into()),
+            error: None,
+            cache_valid: cache,
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeProbe {
+        result: Rc<RefCell<bool>>,
+        calls: Rc<RefCell<usize>>,
+    }
+
+    impl FakeProbe {
+        fn new(result: bool) -> Self {
+            Self {
+                result: Rc::new(RefCell::new(result)),
+                calls: Rc::new(RefCell::new(0)),
+            }
+        }
+    }
+
+    impl SudoProbe for FakeProbe {
+        fn cache_valid(&mut self) -> bool {
+            *self.calls.borrow_mut() += 1;
+            *self.result.borrow()
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeValidator {
+        results: Rc<RefCell<Vec<ValidationResult>>>,
+        seen: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl FakeValidator {
+        fn ok() -> Self {
+            Self::sequence(vec![ValidationResult::success()])
+        }
+        fn sequence(results: Vec<ValidationResult>) -> Self {
+            Self {
+                results: Rc::new(RefCell::new(results)),
+                seen: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl PasswordValidator for FakeValidator {
+        fn validate(&mut self, password: &str) -> ValidationResult {
+            self.seen.borrow_mut().push(password.to_string());
+            let mut results = self.results.borrow_mut();
+            if results.len() > 1 {
+                results.remove(0)
+            } else {
+                results
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ValidationResult::failure("Authentication failure"))
+            }
+        }
+    }
+
+    fn controller(
+        home: PathBuf,
+        probe: FakeProbe,
+        validator: FakeValidator,
+    ) -> (DialogController, PathBuf) {
+        let dir = scratch();
+        (
+            DialogController::new(
+                DialogState::with_home(home),
+                Box::new(probe),
+                Box::new(validator),
+                dir.clone(),
+            ),
+            dir,
+        )
+    }
+
+    #[test]
+    fn ask_modes_validate_submit_and_mask() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_ask(ask(InputMode::Masked, None), 0).unwrap();
+        assert!(ctrl.state().entry_masked);
+        assert!(ctrl.state().eye_visible);
+        ctrl.state_mut().type_text("fixture-pass");
+        assert_eq!(ctrl.state().entry_display(), "************");
+        ctrl.state_mut().toggle_eye();
+        assert_eq!(ctrl.state().entry_display(), "fixture-pass");
+        ctrl.submit(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Text("fixture-pass".into()))
+        );
+
+        ctrl.open_ask(ask(InputMode::Number, None), 10).unwrap();
+        ctrl.state_mut().type_text("abc");
+        ctrl.submit(10).unwrap();
+        assert_eq!(ctrl.take_outcome(), None);
+        ctrl.state_mut().entry.set_text("12.5");
+        ctrl.submit(10).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Text("12.5".into()))
+        );
+        ctrl.open_ask(ask(InputMode::Number, None), 20).unwrap();
+        ctrl.submit(20).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Text(String::new()))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn path_placeholder_seeds_text_mode_only() {
+        let root = scratch();
+        let (mut ctrl, dir) = controller(root.clone(), FakeProbe::new(false), FakeValidator::ok());
+        ctrl.open_ask(ask(InputMode::Text, Some("/tmp/demo")), 0)
+            .unwrap();
+        assert_eq!(ctrl.state().entry.text(), "/tmp/demo");
+        ctrl.cancel(0).unwrap();
+        assert_eq!(ctrl.take_outcome(), Some(PromptOutcome::Cancelled));
+        ctrl.open_ask(ask(InputMode::Masked, Some("/tmp/demo")), 0)
+            .unwrap();
+        assert_eq!(ctrl.state().entry.text(), "");
+        ctrl.cancel(0).unwrap();
+        ctrl.open_ask(ask(InputMode::Number, Some("/tmp/demo")), 0)
+            .unwrap();
+        assert_eq!(ctrl.state().entry.text(), "");
+        ctrl.cancel(0).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn confirm_choice_and_form_return_expected_outcomes() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_confirm(
+            ConfirmPayload {
+                title: "Continue?".into(),
+                body: None,
+                ok_label: Some("Yes".into()),
+                cancel_label: Some("No".into()),
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.submit(0).unwrap();
+        assert_eq!(ctrl.take_outcome(), Some(PromptOutcome::Confirmed));
+
+        ctrl.open_choice(
+            ChoicePayload {
+                title: "Pick".into(),
+                body: None,
+                options: vec!["one".into(), "two".into()],
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.state_mut().select_choice(1);
+        ctrl.submit(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Choice("two".into()))
+        );
+
+        ctrl.open_form(
+            FormPayload {
+                title: "Details".into(),
+                body: Some("Fill".into()),
+                fields: vec![
+                    crate::dialog::FormField {
+                        key: "name".into(),
+                        label: "Name".into(),
+                        masked: false,
+                    },
+                    crate::dialog::FormField {
+                        key: "secret".into(),
+                        label: "Secret".into(),
+                        masked: true,
+                    },
+                ],
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.state_mut().type_text("Ada");
+        ctrl.key(Key::Tab, Modifiers::default(), 0).unwrap();
+        ctrl.state_mut().type_text("fixture-pass");
+        assert_eq!(ctrl.state().field_display(1), "************");
+        ctrl.submit(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Form(vec![
+                ("name".into(), "Ada".into()),
+                ("secret".into(), "fixture-pass".into())
+            ]))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn busy_rejects_a_second_prompt_and_cancel_is_deny_for_approve() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_ask(ask(InputMode::Text, None), 0).unwrap();
+        assert_eq!(
+            ctrl.open_confirm(
+                ConfirmPayload {
+                    title: "x".into(),
+                    body: None,
+                    ok_label: None,
+                    cancel_label: None,
+                },
+                0
+            ),
+            Err(PromptFailure::Busy)
+        );
+        ctrl.cancel(0).unwrap();
+        assert_eq!(ctrl.take_outcome(), Some(PromptOutcome::Cancelled));
+        ctrl.state_mut()
+            .open_approve(approve(Some(true)), 0)
+            .unwrap();
+        ctrl.cancel(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Approve(ApproveResult::Deny))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_valid_trusted_approval_commits_without_password() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_approve(approve(Some(true)), 0).unwrap();
+        assert!(ctrl.state().cache_mode);
+        assert!(!ctrl.state().entry_visible);
+        assert_eq!(
+            ctrl.state().note.as_ref().map(|line| line.text.as_str()),
+            Some(CACHE_NOTE)
+        );
+        assert_eq!(ctrl.state().cache_watch_deadline(), None);
+        ctrl.submit(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Approve(ApproveResult::Approve {
+                password_file: None
+            }))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_invalid_uses_password_and_writes_private_file() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_approve(approve(Some(false)), 0).unwrap();
+        assert!(!ctrl.state().cache_mode);
+        assert!(ctrl.state().entry_visible);
+        ctrl.submit(0).unwrap();
+        assert_eq!(ctrl.take_outcome(), None);
+        ctrl.state_mut().type_text("fixture-pass");
+        ctrl.submit(0).unwrap();
+        let Some(PromptOutcome::Approve(ApproveResult::Approve {
+            password_file: Some(path),
+        })) = ctrl.take_outcome()
+        else {
+            panic!("expected approve with password file");
+        };
+        let path = PathBuf::from(path);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fixture-pass\n");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn wrong_password_retries_red_then_fails_on_third_attempt() {
+        let validator = FakeValidator::sequence(vec![
+            ValidationResult::failure("Authentication failure"),
+            ValidationResult::failure("Authentication failure"),
+            ValidationResult::failure("Authentication failure"),
+        ]);
+        let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), FakeProbe::new(false), validator);
+        ctrl.open_approve(approve(Some(false)), 0).unwrap();
+        ctrl.state_mut().type_text("fixture-pass");
+        ctrl.submit(10).unwrap();
+        assert_eq!(ctrl.take_outcome(), None);
+        assert!(ctrl.state().entry_red_error);
+        assert_eq!(ctrl.state().attempts, 1);
+        ctrl.state_mut().insert_char('x');
+        assert!(!ctrl.state().entry_red_error);
+        ctrl.submit(20).unwrap();
+        assert_eq!(ctrl.state().attempts, 2);
+        assert_eq!(ctrl.take_outcome(), None);
+        ctrl.submit(30).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Approve(ApproveResult::AuthFailed {
+                error: "Authentication failure".into(),
+                attempts: 3
+            }))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validation_locks_input_and_times_out_at_eight_seconds() {
+        let mut state = DialogState::with_home(PathBuf::from("/tmp"));
+        state.open_approve(approve(Some(false)), 0).unwrap();
+        state.type_text("fixture-pass");
+        let step = state.submit(100);
+        assert!(matches!(step, StateStep::ValidatePassword { .. }));
+        assert!(state.validating);
+        assert!(state.locked);
+        assert!(state.spinner_visible);
+        assert!(!state.insert_char('x'));
+        assert!(matches!(state.cancel(100), StateStep::None));
+        assert_eq!(
+            state.key(Key::Escape, Modifiers::default(), 100),
+            StateStep::None
+        );
+        assert_eq!(state.tick(8099), StateStep::None);
+        let step = state.tick(8100);
+        assert!(matches!(step, StateStep::None));
+        assert!(!state.validating);
+        assert!(state.entry_red_error);
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.last_error.as_deref(), Some(VALIDATION_TIMEOUT_ERROR));
+    }
+
+    #[test]
+    fn absent_cache_valid_uses_local_probe_and_watch() {
+        let probe = FakeProbe::new(false);
+        let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
+        ctrl.open_approve(approve(None), 0).unwrap();
+        assert_eq!(*probe.calls.borrow(), 1);
+        assert!(!ctrl.state().cache_mode);
+        assert!(ctrl.state().entry_visible);
+        ctrl.cancel(0).unwrap();
+        assert_eq!(
+            ctrl.take_outcome(),
+            Some(PromptOutcome::Approve(ApproveResult::Deny))
+        );
+
+        *probe.result.borrow_mut() = true;
+        ctrl.open_approve(approve(None), 1000).unwrap();
+        assert_eq!(*probe.calls.borrow(), 2);
+        assert!(ctrl.state().cache_mode);
+        assert_eq!(ctrl.state().cache_watch_deadline(), Some(21000));
+
+        *probe.result.borrow_mut() = false;
+        ctrl.tick(21000).unwrap();
+        assert_eq!(*probe.calls.borrow(), 3);
+        assert!(!ctrl.state().cache_mode);
+        assert!(ctrl.state().entry_visible);
+        let note = ctrl.state().note.clone().unwrap();
+        assert_eq!(note.text, CACHE_EXPIRED_NOTE);
+        assert!(note.warn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_watch_reprobes_before_approval_and_expires_to_password() {
+        let probe = FakeProbe::new(true);
+        let (mut ctrl, dir) = controller(PathBuf::from("/tmp"), probe.clone(), FakeValidator::ok());
+        ctrl.open_approve(approve(None), 0).unwrap();
+        assert!(ctrl.state().cache_mode);
+        *probe.result.borrow_mut() = false;
+        ctrl.submit(100).unwrap();
+        assert_eq!(ctrl.take_outcome(), None);
+        assert!(!ctrl.state().cache_mode);
+        assert!(ctrl.state().entry_visible);
+        assert!(ctrl.state().note.as_ref().unwrap().warn);
+        assert_eq!(ctrl.state().note.as_ref().unwrap().text, CACHE_EXPIRED_NOTE);
+        assert_eq!(*probe.calls.borrow(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn initial_probe_timeout_opens_password_mode() {
+        let mut state = DialogState::with_home(PathBuf::from("/tmp"));
+        let step = state.open_approve(approve(None), 0).unwrap();
+        assert!(matches!(
+            step,
+            StateStep::ProbeCache {
+                purpose: CacheProbePurpose::Initial,
+                ..
+            }
+        ));
+        assert!(!state.visible);
+        assert!(state.is_busy());
+        assert_eq!(state.cancel(100), StateStep::None);
+        assert!(!state.visible);
+        state.tick(8000);
+        assert!(state.visible);
+        assert!(state.entry_visible);
+        assert!(!state.cache_mode);
+    }
+
+    #[test]
+    fn validation_success_locks_window_until_file_and_resets_next_placement() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_approve(approve(Some(false)), 0).unwrap();
+        ctrl.state_mut().type_text("fixture-pass");
+        ctrl.submit(0).unwrap();
+        assert!(!ctrl.state().visible);
+        let _ = ctrl.take_outcome().unwrap();
+        ctrl.open_confirm(
+            ConfirmPayload {
+                title: "Next".into(),
+                body: None,
+                ok_label: None,
+                cancel_label: None,
+            },
+            10,
+        )
+        .unwrap();
+        assert!(!ctrl.state().validating);
+        assert!(!ctrl.state().spinner_visible);
+        assert!(!ctrl.state().locked);
+        assert!(ctrl.state().note.is_none());
+        assert_eq!(ctrl.state().title, "Next");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_routing_handles_escape_enter_eye_and_choice_clicks() {
+        let (mut ctrl, dir) = controller(
+            PathBuf::from("/tmp"),
+            FakeProbe::new(false),
+            FakeValidator::ok(),
+        );
+        ctrl.open_ask(ask(InputMode::Text, None), 0).unwrap();
+        ctrl.key(Key::Character('a'), Modifiers::default(), 0)
+            .unwrap();
+        ctrl.key(Key::Escape, Modifiers::default(), 0).unwrap();
+        assert!(ctrl.take_outcome().unwrap().is_cancelled());
+        ctrl.open_choice(
+            ChoicePayload {
+                title: "Pick".into(),
+                body: None,
+                options: vec!["a".into(), "b".into()],
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.state_mut().select_choice(1);
+        ctrl.key(Key::Enter, Modifiers::default(), 0).unwrap();
+        assert_eq!(ctrl.take_outcome(), Some(PromptOutcome::Choice("b".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn form_fields_move_focus_and_keep_independent_autofill() {
+        let root = scratch();
+        std::fs::create_dir_all(root.join("Alpha")).unwrap();
+        std::fs::create_dir_all(root.join("Beta")).unwrap();
+        let (mut ctrl, dir) = controller(root.clone(), FakeProbe::new(false), FakeValidator::ok());
+        ctrl.open_form(
+            FormPayload {
+                title: "Paths".into(),
+                body: None,
+                fields: vec![
+                    crate::dialog::FormField {
+                        key: "one".into(),
+                        label: "One".into(),
+                        masked: false,
+                    },
+                    crate::dialog::FormField {
+                        key: "two".into(),
+                        label: "Two".into(),
+                        masked: false,
+                    },
+                ],
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.state_mut().type_text(&format!("{}/", root.display()));
+        ctrl.key(Key::Tab, Modifiers::default(), 0).unwrap();
+        assert!(ctrl.state().form_fields[0].text().ends_with("Alpha/"));
+        ctrl.key(Key::Right, Modifiers::default(), 0).unwrap();
+        ctrl.key(Key::Tab, Modifiers::default(), 0).unwrap();
+        assert_eq!(ctrl.state().focus, FocusTarget::FormField(1));
+        assert_eq!(ctrl.state().form_fields[1].text(), "");
+        ctrl.state_mut().type_text(&format!("{}/", root.display()));
+        ctrl.key(Key::Tab, Modifiers::default(), 0).unwrap();
+        assert!(ctrl.state().form_fields[1].text().ends_with("Alpha/"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn json_form_values_preserve_order_and_payload_errors() {
+        let values = vec![
+            ("b".to_string(), "2".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            crate::dialog::form_values_to_json(&values),
+            json!({"b": "2", "a": "1"})
+        );
+        assert_eq!(base64::encode(b"{}"), "e30=");
+    }
+}

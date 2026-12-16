@@ -1,13 +1,30 @@
-//! Promptd app: modal prompt payload models, closed config and commands.
+//! Promptd app: modal prompt payload models, dialog state, rendering,
+//! temporary password files, closed config and commands.
 
 pub mod app;
+pub mod backend;
+pub mod base64;
 pub mod commands;
 pub mod config;
 pub mod dialog;
+pub mod path;
+pub mod render;
+pub mod state;
+pub mod system;
+pub mod ui;
 
 pub use app::PromptdApp;
+pub use backend::{PromptBackend, UnavailableBackend};
 pub use config::{defaults, open, schema};
 pub use dialog::{
-    ApproveCommand, ApprovePayload, ChoicePayload, ConfirmPayload, FormField, FormPayload,
-    InputMode, InputPayload,
+    ApproveCommand, ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormField,
+    FormPayload, InputMode, InputPayload, PromptRequest,
+};
+pub use state::{
+    CacheProbePurpose, DialogController, DialogKind, DialogState, FocusTarget, PromptFailure,
+    PromptOutcome, StateStep,
+};
+pub use system::{
+    PamPasswordValidator, PasswordValidator, SudoCommandProbe, SudoProbe, ValidationResult,
+    write_password_file,
 };
