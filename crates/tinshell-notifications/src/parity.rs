@@ -92,6 +92,30 @@ fn draw_text(
     canvas.draw_layout(x, y, &layout);
 }
 
+fn draw_text_group_clipped(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+) {
+    let style = text_style(size, colour, weight);
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let matrix = canvas.context().matrix();
+    let ink_device = matrix.yy() * (y + metrics.ink_y) + matrix.y0();
+    if ink_device.fract() > 0.6 {
+        let clip_device = ink_device.ceil() + 0.5;
+        let clip_y = (clip_device - matrix.y0()) / matrix.yy();
+        canvas.draw_layout_clipped(rect.x, y, -1000.0, clip_y, 4000.0, 4000.0, &layout);
+        return;
+    }
+    canvas.draw_layout(rect.x, y, &layout);
+}
+
 fn draw_wrapped(
     canvas: &Canvas,
     rect: Rect,
@@ -121,37 +145,28 @@ fn rounded_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
 fn rounded_backdrop_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     let cr = canvas.context();
     let matrix = cr.matrix();
-    let scale_x = (matrix.xx() * matrix.xx() + matrix.yx() * matrix.yx()).sqrt();
     let dx0 = matrix.xx() * rect.x + matrix.x0();
     let dx1 = matrix.xx() * (rect.x + rect.width) + matrix.x0();
     let dy0 = matrix.yy() * rect.y + matrix.y0();
     let dy1 = matrix.yy() * (rect.y + rect.height) + matrix.y0();
-    let left_dev = dx0.round() + 10.0;
-    let right_dev = dx1.round() - 10.0;
-    let top_dev = dy0.round() + 11.0;
-    let bottom_dev = dy1.round() - 9.0;
-    let inner_left = (left_dev - matrix.x0()) / matrix.xx();
-    let inner_right = (right_dev - matrix.x0()) / matrix.xx();
-    let inner_top = (top_dev - matrix.y0()) / matrix.yy();
-    let inner_bottom = (bottom_dev - matrix.y0()) / matrix.yy();
-    let inner_radius = (radius - 10.0 / scale_x).max(0.0);
     let inner = Rect::new(
-        inner_left,
-        inner_top,
-        (inner_right - inner_left).max(0.0),
-        (inner_bottom - inner_top).max(0.0),
+        (dx0.round() + 10.0 - matrix.x0()) / matrix.xx(),
+        (dy0.round() + 11.0 - matrix.y0()) / matrix.yy(),
+        ((dx1.round() - 10.0) - (dx0.round() + 10.0)) / matrix.xx(),
+        ((dy1.round() - 9.0) - (dy0.round() + 11.0)) / matrix.yy(),
     );
     let _ = cr.save();
     cr.set_fill_rule(cairo::FillRule::EvenOdd);
     cr.new_path();
     canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
-    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(inner_radius));
+    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(0.0));
+    cr.clip();
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a * 0.995);
-    let _ = cr.fill();
+    let _ = cr.paint();
     let _ = cr.restore();
     let _ = cr.save();
     cr.new_path();
-    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(inner_radius));
+    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(0.0));
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.fill();
     let _ = cr.restore();
@@ -475,19 +490,14 @@ fn centre_card(
         Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5)
     };
     let card = Rect::new(16.0, y, 468.0, height);
+    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.5);
+    rounded_backdrop_masked(canvas, card, 14.0, backdrop);
     if critical {
         crate::shadow::draw_critical_shadow(canvas, card, 14.0, paint(style, style.accent));
     } else {
         crate::shadow::draw_card_shadow(canvas, card, 14.0);
     }
-    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.5);
-    if critical {
-        rounded_backdrop_masked(canvas, card, 14.0, backdrop);
-        rounded_masked(canvas, card, 14.0, fill);
-    } else {
-        rounded_masked(canvas, card, 14.0, fill);
-        rounded_backdrop_masked(canvas, card, 14.0, backdrop);
-    }
+    rounded_masked(canvas, card, 14.0, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
@@ -542,14 +552,13 @@ fn centre_card(
         0.5,
     );
     canvas.paint_group(0.92, |group| {
-        draw_text(
+        draw_text_group_clipped(
             group,
             Rect::new(40.0, y + 47.0, 420.0, 16.0),
             body,
             12.0,
             body_ink,
             TextStyleWeight::Normal,
-            0.0,
         );
     });
     if action {
@@ -599,14 +608,9 @@ pub fn render_scenario(
                     CornerRadii::uniform(14.0),
                     panel,
                 );
-                let matrix = cr.matrix();
-                let x0 = cr.user_to_device(8.0, 0.0).0.ceil();
-                let x1 = cr.user_to_device(scene_w - 8.0, 0.0).0.floor();
                 let _ = cr.save();
-                cr.identity_matrix();
-                cr.rectangle(x0, 0.0, x1 - x0, height * 2.0);
+                cr.rectangle(8.0, 0.0, scene_w - 16.0, scene_h);
                 cr.clip();
-                cr.set_matrix(matrix);
                 let ink = paint(style, style.ink);
                 let muted = paint(style, style.muted);
                 draw_text(
