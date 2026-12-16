@@ -116,6 +116,47 @@ fn rounded_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
 }
 
+// Gtk paints the backdrop-filter copy layer with a ten-device-pixel rim whose
+// partial edge rows composite one step lower than the interior.
+fn rounded_backdrop_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    let cr = canvas.context();
+    let matrix = cr.matrix();
+    let scale_x = (matrix.xx() * matrix.xx() + matrix.yx() * matrix.yx()).sqrt();
+    let dx0 = matrix.xx() * rect.x + matrix.x0();
+    let dx1 = matrix.xx() * (rect.x + rect.width) + matrix.x0();
+    let dy0 = matrix.yy() * rect.y + matrix.y0();
+    let dy1 = matrix.yy() * (rect.y + rect.height) + matrix.y0();
+    let left_dev = dx0.round() + 10.0;
+    let right_dev = dx1.round() - 10.0;
+    let top_dev = dy0.round() + 11.0;
+    let bottom_dev = dy1.round() - 9.0;
+    let inner_left = (left_dev - matrix.x0()) / matrix.xx();
+    let inner_right = (right_dev - matrix.x0()) / matrix.xx();
+    let inner_top = (top_dev - matrix.y0()) / matrix.yy();
+    let inner_bottom = (bottom_dev - matrix.y0()) / matrix.yy();
+    let inner_radius = (radius - 10.0 / scale_x).max(0.0);
+    let inner = Rect::new(
+        inner_left,
+        inner_top,
+        (inner_right - inner_left).max(0.0),
+        (inner_bottom - inner_top).max(0.0),
+    );
+    let _ = cr.save();
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.new_path();
+    canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
+    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(inner_radius));
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a * 0.995);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    let _ = cr.save();
+    cr.new_path();
+    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(inner_radius));
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
 fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
     let cr = canvas.context();
     let _ = cr.save();
@@ -252,7 +293,7 @@ fn draw_card_layer(
         cr.new_path();
         cr.rectangle(
             card.body_rect.x,
-            card.body_rect.y.max(50.0),
+            card.body_rect.y + 3.0,
             card.body_rect.width,
             card.body_rect.height,
         );
@@ -439,13 +480,13 @@ fn centre_card(
     } else {
         crate::shadow::draw_card_shadow(canvas, card, 14.0);
     }
+    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.5);
     if critical {
-        let base = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
-        rounded_masked(canvas, card, 14.0, base);
+        rounded_backdrop_masked(canvas, card, 14.0, backdrop);
         rounded_masked(canvas, card, 14.0, fill);
     } else {
         rounded_masked(canvas, card, 14.0, fill);
-        rounded_masked(canvas, card, 14.0, fill);
+        rounded_backdrop_masked(canvas, card, 14.0, backdrop);
     }
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
