@@ -1,0 +1,13 @@
+# __TREE__ and __HOME__ are install-time template tokens.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TINSHELL Notes
+GenericName=Notes
+Comment=TINSHELL floating desktop notes
+Exec=__TREE__/scripts/ensure-notes-open.sh %f
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;
+StartupNotify=false

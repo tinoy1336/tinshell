@@ -1,0 +1,12 @@
+# __TREE__ and __HOME__ are install-time template tokens.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TINSHELL Annotate
+GenericName=Screenshot Annotation
+Comment=Annotate a screenshot or any image
+Exec=__TREE__/scripts/ensure-annotate-open.sh %f
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+StartupNotify=false

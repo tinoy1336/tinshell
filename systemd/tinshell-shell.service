@@ -1,0 +1,18 @@
+# tinshell-shell.service - production shell instance in one process.
+# __TREE__ and __HOME__ are install-time template tokens.
+
+[Unit]
+Description=tinshell v2 shell (tinshell-shell.service)
+PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+OnFailure=tinshell-islands-fallback.service
+
+[Service]
+Type=simple
+ExecStart=__TREE__/scripts/tinshell-boot boot
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

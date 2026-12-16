@@ -1,0 +1,9 @@
+# tinshell-islands-fallback.service - start the per-app fleet after shell failure.
+
+[Unit]
+Description=tinshell v2 island fallback fleet
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=__TREE__/scripts/tinshell-boot fleet

@@ -1,0 +1,22 @@
+[Unit]
+Description=tinshell boot screen and passphrase request
+DefaultDependencies=no
+After=systemd-udevd.service systemd-journald.socket systemd-vconsole-setup.service
+Before=systemd-cryptsetup@cryptroot.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c '/usr/libexec/tinshell-splash/tinshell-splash; exec /usr/bin/systemd-tty-ask-password-agent --watch --console'
+Restart=no
+RestartSec=1
+SuccessExitStatus=0 1
+StandardInput=null
+StandardOutput=null
+StandardError=null
+SendSIGHUP=no
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=sysinit.target

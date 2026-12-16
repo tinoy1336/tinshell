@@ -1,0 +1,17 @@
+# tinshell-polkit.service - development unit for the polkit agent.
+
+[Unit]
+Description=tinshell v2 polkit agent (tinshell-polkit.service)
+After=graphical-session.target tinshell-promptd.service
+Wants=tinshell-promptd.service
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=__TREE__/scripts/tinshell-host start --set polkit --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

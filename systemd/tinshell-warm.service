@@ -1,0 +1,13 @@
+# tinshell-warm.service - pre-build the release binaries at boot.
+# Enable user linger so the user manager starts this unit before login.
+
+[Unit]
+Description=Pre-build tinshell v2 artifacts at boot
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=__TREE__/scripts/build-all.sh --quiet
+
+[Install]
+WantedBy=default.target

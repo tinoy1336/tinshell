@@ -1,0 +1,15 @@
+# tinshell-portal.service - development unit for the FileChooser backend.
+# --if-absent exits 0 when a live instance already hosts portal.
+
+[Unit]
+Description=tinshell v2 portal FileChooser backend (tinshell-portal.service)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=__TREE__/scripts/tinshell-host start --set portal --foreground --if-absent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

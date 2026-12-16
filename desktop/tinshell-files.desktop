@@ -1,0 +1,13 @@
+# __TREE__ and __HOME__ are install-time template tokens.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TINSHELL Files
+GenericName=File Manager
+Comment=TINSHELL file manager
+Exec=__TREE__/scripts/ensure-files-open.sh %f
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+StartupNotify=false

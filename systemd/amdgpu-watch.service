@@ -1,0 +1,14 @@
+# amdgpu-watch.service - watch amdgpu resets and copy devcoredumps.
+
+[Unit]
+Description=amdgpu reset watchdog
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=__TREE__/scripts/amdgpu-watch.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

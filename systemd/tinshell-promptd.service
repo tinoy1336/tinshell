@@ -1,0 +1,16 @@
+# tinshell-promptd.service - development unit, not enabled in production.
+
+[Unit]
+Description=tinshell v2 promptd (tinshell-promptd.service)
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=__TREE__/scripts/tinshell-host start --set promptd --foreground
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
