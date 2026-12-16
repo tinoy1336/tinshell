@@ -11,9 +11,9 @@ pub mod render;
 pub mod request;
 pub mod window;
 
-pub use app::PortalApp;
+pub use app::{LAZY_START, PortalApp, attach_service};
 pub use chooser::{ChooserMode, ChooserOptions, Filter, FilterRule, FilterRuleKind};
 pub use config::{PortalAppearance, PortalSettings, PortalWindowConfig, defaults, open, schema};
-pub use dbus::{DbusConnection, PortalDbus};
+pub use dbus::{DbusConnection, DbusError, DbusValue, PortalDbus};
 pub use request::{PortalBackend, QueuedReply};
 pub use window::{ChooserWindow, Modal};

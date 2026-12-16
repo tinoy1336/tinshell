@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::dbus::DbusValue;
+use crate::dbus::{DbusValue, DbusValueExt};
 
 /// Backend method a chooser dialog serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,15 +251,15 @@ impl ChooserOptions {
             accept_label: string_option(options, "accept_label"),
             modal: options
                 .get("modal")
-                .and_then(DbusValue::as_bool)
+                .and_then(DbusValueExt::as_bool)
                 .unwrap_or(false),
             multiple: options
                 .get("multiple")
-                .and_then(DbusValue::as_bool)
+                .and_then(DbusValueExt::as_bool)
                 .unwrap_or(false),
             directory: options
                 .get("directory")
-                .and_then(DbusValue::as_bool)
+                .and_then(DbusValueExt::as_bool)
                 .unwrap_or(false),
             filters,
             active_filter,
@@ -281,7 +281,7 @@ impl ChooserOptions {
 fn string_option(options: &BTreeMap<String, DbusValue>, key: &str) -> Option<String> {
     options
         .get(key)
-        .and_then(DbusValue::as_str)
+        .and_then(DbusValueExt::as_str)
         .map(str::to_string)
 }
 
@@ -356,7 +356,7 @@ mod tests {
     }
 
     fn str_value(text: &str) -> DbusValue {
-        DbusValue::Str(text.to_string())
+        DbusValue::String(text.to_string())
     }
 
     fn bytes_value(bytes: &[u8]) -> DbusValue {
@@ -430,8 +430,8 @@ mod tests {
         let filter = DbusValue::Struct(vec![
             str_value("Images"),
             DbusValue::Array(vec![
-                DbusValue::Struct(vec![DbusValue::U32(0), str_value("*.png")]),
-                DbusValue::Struct(vec![DbusValue::U32(1), str_value("image/*")]),
+                DbusValue::Struct(vec![DbusValue::UInt32(0), str_value("*.png")]),
+                DbusValue::Struct(vec![DbusValue::UInt32(1), str_value("image/*")]),
             ]),
         ]);
         raw.insert(

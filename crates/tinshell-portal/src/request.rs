@@ -418,7 +418,7 @@ mod tests {
         let mut opts = options(&home);
         opts.insert(
             "title".to_string(),
-            DbusValue::Str("from options".to_string()),
+            DbusValue::String("from options".to_string()),
         );
         opts.insert("directory".to_string(), DbusValue::Bool(true));
         backend
