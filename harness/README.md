@@ -163,7 +163,7 @@ FAIL dimension_mismatch expected=228x280 actual=227x279
 SMOKE PASS
 ```
 
-## Production GSK renderer comparison
+## GL renderer comparison
 
 ```bash
 harness/capture/compare-gsk.sh \
@@ -203,12 +203,14 @@ rounding change on the translucent card background (`128` in Cairo, `127` in
 GL). The rest are colour rounding and antialiasing differences on text, button
 edges and glyphs.
 
-Consequence for the rewrite: production uses `GSK_RENDERER=gl`, so the
-production reference renderer is the GL path, not `Gsk.CairoRenderer`. A
-Cairo/Pango Rust renderer cannot be assumed to match the GTK GL output until
-this difference is resolved or the reference renderer decision is revisited.
-Measured offscreen renders are at 1x texture size while the mapped onscreen
-capture is at 2x physical pixels (`640x330` for a `320x165` logical window).
+The canonical pixel comparison reference is the GTK Cairo renderer capture
+baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`).
+Tinshell v2 Cairo/Pango output must match the Cairo baseline with zero
+differing pixels and no tolerances. The measured GL difference above is
+documented evidence of an internal GTK rendering difference, not an acceptance
+baseline. Measured offscreen renders are at 1x texture size while the mapped
+onscreen capture is at 2x physical pixels (`640x330` for a `320x165` logical
+window).
 
 ## Known limits
 
@@ -216,8 +218,9 @@ capture is at 2x physical pixels (`640x330` for a `320x165` logical window).
   The other 514 manifest entries are scaffold entries.
 - The Cairo tier composes the old paint primitives with fixed geometry and
   values; it does not mount the full applet widgets.
-- The broadway card capture uses `Gsk.CairoRenderer`, not the production GL
-  renderer. The GL comparison is recorded separately by `compare-gsk.sh`.
+- The broadway card capture uses `Gsk.CairoRenderer`, which is the canonical
+  pixel comparison baseline. The GL comparison is recorded separately by
+  `compare-gsk.sh` as evidence only.
 - The nested compositor output size is constrained by the parent compositor's
   window placement. The card geometry is pinned by a Hyprland window rule, so
   captures do not depend on the output size.

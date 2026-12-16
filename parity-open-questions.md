@@ -112,10 +112,19 @@ its renderers use non-Cairo rasterization. The `wgpu` 27.0.1 offscreen pass ran
 on the AMD Radeon 890M iGPU and completed a cached texture upload.
 
 Reference capture ruling: headless or nested compositor capture is approved.
-`gtk4-broadwayd` offscreen widget snapshots are validated. The production
-`GSK_RENDERER=gl` path still needs a baseline comparison. Probes stay off the
-active workspace, use isolated environment directories and distinct names, and
-clean up by exact process id.
+`gtk4-broadwayd` offscreen widget snapshots are validated. The canonical pixel
+comparison reference is the GTK Cairo renderer capture baseline, not the
+production GTK OpenGL renderer (`GSK_RENDERER=gl`). Tinshell v2 Cairo/Pango
+output must match the Cairo baseline with zero differing pixels and no
+tolerances. Probes stay off the active workspace, use isolated environment
+directories and distinct names, and clean up by exact process id.
+
+Reference capture evidence: `harness/capture/compare-gsk.sh` compared
+`Gsk.CairoRenderer` with `Gsk.GLRenderer` on the files card header at 320x165.
+The GL render differed on 16,411 of 52,800 pixels, from antialiasing and
+alpha rounding (`128` in Cairo, `127` in GL) on the translucent background,
+text, button edges and glyphs. This is an internal GTK rendering difference.
+The GL comparison is informational only and is not an acceptance baseline.
 
 ### Q10: CLI and IPC compatibility at switchover
 
