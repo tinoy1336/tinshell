@@ -321,7 +321,10 @@ impl ChooserWindow {
             }
             Err(message) => {
                 self.entries.clear();
-                self.error = Some(message);
+                self.error = Some(format!(
+                    "Error opening directory '{}': {message}",
+                    self.path
+                ));
             }
         }
         self.loading = false;

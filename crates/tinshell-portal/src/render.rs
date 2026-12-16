@@ -650,34 +650,35 @@ fn draw_listing(
     body_size: f64,
 ) {
     let columns = layout.columns;
-    let header_style = style_text(
-        style,
-        HEADER_FONT_SIZE,
-        palette.muted,
-        TextStyleWeight::Bold,
-    );
-    draw_text(
-        canvas,
-        columns.name_header,
-        "name",
-        &header_style,
-        TextAlign::Left,
-    );
-    draw_text(
-        canvas,
-        columns.size_header,
-        "size",
-        &header_style,
-        TextAlign::Left,
-    );
-    draw_text(
-        canvas,
-        columns.modified_header,
-        "modified",
-        &header_style,
-        TextAlign::Left,
-    );
-    if !window.visible_entries().is_empty() {
+    let rows = window.visible_entries();
+    if !rows.is_empty() {
+        let header_style = style_text(
+            style,
+            HEADER_FONT_SIZE,
+            palette.muted,
+            TextStyleWeight::Bold,
+        );
+        draw_text(
+            canvas,
+            columns.name_header,
+            "name",
+            &header_style,
+            TextAlign::Left,
+        );
+        draw_text(
+            canvas,
+            columns.size_header,
+            "size",
+            &header_style,
+            TextAlign::Left,
+        );
+        draw_text(
+            canvas,
+            columns.modified_header,
+            "modified",
+            &header_style,
+            TextAlign::Left,
+        );
         fill_triangle(
             canvas,
             Point::new(216.0, 64.0),
@@ -687,7 +688,6 @@ fn draw_listing(
         );
     }
 
-    let rows = window.visible_entries();
     let scroll = window.scroll_offset;
     let clip_top = layout.body.y;
     let clip_bottom = layout.body.bottom();
@@ -713,6 +713,19 @@ fn draw_listing(
             canvas.fill_rect(cells, palette.selection);
             canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), palette.selection);
             canvas.fill_rect(Rect::new(row.x, row.y, 3.0, row.height), palette.accent);
+            canvas.fill_rect(
+                Rect::new(layout.columns.size_column.x + 3.0, row.y, 3.0, row.height),
+                palette.accent,
+            );
+            canvas.fill_rect(
+                Rect::new(
+                    layout.columns.modified_column.x + 3.0,
+                    row.y,
+                    3.0,
+                    row.height,
+                ),
+                palette.accent,
+            );
         } else if hover.row == Some(index) {
             canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
         }
@@ -755,7 +768,7 @@ fn draw_listing(
         );
         let (size_text, date_text) = listing_meta(entry);
         let meta_style = style_text(style, meta_size, palette.text, TextStyleWeight::Normal);
-        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 73.0, 30.0);
+        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 72.0, 30.0);
         draw_text(canvas, size_rect, &size_text, &meta_style, TextAlign::Right);
         let modified_rect = Rect::new(row.x + 337.0 + 7.0, row.y + 8.0, 123.0, 30.0);
         draw_text(
@@ -779,8 +792,8 @@ fn draw_listing(
             layout.listing.width,
             layout.status.y - 48.0,
         );
-        let x = area.x + (area.width - w) / 2.0;
-        let y = area.y + (area.height - h) / 2.0;
+        let x = area.x + (area.width - w) / 2.0 - if window.error.is_some() { 0.0 } else { 0.5 };
+        let y = area.y + (area.height - h) / 2.0 - 0.55;
         canvas.draw_layout(x, y, &layout_obj);
     }
 }
@@ -856,7 +869,6 @@ fn draw_action_bar(
         let text = window.name_input.text();
         if !text.is_empty() {
             let selection = Rect::new(inner.x, rect.y + 8.0, inner.width, 21.0);
-            canvas.fill_rect(selection, palette.selection);
             let ink = style_text(style, 16.0, palette.ink, TextStyleWeight::Normal);
             let layout_obj = canvas.pango_layout_logical(text, &ink);
             let metrics = canvas.layout_metrics(&layout_obj);
@@ -869,9 +881,10 @@ fn draw_action_bar(
             let _ = cr.save();
             cr.rectangle(inner.x, inner.y, inner.width, inner.height);
             cr.clip();
-            let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
+            let y = inner.y + (inner.height - metrics.logical_height) / 2.0 - 1.0;
             canvas.draw_layout(target, y, &layout_obj);
             let _ = cr.restore();
+            canvas.fill_rect(selection, palette.selection);
         } else {
             let hint = style_text(style, 16.0, palette.dim, TextStyleWeight::Normal);
             draw_text(canvas, inner, "file name", &hint, TextAlign::Left);
@@ -899,7 +912,8 @@ fn draw_action_bar(
     };
     canvas.fill_rounded_rect_masked(cancel_rect, CornerRadii::uniform(8.0), cancel_fill);
     let cancel_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-    let cancel_label = Rect::new(cancel_rect.x + 10.0, action_y + 3.0, 84.0, 31.0);
+    let button_label_y = action_y + (button_h - 31.0) / 2.0;
+    let cancel_label = Rect::new(cancel_rect.x + 10.0, button_label_y, 84.0, 31.0);
     draw_text(
         canvas,
         cancel_label,
@@ -922,7 +936,7 @@ fn draw_action_bar(
     let label = window.accept_text();
     let accept_label = Rect::new(
         accept_rect.x + 10.0,
-        action_y + 3.0,
+        button_label_y,
         accept_rect.width - 20.0,
         31.0,
     );
