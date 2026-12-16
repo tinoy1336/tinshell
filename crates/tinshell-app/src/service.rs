@@ -7,6 +7,7 @@ use tinshell_ipc::{Call, ErrorKind, PROTOCOL_VERSION, Reply, Request, Response};
 
 use crate::commands::CommandRegistry;
 use crate::event::{IpcRequest, RuntimeEvent};
+use crate::hooks::ServiceHooks;
 use crate::runtime::{Runtime, RuntimeError};
 
 /// Service loop errors.
@@ -23,6 +24,7 @@ pub struct Service<S> {
     pub state: S,
     pub registry: CommandRegistry<S>,
     pub runtime: Runtime,
+    hooks: ServiceHooks<S>,
     running: bool,
 }
 
@@ -32,6 +34,7 @@ impl<S> Service<S> {
             state,
             registry,
             runtime: Runtime::new()?,
+            hooks: ServiceHooks::default(),
             running: true,
         })
     }
@@ -41,8 +44,23 @@ impl<S> Service<S> {
             state,
             registry,
             runtime,
+            hooks: ServiceHooks::default(),
             running: true,
         }
+    }
+
+    /// Attach daemon, capture and timer callbacks to the loop.
+    pub fn set_hooks(&mut self, hooks: ServiceHooks<S>) {
+        self.hooks = hooks;
+    }
+
+    pub fn with_hooks(mut self, hooks: ServiceHooks<S>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn hooks_mut(&mut self) -> &mut ServiceHooks<S> {
+        &mut self.hooks
     }
 
     pub fn is_running(&self) -> bool {
@@ -78,21 +96,56 @@ impl<S> Service<S> {
         (Response::new(request.id, reply), quit)
     }
 
-    /// Serve one IPC event, sending its reply through the responder.
+    /// Serve one IPC event, sending its reply through the responder. A
+    /// deferred handler owns its responder and replies later.
     pub fn serve_ipc(&mut self, request: IpcRequest) -> bool {
         let IpcRequest { request, responder } = request;
-        let (response, quit) = self.handle_request(&request);
-        let _ = responder.respond(response);
+        if request.version != PROTOCOL_VERSION {
+            let _ = responder.respond(Response::new(
+                request.id,
+                Reply::error(
+                    ErrorKind::Usage,
+                    format!(
+                        "unsupported protocol version {} (expected {PROTOCOL_VERSION})",
+                        request.version
+                    ),
+                ),
+            ));
+            return false;
+        }
+        let quit = matches!(request.call, Call::Quit);
+        match &request.call {
+            Call::Invoke { argv } => {
+                let _ = self.registry.dispatch(&mut self.state, argv, responder);
+            }
+            Call::ListNamespaces => {
+                let _ = responder.respond_reply(Reply::json(
+                    json!({"namespaces": self.registry.namespaces()}),
+                ));
+            }
+            Call::LazyStatus => {
+                let _ = responder.respond_reply(Reply::json(json!({"loaded": []})));
+            }
+            Call::Ping => {
+                let _ = responder.respond_reply(Reply::text("pong"));
+            }
+            Call::Quit => {
+                let _ = responder.respond_reply(Reply::text("ok"));
+            }
+        }
         if quit {
             self.stop();
         }
         quit
     }
 
-    /// Poll the event loop once, dispatching IPC requests inline and
-    /// returning every other event for the app.
+    /// Poll the event loop once, running app hooks, dispatching IPC requests
+    /// and returning every other event for the app.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, ServiceError> {
-        let events = self.runtime.poll(timeout)?;
+        self.hooks.poll_services(&mut self.state);
+        let now_ms = self.runtime.now_ms();
+        let wait = self.hooks.cap_timeout(&self.state, timeout, now_ms);
+        let events = self.runtime.poll(wait)?;
         let mut out = Vec::new();
         for event in events {
             match event {
@@ -102,6 +155,9 @@ impl<S> Service<S> {
                 other => out.push(other),
             }
         }
+        self.hooks.poll_services(&mut self.state);
+        let now_ms = self.runtime.now_ms();
+        self.hooks.tick(&mut self.state, now_ms);
         if !self.running {
             self.runtime.stop();
         }
@@ -224,5 +280,57 @@ mod tests {
         );
         drop(service);
         let _ = std::fs::remove_file(path);
+    }
+
+    struct PendingState {
+        responder: Option<crate::event::CommandResponder>,
+    }
+
+    fn hold(
+        state: &mut PendingState,
+        _args: &[String],
+        responder: crate::event::CommandResponder,
+    ) -> crate::commands::CommandResult {
+        state.responder = Some(responder);
+        crate::commands::CommandResult::Deferred
+    }
+
+    #[test]
+    fn deferred_command_owns_responder_until_late_reply() {
+        let mut registry = CommandRegistry::new("demo");
+        registry.register_deferred(&["hold"], hold);
+        let mut service = Service::new(PendingState { responder: None }, registry).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let responder = crate::event::CommandResponder::new(sender, 42);
+        let request = Request::new(
+            42,
+            Call::Invoke {
+                argv: vec!["demo".into(), "hold".into()],
+            },
+        );
+        assert!(!service.serve_ipc(IpcRequest { request, responder }));
+        assert!(receiver.try_recv().is_err());
+        let responder = service.state.responder.take().unwrap();
+        assert!(responder.respond_reply(Reply::text("later")));
+        let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(response.id, 42);
+        assert_eq!(response.reply, Reply::text("later"));
+    }
+
+    #[test]
+    fn hooks_poll_tick_and_cap_the_loop_wait() {
+        let mut service = service();
+        let deadline = service.runtime.now_ms() + 40;
+        let hooks = crate::hooks::ServiceHooks::new()
+            .with_poll(|state: &mut State| state.value += 1)
+            .with_deadline(move |_| Some(deadline))
+            .with_tick(|state: &mut State, now_ms| state.value += (now_ms > 0) as i32);
+        service.set_hooks(hooks);
+        let started = std::time::Instant::now();
+        let events = service.poll(None).unwrap();
+        assert!(events.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(service.state.value >= 3);
     }
 }

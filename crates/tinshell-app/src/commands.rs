@@ -5,15 +5,33 @@ use std::collections::BTreeSet;
 use tinshell_ipc::protocol::validate_invoke;
 use tinshell_ipc::{ErrorKind, Reply};
 
+use crate::event::CommandResponder;
+
 /// Handler for one command path. The slice holds the tokens after the matched
 /// path, so a route registered at `config get` receives the remaining
 /// arguments of `config get <path>`.
 pub type CommandFn<S> = fn(&mut S, &[String]) -> Reply;
 
+/// Handler that receives the IPC responder and may reply immediately or keep
+/// the responder for a later reply.
+pub type DeferredCommandFn<S> = fn(&mut S, &[String], CommandResponder) -> CommandResult;
+
+/// Result of a deferred-capable command handler.
+#[derive(Debug)]
+pub enum CommandResult {
+    Reply(Reply),
+    Deferred,
+}
+
+enum Handler<S> {
+    Immediate(CommandFn<S>),
+    Deferred(DeferredCommandFn<S>),
+}
+
 struct Route<S> {
     namespace: String,
     path: Vec<String>,
-    handler: CommandFn<S>,
+    handler: Handler<S>,
 }
 
 /// Command tree for one or more namespaces in an app process.
@@ -62,6 +80,27 @@ impl<S> CommandRegistry<S> {
 
     /// Register a handler under an explicit namespace.
     pub fn register_in(&mut self, namespace: &str, path: &[&str], handler: CommandFn<S>) {
+        self.insert_route(namespace, path, Handler::Immediate(handler));
+    }
+
+    /// Register a handler under the primary namespace that can answer through
+    /// the IPC responder after it returns.
+    pub fn register_deferred(&mut self, path: &[&str], handler: DeferredCommandFn<S>) {
+        let namespace = self.primary.clone();
+        self.register_deferred_in(&namespace, path, handler);
+    }
+
+    /// Register a deferred-capable handler under an explicit namespace.
+    pub fn register_deferred_in(
+        &mut self,
+        namespace: &str,
+        path: &[&str],
+        handler: DeferredCommandFn<S>,
+    ) {
+        self.insert_route(namespace, path, Handler::Deferred(handler));
+    }
+
+    fn insert_route(&mut self, namespace: &str, path: &[&str], handler: Handler<S>) {
         self.namespaces.insert(namespace.to_string());
         let path: Vec<String> = path.iter().map(|part| (*part).to_string()).collect();
         if let Some(route) = self
@@ -110,18 +149,17 @@ impl<S> CommandRegistry<S> {
             .any(|route| route.namespace == namespace && route.path == path)
     }
 
-    /// Dispatch an argv whose first token is the namespace.
-    pub fn invoke(&self, state: &mut S, argv: &[String]) -> Reply {
+    fn resolve<'a>(&'a self, argv: &'a [String]) -> Result<(&'a Route<S>, &'a [String]), Reply> {
         if let Err((kind, message)) = validate_invoke(argv) {
-            return Reply::error(kind, message);
+            return Err(Reply::error(kind, message));
         }
         let namespace = argv[0].as_str();
         let tokens = &argv[1..];
         if !self.namespaces.contains(namespace) {
-            return Reply::error(
+            return Err(Reply::error(
                 ErrorKind::UnknownCommand,
                 format!("unknown namespace '{namespace}'"),
-            );
+            ));
         }
         let mut best: Option<&Route<S>> = None;
         for route in &self.routes {
@@ -139,7 +177,7 @@ impl<S> CommandRegistry<S> {
             }
         }
         match best {
-            Some(route) => (route.handler)(state, &tokens[route.path.len()..]),
+            Some(route) => Ok((route, &tokens[route.path.len()..])),
             None => {
                 let available: BTreeSet<&str> = self
                     .routes
@@ -147,7 +185,7 @@ impl<S> CommandRegistry<S> {
                     .filter(|route| route.namespace == namespace)
                     .filter_map(|route| route.path.first().map(String::as_str))
                     .collect();
-                Reply::error(
+                Err(Reply::error(
                     ErrorKind::UnknownCommand,
                     format!(
                         "unknown command '{}' under '{}'. Available: {}",
@@ -155,7 +193,46 @@ impl<S> CommandRegistry<S> {
                         namespace,
                         available.into_iter().collect::<Vec<_>>().join(", ")
                     ),
-                )
+                ))
+            }
+        }
+    }
+
+    /// Dispatch an argv whose first token is the namespace.
+    pub fn invoke(&self, state: &mut S, argv: &[String]) -> Reply {
+        match self.resolve(argv) {
+            Ok((route, args)) => match route.handler {
+                Handler::Immediate(handler) => handler(state, args),
+                Handler::Deferred(_) => {
+                    Reply::error(ErrorKind::Unavailable, "command requires an IPC responder")
+                }
+            },
+            Err(reply) => reply,
+        }
+    }
+
+    /// Dispatch an argv for one IPC request. Immediate replies go through
+    /// `responder`; a deferred handler keeps its clone and replies later.
+    /// Returns true when the reply was deferred.
+    pub fn dispatch(&self, state: &mut S, argv: &[String], responder: CommandResponder) -> bool {
+        match self.resolve(argv) {
+            Ok((route, args)) => match route.handler {
+                Handler::Immediate(handler) => {
+                    let reply = handler(state, args);
+                    let _ = responder.respond_reply(reply);
+                    false
+                }
+                Handler::Deferred(handler) => match handler(state, args, responder.clone()) {
+                    CommandResult::Reply(reply) => {
+                        let _ = responder.respond_reply(reply);
+                        false
+                    }
+                    CommandResult::Deferred => true,
+                },
+            },
+            Err(reply) => {
+                let _ = responder.respond_reply(reply);
+                false
             }
         }
     }

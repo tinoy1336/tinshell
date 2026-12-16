@@ -11,7 +11,38 @@ use crate::timers::TimerId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub u32);
 
-/// Pointer input kind delivered with window coordinates.
+/// Output identifier assigned by the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OutputId(pub u32);
+
+/// Device that produced a window input event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSource {
+    Pointer,
+    Touch,
+}
+
+/// Touch contact lifecycle phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Motion,
+    Up,
+    Cancel,
+}
+
+/// Modifier state delivered with a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
+/// Pointer input kind delivered with surface-local coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerKind {
     Motion,
@@ -20,6 +51,63 @@ pub enum PointerKind {
     Press(u32),
     Release(u32),
     Axis { dx: f64, dy: f64 },
+}
+
+/// Output rotation and reflection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputTransform {
+    #[default]
+    Normal,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+    Unknown(i32),
+}
+
+/// Current state reported for one compositor output.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputInfo {
+    pub id: OutputId,
+    pub x: i32,
+    pub y: i32,
+    pub physical_width: i32,
+    pub physical_height: i32,
+    pub mode_width: u32,
+    pub mode_height: u32,
+    pub refresh_mhz: i32,
+    pub scale: i32,
+    pub transform: OutputTransform,
+    pub make: Option<String>,
+    pub model: Option<String>,
+}
+
+impl Default for OutputInfo {
+    fn default() -> Self {
+        Self {
+            id: OutputId(0),
+            x: 0,
+            y: 0,
+            physical_width: 0,
+            physical_height: 0,
+            mode_width: 0,
+            mode_height: 0,
+            refresh_mhz: 0,
+            scale: 1,
+            transform: OutputTransform::Normal,
+            make: None,
+            model: None,
+        }
+    }
+}
+
+/// Output geometry, mode or scale update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputEvent {
+    pub output: OutputInfo,
 }
 
 /// One service event from a D-Bus subscription, socket, or watcher.
@@ -49,33 +137,60 @@ pub enum WindowEvent {
         height: u32,
     },
     Close(WindowId),
+    Focus {
+        window: WindowId,
+        focused: bool,
+    },
     Pointer {
         window: WindowId,
         kind: PointerKind,
+        source: InputSource,
+        x: f64,
+        y: f64,
+    },
+    Touch {
+        window: WindowId,
+        phase: TouchPhase,
+        id: i32,
         x: f64,
         y: f64,
     },
     Key {
         window: WindowId,
         keycode: u32,
+        keysym: Option<u32>,
+        utf8: Option<String>,
         pressed: bool,
+        modifiers: KeyModifiers,
     },
 }
 
 /// Reply channel for one IPC request handled on the app event loop.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CommandResponder {
     sender: Sender<Response>,
+    request_id: u64,
 }
 
 impl CommandResponder {
-    pub(crate) fn new(sender: Sender<Response>) -> Self {
-        Self { sender }
+    pub(crate) fn new(sender: Sender<Response>, request_id: u64) -> Self {
+        Self { sender, request_id }
+    }
+
+    /// Correlation id of the request this responder answers.
+    pub fn request_id(&self) -> u64 {
+        self.request_id
     }
 
     /// Send the command reply to the waiting connection thread.
     pub fn respond(self, response: Response) -> bool {
         self.sender.send(response).is_ok()
+    }
+
+    /// Send a reply correlated with the original request id.
+    pub fn respond_reply(self, reply: tinshell_ipc::Reply) -> bool {
+        let id = self.request_id;
+        self.respond(Response::new(id, reply))
     }
 }
 
@@ -91,6 +206,7 @@ pub struct IpcRequest {
 pub enum RuntimeEvent {
     Timer(TimerId),
     Service(ServiceEvent),
+    Output(OutputEvent),
     Window(WindowEvent),
     Ipc(IpcRequest),
 }

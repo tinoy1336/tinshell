@@ -69,7 +69,7 @@ pub fn spawn_connection(stream: UnixStream, sender: calloop::channel::Sender<Run
         let (reply_tx, reply_rx) = mpsc::channel::<Response>();
         let event = RuntimeEvent::Ipc(IpcRequest {
             request: request.clone(),
-            responder: CommandResponder::new(reply_tx),
+            responder: CommandResponder::new(reply_tx, request.id),
         });
         if sender.send(event).is_err() {
             return;

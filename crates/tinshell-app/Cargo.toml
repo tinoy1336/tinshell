@@ -21,6 +21,7 @@ tinshell-window = { path = "../tinshell-window" }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
+xkbcommon.workspace = true
 
 [lints]
 workspace = true

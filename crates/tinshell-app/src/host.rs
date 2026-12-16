@@ -2,21 +2,31 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
 
 use cairo::ImageSurface;
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 use wayland_client::{
-    Connection, Dispatch, QueueHandle, delegate_noop,
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface},
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use xkbcommon::xkb::{
+    self, Context as XkbContext, KEYMAP_COMPILE_NO_FLAGS, KEYMAP_FORMAT_TEXT_V1, KeyDirection,
+    Keymap, State as XkbState,
+};
 
-use crate::event::{RuntimeEvent, WindowEvent, WindowId};
+use crate::event::{
+    InputSource, KeyModifiers, OutputEvent, OutputId, OutputInfo, OutputTransform, PointerKind,
+    RuntimeEvent, TouchPhase, WindowEvent, WindowId,
+};
 use crate::runtime::LoopData;
 
 /// Host creation and buffer failures.
@@ -62,12 +72,31 @@ pub(crate) struct HostShared {
     pub(crate) shm: Option<wl_shm::WlShm>,
     pub(crate) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
+    pointer_focus: Option<WindowId>,
+    pointer_position: (f64, f64),
+    keyboard_focus: Option<WindowId>,
+    touches: HashMap<i32, (WindowId, f64, f64)>,
+    xkb_context: Option<XkbContext>,
+    xkb_state: Option<XkbState>,
+    modifiers: KeyModifiers,
+    outputs: HashMap<OutputId, wl_output::WlOutput>,
+    output_info: HashMap<OutputId, OutputInfo>,
+    next_output_id: u32,
     windows: HashMap<WindowId, HostWindow>,
     next_id: u32,
 }
 
 impl Drop for HostShared {
     fn drop(&mut self) {
+        if let Some(seat) = self.seat.take()
+            && seat.version() >= 5
+        {
+            seat.release();
+        }
         let paths: Vec<PathBuf> = self
             .windows
             .values()
@@ -105,18 +134,61 @@ pub(crate) fn bind_globals(
     let wm_base = globals
         .bind::<xdg_wm_base::XdgWmBase, LoopData, ()>(&qh, 1..=6, ())
         .map_err(|error| HostError::Global(format!("xdg_wm_base: {error}")))?;
-    Ok((
-        qh,
-        HostShared {
-            compositor: Some(compositor),
-            shm: Some(shm),
-            layer_shell: Some(layer_shell),
-            wm_base: Some(wm_base),
-            windows: HashMap::new(),
-            next_id: 0,
-        },
-        queue,
-    ))
+    let seat = globals
+        .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
+        .ok();
+    let mut shared = HostShared {
+        compositor: Some(compositor),
+        shm: Some(shm),
+        layer_shell: Some(layer_shell),
+        wm_base: Some(wm_base),
+        seat,
+        pointer: None,
+        keyboard: None,
+        touch: None,
+        pointer_focus: None,
+        pointer_position: (0.0, 0.0),
+        keyboard_focus: None,
+        touches: HashMap::new(),
+        xkb_context: None,
+        xkb_state: None,
+        modifiers: KeyModifiers::default(),
+        outputs: HashMap::new(),
+        output_info: HashMap::new(),
+        next_output_id: 0,
+        windows: HashMap::new(),
+        next_id: 0,
+    };
+    for global in globals.contents().clone_list() {
+        if global.interface != "wl_output" {
+            continue;
+        }
+        let id = OutputId(shared.next_output_id + 1);
+        shared.next_output_id += 1;
+        let output = globals
+            .bind::<wl_output::WlOutput, LoopData, OutputId>(&qh, 1..=4, id)
+            .map_err(|error| HostError::Global(format!("wl_output: {error}")))?;
+        shared.outputs.insert(id, output);
+        shared.output_info.insert(
+            id,
+            OutputInfo {
+                id,
+                ..OutputInfo::default()
+            },
+        );
+    }
+    Ok((qh, shared, queue))
+}
+
+/// Snapshot the compositor outputs in bind order.
+pub(crate) fn outputs(shared: &HostShared) -> Vec<OutputInfo> {
+    let mut list: Vec<(OutputId, OutputInfo)> = shared
+        .output_info
+        .iter()
+        .map(|(id, info)| (*id, info.clone()))
+        .collect();
+    list.sort_by_key(|(id, _)| *id);
+    list.into_iter().map(|(_, info)| info).collect()
 }
 
 fn apply_layer_spec(
@@ -521,6 +593,509 @@ impl Dispatch<xdg_toplevel::XdgToplevel, WindowId> for LoopData {
     }
 }
 
+fn surface_window(shared: &HostShared, surface: &wl_surface::WlSurface) -> Option<WindowId> {
+    shared
+        .windows
+        .iter()
+        .find_map(|(id, window)| (window.surface.id() == surface.id()).then_some(*id))
+}
+
+fn output_transform(transform: wl_output::Transform) -> OutputTransform {
+    match transform {
+        wl_output::Transform::Normal => OutputTransform::Normal,
+        wl_output::Transform::_90 => OutputTransform::Rotate90,
+        wl_output::Transform::_180 => OutputTransform::Rotate180,
+        wl_output::Transform::_270 => OutputTransform::Rotate270,
+        wl_output::Transform::Flipped => OutputTransform::Flipped,
+        wl_output::Transform::Flipped90 => OutputTransform::Flipped90,
+        wl_output::Transform::Flipped180 => OutputTransform::Flipped180,
+        wl_output::Transform::Flipped270 => OutputTransform::Flipped270,
+        _ => OutputTransform::Unknown(-1),
+    }
+}
+
+fn keyboard_modifiers(state: &XkbState) -> KeyModifiers {
+    let effective = xkb::STATE_MODS_EFFECTIVE;
+    KeyModifiers {
+        shift: state.mod_name_is_active(xkb::MOD_NAME_SHIFT, effective),
+        ctrl: state.mod_name_is_active(xkb::MOD_NAME_CTRL, effective),
+        alt: state.mod_name_is_active(xkb::MOD_NAME_ALT, effective),
+        super_key: state.mod_name_is_active(xkb::MOD_NAME_LOGO, effective),
+        caps_lock: state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective),
+        num_lock: state.mod_name_is_active(xkb::MOD_NAME_NUM, effective),
+    }
+}
+
+fn modifier_masks(depressed: u32, latched: u32, locked: u32) -> KeyModifiers {
+    let mask = depressed | latched | locked;
+    KeyModifiers {
+        shift: mask & 0x01 != 0,
+        caps_lock: mask & 0x02 != 0,
+        ctrl: mask & 0x04 != 0,
+        alt: mask & 0x08 != 0,
+        num_lock: mask & 0x10 != 0,
+        super_key: mask & 0x40 != 0,
+    }
+}
+
+fn update_keymap(shared: &mut HostShared, format: u32, fd: std::os::fd::OwnedFd, size: u32) {
+    if format != 1 {
+        return;
+    }
+    let mut file = File::from(fd);
+    let mut text = String::new();
+    if size == 0 {
+        let _ = file.read_to_string(&mut text);
+    } else {
+        let mut bytes = vec![0u8; size as usize];
+        if file.read_exact(&mut bytes).is_err() {
+            return;
+        }
+        text = String::from_utf8_lossy(&bytes).to_string();
+    }
+    let text = text.trim_end_matches('\0');
+    let context = shared
+        .xkb_context
+        .get_or_insert_with(|| XkbContext::new(xkb::CONTEXT_NO_FLAGS));
+    if let Some(keymap) = Keymap::new_from_string(
+        context,
+        text.to_string(),
+        KEYMAP_FORMAT_TEXT_V1,
+        KEYMAP_COMPILE_NO_FLAGS,
+    ) {
+        shared.xkb_state = Some(XkbState::new(&keymap));
+    }
+}
+
+fn emit_pointer(state: &mut LoopData, window: WindowId, kind: PointerKind, x: f64, y: f64) {
+    state
+        .events
+        .borrow_mut()
+        .push(RuntimeEvent::Window(WindowEvent::Pointer {
+            window,
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+        }));
+}
+
+fn emit_touch(state: &mut LoopData, window: WindowId, phase: TouchPhase, id: i32, x: f64, y: f64) {
+    state
+        .events
+        .borrow_mut()
+        .push(RuntimeEvent::Window(WindowEvent::Touch {
+            window,
+            phase,
+            id,
+            x,
+            y,
+        }));
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(capabilities),
+        } = event
+        {
+            let mut host = state.host.borrow_mut();
+            if capabilities.contains(wl_seat::Capability::Pointer) {
+                if host.pointer.is_none() {
+                    host.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(pointer) = host.pointer.take()
+                && pointer.version() >= 3
+            {
+                pointer.release();
+            }
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                if host.keyboard.is_none() {
+                    host.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(keyboard) = host.keyboard.take()
+                && keyboard.version() >= 3
+            {
+                keyboard.release();
+                host.xkb_state = None;
+            }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                if host.touch.is_none() {
+                    host.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(touch) = host.touch.take()
+                && touch.version() >= 3
+            {
+                touch.release();
+                host.touches.clear();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        _pointer: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    let window = surface_window(&host, &surface);
+                    host.pointer_focus = window;
+                    host.pointer_position = (surface_x, surface_y);
+                    window
+                };
+                if let Some(window) = window {
+                    emit_pointer(state, window, PointerKind::Enter, surface_x, surface_y);
+                }
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                let (focused, position) = {
+                    let mut host = state.host.borrow_mut();
+                    let focused =
+                        surface_window(&host, &surface).or_else(|| host.pointer_focus.take());
+                    host.pointer_focus = None;
+                    (focused, host.pointer_position)
+                };
+                if let Some(window) = focused {
+                    emit_pointer(state, window, PointerKind::Leave, position.0, position.1);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    host.pointer_position = (surface_x, surface_y);
+                    host.pointer_focus
+                };
+                if let Some(window) = window {
+                    emit_pointer(state, window, PointerKind::Motion, surface_x, surface_y);
+                }
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: button_state,
+                ..
+            } => {
+                let focused = {
+                    let host = state.host.borrow_mut();
+                    (host.pointer_focus, host.pointer_position)
+                };
+                if let Some(window) = focused.0 {
+                    let kind = match button_state {
+                        wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                            PointerKind::Press(button)
+                        }
+                        wayland_client::WEnum::Value(wl_pointer::ButtonState::Released) => {
+                            PointerKind::Release(button)
+                        }
+                        _ => return,
+                    };
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                let focused = {
+                    let host = state.host.borrow();
+                    (host.pointer_focus, host.pointer_position)
+                };
+                if let Some(window) = focused.0 {
+                    let (dx, dy) = match axis {
+                        wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                            (0.0, value)
+                        }
+                        wayland_client::WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                            (value, 0.0)
+                        }
+                        _ => return,
+                    };
+                    emit_pointer(
+                        state,
+                        window,
+                        PointerKind::Axis { dx, dy },
+                        focused.1.0,
+                        focused.1.1,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: wayland_client::WEnum::Value(format),
+                fd,
+                size,
+            } => update_keymap(&mut state.host.borrow_mut(), format as u32, fd, size),
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    let window = surface_window(&host, &surface);
+                    host.keyboard_focus = window;
+                    window
+                };
+                if let Some(window) = window {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::Focus {
+                            window,
+                            focused: true,
+                        }));
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    host.keyboard_focus.take()
+                };
+                if let Some(window) = window {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::Focus {
+                            window,
+                            focused: false,
+                        }));
+                }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
+                let pressed = match key_state {
+                    wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed) => true,
+                    wayland_client::WEnum::Value(wl_keyboard::KeyState::Released) => false,
+                    _ => return,
+                };
+                let payload = {
+                    let mut host = state.host.borrow_mut();
+                    let window = host.keyboard_focus;
+                    let modifiers = host.modifiers;
+                    let (keysym, utf8) = match host.xkb_state.as_mut() {
+                        Some(xkb_state) => {
+                            let code = xkbcommon::xkb::Keycode::new(key.saturating_add(8));
+                            let sym = xkb_state.key_get_one_sym(code);
+                            let text = xkb_state.key_get_utf8(code);
+                            let direction = if pressed {
+                                KeyDirection::Down
+                            } else {
+                                KeyDirection::Up
+                            };
+                            xkb_state.update_key(code, direction);
+                            (Some(u32::from(sym)), (!text.is_empty()).then_some(text))
+                        }
+                        None => (None, None),
+                    };
+                    (window, key, keysym, utf8, modifiers)
+                };
+                if let Some(window) = payload.0 {
+                    state
+                        .events
+                        .borrow_mut()
+                        .push(RuntimeEvent::Window(WindowEvent::Key {
+                            window,
+                            keycode: payload.1,
+                            keysym: payload.2,
+                            utf8: payload.3,
+                            pressed,
+                            modifiers: payload.4,
+                        }));
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                ..
+            } => {
+                let mut host = state.host.borrow_mut();
+                host.modifiers = match host.xkb_state.as_mut() {
+                    Some(xkb_state) => {
+                        xkb_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, 0);
+                        keyboard_modifiers(xkb_state)
+                    }
+                    None => modifier_masks(mods_depressed, mods_latched, mods_locked),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for LoopData {
+    fn event(
+        state: &mut Self,
+        _touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    let window = surface_window(&host, &surface);
+                    if let Some(window) = window {
+                        host.touches.insert(id, (window, x, y));
+                    }
+                    window
+                };
+                if let Some(window) = window {
+                    emit_touch(state, window, TouchPhase::Down, id, x, y);
+                }
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let window = {
+                    let mut host = state.host.borrow_mut();
+                    if let Some(entry) = host.touches.get_mut(&id) {
+                        entry.1 = x;
+                        entry.2 = y;
+                        Some(entry.0)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(window) = window {
+                    emit_touch(state, window, TouchPhase::Motion, id, x, y);
+                }
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let contact = state.host.borrow_mut().touches.remove(&id);
+                if let Some((window, x, y)) = contact {
+                    emit_touch(state, window, TouchPhase::Up, id, x, y);
+                }
+            }
+            wl_touch::Event::Cancel => {
+                let contacts: Vec<(i32, WindowId, f64, f64)> = {
+                    let mut host = state.host.borrow_mut();
+                    host.touches
+                        .drain()
+                        .map(|(id, (window, x, y))| (id, window, x, y))
+                        .collect()
+                };
+                for (id, window, x, y) in contacts {
+                    emit_touch(state, window, TouchPhase::Cancel, id, x, y);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        data: &OutputId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let mut emit = false;
+        let snapshot = {
+            let mut host = state.host.borrow_mut();
+            let id = *data;
+            let info = host.output_info.entry(id).or_insert_with(|| OutputInfo {
+                id,
+                ..OutputInfo::default()
+            });
+            match event {
+                wl_output::Event::Geometry {
+                    x,
+                    y,
+                    physical_width,
+                    physical_height,
+                    make,
+                    model,
+                    transform,
+                    ..
+                } => {
+                    info.x = x;
+                    info.y = y;
+                    info.physical_width = physical_width;
+                    info.physical_height = physical_height;
+                    info.make = Some(make);
+                    info.model = Some(model);
+                    info.transform = match transform {
+                        wayland_client::WEnum::Value(transform) => output_transform(transform),
+                        wayland_client::WEnum::Unknown(code) => {
+                            OutputTransform::Unknown(code as i32)
+                        }
+                    };
+                    if output.version() < 2 {
+                        emit = true;
+                    }
+                }
+                wl_output::Event::Mode {
+                    width,
+                    height,
+                    refresh,
+                    ..
+                } => {
+                    info.mode_width = width.max(0) as u32;
+                    info.mode_height = height.max(0) as u32;
+                    info.refresh_mhz = refresh;
+                    if output.version() < 2 {
+                        emit = true;
+                    }
+                }
+                wl_output::Event::Scale { factor } => {
+                    info.scale = factor.max(1);
+                    if output.version() < 2 {
+                        emit = true;
+                    }
+                }
+                wl_output::Event::Done => emit = true,
+                _ => {}
+            }
+            emit.then(|| info.clone())
+        };
+        if let Some(output) = snapshot {
+            state
+                .events
+                .borrow_mut()
+                .push(RuntimeEvent::Output(OutputEvent { output }));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +1110,38 @@ mod tests {
     fn host_shared_default_has_no_windows() {
         let shared = HostShared::default();
         assert!(shared.windows.is_empty());
+        assert!(outputs(&shared).is_empty());
+    }
+
+    #[test]
+    fn modifier_masks_map_standard_xkb_bits() {
+        let modifiers = modifier_masks(0x05, 0x02, 0x40);
+        assert!(modifiers.shift && modifiers.caps_lock && modifiers.ctrl && !modifiers.alt);
+        assert!(!modifiers.num_lock && modifiers.super_key);
+    }
+
+    #[test]
+    fn output_snapshot_is_sorted_by_output_id() {
+        let mut shared = HostShared::default();
+        shared.output_info.insert(
+            OutputId(2),
+            OutputInfo {
+                id: OutputId(2),
+                scale: 2,
+                ..OutputInfo::default()
+            },
+        );
+        shared.output_info.insert(
+            OutputId(1),
+            OutputInfo {
+                id: OutputId(1),
+                scale: 1,
+                ..OutputInfo::default()
+            },
+        );
+        let snapshot = outputs(&shared);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, OutputId(1));
+        assert_eq!(snapshot[1].scale, 2);
     }
 }

@@ -2,6 +2,7 @@
 //! window hosting.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use cairo::ImageSurface;
 use calloop::channel::{Sender, channel};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle, LoopSignal};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowSpec};
 use wayland_client::{Connection, QueueHandle};
@@ -66,6 +67,8 @@ pub struct Runtime {
     connection: Option<Connection>,
     shm_dir: PathBuf,
     socket_path: Option<PathBuf>,
+    timers: Rc<RefCell<HashMap<u64, RegistrationToken>>>,
+    started: Instant,
     running: bool,
 }
 
@@ -101,6 +104,8 @@ impl Runtime {
             connection: None,
             shm_dir,
             socket_path: None,
+            timers: Rc::new(RefCell::new(HashMap::new())),
+            started: Instant::now(),
             running: true,
         })
     }
@@ -123,19 +128,44 @@ impl Runtime {
         self.sender.send(event).is_ok()
     }
 
-    /// Schedule a one-shot timer event after `delay`.
+    /// Monotonic milliseconds since the runtime was created.
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Schedule a one-shot timer event after `delay`. A timer already pending
+    /// under the same id is cancelled first.
     pub fn schedule_timer(&mut self, id: u64, delay: Duration) -> Result<(), RuntimeError> {
+        self.cancel_timer(id);
         let timer = Timer::from_duration(delay);
-        self.loop_handle
+        let timers = Rc::clone(&self.timers);
+        let token = self
+            .loop_handle
             .insert_source(
                 timer,
                 move |_deadline: Instant, _meta: &mut (), data: &mut LoopData| {
+                    timers.borrow_mut().remove(&id);
                     data.events.borrow_mut().push(RuntimeEvent::Timer(id));
                     TimeoutAction::Drop
                 },
             )
             .map_err(|error| RuntimeError::Source(error.to_string()))?;
+        self.timers.borrow_mut().insert(id, token);
         Ok(())
+    }
+
+    /// Cancel a pending timer by id. Returns false when no timer is pending.
+    pub fn cancel_timer(&mut self, id: u64) -> bool {
+        let Some(token) = self.timers.borrow_mut().remove(&id) else {
+            return false;
+        };
+        self.loop_handle.remove(token);
+        true
+    }
+
+    /// Current output state reported by the compositor, in bind order.
+    pub fn outputs(&self) -> Vec<crate::event::OutputInfo> {
+        host::outputs(&self.host.borrow())
     }
 
     /// Drain pending events after waiting up to `timeout` for a source.
@@ -331,5 +361,22 @@ mod tests {
             Err(HostError::NotConnected)
         ));
         assert!(runtime.poll(Some(Duration::ZERO)).is_ok());
+    }
+
+    #[test]
+    fn cancelled_timer_never_fires_and_clock_advances() {
+        let mut runtime = Runtime::new().unwrap();
+        runtime.schedule_timer(9, Duration::from_millis(5)).unwrap();
+        assert!(runtime.cancel_timer(9));
+        assert!(!runtime.cancel_timer(9));
+        let events = runtime.poll(Some(Duration::from_millis(30))).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RuntimeEvent::Timer(_)))
+        );
+        let first = runtime.now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(runtime.now_ms() >= first);
     }
 }

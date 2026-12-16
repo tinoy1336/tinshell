@@ -9,6 +9,7 @@
 pub mod commands;
 pub mod config_commands;
 pub mod event;
+pub mod hooks;
 pub mod host;
 pub mod identity;
 pub mod ipc;
@@ -16,11 +17,13 @@ pub mod runtime;
 pub mod service;
 pub mod timers;
 
-pub use commands::{CommandFn, CommandRegistry};
+pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn};
 pub use config_commands::{ConfigApp, register_config_commands};
 pub use event::{
-    CommandResponder, IpcRequest, PointerKind, RuntimeEvent, ServiceEvent, WindowEvent, WindowId,
+    CommandResponder, InputSource, IpcRequest, KeyModifiers, OutputEvent, OutputId, OutputInfo,
+    OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase, WindowEvent, WindowId,
 };
+pub use hooks::ServiceHooks;
 pub use host::HostError;
 pub use identity::{AppEnv, AppError, AppIdentity, AppPaths};
 pub use ipc::{serve_one, spawn_connection};
