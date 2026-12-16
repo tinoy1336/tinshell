@@ -35,7 +35,9 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn fixture_paths() -> Result<(Paths, PathBuf), Box<dyn std::error::Error>> {
-    let root = PathBuf::from("/tmp/pix2-scratch/portal");
+    let root = std::env::var_os("TINSHELL_PORTAL_RENDER_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/pix2-scratch/portal"));
     let _ = std::fs::remove_dir_all(&root);
     let home = root.join("home");
     let listing = root.join("fixture");

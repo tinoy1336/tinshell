@@ -95,6 +95,22 @@ pub struct ChooserWindow {
     destroyed: bool,
 }
 
+#[allow(unsafe_code)]
+fn free_space(path: &str) -> Option<(u64, u64)> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::statvfs(c_path.as_ptr(), &mut info) };
+    if result != 0 {
+        return None;
+    }
+    let block = if info.f_frsize > 0 {
+        info.f_frsize as u64
+    } else {
+        info.f_bsize as u64
+    };
+    Some((info.f_bavail as u64 * block, info.f_blocks as u64 * block))
+}
+
 impl ChooserWindow {
     /// Build a chooser and list its start folder.
     pub fn new(
@@ -747,6 +763,9 @@ impl ChooserWindow {
         }
         let count = self.visible_entries().len();
         parts.push(format!("{count} item{}", if count == 1 { "" } else { "s" }));
+        if let Some((free, _)) = free_space(&self.path).filter(|(_, total)| *total > 0) {
+            parts.push(format!("{} free", crate::fs::format_bytes(free)));
+        }
         parts.join("  \u{00b7}  ")
     }
 

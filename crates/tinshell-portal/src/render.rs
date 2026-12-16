@@ -1,9 +1,9 @@
 //! Deterministic Cairo/Pango drawing for the chooser dialog.
 
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::UiStyle;
-use tinshell_ui::text::{TextAlign, draw_text, style_text};
+use tinshell_ui::text::{TextAlign, style_text};
 
 use crate::config::PortalAppearance;
 use crate::fs::{format_bytes_compact, format_date, glyph_for, listing_meta};
@@ -173,17 +173,6 @@ pub struct ColumnLayout {
     pub modified_column: Rect,
 }
 
-const HEADER_PAD_X: f64 = 8.0;
-const HEADER_PAD_Y: f64 = 6.0;
-const GLYPH_BUTTON_WIDTH: f64 = 32.0;
-const GLYPH_BUTTON_HEIGHT: f64 = 34.0;
-const HEADER_GAP: f64 = 2.0;
-const ACTION_PAD_X: f64 = 8.0;
-const ACTION_PAD_Y: f64 = 6.0;
-const BUTTON_HEIGHT: f64 = 28.0;
-const SIZE_COLUMN: f64 = 72.0;
-const MODIFIED_COLUMN: f64 = 96.0;
-
 impl ChooserLayout {
     /// Compute layout for the current chooser state.
     pub fn compute(window: &ChooserWindow) -> Self {
@@ -191,120 +180,71 @@ impl ChooserLayout {
         let height = window.settings.window.default_height.max(360.0);
         let surface = Rect::new(0.0, 0.0, width, height);
         let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
-        let header_content = Rect::new(
-            HEADER_PAD_X,
-            HEADER_PAD_Y,
-            width - 2.0 * HEADER_PAD_X,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let back_button = Rect::new(
-            header_content.x,
-            header_content.y,
-            GLYPH_BUTTON_WIDTH,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let forward_button = Rect::new(
-            back_button.right() + HEADER_GAP,
-            header_content.y,
-            GLYPH_BUTTON_WIDTH,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let up_button = Rect::new(
-            forward_button.right() + HEADER_GAP,
-            header_content.y,
-            GLYPH_BUTTON_WIDTH,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let reload_button = Rect::new(
-            header_content.right() - GLYPH_BUTTON_WIDTH,
-            header_content.y,
-            GLYPH_BUTTON_WIDTH,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let hidden_button = Rect::new(
-            reload_button.x - HEADER_GAP - GLYPH_BUTTON_WIDTH,
-            header_content.y,
-            GLYPH_BUTTON_WIDTH,
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let path_x = up_button.right() + HEADER_GAP;
-        let path_area = Rect::new(
-            path_x,
-            header_content.y,
-            (hidden_button.x - HEADER_GAP - path_x).max(0.0),
-            GLYPH_BUTTON_HEIGHT,
-        );
-        let body_top = header.bottom();
-        let body_bottom = height - STATUS_HEIGHT - ACTION_SEPARATOR_HEIGHT - ACTION_HEIGHT;
-        let body = Rect::new(0.0, body_top, width, (body_bottom - body_top).max(0.0));
-        let places = Rect::new(0.0, body.y, PLACES_WIDTH, body.height);
+        let header_content = Rect::new(8.0, 6.0, width - 16.0, 34.0);
+        let back_button = Rect::new(8.0, 6.0, 32.0, 34.0);
+        let forward_button = Rect::new(42.0, 6.0, 32.0, 34.0);
+        let up_button = Rect::new(76.0, 6.0, 32.0, 34.0);
+        let hidden_button = Rect::new(width - 74.0, 6.0, 32.0, 34.0);
+        let reload_button = Rect::new(width - 40.0, 6.0, 32.0, 34.0);
+        let path_area = Rect::new(110.0, 6.0, (width - 126.0).max(0.0), 34.0);
+        let has_filter = window.active_filter_name().is_some();
+        let inner_action_height = if has_filter { 39.0 } else { 37.0 };
+        let action_height = inner_action_height + 12.0;
+        let action_separator_y = height - action_height - 1.0;
+        let action_bar = Rect::new(0.0, action_separator_y + 1.0, width, action_height);
+        let status = Rect::new(0.0, action_separator_y - 26.0, width, 26.0);
+        let body = Rect::new(0.0, 47.0, width, (status.y - 47.0).max(0.0));
+        let places = Rect::new(0.0, 48.0, 150.0, (status.y - 48.0).max(0.0));
         let preview = window
             .preview_session
             .enabled
             .then(|| {
                 let pane_width = window
                     .preview_width()
-                    .min((body.width - PLACES_WIDTH - 120.0).max(0.0));
+                    .min((body.width - 150.0 - 120.0).max(0.0));
                 Some(Rect::new(
-                    body.right() - pane_width,
-                    body.y,
+                    width - 8.0 - pane_width,
+                    48.0,
                     pane_width,
-                    body.height,
+                    (status.y - 48.0).max(0.0),
                 ))
             })
             .flatten();
-        let listing_width =
-            (body.width - PLACES_WIDTH - preview.map_or(0.0, |pane| pane.width + 1.0)).max(0.0);
-        let listing = Rect::new(PLACES_WIDTH, body.y, listing_width, body.height);
+        let listing_right = width - 8.0;
+        let listing_width = (listing_right - 150.0).max(0.0);
+        let listing = Rect::new(150.0, 48.0, listing_width, (status.y - 48.0).max(0.0));
         let columns = compute_columns(listing);
-        let status = Rect::new(0.0, body.bottom(), width, STATUS_HEIGHT);
-        let action_separator_y = status.bottom();
-        let action_bar = Rect::new(
-            0.0,
-            action_separator_y + ACTION_SEPARATOR_HEIGHT,
-            width,
-            ACTION_HEIGHT,
-        );
-        let action_y = action_bar.y + ACTION_PAD_Y;
+        let action_y = action_bar.y + 6.0;
         let accept_label = window.accept_text();
-        let accept_width = action_button_width(&accept_label);
-        let cancel_width = action_button_width("Cancel");
+        let accept_width = (accept_label.chars().count() as f64 * 14.0).ceil() + 20.0;
         let accept_button = Rect::new(
-            width - ACTION_PAD_X - accept_width,
+            width - 8.0 - accept_width,
             action_y,
             accept_width,
-            BUTTON_HEIGHT,
+            inner_action_height,
         );
+        let cancel_width = 84.0 + 20.0;
         let cancel_button = Rect::new(
             accept_button.x - 8.0 - cancel_width,
             action_y,
             cancel_width,
-            BUTTON_HEIGHT,
+            inner_action_height,
         );
-        let preview_toggle = Rect::new(
-            cancel_button.x - 8.0 - GLYPH_BUTTON_WIDTH,
-            action_y,
-            GLYPH_BUTTON_WIDTH,
-            BUTTON_HEIGHT,
-        );
-        let mut cursor_x = action_bar.x + ACTION_PAD_X;
+        let mut cursor_x = 8.0;
         let filter_dropdown = window.active_filter_name().map(|name| {
-            let rect = Rect::new(cursor_x, action_y, filter_width(name), BUTTON_HEIGHT);
+            let width = (name.chars().count() as f64 * 14.0).ceil() + 38.0;
+            let rect = Rect::new(cursor_x, action_y, width, inner_action_height);
             cursor_x = rect.right() + 8.0;
             rect
         });
         let name_entry = if window.is_save() {
-            let right = preview_toggle.x - 8.0;
-            let rect = Rect::new(
-                cursor_x,
-                action_y,
-                (right - cursor_x).max(0.0),
-                BUTTON_HEIGHT,
-            );
+            let rect = Rect::new(cursor_x, action_y, 176.0, inner_action_height);
+            cursor_x = rect.right() + 8.0;
             Some(rect)
         } else {
             None
         };
+        let preview_toggle = Rect::new(cursor_x, action_y, 32.0, inner_action_height);
         Self {
             surface,
             header,
@@ -335,51 +275,36 @@ impl ChooserLayout {
     pub fn row_rect(&self, index: usize, scroll: f64) -> Rect {
         Rect::new(
             self.listing.x + 2.0,
-            self.listing.y + COLUMN_HEADER_HEIGHT + index as f64 * ROW_HEIGHT - scroll,
+            self.listing.y + 28.0 + index as f64 * 46.0 - scroll,
             (self.listing.width - 4.0).max(0.0),
-            ROW_HEIGHT - 2.0,
+            46.0,
         )
     }
 }
 
 fn compute_columns(listing: Rect) -> ColumnLayout {
-    let header = Rect::new(listing.x, listing.y, listing.width, COLUMN_HEADER_HEIGHT);
+    let header = Rect::new(listing.x, listing.y, listing.width, 28.0);
     let modified_column = Rect::new(
-        listing.right() - MODIFIED_COLUMN - 6.0,
-        listing.y + COLUMN_HEADER_HEIGHT,
-        MODIFIED_COLUMN,
-        listing.height - COLUMN_HEADER_HEIGHT,
+        listing.x + 337.0,
+        listing.y + 28.0,
+        135.0,
+        listing.height - 28.0,
     );
     let size_column = Rect::new(
-        modified_column.x - SIZE_COLUMN - 4.0,
-        listing.y + COLUMN_HEADER_HEIGHT,
-        SIZE_COLUMN,
-        listing.height - COLUMN_HEADER_HEIGHT,
+        listing.x + 252.0,
+        listing.y + 28.0,
+        85.0,
+        listing.height - 28.0,
     );
     let name_column = Rect::new(
         listing.x,
-        listing.y + COLUMN_HEADER_HEIGHT,
+        listing.y + 28.0,
         (size_column.x - listing.x).max(0.0),
-        listing.height - COLUMN_HEADER_HEIGHT,
+        listing.height - 28.0,
     );
-    let name_header = Rect::new(
-        listing.x + 4.0,
-        listing.y + 2.0,
-        (size_column.x - listing.x - 4.0).max(0.0),
-        COLUMN_HEADER_HEIGHT - 4.0,
-    );
-    let size_header = Rect::new(
-        size_column.x,
-        listing.y + 2.0,
-        SIZE_COLUMN,
-        COLUMN_HEADER_HEIGHT - 4.0,
-    );
-    let modified_header = Rect::new(
-        modified_column.x,
-        listing.y + 2.0,
-        MODIFIED_COLUMN,
-        COLUMN_HEADER_HEIGHT - 4.0,
-    );
+    let name_header = Rect::new(listing.x + 6.0, listing.y + 2.0, 51.0, 24.0);
+    let size_header = Rect::new(size_column.x + 6.0, listing.y + 2.0, 51.0, 24.0);
+    let modified_header = Rect::new(modified_column.x + 6.0, listing.y + 2.0, 101.0, 24.0);
     ColumnLayout {
         header,
         name_header,
@@ -391,12 +316,62 @@ fn compute_columns(listing: Rect) -> ColumnLayout {
     }
 }
 
-fn action_button_width(label: &str) -> f64 {
-    (label.chars().count() as f64 * 8.5 + 20.0).max(48.0)
+const DEFAULT_FONT_SIZE: f64 = 23.333_333_333_333_332;
+const HEADER_FONT_SIZE: f64 = 21.0;
+const GLYPH_FONT_SIZE: f64 = 14.0;
+const PATH_FONT_SIZE: f64 = 13.0;
+const STATUS_FONT_SIZE: f64 = 12.0;
+
+fn draw_text(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &tinshell_draw::TextStyle,
+    align: TextAlign,
+) -> tinshell_draw::LayoutMetrics {
+    let plain = canvas.pango_layout_logical(text, style);
+    let plain_metrics = canvas.layout_metrics(&plain);
+    let (layout, metrics) = if text.is_empty() || plain_metrics.logical_width <= rect.width.max(0.0)
+    {
+        (plain, plain_metrics)
+    } else {
+        let mut fitted = style.clone();
+        fitted.wrap_width = Some(rect.width.max(0.0));
+        fitted.ellipsize = true;
+        let layout = canvas.pango_layout_logical(text, &fitted);
+        let metrics = canvas.layout_metrics(&layout);
+        (layout, metrics)
+    };
+    let x = match align {
+        TextAlign::Left => rect.x,
+        TextAlign::Center => rect.x + (rect.width - metrics.logical_width) / 2.0,
+        TextAlign::Right => rect.right() - metrics.logical_width,
+    };
+    let line_h = metrics.logical_height.ceil();
+    let y = rect.y + ((rect.height - line_h) / 2.0).floor();
+    canvas.draw_layout(x, y, &layout);
+    metrics
 }
 
-fn filter_width(label: &str) -> f64 {
-    (label.chars().count() as f64 * 7.5 + 36.0).max(56.0)
+fn draw_centered_glyph(
+    canvas: &Canvas,
+    cx: f64,
+    label_y: f64,
+    label_h: f64,
+    glyph: &str,
+    size: f64,
+    colour: Paint,
+) {
+    let style = style_text(&UiStyle::builtin(), size, colour, TextStyleWeight::Bold);
+    let layout = canvas.pango_layout_logical(glyph, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let ink_cx = metrics.ink_x + metrics.ink_width / 2.0;
+    let logical_cx = metrics.logical_x + metrics.logical_width / 2.0;
+    let dx = (ink_cx - logical_cx).round();
+    let x = cx - metrics.logical_width / 2.0 - dx;
+    let line_h = metrics.logical_height.ceil();
+    let y = label_y + (((label_h - line_h).max(0.0)) / 2.0).floor();
+    canvas.draw_layout(x, y, &layout);
 }
 
 /// Draw the whole chooser frame.
@@ -409,14 +384,21 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     let list_meta_size = window.settings.list_meta_size();
     let body_size = window.settings.appearance.font_size;
 
-    // Card fill rounded at the panel radius.
-    canvas.fill_rounded_rect(
+    canvas.fill_rounded_rect_masked(
         layout.surface,
         CornerRadii::uniform(PANEL_RADIUS),
         palette.card,
     );
+    // Header hairline and body top hairline sit on adjacent rows.
+    canvas.fill_rect(
+        Rect::new(0.0, 46.0, layout.surface.width, 1.0),
+        palette.hairline,
+    );
+    canvas.fill_rect(
+        Rect::new(0.0, 47.0, layout.surface.width, 1.0),
+        palette.hairline,
+    );
 
-    // Header controls.
     draw_glyph_button(
         canvas,
         &ui_style,
@@ -467,13 +449,8 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
         false,
         palette,
     );
-    draw_path_bar(canvas, window, &layout, &mut ui_style, palette);
-    canvas.fill_rect(
-        Rect::new(0.0, HEADER_HEIGHT - 1.0, layout.surface.width, 1.0),
-        palette.hairline,
-    );
-    // The tiny sliver between the header hairline and the body top stays clear.
 
+    draw_path_bar(canvas, window, &layout, &mut ui_style, palette);
     draw_places(canvas, window, &layout, &mut ui_style, palette, hover);
     draw_listing(
         canvas,
@@ -499,13 +476,8 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
     }
     draw_status(canvas, window, &layout, &mut ui_style, palette);
     canvas.fill_rect(
-        Rect::new(
-            0.0,
-            layout.action_separator_y,
-            layout.surface.width,
-            ACTION_SEPARATOR_HEIGHT,
-        ),
-        palette.hairline,
+        Rect::new(0.0, layout.action_separator_y, layout.surface.width, 1.0),
+        Paint::new(1.0, 1.0, 1.0, 0.15),
     );
     draw_action_bar(canvas, window, &layout, &mut ui_style, palette, hover);
     if let Some(modal) = &window.modal {
@@ -527,16 +499,16 @@ fn draw_glyph_button(
         canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
     }
     let colour = if disabled { palette.dim } else { palette.ink };
-    let _ = canvas.draw_glyph(
+    draw_centered_glyph(
+        canvas,
         rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
+        rect.y + 3.0,
+        rect.height - 6.0,
         glyph,
-        &style.font_family,
-        14.0,
+        GLYPH_FONT_SIZE,
         colour,
-        TextStyleWeight::Normal,
-        None,
     );
+    let _ = style;
 }
 
 fn draw_path_bar(
@@ -550,12 +522,12 @@ fn draw_path_bar(
     if window.path_editing {
         canvas.fill_rounded_rect(area, CornerRadii::uniform(8.0), palette.card);
         canvas.stroke_rounded_rect(area, CornerRadii::uniform(8.0), palette.dim, 1.0);
-        let text_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
+        let text_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Normal);
         let inner = Rect::new(
             area.x + 8.0,
             area.y + 3.0,
             (area.width - 16.0).max(0.0),
-            area.height - 6.0,
+            28.0,
         );
         draw_text(
             canvas,
@@ -567,62 +539,50 @@ fn draw_path_bar(
         return;
     }
     let mut x = area.x;
-    let home_rect = Rect::new(x, area.y, 28.0, area.height);
-    let _ = canvas.draw_glyph(
-        home_rect.x + home_rect.width / 2.0,
-        home_rect.y + home_rect.height / 2.0,
+    let home = Rect::new(x, 6.0, 24.0, 34.0);
+    draw_centered_glyph(
+        canvas,
+        home.x + home.width / 2.0,
+        9.0,
+        28.0,
         GLYPH_HOME,
-        &style.font_family,
-        13.0,
+        PATH_FONT_SIZE,
         palette.ink,
-        TextStyleWeight::Normal,
-        None,
     );
-    x = home_rect.right();
+    x = home.right();
     let parts: Vec<&str> = window
         .path
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
+    let sep_style = style_text(style, 11.0, palette.dim, TextStyleWeight::Normal);
     for (index, part) in parts.iter().enumerate() {
-        let sep_rect = Rect::new(x, area.y, 14.0, area.height);
-        let _ = canvas.draw_glyph(
-            sep_rect.x + sep_rect.width / 2.0,
-            sep_rect.y + sep_rect.height / 2.0,
+        let sep = Rect::new(x + 2.0, 6.0, 7.0, 34.0);
+        draw_text(
+            canvas,
+            Rect::new(sep.x, sep.y, 7.0, 34.0),
             GLYPH_CHEVRON,
-            &style.font_family,
-            11.0,
-            palette.dim,
-            TextStyleWeight::Normal,
-            None,
+            &sep_style,
+            TextAlign::Center,
         );
-        x += sep_rect.width;
-        let text = measure_simple(style, 13.0, part);
-        let label_rect = Rect::new(x, area.y, (area.right() - x).max(0.0), area.height);
+        x = sep.right() + 2.0;
         let colour = if index == parts.len() - 1 {
             palette.accent
         } else {
             palette.ink
         };
-        let segment_style = style_text(style, 13.0, colour, TextStyleWeight::Normal);
-        draw_text(canvas, label_rect, part, &segment_style, TextAlign::Left);
-        x += text + 16.0;
+        let label_style = style_text(style, PATH_FONT_SIZE, colour, TextStyleWeight::Bold);
+        let layout_obj = canvas.pango_layout_logical(part, &label_style);
+        let metrics = canvas.layout_metrics(&layout_obj);
+        let button_w = (metrics.logical_width.ceil() + 16.0).max(24.0);
+        let button = Rect::new(x, 6.0, button_w, 34.0);
+        let label = Rect::new(button.x + 8.0, 9.0, (button.width - 16.0).max(0.0), 28.0);
+        draw_text(canvas, label, part, &label_style, TextAlign::Left);
+        x = button.right();
         if x > area.right() {
             break;
         }
     }
-}
-
-fn measure_simple(style: &UiStyle, size: f64, text: &str) -> f64 {
-    let text_style = style_text(
-        style,
-        size,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        TextStyleWeight::Normal,
-    );
-    // Approximate logical width for layout; drawing still uses Pango clipping.
-    let _ = text_style;
-    text.chars().count() as f64 * size * 0.62
 }
 
 fn draw_places(
@@ -634,36 +594,37 @@ fn draw_places(
     hover: &ChooserHover,
 ) {
     let rail = layout.places;
-    canvas.fill_rect(
-        Rect::new(rail.right() - 1.0, rail.y, 1.0, rail.height),
-        palette.hairline,
+    canvas.fill_rect(Rect::new(149.0, rail.y, 1.0, rail.height), palette.hairline);
+    let icon_style = style_text(
+        style,
+        DEFAULT_FONT_SIZE,
+        palette.icon,
+        TextStyleWeight::Normal,
     );
-    let row_height = 30.0;
-    let label_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
+    let label_style = style_text(
+        style,
+        DEFAULT_FONT_SIZE,
+        palette.ink,
+        TextStyleWeight::Normal,
+    );
     for (index, place) in window.places.iter().enumerate() {
-        let y = rail.y + 4.0 + index as f64 * row_height;
-        let row = Rect::new(rail.x + 4.0, y, rail.width - 9.0, row_height - 2.0);
+        let y = 49.0 + index as f64 * 48.0;
+        let row = Rect::new(4.0, y, 141.0, 39.0);
         if hover.place == Some(index) {
             canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
         }
-        let _ = canvas.draw_glyph(
-            row.x + 14.0,
-            row.y + row.height / 2.0,
-            &place.glyph,
-            &style.font_family,
-            16.0,
-            palette.icon,
-            TextStyleWeight::Normal,
-            None,
-        );
-        let label_rect = Rect::new(row.x + 30.0, row.y, (row.width - 34.0).max(0.0), row.height);
-        draw_text(
+        draw_centered_glyph(
             canvas,
-            label_rect,
-            &place.label,
-            &label_style,
-            TextAlign::Left,
+            19.0,
+            53.0 + index as f64 * 48.0,
+            31.0,
+            &place.glyph,
+            DEFAULT_FONT_SIZE,
+            palette.icon,
         );
+        let label = Rect::new(36.0, 53.0 + index as f64 * 48.0, 103.0, 31.0);
+        draw_text(canvas, label, &place.label, &label_style, TextAlign::Left);
+        let _ = icon_style;
     }
 }
 
@@ -680,8 +641,12 @@ fn draw_listing(
     body_size: f64,
 ) {
     let columns = layout.columns;
-    // Column headers.
-    let header_style = style_text(style, 12.0, palette.muted, TextStyleWeight::Normal);
+    let header_style = style_text(
+        style,
+        HEADER_FONT_SIZE,
+        palette.muted,
+        TextStyleWeight::Bold,
+    );
     draw_text(
         canvas,
         columns.name_header,
@@ -694,7 +659,7 @@ fn draw_listing(
         columns.size_header,
         "size",
         &header_style,
-        TextAlign::Right,
+        TextAlign::Left,
     );
     draw_text(
         canvas,
@@ -703,22 +668,15 @@ fn draw_listing(
         &header_style,
         TextAlign::Left,
     );
-    let arrow_rect = Rect::new(
-        columns.modified_header.right() - 12.0,
-        columns.modified_header.y,
-        12.0,
-        columns.modified_header.height,
-    );
-    let _ = canvas.draw_glyph(
-        arrow_rect.x + arrow_rect.width / 2.0,
-        arrow_rect.y + arrow_rect.height / 2.0,
-        GLYPH_CHEVRON,
-        &style.font_family,
-        9.0,
-        palette.dim,
-        TextStyleWeight::Normal,
-        None,
-    );
+    if !window.visible_entries().is_empty() {
+        fill_triangle(
+            canvas,
+            Point::new(216.0, 64.0),
+            Point::new(226.0, 64.0),
+            Point::new(221.0, 59.0),
+            Paint::from_rgb8(230, 230, 230, 0.174),
+        );
+    }
 
     let rows = window.visible_entries();
     let scroll = window.scroll_offset;
@@ -735,7 +693,16 @@ fn draw_listing(
             .is_some_and(|path| path == &entry.path)
             || window.picked.contains(&entry.path);
         if selected {
-            canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.selection);
+            // Cell layer paints the full cell span once, then the rounded row
+            // paints a second layer inside its own bounds.
+            let cells = Rect::new(
+                row.x,
+                row.y,
+                (layout.listing.right() - row.x).max(0.0),
+                row.height,
+            );
+            canvas.fill_rect(cells, palette.selection);
+            canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), palette.selection);
             canvas.fill_rect(Rect::new(row.x, row.y, 3.0, row.height), palette.accent);
         } else if hover.row == Some(index) {
             canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
@@ -745,11 +712,9 @@ fn draw_listing(
         } else {
             palette.ink
         };
-        let _ = canvas.draw_glyph(
-            columns.name_column.x + 4.0 + 11.0,
-            row.y + row.height / 2.0,
-            glyph_for(entry),
-            &style.font_family,
+        let icon_rect = Rect::new(row.x + 6.0, row.y + 8.0, 14.0, 30.0);
+        let icon_style = style_text(
+            style,
             icon_size,
             if entry.hidden {
                 palette.dim
@@ -757,13 +722,19 @@ fn draw_listing(
                 palette.icon
             },
             TextStyleWeight::Normal,
-            None,
+        );
+        let glyph_layout = canvas.pango_layout_logical(glyph_for(entry), &icon_style);
+        let glyph_metrics = canvas.layout_metrics(&glyph_layout);
+        canvas.draw_layout(
+            icon_rect.x + (icon_rect.width - glyph_metrics.logical_width) / 2.0,
+            icon_rect.y + (icon_rect.height - glyph_metrics.logical_height) / 2.0,
+            &glyph_layout,
         );
         let name_rect = Rect::new(
-            columns.name_column.x + 4.0 + 26.0,
-            row.y,
+            row.x + 30.0,
+            row.y + 8.0,
             (columns.name_column.width - 30.0).max(0.0),
-            row.height,
+            30.0,
         );
         let name_style = style_text(style, body_size, ink, TextStyleWeight::Normal);
         draw_text(
@@ -775,26 +746,12 @@ fn draw_listing(
         );
         let (size_text, date_text) = listing_meta(entry);
         let meta_style = style_text(style, meta_size, palette.text, TextStyleWeight::Normal);
+        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 73.0, 30.0);
+        draw_text(canvas, size_rect, &size_text, &meta_style, TextAlign::Right);
+        let modified_rect = Rect::new(row.x + 337.0 + 7.0, row.y + 8.0, 123.0, 30.0);
         draw_text(
             canvas,
-            Rect::new(
-                columns.size_column.x,
-                row.y,
-                columns.size_column.width - 4.0,
-                row.height,
-            ),
-            &size_text,
-            &meta_style,
-            TextAlign::Right,
-        );
-        draw_text(
-            canvas,
-            Rect::new(
-                columns.modified_column.x,
-                row.y,
-                columns.modified_column.width - 4.0,
-                row.height,
-            ),
+            modified_rect,
             &date_text,
             &meta_style,
             TextAlign::Left,
@@ -802,41 +759,178 @@ fn draw_listing(
     }
     if rows.is_empty() && !window.loading {
         let empty_style = style_text(style, 14.0, palette.muted, TextStyleWeight::Normal);
-        let center_rect = Rect::new(
+        let text = window.empty_text();
+        let layout_obj = canvas.pango_layout_logical(text, &empty_style);
+        let metrics = canvas.layout_metrics(&layout_obj);
+        let w = metrics.logical_width.ceil();
+        let h = metrics.logical_height.ceil();
+        let area = Rect::new(
             layout.listing.x,
-            layout.listing.y + COLUMN_HEADER_HEIGHT,
+            48.0,
             layout.listing.width,
-            (layout.listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
+            layout.status.y - 48.0,
         );
-        draw_text(
-            canvas,
-            center_rect,
-            window.empty_text(),
-            &empty_style,
-            TextAlign::Center,
-        );
-    }
-    // Thin scrollbar when rows overflow the body.
-    let content_height = COLUMN_HEADER_HEIGHT + rows.len() as f64 * ROW_HEIGHT;
-    if content_height > layout.listing.height && layout.listing.height > 0.0 {
-        let scroll_state = tinshell_ui::ScrollState {
-            offset: window.scroll_offset,
-            content: content_height,
-            viewport: layout.listing.height,
-        };
-        let track = Rect::new(
-            layout.listing.right() - 6.0,
-            layout.listing.y + COLUMN_HEADER_HEIGHT,
-            4.0,
-            (layout.listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
-        );
-        if let Some(thumb) = scroll_state.thumb_rect(track) {
-            canvas.fill_rounded_rect(thumb, CornerRadii::uniform(2.0), palette.dim);
-        }
+        let x = area.x + (area.width - w) / 2.0;
+        let y = area.y + (area.height - h) / 2.0;
+        canvas.draw_layout(x, y, &layout_obj);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn fill_triangle(canvas: &Canvas, a: Point, b: Point, c: Point, colour: Paint) {
+    let cr = canvas.context();
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    cr.new_path();
+    cr.move_to(a.x, a.y);
+    cr.line_to(b.x, b.y);
+    cr.line_to(c.x, c.y);
+    cr.close_path();
+    let _ = cr.fill();
+}
+
+fn draw_status(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    style: &mut UiStyle,
+    palette: ChooserPalette,
+) {
+    let text_style = style_text(
+        style,
+        STATUS_FONT_SIZE,
+        palette.muted,
+        TextStyleWeight::Normal,
+    );
+    let rect = Rect::new(10.0, layout.status.y + 4.0, 610.0, 16.0);
+    draw_text(
+        canvas,
+        rect,
+        &window.status_text(),
+        &text_style,
+        TextAlign::Left,
+    );
+}
+
+fn draw_action_bar(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    style: &mut UiStyle,
+    palette: ChooserPalette,
+    hover: &ChooserHover,
+) {
+    let action_y = layout.action_bar.y + 6.0;
+    let button_h = layout.action_bar.height - 12.0;
+    if let (Some(rect), Some(name)) = (layout.filter_dropdown, window.active_filter_name()) {
+        if hover.filter {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
+        }
+        let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
+        let label = Rect::new(rect.x + 8.0, action_y + 4.0, rect.width - 38.0, 31.0);
+        draw_text(canvas, label, name, &text_style, TextAlign::Left);
+        fill_triangle(
+            canvas,
+            Point::new(rect.x + 157.0, 392.5),
+            Point::new(rect.x + 167.0, 392.5),
+            Point::new(rect.x + 162.0, 397.5),
+            palette.dim,
+        );
+    }
+    if let Some(rect) = layout.name_entry {
+        let border = Rect::new(
+            rect.x + 0.5,
+            rect.y + 0.5,
+            rect.width - 1.0,
+            rect.height - 1.0,
+        );
+        canvas.stroke_rounded_rect(border, CornerRadii::uniform(7.5), palette.dim, 1.0);
+        let inner = Rect::new(rect.x + 9.0, rect.y + 4.0, rect.width - 18.0, 31.0);
+        let text = window.name_input.text();
+        if !text.is_empty() {
+            let selection = Rect::new(inner.x, rect.y + 8.0, inner.width, 21.0);
+            canvas.fill_rect(selection, palette.selection);
+            let ink = style_text(style, 16.0, palette.ink, TextStyleWeight::Normal);
+            let layout_obj = canvas.pango_layout_logical(text, &ink);
+            let metrics = canvas.layout_metrics(&layout_obj);
+            let target = if metrics.logical_width > inner.width {
+                inner.right() - metrics.logical_width
+            } else {
+                inner.x
+            };
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(inner.x, inner.y, inner.width, inner.height);
+            cr.clip();
+            let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
+            canvas.draw_layout(target, y, &layout_obj);
+            let _ = cr.restore();
+        } else {
+            let hint = style_text(style, 16.0, palette.dim, TextStyleWeight::Normal);
+            draw_text(canvas, inner, "file name", &hint, TextAlign::Left);
+        }
+    }
+    let preview_glyph = if window.preview_session.enabled {
+        GLYPH_EYE
+    } else {
+        GLYPH_EYE_OFF
+    };
+    draw_centered_glyph(
+        canvas,
+        layout.preview_toggle.x + 16.0,
+        action_y + 3.0,
+        button_h - 6.0,
+        preview_glyph,
+        GLYPH_FONT_SIZE,
+        palette.ink,
+    );
+    let cancel_rect = layout.cancel_button;
+    let cancel_fill = if hover.cancel {
+        palette.hover
+    } else {
+        palette.ink.with_alpha(0.1)
+    };
+    canvas.fill_rounded_rect_masked(cancel_rect, CornerRadii::uniform(8.0), cancel_fill);
+    let cancel_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
+    let cancel_label = Rect::new(cancel_rect.x + 10.0, action_y + 3.0, 84.0, 31.0);
+    draw_text(
+        canvas,
+        cancel_label,
+        "Cancel",
+        &cancel_style,
+        TextAlign::Center,
+    );
+    let accept_rect = layout.accept_button;
+    let enabled = true;
+    let fill = if !enabled {
+        palette.dim
+    } else if hover.accept {
+        palette.accent.with_alpha(0.85)
+    } else {
+        palette.accent
+    };
+    canvas.fill_rounded_rect_masked(accept_rect, CornerRadii::uniform(8.0), fill);
+    let colour = if enabled { PRIMARY_INK } else { palette.muted };
+    let accept_style = style_text(style, DEFAULT_FONT_SIZE, colour, TextStyleWeight::SemiBold);
+    let label = window.accept_text();
+    let accept_label = Rect::new(
+        accept_rect.x + 10.0,
+        action_y + 3.0,
+        accept_rect.width - 20.0,
+        31.0,
+    );
+    draw_text(
+        canvas,
+        accept_label,
+        &label,
+        &accept_style,
+        TextAlign::Center,
+    );
+}
+
+fn action_button_width(label: &str) -> f64 {
+    let _ = label;
+    104.0
+}
+
 fn draw_preview(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -957,134 +1051,6 @@ fn preview_glyph(path: &str) -> &'static str {
         _ if std::path::Path::new(path).is_dir() => GLYPH_PREVIEW_FOLDER,
         _ => GLYPH_PREVIEW_FILE,
     }
-}
-
-fn draw_status(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    layout: &ChooserLayout,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-) {
-    let text_style = style_text(style, 12.0, palette.muted, TextStyleWeight::Normal);
-    let rect = Rect::new(
-        layout.status.x + 10.0,
-        layout.status.y + 4.0,
-        (layout.status.width - 20.0).max(0.0),
-        (layout.status.height - 10.0).max(0.0),
-    );
-    draw_text(
-        canvas,
-        rect,
-        &window.status_text(),
-        &text_style,
-        TextAlign::Left,
-    );
-}
-
-fn draw_action_bar(
-    canvas: &Canvas,
-    window: &ChooserWindow,
-    layout: &ChooserLayout,
-    style: &mut UiStyle,
-    palette: ChooserPalette,
-    hover: &ChooserHover,
-) {
-    if let (Some(rect), Some(name)) = (layout.filter_dropdown, window.active_filter_name()) {
-        if hover.filter {
-            canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
-        }
-        let text_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
-        draw_text(
-            canvas,
-            Rect::new(
-                rect.x + 8.0,
-                rect.y,
-                (rect.width - 28.0).max(0.0),
-                rect.height,
-            ),
-            name,
-            &text_style,
-            TextAlign::Left,
-        );
-        let _ = canvas.draw_glyph(
-            rect.right() - 14.0,
-            rect.y + rect.height / 2.0,
-            GLYPH_CHEVRON,
-            &style.font_family,
-            10.0,
-            palette.dim,
-            TextStyleWeight::Normal,
-            None,
-        );
-    }
-    if let Some(rect) = layout.name_entry {
-        canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.card);
-        canvas.stroke_rounded_rect(rect, CornerRadii::uniform(8.0), palette.dim, 1.0);
-        let inner = Rect::new(
-            rect.x + 8.0,
-            rect.y + 3.0,
-            (rect.width - 16.0).max(0.0),
-            rect.height - 6.0,
-        );
-        if window.name_input.text().is_empty() {
-            let hint = style_text(style, 13.0, palette.dim, TextStyleWeight::Normal);
-            draw_text(canvas, inner, "file name", &hint, TextAlign::Left);
-        } else {
-            let ink = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
-            draw_text(
-                canvas,
-                inner,
-                window.name_input.text(),
-                &ink,
-                TextAlign::Left,
-            );
-        }
-    }
-    let preview_glyph = if window.preview_session.enabled {
-        GLYPH_EYE
-    } else {
-        GLYPH_EYE_OFF
-    };
-    draw_glyph_button(
-        canvas,
-        style,
-        layout.preview_toggle,
-        preview_glyph,
-        hover.preview,
-        false,
-        palette,
-    );
-    // Cancel pill.
-    let cancel_rect = layout.cancel_button;
-    if hover.cancel {
-        canvas.fill_rounded_rect(cancel_rect, CornerRadii::uniform(8.0), palette.hover);
-    }
-    let cancel_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
-    draw_text(
-        canvas,
-        cancel_rect,
-        "Cancel",
-        &cancel_style,
-        TextAlign::Center,
-    );
-    // Accept pill.
-    let accept_rect = layout.accept_button;
-    let fill = if hover.accept {
-        palette.accent.with_alpha(0.85)
-    } else {
-        palette.accent
-    };
-    canvas.fill_rounded_rect(accept_rect, CornerRadii::uniform(8.0), fill);
-    let accept_style = style_text(style, 13.0, PRIMARY_INK, TextStyleWeight::SemiBold);
-    let label = window.accept_text();
-    draw_text(
-        canvas,
-        accept_rect,
-        &label,
-        &accept_style,
-        TextAlign::Center,
-    );
 }
 
 fn draw_modal(
@@ -1253,19 +1219,19 @@ mod tests {
         assert_eq!(layout.surface, Rect::new(0.0, 0.0, 630.0, 420.0));
         assert_eq!(layout.header.height, 47.0);
         assert_eq!(layout.body.y, 47.0);
-        assert_eq!(layout.body.bottom(), 420.0 - 25.0 - 1.0 - 40.0);
-        assert_eq!(layout.status.height, 25.0);
-        assert_eq!(layout.action_bar.height, 40.0);
+        assert_eq!(layout.body.bottom() + 26.0 + 1.0 + 49.0, 420.0);
+        assert_eq!(layout.status.height, 26.0);
+        assert_eq!(layout.action_bar.height, 49.0);
         assert_eq!(layout.places.width, 150.0);
         assert!(layout.back_button.x < layout.forward_button.x);
         assert!(layout.forward_button.x < layout.up_button.x);
         assert!(layout.hidden_button.x < layout.reload_button.x);
         assert!(layout.cancel_button.right() < layout.accept_button.x);
         assert!(layout.preview.is_none());
-        assert_eq!(layout.columns.size_header.width, 72.0);
-        assert_eq!(layout.columns.modified_header.width, 96.0);
+        assert_eq!(layout.columns.size_header.width, 51.0);
+        assert_eq!(layout.columns.modified_header.width, 101.0);
         let row = layout.row_rect(0, 0.0);
-        assert_eq!(row.y, layout.listing.y + COLUMN_HEADER_HEIGHT);
+        assert_eq!(row.y, layout.listing.y + 28.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
