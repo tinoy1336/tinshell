@@ -373,6 +373,36 @@ fn draw_text(
     metrics
 }
 
+fn draw_header_text(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &tinshell_draw::TextStyle,
+) -> tinshell_draw::LayoutMetrics {
+    let layout = canvas.pango_layout_logical(text, style);
+    let metrics = canvas.layout_metrics(&layout);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let x = rect.x;
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let cr = canvas.context();
+    let matrix = cr.matrix();
+    let ink_right = matrix.xx() * (x + metrics.ink_x + metrics.ink_width) + matrix.x0();
+    let clip_right = ink_right.round();
+    cr.push_group();
+    canvas.draw_layout(x, y, &layout);
+    let pattern = cr.pop_group().expect("group pattern");
+    let _ = cr.save();
+    cr.identity_matrix();
+    cr.new_path();
+    cr.rectangle(0.0, 0.0, clip_right, 2000.0);
+    cr.clip();
+    cr.set_matrix(matrix);
+    let _ = cr.set_source(&pattern);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    metrics
+}
+
 fn draw_centered_glyph(
     canvas: &Canvas,
     cx: f64,
@@ -694,27 +724,9 @@ fn draw_listing(
             palette.muted,
             TextStyleWeight::Bold,
         );
-        draw_text(
-            canvas,
-            columns.name_header,
-            "name",
-            &header_style,
-            TextAlign::Left,
-        );
-        draw_text(
-            canvas,
-            columns.size_header,
-            "size",
-            &header_style,
-            TextAlign::Left,
-        );
-        draw_text(
-            canvas,
-            columns.modified_header,
-            "modified",
-            &header_style,
-            TextAlign::Left,
-        );
+        draw_header_text(canvas, columns.name_header, "name", &header_style);
+        draw_header_text(canvas, columns.size_header, "size", &header_style);
+        draw_header_text(canvas, columns.modified_header, "modified", &header_style);
         fill_triangle(
             canvas,
             Point::new(216.0, 64.0),
