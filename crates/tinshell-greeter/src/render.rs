@@ -188,7 +188,7 @@ fn measure_text(text: &str, style: &TextStyle, wrap_width: Option<f64>) -> (f64,
     let canvas = Canvas::new(&cr);
     let mut fitted = style.clone();
     fitted.wrap_width = wrap_width;
-    let layout = canvas.pango_layout(text, &fitted);
+    let layout = canvas.pango_layout_logical(text, &fitted);
     let metrics = canvas.layout_metrics(&layout);
     (metrics.logical_width, metrics.logical_height)
 }
@@ -207,7 +207,7 @@ fn style_for(
 /// Measure the two-line status reserve at the field width.
 pub fn status_reserve_height(palette: &GreeterPalette, field_width: f64) -> f64 {
     let style = style_for(palette, STATUS_SIZE, palette.text, TextStyleWeight::Normal);
-    measure_text("Ag\nAg", &style, Some(field_width)).1
+    measure_text("Ag\nAg", &style, Some(field_width)).1.ceil()
 }
 
 /// Compute the card and field rectangles for one screen.
@@ -224,7 +224,9 @@ pub fn card_layout(scene: &CardScene<'_>) -> CardLayout {
         let time_style = style_for(palette, TIME_SIZE, palette.text, TextStyleWeight::Bold);
         let date_style = style_for(palette, DATE_SIZE, palette.text, TextStyleWeight::Normal);
         let (_, time_h) = measure_text("00:00", &time_style, None);
+        let time_h = time_h.round();
         let (_, date_h) = measure_text("Ag", &date_style, None);
+        let date_h = date_h.round();
         let time = Rect::new(0.0, cursor_y, content_width, time_h);
         cursor_y += time_h + CLOCK_LABEL_GAP;
         let date = Rect::new(0.0, cursor_y, content_width, date_h);
@@ -256,7 +258,7 @@ pub fn card_layout(scene: &CardScene<'_>) -> CardLayout {
         EYE_BOX,
     );
 
-    let status_height = status_reserve_height(palette, field_width);
+    let status_height = status_reserve_height(palette, content_width);
     let status = Rect::new(0.0, cursor_y, content_width, status_height);
     cursor_y += status_height + STATUS_MARGIN_BOTTOM;
 
@@ -271,13 +273,14 @@ pub fn card_layout(scene: &CardScene<'_>) -> CardLayout {
             sessions_empty = Some(Rect::new(0.0, cursor_y, content_width, empty_h));
             cursor_y += empty_h + SESSIONS_MARGIN_BOTTOM;
         } else {
-            let style = style_for(palette, SESSION_SIZE, palette.text, TextStyleWeight::Normal);
-            let button_h = measure_text("Ag", &style, None).1 + SESSION_PAD_Y * 2.0 + 2.0;
+            let style = style_for(palette, SESSION_SIZE, palette.text, TextStyleWeight::Bold);
+            let button_h =
+                measure_text("Ag", &style, None).1.ceil().max(24.0) + SESSION_PAD_Y * 2.0 + 2.0;
             let widths: Vec<f64> = state
                 .sessions
                 .iter()
                 .map(|session| {
-                    measure_text(&session.name, &style, None).0 + SESSION_PAD_X * 2.0 + 2.0
+                    measure_text(&session.name, &style, None).0.ceil() + SESSION_PAD_X * 2.0 + 2.0
                 })
                 .collect();
             let total: f64 =
@@ -393,7 +396,7 @@ fn paint_with_alpha(paint: Paint, alpha: f64) -> Paint {
 fn draw_text_at(canvas: &Canvas, rect: Rect, text: &str, style: &TextStyle, align_center: bool) {
     let mut fitted = style.clone();
     fitted.wrap_width = Some(rect.width.max(0.0));
-    let layout = canvas.pango_layout(text, &fitted);
+    let layout = canvas.pango_layout_logical(text, &fitted);
     let metrics = canvas.layout_metrics(&layout);
     let x = if align_center {
         rect.x + (rect.width - metrics.logical_width) / 2.0
@@ -401,8 +404,10 @@ fn draw_text_at(canvas: &Canvas, rect: Rect, text: &str, style: &TextStyle, alig
         rect.x
     };
     let y = rect.y;
-    canvas.draw_text(x, y, text, &fitted);
+    canvas.draw_layout(x, y, &layout);
 }
+
+const TEXT_SHADOW_BLUR: f64 = 2.0;
 
 fn draw_shadowed_line(
     canvas: &Canvas,
@@ -413,19 +418,158 @@ fn draw_shadowed_line(
     shadow_offset: f64,
     align_center: bool,
 ) {
-    let mut shadow_style = style.clone();
-    shadow_style.colour = shadow;
-    shadow_style.wrap_width = None;
-    let layout = canvas.pango_layout(text, &shadow_style);
+    let mut style_fit = style.clone();
+    style_fit.wrap_width = Some(rect.width.max(0.0));
+    let layout = canvas.pango_layout_logical(text, &style_fit);
     let metrics = canvas.layout_metrics(&layout);
     let x = if align_center {
         rect.x + (rect.width - metrics.logical_width) / 2.0
     } else {
         rect.x
     };
-    let y = rect.y;
-    canvas.draw_text(x, y + shadow_offset, text, &shadow_style);
-    draw_text_at(canvas, rect, text, style, align_center);
+    let y = rect.y - 1.0;
+    let mut shadow_style = style_fit;
+    shadow_style.colour = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let shadow_layout = canvas.pango_layout_logical(text, &shadow_style);
+    draw_text_shadow(
+        canvas,
+        &shadow_layout,
+        x,
+        y + shadow_offset,
+        &metrics,
+        shadow,
+        TEXT_SHADOW_BLUR,
+    );
+    canvas.draw_layout(x, y, &layout);
+}
+
+fn draw_text_shadow(
+    canvas: &Canvas,
+    layout: &tinshell_ui::pango::Layout,
+    x: f64,
+    y: f64,
+    metrics: &tinshell_draw::LayoutMetrics,
+    shadow: Paint,
+    blur: f64,
+) {
+    if shadow.a <= 0.0 {
+        return;
+    }
+    let radius = (blur * 1.0) as i32;
+    let clip_radius = (blur * 1.0 * GAUSSIAN_SCALE * 1.5 + 0.5).floor().max(0.0);
+    let margin = clip_radius + 2.0;
+    let origin_x = (x + metrics.logical_x - margin).floor();
+    let origin_y = (y + metrics.logical_y - margin).floor();
+    let width = (metrics.logical_width + margin * 2.0).ceil().max(1.0) as i32;
+    let height = (metrics.logical_height + margin * 2.0).ceil().max(1.0) as i32;
+    let mut mask = match ImageSurface::create(cairo::Format::A8, width, height) {
+        Ok(surface) => surface,
+        Err(_) => return,
+    };
+    {
+        let Ok(mask_cr) = cairo::Context::new(&mask) else {
+            return;
+        };
+        mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        let _ = mask_cr.save();
+        mask_cr.translate(x - origin_x, y - origin_y);
+        tinshell_ui::pangocairo::functions::show_layout(&mask_cr, layout);
+        let _ = mask_cr.restore();
+    }
+    mask.flush();
+    if radius > 1 {
+        let stride = mask.stride() as usize;
+        let height_px = mask.height() as usize;
+        if let Ok(mut data) = mask.data() {
+            box_blur_flags(&mut data, stride, height_px, radius, true, true);
+        }
+        mask.mark_dirty();
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(origin_x, origin_y + 0.25);
+    let pattern = cairo::SurfacePattern::create(&mask);
+    cr.set_source_rgba(shadow.r, shadow.g, shadow.b, shadow.a);
+    let _ = cr.mask(&pattern);
+    let _ = cr.restore();
+}
+
+const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
+
+fn box_blur_flags(
+    buffer: &mut [u8],
+    stride: usize,
+    height: usize,
+    radius: i32,
+    blur_x: bool,
+    blur_y: bool,
+) {
+    if radius <= 1 || stride == 0 || height == 0 || (!blur_x && !blur_y) {
+        return;
+    }
+    let d = (GAUSSIAN_SCALE * f64::from(radius)) as usize;
+    if d == 0 {
+        return;
+    }
+    let width = stride;
+    let mut flipped = vec![0u8; width * height];
+    if blur_y {
+        flip_buffer(&mut flipped, buffer, width, height);
+        blur_rows(&mut flipped, buffer, height, width, d);
+        flip_buffer(buffer, &flipped, height, width);
+    }
+    if blur_x {
+        blur_rows(buffer, &mut flipped, width, height, d);
+    }
+}
+
+fn flip_buffer(dst: &mut [u8], src: &[u8], width: usize, height: usize) {
+    for y in 0..height {
+        for x in 0..width {
+            dst[x * height + y] = src[y * width + x];
+        }
+    }
+}
+
+fn blur_rows(dst: &mut [u8], tmp: &mut [u8], width: usize, height: usize, d: usize) {
+    for y in 0..height {
+        let start = y * width;
+        let row = &mut dst[start..start + width];
+        let temp = &mut tmp[..width];
+        if d % 2 == 1 {
+            blur_xspan(row, temp, width, d, 0);
+            blur_xspan(row, temp, width, d, 0);
+            blur_xspan(row, temp, width, d, 0);
+        } else {
+            blur_xspan(row, temp, width, d, 1);
+            blur_xspan(row, temp, width, d, -1);
+            blur_xspan(row, temp, width, d + 1, 0);
+        }
+    }
+}
+
+fn blur_xspan(row: &mut [u8], tmp: &mut [u8], width: usize, d: usize, shift: i32) {
+    let offset = if d % 2 == 1 {
+        (d / 2) as i32
+    } else {
+        ((d as i32) - shift) / 2
+    };
+    let mut sum: i32 = 0;
+    for i in (offset - d as i32)..(width as i32 + offset) {
+        if i >= 0 && (i as usize) < width {
+            sum += i32::from(row[i as usize]);
+        }
+        if i >= offset {
+            if i >= d as i32 {
+                sum -= i32::from(row[(i - d as i32) as usize]);
+            }
+            let idx = (i - offset) as usize;
+            if idx < width {
+                tmp[idx] = ((sum + (d as i32) / 2) / (d as i32)) as u8;
+            }
+        }
+    }
+    row.copy_from_slice(&tmp[..width]);
 }
 
 fn draw_field(
@@ -435,9 +579,10 @@ fn draw_field(
     field_accent: Paint,
     focused: bool,
 ) {
-    canvas.fill_rounded_rect(rect, CornerRadii::uniform(10.0), palette.glass);
+    let radii = CornerRadii::uniform(12.0);
+    canvas.fill_rounded_rect(rect, radii, palette.glass);
     let border = if focused { field_accent } else { palette.row };
-    canvas.stroke_rounded_rect(rect, CornerRadii::uniform(10.0), border, 1.0);
+    canvas.fill_gsk_border(rect, radii, 1.0, border);
 }
 
 struct EntrySpec<'a> {
@@ -450,9 +595,14 @@ struct EntrySpec<'a> {
 }
 
 fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &EntrySpec<'_>) {
-    let inner_x = rect.x + FIELD_PAD_X;
-    let glyph_zone = rect.width - FIELD_PAD_X * 2.0 - EYE_BOX - SUBMIT_BOX;
-    let inner = Rect::new(inner_x, rect.y, glyph_zone.max(0.0), rect.height);
+    let inner_x = rect.x + 1.0 + FIELD_PAD_X;
+    let glyph_zone = rect.width - 2.0 * (1.0 + FIELD_PAD_X) - EYE_BOX - SUBMIT_BOX;
+    let inner = Rect::new(
+        inner_x,
+        rect.y + 1.0,
+        glyph_zone.max(0.0),
+        (rect.height - 2.0).max(0.0),
+    );
     let _ = canvas.context().save();
     canvas
         .context()
@@ -463,22 +613,22 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
             let style = style_for(
                 palette,
                 spec.size,
-                palette.muted_text,
+                palette.text.with_alpha(palette.text.a * 0.55),
                 TextStyleWeight::Normal,
             );
             let mut fitted = style.clone();
             fitted.wrap_width = Some(inner.width);
-            let layout = canvas.pango_layout(spec.placeholder, &fitted);
+            let layout = canvas.pango_layout_logical(spec.placeholder, &fitted);
             let metrics = canvas.layout_metrics(&layout);
             let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
-            canvas.draw_text(inner.x, y, spec.placeholder, &fitted);
+            canvas.draw_layout(inner.x, y, &layout);
         }
     } else {
         let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
         let mut fitted = style.clone();
         fitted.wrap_width = Some(inner.width);
         fitted.ellipsize = true;
-        let layout = canvas.pango_layout(spec.text, &fitted);
+        let layout = canvas.pango_layout_logical(spec.text, &fitted);
         let metrics = canvas.layout_metrics(&layout);
         let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
         canvas.draw_text(inner.x, y, spec.text, &fitted);
@@ -488,12 +638,13 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
         let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
         let mut fitted = style.clone();
         fitted.wrap_width = None;
-        let layout = canvas.pango_layout(&visible, &fitted);
+        let layout = canvas.pango_layout_logical(&visible, &fitted);
         let metrics = canvas.layout_metrics(&layout);
         let caret_x = inner.x + metrics.logical_width;
-        let caret_h = spec.size + 4.0;
+        let probe = canvas.pango_layout_logical("Ag", &fitted);
+        let caret_h = canvas.layout_metrics(&probe).logical_height.ceil();
         let caret_y = inner.y + (inner.height - caret_h) / 2.0;
-        canvas.fill_rect(Rect::new(caret_x, caret_y, 1.5, caret_h), spec.colour);
+        canvas.fill_rect(Rect::new(caret_x, caret_y, 1.0, caret_h), spec.colour);
     }
     let _ = canvas.context().restore();
 }
@@ -545,7 +696,7 @@ fn draw_session_row(
         draw_text_at(canvas, rect, "No sessions available", &style, false);
         return;
     }
-    let style = style_for(palette, SESSION_SIZE, palette.text, TextStyleWeight::Normal);
+    let style = style_for(palette, SESSION_SIZE, palette.text, TextStyleWeight::Bold);
     for (index, rect) in layout.session_buttons.iter().enumerate() {
         let selected = state.selected_session == Some(index);
         let hovered_button = hovered == Some(WidgetId(ID_SESSION_BASE + index as u64));
@@ -554,15 +705,19 @@ fn draw_session_row(
         } else {
             palette.glass
         };
-        canvas.fill_rounded_rect(*rect, CornerRadii::uniform(SESSION_RADIUS), fill);
+        let radii = CornerRadii::uniform(SESSION_RADIUS);
+        canvas.fill_rounded_rect(*rect, radii, fill);
         let border = if selected {
             palette.accent
         } else {
             palette.row
         };
-        canvas.stroke_rounded_rect(*rect, CornerRadii::uniform(SESSION_RADIUS), border, 1.0);
+        canvas.fill_gsk_border(*rect, radii, 1.0, border);
         if let Some(session) = state.sessions.get(index) {
-            draw_text_at(canvas, *rect, &session.name, &style, true);
+            let metrics = measure_text(&session.name, &style, Some(rect.width));
+            let y = rect.y + (rect.height - metrics.1) / 2.0 - 1.0;
+            let centred = Rect::new(rect.x, y, rect.width, metrics.1);
+            draw_text_at(canvas, centred, &session.name, &style, true);
         }
     }
 }
@@ -601,9 +756,10 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
             Some(())
         });
         if painted.is_none() {
+            let round = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() / 255.0;
             canvas.fill_rect(
                 Rect::new(0.0, 0.0, scene.width, scene.height),
-                Paint::new(glass.r, glass.g, glass.b, 1.0),
+                Paint::new(round(glass.r), round(glass.g), round(glass.b), 1.0),
             );
         }
     }
@@ -790,7 +946,7 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
     let scene = DockScene::manual(&strip.config, &geometry, entries, &clock, &samples);
     let cr = canvas.context();
     let _ = cr.save();
-    cr.translate(origin_x, origin_y);
+    cr.translate(origin_x, origin_y + 0.25);
     draw_scene(canvas, &scene);
     let _ = cr.restore();
 }
