@@ -107,12 +107,27 @@ pub fn paint_image_region(
     }
     let cr = canvas.context();
     let _ = cr.save();
+    let sx = source.width / dest.width;
+    let sy = source.height / dest.height;
+    let pattern = cairo::SurfacePattern::create(surface);
+    pattern.set_extend(cairo::Extend::Pad);
+    pattern.set_matrix(cairo::Matrix::new(
+        sx,
+        0.0,
+        0.0,
+        sy,
+        source.x - dest.x * sx,
+        source.y - dest.y * sy,
+    ));
+    let _ = cr.set_source(&pattern);
+    cr.new_path();
     cr.rectangle(dest.x, dest.y, dest.width, dest.height);
-    cr.clip();
-    cr.translate(dest.x, dest.y);
-    cr.scale(dest.width / source.width, dest.height / source.height);
-    let _ = cr.set_source_surface(surface, -source.x, -source.y);
-    let _ = cr.paint_with_alpha(alpha.clamp(0.0, 1.0));
+    if alpha >= 1.0 {
+        let _ = cr.fill();
+    } else {
+        cr.clip();
+        let _ = cr.paint_with_alpha(alpha.clamp(0.0, 1.0));
+    }
     let _ = cr.restore();
 }
 
