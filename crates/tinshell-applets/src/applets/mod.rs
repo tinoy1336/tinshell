@@ -1,0 +1,78 @@
+//! Applet module registry. Each module file is owned independently.
+
+pub mod battery;
+pub mod bluetooth;
+pub mod brightness;
+pub mod keyboard;
+pub mod lock_session;
+pub mod media;
+pub mod performance;
+pub mod power;
+pub mod screengrab;
+pub mod volume;
+pub mod wifi;
+pub mod workspaces;
+
+pub use battery::BatteryApplet;
+pub use bluetooth::BluetoothApplet;
+pub use brightness::BrightnessApplet;
+pub use keyboard::KeyboardApplet;
+pub use lock_session::LockSessionApplet;
+pub use media::MediaApplet;
+pub use performance::PerformanceApplet;
+pub use power::PowerApplet;
+pub use screengrab::ScreengrabApplet;
+pub use volume::VolumeApplet;
+pub use wifi::WifiApplet;
+pub use workspaces::WorkspacesApplet;
+
+use crate::applet::Applet;
+
+/// Build one applet module by its config key.
+pub fn from_key(key: &str) -> Option<Box<dyn Applet>> {
+    match key {
+        "performance" => Some(Box::new(PerformanceApplet::new())),
+        "battery" => Some(Box::new(BatteryApplet::new())),
+        "media" => Some(Box::new(MediaApplet::new())),
+        "volume" => Some(Box::new(VolumeApplet::new())),
+        "brightness" => Some(Box::new(BrightnessApplet::new())),
+        "screengrab" => Some(Box::new(ScreengrabApplet::new())),
+        "wifi" => Some(Box::new(WifiApplet::new())),
+        "bluetooth" => Some(Box::new(BluetoothApplet::new())),
+        "workspaces" => Some(Box::new(WorkspacesApplet::new())),
+        "keyboard" => Some(Box::new(KeyboardApplet::new())),
+        "lockSession" => Some(Box::new(lock_session::LockSessionApplet::new())),
+        "power" => Some(Box::new(PowerApplet::new())),
+        _ => None,
+    }
+}
+
+/// Keys shipped in the dock defaults.
+pub const DEFAULT_APPLETS: [&str; 12] = [
+    "performance",
+    "battery",
+    "media",
+    "volume",
+    "brightness",
+    "screengrab",
+    "wifi",
+    "bluetooth",
+    "workspaces",
+    "keyboard",
+    "lockSession",
+    "power",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_default_applet_builds_and_unknown_key_is_none() {
+        for key in DEFAULT_APPLETS {
+            let applet = from_key(key).unwrap_or_else(|| panic!("missing applet {key}"));
+            assert_eq!(applet.key(), key);
+        }
+        assert!(from_key("clock").is_none());
+    }
+}

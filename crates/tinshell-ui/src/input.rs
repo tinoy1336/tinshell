@@ -1,0 +1,342 @@
+//! Pointer, touch, scroll and key state routing over a [`HitMap`].
+
+use tinshell_draw::Point;
+
+use crate::hit::{HitMap, WidgetId};
+
+/// Keyboard modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub super_key: bool,
+}
+
+/// Key identity independent of the Wayland seat keymap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Character(char),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Function(u32),
+}
+
+/// Pointer button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Middle,
+    Right,
+    Other(u32),
+}
+
+/// Device that produced an input event. Touch motion never moves the pointer
+/// cursor and never changes hover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSource {
+    Pointer,
+    Touch,
+}
+
+/// Input event passed to [`UiInput::dispatch`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    PointerMove {
+        point: Point,
+        source: InputSource,
+    },
+    PointerDown {
+        point: Point,
+        button: PointerButton,
+        source: InputSource,
+    },
+    PointerUp {
+        point: Point,
+        button: PointerButton,
+        source: InputSource,
+    },
+    PointerLeave {
+        source: InputSource,
+    },
+    Scroll {
+        point: Point,
+        dy: f64,
+    },
+    Key {
+        key: Key,
+        modifiers: Modifiers,
+        pressed: bool,
+    },
+}
+
+/// High-level effect produced by one input event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEffect {
+    None,
+    Hover(Option<WidgetId>),
+    Press(WidgetId),
+    Click(WidgetId),
+    Scroll {
+        target: WidgetId,
+        dy: f64,
+    },
+    Key {
+        target: Option<WidgetId>,
+        key: Key,
+        modifiers: Modifiers,
+        pressed: bool,
+    },
+}
+
+/// Key event with its modifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub key: Key,
+    pub modifiers: Modifiers,
+    pub pressed: bool,
+}
+
+/// Persistent hover, focus, press and touch state for one UI surface.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiInput {
+    pub pointer: Option<Point>,
+    pub touch_point: Option<Point>,
+    pub hovered: Option<WidgetId>,
+    pub focused: Option<WidgetId>,
+    pub pressed: Option<WidgetId>,
+}
+
+impl UiInput {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when a real pointer (not touch) rests over `id`.
+    pub fn pointer_over(&self, hits: &HitMap, id: WidgetId) -> bool {
+        self.pointer
+            .and_then(|point| hits.hit(point))
+            .is_some_and(|hit| hit == id)
+    }
+
+    /// Route one event through the current frame hit map.
+    pub fn dispatch(&mut self, event: &InputEvent, hits: &HitMap) -> InputEffect {
+        match event {
+            InputEvent::PointerMove { point, source } => {
+                if *source == InputSource::Touch {
+                    self.touch_point = Some(*point);
+                    return InputEffect::None;
+                }
+                self.pointer = Some(*point);
+                let next = hits.hit(*point);
+                if next != self.hovered {
+                    self.hovered = next;
+                    InputEffect::Hover(next)
+                } else {
+                    InputEffect::None
+                }
+            }
+            InputEvent::PointerLeave { source } => {
+                if *source == InputSource::Touch {
+                    self.touch_point = None;
+                    return InputEffect::None;
+                }
+                self.pointer = None;
+                if self.hovered.take().is_some() {
+                    return InputEffect::Hover(None);
+                }
+                InputEffect::None
+            }
+            InputEvent::PointerDown { point, .. } => {
+                let target = hits.hit(*point);
+                self.focused = hits.resolve_focus(target);
+                self.pressed = target;
+                match target {
+                    Some(id) => InputEffect::Press(id),
+                    None => InputEffect::None,
+                }
+            }
+            InputEvent::PointerUp { point, .. } => {
+                let target = hits.hit(*point);
+                let pressed = self.pressed.take();
+                match (pressed, target) {
+                    (Some(pressed), Some(released)) if pressed == released => {
+                        InputEffect::Click(released)
+                    }
+                    _ => InputEffect::None,
+                }
+            }
+            InputEvent::Scroll { point, dy } => match hits.scroll_target(*point) {
+                Some(target) => InputEffect::Scroll { target, dy: *dy },
+                None => InputEffect::None,
+            },
+            InputEvent::Key {
+                key,
+                modifiers,
+                pressed,
+            } => InputEffect::Key {
+                target: self.focused,
+                key: *key,
+                modifiers: *modifiers,
+                pressed: *pressed,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hit::{HitMap, HitRegion};
+    use tinshell_draw::{Point, Rect};
+
+    fn map() -> HitMap {
+        let mut map = HitMap::new();
+        map.push(HitRegion::new(WidgetId(1), Rect::new(0.0, 0.0, 100.0, 100.0)).scrollable());
+        map.push(HitRegion::new(WidgetId(2), Rect::new(10.0, 10.0, 20.0, 20.0)).focusable());
+        map
+    }
+
+    #[test]
+    fn pointer_motion_hovers_and_touch_motion_does_not() {
+        let hits = map();
+        let mut input = UiInput::new();
+        let touch = input.dispatch(
+            &InputEvent::PointerMove {
+                point: Point::new(15.0, 15.0),
+                source: InputSource::Touch,
+            },
+            &hits,
+        );
+        assert_eq!(touch, InputEffect::None);
+        assert_eq!(input.pointer, None);
+        assert_eq!(input.touch_point, Some(Point::new(15.0, 15.0)));
+        let hover = input.dispatch(
+            &InputEvent::PointerMove {
+                point: Point::new(15.0, 15.0),
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(hover, InputEffect::Hover(Some(WidgetId(2))));
+        assert_eq!(input.hovered, Some(WidgetId(2)));
+        assert!(input.pointer_over(&hits, WidgetId(2)));
+    }
+
+    #[test]
+    fn press_and_release_on_same_region_clicks_and_focuses() {
+        let hits = map();
+        let mut input = UiInput::new();
+        let down = input.dispatch(
+            &InputEvent::PointerDown {
+                point: Point::new(12.0, 12.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(down, InputEffect::Press(WidgetId(2)));
+        assert_eq!(input.focused, Some(WidgetId(2)));
+        let up = input.dispatch(
+            &InputEvent::PointerUp {
+                point: Point::new(12.0, 12.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(up, InputEffect::Click(WidgetId(2)));
+        assert!(input.pressed.is_none());
+        let miss = input.dispatch(
+            &InputEvent::PointerDown {
+                point: Point::new(12.0, 12.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(miss, InputEffect::Press(WidgetId(2)));
+        let away = input.dispatch(
+            &InputEvent::PointerUp {
+                point: Point::new(50.0, 50.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(away, InputEffect::None);
+    }
+
+    #[test]
+    fn click_outside_clears_focus_and_scroll_routes_to_topmost_scrollable() {
+        let hits = map();
+        let mut input = UiInput::new();
+        input.dispatch(
+            &InputEvent::PointerDown {
+                point: Point::new(12.0, 12.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(input.focused, Some(WidgetId(2)));
+        input.dispatch(
+            &InputEvent::PointerDown {
+                point: Point::new(200.0, 200.0),
+                button: PointerButton::Left,
+                source: InputSource::Pointer,
+            },
+            &hits,
+        );
+        assert_eq!(input.focused, None);
+        let scroll = input.dispatch(
+            &InputEvent::Scroll {
+                point: Point::new(12.0, 12.0),
+                dy: 3.0,
+            },
+            &hits,
+        );
+        assert_eq!(
+            scroll,
+            InputEffect::Scroll {
+                target: WidgetId(1),
+                dy: 3.0
+            }
+        );
+    }
+
+    #[test]
+    fn key_events_report_current_focus() {
+        let hits = map();
+        let mut input = UiInput::new();
+        input.focused = Some(WidgetId(2));
+        let effect = input.dispatch(
+            &InputEvent::Key {
+                key: Key::Character('a'),
+                modifiers: Modifiers::default(),
+                pressed: true,
+            },
+            &hits,
+        );
+        assert_eq!(
+            effect,
+            InputEffect::Key {
+                target: Some(WidgetId(2)),
+                key: Key::Character('a'),
+                modifiers: Modifiers::default(),
+                pressed: true,
+            }
+        );
+    }
+}

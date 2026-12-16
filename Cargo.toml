@@ -12,6 +12,17 @@ members = [
   "crates/tinshell-ipc",
   "crates/tinshell-services",
   "crates/tinshell-slice",
+  "crates/tinshell-app",
+  "crates/tinshell-ui",
+  "crates/tinshell-dock",
+  "crates/tinshell-applets",
+  "crates/tinshell-launcher",
+  "crates/tinshell-notifications",
+  "crates/tinshell-clipboard",
+  "crates/tinshell-keyboard",
+  "crates/tinshell-promptd",
+  "crates/tinshell-polkit",
+  "crates/tinshell-portal",
 ]
 
 [workspace.package]
@@ -31,6 +42,8 @@ pango = "0.22.9"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+calloop = "0.14.5"
+calloop-wayland-source = "0.4.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

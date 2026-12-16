@@ -1,0 +1,17 @@
+[package]
+name = "tinshell-polkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tinshell-app = { path = "../tinshell-app" }
+tinshell-ipc = { path = "../tinshell-ipc" }
+tinshell-paths = { path = "../tinshell-paths" }
+tinshell-services = { path = "../tinshell-services" }
+
+[lints]
+workspace = true

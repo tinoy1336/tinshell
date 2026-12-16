@@ -41,6 +41,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "calloop"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43b32313e937c8721c9d17ee9bf60699a6402b4b7c2cb6ac1bee0ffcaa4b4e5e"
+dependencies = [
+ "bitflags",
+ "polling",
+ "rustix",
+ "tracing",
+]
+
+[[package]]
+name = "calloop-wayland-source"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a880c6498e560cfad23e5a13ef48fcbc3a30839df17a421c5d265c4d9458e26"
+dependencies = [
+ "calloop",
+ "rustix",
+ "wayland-backend",
+ "wayland-client",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -67,6 +91,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "concurrent-queue"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -74,6 +107,12 @@ checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypto-common"
@@ -114,7 +153,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -222,7 +261,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -291,6 +330,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hermit-abi"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,6 +362,12 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"
@@ -385,6 +436,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "polling"
+version = "3.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef68681b8567f8908e84dbaf3e0ca8d6200671d9c4b6b791b6ced20341465bb"
+dependencies = [
+ "cfg-if",
+ "concurrent-queue",
+ "hermit-abi",
+ "pin-project-lite",
+ "rustix",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -421,7 +486,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -557,6 +622,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-app"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "calloop",
+ "calloop-wayland-source",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-log",
+ "tinshell-paths",
+ "tinshell-services",
+ "tinshell-state",
+ "tinshell-window",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "tinshell-applets"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-theme",
+ "tinshell-ui",
+ "tinshell-window",
+]
+
+[[package]]
+name = "tinshell-clipboard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+]
+
+[[package]]
 name = "tinshell-config"
 version = "0.1.0"
 dependencies = [
@@ -565,6 +685,25 @@ dependencies = [
  "thiserror",
  "tinshell-fs",
  "tinshell-paths",
+]
+
+[[package]]
+name = "tinshell-dock"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-applets",
+ "tinshell-config",
+ "tinshell-draw",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-theme",
+ "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]
@@ -591,6 +730,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-keyboard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+]
+
+[[package]]
+name = "tinshell-launcher"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
+]
+
+[[package]]
 name = "tinshell-log"
 version = "0.1.0"
 dependencies = [
@@ -598,10 +767,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-notifications"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-services",
+ "tinshell-state",
+ "tinshell-ui",
+]
+
+[[package]]
 name = "tinshell-paths"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "tinshell-polkit"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-services",
+]
+
+[[package]]
+name = "tinshell-portal"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-services",
+ "tinshell-state",
+ "tinshell-ui",
+ "tinshell-window",
+]
+
+[[package]]
+name = "tinshell-promptd"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tinshell-app",
+ "tinshell-config",
+ "tinshell-ipc",
+ "tinshell-paths",
+ "tinshell-state",
+ "tinshell-ui",
 ]
 
 [[package]]
@@ -656,6 +886,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinshell-ui"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "pango",
+ "pangocairo",
+ "thiserror",
+ "tinshell-draw",
+ "tinshell-theme",
+ "tinshell-window",
+]
+
+[[package]]
 name = "tinshell-window"
 version = "0.1.0"
 dependencies = [
@@ -704,6 +947,23 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "log",
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "typenum"
@@ -806,12 +1066,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]

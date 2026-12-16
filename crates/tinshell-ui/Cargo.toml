@@ -1,0 +1,17 @@
+[package]
+name = "tinshell-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairo-rs.workspace = true
+pango.workspace = true
+pangocairo.workspace = true
+thiserror.workspace = true
+tinshell-draw = { path = "../tinshell-draw" }
+tinshell-theme = { path = "../tinshell-theme" }
+tinshell-window = { path = "../tinshell-window" }
+
+[lints]
+workspace = true

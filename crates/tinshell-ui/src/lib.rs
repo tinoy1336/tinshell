@@ -1,0 +1,39 @@
+//! Shared Cairo/Pango widget toolkit and deterministic headless rendering for
+//! tinshell v2 apps.
+//!
+//! Widgets lay out in logical pixels and paint through [`tinshell_draw`].
+//! [`input::UiInput`] and [`hit::HitMap`] implement hover, focus, press,
+//! release, scroll and key routing without a toolkit dependency. Headless
+//! rendering multiplies logical sizes by the scale factor and produces stable
+//! ARGB32 PNG bytes for the comparison harness.
+
+pub mod button;
+pub mod geometry;
+pub mod headless;
+pub mod hit;
+pub mod icon;
+pub mod input;
+pub mod layout;
+pub mod menu;
+pub mod popup;
+pub mod row;
+pub mod scroll;
+pub mod style;
+pub mod text;
+pub mod text_input;
+
+pub use button::{Button, ButtonState};
+pub use geometry::{Insets, Size};
+pub use headless::{HeadlessSurface, RenderTarget, UiError};
+pub use hit::{HitMap, HitRegion, WidgetId};
+pub use input::{
+    InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers, PointerButton, UiInput,
+};
+pub use layout::{Column, Row};
+pub use menu::{Menu, MenuItem};
+pub use popup::{PopupPlacement, PopupSide};
+pub use row::RowItem;
+pub use scroll::ScrollState;
+pub use style::UiStyle;
+pub use text::{TextAlign, draw_text, draw_text_centered, measure_text};
+pub use text_input::TextInput;

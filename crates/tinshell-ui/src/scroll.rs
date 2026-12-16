@@ -1,0 +1,114 @@
+//! Scroll offset state, visible range and scrollbar thumb geometry.
+
+use tinshell_draw::{Canvas, CornerRadii, Rect};
+
+use crate::style::UiStyle;
+
+/// Scroll position for a clipped list.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScrollState {
+    pub offset: f64,
+    pub content: f64,
+    pub viewport: f64,
+}
+
+impl ScrollState {
+    pub fn new(content: f64, viewport: f64) -> Self {
+        Self {
+            offset: 0.0,
+            content: content.max(0.0),
+            viewport: viewport.max(0.0),
+        }
+    }
+
+    /// Largest useful offset.
+    pub fn max_offset(&self) -> f64 {
+        (self.content - self.viewport).max(0.0)
+    }
+
+    /// Move by `dy` and clamp to the content bounds. Returns true when the
+    /// offset changed.
+    pub fn scroll_by(&mut self, dy: f64) -> bool {
+        let next = (self.offset + dy).clamp(0.0, self.max_offset());
+        let changed = (next - self.offset).abs() > f64::EPSILON;
+        self.offset = next;
+        changed
+    }
+
+    /// Update content and viewport heights, keeping the offset in range.
+    pub fn resize(&mut self, content: f64, viewport: f64) {
+        self.content = content.max(0.0);
+        self.viewport = viewport.max(0.0);
+        self.offset = self.offset.clamp(0.0, self.max_offset());
+    }
+
+    /// Index range of rows visible at `row_height`.
+    pub fn visible_range(&self, row_height: f64) -> (usize, usize) {
+        if row_height <= 0.0 || self.viewport <= 0.0 {
+            return (0, 0);
+        }
+        let start = (self.offset / row_height).floor().max(0.0) as usize;
+        let end = ((self.offset + self.viewport) / row_height).ceil() as usize;
+        (start, end)
+    }
+
+    /// Scrollbar thumb rectangle inside a vertical track.
+    pub fn thumb_rect(&self, track: Rect) -> Option<Rect> {
+        if self.content <= self.viewport || self.content <= 0.0 {
+            return None;
+        }
+        let ratio = (self.viewport / self.content).clamp(0.0, 1.0);
+        let height = (track.height * ratio).max(12.0).min(track.height);
+        let max_offset = self.max_offset();
+        let travel = (track.height - height).max(0.0);
+        let y = if max_offset > 0.0 {
+            track.y + travel * (self.offset / max_offset).clamp(0.0, 1.0)
+        } else {
+            track.y
+        };
+        Some(Rect::new(track.x, y, track.width, height))
+    }
+}
+
+/// Paint a thin scrollbar thumb when the content overflows.
+pub fn draw_scrollbar(canvas: &Canvas, style: &UiStyle, track: Rect, state: &ScrollState) {
+    if let Some(thumb) = state.thumb_rect(track) {
+        canvas.fill_rounded_rect(
+            thumb,
+            CornerRadii::uniform(thumb.width / 2.0),
+            style.ink_faint,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_clamps_to_content_and_reports_visible_rows() {
+        let mut state = ScrollState::new(100.0, 40.0);
+        assert!(!state.scroll_by(-10.0));
+        assert!(state.scroll_by(30.0));
+        assert_eq!(state.offset, 30.0);
+        assert!(state.scroll_by(500.0));
+        assert_eq!(state.offset, 60.0);
+        assert_eq!(state.visible_range(20.0), (3, 5));
+        state.resize(30.0, 40.0);
+        assert_eq!(state.offset, 0.0);
+    }
+
+    #[test]
+    fn thumb_geometry_tracks_offset_and_hides_when_content_fits() {
+        let track = Rect::new(98.0, 0.0, 2.0, 100.0);
+        let mut state = ScrollState::new(200.0, 50.0);
+        let top = state.thumb_rect(track).unwrap();
+        assert_eq!(top.y, 0.0);
+        assert_eq!(top.height, 25.0);
+        state.offset = 150.0;
+        let bottom = state.thumb_rect(track).unwrap();
+        assert_eq!(bottom.y, 75.0);
+        let fitting = ScrollState::new(20.0, 50.0);
+        assert_eq!(fitting.thumb_rect(track), None);
+    }
+}

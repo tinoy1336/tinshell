@@ -1089,3 +1089,45 @@ old specs and the matching code paths.
 | Path gate | No tracked file names the checkout location; stale allowlist entry reported. | not-started |
 | Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | not-started |
 | Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | not-started |
+
+## Milestone 2 crate map and work packages
+
+These rows track the milestone 2 crate scaffolds. A scaffold row says the
+crate exists with config, state, command and runtime interfaces and
+compile-time tests; the feature rows above stay `not-started` until each
+behaviour has a passing feature test and, for rendered output, a zero-diff
+pixel result.
+
+| Work package | Crate and owned paths | Contract and tests |
+| --- | --- | --- |
+| Shared app runtime | `tinshell-app` | Calloop loop, timers, service events, IPC listener, command registry, shared config commands, deployment identity and paths, layer-shell and card window host. Tests: timer clamp and ordering, command prefix dispatch, config commands, service request handling, runtime event and timer delivery, IPC socket round trip. |
+| Shared UI toolkit | `tinshell-ui` | Cairo/Pango text and icon drawing, buttons, rows, scroll state, menus, text input editing, popup placement, hit regions, input state routing and headless PNG rendering. Tests: hit test topmost and scroll target, hover and touch rules, press and click routing, focus and key routing, text input Unicode editing, scroll ranges, popup clamping, deterministic PNG bytes. |
+| Dock host | `tinshell-dock` | Dock config, `position` and `overflowMode` state, dock command routes, applets namespace delegation. Downstream worker owns `src/app.rs`, `src/commands.rs`, dock row renderer and dock layer windows. |
+| Dock applets | `tinshell-applets/src/applets/<key>.rs` | One file per applet: `performance`, `battery`, `media`, `volume`, `brightness`, `screengrab`, `wifi`, `bluetooth`, `workspaces`, `keyboard`, `lock_session`, `power`. Shared contract lives in `applet.rs` and `applets/mod.rs`; workers edit only their applet file. |
+| Applet backend and domains | `tinshell-applets/src/backend.rs`, `src/socket.rs`, `src/domains/<domain>.rs` | Domain registry, `applets` namespace dispatch and typed socket frame handler. One file per domain: `battery`, `bluetooth`, `brightness`, `cpu`, `fs`, `media_window`, `mpris`, `network`, `power`, `power_profile`, `power_supply_events`, `screengrab`, `screengrab_naming`, `system`, `tablet`, `tlp`, `volume`, `wifi`, `workspaces`. Workers edit only their domain file unless a shared contract change is assigned. |
+| Launcher | `tinshell-launcher` | Launcher config, emoji recents state, command routes and shared `LauncherSource` trait. One file per source under `src/sources/`: `applications`, `path`, `url`, `bangs`, `time`, `units`, `calc`, `emoji`, `history`. |
+| Notifications | `tinshell-notifications` | Notifications config, DND state, live stack, history and inhibitor set, command routes. Shared entry types live in `notifd.rs`; downstream worker owns popups, centre and daemon transport. |
+| Clipboard | `tinshell-clipboard` | Clipboard config, storage paths and metadata records, strict command argument rules, command routes. Downstream worker owns capture loop, store payload handling, thumbnails and picker. |
+| Keyboard | `tinshell-keyboard` | Keyboard config with `enabled` default false, layout state, startup gate stub reply and command routes. Downstream worker owns layouts, key repeat, injection and keyboard window. |
+| Promptd | `tinshell-promptd` | Closed config schema, prompt payload models and command routes. Downstream worker owns dialog window, validation, password file and client wrappers. |
+| Polkit | `tinshell-polkit` | Agent registration state with `unix-session` subject kind, command routes and service names. Downstream worker owns D-Bus registration, held reply and helper socket conversation. |
+| Portal | `tinshell-portal` | Portal config, FileChooser option model, impl name from service names and command routes. Downstream worker owns D-Bus interface, request objects and chooser window. |
+
+### Shared runtime and UI contracts
+
+- Every app resolves paths and deployment names through `AppEnv::resolve`
+  and exposes a `CommandRegistry<AppState>` over `tinshell-app`.
+- IPC calls use `tinshell-ipc` framing at
+  `Paths::instance_socket_path(instance)`. `Service::handle_request` serves
+  `Invoke`, `Ping`, `ListNamespaces`, `LazyStatus` and `Quit`; `Invoke`
+  dispatches through `CommandRegistry::invoke`.
+- Shared config commands use `register_config_commands` and
+  `ConfigApp`; replies are `get` JSON, `set` `ok`, `reload` `reloaded` and
+  `all` JSON, with structured `Usage`, `UnknownPath` and `InvalidValue`
+  errors.
+- Window hosting uses `WindowSpec::layer` and `WindowSpec::xdg` through
+  `Runtime::create_window`, `present`, `set_input_region`,
+  `set_keyboard_mode`, `set_visible` and `destroy_window`.
+- Widgets draw through `UiStyle` and `tinshell-draw`, register interaction in
+  `HitMap`, route events through `UiInput` and render deterministically
+  through `HeadlessSurface`.

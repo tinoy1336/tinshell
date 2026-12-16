@@ -276,6 +276,15 @@ impl Paths {
         &self.applets_socket
     }
 
+    /// Command IPC socket for an instance. Development names carry the
+    /// internal prefix so a live instance socket cannot collide.
+    pub fn instance_socket_path(&self, instance: &str) -> PathBuf {
+        self.runtime_dir.join(format!(
+            "{}instance-{instance}.sock",
+            self.internal_prefix()
+        ))
+    }
+
     fn internal_prefix(&self) -> &'static str {
         match self.deployment {
             Deployment::Production => "",
@@ -439,6 +448,10 @@ mod tests {
             paths.restore_claim_path("notes"),
             PathBuf::from("/home/tester/.run/tinshell/restore-claim-notes")
         );
+        assert_eq!(
+            paths.instance_socket_path("shell"),
+            PathBuf::from("/home/tester/.run/tinshell/instance-shell.sock")
+        );
     }
 
     #[test]
@@ -484,6 +497,10 @@ mod tests {
         assert_eq!(
             paths.restore_claim_path("notes"),
             PathBuf::from("/tmp/dev/run/tinshell/v2-restore-claim-notes")
+        );
+        assert_eq!(
+            paths.instance_socket_path("shell"),
+            PathBuf::from("/tmp/dev/run/tinshell/v2-instance-shell.sock")
         );
         assert_eq!(
             paths.greeter_last_user_path(),

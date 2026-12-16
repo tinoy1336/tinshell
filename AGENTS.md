@@ -176,6 +176,56 @@ abstractions, and service clients.
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
 | `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, Hyprland command and event socket protocols, and systemd user unit command builders. |
 | `tinshell-slice` | Milestone 1 vertical slice: dock pill with the clock applet, dock menu, floating card shell and header, deterministic Cairo/Pango PNG renders and the isolated Wayland host entry. |
+| `tinshell-app` | Shared app runtime: calloop event loop, timer scheduling, service event channel, command registry over the new IPC protocol, shared `config get|set|reload|all` handlers, IPC listener and request bridge, deployment identity and paths, and Wayland layer-shell and XDG card window hosting through `tinshell-window`. |
+| `tinshell-ui` | Shared Cairo/Pango widget toolkit: logical geometry and row/column layout, hit regions, hover/focus/press/scroll/key input routing, text and icon drawing, buttons, rows, scrolling lists, menus, text input editing, popup placement and deterministic headless PNG rendering. |
+| `tinshell-dock` | Dock app scaffold: dock config schema and defaults, persisted `position` and `overflowMode` state, dock command routes, applet backend host and applets namespace registration. |
+| `tinshell-applets` | Applet contract, one module file per applet in `src/applets/`, one OS-domain file per domain in `src/domains/`, backend dispatch and applets socket frame handler. |
+| `tinshell-launcher` | Launcher app scaffold: config, emoji recents state, query source modules under `src/sources/`, command routes. |
+| `tinshell-notifications` | Notifications app scaffold: config, DND state, in-memory live stack and history, inhibitor set, command routes. |
+| `tinshell-clipboard` | Clipboard app scaffold: config, clipboard storage paths and metadata types, strict command argument rules, command routes. |
+| `tinshell-keyboard` | Keyboard app scaffold: config with `enabled` default false, layout state, startup gate with disabled stub reply, command routes. |
+| `tinshell-promptd` | Promptd app scaffold: closed config schema, prompt payload models, command routes. |
+| `tinshell-polkit` | Polkit app scaffold: agent registration state with `unix-session` subject kind, command routes and external service names. |
+| `tinshell-portal` | Portal app scaffold: config, FileChooser option model, impl name from service names, command routes. |
+
+### Shared app runtime and UI framework
+
+`crates/tinshell-app` owns the process runtime shared by every milestone 2 app:
+
+- `AppEnv::resolve` resolves `Paths` and an `AppIdentity` for production or
+  development names. Development names derive from `TINSHELL_HOST_INSTANCE` or
+  the app default and never collide with production names.
+- `Runtime` wraps a calloop event loop. It delivers `RuntimeEvent::Timer`,
+  `RuntimeEvent::Service`, `RuntimeEvent::Window` and `RuntimeEvent::Ipc`.
+  `Runtime::attach_ipc` binds `Paths::instance_socket_path` and forwards each
+  client request to the app loop through a reply channel. `TimerQueue` is the
+  deterministic timer model with the uint32 millisecond clamp.
+- `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
+  `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1` and `xdg_wm_base`, and hosts
+  layer and XDG windows from `WindowSpec`. `create_window`, `present`,
+  `set_input_region`, `set_keyboard_mode`, `set_visible` and `destroy_window`
+  cover map, input region, keyboard mode and teardown. `WindowEvent` reports
+  configure and close events.
+- `CommandRegistry<S>` registers longest-prefix command routes with a function
+  pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
+  `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
+- `register_config_commands` implements `config get|set|reload` and optional
+  `config all` over `ConfigApp` using `coerce_array_aware_value`.
+
+`crates/tinshell-ui` owns drawing and interaction primitives app code uses:
+
+- `UiStyle::from_theme` maps theme values to widget colours, radii and text
+  sizes. `geometry`, `layout::Column` and `layout::Row` place widgets in
+  logical pixels. `geometry::input_region` converts rectangles to `RectI`
+  input regions.
+- `HitMap` stores ordered interactive regions in topmost-last order.
+  `UiInput::dispatch` routes pointer hover, press, release, click, scroll and
+  key events and drives focus. Touch motion never updates pointer hover.
+- `text`, `icon`, `button`, `row`, `scroll`, `menu`, `text_input` and `popup`
+  provide the shared widgets and placement arithmetic. `ScrollState` exposes
+  offset clamping, visible row ranges and scrollbar thumb geometry.
+- `HeadlessSurface::render` and `render_png` render logical frames at a chosen
+  scale to ARGB32 with stable PNG bytes for the comparison harness.
 
 ### Vertical slice
 
@@ -316,5 +366,7 @@ workspace and clean up by exact process id.
 Workspace tests cover path resolution in development and production modes,
 config merge and validation rules, state stores, IPC framing and route exit
 codes, theme token and palette checks, drawing geometry, window descriptors,
-PAM code mapping, Hyprland event parsing, and slice geometry, token pixel
-values and byte-identical PNG renders.
+PAM code mapping, Hyprland event parsing, app runtime timers and IPC, widget
+layout and input routing, headless render determinism, applet domain coverage,
+and milestone 2 app config and command scaffolds. Slice geometry, token pixel
+values and byte-identical PNG renders remain covered by `tinshell-slice`.

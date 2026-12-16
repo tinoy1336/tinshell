@@ -143,6 +143,50 @@ scenarios are not captured yet.
 - No user blockers.
 - No technical blockers.
 
+## Milestone 2: horizontal parity scaffold
+
+### Done
+
+- Added `crates/tinshell-app` with the shared app runtime: calloop event loop
+  with timers, service event channel, IPC listener and request bridge, command
+  registry over the new IPC protocol, shared config command handlers,
+  deployment identity and paths, and layer-shell and XDG card window hosting
+  through `tinshell-window`.
+- Added `crates/tinshell-ui` with the shared Cairo/Pango widget toolkit:
+  logical geometry and row/column layout, hit maps and input routing, text and
+  icon drawing, buttons, rows, scrolling lists, menus, text input, popup
+  placement and deterministic headless PNG rendering.
+- Added app crate scaffolds for every milestone 2 app: `tinshell-dock`,
+  `tinshell-applets`, `tinshell-launcher`, `tinshell-notifications`,
+  `tinshell-clipboard`, `tinshell-keyboard`, `tinshell-promptd`,
+  `tinshell-polkit` and `tinshell-portal`.
+- Split `tinshell-applets` into one file per applet module under
+  `src/applets/` and one file per OS domain under `src/domains/`, with every
+  module and domain file created so parallel workers can own separate files.
+- Split `tinshell-launcher` query sources into one file each under
+  `src/sources/`.
+- Copied the shipped app config schema and defaults into each app crate and
+  applied the approved `keyboard.enabled=false` default. Added dock, keyboard,
+  notifications and emoji recents state stores where the old apps persist
+  state.
+- Added app command route tables covering the milestone 2 command lists,
+  with working config, ping, toggle, layout, dnd, history and status basics
+  and placeholder replies for commands awaiting implementation.
+- Added `Paths::instance_socket_path` with the `v2-` development prefix.
+- Updated the root workspace membership for every new crate.
+- Documented the crate map, runtime and UI contracts, and work-package
+  boundaries in `AGENTS.md`, `progress.md` and `parity.md`.
+
+### In flight
+
+- Downstream milestone 2 workers implement applet modules, OS domains, and
+  each app's full behaviour and pixel matrix on the scaffold.
+
+### Blocked
+
+- No user blockers.
+- No technical blockers.
+
 ## Milestone plan
 
 1. Foundations: workspace layout, config store, new CLI and IPC, theme, drawing

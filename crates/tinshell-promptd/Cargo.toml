@@ -1,0 +1,19 @@
+[package]
+name = "tinshell-promptd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tinshell-app = { path = "../tinshell-app" }
+tinshell-config = { path = "../tinshell-config" }
+tinshell-ipc = { path = "../tinshell-ipc" }
+tinshell-paths = { path = "../tinshell-paths" }
+tinshell-state = { path = "../tinshell-state" }
+tinshell-ui = { path = "../tinshell-ui" }
+
+[lints]
+workspace = true
