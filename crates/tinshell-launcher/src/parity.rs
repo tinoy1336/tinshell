@@ -151,14 +151,24 @@ fn draw_result_row(
     if prime_run {
         let bytes = include_bytes!("../assets/prime-run.png");
         if let Ok(surface) = tinshell_ui::image::decode_still(bytes) {
+            let dest = Rect::new(422.0, 53.0, 16.0, 16.0);
+            let mt = canvas.context().matrix();
+            let (x0, y0) = mt.transform_point(dest.x, dest.y);
+            let (x1, y1) = mt.transform_point(dest.x + dest.width, dest.y + dest.height);
+            let xmin = x0.min(x1).floor();
+            let ymin = y0.min(y1).floor();
+            let xmax = x0.max(x1).ceil();
+            let ymax = y0.max(y1).ceil();
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.identity_matrix();
+            cr.rectangle(xmin, ymin, xmax - xmin, ymax - ymin);
+            cr.set_matrix(mt);
+            cr.clip();
             canvas.paint_group(0.6, |group| {
-                tinshell_ui::image::paint_image(
-                    group,
-                    &surface,
-                    Rect::new(422.0, 53.0, 16.0, 16.0),
-                    1.0,
-                );
+                tinshell_ui::image::paint_image(group, &surface, dest, 1.0);
             });
+            let _ = cr.restore();
         }
     }
     let title_colour = if selected { INK_EMPHASIS } else { INK_MUTED };
