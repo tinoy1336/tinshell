@@ -28,7 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for name in ["keyboard-standard-none", "keyboard-thumbs-none"] {
         let layout = name.strip_prefix("keyboard-").unwrap();
         let layout_name = layout.split('-').next().unwrap();
-        let view = tinshell_keyboard::render::KeyboardView::new(layout_name);
+        let mut view = tinshell_keyboard::render::KeyboardView::new(layout_name);
+        view.monitor_width = 0.0;
         let png = render_png(&view, &style, HEIGHT, 2.0)?;
         let path = out.join(format!("{name}.png"));
         std::fs::write(&path, png)?;

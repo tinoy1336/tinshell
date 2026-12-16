@@ -81,10 +81,19 @@ pub fn render_surface(
     let frame = view
         .frame()
         .ok_or_else(|| UiError::Target(format!("unknown layout '{}'", view.layout_name)))?;
-    let height = surface_height.max(frame.height);
-    let panel_top = height - frame.height;
+    let height = surface_height;
+    let fit_y = height < frame.height;
+    let panel_top = if fit_y { 0.0 } else { height - frame.height };
     HeadlessSurface::render(RenderTarget::new(view.width, height, scale), |canvas| {
-        draw_keyboard(canvas, &frame, view, style, panel_top);
+        if fit_y {
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.scale(1.0, height / frame.height);
+            draw_keyboard(canvas, &frame, view, style, 0.0);
+            let _ = cr.restore();
+        } else {
+            draw_keyboard(canvas, &frame, view, style, panel_top);
+        }
     })
 }
 
@@ -98,10 +107,19 @@ pub fn render_png(
     let frame = view
         .frame()
         .ok_or_else(|| UiError::Target(format!("unknown layout '{}'", view.layout_name)))?;
-    let height = surface_height.max(frame.height);
-    let panel_top = height - frame.height;
+    let height = surface_height;
+    let fit_y = height < frame.height;
+    let panel_top = if fit_y { 0.0 } else { height - frame.height };
     HeadlessSurface::render_png(RenderTarget::new(view.width, height, scale), |canvas| {
-        draw_keyboard(canvas, &frame, view, style, panel_top);
+        if fit_y {
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.scale(1.0, height / frame.height);
+            draw_keyboard(canvas, &frame, view, style, 0.0);
+            let _ = cr.restore();
+        } else {
+            draw_keyboard(canvas, &frame, view, style, panel_top);
+        }
     })
 }
 

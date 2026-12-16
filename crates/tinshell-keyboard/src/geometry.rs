@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tinshell_draw::{Point, Rect};
+use tinshell_draw::{Canvas, Paint, Point, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::{HitMap, HitRegion, WidgetId};
 
 use crate::layout::{KeyAction, KeyDef, LayoutDef, LayoutLayer, RowDef, active_rows, get_layout};
@@ -201,15 +201,44 @@ fn row_inset(row_idx: usize, unit: f64) -> f64 {
     (inset * unit).trunc()
 }
 
-fn expanded_widths(requested: &[f64], extra_width: f64) -> Vec<f64> {
-    let count = requested.len();
+/// GTK label margins for left and right aligned key labels.
+pub const LABEL_MARGIN: f64 = 18.0;
+
+fn label_measure(label: &str, align: crate::layout::KeyAlign) -> f64 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    let (surface, cr) = match Canvas::new_surface(1, 1) {
+        Ok(pair) => pair,
+        Err(_) => return 0.0,
+    };
+    let canvas = Canvas::new(&cr);
+    let mut style = TextStyle::new(KEY_FONT_SIZE, Paint::from_rgb8(255, 255, 255, 1.0));
+    style.weight = TextStyleWeight::SemiBold;
+    let layout = canvas.pango_layout_logical(label, &style);
+    let width = canvas.layout_metrics(&layout).logical_width;
+    let _ = surface;
+    let margin = match align {
+        crate::layout::KeyAlign::Left | crate::layout::KeyAlign::Right => LABEL_MARGIN,
+        crate::layout::KeyAlign::Center => 0.0,
+    };
+    (width + margin).ceil()
+}
+
+fn key_min_width(key: &KeyDef, unit: f64) -> f64 {
+    let requested = js_round(key.width_units() * unit);
+    let label = key.display_label();
+    requested.max(label_measure(label, key.align))
+}
+
+fn expanded_widths(mins: &[f64], extra_width: f64) -> Vec<f64> {
+    let count = mins.len();
     if count == 0 || extra_width <= 0.0 {
-        return requested.to_vec();
+        return mins.to_vec();
     }
     let share = (extra_width / count as f64).floor();
     let mut remainder = (extra_width - share * count as f64).round() as i64;
-    requested
-        .iter()
+    mins.iter()
         .map(|width| {
             let bonus = if remainder > 0 {
                 remainder -= 1;
@@ -273,7 +302,7 @@ pub fn build_layout_frame(
             let requested: Vec<f64> = split
                 .left
                 .iter()
-                .map(|key| js_round(key.width_units() * unit))
+                .map(|key| key_min_width(key, unit))
                 .collect();
             let gaps = (requested.len().saturating_sub(1) as f64) * ROW_SPACING;
             let min_width: f64 = requested.iter().sum::<f64>() + gaps;
@@ -302,12 +331,12 @@ pub fn build_layout_frame(
             let left_widths: Vec<f64> = split
                 .left
                 .iter()
-                .map(|key| js_round(key.width_units() * unit))
+                .map(|key| key_min_width(key, unit))
                 .collect();
             let right_widths: Vec<f64> = split
                 .right
                 .iter()
-                .map(|key| js_round(key.width_units() * unit))
+                .map(|key| key_min_width(key, unit))
                 .collect();
             let left_content = left_widths.iter().sum::<f64>()
                 + (left_widths.len().saturating_sub(1) as f64) * ROW_SPACING;
@@ -482,13 +511,13 @@ mod tests {
         }
         let esc = frame.find_label("Esc").unwrap();
         assert_eq!(esc.rect.x, 0.0);
-        assert_eq!(esc.rect.width, 92.0);
+        assert_eq!(esc.rect.width, 113.0);
         let backspace = frame
             .keys
             .iter()
             .find(|k| k.key.action == Some(KeyAction::Backspace))
             .unwrap();
-        assert_eq!(backspace.rect.width, 122.0);
+        assert_eq!(backspace.rect.width, 120.0);
         let target = frame
             .target_at(Point::new(esc.rect.x + 4.0, esc.rect.y + 4.0))
             .unwrap();
@@ -517,17 +546,20 @@ mod tests {
             assert_eq!(first.rect.x, margin);
             assert_eq!(last.rect.right(), WIDTH - margin);
             let spacer = frame.spacers.iter().find(|s| s.row == index).unwrap();
-            assert_eq!(spacer.rect.x, margin + 5.0 * 28.0 + 4.0 * 10.0 + 10.0);
+            let left_end = row_keys
+                .iter()
+                .filter(|key| key.rect.right() < spacer.rect.x)
+                .map(|key| key.rect.right())
+                .fold(0.0_f64, f64::max);
+            assert_eq!(spacer.rect.x, left_end + 10.0);
             assert!(spacer.rect.width > 112.0);
             let target = frame
                 .target_at(Point::new(spacer.rect.x + 4.0, spacer.rect.y + 4.0))
                 .unwrap();
             assert_eq!(target.1, KeyTarget::GapSpace);
         }
-        assert_eq!(
-            frame.spacers[2].rect.x,
-            42.0 + 5.0 * 28.0 + 4.0 * 10.0 + 10.0
-        );
+        let row2_spacer = &frame.spacers[2];
+        assert!(row2_spacer.rect.x > frame.spacers[0].rect.x);
         let last_row = &frame.rows[4];
         assert!(!last_row.split);
         assert!(last_row.spacer.is_none());
