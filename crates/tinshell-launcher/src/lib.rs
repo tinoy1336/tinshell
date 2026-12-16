@@ -7,6 +7,7 @@ pub mod combiner;
 pub mod commands;
 pub mod config;
 pub mod exec_fields;
+pub mod host;
 pub mod insert;
 pub mod path_util;
 pub mod row_caps;

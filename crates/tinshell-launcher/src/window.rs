@@ -125,6 +125,7 @@ pub struct LauncherWindow {
     pub pending_records: Vec<String>,
     pub pending_clipboard: Option<String>,
     pub last_activation: Option<Activation>,
+    pub pending_history: Vec<String>,
     pub click_count: u32,
     card_width_override: Option<f64>,
 }
@@ -164,6 +165,7 @@ impl LauncherWindow {
             pending_records: Vec::new(),
             pending_clipboard: None,
             last_activation: None,
+            pending_history: Vec::new(),
             click_count: 0,
             card_width_override: None,
         }
@@ -1088,10 +1090,55 @@ impl LauncherWindow {
         if query.is_empty() || self.history.first() == Some(&query) {
             return;
         }
-        self.history.insert(0, query);
-        if self.history.len() > 50 {
-            self.history.truncate(50);
+        self.history.insert(0, query.clone());
+        if self.history.len() > crate::state::HISTORY_LIMIT {
+            self.history.truncate(crate::state::HISTORY_LIMIT);
         }
+        self.pending_history.push(query);
+    }
+
+    /// Drain newly recorded queries for persistence.
+    pub fn take_pending_history(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_history)
+    }
+
+    /// Update hover targets for a pointer position.
+    pub fn pointer_move(
+        &mut self,
+        point: tinshell_draw::Point,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) {
+        self.hovered_row = None;
+        self.hovered_prime = None;
+        self.hovered_emoji = None;
+        let layout = self.layout(width, height, store);
+        for slot in &layout.rows {
+            for (entry_index, rect) in &slot.emoji_cells {
+                if point_in(*rect, point) {
+                    self.hovered_emoji = Some(*entry_index);
+                    return;
+                }
+            }
+            if let Some(prime) = slot.prime_rect
+                && point_in(prime, point)
+            {
+                self.hovered_prime = Some(slot.index);
+                self.hovered_row = Some(slot.index);
+                return;
+            }
+            if point_in(slot.rect, point) {
+                self.hovered_row = Some(slot.index);
+                return;
+            }
+        }
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.hovered_row = None;
+        self.hovered_prime = None;
+        self.hovered_emoji = None;
     }
 
     pub fn activate_selected(&mut self, ctx: &SourceContext<'_>) -> Activation {

@@ -4,7 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, ConfigApp, register_config_commands};
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks, WindowId,
+    register_config_commands,
+};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 
@@ -15,7 +18,7 @@ use crate::insert::{
 };
 use crate::sources::applications::AppIndex;
 use crate::sources::bangs::system_services;
-use crate::state::LauncherState;
+use crate::state::{HistoryStore, LauncherState};
 use crate::text_tools::ServiceTable;
 use crate::time_util;
 use crate::types::RowAction;
@@ -270,6 +273,14 @@ pub struct LauncherApp {
     pub now_ms: Option<u64>,
     pub tree_root: Option<PathBuf>,
     pub executor: Box<dyn LauncherExecutor>,
+    pub history: HistoryStore,
+    pub window_id: Option<WindowId>,
+    pub surface_size: (f64, f64),
+    pub pressed_pointer: Option<(f64, f64)>,
+    pub modifiers: tinshell_ui::input::Modifiers,
+    pub host_now_ms: u64,
+    pub async_due_ms: Option<u64>,
+    pub async_sequence: Option<u64>,
 }
 
 impl LauncherApp {
@@ -282,17 +293,28 @@ impl LauncherApp {
         }
         let config = config::open(&env.paths);
         let state = LauncherState::open(&env.paths);
+        let history = HistoryStore::open(&env.paths);
         let apps = AppIndex::load(&env.paths);
+        let mut window = LauncherWindow::new();
+        window.history = history.queries();
         Ok(Self {
             config,
             state,
             env,
-            window: LauncherWindow::new(),
+            window,
             apps,
             services: system_services().clone(),
             now_ms: None,
             tree_root: None,
             executor: Box::new(SystemExecutor),
+            history,
+            window_id: None,
+            surface_size: (1280.0, 900.0),
+            pressed_pointer: None,
+            modifiers: tinshell_ui::input::Modifiers::default(),
+            host_now_ms: 0,
+            async_due_ms: None,
+            async_sequence: None,
         })
     }
 
@@ -305,16 +327,27 @@ impl LauncherApp {
         services: ServiceTable,
         executor: Box<dyn LauncherExecutor>,
     ) -> Self {
+        let history = HistoryStore::open(&env.paths);
+        let mut window = LauncherWindow::new();
+        window.history = history.queries();
         Self {
             env,
             config,
             state,
-            window: LauncherWindow::new(),
+            window,
             apps,
             services,
             now_ms: None,
             tree_root: None,
             executor,
+            history,
+            window_id: None,
+            surface_size: (1280.0, 900.0),
+            pressed_pointer: None,
+            modifiers: tinshell_ui::input::Modifiers::default(),
+            host_now_ms: 0,
+            async_due_ms: None,
+            async_sequence: None,
         }
     }
 
@@ -323,6 +356,57 @@ impl LauncherApp {
         crate::commands::register(&mut registry);
         register_config_commands(&mut registry, true);
         registry
+    }
+
+    /// Attach the debounce deadline and timer tick to the shared loop.
+    pub fn host_hooks() -> ServiceHooks<Self> {
+        ServiceHooks::new()
+            .with_deadline(|app: &Self| app.next_deadline_ms())
+            .with_tick(|app, now_ms| app.tick(now_ms))
+    }
+
+    /// Wrap the launcher in the shared service loop.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        service.set_hooks(Self::host_hooks());
+        Ok(service)
+    }
+
+    /// Earliest debounce deadline for pending async query work.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let work = self.window.combiner.pending_work()?;
+        if self.async_sequence == Some(work.sequence) {
+            Some(self.async_due_ms.unwrap_or(0))
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Advance the async query debounce and settle due work.
+    pub fn poll_async(&mut self, now_ms: u64) -> bool {
+        self.host_now_ms = now_ms;
+        let Some(work) = self.window.combiner.pending_work().cloned() else {
+            self.async_due_ms = None;
+            self.async_sequence = None;
+            return false;
+        };
+        if self.async_sequence != Some(work.sequence) || self.async_due_ms.is_none() {
+            self.async_sequence = Some(work.sequence);
+            self.async_due_ms = Some(now_ms.saturating_add(work.debounce_ms));
+            return false;
+        }
+        if now_ms < self.async_due_ms.unwrap_or(now_ms) {
+            return false;
+        }
+        self.async_due_ms = None;
+        self.async_sequence = None;
+        self.settle_async();
+        true
+    }
+
+    pub fn tick(&mut self, now_ms: u64) {
+        let _ = self.poll_async(now_ms);
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -383,7 +467,7 @@ impl LauncherApp {
         )
     }
 
-    fn window_context<T>(
+    pub(crate) fn window_context<T>(
         &mut self,
         f: impl FnOnce(&mut LauncherWindow, &SourceContext<'_>) -> T,
     ) -> T {
@@ -443,6 +527,8 @@ impl LauncherApp {
 
     /// Run the pending debounced async work synchronously and merge its rows.
     pub fn settle_async(&mut self) {
+        self.async_due_ms = None;
+        self.async_sequence = None;
         let Some(work) = self.window.combiner.take_pending_work() else {
             return;
         };
@@ -621,7 +707,7 @@ impl LauncherApp {
         }
     }
 
-    fn execute_activation(&mut self, activation: &Activation) {
+    pub(crate) fn flush_pending_effects(&mut self) {
         self.flush_records();
         if let Some(text) = self.window.pending_clipboard.take() {
             let _ = self.executor.copy(&text);
@@ -631,6 +717,18 @@ impl LauncherApp {
             let target = self.window.target_before.clone();
             self.executor.insert(&glyphs, &settings, target);
         }
+    }
+
+    pub(crate) fn persist_history(&mut self) {
+        if self.window.pending_history.is_empty() {
+            return;
+        }
+        let _ = self.window.take_pending_history();
+        self.history.set_queries(&self.window.history);
+    }
+
+    pub(crate) fn execute_activation(&mut self, activation: &Activation) {
+        self.flush_pending_effects();
         match &activation.action {
             RowAction::Copy(text) => {
                 let _ = self.executor.copy(text);
@@ -657,6 +755,7 @@ impl LauncherApp {
             | RowAction::SetQuery(_)
             | RowAction::Emoji => {}
         }
+        self.persist_history();
     }
 
     pub fn activate_selected(&mut self) -> Activation {
@@ -677,6 +776,7 @@ impl LauncherApp {
         if matches!(outcome, crate::window::KeyOutcome::Hide) {
             self.flush_records();
         }
+        self.persist_history();
         outcome
     }
 

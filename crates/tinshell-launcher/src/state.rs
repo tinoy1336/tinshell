@@ -17,6 +17,74 @@ pub struct RecencyEntry {
     pub last: u64,
 }
 
+/// Maximum query history entries kept in the launcher state file.
+pub const HISTORY_LIMIT: usize = 50;
+
+fn is_history(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+/// Persisted query history in the version 1 launcher state file.
+pub struct HistoryStore {
+    pub store: StateStore,
+}
+
+impl HistoryStore {
+    pub fn open(paths: &Paths) -> Self {
+        Self::at_path(paths.state_file("launcher", "state.json"))
+    }
+
+    pub fn at_path(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            store: StateStore::new(path, 1, vec![StateKey::new("history", is_history)]),
+        }
+    }
+
+    /// Stored queries newest first, capped at the history limit.
+    pub fn queries(&self) -> Vec<String> {
+        self.store
+            .get("history")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(HISTORY_LIMIT)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replace the stored history and persist it.
+    pub fn set_queries(&mut self, queries: &[String]) -> bool {
+        let values: Vec<Value> = queries
+            .iter()
+            .take(HISTORY_LIMIT)
+            .cloned()
+            .map(Value::String)
+            .collect();
+        self.store.set("history", Value::Array(values))
+    }
+
+    /// Insert one query at the front, skipping empty or consecutive duplicates.
+    pub fn record(&mut self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            return false;
+        }
+        let mut queries = self.queries();
+        if queries.first().map(String::as_str) == Some(query) {
+            return false;
+        }
+        queries.insert(0, query.to_string());
+        queries.truncate(HISTORY_LIMIT);
+        self.set_queries(&queries)
+    }
+}
+
 /// Launcher emoji usage state stored under the `emoji` app directory.
 pub struct LauncherState {
     pub store: StateStore,
@@ -232,6 +300,39 @@ mod tests {
         .unwrap();
         let state = LauncherState::at_path(path.clone());
         assert_eq!(state.recent_glyphs(10), vec!["🚀"]);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn query_history_uses_version_one_state_format_and_caps_entries() {
+        let path = temp_file("history");
+        let mut store = HistoryStore::at_path(path.clone());
+        assert!(store.queries().is_empty());
+        assert!(store.record("firefox"));
+        assert!(!store.record("firefox"));
+        assert!(store.record("1 cup to ml"));
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(
+            parsed["history"],
+            serde_json::json!(["1 cup to ml", "firefox"])
+        );
+
+        let mut capped = HistoryStore::at_path(path.clone());
+        let queries: Vec<String> = (0..60).map(|index| format!("query {index}")).collect();
+        assert!(capped.set_queries(&queries));
+        let reloaded = HistoryStore::at_path(path.clone());
+        assert_eq!(reloaded.queries().len(), HISTORY_LIMIT);
+        assert_eq!(reloaded.queries()[0], "query 0");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_history_value_is_dropped_on_load() {
+        let path = temp_file("history-invalid");
+        fs::write(&path, r#"{"version":1,"history":["ok", 4]}"#).unwrap();
+        let store = HistoryStore::at_path(path.clone());
+        assert!(store.queries().is_empty());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -16,6 +16,9 @@ const YOUTUBE_SCAN_CHARS: usize = 900_000;
 const YOUTUBE_MAX_ITEMS: usize = 3;
 const TITLE_MATCH_THRESHOLD: f64 = 0.5;
 const RECENT_MAX: usize = 20;
+const CACHE_MAX: usize = 200;
+const MAX_REQUESTS: usize = 3;
+pub const DEFINITIVE_NEGATIVE_TTL_MS: u64 = 60_000;
 
 /// Preview source kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +68,41 @@ impl EnrichKind {
             Self::ArchWiki | Self::ArchPackage | Self::Aur | Self::Youtube => 8,
         }
     }
+
+    pub fn ttl_ms(self) -> u64 {
+        match self {
+            Self::Wikipedia | Self::ArchWiki | Self::Wiktionary | Self::Youtube => {
+                24 * 60 * 60 * 1000
+            }
+            Self::ArchPackage | Self::Aur => 60 * 60 * 1000,
+            Self::Ddg => 15 * 60 * 1000,
+            Self::Translate => 6 * 60 * 60 * 1000,
+        }
+    }
+}
+
+/// How long one preview outcome may stay cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewOutcomeKind {
+    Rows,
+    DefinitiveNegative,
+    Transient,
+}
+
+pub fn preview_ttl_for(kind: EnrichKind, outcome: PreviewOutcomeKind) -> Option<u64> {
+    match outcome {
+        PreviewOutcomeKind::Transient => None,
+        PreviewOutcomeKind::Rows => Some(kind.ttl_ms()),
+        PreviewOutcomeKind::DefinitiveNegative => Some(DEFINITIVE_NEGATIVE_TTL_MS),
+    }
+}
+
+pub fn classify_status(status: u16) -> PreviewOutcomeKind {
+    if status == 404 || status == 410 {
+        PreviewOutcomeKind::DefinitiveNegative
+    } else {
+        PreviewOutcomeKind::Transient
+    }
 }
 
 /// One preview row item.
@@ -85,50 +123,131 @@ pub struct PreviewOutcome {
     pub at: u64,
 }
 
-fn recent() -> &'static Mutex<Vec<PreviewOutcome>> {
-    static RECENT: OnceLock<Mutex<Vec<PreviewOutcome>>> = OnceLock::new();
-    RECENT.get_or_init(|| Mutex::new(Vec::new()))
+struct CacheEntry {
+    at: u64,
+    items: Vec<PreviewItem>,
+    ttl_ms: u64,
 }
 
-fn record_outcome(key: &str, outcome: &str, kind: &str, reason: &str) {
-    let at = SystemTime::now()
+struct FlightState {
+    done: bool,
+    items: Vec<PreviewItem>,
+}
+
+struct SharedFlight {
+    state: Mutex<FlightState>,
+    ready: Condvar,
+}
+
+struct PreviewState {
+    cache: HashMap<String, CacheEntry>,
+    inflight: HashMap<String, Arc<SharedFlight>>,
+    recent: Vec<PreviewOutcome>,
+}
+
+fn state() -> &'static Mutex<PreviewState> {
+    static STATE: OnceLock<Mutex<PreviewState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(PreviewState {
+            cache: HashMap::new(),
+            inflight: HashMap::new(),
+            recent: Vec::new(),
+        })
+    })
+}
+
+fn lock_state() -> std::sync::MutexGuard<'static, PreviewState> {
+    state().lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    if let Ok(mut list) = recent().lock() {
-        list.insert(
-            0,
-            PreviewOutcome {
-                key: key.to_string(),
-                outcome: outcome.to_string(),
-                kind: kind.to_string(),
-                reason: reason.to_string(),
-                at,
-            },
-        );
-        list.truncate(RECENT_MAX);
+        .unwrap_or(0)
+}
+
+fn record_locked(
+    state: &mut PreviewState,
+    key: &str,
+    outcome: &str,
+    kind: &str,
+    reason: &str,
+    at: u64,
+) {
+    state.recent.insert(
+        0,
+        PreviewOutcome {
+            key: key.to_string(),
+            outcome: outcome.to_string(),
+            kind: kind.to_string(),
+            reason: reason.to_string(),
+            at,
+        },
+    );
+    state.recent.truncate(RECENT_MAX);
+}
+
+fn cache_get(state: &mut PreviewState, key: &str, now_ms: u64) -> Option<Vec<PreviewItem>> {
+    let entry = state.cache.get(key)?;
+    if now_ms.saturating_sub(entry.at) > entry.ttl_ms {
+        state.cache.remove(key);
+        return None;
     }
+    Some(entry.items.clone())
+}
+
+fn cache_set(
+    state: &mut PreviewState,
+    key: &str,
+    items: Vec<PreviewItem>,
+    ttl_ms: u64,
+    now_ms: u64,
+) {
+    if !state.cache.contains_key(key) && state.cache.len() >= CACHE_MAX {
+        let oldest = state
+            .cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            state.cache.remove(&oldest);
+        }
+    }
+    state.cache.insert(
+        key.to_string(),
+        CacheEntry {
+            at: now_ms,
+            items,
+            ttl_ms,
+        },
+    );
 }
 
 /// JSON payload for `launcher debug preview`.
 pub fn preview_debug() -> String {
-    let recent = recent()
-        .lock()
-        .map(|list| {
-            list.iter()
-                .map(|entry| {
-                    json!({
-                        "key": entry.key,
-                        "outcome": entry.outcome,
-                        "kind": entry.kind,
-                        "reason": entry.reason,
-                        "at": entry.at,
-                    })
-                })
-                .collect::<Vec<_>>()
+    let state = lock_state();
+    let mut inflight: Vec<&String> = state.inflight.keys().collect();
+    inflight.sort();
+    let recent = state
+        .recent
+        .iter()
+        .map(|entry| {
+            json!({
+                "key": entry.key,
+                "outcome": entry.outcome,
+                "kind": entry.kind,
+                "reason": entry.reason,
+                "at": entry.at,
+            })
         })
-        .unwrap_or_default();
-    json!({"inflight": [], "cached": 0, "recent": recent}).to_string()
+        .collect::<Vec<_>>();
+    json!({
+        "inflight": inflight,
+        "cached": state.cache.len(),
+        "recent": recent,
+    })
+    .to_string()
 }
 
 /// Words one preview query works in. Wiktionary defines each word separately.
@@ -1166,7 +1285,20 @@ fn installed_packages() -> HashMap<String, String> {
     index
 }
 
-fn fetch_text(url: &str, kind: EnrichKind) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchError {
+    Definitive(String),
+    Transient(String),
+}
+
+enum Attempt {
+    Rows(Vec<PreviewItem>),
+    Empty,
+    Definitive(String),
+    Transient(String),
+}
+
+fn fetch_text(url: &str, kind: EnrichKind) -> Result<String, FetchError> {
     let timeout = kind.timeout_secs();
     let accept = if kind == EnrichKind::Youtube {
         "text/html"
@@ -1189,31 +1321,48 @@ fn fetch_text(url: &str, kind: EnrichKind) -> Result<String, String> {
             },
             "-H",
             &format!("Accept: {accept}"),
+            "-w",
+            "\n%{http_code}",
             url,
         ])
         .output()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| FetchError::Transient(error.to_string()))?;
     if !output.status.success() {
-        return Err(format!("curl exited {}", output.status.code().unwrap_or(1)));
+        return Err(FetchError::Transient(format!(
+            "curl exited {}",
+            output.status.code().unwrap_or(1)
+        )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some((body, status)) = stdout.rsplit_once('\n') else {
+        return Err(FetchError::Transient("HTTP status unavailable".into()));
+    };
+    let Ok(status) = status.trim().parse::<u16>() else {
+        return Err(FetchError::Transient("HTTP status unavailable".into()));
+    };
+    if !(200..300).contains(&status) {
+        let reason = format!("HTTP {status}");
+        return Err(match classify_status(status) {
+            PreviewOutcomeKind::DefinitiveNegative => FetchError::Definitive(reason),
+            _ => FetchError::Transient(reason),
+        });
+    }
+    Ok(body.to_string())
 }
 
-/// Fetch and parse one preview query for one source. Empty means the caller
-/// keeps the bang's own row.
-pub fn fetch_preview(kind: EnrichKind, word: &str) -> Vec<PreviewItem> {
-    let key = preview_cache_key(kind, word);
+fn run_attempt<F>(kind: EnrichKind, word: &str, fetch: &mut F) -> Attempt
+where
+    F: FnMut(&str, EnrichKind) -> Result<String, FetchError>,
+{
     let mut payloads = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..MAX_REQUESTS {
         let Some(url) = plan_next(kind, word, &payloads) else {
             break;
         };
-        match fetch_text(&url, kind) {
+        match fetch(&url, kind) {
             Ok(body) => payloads.push(body),
-            Err(error) => {
-                record_outcome(&key, "error", "transient", &error);
-                return Vec::new();
-            }
+            Err(FetchError::Definitive(reason)) => return Attempt::Definitive(reason),
+            Err(FetchError::Transient(reason)) => return Attempt::Transient(reason),
         }
     }
     let installed = if kind == EnrichKind::ArchPackage {
@@ -1222,20 +1371,140 @@ pub fn fetch_preview(kind: EnrichKind, word: &str) -> Vec<PreviewItem> {
         HashMap::new()
     };
     let Some(items) = plan_items(kind, word, &payloads, &installed) else {
-        record_outcome(
-            &key,
-            "error",
-            "transient",
-            &format!("unreadable {} payload", kind.name()),
-        );
-        return Vec::new();
+        return Attempt::Transient(format!("unreadable {} payload", kind.name()));
     };
     if items.is_empty() {
-        record_outcome(&key, "empty", "definitive-negative", "no match");
+        Attempt::Empty
     } else {
-        record_outcome(&key, "rows", "rows", &format!("{} row(s)", items.len()));
+        Attempt::Rows(items)
     }
+}
+
+/// Fetch and parse one preview query with an injected transport and clock.
+fn fetch_preview_with<F>(
+    kind: EnrichKind,
+    word: &str,
+    now_ms: u64,
+    mut fetch: F,
+) -> Vec<PreviewItem>
+where
+    F: FnMut(&str, EnrichKind) -> Result<String, FetchError>,
+{
+    let key = preview_cache_key(kind, word);
+    let flight = {
+        let mut state = lock_state();
+        if let Some(items) = cache_get(&mut state, &key, now_ms) {
+            if items.is_empty() {
+                record_locked(
+                    &mut state,
+                    &key,
+                    "empty",
+                    "definitive-negative",
+                    "cached",
+                    now_ms,
+                );
+            } else {
+                record_locked(&mut state, &key, "rows", "rows", "cached", now_ms);
+            }
+            return items;
+        }
+        if let Some(existing) = state.inflight.get(&key).cloned() {
+            drop(state);
+            let mut guard = existing
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            while !guard.done {
+                guard = existing
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+            return guard.items.clone();
+        }
+        let flight = Arc::new(SharedFlight {
+            state: Mutex::new(FlightState {
+                done: false,
+                items: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        });
+        state.inflight.insert(key.clone(), flight.clone());
+        flight
+    };
+    let attempt = run_attempt(kind, word, &mut fetch);
+    let mut state = lock_state();
+    let items = match attempt {
+        Attempt::Rows(items) => {
+            let count = items.len();
+            cache_set(&mut state, &key, items.clone(), kind.ttl_ms(), now_ms);
+            record_locked(
+                &mut state,
+                &key,
+                "rows",
+                "rows",
+                &format!("{count} row(s)"),
+                now_ms,
+            );
+            items
+        }
+        Attempt::Empty => {
+            cache_set(
+                &mut state,
+                &key,
+                Vec::new(),
+                DEFINITIVE_NEGATIVE_TTL_MS,
+                now_ms,
+            );
+            record_locked(
+                &mut state,
+                &key,
+                "empty",
+                "definitive-negative",
+                "no match",
+                now_ms,
+            );
+            Vec::new()
+        }
+        Attempt::Definitive(reason) => {
+            cache_set(
+                &mut state,
+                &key,
+                Vec::new(),
+                DEFINITIVE_NEGATIVE_TTL_MS,
+                now_ms,
+            );
+            record_locked(
+                &mut state,
+                &key,
+                "error",
+                "definitive-negative",
+                &reason,
+                now_ms,
+            );
+            Vec::new()
+        }
+        Attempt::Transient(reason) => {
+            record_locked(&mut state, &key, "error", "transient", &reason, now_ms);
+            Vec::new()
+        }
+    };
+    let mut inner = flight
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    inner.done = true;
+    inner.items = items.clone();
+    flight.ready.notify_all();
+    drop(inner);
+    state.inflight.remove(&key);
     items
+}
+
+/// Fetch and parse one preview query for one source. Empty means the caller
+/// keeps the bang's own row.
+pub fn fetch_preview(kind: EnrichKind, word: &str) -> Vec<PreviewItem> {
+    fetch_preview_with(kind, word, epoch_ms(), fetch_text)
 }
 
 /// Fetch every word of a greedy query, skipping misses. Returns the items in
@@ -1356,5 +1625,134 @@ mod tests {
             "Lead label and ital"
         );
         assert_eq!(prose_of("Word (pronounced) is here.[1]"), "Word is here.");
+    }
+
+    #[test]
+    fn cache_respects_source_ttl_and_caches_definitive_negatives_only() {
+        assert_eq!(
+            preview_ttl_for(EnrichKind::Wikipedia, PreviewOutcomeKind::Rows),
+            Some(86_400_000)
+        );
+        assert_eq!(
+            preview_ttl_for(EnrichKind::Ddg, PreviewOutcomeKind::Rows),
+            Some(900_000)
+        );
+        assert_eq!(
+            preview_ttl_for(EnrichKind::Aur, PreviewOutcomeKind::DefinitiveNegative),
+            Some(DEFINITIVE_NEGATIVE_TTL_MS)
+        );
+        assert_eq!(
+            preview_ttl_for(EnrichKind::Wikipedia, PreviewOutcomeKind::Transient),
+            None
+        );
+        assert_eq!(classify_status(404), PreviewOutcomeKind::DefinitiveNegative);
+        assert_eq!(classify_status(410), PreviewOutcomeKind::DefinitiveNegative);
+        assert_eq!(classify_status(429), PreviewOutcomeKind::Transient);
+
+        let word = format!("cacheword{}{}", std::process::id(), epoch_ms());
+        let payload = format!(
+            r#"{{"query":{{"pages":{{"1":{{"title":"{word}","index":1,"extract":"Cached extract."}}}}}}}}"#
+        );
+        let mut calls = 0usize;
+        let first = fetch_preview_with(EnrichKind::Wikipedia, &word, 1000, |_, _| {
+            calls += 1;
+            Ok(payload.clone())
+        });
+        assert_eq!(first.len(), 1);
+        assert_eq!(calls, 1);
+        let cached = fetch_preview_with(EnrichKind::Wikipedia, &word, 2000, |_, _| {
+            calls += 1;
+            Ok(payload.clone())
+        });
+        assert_eq!(cached.len(), 1);
+        assert_eq!(calls, 1);
+        let expired =
+            fetch_preview_with(EnrichKind::Wikipedia, &word, 1000 + 86_400_001, |_, _| {
+                calls += 1;
+                Ok(payload.clone())
+            });
+        assert_eq!(expired.len(), 1);
+        assert_eq!(calls, 2);
+
+        let negative = format!("missword{}{}", std::process::id(), epoch_ms());
+        let mut miss_calls = 0usize;
+        let empty = fetch_preview_with(EnrichKind::Wikipedia, &negative, 5000, |_, _| {
+            miss_calls += 1;
+            Err(FetchError::Definitive("HTTP 404".into()))
+        });
+        assert!(empty.is_empty());
+        assert_eq!(miss_calls, 1);
+        let cached_miss = fetch_preview_with(EnrichKind::Wikipedia, &negative, 6000, |_, _| {
+            miss_calls += 1;
+            Ok(payload.clone())
+        });
+        assert!(cached_miss.is_empty());
+        assert_eq!(miss_calls, 1);
+        let negative_payload = format!(
+            r#"{{"query":{{"pages":{{"1":{{"title":"{negative}","index":1,"extract":"Cached extract."}}}}}}}}"#
+        );
+        let retried = fetch_preview_with(
+            EnrichKind::Wikipedia,
+            &negative,
+            5000 + DEFINITIVE_NEGATIVE_TTL_MS + 1,
+            |_, _| {
+                miss_calls += 1;
+                Ok(negative_payload.clone())
+            },
+        );
+        assert_eq!(retried.len(), 1);
+        assert_eq!(miss_calls, 2);
+
+        let transient = format!("transientword{}{}", std::process::id(), epoch_ms());
+        let transient_payload = format!(
+            r#"{{"query":{{"pages":{{"1":{{"title":"{transient}","index":1,"extract":"Retried."}}}}}}}}"#
+        );
+        let mut transient_calls = 0usize;
+        let failed = fetch_preview_with(EnrichKind::Wikipedia, &transient, 7000, |_, _| {
+            transient_calls += 1;
+            Err(FetchError::Transient("HTTP 500".into()))
+        });
+        assert!(failed.is_empty());
+        assert_eq!(transient_calls, 1);
+        let retried = fetch_preview_with(EnrichKind::Wikipedia, &transient, 7001, |_, _| {
+            transient_calls += 1;
+            Ok(transient_payload.clone())
+        });
+        assert_eq!(retried.len(), 1);
+        assert_eq!(transient_calls, 2);
+    }
+
+    #[test]
+    fn concurrent_same_key_shares_one_inflight_fetch() {
+        let word = format!("inflightword{}{}", std::process::id(), epoch_ms());
+        let payload = format!(
+            r#"{{"query":{{"pages":{{"1":{{"title":"{word}","index":1,"extract":"Shared."}}}}}}}}"#
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_word = word.clone();
+        let first_payload = payload.clone();
+        let first_calls = Arc::clone(&calls);
+        let first = std::thread::spawn(move || {
+            fetch_preview_with(EnrichKind::Wikipedia, &first_word, 9000, move |_, _| {
+                first_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                Ok(first_payload.clone())
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second_word = word.clone();
+        let second_payload = payload.clone();
+        let second_calls = Arc::clone(&calls);
+        let second = std::thread::spawn(move || {
+            fetch_preview_with(EnrichKind::Wikipedia, &second_word, 9000, move |_, _| {
+                second_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(second_payload.clone())
+            })
+        });
+        let first_items = first.join().unwrap();
+        let second_items = second.join().unwrap();
+        assert_eq!(first_items.len(), 1);
+        assert_eq!(second_items.len(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

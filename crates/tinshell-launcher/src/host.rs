@@ -1,0 +1,561 @@
+//! Window input routing for the launcher.
+
+use tinshell_app::{InputSource, KeyModifiers, PointerKind, RuntimeEvent, TouchPhase, WindowEvent};
+use tinshell_draw::Point;
+use tinshell_ui::input::{Key, Modifiers};
+
+use crate::app::LauncherApp;
+use crate::scroll::ScrollUnit;
+use crate::window::KeyOutcome;
+
+const PRIMARY_POINTER_BUTTON: u32 = 0x110;
+
+/// Map a keysym and UTF-8 text into the launcher key identity.
+pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    match keysym.and_then(Key::from_keysym) {
+        Some(Key::Character(keysym_char)) => {
+            if let Some(text) = utf8
+                && !text.is_empty()
+            {
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && !ch.is_control()
+                {
+                    return Some(Key::Character(ch));
+                }
+            }
+            Some(Key::Character(keysym_char))
+        }
+        Some(key) => Some(key),
+        None => {
+            let text = utf8?;
+            let ch = text.chars().next()?;
+            match ch {
+                '\r' => Some(Key::Enter),
+                '\t' => Some(Key::Tab),
+                '\u{8}' | '\u{7f}' => Some(Key::Backspace),
+                '\u{1b}' => Some(Key::Escape),
+                other if !other.is_control() => Some(Key::Character(other)),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Map runtime key modifiers to the UI input modifiers.
+pub fn map_modifiers(modifiers: &KeyModifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        super_key: modifiers.super_key,
+    }
+}
+
+impl LauncherApp {
+    pub fn consume_runtime_events(&mut self, events: Vec<RuntimeEvent>) -> bool {
+        let mut changed = false;
+        for event in events {
+            if let RuntimeEvent::Window(event) = event {
+                changed |= self.handle_window_event(&event);
+            }
+        }
+        changed
+    }
+
+    /// Route one window event into the launcher window model.
+    pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::Configure {
+                window,
+                width,
+                height,
+            } => {
+                self.window_id = Some(*window);
+                if *width > 0 && *height > 0 {
+                    self.surface_size = (*width as f64, *height as f64);
+                }
+                true
+            }
+            WindowEvent::Close(_) => {
+                self.window.focused = false;
+                self.pressed_pointer = None;
+                self.hide();
+                self.persist_history();
+                true
+            }
+            WindowEvent::Focus { focused, .. } => {
+                self.window.focused = *focused;
+                if !*focused {
+                    self.pressed_pointer = None;
+                    self.window_context(|window, _| window.pointer_leave());
+                    if self.window.visible {
+                        self.hide();
+                        self.persist_history();
+                        return true;
+                    }
+                }
+                true
+            }
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed,
+                modifiers,
+                ..
+            } => {
+                let mapped = map_modifiers(modifiers);
+                self.modifiers = mapped;
+                if !*pressed {
+                    return false;
+                }
+                let text = utf8.as_deref();
+                let printable = !mapped.ctrl && !mapped.alt && !mapped.super_key;
+                if printable
+                    && let Some(text) = text
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                {
+                    for ch in text.chars() {
+                        let outcome = self.key(Key::Character(ch), mapped);
+                        if matches!(outcome, KeyOutcome::Hide) {
+                            break;
+                        }
+                    }
+                    return true;
+                }
+                let Some(key) = map_window_key(*keysym, text) else {
+                    return false;
+                };
+                let _ = self.key(key, mapped);
+                true
+            }
+            WindowEvent::Pointer {
+                kind, source, x, y, ..
+            } => {
+                if *source == InputSource::Touch && !matches!(kind, PointerKind::Motion) {
+                    return false;
+                }
+                let point = Point::new(*x, *y);
+                match kind {
+                    PointerKind::Enter | PointerKind::Motion => {
+                        if !self.window.visible {
+                            return false;
+                        }
+                        let size = self.surface_size;
+                        self.window_context(|window, ctx| {
+                            window.pointer_move(point, size.0, size.1, ctx.config)
+                        });
+                        true
+                    }
+                    PointerKind::Leave => {
+                        self.pressed_pointer = None;
+                        self.window_context(|window, _| window.pointer_leave());
+                        true
+                    }
+                    PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                        self.pressed_pointer = Some((*x, *y));
+                        true
+                    }
+                    PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                        let press = self.pressed_pointer.take();
+                        if press.is_none() || !self.window.visible {
+                            return false;
+                        }
+                        self.click_at(point, self.modifiers.shift)
+                    }
+                    PointerKind::Axis { dy, .. } => {
+                        if !self.window.visible || *dy == 0.0 {
+                            return false;
+                        }
+                        let size = self.surface_size;
+                        self.window_context(|window, ctx| {
+                            window.handle_scroll(
+                                point,
+                                *dy,
+                                ScrollUnit::Wheel,
+                                size.0,
+                                size.1,
+                                ctx.config,
+                            )
+                        });
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            WindowEvent::Touch { phase, x, y, .. } => {
+                let point = Point::new(*x, *y);
+                match phase {
+                    TouchPhase::Down => {
+                        self.pressed_pointer = Some((*x, *y));
+                        true
+                    }
+                    TouchPhase::Motion => {
+                        if !self.window.visible {
+                            return false;
+                        }
+                        let size = self.surface_size;
+                        self.window_context(|window, ctx| {
+                            window.pointer_move(point, size.0, size.1, ctx.config)
+                        });
+                        true
+                    }
+                    TouchPhase::Up => {
+                        if self.pressed_pointer.take().is_none() || !self.window.visible {
+                            return false;
+                        }
+                        self.click_at(point, self.modifiers.shift)
+                    }
+                    TouchPhase::Cancel => {
+                        self.pressed_pointer = None;
+                        self.window_context(|window, _| window.pointer_leave());
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    fn click_at(&mut self, point: Point, shift: bool) -> bool {
+        let size = self.surface_size;
+        let activation =
+            self.window_context(|window, ctx| window.click(point, shift, size.0, size.1, ctx));
+        if let Some(activation) = activation {
+            self.execute_activation(&activation);
+        } else {
+            self.flush_pending_effects();
+            self.persist_history();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysym_and_utf8_mapping_handles_named_and_printable_keys() {
+        assert_eq!(map_window_key(Some(0xff0d), Some("\r")), Some(Key::Enter));
+        assert_eq!(map_window_key(Some(0xff1b), None), Some(Key::Escape));
+        assert_eq!(map_window_key(Some(0xff51), None), Some(Key::Left));
+        assert_eq!(
+            map_window_key(Some(u32::from('a')), Some("é")),
+            Some(Key::Character('é'))
+        );
+        assert_eq!(map_window_key(None, Some("\t")), Some(Key::Tab));
+        assert_eq!(map_window_key(None, Some("\u{7f}")), Some(Key::Backspace));
+        assert_eq!(map_window_key(None, Some("ab")), Some(Key::Character('a')));
+        assert_eq!(map_window_key(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::app::{LauncherApp, LauncherExecutor};
+    use crate::config as launcher_config;
+    use crate::insert::{InsertSettings, TargetInfo};
+    use crate::sources::applications::AppIndex;
+    use crate::state::LauncherState;
+    use crate::text_tools::parse_services;
+    use crate::types::{LauncherRow, RowAction, RowCategory};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tinshell_app::{AppEnv, AppIdentity, WindowId};
+    use tinshell_paths::{MapEnv, Paths};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    #[derive(Default)]
+    struct Calls {
+        opens: Vec<String>,
+        copies: Vec<String>,
+    }
+
+    struct StubExecutor {
+        calls: Rc<RefCell<Calls>>,
+    }
+
+    impl LauncherExecutor for StubExecutor {
+        fn copy(&mut self, text: &str) -> Result<(), String> {
+            self.calls.borrow_mut().copies.push(text.to_string());
+            Ok(())
+        }
+        fn open(&mut self, target: &str) -> Result<(), String> {
+            self.calls.borrow_mut().opens.push(target.to_string());
+            Ok(())
+        }
+        fn launch(
+            &mut self,
+            _command: &str,
+            _desktop_id: &str,
+            _float: bool,
+            _prime: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn spawn(&mut self, _argv: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn create_open(&mut self, path: &str, _directory: bool) -> Result<(), String> {
+            self.calls.borrow_mut().opens.push(path.to_string());
+            Ok(())
+        }
+        fn active_window(&mut self) -> Option<TargetInfo> {
+            None
+        }
+        fn insert(
+            &mut self,
+            _glyphs: &str,
+            _settings: &InsertSettings,
+            _target_before: Option<TargetInfo>,
+        ) {
+        }
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        paths: Paths,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "tinshell-launcher-host-{}-{name}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let env = MapEnv::new()
+                .with("HOME", dir.join("home").to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                );
+            let paths = Paths::resolve(&env).unwrap();
+            Self { dir, paths }
+        }
+
+        fn app(&self, name: &str) -> (LauncherApp, Rc<RefCell<Calls>>) {
+            let calls = Rc::new(RefCell::new(Calls::default()));
+            let app_env = AppEnv {
+                identity: AppIdentity::development("launcher", "launcher"),
+                paths: self.paths.clone(),
+            };
+            let config = launcher_config::open(&app_env.paths);
+            let state = LauncherState::open(&app_env.paths);
+            let mut app = LauncherApp::with_parts(
+                app_env,
+                config,
+                state,
+                AppIndex::from_dir(std::path::Path::new("/nonexistent")),
+                parse_services("ssh 22/tcp\n"),
+                Box::new(StubExecutor {
+                    calls: Rc::clone(&calls),
+                }),
+            );
+            app.now_ms = Some(1_700_000_000_000);
+            app.tree_root = Some(self.dir.clone());
+            let _ = name;
+            (app, calls)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn key_event(keysym: u32, utf8: &str, pressed: bool) -> WindowEvent {
+        WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(keysym),
+            utf8: Some(utf8.to_string()),
+            pressed,
+            modifiers: KeyModifiers::default(),
+        }
+    }
+
+    #[test]
+    fn window_events_route_keys_pointer_scroll_and_focus() {
+        let fixture = Fixture::new("events");
+        let (mut app, calls) = fixture.app("events");
+        app.show();
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 620,
+            height: 420,
+        });
+        assert_eq!(app.surface_size, (620.0, 420.0));
+        app.handle_window_event(&key_event(97, "a", true));
+        assert_eq!(app.window.input.text(), "a");
+        app.handle_window_event(&key_event(0xff1b, "\u{1b}", true));
+        assert!(!app.window.visible);
+
+        app.show();
+        app.window.results = (0..8)
+            .map(|index| {
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Copy(format!("copy {index}")))
+            })
+            .collect();
+        app.window.selected = 0;
+        let list = app.window.layout(620.0, 420.0, &app.config).list;
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Axis { dx: 0.0, dy: 1.0 },
+            source: InputSource::Pointer,
+            x: list.x + 5.0,
+            y: list.y + 5.0,
+        });
+        assert_eq!(app.window.selected, 1);
+
+        app.window.results = vec![
+            LauncherRow::new("open", "Open", RowCategory::App)
+                .action(RowAction::Open("https://example.com".into())),
+        ];
+        app.window.input.set_text("firefox");
+        app.window.selected = 0;
+        let layout = app.window.layout(620.0, 420.0, &app.config);
+        let point = Point::new(layout.rows[0].rect.x + 10.0, layout.rows[0].rect.y + 10.0);
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        });
+        assert_eq!(app.window.hovered_row, Some(0));
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Press(0x110),
+            source: InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        });
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Release(0x110),
+            source: InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        });
+        assert_eq!(calls.borrow().opens, vec!["https://example.com"]);
+        assert!(!app.window.visible);
+        assert_eq!(
+            app.window.history.first().map(String::as_str),
+            Some("firefox")
+        );
+
+        app.show();
+        assert!(app.handle_window_event(&WindowEvent::Focus {
+            window: WindowId(1),
+            focused: false,
+        }));
+        assert!(!app.window.visible);
+        app.handle_window_event(&WindowEvent::Focus {
+            window: WindowId(1),
+            focused: true,
+        });
+        assert!(app.window.focused);
+    }
+
+    #[test]
+    fn query_history_persists_versioned_dev_state_and_reloads() {
+        let fixture = Fixture::new("history");
+        let (mut app, _) = fixture.app("history");
+        app.show();
+        app.window.input.set_text("firefox");
+        app.window.results = vec![
+            LauncherRow::new("open", "Open", RowCategory::App)
+                .action(RowAction::Open("https://example.com".into())),
+        ];
+        app.window.selected = 0;
+        let activation = app.activate_selected();
+        assert!(activation.ran);
+        let path = app.env.paths.state_file("launcher", "state.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["history"], serde_json::json!(["firefox"]));
+
+        let (mut reloaded, _) = fixture.app("history-reload");
+        assert_eq!(reloaded.window.history, vec!["firefox"]);
+        reloaded.show();
+        reloaded.set_query("fire");
+        assert!(
+            reloaded
+                .window
+                .results
+                .iter()
+                .any(|row| row.category == RowCategory::History && row.title == "firefox")
+        );
+    }
+
+    #[test]
+    fn service_hooks_debounce_and_settle_async_query() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !python {
+            return;
+        }
+        let fixture = Fixture::new("async");
+        let (mut app, _) = fixture.app("async");
+        app.set_query("!py 2+2");
+        assert_eq!(app.next_deadline_ms(), Some(0));
+        assert!(!app.poll_async(1000));
+        assert_eq!(app.next_deadline_ms(), Some(1175));
+        assert!(!app.poll_async(1174));
+
+        let (mut app, _) = fixture.app("async-service");
+        app.set_query("!py 2+2");
+        let mut service = app.service().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let _ = service.poll(None).unwrap();
+            if service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "4")
+            {
+                break;
+            }
+        }
+        assert!(
+            service
+                .state
+                .window
+                .results
+                .iter()
+                .any(|row| row.title == "4")
+        );
+        assert!(service.state.window.combiner.pending_work().is_none());
+    }
+}
