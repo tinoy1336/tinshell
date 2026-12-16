@@ -176,6 +176,20 @@ scenarios are not captured yet.
 - Updated the root workspace membership for every new crate.
 - Documented the crate map, runtime and UI contracts, and work-package
   boundaries in `AGENTS.md`, `progress.md` and `parity.md`.
+- Added seat, pointer, keyboard, touch and output bindings to the shared
+  Wayland host, with window focus, pointer, touch, key and output events
+  delivered through `RuntimeEvent` and `WindowEvent`.
+- Added deferred IPC command dispatch with responder ownership, runtime timer
+  cancellation and a monotonic clock, and service loop hooks for app daemons,
+  capture polling and deadline-driven ticks.
+- Re-exported the draw and Pango primitives from `tinshell-ui`, added PNG, JPEG
+  and GIF still-image decoding and painting helpers, icon-theme lookup and
+  keysym to `Key` mapping.
+- Moved the D-Bus wire codec and session-bus client into `tinshell-services`,
+  added a bounded `gsettings` helper, PAM error text and detailed PAM reports,
+  and updated notifications to use the shared transport and settings client.
+- Refreshed the stale `tinshell-applets` command and socket test expectations
+  for the implemented volume and cpu providers.
 
 ### In flight
 
