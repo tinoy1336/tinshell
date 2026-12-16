@@ -583,7 +583,7 @@ mod tests {
         match reply {
             ServerFrame::Reply { id, envelope } => {
                 assert_eq!(id, "7");
-                assert!(matches!(envelope, AppletEnvelope::Error(_)));
+                assert!(matches!(envelope, AppletEnvelope::Ok(_)));
             }
             other => panic!("expected reply, got {other:?}"),
         }

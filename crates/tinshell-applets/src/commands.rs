@@ -65,14 +65,15 @@ mod tests {
         let reply = dispatch(&mut backend, &["volume".into(), "volumeState".into()]);
         match reply {
             Reply::Json { value } => {
-                assert_eq!(value["ok"], false);
-                assert_eq!(value["error"]["kind"], "call-failed");
+                assert_eq!(value["ok"], true);
+                assert!(value["value"].is_object());
             }
             other => panic!("expected json envelope, got {other:?}"),
         }
         let unknown = dispatch(&mut backend, &["volume".into(), "nope".into()]);
         match unknown {
             Reply::Json { value } => {
+                assert_eq!(value["ok"], false);
                 assert_eq!(value["error"]["kind"], "unknown-path");
             }
             other => panic!("expected json envelope, got {other:?}"),
