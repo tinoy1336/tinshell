@@ -11625,15 +11625,15 @@
       "title": "Launcher empty",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 36,
         "x": 0,
         "y": 0
       },
@@ -11645,9 +11645,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a78b3e054cb76226acddba10d7fd4e53e31e0aa0e037c874effe8ffbae537411",
+        "dimensions": "590x72",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11689,15 +11689,15 @@
       "title": "Launcher results-apps",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 456,
+        "height": 262,
         "x": 0,
         "y": 0
       },
@@ -11710,9 +11710,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-results-apps.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d530210c46abd3742ecc8d9d519d8f0aa07e1a6ec78bd010893118a0b4fe9ddb",
+        "dimensions": "912x524",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11755,15 +11755,15 @@
       "title": "Launcher results-empty",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 36,
         "x": 0,
         "y": 0
       },
@@ -11775,9 +11775,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-results-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5fd99a67c345644a1e355f7bd7b8446337a5d6c11edda0d514ced8f33934c35d",
+        "dimensions": "590x72",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11850,15 +11850,15 @@
       "title": "Launcher units",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 84,
         "x": 0,
         "y": 0
       },
@@ -11870,9 +11870,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-units.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9b5d7cad83ede8439c8f08ed5a477bca726ab0093196c8a163421b94fcbdb1ca",
+        "dimensions": "590x168",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11979,15 +11979,15 @@
       "title": "Launcher url",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 84,
         "x": 0,
         "y": 0
       },
@@ -11999,9 +11999,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-url.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c5c5674c8d277271267808ef1c18a31bba45e5baf599f652452f2a88cb160b4c",
+        "dimensions": "590x168",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12011,15 +12011,15 @@
       "title": "Launcher emoji-grid",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 1196,
+        "height": 262,
         "x": 0,
         "y": 0
       },
@@ -12031,9 +12031,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-emoji-grid.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "84e8f96e8a0297f3ca2d022a32433db295396d10207db7d6ed65536f99d0a950",
+        "dimensions": "2392x524",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12412,15 +12412,15 @@
       "title": "Notification popup low",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 377,
+        "height": 87,
         "x": 0,
         "y": 0
       },
@@ -12435,9 +12435,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-low.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "356c5ec8b2b8a88d741717f3d752cb5fd802e1d7473e1b826eff9bfe1976f4cf",
+        "dimensions": "754x174",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12447,15 +12447,15 @@
       "title": "Notification popup normal",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12470,9 +12470,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-normal.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12482,15 +12482,15 @@
       "title": "Notification popup critical",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 116,
         "x": 0,
         "y": 0
       },
@@ -12505,9 +12505,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-critical.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "7d31013fcbd685780736264e629e234f63d255907dc79aab1478f6a7be0e39b1",
+        "dimensions": "720x232",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12553,15 +12553,15 @@
       "title": "Notification popup normal with image",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 190,
+        "width": 445,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12577,9 +12577,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-image-normal.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2aeac9e7d99ecace94fdf1043e538cd8a644857d6bbd526beb6b02d84781c3e7",
+        "dimensions": "890x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12625,15 +12625,15 @@
       "title": "Two notification popups stacked",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 220,
+        "width": 377,
+        "height": 242,
         "x": 0,
         "y": 0
       },
@@ -12651,9 +12651,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-stacked-two.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9ad9436687f25062a281d2d9f7de8385d0b474861707c3443885d35b212048f4",
+        "dimensions": "754x484",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12929,15 +12929,15 @@
       "title": "Notification centre empty",
       "surface": "notifications-centre",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 500,
-        "height": 600,
+        "width": 484,
+        "height": 204,
         "x": 0,
         "y": 0
       },
@@ -12946,9 +12946,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "29914a499f807412bacbe7f0aad75df2ac3585dd83894202794bc0313405c7bc",
+        "dimensions": "968x408",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12958,15 +12958,15 @@
       "title": "Notification centre populated",
       "surface": "notifications-centre",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 500,
-        "height": 600,
+        "width": 484,
+        "height": 430,
         "x": 0,
         "y": 0
       },
@@ -12981,9 +12981,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-populated.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "48662653dfba6918c9b1f57d7dc35f844e3d1bde09783ea26b6cac08df1ee839",
+        "dimensions": "968x860",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13139,15 +13139,15 @@
       "title": "Notification centre dnd-on",
       "surface": "notifications-centre",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 500,
-        "height": 600,
+        "width": 484,
+        "height": 430,
         "x": 0,
         "y": 0
       },
@@ -13161,9 +13161,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-dnd-on.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9fe29e7f599e81126c1dc1af8b908bb290edee594e182966730300586e8bd3c8",
+        "dimensions": "968x860",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13385,15 +13385,15 @@
       "title": "Clipboard picker empty",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 36,
         "x": 0,
         "y": 0
       },
@@ -13402,9 +13402,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b3db633a67b553dac4793b7b6cf29b67336087a45d541253a1d6cb1fe654c64f",
+        "dimensions": "1000x72",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13414,15 +13414,15 @@
       "title": "Clipboard picker history",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 188,
         "x": 0,
         "y": 0
       },
@@ -13437,9 +13437,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-history.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "75ddd9e5e86738bcc17bcd8f5a20680e5dbe0462103ac22e20aa80f798e68206",
+        "dimensions": "1000x376",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13449,15 +13449,15 @@
       "title": "Clipboard picker pinned",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 188,
         "x": 0,
         "y": 0
       },
@@ -13475,9 +13475,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-pinned.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f86565842f22f5c0d960348d8ccef111e052ef820ca0774a4d231976ecea8c8a",
+        "dimensions": "1000x376",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13487,15 +13487,15 @@
       "title": "Clipboard picker image-entry",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 116,
         "x": 0,
         "y": 0
       },
@@ -13508,9 +13508,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-image-entry.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bc2e1acafb91d1b2fdf55437a081b23c901365905c427e12e2fef61c82ab71e5",
+        "dimensions": "1000x232",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13520,15 +13520,15 @@
       "title": "Clipboard picker search-query",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 106,
         "x": 0,
         "y": 0
       },
@@ -13539,9 +13539,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-search-query.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2f33ffe2b66798235c9ff7a3226ad13409205565985ae726ba453b1dd23cfacc",
+        "dimensions": "1000x212",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13551,15 +13551,15 @@
       "title": "Clipboard picker search-empty",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 36,
         "x": 0,
         "y": 0
       },
@@ -13570,9 +13570,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-search-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "64f3490bc8ed90997049f8306950ea5b336c494ad3a32c5fcc01acc4ee934276",
+        "dimensions": "1000x72",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13994,15 +13994,15 @@
       "title": "On-screen keyboard standard with none",
       "surface": "keyboard-main",
       "app": "keyboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
-        "height": 320,
+        "height": 230,
         "x": 0,
         "y": 0
       },
@@ -14014,9 +14014,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/keyboard-standard-none.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "f0c65e0bacb58d11ea75bb004bf8fe963b80f53c66d31b7b3126fc8b4581eea1",
+        "dimensions": "2880x460",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14186,15 +14186,15 @@
       "title": "On-screen keyboard thumbs with none",
       "surface": "keyboard-main",
       "app": "keyboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 1440,
-        "height": 320,
+        "height": 230,
         "x": 0,
         "y": 0
       },
@@ -14206,9 +14206,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/keyboard-thumbs-none.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3d38fa1e0267b45c40e3d3278b37f197266ac73d8f9c164434741980bf933bdb",
+        "dimensions": "2880x460",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14812,15 +14812,15 @@
       "title": "Promptd askpass dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -14832,9 +14832,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-askpass-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2b70d25936ce755a6d62d6dc1e94df007a8d6c4365229266267d2e99c048a7c2",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14844,15 +14844,15 @@
       "title": "Promptd askpass dialog typed input",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -14866,9 +14866,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-askpass-typed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "43c68644598a0d0c49b7dd440f97b5faa72f43ba80defa98c074465cca189ef9",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14944,15 +14944,15 @@
       "title": "Promptd approve dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 161,
         "x": 0,
         "y": 0
       },
@@ -14964,9 +14964,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-approve-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3d684aa663c8935253cc750ffe7cb3fb7a05a3d163836f30ed8392e1f42f2704",
+        "dimensions": "728x322",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15076,15 +15076,15 @@
       "title": "Promptd input dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -15096,9 +15096,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-input-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fb7a884e65ee7654cfc34bdfd7b1a2240f275f52d716a56e086f18ea83c8ddb9",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15108,15 +15108,15 @@
       "title": "Promptd input dialog typed input",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -15130,9 +15130,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-input-typed.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e22135490bad6b7e1653fdbf93ab480bb430849e0d3099c6b66f8d528abf5351",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15208,15 +15208,15 @@
       "title": "Promptd confirm dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 166,
+        "height": 72,
         "x": 0,
         "y": 0
       },
@@ -15228,9 +15228,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-confirm-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "518f50be6b59501b1e0fb377518447b761dfc4c539ee343ce5bb0af3e23d737d",
+        "dimensions": "332x144",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15340,15 +15340,15 @@
       "title": "Promptd choice dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 159,
+        "height": 176,
         "x": 0,
         "y": 0
       },
@@ -15360,9 +15360,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-choice-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "27dd389306a130987b00ef0d81cf32049545fdd2fbcdaffc5978899b7e84f48f",
+        "dimensions": "318x352",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15472,15 +15472,15 @@
       "title": "Promptd form dialog default",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 268,
+        "height": 216,
         "x": 0,
         "y": 0
       },
@@ -15492,9 +15492,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-form-default.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a39eae7f650485a7cc163b16d08496632ff73d0fd4a117d0ca0d7a7b5a31a6c7",
+        "dimensions": "536x432",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15604,15 +15604,15 @@
       "title": "Promptd wrong-password",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 300,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -15625,9 +15625,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-wrong-password.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5c2d2c7c2de0fc88413a7c4faf78a44e04986d27e045dec66f49186f9f56065a",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15863,19 +15863,51 @@
       }
     },
     {
+      "id": "promptd-approve-cached",
+      "title": "Promptd approve dialog with cached sudo credentials",
+      "surface": "promptd",
+      "app": "promptd",
+      "tier": "gtk-broadway-cairo",
+      "capture": {
+        "tool": "gtk-snapshot",
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
+      },
+      "geometry": {
+        "width": 317,
+        "height": 144,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "kind": "approve",
+          "state": "cached"
+        }
+      },
+      "expected": {
+        "image": "harness/expected/v1/promptd-approve-cached.png",
+        "sha256": "71de5fac1f20019d41f69318500876adbac59d84550382ac6237a524ef9849db",
+        "dimensions": "634x288",
+        "status": "captured",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
       "id": "polkit-approval-pending",
       "title": "Polkit agent approval-pending",
       "surface": "polkit",
       "app": "polkit",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 418,
+        "height": 110,
         "x": 0,
         "y": 0
       },
@@ -15886,9 +15918,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/polkit-approval-pending.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bccf235758f98778eada3724ba255baa69481e2fe48b568506a4a037baf3a7d7",
+        "dimensions": "836x220",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15898,15 +15930,15 @@
       "title": "Polkit agent password-masked",
       "surface": "polkit",
       "app": "polkit",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 418,
+        "height": 110,
         "x": 0,
         "y": 0
       },
@@ -15917,9 +15949,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/polkit-password-masked.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "38de3f23d50a893ca0f05c6283c1712af2086c00558add563615d98558037656",
+        "dimensions": "836x220",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15929,15 +15961,15 @@
       "title": "Polkit agent approval-error",
       "surface": "polkit",
       "app": "polkit",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 418,
+        "height": 131,
         "x": 0,
         "y": 0
       },
@@ -15948,9 +15980,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/polkit-approval-error.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4de04667c45fe95056f52a6b1d613277cdfe7fab322d3136e362575d4806e319",
+        "dimensions": "836x262",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16053,11 +16085,11 @@
       "title": "Portal chooser listing",
       "surface": "portal",
       "app": "portal",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -16072,9 +16104,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-listing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "73725efd09209a4938eaefa1543315be2d9943378c47746ff10e2caa2a7749d7",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16084,11 +16116,11 @@
       "title": "Portal chooser empty",
       "surface": "portal",
       "app": "portal",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -16103,9 +16135,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1463675dd1732325c83c809b6396ed327369caf332e42598f5e5b0e6e6580d3f",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16181,11 +16213,11 @@
       "title": "Portal chooser accept-enabled",
       "surface": "portal",
       "app": "portal",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -16201,9 +16233,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-accept-enabled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0668fba9a740015afab5d6e26b07a3d9d408b3a681d0e85d820bac1e74a8023d",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16213,11 +16245,11 @@
       "title": "Portal chooser accept-disabled",
       "surface": "portal",
       "app": "portal",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -16234,9 +16266,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-accept-disabled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e829c9f2252049038ee97e74cfb92276c36341f5790f6ab995dce59671e84e2b",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16311,11 +16343,11 @@
       "title": "Portal chooser error",
       "surface": "portal",
       "app": "portal",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 630,
@@ -16330,9 +16362,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-error.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "abd20ca7a49354b3f0cc8031c9845cbd56e79e7d75d42cad69a9fa5ffc60b729",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16368,6 +16400,39 @@
         "sha256": null,
         "dimensions": null,
         "status": "scaffold",
+        "diff_tool": "pixdiff",
+        "required_differing_pixels": 0
+      }
+    },
+    {
+      "id": "portal-save",
+      "title": "Portal chooser save dialog with a suggested name",
+      "surface": "portal",
+      "app": "portal",
+      "tier": "gtk-broadway-cairo",
+      "capture": {
+        "tool": "gtk-snapshot",
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
+      },
+      "geometry": {
+        "width": 630,
+        "height": 420,
+        "x": 0,
+        "y": 0
+      },
+      "state": {
+        "values": {
+          "state": "save",
+          "filter": "*.txt"
+        },
+        "focus": "name"
+      },
+      "expected": {
+        "image": "harness/expected/v1/portal-save.png",
+        "sha256": "1adec7444b0d3948434b6a700f00da8278ebdf41187dc761c35a052ec9d74403",
+        "dimensions": "1260x840",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

@@ -4,9 +4,9 @@
 # Usage:
 #   smoke.sh --v1-root DIR
 #
-# Captures the v1 dock pill and files card in isolated temporary directories,
-# compares both captures against the committed expected images, then proves
-# the failure path with a mutated image and a cropped image.
+# Captures one reference scenario from every capture family in isolated
+# temporary directories, compares each capture against the committed expected
+# image, then proves the failure path with a mutated image and a cropped image.
 set -euo pipefail
 
 HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -75,9 +75,23 @@ PIXDIFF="$HARNESS/target/debug/pixdiff"
 [ -x "$PIXDIFF" ] || { echo "smoke.sh: missing $PIXDIFF" >&2; exit 1; }
 
 echo "== capture v1 references"
-timeout 300s bash "$HARNESS/capture/capture-v1.sh" --v1-root "$V1_ROOT" --out "$SCRATCH/captured"
+timeout 420s bash "$HARNESS/capture/capture-v1.sh" --v1-root "$V1_ROOT" --out "$SCRATCH/captured" \
+  dock-pill card promptd-askpass-default polkit-approval-pending \
+  notifications-popup-normal notifications-centre-populated clipboard-history \
+  keyboard-standard-none launcher-results-apps portal-listing portal-error
 
-for pair in "dock-pill-default:dock-pill-default.png" "files-card-default:files-card-default.png"; do
+for pair in \
+  "dock-pill-default:dock-pill-default.png" \
+  "files-card-default:files-card-default.png" \
+  "promptd-askpass-default:promptd-askpass-default.png" \
+  "polkit-approval-pending:polkit-approval-pending.png" \
+  "notifications-popup-normal:notifications-popup-normal.png" \
+  "notifications-centre-populated:notifications-centre-populated.png" \
+  "clipboard-history:clipboard-history.png" \
+  "keyboard-standard-none:keyboard-standard-none.png" \
+  "launcher-results-apps:launcher-results-apps.png" \
+  "portal-listing:portal-listing.png" \
+  "portal-error:portal-error.png"; do
   id="${pair%%:*}"
   file="${pair##*:}"
   expected="$HARNESS/expected/v1/$id.png"

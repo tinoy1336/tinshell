@@ -2,11 +2,12 @@
 # Capture deterministic reference images from the tinshell v1 tree.
 #
 # Usage:
-#   capture-v1.sh --v1-root DIR --out DIR [dock-pill] [card] [clock-*]
+#   capture-v1.sh --v1-root DIR --out DIR [scenario ...]
 #
 # TINSHELL_V1_ROOT is used when --v1-root is omitted. The old tree is read
 # only. All XDG directories, HOME, caches and generated bundles live in a
 # temporary directory removed on exit.
+
 set -euo pipefail
 
 HARNESS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,6 +15,35 @@ BOUND="${TINSHELL_HARNESS_TIMEOUT:-120}"
 V1_ROOT="${TINSHELL_V1_ROOT:-}"
 OUT_DIR=""
 SCENARIOS=()
+PORTAL_MOUNTPOINT="/tmp/tinshell-harness-portal"
+
+M2_SCENARIOS="
+promptd-askpass-default promptd-askpass-typed promptd-input-default
+promptd-input-typed promptd-approve-default promptd-approve-cached
+promptd-confirm-default promptd-choice-default promptd-form-default
+promptd-wrong-password polkit-approval-pending polkit-password-masked
+polkit-approval-error notifications-popup-low notifications-popup-normal
+notifications-popup-critical notifications-popup-image-normal
+notifications-popup-stacked-two notifications-centre-empty
+notifications-centre-populated notifications-centre-dnd-on
+clipboard-empty clipboard-history clipboard-pinned clipboard-image-entry
+clipboard-search-query clipboard-search-empty keyboard-standard-none
+keyboard-thumbs-none launcher-empty launcher-results-apps
+launcher-results-empty launcher-units launcher-url launcher-emoji-grid
+portal-listing portal-empty portal-error portal-save portal-accept-enabled
+portal-accept-disabled
+"
+
+usage() {
+  echo "usage: capture-v1.sh --v1-root DIR --out DIR [scenario ...]"
+}
+
+is_m2_scenario() {
+  case " $(echo "$M2_SCENARIOS" | tr '\n' ' ') " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -26,16 +56,21 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "usage: capture-v1.sh --v1-root DIR --out DIR [dock-pill] [card] [clock-*]"
+      usage
       exit 0
       ;;
-    dock-pill|card|clock-digital-stacked|clock-digital-one-line|clock-analogue-stacked|clock-clean-stacked|clock-transient-volume|clock-hover|clock-active)
+    dock-pill|card|clock-*)
       SCENARIOS+=("$1")
       shift
       ;;
     *)
-      echo "unknown argument: $1" >&2
-      exit 2
+      if is_m2_scenario "$1"; then
+        SCENARIOS+=("$1")
+        shift
+      else
+        echo "unknown argument: $1" >&2
+        exit 2
+      fi
       ;;
   esac
 done
@@ -54,13 +89,7 @@ fi
 command -v ags >/dev/null 2>&1 || { echo "capture-v1.sh: ags is not on PATH" >&2; exit 2; }
 command -v gjs >/dev/null 2>&1 || { echo "capture-v1.sh: gjs is not on PATH" >&2; exit 2; }
 command -v timeout >/dev/null 2>&1 || { echo "capture-v1.sh: timeout is not on PATH" >&2; exit 2; }
-
-for scenario in "${SCENARIOS[@]}"; do
-  if [ "$scenario" = "card" ] && ! command -v gtk4-broadwayd >/dev/null 2>&1; then
-    echo "capture-v1.sh: gtk4-broadwayd is not on PATH" >&2
-    exit 2
-  fi
-done
+command -v gtk4-broadwayd >/dev/null 2>&1 || { echo "capture-v1.sh: gtk4-broadwayd is not on PATH" >&2; exit 2; }
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
@@ -71,12 +100,10 @@ cleanup() {
     kill "$BROADWAY_PID" 2>/dev/null || true
     wait "$BROADWAY_PID" 2>/dev/null || true
   fi
+  rmdir "$PORTAL_MOUNTPOINT" 2>/dev/null || true
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT INT TERM
-
-mkdir -p "$SCRATCH"/{config/gtk-4.0,state,data,cache,runtime,home,out}
-cp "$HARNESS/fixtures/gtk-4.0/settings.ini" "$SCRATCH/config/gtk-4.0/settings.ini"
 
 if ! sha256sum -c "$HARNESS/fixtures/fonts/fonts.sha256" >/dev/null 2>&1; then
   echo "capture-v1.sh: pinned font files do not match fixtures/fonts/fonts.sha256" >&2
@@ -84,28 +111,186 @@ if ! sha256sum -c "$HARNESS/fixtures/fonts/fonts.sha256" >/dev/null 2>&1; then
   exit 2
 fi
 
-export XDG_CONFIG_HOME="$SCRATCH/config"
-export XDG_STATE_HOME="$SCRATCH/state"
-export XDG_DATA_HOME="$SCRATCH/data"
-export XDG_CACHE_HOME="$SCRATCH/cache"
-export XDG_RUNTIME_DIR="$SCRATCH/runtime"
-export HOME="$SCRATCH/home"
+mkdir -p "$SCRATCH/bin"
+cat > "$SCRATCH/bin/hyprctl" <<'STUB'
+#!/usr/bin/env bash
+case "$2" in
+  monitors) cat "$TINSHELL_HARNESS_MONITORS" ;;
+  activewindow) cat "$TINSHELL_HARNESS_ACTIVEWINDOW" ;;
+  *) echo '{}' ;;
+esac
+STUB
+chmod +x "$SCRATCH/bin/hyprctl"
+
+export TINSHELL_HOME="$V1_ROOT"
+export TINSHELL_HARNESS_MONITORS="$HARNESS/fixtures/hyprland/monitors.json"
+export TINSHELL_HARNESS_ACTIVEWINDOW="$HARNESS/fixtures/hyprland/activewindow.json"
+export TINSHELL_HARNESS_NOTIFICATION_SAMPLES="$HARNESS/fixtures/notifications/samples.json"
+export TINSHELL_HARNESS_CLIPBOARD_SAMPLES="$HARNESS/fixtures/clipboard/samples.json"
+export TINSHELL_HARNESS_FIXTURE_IMAGE="$HARNESS/fixtures/clipboard/fixture-image.png"
+export TINSHELL_HARNESS_PORTAL_DIR="$PORTAL_MOUNTPOINT/fixture"
+export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL_MOUNTPOINT/empty"
+export PATH="$SCRATCH/bin:$PATH"
 export TZ=UTC
 export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 export FONTCONFIG_FILE="$HARNESS/fixtures/fonts/fonts.conf"
 export GTK_THEME=adw-gtk3-dark
 export GSETTINGS_BACKEND=memory
+export GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas
 export NO_AT_BRIDGE=1
-unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
+
+reset_env() {
+  rm -rf "$SCRATCH"/{config,state,data,data-dirs,cache,runtime,home}
+  mkdir -p "$SCRATCH"/{config/tinshell,config/gtk-4.0,state,data/applications,data-dirs,cache,runtime,home}
+  cp "$HARNESS/fixtures/gtk-4.0/settings.ini" "$SCRATCH/config/gtk-4.0/settings.ini"
+  for f in "$HARNESS"/fixtures/config/*.json; do
+    cp "$f" "$SCRATCH/config/tinshell/$(basename "$f")"
+  done
+  cp "$HARNESS"/fixtures/applications/*.desktop "$SCRATCH/data/applications/"
+  for n in fonts glib-2.0 glycin-loaders icons locale mime themes; do
+    ln -s "/usr/share/$n" "$SCRATCH/data-dirs/$n"
+  done
+  export XDG_CONFIG_HOME="$SCRATCH/config"
+  export XDG_STATE_HOME="$SCRATCH/state"
+  export XDG_DATA_HOME="$SCRATCH/data"
+  export XDG_DATA_DIRS="$SCRATCH/data-dirs"
+  export XDG_CACHE_HOME="$SCRATCH/cache"
+  export XDG_RUNTIME_DIR="$SCRATCH/runtime"
+  export HOME="$SCRATCH/home"
+  unset WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
+}
+
+reset_env
 
 bundle_renderer() {
   local source="$1"
   local bundle="$2"
+  if [ -f "$bundle" ]; then
+    return 0
+  fi
   timeout "$BOUND" ags bundle --gtk 4 -r "$V1_ROOT" "$source" "$bundle" >/dev/null 2>&1 || {
     echo "capture-v1.sh: bundle failed for $source" >&2
     exit 1
   }
+}
+
+start_broadway() {
+  local runtime="$SCRATCH/runtime"
+  rm -rf "$runtime"
+  mkdir -p "$runtime"
+  XDG_RUNTIME_DIR="$runtime" gtk4-broadwayd :90 >"$SCRATCH/broadway.log" 2>&1 &
+  BROADWAY_PID=$!
+  local ready=0
+  for _ in $(seq 1 50); do
+    if ls "$runtime"/broadway*.socket >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "capture-v1.sh: gtk4-broadwayd did not start" >&2
+    cat "$SCRATCH/broadway.log" >&2 || true
+    exit 1
+  fi
+}
+
+stop_broadway() {
+  if [ -n "$BROADWAY_PID" ]; then
+    kill "$BROADWAY_PID" 2>/dev/null || true
+    wait "$BROADWAY_PID" 2>/dev/null || true
+    BROADWAY_PID=""
+  fi
+}
+
+snapshot_broadway() {
+  local internal_scenario="$1"
+  local source="$2"
+  local bundle="$3"
+  local out_file="$4"
+  shift 4
+  reset_env
+  bundle_renderer "$source" "$bundle"
+  local raw="$SCRATCH/$out_file.bgra"
+  local meta="$SCRATCH/$out_file.json"
+  start_broadway
+  if ! env "$@" \
+    TINSHELL_HARNESS_SCENARIO="$internal_scenario" \
+    TINSHELL_HARNESS_RAW_OUT="$raw" \
+    TINSHELL_HARNESS_META_OUT="$meta" \
+    TINSHELL_HARNESS_SCALE=2 \
+    GDK_BACKEND=broadway \
+    BROADWAY_DISPLAY=:90 \
+    timeout "$BOUND" bash "$bundle" >"$SCRATCH/render.log" 2>&1; then
+    stop_broadway
+    echo "capture-v1.sh: render failed for $out_file" >&2
+    cat "$SCRATCH/render.log" >&2 || true
+    exit 1
+  fi
+  stop_broadway
+  python3 "$HARNESS/capture/premul-to-png.py" \
+    --raw "$raw" \
+    --meta "$meta" \
+    --out "$OUT_DIR/$out_file.png"
+}
+
+snapshot_portal() {
+  local scenario="$1"
+  local source="$2"
+  local bundle="$3"
+  reset_env
+  bundle_renderer "$source" "$bundle"
+  local raw="$SCRATCH/$scenario.bgra"
+  local meta="$SCRATCH/$scenario.json"
+  mkdir -p "$PORTAL_MOUNTPOINT"
+  if ! env SCRATCH="$SCRATCH" HARNESS="$HARNESS" V1_ROOT="$V1_ROOT" BOUND="$BOUND" \
+    PORTAL_MOUNTPOINT="$PORTAL_MOUNTPOINT" SCENARIO="$scenario" BUNDLE="$bundle" \
+    RAW="$raw" META="$meta" \
+    unshare -rm bash -c '
+      set -euo pipefail
+      mount -t tmpfs -o size=64M tmpfs "$PORTAL_MOUNTPOINT"
+      mkdir -p "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/empty" "$PORTAL_MOUNTPOINT/home"
+      export HOME="$PORTAL_MOUNTPOINT/home"
+      cp -r "$HARNESS/fixtures/portal/listing/." "$PORTAL_MOUNTPOINT/fixture/"
+      chmod -R u+rwX,go+rX "$PORTAL_MOUNTPOINT/fixture"
+      find "$PORTAL_MOUNTPOINT/fixture" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
+      touch -d "2026-01-01T12:00:00Z" "$PORTAL_MOUNTPOINT" "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/fixture/subdir" "$PORTAL_MOUNTPOINT/empty"
+      export TINSHELL_HARNESS_PORTAL_DIR="$PORTAL_MOUNTPOINT/fixture"
+      export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL_MOUNTPOINT/empty"
+      export TINSHELL_HARNESS_SCENARIO="$SCENARIO"
+      export TINSHELL_HARNESS_RAW_OUT="$RAW"
+      export TINSHELL_HARNESS_META_OUT="$META"
+      export TINSHELL_HARNESS_SCALE=2
+      rm -rf "$SCRATCH/runtime"
+      mkdir -p "$SCRATCH/runtime"
+      XDG_RUNTIME_DIR="$SCRATCH/runtime" gtk4-broadwayd :90 >"$SCRATCH/broadway.log" 2>&1 &
+      bpid=$!
+      trap "kill $bpid 2>/dev/null || true; wait $bpid 2>/dev/null || true" EXIT
+      ready=0
+      for _ in $(seq 1 50); do
+        if ls "$SCRATCH/runtime"/broadway*.socket >/dev/null 2>&1; then
+          ready=1
+          break
+        fi
+        sleep 0.1
+      done
+      if [ "$ready" -ne 1 ]; then
+        echo "capture-v1.sh: gtk4-broadwayd did not start for portal" >&2
+        exit 1
+      fi
+      GDK_BACKEND=broadway BROADWAY_DISPLAY=:90 timeout "$BOUND" bash "$BUNDLE" >"$SCRATCH/render.log" 2>&1
+    '; then
+    rmdir "$PORTAL_MOUNTPOINT" 2>/dev/null || true
+    echo "capture-v1.sh: render failed for $scenario" >&2
+    cat "$SCRATCH/render.log" >&2 || true
+    exit 1
+  fi
+  rmdir "$PORTAL_MOUNTPOINT" 2>/dev/null || true
+  python3 "$HARNESS/capture/premul-to-png.py" \
+    --raw "$raw" \
+    --meta "$meta" \
+    --out "$OUT_DIR/$scenario.png"
 }
 
 for scenario in "${SCENARIOS[@]}"; do
@@ -143,23 +328,7 @@ for scenario in "${SCENARIOS[@]}"; do
       ;;
     card)
       bundle_renderer "$HARNESS/capture/render-v1-card.ts" "$SCRATCH/render-card.sh"
-      rm -rf "$SCRATCH/runtime"
-      mkdir -p "$SCRATCH/runtime"
-      XDG_RUNTIME_DIR="$SCRATCH/runtime" gtk4-broadwayd :90 >"$SCRATCH/broadway.log" 2>&1 &
-      BROADWAY_PID=$!
-      ready=0
-      for _ in $(seq 1 50); do
-        if ls "$SCRATCH/runtime"/broadway*.socket >/dev/null 2>&1; then
-          ready=1
-          break
-        fi
-        sleep 0.1
-      done
-      if [ "$ready" -ne 1 ]; then
-        echo "capture-v1.sh: gtk4-broadwayd did not start" >&2
-        cat "$SCRATCH/broadway.log" >&2 || true
-        exit 1
-      fi
+      start_broadway
       GDK_BACKEND=broadway BROADWAY_DISPLAY=:90 \
         TINSHELL_HARNESS_RENDERER=cairo \
         TINSHELL_HARNESS_SCALE=2 \
@@ -172,9 +341,44 @@ for scenario in "${SCENARIOS[@]}"; do
         --raw "$SCRATCH/card.bgra" \
         --meta "$SCRATCH/card.json" \
         --out "$OUT_DIR/files-card-default.png"
-      kill "$BROADWAY_PID" 2>/dev/null || true
-      wait "$BROADWAY_PID" 2>/dev/null || true
-      BROADWAY_PID=""
+      stop_broadway
+      ;;
+    promptd-*|polkit-*)
+      internal="${scenario#promptd-}"
+      snapshot_broadway "$internal" \
+        "$HARNESS/capture/render-v1-promptd.ts" \
+        "$SCRATCH/render-v1-promptd.sh" \
+        "$scenario"
+      ;;
+    notifications-*)
+      internal="${scenario#notifications-}"
+      snapshot_broadway "$internal" \
+        "$HARNESS/capture/render-v1-notifications.ts" \
+        "$SCRATCH/render-v1-notifications.sh" \
+        "$scenario"
+      ;;
+    clipboard-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-clipboard.ts" \
+        "$SCRATCH/render-v1-clipboard.sh" \
+        "$scenario"
+      ;;
+    keyboard-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-keyboard.ts" \
+        "$SCRATCH/render-v1-keyboard.sh" \
+        "$scenario"
+      ;;
+    launcher-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-launcher.ts" \
+        "$SCRATCH/render-v1-launcher.sh" \
+        "$scenario"
+      ;;
+    portal-*)
+      snapshot_portal "$scenario" \
+        "$HARNESS/capture/render-v1-portal.ts" \
+        "$SCRATCH/render-v1-portal.sh"
       ;;
   esac
 done

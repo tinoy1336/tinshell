@@ -57,6 +57,47 @@ CAPTURED = {
     "slice-clock-transient-volume": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
     "slice-clock-hover": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
     "slice-clock-active": ("dock-pill", "dock", "cairo-draw", "cairo-surface", "cairo", "v1-cairo", 114, 140),
+    "promptd-askpass-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-askpass-typed": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-input-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-input-typed": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-approve-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 161),
+    "promptd-approve-cached": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 317, 144),
+    "promptd-confirm-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 166, 72),
+    "promptd-choice-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 159, 176),
+    "promptd-form-default": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 268, 216),
+    "promptd-wrong-password": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "polkit-approval-pending": ("polkit", "polkit", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 418, 110),
+    "polkit-password-masked": ("polkit", "polkit", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 418, 110),
+    "polkit-approval-error": ("polkit", "polkit", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 418, 131),
+    "notifications-popup-low": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 377, 87),
+    "notifications-popup-normal": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notifications-popup-critical": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 116),
+    "notifications-popup-image-normal": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 445, 155),
+    "notifications-popup-stacked-two": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 377, 242),
+    "notifications-centre-empty": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 204),
+    "notifications-centre-populated": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 430),
+    "notifications-centre-dnd-on": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 430),
+    "clipboard-empty": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 36),
+    "clipboard-history": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 188),
+    "clipboard-pinned": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 188),
+    "clipboard-image-entry": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 116),
+    "clipboard-search-query": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 106),
+    "clipboard-search-empty": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 36),
+    "keyboard-standard-none": ("keyboard-main", "keyboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 1440, 230),
+    "keyboard-thumbs-none": ("keyboard-main", "keyboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 1440, 230),
+    "launcher-empty": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 295, 36),
+    "launcher-results-apps": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 456, 262),
+    "launcher-results-empty": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 295, 36),
+    "launcher-units": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 295, 84),
+    "launcher-url": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 295, 84),
+    "launcher-emoji-grid": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 1196, 262),
+    "portal-listing": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-empty": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-error": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-save": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-accept-enabled": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-accept-disabled": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
 }
 
 scenarios: list[dict] = []
@@ -990,6 +1031,15 @@ for name, values in [
         values=values,
         **extra,
     )
+add(
+    "promptd-approve-cached",
+    "Promptd approve dialog with cached sudo credentials",
+    "promptd",
+    "promptd",
+    460,
+    260,
+    values={"kind": "approve", "state": "cached"},
+)
 
 # Polkit agent prompts (rendered through promptd).
 for name, values in [
@@ -1033,6 +1083,16 @@ for name, values, extra in [
         values=values,
         **extra,
     )
+add(
+    "portal-save",
+    "Portal chooser save dialog with a suggested name",
+    "portal",
+    "portal",
+    630,
+    420,
+    values={"state": "save", "filter": "*.txt"},
+    focus="name",
+)
 
 # Notes, files, annotate, media.
 for name, values, extra in [

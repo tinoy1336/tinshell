@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Harness Terminal
+GenericName=Terminal
+Comment=Fixture terminal application
+Exec=/usr/bin/true
+Icon=utilities-terminal
+Terminal=true
+Categories=System;TerminalEmulator;
+Keywords=term;shell;console;

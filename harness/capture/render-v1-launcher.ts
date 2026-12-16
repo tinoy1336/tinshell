@@ -1,0 +1,89 @@
+// Renders the tinshell v1 launcher states with the Launcher component under
+// gtk4-broadwayd and Gsk.CairoRenderer. Application rows come from the
+// generated fixture desktop entries in the isolated XDG data directory.
+
+import Gdk from "gi://Gdk?version=4.0"
+import Gio from "gi://Gio"
+import GLib from "gi://GLib"
+import Gtk from "gi://Gtk?version=4.0"
+import { createRoot } from "ags"
+import theme from "@common/shell/theme.css"
+import Launcher, { launcherControl } from "@apps/launcher/Launcher"
+import { buildLauncherEmojiCss } from "@apps/launcher/emoji-style"
+import { reload as appsReload } from "@apps/launcher/sources/apps"
+import style from "@apps/launcher/style.css"
+import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
+
+const scenario = GLib.getenv("TINSHELL_HARNESS_SCENARIO") ?? "launcher-empty"
+
+Gtk.init()
+const display = Gdk.Display.get_default()
+if (!display) throw new Error("no Gdk display")
+const app = new Gtk.Application({
+  application_id: "dev.tinshell.harness.v1launcher",
+  flags: Gio.ApplicationFlags.NON_UNIQUE,
+})
+app.register(null)
+const provider = new Gtk.CssProvider()
+provider.load_from_string(`${theme}\n${style}\n${buildLauncherEmojiCss()}`)
+Gtk.StyleContext.add_provider_for_display(
+  display,
+  provider,
+  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+)
+
+let win: any
+createRoot(() => {
+  win = Launcher()
+})
+prepareHeadlessWindow(win)
+try {
+  app.add_window(win)
+} catch (e) {
+  print(`add_window: ${e}`)
+}
+const control = launcherControl()
+if (!control) throw new Error("launcher control was not created")
+appsReload()
+
+function findEntries(widget: any, out: any[] = []): any[] {
+  if (widget instanceof Gtk.Entry) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findEntries(child, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
+let query = ""
+control.show()
+if (scenario === "launcher-empty") query = ""
+else if (scenario === "launcher-results-apps" || scenario === "launcher-querying") query = "term"
+else if (scenario === "launcher-results-empty") query = "zzzzzz"
+else if (scenario === "launcher-units") query = "10 km in mi"
+else if (scenario === "launcher-url") query = "https://example.invalid/"
+else if (scenario === "launcher-emoji-grid") {
+  query = ":face"
+} else {
+  throw new Error(`unknown launcher scenario ${scenario}`)
+}
+if (query !== null) {
+  const entry = findEntries(win)[0]
+  if (entry) entry.set_text(query)
+}
+
+const loop = GLib.MainLoop.new(null, false)
+let done = false
+const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "700")
+GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
+  win.queue_draw()
+  snapshotWindow(win, (error) => {
+    if (error) print(`FAILED ${String(error)}`)
+    else done = true
+    loop.quit()
+  })
+  return GLib.SOURCE_REMOVE
+})
+loop.run()
+if (!done) throw new Error("snapshot failed")

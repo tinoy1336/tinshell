@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Harness Notes
+GenericName=Text Editor
+Comment=Fixture notes application
+Exec=/usr/bin/true
+Icon=accessories-text-editor
+Categories=Utility;TextEditor;
+Keywords=notes;editor;notepad;
