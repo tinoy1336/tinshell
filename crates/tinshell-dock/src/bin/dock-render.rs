@@ -214,5 +214,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dock-clock-transient-volume.png",
         &render_row_png(&config, &clock_row, &readout, &samples, 2.0)?,
     )?;
+    for id in tinshell_dock::parity::SCENARIOS {
+        if let Some(result) = tinshell_dock::parity::render_scenario(id) {
+            write_png(&out, &format!("{id}.png"), &result?)?;
+        }
+    }
     Ok(())
 }

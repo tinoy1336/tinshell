@@ -239,16 +239,6 @@ pub fn draw_pill_backdrop(
         let _ = cr.fill();
         let _ = cr.restore();
     }
-    if lift.a > 0.0 {
-        let _ = cr.save();
-        cr.set_fill_rule(FillRule::Winding);
-        cr.set_source_rgba(lift.r, lift.g, lift.b, lift.a);
-        for stadium in &stadiums {
-            stadium_path(canvas, *stadium);
-        }
-        let _ = cr.fill();
-        let _ = cr.restore();
-    }
     let _ = cr.restore();
 }
 

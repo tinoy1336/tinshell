@@ -9,6 +9,7 @@ pub mod host;
 pub mod input;
 pub mod layout;
 pub mod panels;
+pub mod parity;
 pub mod region;
 pub mod render;
 pub mod row;
