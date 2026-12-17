@@ -371,6 +371,32 @@ test suite.
 - Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
   `parity-open-questions.md` and this file with the verified evidence, exact
   zero-diff coverage, remaining scaffold rows and open gaps.
+- Portal chooser pointer input routes through `WindowApplication` and the
+  host bridge: hover, row selection, double-click accept, places, breadcrumbs,
+  header and action buttons, preview divider drag, listing scroll and modal
+  buttons. Integration tests cover hover render change, row selection, accept
+  and cancel. Portal pointer routing does not open the filter dropdown popup
+  or a preview-pane open button.
+- Isolated live Wayland validation of `tinshell-host internal-serve --set
+  dock,notifications,promptd,portal --name v2probe` against a private fake
+  Wayland compositor (`v2-probe` socket), private `dbus-daemon`, private
+  `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
+  `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR`, and v2 development names. No
+  production display, bus, unit or state was touched. Results: dock pill,
+  menu and corner layer windows mapped with 394x140, 560x296 and 160x160
+  buffers; `notifications show-centre` mapped the centre and a fake seat Escape
+  key destroyed it; `promptd input` mapped its dialog, fake keyboard input of
+  `abc` plus Return replied `abc`; a private D-Bus `OpenFile` call mapped the
+  portal XDG window, pointer hover and double click selected `alpha.txt` and
+  answered code 0 with its file URI.
+- Fixed a host stall found by the live run: `SessionBus::set_read_timeout`
+  passed a zero duration to the socket, which Linux treats as a blocking read;
+  notifications daemon polling in a host with a live session bus blocked before
+  the Wayland queue was served. Zero timeouts now switch the stream to
+  non-blocking mode. Test: `zero_read_timeout_returns_would_block_without_blocking`.
+- Closed earlier milestone 5 items: portal uses `tinshell_services::media_preview`;
+  clipboard, launcher, notifications, promptd, polkit and portal all implement
+  `WindowApplication` and attach through the host bridge.
 
 ### In flight
 
@@ -378,8 +404,11 @@ test suite.
   animation frames, dock menus, launcher and notification extras, promptd
   variants, keyboard layouts, portal options, media transport states, greeter
   preview and strip, and lazy app edge states.
-- Attach live window applications for clipboard, launcher, notifications,
-  promptd, polkit and portal; move portal onto the shared media-preview store.
+- Verify the host attach and input path against a real compositor (private
+  nested or headless session, never production): real layer-shell configure,
+  keyboard interactivity, XDG configure, and pointer/key event delivery.
+- Avoid marking every bridged window dirty each host loop; the live fake
+  compositor recorded redraws at loop cadence for the dock windows.
 - Remove the three tracked `__pycache__` bytecode files under `harness/` and
   resolve the root `Cargo.lock` drift left by recent crate dependency changes.
 

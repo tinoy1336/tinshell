@@ -22,16 +22,31 @@ The pixel manifest holds 525 scenarios. 161 have committed references under
 161 captured scenarios re-render from the current workspace binaries with zero
 differing pixels against the references: 85 dock, applet and clock; 11
 annotate; 6 clipboard; 10 files; 6 greeter; 2 keyboard; 6 launcher; 3 media; 5
-notes; 8 notifications; 3 polkit; 6 portal; 10 promptd. Every workspace test
-passes (1406 tests), and the script, rule, path and dry-run gates pass. See
-`parity.md` for the per-family evidence and `progress.md` for open work.
+notes; 8 notifications; 3 polkit; 6 portal; 10 promptd. The owned crate tests
+(portal, services, app, window, ui) and the CLI window integration tests pass.
+A full workspace test run reports 1412 passed and one failing dock manifest
+coverage test while the manifest and dock scenario list are out of step. The
+script, rule, path and dry-run gates pass. See `parity.md` for the per-family
+evidence and `progress.md` for open work.
 
-Known gaps: the 364 scaffold scenarios are not captured; portal still carries
-its own preview store; clipboard, launcher, notifications, promptd, polkit and
-portal have no live window application attachment; no live Wayland window,
-compositor reload or install switchover rehearsal has run; the release stamp
-and release palette binary are not built; three tracked `__pycache__` files sit
-under `harness/`; and the root `Cargo.lock` has unstaged dependency entries.
+Live host attach and input ran in an isolated fake Wayland compositor with
+private XDG, HOME, runtime and D-Bus paths: dock layer windows mapped and
+rendered, notifications centre took Escape and destroyed its window, promptd
+accepted typed keys and returned the answer, and portal mapped its XDG window
+over a private D-Bus OpenFile call and accepted a pointer hover and double
+click. No production display, bus or state was touched. Portal chooser pointer
+input is wired through the shared window bridge, and portal uses the shared
+media preview store.
+
+Known gaps: the 364 scaffold scenarios are not captured; live validation used
+a fake Wayland compositor, so a real compositor configure path, layer-shell
+keyboard interactivity and popup/parent behaviour are unverified; the host
+marks every bridged window dirty each loop and redraws at loop cadence; portal
+pointer input does not open the filter dropdown popup or preview-pane open
+button; no compositor reload, service installation or switchover rehearsal has
+run; the release stamp and release palette binary are not built; three tracked
+`__pycache__` files sit under `harness/`; and the root `Cargo.lock` has
+unstaged dependency entries.
 
 ## Architecture
 

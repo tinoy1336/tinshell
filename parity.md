@@ -76,17 +76,39 @@ dry-run exits 1 because no release build stamp exists, and
 `scripts/check-palette.sh` exits 2 because the release palette binary is not
 built; the release build and install rehearsal remain open.
 
+Live host validation ran in an isolated environment: private fake Wayland
+compositor socket `v2-probe`, private `dbus-daemon`, private `HOME`,
+`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
+`XDG_RUNTIME_DIR`, development instance `v2probe`, and no production display or
+bus. `tinshell-host internal-serve --set dock,notifications,promptd,portal
+--name v2probe` mapped three dock layer windows (394x140 pill, 560x296 menu,
+160x160 corner) with committed buffers; `tinshell-route --no-start dock ping`
+answered `pong`; `notifications show-centre` mapped the centre and a fake seat
+Escape key destroyed the window; `promptd input` mapped the dialog, fake
+keyboard events typed `abc` and Return replied `abc`; a private-Bus `OpenFile`
+call mapped the portal XDG window, pointer hover and double click selected
+`alpha.txt` and replied code 0 with its file URI. The run exposed a host stall:
+`SessionBus::set_read_timeout` passed a zero duration to the socket, which
+Linux treats as a blocking read, so notifications daemon polling blocked the
+host before its Wayland queue was served. Zero timeouts now use non-blocking
+reads; test `zero_read_timeout_returns_would_block_without_blocking`. Portal
+chooser pointer input now routes through `WindowApplication`: hit testing for
+header buttons, breadcrumbs, places, rows, preview divider, action buttons and
+modal buttons, hover rendering, row selection and double-click accept, scroll
+and divider drag. Integration tests: `portal_window_routes_pointer_hover_selection_and_accept`
+and `portal_pointer_clicks_header_toggle_and_cancel_button`.
+
 Known gaps: the 364 uncaptured scenarios cover dock hover, press and animation
 frames, dock menus, launcher and notification extras, promptd variants, keyboard
 layouts, portal options, media transport states, greeter preview and strip, and
-lazy app edge states. Portal still carries its own preview state store instead
-of the shared `tinshell_services::media_preview` store. Live window application
-attachments exist for dock, keyboard, notes, files, annotate, media and greeter;
-clipboard, launcher, notifications, promptd, polkit and portal still lack one.
-No live Wayland window, compositor rules reload, service installation or
-switchover rehearsal has run. Three tracked `__pycache__` bytecode files sit
-under `harness/`, and the root `Cargo.lock` has unstaged dependency entries from
-recent crate changes.
+lazy app edge states. Live validation used a fake Wayland compositor, so real
+compositor configure, layer-shell keyboard interactivity and XDG popup/parent
+behaviour remain unverified. The host marks every bridged window dirty each loop
+and the fake compositor recorded dock redraws at loop cadence. Portal pointer
+input does not open the filter dropdown popup or a preview-pane open button. No
+real-compositor rules reload, service installation or switchover rehearsal has
+run. Three tracked `__pycache__` bytecode files sit under `harness/`, and the
+root `Cargo.lock` has unstaged dependency entries from recent crate changes.
 
 ## Surfaces, apps and modes
 
@@ -1283,4 +1305,4 @@ release build stamp is not generated.
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
 | Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 575 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; the release stamp check is open until `scripts/build-all.sh` runs. | in-progress |
-| Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations in notes, files, annotate, media, dock and keyboard | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI test `host_service_box_attaches_window_bindings_events_and_render`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate. Gaps: clipboard, launcher, notifications, promptd, polkit and portal have no live window application implementation; portal still duplicates the media-preview store; no live Wayland or compositor check has run. | in-progress |
+| Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland live validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Gaps: real compositor configure path and popup/parent behaviour unverified; host redraws all bridged windows each loop; portal filter dropdown popup and preview-pane open button are not pointer targets. | in-progress |
