@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tinshell_app::{
-    AppEnv, AppIdentity, HostError, KeyModifiers, WindowApplication, WindowBridge, WindowEvent,
-    WindowId, WindowPresenter,
+    AppEnv, AppIdentity, HostError, InputSource, KeyModifiers, PointerKind, WindowApplication,
+    WindowBridge, WindowEvent, WindowId, WindowPresenter,
 };
 use tinshell_clipboard::app::ClipboardApp;
 use tinshell_launcher::app::LauncherApp;
@@ -148,6 +148,27 @@ fn configure(
             )
             .unwrap()
     );
+}
+
+fn pointer_event(window: WindowId, kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+    WindowEvent::Pointer {
+        window,
+        kind,
+        source: InputSource::Pointer,
+        x,
+        y,
+    }
+}
+
+fn surface_bytes(surface: &cairo::ImageSurface) -> Vec<u8> {
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let height = surface.height() as usize;
+    let mut bytes = Vec::new();
+    surface
+        .with_data(|data| bytes.extend_from_slice(&data[..stride * height]))
+        .unwrap();
+    bytes
 }
 
 fn key_event(window: WindowId, keysym: u32, utf8: &str) -> WindowEvent {
@@ -377,6 +398,164 @@ fn portal_window_attaches_renders_and_routes_keys() {
     assert_eq!(replies[0].code, 1);
     bridge.sync(&mut presenter, &app).unwrap();
     assert!(bridge.window_id(&handle).is_none());
+}
+
+#[test]
+fn portal_window_routes_pointer_hover_selection_and_accept() {
+    let fixture = Fixture::new("portal-pointer");
+    std::fs::write(fixture.dir.join("home").join("alpha.txt"), b"hello").unwrap();
+    let mut app = PortalApp::mount_with_bus_address(
+        fixture.env.clone(),
+        &[],
+        Some(format!(
+            "unix:path={}",
+            fixture.dir.join("missing-bus.sock").display()
+        )),
+    )
+    .unwrap();
+    app.backend
+        .start_request(
+            ChooserMode::OpenFile,
+            "/org/freedesktop/portal/desktop/request/test/1".to_string(),
+            "test.app".to_string(),
+            String::new(),
+            "Open File".to_string(),
+            &BTreeMap::<String, DbusValue>::new(),
+            ":1.99".to_string(),
+            7,
+        )
+        .unwrap();
+    let handle = app.backend.active_handles()[0].clone();
+
+    let mut presenter = FakePresenter::default();
+    let mut bridge = WindowBridge::new(1.0);
+    bridge.sync(&mut presenter, &app).unwrap();
+    configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+    let id = bridge.window_id(&handle).unwrap();
+    let base = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Motion, 200.0, 95.0),
+        )
+        .unwrap();
+    let hovered = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+    assert_ne!(base, hovered);
+
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Press(0x110), 200.0, 95.0),
+        )
+        .unwrap();
+    assert_eq!(
+        app.render_window(&handle, 630, 420, 1.0)
+            .map(|surface| surface.width()),
+        Ok(630)
+    );
+    assert!(app.backend.window(&handle).is_some_and(|window| {
+        window
+            .picked_entries()
+            .iter()
+            .any(|entry| entry.name == "alpha.txt")
+    }));
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Release(0x110), 200.0, 95.0),
+        )
+        .unwrap();
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Press(0x110), 200.0, 95.0),
+        )
+        .unwrap();
+    let replies = app.backend.take_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].code, 0);
+    assert!(
+        replies[0]
+            .uris
+            .as_ref()
+            .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
+    );
+    bridge.sync(&mut presenter, &app).unwrap();
+    assert!(bridge.window_id(&handle).is_none());
+}
+
+#[test]
+fn portal_pointer_clicks_header_toggle_and_cancel_button() {
+    let fixture = Fixture::new("portal-pointer-buttons");
+    let mut app = PortalApp::mount_with_bus_address(
+        fixture.env.clone(),
+        &[],
+        Some(format!(
+            "unix:path={}",
+            fixture.dir.join("missing-bus.sock").display()
+        )),
+    )
+    .unwrap();
+    app.backend
+        .start_request(
+            ChooserMode::OpenFile,
+            "/org/freedesktop/portal/desktop/request/test/2".to_string(),
+            "test.app".to_string(),
+            String::new(),
+            "Open File".to_string(),
+            &BTreeMap::<String, DbusValue>::new(),
+            ":1.99".to_string(),
+            8,
+        )
+        .unwrap();
+    let handle = app.backend.active_handles()[0].clone();
+    let mut presenter = FakePresenter::default();
+    let mut bridge = WindowBridge::new(1.0);
+    bridge.sync(&mut presenter, &app).unwrap();
+    configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+    let id = bridge.window_id(&handle).unwrap();
+
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Press(0x110), 571.0, 23.0),
+        )
+        .unwrap();
+    assert!(
+        app.backend
+            .window(&handle)
+            .is_some_and(|window| window.hidden)
+    );
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Press(0x110), 571.0, 23.0),
+        )
+        .unwrap();
+    assert!(
+        !app.backend
+            .window(&handle)
+            .is_some_and(|window| window.hidden)
+    );
+
+    // Cancel button sits left of Accept in the action bar.
+    bridge
+        .handle_event(
+            &mut presenter,
+            &mut app,
+            &pointer_event(id, PointerKind::Press(0x110), 456.0, 395.0),
+        )
+        .unwrap();
+    let replies = app.backend.take_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].code, 1);
 }
 
 #[test]

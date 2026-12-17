@@ -1,5 +1,6 @@
 //! Portal app state, host hooks and mount entry.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use cairo::ImageSurface;
@@ -15,7 +16,8 @@ use tinshell_window::{WindowAppId, WindowSizeRules, WindowSpec};
 use crate::commands;
 use crate::config;
 use crate::dbus::{DbusError, PortalDbus};
-use crate::render::{ChooserHover, render_chooser_surface};
+use crate::pointer::{PortalPointerState, handle_pointer};
+use crate::render::render_chooser_surface;
 use crate::request::PortalBackend;
 
 /// Hosts may start this app on first request instead of on mount.
@@ -39,6 +41,7 @@ pub struct PortalApp {
     clock_ms: u64,
     next_deadline_ms: Option<u64>,
     poll_interval_ms: u64,
+    pointers: BTreeMap<String, PortalPointerState>,
 }
 
 impl PortalApp {
@@ -71,6 +74,7 @@ impl PortalApp {
             clock_ms: 0,
             next_deadline_ms: None,
             poll_interval_ms: DBUS_POLL_INTERVAL_MS,
+            pointers: BTreeMap::new(),
         })
     }
 
@@ -261,16 +265,23 @@ impl WindowApplication for PortalApp {
         let handle = key.to_string();
         match event {
             WindowEvent::Close(_) => {
+                self.pointers.remove(&handle);
                 self.backend.destroy_window(&handle);
             }
             WindowEvent::Focus { .. } | WindowEvent::Configure { .. } => {}
-            WindowEvent::Key {
-                keysym,
-                utf8,
-                pressed: true,
-                modifiers,
-                ..
-            } => {
+            WindowEvent::Key { modifiers, .. } => {
+                if let Some(state) = self.pointers.get_mut(&handle) {
+                    state.modifiers = map_modifiers(*modifiers);
+                }
+                let WindowEvent::Key {
+                    keysym,
+                    utf8,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    return;
+                };
                 let Some(window) = self.backend.window_mut(&handle) else {
                     return;
                 };
@@ -280,10 +291,25 @@ impl WindowApplication for PortalApp {
                 let mods = map_modifiers(*modifiers);
                 let _ = window.handle_key(key, mods);
                 if window.was_destroyed() {
+                    self.pointers.remove(&handle);
                     self.backend.sync_handle(&handle);
                 }
             }
-            WindowEvent::Key { .. } | WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } => {}
+            WindowEvent::Pointer { .. } => {
+                let Self {
+                    backend, pointers, ..
+                } = self;
+                let Some(window) = backend.window_mut(&handle) else {
+                    return;
+                };
+                let state = pointers.entry(handle.clone()).or_default();
+                let _ = handle_pointer(window, state, event);
+                if window.was_destroyed() {
+                    pointers.remove(&handle);
+                    backend.sync_handle(&handle);
+                }
+            }
+            WindowEvent::Touch { .. } => {}
         }
     }
 
@@ -298,8 +324,12 @@ impl WindowApplication for PortalApp {
             .backend
             .window(key)
             .ok_or_else(|| format!("portal window '{key}' is not open"))?;
-        render_chooser_surface(window, &ChooserHover::default(), scale)
-            .map_err(|error| error.to_string())
+        let hover = self
+            .pointers
+            .get(key)
+            .map(|state| state.hover)
+            .unwrap_or_default();
+        render_chooser_surface(window, &hover, scale).map_err(|error| error.to_string())
     }
 }
 

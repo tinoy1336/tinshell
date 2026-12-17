@@ -723,6 +723,26 @@ impl ChooserWindow {
         self.destroyed = true;
     }
 
+    /// Scroll the listing by `dy` pixels, clamped to the visible rows.
+    pub fn scroll_by(&mut self, dy: f64) -> bool {
+        let layout = crate::render::ChooserLayout::compute(self);
+        let viewport = (layout.listing.height - 28.0).max(0.0);
+        let content = self.visible_entries().len() as f64 * 46.0;
+        let max = (content - viewport).max(0.0);
+        let next = (self.scroll_offset + dy).clamp(0.0, max);
+        let changed = (next - self.scroll_offset).abs() > f64::EPSILON;
+        self.scroll_offset = next;
+        changed
+    }
+
+    /// Focus the save name entry.
+    pub fn focus_name(&mut self) {
+        if self.is_save() {
+            self.focus = Focus::Name;
+            self.name_input.clear_selection();
+        }
+    }
+
     pub fn toggle_preview(&mut self) {
         self.preview_session.toggle(&mut self.preview_store);
         self.preview_settings = self.preview_store.settings();

@@ -1223,6 +1223,83 @@ fn draw_modal(
     }
 }
 
+/// Button rectangles for the active modal, matching `draw_modal` geometry.
+pub fn modal_button_boxes(layout: &ChooserLayout, modal: &Modal) -> (Rect, Option<Rect>) {
+    let width = (layout.surface.width - 60.0).clamp(240.0, 360.0);
+    let height = 120.0;
+    let panel = Rect::new(
+        layout.surface.x + (layout.surface.width - width) / 2.0,
+        layout.surface.y + (layout.surface.height - height) / 2.0,
+        width,
+        height,
+    );
+    let primary_label = match modal {
+        Modal::Alert { .. } => "OK",
+        Modal::ConfirmOverwrite { .. } => "Replace",
+    };
+    let primary_width = action_button_width(primary_label);
+    let primary = Rect::new(
+        panel.right() - 14.0 - primary_width,
+        panel.bottom() - 14.0 - 28.0,
+        primary_width,
+        28.0,
+    );
+    let secondary = matches!(modal, Modal::ConfirmOverwrite { .. }).then(|| {
+        Rect::new(
+            primary.x - 8.0 - action_button_width("Cancel"),
+            primary.y,
+            action_button_width("Cancel"),
+            28.0,
+        )
+    });
+    (primary, secondary)
+}
+
+/// Breadcrumb hit boxes in the same order and geometry as `draw_path_bar`.
+/// Each box carries the path its click navigates to.
+pub fn breadcrumb_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, String)> {
+    let boxes = std::cell::RefCell::new(Vec::new());
+    let area = layout.path_area;
+    let _ = tinshell_ui::HeadlessSurface::render(
+        tinshell_ui::RenderTarget::new(1.0, 1.0, 1.0),
+        |canvas| {
+            let mut ui_style = UiStyle::builtin();
+            ui_style.font_family = FONT_FAMILY.to_string();
+            let mut result = vec![(Rect::new(area.x, 6.0, 24.0, 34.0), "/".to_string())];
+            let mut x = area.x + 24.0;
+            let parts: Vec<&str> = window
+                .display_path
+                .as_deref()
+                .unwrap_or(&window.path)
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect();
+            let ink = Paint::new(1.0, 1.0, 1.0, 1.0);
+            for (index, part) in parts.iter().enumerate() {
+                let sep = Rect::new(x + 2.0, 6.0, 7.0, 34.0);
+                x = sep.right() + 2.0;
+                let label_style = style_text(&ui_style, PATH_FONT_SIZE, ink, TextStyleWeight::Bold);
+                let layout_obj = canvas.pango_layout_logical(part, &label_style);
+                let metrics = canvas.layout_metrics(&layout_obj);
+                let button_w = (metrics.logical_width.ceil() + 16.0).max(24.0);
+                let button = Rect::new(x, 6.0, button_w, 34.0);
+                let mut target = String::new();
+                for segment in &parts[..=index] {
+                    target.push('/');
+                    target.push_str(segment);
+                }
+                result.push((button, target));
+                x = button.right();
+                if x > area.right() {
+                    break;
+                }
+            }
+            *boxes.borrow_mut() = result;
+        },
+    );
+    boxes.into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::field_reassign_with_default)]

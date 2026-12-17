@@ -1,0 +1,326 @@
+//! Pointer hit testing and interaction routing for the chooser window.
+
+use std::time::{Duration, Instant};
+
+use tinshell_app::{PointerKind, WindowEvent};
+use tinshell_draw::Rect;
+use tinshell_ui::Modifiers;
+
+use crate::render::{ChooserHover, ChooserLayout, breadcrumb_boxes, modal_button_boxes};
+use crate::window::ChooserWindow;
+
+const DOUBLE_CLICK_MS: u64 = 400;
+
+/// One semantic target under a pointer position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChooserHit {
+    Back,
+    Forward,
+    Up,
+    Hidden,
+    Reload,
+    Crumb(String),
+    PathBar,
+    PathEntry,
+    Place(usize),
+    Row(usize),
+    ListingEmpty,
+    PreviewDivider,
+    PreviewPane,
+    Filter,
+    NameEntry,
+    PreviewToggle,
+    Cancel,
+    Accept,
+    ModalPrimary,
+    ModalSecondary,
+    None,
+}
+
+/// Per-window pointer state kept between events.
+#[derive(Debug, Clone, Default)]
+pub struct PortalPointerState {
+    pub hover: ChooserHover,
+    pub modifiers: Modifiers,
+    dragging_preview: bool,
+    last_row_click: Option<(usize, Instant)>,
+}
+
+fn inside(rect: Rect, x: f64, y: f64) -> bool {
+    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+}
+
+/// Resolve the control under a surface-local point.
+pub fn hit_test(window: &ChooserWindow, x: f64, y: f64) -> ChooserHit {
+    let layout = ChooserLayout::compute(window);
+    if let Some(modal) = &window.modal {
+        let (primary, secondary) = modal_button_boxes(&layout, modal);
+        if inside(primary, x, y) {
+            return ChooserHit::ModalPrimary;
+        }
+        if secondary.is_some_and(|rect| inside(rect, x, y)) {
+            return ChooserHit::ModalSecondary;
+        }
+        return ChooserHit::None;
+    }
+    for (rect, hit) in [
+        (layout.back_button, ChooserHit::Back),
+        (layout.forward_button, ChooserHit::Forward),
+        (layout.up_button, ChooserHit::Up),
+        (layout.hidden_button, ChooserHit::Hidden),
+        (layout.reload_button, ChooserHit::Reload),
+    ] {
+        if inside(rect, x, y) {
+            return hit;
+        }
+    }
+    if window.path_editing {
+        if inside(layout.path_area, x, y) {
+            return ChooserHit::PathEntry;
+        }
+    } else if inside(layout.path_area, x, y) {
+        for (rect, target) in breadcrumb_boxes(window, &layout) {
+            if inside(rect, x, y) {
+                return ChooserHit::Crumb(target);
+            }
+        }
+        return ChooserHit::PathBar;
+    }
+    for index in 0..window.places.len() {
+        let row = Rect::new(4.0, 49.0 + index as f64 * 48.0, 141.0, 39.0);
+        if inside(row, x, y) {
+            return ChooserHit::Place(index);
+        }
+    }
+    if let Some(pane) = layout.preview {
+        let divider = Rect::new(pane.x - 4.0, pane.y, 8.0, pane.height);
+        if inside(divider, x, y) {
+            return ChooserHit::PreviewDivider;
+        }
+        if inside(pane, x, y) {
+            return ChooserHit::PreviewPane;
+        }
+    }
+    if inside(
+        Rect::new(
+            layout.listing.x,
+            layout.body.y,
+            layout.listing.width,
+            layout.body.height,
+        ),
+        x,
+        y,
+    ) {
+        if y >= layout.listing.y + 28.0 {
+            let offset = y - (layout.listing.y + 28.0) + window.scroll_offset;
+            let index = (offset / 46.0).floor();
+            if index >= 0.0 {
+                let index = index as usize;
+                let row = layout.row_rect(index, window.scroll_offset);
+                if inside(row, x, y)
+                    && y >= layout.body.y
+                    && y < layout.body.bottom()
+                    && index < window.visible_entries().len()
+                {
+                    return ChooserHit::Row(index);
+                }
+            }
+        }
+        return ChooserHit::ListingEmpty;
+    }
+    if let Some(rect) = layout.filter_dropdown
+        && inside(rect, x, y)
+    {
+        return ChooserHit::Filter;
+    }
+    if let Some(rect) = layout.name_entry
+        && inside(rect, x, y)
+    {
+        return ChooserHit::NameEntry;
+    }
+    for (rect, hit) in [
+        (layout.preview_toggle, ChooserHit::PreviewToggle),
+        (layout.cancel_button, ChooserHit::Cancel),
+        (layout.accept_button, ChooserHit::Accept),
+    ] {
+        if inside(rect, x, y) {
+            return hit;
+        }
+    }
+    ChooserHit::None
+}
+
+fn hover_for(_window: &ChooserWindow, hit: &ChooserHit) -> ChooserHover {
+    let mut hover = ChooserHover::default();
+    match hit {
+        ChooserHit::Row(index) => hover.row = Some(*index),
+        ChooserHit::Place(index) => hover.place = Some(*index),
+        ChooserHit::Back => hover.back = true,
+        ChooserHit::Forward => hover.forward = true,
+        ChooserHit::Up => hover.up = true,
+        ChooserHit::Hidden => hover.hidden = true,
+        ChooserHit::Reload => hover.reload = true,
+        ChooserHit::Filter => hover.filter = true,
+        ChooserHit::PreviewToggle => hover.preview = true,
+        ChooserHit::Cancel => hover.cancel = true,
+        ChooserHit::Accept => hover.accept = true,
+        ChooserHit::ModalPrimary => hover.modal_primary = true,
+        ChooserHit::ModalSecondary => hover.modal_secondary = true,
+        _ => {}
+    }
+    hover
+}
+
+/// Apply one pointer event to a chooser window. Returns true when the event
+/// changed app state.
+pub fn handle_pointer(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    event: &WindowEvent,
+) -> bool {
+    let WindowEvent::Pointer { kind, x, y, .. } = event else {
+        return false;
+    };
+    let now = Instant::now();
+    match kind {
+        PointerKind::Enter | PointerKind::Motion => {
+            if state.dragging_preview {
+                let layout = ChooserLayout::compute(window);
+                let asked = (layout.surface.width - 8.0 - x).max(0.0);
+                let _ = window.divider_drag(asked);
+                state.hover = hover_for(window, &hit_test(window, *x, *y));
+                return true;
+            }
+            state.hover = hover_for(window, &hit_test(window, *x, *y));
+            true
+        }
+        PointerKind::Leave => {
+            state.hover = ChooserHover::default();
+            state.dragging_preview = false;
+            true
+        }
+        PointerKind::Press(button) if *button == 0x110 => {
+            let hit = hit_test(window, *x, *y);
+            state.hover = hover_for(window, &hit);
+            press(window, state, hit, now)
+        }
+        PointerKind::Release(button) if *button == 0x110 => {
+            state.dragging_preview = false;
+            false
+        }
+        PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+            let layout = ChooserLayout::compute(window);
+            if inside(layout.listing, *x, *y) {
+                return window.scroll_by(*dy * 3.0);
+            }
+            false
+        }
+        PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => false,
+    }
+}
+
+fn press(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+    now: Instant,
+) -> bool {
+    match hit {
+        ChooserHit::ModalPrimary => {
+            window.modal_ok();
+            state.last_row_click = None;
+            true
+        }
+        ChooserHit::ModalSecondary => {
+            window.modal_cancel();
+            true
+        }
+        ChooserHit::Back => {
+            if window.can_go_back() {
+                window.back();
+                state.last_row_click = None;
+            }
+            true
+        }
+        ChooserHit::Forward => {
+            if window.can_go_forward() {
+                window.forward();
+                state.last_row_click = None;
+            }
+            true
+        }
+        ChooserHit::Up => {
+            window.up();
+            state.last_row_click = None;
+            true
+        }
+        ChooserHit::Hidden => {
+            window.toggle_hidden();
+            true
+        }
+        ChooserHit::Reload => {
+            window.reload_now();
+            true
+        }
+        ChooserHit::Crumb(target) => {
+            window.navigate(&target, true);
+            state.last_row_click = None;
+            true
+        }
+        ChooserHit::PathBar => {
+            window.begin_path_edit();
+            true
+        }
+        ChooserHit::PathEntry => true,
+        ChooserHit::Place(index) => {
+            if let Some(place) = window.places.get(index).cloned() {
+                window.navigate(&place.path, true);
+                state.last_row_click = None;
+            }
+            true
+        }
+        ChooserHit::Row(index) => {
+            let mods = state.modifiers;
+            let activate = !mods.ctrl
+                && !mods.shift
+                && state.last_row_click.is_some_and(|(last, at)| {
+                    last == index
+                        && now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                });
+            if activate {
+                state.last_row_click = None;
+                window.activate_row(index);
+            } else if mods.ctrl || mods.shift {
+                state.last_row_click = None;
+                window.select_row(index, mods.ctrl, mods.shift);
+            } else {
+                state.last_row_click = Some((index, now));
+                window.select_row(index, false, false);
+            }
+            true
+        }
+        ChooserHit::PreviewDivider => {
+            state.dragging_preview = true;
+            true
+        }
+        ChooserHit::PreviewPane => false,
+        ChooserHit::Filter => false,
+        ChooserHit::NameEntry => {
+            window.focus_name();
+            true
+        }
+        ChooserHit::PreviewToggle => {
+            window.toggle_preview();
+            true
+        }
+        ChooserHit::Cancel => {
+            window.close();
+            true
+        }
+        ChooserHit::Accept => {
+            let _ = window.try_accept();
+            true
+        }
+        ChooserHit::ListingEmpty | ChooserHit::None => false,
+    }
+}
