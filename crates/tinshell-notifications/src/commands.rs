@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_include_approved_timeouts_and_registry_routes() {
+    fn defaults_include_timeouts_and_registry_routes() {
         let (mut app, dir) = app("routes");
         let registry = app.register_commands();
         for path in COMMAND_PATHS {

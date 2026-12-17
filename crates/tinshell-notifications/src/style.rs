@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_defaults_follow_approved_values() {
+    fn timeout_defaults_follow_shipped_values() {
         let style = NotificationStyle::from_config(&store());
         let urgency = tinshell_services::Urgency::Normal;
         assert_eq!(style.timeout_ms(urgency), Some(15_000));

@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_defaults_match_approved_config() {
+    fn shipped_defaults_match_config() {
         let defaults = defaults();
         assert_eq!(defaults["popup"]["width"], json!(360));
         assert_eq!(defaults["popup"]["timeout"], json!(15));

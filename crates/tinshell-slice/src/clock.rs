@@ -1,4 +1,4 @@
-//! Clock applet drawing and pure geometry for the milestone 1 slice.
+//! Clock applet drawing and pure geometry for the vertical slice.
 
 use std::f64::consts::{PI, TAU};
 

@@ -1,4 +1,4 @@
-//! Milestone 1 vertical slice for tinshell v2.
+//! Vertical slice for tinshell v2.
 //!
 //! The slice proves the dock pill with the clock applet, the dock menu and a
 //! floating card window on the shared drawing, theme, path and window crates.

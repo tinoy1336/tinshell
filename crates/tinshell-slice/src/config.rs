@@ -1,4 +1,4 @@
-//! Config defaults and colour helpers for the milestone 1 slice.
+//! Config defaults and colour helpers for the vertical slice.
 
 use serde::{Deserialize, Serialize};
 use tinshell_draw::Paint;
