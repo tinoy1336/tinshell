@@ -461,22 +461,7 @@ fn draw_inline_entry_row(
     canvas.draw_layout(label_x, label_y, &layout);
     let label_w = metrics.logical_width;
     let value_colour = if hovered { menu.text } else { menu.muted_text };
-    let (value_colour, value_alpha) = if focused {
-        let alpha = value_colour.alpha.min(1.0);
-        let weight = (1.0 - alpha) * 0.25;
-        let accent = [51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0];
-        let colour = ConfigColour {
-            rgb: [
-                value_colour.rgb[0] * (1.0 - weight) + accent[0] * weight,
-                value_colour.rgb[1] * (1.0 - weight) + accent[1] * weight,
-                value_colour.rgb[2] * (1.0 - weight) + accent[2] * weight,
-            ],
-            alpha,
-        };
-        (colour, alpha)
-    } else {
-        (value_colour, value_colour.alpha.min(1.0))
-    };
+    let value_alpha = value_colour.alpha.min(1.0);
     let value_style = TextStyle::new(menu.font_size, paint(value_colour, value_alpha))
         .with_wrap_width((content_right - (label_x + label_w + 12.0)).max(0.0));
     let mut value_style = value_style;
@@ -486,16 +471,36 @@ fn draw_inline_entry_row(
     let (_, pixel_h) = canvas.layout_pixel_size(&value_layout);
     let value_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
     let value_x = (content_right - metrics.logical_width.round()).max(label_x + label_w + 12.0);
+    // Gtk paints the value, then the selection band over it, then the value
+    // again inside the selection clip.
+    canvas.draw_layout(value_x, value_y, &value_layout);
     if focused {
         let sel_h = (metrics.logical_height - 0.2).ceil();
         canvas.fill_rect(
             Rect::new(value_x, value_y, metrics.logical_width.round(), sel_h),
             Paint::new(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0),
         );
-    }
-    canvas.draw_layout(value_x, value_y, &value_layout);
-    if focused {
         canvas.draw_layout(value_x, value_y, &value_layout);
+    }
+}
+
+/// Draws a layout one glyph run at a time, each clipped to its ink box, so
+/// each run keeps the rounded box edge Gtk's text node bounds give it.
+fn draw_layout_by_runs(canvas: &Canvas, x: f64, y: f64, layout: &tinshell_ui::pango::Layout) {
+    let scale = 1.0 / f64::from(tinshell_ui::pango::SCALE);
+    let mut iter = layout.iter();
+    loop {
+        let (ink, _) = iter.run_extents();
+        if ink.width() > 0 {
+            let x0 = x + f64::from(ink.x()) * scale;
+            let y0 = y + f64::from(ink.y()) * scale;
+            let w = f64::from(ink.width()) * scale;
+            let h = f64::from(ink.height()) * scale;
+            canvas.draw_layout_clipped(x, y, x0, y0, w, h, layout);
+        }
+        if !iter.next_run() {
+            break;
+        }
     }
 }
 
@@ -517,31 +522,16 @@ fn draw_password_entry_row(
     let entry_left = row_rect.x + ROW_L;
     let entry_right = eye_rect.x - 8.0 - ROW_R;
     let entry_width = (entry_right - entry_left).max(0.0);
-    let mut style = TextStyle::new(
-        menu.font_size,
-        Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0),
-    )
-    .with_wrap_width(entry_width);
+    let mut style =
+        TextStyle::new(menu.font_size, Paint::new(0.9, 0.9, 0.9, 0.9)).with_wrap_width(entry_width);
     style.family = config.fonts.family.clone();
     style.ellipsize = true;
     style.letter_spacing = 3.0;
     let layout = canvas.pango_layout_logical(placeholder, &style);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
-    let metrics = canvas.layout_metrics(&layout);
-    let matrix = canvas.context().matrix();
-    let clip_y = (matrix.y0() + matrix.yy() * (y + metrics.ink_y)).round();
-    let clip_y = (clip_y - matrix.y0()) / matrix.yy() + 0.5 / matrix.yy();
-    canvas.paint_group(0.495, |group| {
-        group.draw_layout_clipped(
-            entry_left,
-            y,
-            entry_left,
-            clip_y,
-            entry_width,
-            4000.0,
-            &layout,
-        );
+    canvas.paint_group(0.55, |group| {
+        draw_layout_by_runs(group, entry_left, y, &layout);
     });
     let rest = colour(config, Role::Muted);
     draw_glyph_box(

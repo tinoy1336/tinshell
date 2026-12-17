@@ -1,6 +1,14 @@
 //! Deterministic renders of the captured notification scenarios.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
+
+// The scrolled centre reuses its pre-scroll backdrop for every card; each
+// capture renders one scenario on one thread.
+thread_local! {
+    static BACKDROP_SNAPSHOT: RefCell<Option<Rc<cairo::ImageSurface>>> = const { RefCell::new(None) };
+}
 
 use tinshell_ui::{
     Canvas, CornerRadii, HeadlessSurface, Paint, Rect, RenderTarget, TextStyle, TextStyleWeight,
@@ -137,13 +145,17 @@ fn draw_text_group_clipped(
     let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
     let matrix = canvas.context().matrix();
     let ink_device = matrix.yy() * (y + metrics.ink_y) + matrix.y0();
+    // Gsk clips body text to its rounded ink box; align the edges to device
+    // pixel boundaries before drawing.
+    let right = matrix.xx() * (rect.x + metrics.ink_x + metrics.ink_width) + matrix.x0();
+    let clip_right = (right.round() - 0.5 - matrix.x0()) / matrix.xx();
     if ink_device.fract() > 0.6 {
-        let clip_device = ink_device.ceil() + 0.5;
+        let clip_device = ink_device.round() - 0.5;
         let clip_y = (clip_device - matrix.y0()) / matrix.yy();
-        canvas.draw_layout_clipped(rect.x, y, -1000.0, clip_y, 4000.0, 4000.0, &layout);
+        canvas.draw_layout_clipped(rect.x, y, 0.0, clip_y, clip_right, 2000.0, &layout);
         return;
     }
-    canvas.draw_layout(rect.x, y, &layout);
+    canvas.draw_layout_clipped(rect.x, y, 0.0, 0.0, clip_right, 2000.0, &layout);
 }
 
 fn draw_text_ink_clipped(
@@ -317,12 +329,30 @@ fn blur_argb32(surface: &mut cairo::ImageSurface, radius: usize, iterations: usi
     surface.mark_dirty();
 }
 
-// Gtk's Cairo renderer draws the pasted background through a blur node sized
-// and offset in user coordinates, then scales that surface onto the target.
-// The card backdrop reproduces that node: the pasted panel fill is confined to
-// the repeat bounds, blurred in the node surface, and composited under the
-// card's rounded clip.
-fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+fn sample_card_surface(
+    source: &impl AsRef<cairo::Surface>,
+    matrix: cairo::Matrix,
+    width: i32,
+    height: i32,
+) -> Option<cairo::ImageSurface> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+    let pattern = cairo::SurfacePattern::create(source);
+    pattern.set_matrix(matrix);
+    pattern.set_filter(cairo::Filter::Good);
+    pattern.set_extend(cairo::Extend::None);
+    let _ = cr.set_source(&pattern);
+    let _ = cr.paint();
+    drop(cr);
+    surface.flush();
+    Some(surface)
+}
+
+// Gtk draws the card backdrop through a blur node sized and offset in user
+// coordinates, then scales that surface onto the target. Reproduce the node:
+// the backdrop under the card bounds is reflected into the repeat bounds,
+// blurred in the node surface, and composited under the card's rounded clip.
+fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -365,6 +395,22 @@ fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint
         let _ = cr.restore();
         return;
     }
+    let card_width = rect.width.round() as i32;
+    let card_height = rect.height.round() as i32;
+    let scene = cr.matrix();
+    let snapshot = BACKDROP_SNAPSHOT.with(|slot| slot.borrow().clone());
+    let card_surface = if let Some(snapshot) = snapshot {
+        let offset_x = scene.x0() / scene.xx();
+        let offset_y = scene.y0() / scene.yy();
+        let matrix = cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, rect.x + offset_x, rect.y + offset_y);
+        sample_card_surface(snapshot.as_ref(), matrix, card_width, card_height)
+    } else {
+        let (tx, ty) = scene.transform_point(rect.x, rect.y);
+        let matrix = cairo::Matrix::new(scene.xx(), scene.yx(), scene.xy(), scene.yy(), tx, ty);
+        let target = cr.target();
+        target.flush();
+        sample_card_surface(&target, matrix, card_width, card_height)
+    };
     let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height) else {
         let _ = cr.restore();
         return;
@@ -376,8 +422,15 @@ fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint
     };
     if let Ok((cx1, cy1, cx2, cy2)) = surface_cr.clip_extents()
         && let Some(fill) = intersect(Rect::new(cx1, cy1, cx2 - cx1, cy2 - cy1), repeat_bounds)
+        && card_surface.is_some()
     {
-        surface_cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+        let card_surface = card_surface.as_ref().expect("card surface");
+        let pattern = cairo::SurfacePattern::create(card_surface);
+        let mut matrix = cairo::Matrix::identity();
+        matrix.translate(-rect.x, -rect.y);
+        pattern.set_matrix(matrix);
+        pattern.set_extend(cairo::Extend::Reflect);
+        let _ = surface_cr.set_source(&pattern);
         surface_cr.rectangle(fill.x, fill.y, fill.width, fill.height);
         let _ = surface_cr.fill();
     }
@@ -796,8 +849,7 @@ fn centre_card(
         Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5)
     };
     let card = Rect::new(16.0, y, 468.0, height);
-    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
-    painted_backdrop_blur(canvas, card, 14.0, backdrop);
+    painted_backdrop_blur(canvas, card, 14.0);
     if critical {
         crate::shadow::draw_critical_shadow(canvas, card, 14.0, paint(style, style.accent));
     } else {
@@ -919,6 +971,53 @@ fn centre_card(
             0.5,
         );
     }
+}
+
+// Draws the pre-scroll centre panel and header at one pixel per scene unit
+// for each card's backdrop blur node.
+fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cairo::ImageSurface> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 500, 600).ok()?;
+    let cr = cairo::Context::new(&surface).ok()?;
+    let canvas = Canvas::new(&cr);
+    canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+    let panel = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
+    canvas.fill_rounded_rect_masked(
+        Rect::new(0.0, 0.0, 500.0, 600.0),
+        CornerRadii::uniform(14.0),
+        panel,
+    );
+    let _ = cr.save();
+    cr.rectangle(8.0, 0.0, 500.0 - 16.0, 600.0);
+    cr.clip();
+    let ink = paint(style, style.ink);
+    let muted = paint(style, style.muted);
+    draw_text(
+        &canvas,
+        Rect::new(24.0, 20.0, 110.0, 28.0),
+        "Notifications",
+        14.0,
+        ink,
+        TextStyleWeight::Normal,
+        0.0,
+    );
+    draw_centre_glyph(
+        &canvas,
+        Rect::new(420.0, 20.0, 28.0, 28.0),
+        "\u{f009c}",
+        muted,
+        16.0,
+    );
+    draw_centre_glyph(
+        &canvas,
+        Rect::new(448.0, 20.0, 28.0, 28.0),
+        "\u{f039f}",
+        muted,
+        16.0,
+    );
+    let _ = cr.restore();
+    drop(cr);
+    surface.flush();
+    Some(surface)
 }
 
 /// Render one captured notification scenario at scale 2.
@@ -1094,6 +1193,9 @@ pub fn render_scenario(
                             );
                         }
                         NotificationScenario::CentreScrolled => {
+                            let snapshot = render_scrolled_backdrop(style);
+                            BACKDROP_SNAPSHOT
+                                .with(|slot| *slot.borrow_mut() = snapshot.map(Rc::new));
                             let _ = cr.save();
                             cr.rectangle(8.0, 60.0, scene_w - 16.0, scene_h - 68.0);
                             cr.clip();
@@ -1148,11 +1250,13 @@ pub fn render_scenario(
                                 y += height + 8.0;
                             }
                             let _ = cr.restore();
+                            BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
                             let _ = cr.restore();
                             let page = scene_h - 68.0;
                             let content = 1334.0;
-                            let thumb_h = page * page / content;
-                            let thumb_y = 60.0 + (160.0 / (content - page)) * (page - thumb_h);
+                            let thumb_h = (page * page / content).round();
+                            let thumb_y =
+                                (60.0 + (160.0 / (content - page)) * (page - thumb_h)).round();
                             let thumb = Rect::new(490.0, thumb_y, 2.0, thumb_h);
                             canvas.fill_rounded_rect_masked(
                                 thumb,
