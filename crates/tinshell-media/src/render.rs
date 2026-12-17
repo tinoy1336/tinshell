@@ -2,10 +2,11 @@
 //! transport controls and hit regions.
 
 use cairo::{Format, ImageSurface};
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
-    HitMap, HitRegion, TextAlign, UiStyle, WidgetId, draw_text, fit_rect, measure_text, paint_image,
+    HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle, WidgetId,
+    draw_text, fit_rect, measure_text, paint_image,
 };
 
 use crate::animated::AnimationFrame;
@@ -80,10 +81,112 @@ pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
     hits
 }
 
+/// Window corner radius from the GTK CSD theme.
+pub const WINDOW_RADIUS: f64 = 12.0;
+const OUTLINE_ALPHA: f64 = 17.0 / 255.0;
+/// Outset window shadows as `(offset_y, blur, spread, alpha)`.
+const WINDOW_SHADOWS: [(f64, f64, f64, f64); 4] = [
+    (2.0, 8.0, 2.0, 0.13),
+    (3.0, 20.0, 10.0, 0.09),
+    (6.0, 32.0, 16.0, 0.04),
+    (0.0, 0.0, 1.0, 0.05),
+];
+
+// Gsk divides the texture and bounds sizes as f32 when it builds a texture
+// node's pattern matrix, so scale ratios use f32 precision.
+fn paint_still(canvas: &Canvas, surface: &ImageSurface, dest: Rect) {
+    let source_width = surface.width();
+    let source_height = surface.height();
+    if source_width <= 0 || source_height <= 0 || dest.width <= 0.0 || dest.height <= 0.0 {
+        return;
+    }
+    let scale_x = f64::from(source_width as f32 / dest.width as f32);
+    let scale_y = f64::from(source_height as f32 / dest.height as f32);
+    let origin_x = f64::from(dest.x as f32);
+    let origin_y = f64::from(dest.y as f32);
+    let cr = canvas.context();
+    let _ = cr.save();
+    let pattern = cairo::SurfacePattern::create(surface);
+    pattern.set_extend(cairo::Extend::Pad);
+    pattern.set_filter(cairo::Filter::Good);
+    pattern.set_matrix(cairo::Matrix::new(
+        scale_x,
+        0.0,
+        0.0,
+        scale_y,
+        -origin_x * scale_x,
+        -origin_y * scale_y,
+    ));
+    let _ = cr.set_source(&pattern);
+    cr.new_path();
+    cr.rectangle(dest.x, dest.y, dest.width, dest.height);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+fn logical_metrics(canvas: &Canvas, text: &str, style: &TextStyle) -> LayoutMetrics {
+    let layout = canvas.pango_layout_logical(text, style);
+    canvas.layout_metrics(&layout)
+}
+
+// GTK measures labels at logical scale, rounds their pixel extents, and
+// centers the layout inside the allocation before the snapshot scale applies.
+fn draw_logical_text(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &TextStyle,
+    align: TextAlign,
+) -> LayoutMetrics {
+    let mut fitted = style.clone();
+    fitted.wrap_width = Some(rect.width.max(0.0));
+    fitted.ellipsize = true;
+    let layout = canvas.pango_layout_logical(text, &fitted);
+    let metrics = canvas.layout_metrics(&layout);
+    let pixel_width = metrics.logical_width.ceil();
+    let x = match align {
+        TextAlign::Left => rect.x,
+        TextAlign::Center => rect.x + (rect.width - pixel_width) / 2.0,
+        TextAlign::Right => rect.right() - pixel_width,
+    };
+    let y = rect.y + (rect.height - metrics.logical_height.ceil()) / 2.0;
+    canvas.draw_layout(x, y, &layout);
+    metrics
+}
+
+/// Deterministic PNG entry point for rendered media window frames.
+pub fn render_media_png(
+    input: &MediaRenderInput<'_>,
+    target: RenderTarget,
+) -> Result<Vec<u8>, UiError> {
+    tinshell_ui::HeadlessSurface::render_png(target, |canvas| {
+        draw_media_window(canvas, input);
+    })
+}
+
 /// Paint one media window frame and return its layout.
 pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> MediaLayout {
     let mut layout = compute_media_layout(canvas, input);
-    canvas.fill_rect(layout.surface, input.style.card);
+    let radii = CornerRadii::uniform(WINDOW_RADIUS);
+    let surface = layout.surface;
+    for (offset_y, blur, spread, alpha) in WINDOW_SHADOWS {
+        canvas.fill_gsk_outset_shadow(
+            surface,
+            radii,
+            &GskShadow {
+                offset_x: 0.0,
+                offset_y,
+                spread,
+                blur_radius: blur,
+                colour: Paint::new(0.0, 0.0, 0.0, alpha),
+            },
+        );
+    }
+    let context = canvas.context();
+    let _ = context.save();
+    canvas.gsk_rounded_rect_path(surface, radii);
+    context.clip();
+    canvas.fill_rect(surface, input.style.card);
 
     let state = input.state;
     if !state.empty {
@@ -92,6 +195,13 @@ pub fn draw_media_window(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Media
             MediaWindowMode::Transport => draw_transport(canvas, input, &mut layout),
         }
     }
+    let _ = context.restore();
+    canvas.fill_gsk_border(
+        surface,
+        radii,
+        1.0,
+        Paint::new(1.0, 1.0, 1.0, OUTLINE_ALPHA),
+    );
     layout
 }
 
@@ -109,18 +219,25 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
     }
     let muted = input.style.text.with_alpha(0.5);
     let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
+    let button_body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Bold);
     match state.mode {
         MediaWindowMode::Viewer => {
             if !state.footer_visible() {
                 return layout;
             }
-            let line = measure_text(canvas, "Ag", &body).logical_height;
+            let line = logical_metrics(canvas, "Ag", &button_body)
+                .logical_height
+                .ceil()
+                .max(1.0);
             let button_h = line + 2.0;
             let footer_h = button_h + 6.0;
             let footer = Rect::new(0.0, input.height - footer_h, input.width, footer_h);
             layout.footer = Some(footer);
             let zoom_text = state.zoom_label();
-            let zoom_w = measure_text(canvas, &zoom_text, &body).logical_width + 12.0;
+            let zoom_w = logical_metrics(canvas, &zoom_text, &button_body)
+                .logical_width
+                .ceil()
+                + 12.0;
             let zoom_rect = Rect::new(input.width - 6.0 - zoom_w, footer.y + 3.0, zoom_w, button_h);
             layout.zoom = Some(zoom_rect);
             if state.editing {
@@ -133,7 +250,7 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
                 layout.name = Some(name_rect);
             } else {
                 let dims = state.dims_label();
-                let dims_w = measure_text(canvas, &dims, &body).logical_width;
+                let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
                 let dims_x = zoom_rect.x - 6.0 - dims_w;
                 let name_rect =
                     Rect::new(6.0, footer.y + 3.0, (dims_x - 6.0 - 6.0).max(0.0), button_h);
@@ -188,7 +305,7 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
             surface_rect.height,
         );
         canvas.context().clip();
-        paint_image(canvas, still, dest, 1.0);
+        paint_still(canvas, still, dest);
         let _ = canvas.context().restore();
     } else if state.img_w > 0 && state.img_h > 0 {
         let dest = picture_dest(
@@ -239,12 +356,7 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
     } else {
         if let Some(name_rect) = layout.name {
             let colour = if input.hover.name { emphasis } else { muted };
-            let style = style_text(
-                input.ui,
-                input.ui.body_size,
-                colour,
-                TextStyleWeight::Normal,
-            );
+            let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
             let inner = Rect::new(
                 name_rect.x + 6.0,
                 name_rect.y,
@@ -252,24 +364,19 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
                 name_rect.height,
             );
             let label = state.name_label();
-            draw_text(canvas, inner, &label, &style, TextAlign::Left);
+            draw_logical_text(canvas, inner, &label, &style, TextAlign::Left);
         }
         let dims = state.dims_label();
-        let dims_w = measure_text(canvas, &dims, &body).logical_width;
+        let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
         if let Some(zoom_rect) = layout.zoom {
             let dims_x = zoom_rect.x - 6.0 - dims_w;
             let dims_rect = Rect::new(dims_x, footer.y + 3.0, dims_w, footer.height - 6.0);
-            draw_text(canvas, dims_rect, &dims, &body, TextAlign::Right);
+            draw_logical_text(canvas, dims_rect, &dims, &body, TextAlign::Right);
         }
     }
     if let Some(zoom_rect) = layout.zoom {
         let colour = if input.hover.zoom { emphasis } else { muted };
-        let style = style_text(
-            input.ui,
-            input.ui.body_size,
-            colour,
-            TextStyleWeight::Normal,
-        );
+        let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
         let inner = Rect::new(
             zoom_rect.x + 6.0,
             zoom_rect.y,
@@ -277,7 +384,7 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
             zoom_rect.height,
         );
         let label = state.zoom_label();
-        draw_text(canvas, inner, &label, &style, TextAlign::Center);
+        draw_logical_text(canvas, inner, &label, &style, TextAlign::Center);
     }
 }
 
@@ -391,12 +498,17 @@ fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport
             };
             let width = zoomed_extent(source_w, scale, scale_factor);
             let height = zoomed_extent(source_h, scale, scale_factor);
-            Rect::new(
-                viewport.x + (viewport.width - width) / 2.0,
-                viewport.y + (viewport.height - height) / 2.0,
-                width,
-                height,
-            )
+            let x = if width >= viewport.width {
+                viewport.x
+            } else {
+                viewport.x + (viewport.width - width) / 2.0
+            };
+            let y = if height >= viewport.height {
+                viewport.y
+            } else {
+                viewport.y + (viewport.height - height) / 2.0
+            };
+            Rect::new(x, y, width, height)
         }
     }
 }
@@ -621,6 +733,73 @@ mod tests {
             (picture.y + 10.0) as i32,
         );
         assert_eq!(px, (255, 0, 0, 255));
+    }
+
+    #[test]
+    fn scaled_zoom_boxes_anchor_oversized_boxes_and_center_smaller_ones() {
+        let mut state = state_with_viewer();
+        state.img_w = 320;
+        state.img_h = 200;
+        state.path = "/tmp/user/still.png".into();
+        state.set_zoom(crate::zoom::ZoomAction::In);
+        let (layout, _) = render(&state, MediaHover::default());
+        assert_eq!(layout.picture, Some(Rect::new(0.0, 0.0, 760.0, 475.0)));
+        state.set_zoom(crate::zoom::ZoomAction::Fit);
+        state.set_zoom(crate::zoom::ZoomAction::Out);
+        let (layout, _) = render(&state, MediaHover::default());
+        assert_eq!(layout.picture, Some(Rect::new(92.0, 38.0, 486.0, 304.0)));
+    }
+
+    #[test]
+    fn viewer_footer_uses_gtk_button_metrics_and_a_bare_fit_readout() {
+        let mut state = state_with_viewer();
+        state.img_w = 320;
+        state.img_h = 200;
+        state.path = "/tmp/user/still.png".into();
+        state.view_w = 0.0;
+        let (layout, _) = render(&state, MediaHover::default());
+        assert_eq!(layout.footer, Some(Rect::new(0.0, 356.0, 670.0, 24.0)));
+        let zoom = layout.zoom.unwrap();
+        assert_eq!(zoom.y, 359.0);
+        assert_eq!(zoom.height, 18.0);
+        assert_eq!(zoom.right(), 664.0);
+        let name = layout.name.unwrap();
+        assert_eq!(name.x, 6.0);
+        assert_eq!(name.bottom(), 377.0);
+    }
+
+    #[test]
+    fn window_frame_paints_corner_shadow_and_outline_over_content() {
+        let state = state_with_viewer();
+        let (_, surface) = render(&state, MediaHover::default());
+        let corner = pixel(&surface, 0, 0);
+        assert_eq!((corner.0, corner.1, corner.2), (0, 0, 0));
+        assert!(corner.3 > 0 && corner.3 < 128);
+        let card = pixel(&surface, 300, 300);
+        let edge = pixel(&surface, 0, 100);
+        assert_ne!(edge, card);
+        assert!(edge.3 > card.3);
+    }
+
+    #[test]
+    fn render_media_png_entry_point_is_deterministic() {
+        let state = state_with_viewer();
+        let style = MediaStyle::default();
+        let ui = UiStyle::builtin();
+        let input = MediaRenderInput {
+            state: &state,
+            style: &style,
+            ui: &ui,
+            still: None,
+            hover: MediaHover::default(),
+            width: 670.0,
+            height: 380.0,
+        };
+        let target = RenderTarget::new(670.0, 380.0, 2.0);
+        let first = render_media_png(&input, target).unwrap();
+        let second = render_media_png(&input, target).unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
     }
 
     #[test]

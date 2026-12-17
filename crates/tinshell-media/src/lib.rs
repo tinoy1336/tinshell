@@ -31,7 +31,10 @@ pub use pipeline::{
     BackendEvent, Frame, GST_DECODER_RANK, MediaEvent, Pipeline, PipelineConfig, PlaybackBackend,
     SimulatedBackend, StreamTags, UnavailableBackend, file_uri, format_time, to_uri_with_home,
 };
-pub use render::{MediaHover, MediaRenderInput, draw_media_window, media_hit_map};
+pub use render::{
+    MediaHover, MediaLayout, MediaRenderInput, WINDOW_RADIUS, compute_media_layout,
+    draw_media_window, media_hit_map, render_media_png,
+};
 pub use style::MediaStyle;
 pub use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 pub use types::{MediaStatus, MediaTransport, PlaylistEntry};
