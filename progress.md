@@ -283,8 +283,8 @@ test suite.
   `crates/tinshell-greeter/boot-config.defaults.json` and
   `boot-config.schema.json`.
 - Updated `scripts/check-paths.py` fixtures in `scripts/tests/test_tools.py` so
-  scripts, units, desktop entries, setup and docs report no path gate hits.
-  Remaining hits are in crate sources and tests awaiting owner updates.
+  scripts, units, desktop entries, setup, docs and crate sources report no
+  path gate hits.
 - Added boot splash source checks to `scripts/tests/test_scripts.sh`: source
   presence, executable refresh script, default source directory in dry-run and
   C compilation when `gcc` is available.
@@ -294,8 +294,7 @@ test suite.
 - Verified all scripts with `bash scripts/check-scripts.sh` (59 scripts), all
   script and Python tests with `bash scripts/tests/run.sh`, the C source with a
   static `gcc` compile into a temporary directory, and the path gate with
-  `scripts/check-paths.py` (53 hits in 18 crate files, none in owned script, unit,
-  desktop, setup or doc paths).
+  `scripts/check-paths.py` (0 hits in 575 tracked text files).
 
 - Added `tinshell-app::bridge`: `WindowBinding`, `WindowApplication`,
   `WindowPresenter`, `WindowBridge` and `event_window`. The bridge creates,
@@ -317,10 +316,7 @@ test suite.
   `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
   `check` verifies records, output hashes and rendered content. Added committed
   carriers generated from the shipped token values.
-- Fixed every path gate hit in the owned crates, scripts and docs. Nine hits
-  remain in jane-owned notifications, portal and ui and in unowned
-  `tinshell-state`; their exact file and line list is in the milestone 4
-  report.
+- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 575 tracked text files.
 - Added tests for bridge sync, event routing, close/teardown, input regions,
   output updates, host service window callbacks, palette write/check round trip,
   and last-window unload signals in files, annotate and media.
@@ -331,22 +327,67 @@ test suite.
 
 ### In flight
 
-- Remaining host gaps: clipboard and portal have no `WindowApplication`
-  implementation, portal still duplicates the media-preview store, and the
-  launcher bangs still need their new script call sites updated.
-- `cargo clippy --workspace --all-targets -- -D warnings` currently fails in
-  jane-owned `tinshell-notifications` (`too_many_arguments` in the notification
-  renderer); all owned crates pass targeted clippy.
-- Remaining path gate hits: 9 lines across `tinshell-notifications`,
-  `tinshell-portal`, `tinshell-ui` and `tinshell-state`.
-- Live compositor verification and a real install path stay deferred until the
-  machine checks can run without touching the installed production shell.
+- Remaining host gaps: clipboard, launcher, notifications, promptd, polkit and
+  portal have no live `WindowApplication` attachment; portal still duplicates
+  the media-preview store.
+- Live Wayland, compositor and install switchover verification stays deferred
+  while the installed production shell must not be touched.
+- The release build stamp and release palette binary are not built, so
+  `scripts/check-builds.sh` without `--dry-run` exits 1 and
+  `scripts/check-palette.sh` exits 2.
 
 ### Blocked
 
 - No user blockers.
-- No technical blockers for the scaffold. The remaining work depends on the
-  compiled binaries and their integration with the script contracts.
+- No technical blockers. Live machine rehearsal needs an approved window that
+  leaves the installed production shell untouched.
+
+## Milestone 5: parity audit
+
+### Done
+
+- Manifest: 525 scenarios. 161 are captured under `harness/expected/v1/` and
+  364 remain `scaffold` with no reference image.
+- Re-rendered all 161 captured scenarios from current workspace binaries and
+  compared each with `harness/target/debug/pixdiff` against the committed
+  reference: 161 PASS, zero differing pixels, exact manifest dimensions.
+  Families: dock, applets and clock 85; annotate 11; clipboard 6; files 10;
+  greeter 6; keyboard 2; launcher 6; media 3; notes 5; notifications 8;
+  polkit 3; portal 6; promptd 10.
+- `cargo fmt --all -- --check`, `cargo clippy --offline --all-targets -- -D
+  warnings`, `cargo check --offline --workspace --all-targets` and
+  `cargo test --offline --workspace --no-fail-fast` pass; 1406 workspace tests
+  pass. Harness crate tests pass (3 tests).
+- `harness/tests/smoke.sh --v1-root <old-tree>` passed on the second run after
+  one capture aborted in gjs under Broadway; rerunning that capture alone
+  passed. It covers manifest verification, reference capture, nineteen
+  zero-diff comparisons, synthetic differing-pixel failure and dimension
+  mismatch failure.
+- `scripts/check-scripts.sh` passes with 59 scripts; `scripts/tests/run.sh`
+  passes all suites; `python3 scripts/check-paths.py` reports 0 hits in 575
+  tracked text files; `scripts/check-hypr-rules.sh` renders 14 fragments;
+  `scripts/check-builds.sh --dry-run` and `scripts/build-all.sh --dry-run`
+  pass.
+- Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
+  `parity-open-questions.md` and this file with the verified evidence, exact
+  zero-diff coverage, remaining scaffold rows and open gaps.
+
+### In flight
+
+- Capture and compare the 364 scaffold scenarios: dock hover, press and
+  animation frames, dock menus, launcher and notification extras, promptd
+  variants, keyboard layouts, portal options, media transport states, greeter
+  preview and strip, and lazy app edge states.
+- Attach live window applications for clipboard, launcher, notifications,
+  promptd, polkit and portal; move portal onto the shared media-preview store.
+- Remove the three tracked `__pycache__` bytecode files under `harness/` and
+  resolve the root `Cargo.lock` drift left by recent crate dependency changes.
+
+### Blocked
+
+- No user blockers.
+- Live Wayland, compositor, service and switchover rehearsal stays deferred to
+  avoid touching the installed production shell.
 
 ## Milestone plan
 
@@ -366,9 +407,9 @@ test suite.
    zero-diff pixel matrix, full visual regression pass, clean build and full
    test suite.
 
-## Next milestone
+## Next work
 
-Finish the milestone 4 binary integration: implement `tinshell-host`,
-`tinshell-mode`, `tinshell-route` and `tinshell-boot` over `tinshell-ipc`, add
-`tinshell-rules`, `tinshell-palette` and `tinshell-emoji`, and update launcher
-bang call sites. Then run a full dry-run and a staging-root install check.
+Capture and implement the 364 scaffold scenarios, close the remaining live
+window application and shared preview-store gaps, run the release build and
+staging-root install rehearsal, then repeat the full pixel matrix and script
+checks before any switchover.

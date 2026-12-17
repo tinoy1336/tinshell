@@ -5,6 +5,17 @@ code, and every design decision that needed requester input, is resolved below.
 The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 `progress.md`.
 
+## Milestone 5 audit status
+
+The audit found no new conflict between tinshell v1 documentation and code.
+All 161 captured reference scenarios render with zero differing pixels against
+`harness/expected/v1/`, while 364 manifest rows remain `scaffold` with no
+reference image. The rulings below stay as recorded; the remaining open work is
+capture and implementation of the scaffold rows, live window application
+attachments for clipboard, launcher, notifications, promptd, polkit and portal,
+the portal shared preview store, and live Wayland, compositor and install
+rehearsal. Those gaps are tracked in `parity.md` and `progress.md`.
+
 ## Resolved questions
 
 ### Q1: Notification popup default timeouts

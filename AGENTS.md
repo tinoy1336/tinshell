@@ -10,14 +10,28 @@ tree` for the reference implementation.
 
 ## Current state
 
-Milestone 0 discovery, milestone 1 foundations, the milestone 2 app scaffolds
-and the milestone 3 lazy app and greeter scaffolds are complete. Milestone 4
-adds the machine integration scripts, units, generators, gates, reversible
-install helpers and the ported C boot splash source and refresh script. The
-runtime binaries required by those scripts live in `crates/tinshell-cli`. The
-host and greeter binaries present app windows through `tinshell_app::bridge`,
-and the palette binary writes both token carriers under
+Milestones 0 through 4 are complete: discovery, foundations, horizontal app
+crates, lazy apps and greeter, and machine integration scripts, units,
+generators, gates and reversible install helpers. The runtime binaries live in
+`crates/tinshell-cli`. The host and greeter binaries present app windows through
+`tinshell_app::bridge`, and the palette binary writes both token carriers under
 `crates/tinshell-cli/assets/palette/`.
+
+The pixel manifest holds 525 scenarios. 161 have committed references under
+`harness/expected/v1/` and 364 remain `scaffold` with no reference image. All
+161 captured scenarios re-render from the current workspace binaries with zero
+differing pixels against the references: 85 dock, applet and clock; 11
+annotate; 6 clipboard; 10 files; 6 greeter; 2 keyboard; 6 launcher; 3 media; 5
+notes; 8 notifications; 3 polkit; 6 portal; 10 promptd. Every workspace test
+passes (1406 tests), and the script, rule, path and dry-run gates pass. See
+`parity.md` for the per-family evidence and `progress.md` for open work.
+
+Known gaps: the 364 scaffold scenarios are not captured; portal still carries
+its own preview store; clipboard, launcher, notifications, promptd, polkit and
+portal have no live window application attachment; no live Wayland window,
+compositor reload or install switchover rehearsal has run; the release stamp
+and release palette binary are not built; three tracked `__pycache__` files sit
+under `harness/`; and the root `Cargo.lock` has unstaged dependency entries.
 
 ## Architecture
 
@@ -638,3 +652,26 @@ PAM code mapping, Hyprland event parsing, app runtime timers and IPC, widget
 layout and input routing, headless render determinism, applet domain coverage,
 and milestone 2 app config and command scaffolds. Slice geometry, token pixel
 values and byte-identical PNG renders remain covered by `tinshell-slice`.
+
+Audit commands and results:
+
+```bash
+cargo fmt --all -- --check                       # exit 0
+cargo clippy --offline --all-targets -- -D warnings  # exit 0
+cargo check --offline --workspace --all-targets  # exit 0
+cargo test --offline --workspace --no-fail-fast  # exit 0, 1406 passed
+cargo test --offline --manifest-path harness/Cargo.toml  # exit 0, 3 passed
+bash harness/tests/smoke.sh --v1-root <old-tree> # SMOKE PASS
+bash scripts/check-scripts.sh                    # 59 scripts
+bash scripts/tests/run.sh                        # all suites passed
+python3 scripts/check-paths.py                   # 0 hits, 575 files
+bash scripts/check-hypr-rules.sh --target DIR    # 14 fragments
+bash scripts/check-builds.sh --dry-run           # exit 0
+bash scripts/build-all.sh --dry-run              # exit 0
+```
+
+`scripts/check-builds.sh` without `--dry-run` exits 1 until `scripts/build-all.sh`
+writes the release stamp, and `scripts/check-palette.sh` exits 2 until the
+release palette binary is built. One smoke run failed when a gjs capture
+aborted under Broadway; rerunning that capture alone and a second smoke run
+both passed.
