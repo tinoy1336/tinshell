@@ -170,7 +170,9 @@ if (scenario === "portal-listing") {
 } else if (
   scenario === "portal-selected" ||
   scenario === "portal-path-edit" ||
-  scenario === "portal-cancel-hover"
+  scenario === "portal-cancel-hover" ||
+  scenario === "portal-row-hover" ||
+  scenario === "portal-scrolled"
 ) {
   handle = createChooserWindow("open", {
     title: "Open File",
@@ -229,6 +231,67 @@ if (scenario === "portal-selected") {
   if (!cancel) throw new Error("cancel button not found")
   cancel.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
   await delay(250)
+} else if (scenario === "portal-row-hover") {
+  let mapped = false
+  for (let i = 0; i < 60; i++) {
+    if (handle.win.get_mapped?.()) {
+      mapped = true
+      break
+    }
+    await delay(50)
+  }
+  if (!mapped) throw new Error("portal window never mapped")
+  await delay(400)
+  const listingRow = (): any => {
+    const view = findAll(handle.win, (w) => w instanceof Gtk.ColumnView)[0]
+    const rows = findAll(view, (w) => w.get_css_name?.() === "row")
+    const row = rows.find(
+      (r) =>
+        findAll(
+          r,
+          (w) =>
+            w instanceof Gtk.Label && ["subdir", "a-first.txt"].includes(String(w.get_text?.())),
+        ).length > 0,
+    )
+    if (!row) throw new Error("portal listing row not found")
+    return row
+  }
+  listingRow().set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  await delay(100)
+  listingRow().set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+} else if (scenario === "portal-scrolled") {
+  const scroller = findAll(
+    handle.win,
+    (w) => w instanceof Gtk.ScrolledWindow && w.has_css_class("chooser-scroll"),
+  )[0]
+  const adj = scroller?.get_vadjustment?.()
+  const view = findAll(handle.win, (w) => w instanceof Gtk.ColumnView)[0]
+  if (!adj || !view) throw new Error("portal listing widgets not found")
+  let mapped = false
+  for (let i = 0; i < 60; i++) {
+    if (handle.win.get_mapped?.()) {
+      mapped = true
+      break
+    }
+    await delay(50)
+  }
+  if (!mapped) throw new Error("portal window never mapped")
+  await delay(400)
+  adj.set_value(200)
+  let scrolled = false
+  for (let i = 0; i < 20; i++) {
+    await delay(100)
+    if (adj.get_upper() > adj.get_page_size()) adj.set_value(200)
+    if (Math.abs(adj.get_value() - 200) <= 1 && adj.get_upper() > 300) {
+      scrolled = true
+      break
+    }
+  }
+  if (!scrolled) {
+    throw new Error(
+      `portal scroll not applied value=${adj.get_value()} upper=${adj.get_upper()} page=${adj.get_page_size()}`,
+    )
+  }
 }
 
 await new Promise<void>((resolve, reject) => {

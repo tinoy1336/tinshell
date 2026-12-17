@@ -89,6 +89,13 @@ const values: Record<string, any> = entry.state?.values ?? {}
 const rowScenario = scenario.startsWith("dock-")
 const applet: string = values.applets?.[0] ?? ""
 const singleApplet = !rowScenario
+const singlePanelOpen = /^applet-power-menu-open-4$/.test(scenario)
+const singleHover =
+  (singleApplet && scenario === `applet-${applet}-hover`) ||
+  /^applet-(lockSession-hover-1|power-hover-1|keyboard-hover-4)$/.test(scenario)
+const singlePressed =
+  (singleApplet && scenario === `applet-${applet}-pressed`) ||
+  /^applet-lockSession-pressed-2$/.test(scenario)
 
 const wifiIcons = [
   "wifiDisabled",
@@ -116,12 +123,18 @@ function supportedSingleApplet(): boolean {
   if (/^applet-workspaces-(\d+-\d+|variant-11)$/.test(scenario)) return true
   if (/^applet-battery-variant-([0-5]|7)$/.test(scenario)) return true
   if (
-    /^applet-performance-(cpu-[0-2]|ram-3|temperature-[45]|profile-[6-9])$/.test(scenario)
+    /^applet-performance-(cpu-[0-2]|ram-3|temperature-[45]|profile-[6-9]|readout-10)$/.test(
+      scenario,
+    )
   ) {
     return true
   }
-  if (/^applet-media-variant-([0-35]|8)$/.test(scenario)) return true
+  if (/^applet-media-variant-([0-45]|8)$/.test(scenario)) return true
   if (/^applet-screengrab-(idle-0|recording-[567])$/.test(scenario)) return true
+  if (/^applet-lockSession-(resting-0|hover-1|pressed-2)$/.test(scenario)) return true
+  if (/^applet-power-(resting-0|hover-1|menu-open-4)$/.test(scenario)) return true
+  if (/^applet-keyboard-(off-0|on-1|hover-4)$/.test(scenario)) return true
+  if (singleHover || singlePressed || singlePanelOpen) return true
   if (applet === "wifi" && wifiIcons.includes(String(values.icon ?? ""))) return true
   if (applet === "bluetooth" && bluetoothIcons.includes(String(values.icon ?? ""))) return true
   return false
@@ -145,13 +158,17 @@ if (singleApplet) {
     /^dock-clock-(analogue-stacked|clean-stacked|digital-stacked|digital-one-line)$/.test(
       scenario,
     ) ||
-    /^dock-clock-overflow-(auto|show|hide)$/.test(scenario)
+    /^dock-clock-overflow-(auto|show|hide)$/.test(scenario) ||
+    /^dock-clock-transient-(volume|brightness|battery)$/.test(scenario)
   if (!supported) throw new Error(`row state is not captured: ${scenario}`)
 }
 
 if (values.clock?.mode) dockStore.setLive("appearance.clock.mode", values.clock.mode)
 if (values.clock?.digitalLayout) {
   dockStore.setLive("appearance.clock.digitalLayout", values.clock.digitalLayout)
+}
+if (/^dock-clock-transient-/.test(scenario)) {
+  dockStore.setLive("timing.fadeAnim", 0)
 }
 
 const panelOpen =
@@ -167,7 +184,12 @@ const volumeState = makeSink({
 })
 const brightnessState = makeSink({ screen: Number(values.value ?? valueStates.brightness ?? 60) })
 const batteryState = makeSink({
-  percentage: values.percentage != null ? Number(values.percentage) : 60,
+  percentage:
+    values.percentage != null
+      ? Number(values.percentage)
+      : scenario === "dock-clock-transient-battery"
+        ? 65
+        : 60,
   status: String(values.status ?? "Discharging"),
   wattage: values.wattage === null ? null : values.wattage != null ? Number(values.wattage) : 8,
 })
@@ -501,16 +523,27 @@ function overflowCenter(): { x: number; y: number } {
   }
 }
 
-if (singleApplet && panelOpen) {
-  const cx =
-    dg.growAxis === "y" ? iconSize / 2 : dg.growDir < 0 ? winWidth - iconSize / 2 : iconSize / 2
-  const cy =
-    dg.growAxis === "y"
-      ? dg.growDir < 0
-        ? winHeight - iconSize / 2
-        : iconSize / 2
-      : iconSize / 2
-  surface.route("press", cx, cy)
+function singleAppletCenter(): { x: number; y: number } {
+  return {
+    x:
+      dg.growAxis === "y" ? iconSize / 2 : dg.growDir < 0 ? winWidth - iconSize / 2 : iconSize / 2,
+    y:
+      dg.growAxis === "y"
+        ? dg.growDir < 0
+          ? winHeight - iconSize / 2
+          : iconSize / 2
+        : iconSize / 2,
+  }
+}
+
+if (singleApplet && (panelOpen || singlePanelOpen || singleHover || singlePressed)) {
+  const c = singleAppletCenter()
+  if (singleHover && !panelOpen && !singlePanelOpen && !singlePressed) {
+    surface.route("enter", c.x, c.y)
+    surface.route("motion", c.x, c.y)
+  } else {
+    surface.route("press", c.x, c.y)
+  }
   await delay(900)
 } else if (rowScenario) {
   const mode = values.overflowMode ?? values.mode
@@ -526,6 +559,18 @@ if (singleApplet && panelOpen) {
     surface.route("enter", c.x, c.y)
     surface.route("motion", c.x, c.y)
     await delay(1000)
+  } else if (scenario === "dock-clock-transient-volume") {
+    volumeState.set({ ...volumeState.peek(), volume: 45 })
+    await delay(500)
+  } else if (scenario === "dock-clock-transient-brightness") {
+    brightnessState.set({ screen: 50 })
+    await delay(80)
+    brightnessState.set({ screen: 80 })
+    await delay(500)
+  } else if (scenario === "dock-clock-transient-battery") {
+    await delay(1200)
+    batteryState.set({ ...batteryState.peek(), status: "Charging", wattage: 30 })
+    await delay(400)
   } else if (scenario.startsWith("dock-move-")) {
     dockRow.enterMoveMode()
     await delay(800)

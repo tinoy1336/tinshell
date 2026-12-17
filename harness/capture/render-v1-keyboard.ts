@@ -55,17 +55,90 @@ win.setLayout(layout)
 win.set_size_request(1440, -1)
 win.show()
 
-const loop = GLib.MainLoop.new(null, false)
-let done = false
+function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): any[] {
+  if (predicate(widget)) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findAll(child, predicate, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
+function keyByLabel(label: string): any {
+  const keycaps = findAll(win, (w) => w.has_css_class?.("keycap"))
+  const found = keycaps.find((k) =>
+    findAll(k, (w) => w instanceof Gtk.Label && w.get_text?.() === label).length > 0,
+  )
+  if (!found) throw new Error(`keyboard key not found: ${label}`)
+  return found
+}
+
+function pressKey(key: any, release: boolean): void {
+  const model = key.observe_controllers?.()
+  if (!model) throw new Error("key has no controller model")
+  let gesture: any = null
+  for (let i = 0; i < model.get_n_items(); i++) {
+    const controller = model.get_item(i)
+    if (controller instanceof Gtk.GestureClick) gesture = controller
+  }
+  if (!gesture) throw new Error("key has no click gesture")
+  gesture.emit("pressed", 1, 10, 10)
+  if (release) gesture.emit("released", 1, 10, 10)
+}
+
 const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "600")
-GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
-  win.queue_draw()
-  snapshotWindow(win, (error) => {
-    if (error) print(`FAILED ${String(error)}`)
-    else done = true
-    loop.quit()
+const isActionScenario =
+  scenario === "keyboard-standard-shift" ||
+  scenario === "keyboard-standard-caps" ||
+  scenario === "keyboard-thumbs-shift" ||
+  scenario === "keyboard-hover" ||
+  scenario === "keyboard-pressed"
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+      resolve()
+      return GLib.SOURCE_REMOVE
+    })
   })
-  return GLib.SOURCE_REMOVE
-})
-loop.run()
-if (!done) throw new Error("snapshot failed")
+}
+function snapshotWindowAsync(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    snapshotWindow(win, (error) => {
+      if (error) {
+        print(`FAILED ${String(error)}`)
+        reject(error)
+      } else resolve()
+    })
+  })
+}
+if (isActionScenario) {
+  await delay(300)
+  if (scenario === "keyboard-standard-shift" || scenario === "keyboard-thumbs-shift") {
+    pressKey(keyByLabel("⇧"), true)
+  } else if (scenario === "keyboard-standard-caps") {
+    pressKey(keyByLabel("⇪"), true)
+  } else if (scenario === "keyboard-hover") {
+    keyByLabel("a").set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  } else if (scenario === "keyboard-pressed") {
+    pressKey(keyByLabel("a"), false)
+  }
+  await delay(300)
+  win.queue_draw()
+  await delay(100)
+  await snapshotWindowAsync()
+} else {
+  const loop = GLib.MainLoop.new(null, false)
+  let done = false
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
+    win.queue_draw()
+    snapshotWindow(win, (error) => {
+      if (error) print(`FAILED ${String(error)}`)
+      else done = true
+      loop.quit()
+    })
+    return GLib.SOURCE_REMOVE
+  })
+  loop.run()
+  if (!done) throw new Error("snapshot failed")
+}

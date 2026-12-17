@@ -47,6 +47,9 @@ promptd-askpass-focus-input promptd-approve-focus-input promptd-input-focus-inpu
 promptd-form-focus-input
 portal-listing portal-empty portal-error portal-save portal-accept-enabled
 portal-accept-disabled portal-selected portal-path-edit portal-cancel-hover
+clipboard-row-hover portal-row-hover portal-scrolled
+keyboard-standard-shift keyboard-standard-caps keyboard-thumbs-shift
+keyboard-hover keyboard-pressed
 "
 
 M3_SCENARIOS="
@@ -163,6 +166,12 @@ case "$2" in
 esac
 STUB
 chmod +x "$SCRATCH/bin/hyprctl"
+# Keep key gestures from sending synthetic input to the live session.
+cat > "$SCRATCH/bin/ydotool" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$SCRATCH/bin/ydotool"
 
 export TINSHELL_HOME="$V1_ROOT"
 export TINSHELL_HARNESS_MONITORS="$HARNESS/fixtures/hyprland/monitors.json"
@@ -297,7 +306,12 @@ snapshot_portal() {
       mount -t tmpfs -o size=64M tmpfs "$PORTAL_MOUNTPOINT"
       mkdir -p "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/empty" "$PORTAL_MOUNTPOINT/home"
       export HOME="$PORTAL_MOUNTPOINT/home"
-      cp -r "$HARNESS/fixtures/portal/listing/." "$PORTAL_MOUNTPOINT/fixture/"
+      # The scrolled chooser needs a listing taller than its viewport.
+      if [ "$SCENARIO" = "portal-scrolled" ]; then
+        cp -r "$HARNESS/fixtures/portal/listing-large/." "$PORTAL_MOUNTPOINT/fixture/"
+      else
+        cp -r "$HARNESS/fixtures/portal/listing/." "$PORTAL_MOUNTPOINT/fixture/"
+      fi
       chmod -R u+rwX,go+rX "$PORTAL_MOUNTPOINT/fixture"
       find "$PORTAL_MOUNTPOINT/fixture" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
       touch -d "2026-01-01T12:00:00Z" "$PORTAL_MOUNTPOINT" "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/fixture/subdir" "$PORTAL_MOUNTPOINT/empty"

@@ -97,6 +97,7 @@ switch (scenario) {
     scenarioEntries = [sampleById("text-short"), sampleById("text-long"), sampleById("image")]
     break
   case "clipboard-row-selected":
+  case "clipboard-row-hover":
     scenarioEntries = [sampleById("text-short"), sampleById("text-long")]
     break
   case "clipboard-scrolled":
@@ -196,6 +197,11 @@ const loop = GLib.MainLoop.new(null, false)
 let done = false
 const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "400")
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
+  if (scenario === "clipboard-row-hover") {
+    const row = findAll(win, (w) => w.has_css_class?.("row") && !w.has_css_class("empty"))[0]
+    if (!row) throw new Error("clipboard row not found for hover")
+    row.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  }
   win.queue_draw()
   snapshotWindow(win, (error) => {
     if (error) print(`FAILED ${String(error)}`)

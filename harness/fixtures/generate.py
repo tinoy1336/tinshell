@@ -126,6 +126,13 @@ def portal_listing(root: Path) -> None:
         path = out / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
+    large = root / "portal" / "listing-large"
+    for index in range(1, 25):
+        path = large / f"large-{index:02d}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"large fixture {index:02d}\n")
+    (large / "zeta-folder").mkdir(parents=True, exist_ok=True)
+    (large / "zeta-folder" / "inner.txt").write_text("inner\n")
 
 
 def main() -> None:
