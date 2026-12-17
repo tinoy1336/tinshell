@@ -14,7 +14,7 @@ use crate::fs::{
     DirEntry, Place, SortKey, SortOrder, absolute_path, basename, build_places, check_dir, dirname,
     guess_mime, join, list_dir, path_to_uri, sort_entries,
 };
-use crate::preview::{
+use tinshell_services::media_preview::{
     PREVIEW_MIN_WIDTH, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
 };
 
@@ -751,7 +751,7 @@ impl ChooserWindow {
     }
 
     pub fn preview_width(&self) -> f64 {
-        self.preview_settings.width.max(PREVIEW_MIN_WIDTH)
+        self.preview_settings.width.max(PREVIEW_MIN_WIDTH) as f64
     }
 
     pub fn status_text(&self) -> String {
@@ -1294,7 +1294,7 @@ mod tests {
         assert_eq!(win.divider_drag(150.0), 200.0);
         assert_eq!(win.divider_drag(90.0), 200.0);
         assert!(!win.preview_session.enabled);
-        assert_eq!(win.preview_store.settings().width, 260.0);
+        assert_eq!(win.preview_store.settings().width, 260);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

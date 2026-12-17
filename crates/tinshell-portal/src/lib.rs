@@ -6,7 +6,6 @@ pub mod commands;
 pub mod config;
 pub mod dbus;
 pub mod fs;
-pub mod preview;
 pub mod render;
 pub mod request;
 pub mod window;
