@@ -17,6 +17,7 @@ tinshell-paths = { path = "../tinshell-paths" }
 tinshell-state = { path = "../tinshell-state" }
 tinshell-theme = { path = "../tinshell-theme" }
 tinshell-ui = { path = "../tinshell-ui" }
+tinshell-window = { path = "../tinshell-window" }
 
 [lints]
 workspace = true

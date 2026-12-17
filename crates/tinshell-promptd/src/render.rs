@@ -1111,6 +1111,19 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
     let _ = cr.restore();
 }
 
+/// Render the current dialog state to an ARGB32 surface at `scale`.
+pub fn render_dialog_surface(
+    state: &DialogState,
+    scale: f64,
+) -> Result<cairo::ImageSurface, String> {
+    let layout = dialog_layout(state);
+    HeadlessSurface::render(
+        RenderTarget::new(layout.width, layout.height, scale),
+        |canvas| draw_dialog(canvas, &layout, state),
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// Render the current dialog state to PNG bytes at `scale`.
 pub fn render_dialog_png(state: &DialogState, scale: f64) -> Result<Vec<u8>, String> {
     let layout = dialog_layout(state);

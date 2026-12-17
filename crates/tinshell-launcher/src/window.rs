@@ -610,7 +610,18 @@ impl LauncherWindow {
             })
     }
 
-    /// Render the card into an offscreen ARGB32 service.
+    /// Render the card into an offscreen ARGB32 surface.
+    pub fn render_surface(
+        &self,
+        target: RenderTarget,
+        store: &ConfigStore,
+    ) -> Result<cairo::ImageSurface, tinshell_ui::UiError> {
+        HeadlessSurface::render(target, |canvas| {
+            self.paint(canvas, target.width, target.height, store);
+        })
+    }
+
+    /// Render the card into an offscreen PNG.
     pub fn render_png(
         &self,
         target: RenderTarget,

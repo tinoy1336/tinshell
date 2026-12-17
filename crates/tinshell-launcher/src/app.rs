@@ -4,12 +4,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks, WindowId,
-    register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
+    WindowApplication, WindowBinding, WindowEvent, WindowId, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
+use tinshell_ui::RenderTarget;
+use tinshell_window::{
+    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
+    WindowSpec,
+};
 
 use crate::combiner::SourceContext;
 use crate::config;
@@ -793,6 +799,47 @@ impl LauncherApp {
 
     pub fn paths(&self) -> &Paths {
         &self.env.paths
+    }
+}
+
+impl WindowApplication for LauncherApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        if !self.window.visible {
+            return Vec::new();
+        }
+        let spec = WindowSpec::layer(
+            LayerSurfaceSpec::new(
+                self.env.identity.layer_namespace(LayerNamespace::Launcher),
+                Layer::Overlay,
+            )
+            .anchors(Anchors::NONE)
+            .keyboard(KeyboardInteractivity::Exclusive)
+            .size(SurfaceDimension::Auto, SurfaceDimension::Auto),
+        );
+        vec![WindowBinding::new("launcher", spec)]
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if key != "launcher" {
+            return;
+        }
+        let _ = self.handle_window_event(event);
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        if key != "launcher" {
+            return Err(format!("unknown launcher window '{key}'"));
+        }
+        let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
+        self.window
+            .render_surface(target, &self.config)
+            .map_err(|error| error.to_string())
     }
 }
 

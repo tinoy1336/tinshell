@@ -1,11 +1,17 @@
 //! Promptd app state, deferred command replies and host loop hooks.
 
+use cairo::ImageSurface;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, CommandResponder, CommandResult, ConfigApp, Service,
-    ServiceError, ServiceHooks, WindowEvent, register_config_commands,
+    ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_ipc::{ErrorKind, Reply};
+use tinshell_window::{
+    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
+    WindowSpec,
+};
 
 use crate::backend::{BackendStep, LivePromptBackend, PromptAnswer, PromptBackend};
 use crate::commands;
@@ -179,6 +185,54 @@ fn answer_reply(kind: DialogCommandKind, answer: PromptAnswer) -> Reply {
             ErrorKind::Internal,
             "dialog returned an answer for a different command",
         ),
+    }
+}
+
+impl WindowApplication for PromptdApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let Some(state) = self.backend.window_state() else {
+            return Vec::new();
+        };
+        if !state.visible {
+            return Vec::new();
+        }
+        let layout = crate::render::dialog_layout(state);
+        let width = layout.width.round().max(1.0) as u32;
+        let height = layout.height.round().max(1.0) as u32;
+        let spec = WindowSpec::layer(
+            LayerSurfaceSpec::new(
+                self.env.identity.layer_namespace(LayerNamespace::Promptd),
+                Layer::Overlay,
+            )
+            .anchors(Anchors::NONE)
+            .keyboard(KeyboardInteractivity::Exclusive)
+            .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
+        );
+        vec![WindowBinding::new("dialog", spec)]
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if key != "dialog" {
+            return;
+        }
+        let now_ms = self.now_ms;
+        let _ = self.handle_window_event(event, now_ms);
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        if key != "dialog" {
+            return Err(format!("unknown promptd window '{key}'"));
+        }
+        let Some(state) = self.backend.window_state() else {
+            return Err("promptd dialog is not open".to_string());
+        };
+        crate::render::render_dialog_surface(state, scale)
     }
 }
 

@@ -2,16 +2,20 @@
 
 use std::time::Duration;
 
+use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
-    register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, Service, ServiceError,
+    ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_services::dbus::DbusError as SharedDbusError;
+use tinshell_ui::{Key, Modifiers};
+use tinshell_window::{WindowAppId, WindowSizeRules, WindowSpec};
 
 use crate::commands;
 use crate::config;
 use crate::dbus::{DbusError, PortalDbus};
+use crate::render::{ChooserHover, render_chooser_surface};
 use crate::request::PortalBackend;
 
 /// Hosts may start this app on first request instead of on mount.
@@ -228,6 +232,114 @@ fn poll_connection(dbus: &mut PortalDbus, backend: &mut PortalBackend) -> Result
         if handled >= 64 {
             return Ok(true);
         }
+    }
+}
+
+impl WindowApplication for PortalApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        self.backend
+            .active_handles()
+            .into_iter()
+            .filter_map(|handle| {
+                let window = self.backend.window(&handle)?;
+                if window.was_destroyed() {
+                    return None;
+                }
+                let width = window.settings.window.default_width.max(520.0).round() as u32;
+                let height = window.settings.window.default_height.max(360.0).round() as u32;
+                let spec = WindowSpec::xdg(
+                    self.env.identity.app_id(WindowAppId::Portal),
+                    window.title().to_string(),
+                    WindowSizeRules::pinned(width, height),
+                );
+                Some(WindowBinding::new(handle, spec))
+            })
+            .collect()
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        let handle = key.to_string();
+        match event {
+            WindowEvent::Close(_) => {
+                self.backend.destroy_window(&handle);
+            }
+            WindowEvent::Focus { .. } | WindowEvent::Configure { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let Some(window) = self.backend.window_mut(&handle) else {
+                    return;
+                };
+                let Some(key) = map_key(*keysym, utf8.as_deref()) else {
+                    return;
+                };
+                let mods = map_modifiers(*modifiers);
+                let _ = window.handle_key(key, mods);
+                if window.was_destroyed() {
+                    self.backend.sync_handle(&handle);
+                }
+            }
+            WindowEvent::Key { .. } | WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let window = self
+            .backend
+            .window(key)
+            .ok_or_else(|| format!("portal window '{key}' is not open"))?;
+        render_chooser_surface(window, &ChooserHover::default(), scale)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn map_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    match keysym.and_then(Key::from_keysym) {
+        Some(Key::Character(keysym_char)) => {
+            if let Some(text) = utf8
+                && !text.is_empty()
+            {
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && !ch.is_control()
+                {
+                    return Some(Key::Character(ch));
+                }
+            }
+            Some(Key::Character(keysym_char))
+        }
+        Some(key) => Some(key),
+        None => {
+            let text = utf8?;
+            let ch = text.chars().next()?;
+            match ch {
+                '\r' => Some(Key::Enter),
+                '\t' => Some(Key::Tab),
+                '\u{8}' | '\u{7f}' => Some(Key::Backspace),
+                '\u{1b}' => Some(Key::Escape),
+                other if !other.is_control() => Some(Key::Character(other)),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn map_modifiers(modifiers: KeyModifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        super_key: modifiers.super_key,
     }
 }
 

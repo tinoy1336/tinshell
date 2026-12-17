@@ -19,6 +19,7 @@ tinshell-state = { path = "../tinshell-state" }
 tinshell-ui = { path = "../tinshell-ui" }
 tinshell-services = { path = "../tinshell-services" }
 tinshell-window = { path = "../tinshell-window" }
+cairo-rs = { workspace = true }
 
 [lints]
 workspace = true

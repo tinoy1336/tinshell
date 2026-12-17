@@ -437,6 +437,19 @@ fn draw_centered_glyph(
     }
 }
 
+/// Render one chooser frame to an ARGB32 surface at `scale`.
+pub fn render_chooser_surface(
+    window: &ChooserWindow,
+    hover: &ChooserHover,
+    scale: f64,
+) -> Result<cairo::ImageSurface, tinshell_ui::UiError> {
+    let layout = ChooserLayout::compute(window);
+    tinshell_ui::HeadlessSurface::render(
+        tinshell_ui::RenderTarget::new(layout.surface.width, layout.surface.height, scale),
+        |canvas| draw_chooser(canvas, window, hover),
+    )
+}
+
 /// Draw the whole chooser frame.
 pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHover) {
     let palette = ChooserPalette::from_appearance(&window.settings.appearance);

@@ -415,6 +415,39 @@ impl PopupSurfaceState {
         dx.abs() >= threshold
     }
 
+    /// Render the popup stack to an ARGB32 surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_surface(
+        &self,
+        entries: &[NotificationEntry],
+        style: &NotificationStyle,
+        now_ms: u64,
+        scale: f64,
+        surface_width: f64,
+        surface_height: f64,
+    ) -> Result<cairo::ImageSurface, UiError> {
+        let frame = self.frame(entries, style, now_ms, surface_width);
+        let target = RenderTarget::new(surface_width.max(1.0), surface_height.max(1.0), scale);
+        let now_sec = now_ms.div_euclid(1000) as i64;
+        HeadlessSurface::render(target, |canvas| {
+            let cr = canvas.context();
+            for card in &frame.cards {
+                paint_card!(cr, &card.layout, &card.entry, style, now_sec, &card.visual);
+            }
+            for exiting in &frame.exiting {
+                paint_exit_card!(
+                    cr,
+                    &exiting.layout,
+                    &exiting.entry,
+                    style,
+                    now_sec,
+                    &exiting.visual,
+                    exiting.slot_rect
+                );
+            }
+        })
+    }
+
     /// Render the popup stack to PNG bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn render_png(

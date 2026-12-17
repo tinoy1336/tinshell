@@ -971,6 +971,23 @@ impl CentreState {
         )
     }
 
+    /// Render the centre panel to an ARGB32 surface.
+    pub fn render_surface(
+        &self,
+        _history: &[NotificationEntry],
+        style: &NotificationStyle,
+        now_sec: i64,
+        scale: f64,
+    ) -> Result<cairo::ImageSurface, UiError> {
+        let width = self.panel.width.max(1.0);
+        let height = self.panel.height.max(1.0);
+        let target = RenderTarget::new(width, height, scale);
+        HeadlessSurface::render(target, |canvas| {
+            let cr = canvas.context();
+            paint_centre_panel!(cr, self, style, now_sec);
+        })
+    }
+
     /// Render the centre panel to PNG bytes.
     pub fn render_png(
         &self,

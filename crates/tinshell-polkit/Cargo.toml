@@ -12,6 +12,7 @@ tinshell-app = { path = "../tinshell-app" }
 tinshell-ipc = { path = "../tinshell-ipc" }
 tinshell-paths = { path = "../tinshell-paths" }
 tinshell-services = { path = "../tinshell-services" }
+cairo-rs = { workspace = true }
 
 [lints]
 workspace = true

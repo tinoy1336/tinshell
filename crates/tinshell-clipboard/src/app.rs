@@ -3,12 +3,20 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cairo::ImageSurface;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
-    WindowEvent, register_config_commands,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_ui::{Key, Modifiers};
+use tinshell_window::{
+    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
+    WindowSpec,
+};
 
 use crate::capture::{
     CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveCapture,
@@ -16,8 +24,8 @@ use crate::capture::{
 use crate::commands;
 use crate::config;
 use crate::picker::{
-    ClipboardWriter, PickerLayout, PickerRenderState, PickerState, RowControl, compute_layout,
-    hit_test,
+    ClipboardWriter, LiveClipboardWriter, PickerLayout, PickerRenderState, PickerState, RowControl,
+    compute_layout, hit_test, render_picker_surface,
 };
 use crate::preview::PreviewHost;
 use crate::store::ClipboardStore;
@@ -203,6 +211,32 @@ impl ClipboardApp {
         compute_layout(&state)
     }
 
+    /// Render the current picker frame to an ARGB32 surface.
+    pub fn render_picker_frame(&mut self, scale: f64) -> Result<ImageSurface, String> {
+        let now = crate::time::now_ms();
+        let style = ClipboardStyle::from_config(&self.config);
+        let entries = self.store.all();
+        let pinned = self.picker.pinned.clone();
+        let mut state = PickerRenderState {
+            style: &style,
+            entries: &entries,
+            pinned: &pinned,
+            query: self.picker.query(),
+            search_focused: self.picker.search_focused,
+            selected: self.picker.selected,
+            hovered_row: self.picker.hovered_row,
+            hovered_control: self.picker.hovered_control,
+            focused_control: self.picker.focused_control,
+            scroll_offset: self.picker.scroll.offset,
+            monitor_width: self.monitor_width,
+            monitor_height: self.monitor_height,
+            now_ms: now,
+            tz_offset_seconds: local_offset_seconds(now.div_euclid(1000)),
+            thumbs: Some(&mut self.thumbs),
+        };
+        render_picker_surface(&mut state, scale).map_err(|error| error.to_string())
+    }
+
     /// Route pointer, key, close and focus events to the visible picker.
     pub fn handle_window_event(
         &mut self,
@@ -313,6 +347,95 @@ impl ClipboardApp {
     fn prune_picker_textures(&mut self) {
         let live_ids: Vec<String> = self.store.all().into_iter().map(|entry| entry.id).collect();
         self.thumbs.prune_textures(&live_ids);
+    }
+}
+
+static PREVIEW_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Preview requests sent to this instance's command socket.
+struct HostPreview {
+    socket: PathBuf,
+    hide_requested: bool,
+}
+
+impl HostPreview {
+    fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            hide_requested: false,
+        }
+    }
+}
+
+impl PreviewHost for HostPreview {
+    fn dispatch(&mut self, tokens: &[String]) -> String {
+        let socket = self.socket.clone();
+        let argv = tokens.to_vec();
+        let id = PREVIEW_REQUEST_ID.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let result = tinshell_ipc::send_call(&socket, id, tinshell_ipc::Call::Invoke { argv });
+            if let Err(error) = result {
+                eprintln!("tinshell-clipboard: preview request failed: {error}");
+            }
+        });
+        "ok".to_string()
+    }
+
+    fn log(&mut self, message: &str) {
+        eprintln!("{message}");
+    }
+
+    fn hide(&mut self) {
+        self.hide_requested = true;
+    }
+}
+
+impl WindowApplication for ClipboardApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        if !self.picker.visible {
+            return Vec::new();
+        }
+        let layout = self.picker_layout(crate::time::now_ms());
+        let width = layout.card.width.round().max(1.0) as u32;
+        let height = layout.card.height.round().max(1.0) as u32;
+        let spec = WindowSpec::layer(
+            LayerSurfaceSpec::new(
+                self.env
+                    .identity
+                    .layer_namespace(LayerNamespace::ClipboardPicker),
+                Layer::Overlay,
+            )
+            .anchors(Anchors::NONE)
+            .keyboard(KeyboardInteractivity::Exclusive)
+            .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
+        );
+        vec![WindowBinding::new("picker", spec)]
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if key != "picker" {
+            return;
+        }
+        let mut writer = LiveClipboardWriter;
+        let mut preview = HostPreview::new(self.env.socket_path());
+        let now = crate::time::now_ms();
+        let _ = self.handle_window_event(event, &mut writer, &mut preview, now);
+        if preview.hide_requested {
+            self.picker.hide();
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        if key != "picker" {
+            return Err(format!("unknown clipboard window '{key}'"));
+        }
+        self.render_picker_frame(scale)
     }
 }
 

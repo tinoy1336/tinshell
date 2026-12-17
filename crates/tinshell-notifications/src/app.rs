@@ -1,8 +1,10 @@
 //! Notifications app state, mount migration and daemon-facing actions.
 
+use cairo::ImageSurface;
 use serde_json::{Value, json};
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceHooks, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
@@ -10,6 +12,10 @@ use tinshell_services::dbus::{DbusError, NameOwner, SessionBus};
 use tinshell_services::{NotificationAction, Urgency};
 
 use tinshell_ui::{Key, Modifiers};
+use tinshell_window::{
+    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, RectI,
+    SurfaceDimension, WindowSpec,
+};
 
 use crate::card::card_action_buttons;
 use crate::centre::{CentreAction, CentreKeyAction, CentreState};
@@ -21,6 +27,7 @@ use crate::notifd::{
     NotificationStore,
 };
 use crate::persistence::{GsettingsPersistence, MemoryPersistence, NotificationPersistence};
+use crate::popups::{PopupSurfaceState, PopupTarget};
 use crate::state::NotificationsState;
 use crate::style::NotificationStyle;
 
@@ -56,6 +63,9 @@ pub struct NotificationsApp {
     pub persistence: Box<dyn NotificationPersistence>,
     pub centre_visible: bool,
     pub centre: CentreState,
+    pub popups: PopupSurfaceState,
+    pub popup_surface_width: f64,
+    pub popup_surface_height: f64,
     daemon_bus: Option<SessionBus>,
 }
 
@@ -138,6 +148,9 @@ impl NotificationsApp {
             persistence,
             centre_visible: false,
             centre,
+            popups: PopupSurfaceState::new(),
+            popup_surface_width: 1280.0,
+            popup_surface_height: 800.0,
             daemon_bus: None,
         })
     }
@@ -158,6 +171,9 @@ impl NotificationsApp {
             persistence,
             centre_visible: false,
             centre: CentreState::new(style.grouping_enabled),
+            popups: PopupSurfaceState::new(),
+            popup_surface_width: 1280.0,
+            popup_surface_height: 800.0,
             daemon_bus: None,
         }
     }
@@ -201,6 +217,7 @@ impl NotificationsApp {
             .accept(input, now_ms, &style, self.centre_visible, self.dnd());
         self.persist();
         self.sync_centre(now_ms);
+        self.sync_popups(now_ms);
         accepted
     }
 
@@ -208,7 +225,9 @@ impl NotificationsApp {
     pub fn close_notification(&mut self, id: u32) -> bool {
         if self.store.close_by_client(id) {
             self.persist();
-            self.sync_centre(now_ms());
+            let now = now_ms();
+            self.sync_centre(now);
+            self.sync_popups(now);
             true
         } else {
             false
@@ -241,6 +260,7 @@ impl NotificationsApp {
             .with_tick(move |app, now_ms| {
                 let wall_ms = monotonic_to_wall(now_ms, wall_offset_ms);
                 let _ = app.expire_due(wall_ms);
+                app.sync_popups(wall_ms);
             })
     }
 
@@ -251,6 +271,7 @@ impl NotificationsApp {
             self.persist();
             self.sync_centre(now_ms);
         }
+        self.sync_popups(now_ms);
         expired
     }
 
@@ -259,6 +280,7 @@ impl NotificationsApp {
         if changed {
             self.persist();
             self.sync_centre(now_ms());
+            self.sync_popups(now_ms());
         }
         changed
     }
@@ -268,6 +290,7 @@ impl NotificationsApp {
         if changed {
             self.persist();
             self.sync_centre(now_ms());
+            self.sync_popups(now_ms());
         }
         changed
     }
@@ -276,6 +299,7 @@ impl NotificationsApp {
         self.store.close_all();
         self.persist();
         self.sync_centre(now_ms());
+        self.sync_popups(now_ms());
     }
 
     pub fn invoke(&mut self, id: u32, action_id: Option<&str>) -> InvokeOutcome {
@@ -287,6 +311,7 @@ impl NotificationsApp {
         ) {
             self.persist();
             self.sync_centre(now_ms());
+            self.sync_popups(now_ms());
         }
         result
     }
@@ -357,6 +382,7 @@ impl NotificationsApp {
         self.centre_visible = true;
         self.centre.visible = true;
         self.sync_centre(now_ms());
+        self.sync_popups(now_ms());
     }
 
     pub fn hide_centre(&mut self) {
@@ -376,6 +402,15 @@ impl NotificationsApp {
             self.store.inhibitors().len(),
             self.dnd(),
         );
+    }
+
+    /// Refresh the popup surface stack from the live popup entries.
+    pub fn sync_popups(&mut self, now_ms: i64) {
+        let style = self.style();
+        let entries: Vec<NotificationEntry> =
+            self.store.popup_entries().into_iter().cloned().collect();
+        self.popups
+            .reconcile(&entries, &style, now_ms.max(0) as u64);
     }
 
     pub fn centre_debug(&mut self) -> String {
@@ -523,6 +558,273 @@ fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {
 fn monotonic_to_wall(now_ms: u64, wall_offset_ms: i64) -> i64 {
     let mapped = i128::from(now_ms) + i128::from(wall_offset_ms);
     mapped.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    match keysym.and_then(Key::from_keysym) {
+        Some(Key::Character(keysym_char)) => {
+            if let Some(text) = utf8
+                && !text.is_empty()
+            {
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && !ch.is_control()
+                {
+                    return Some(Key::Character(ch));
+                }
+            }
+            Some(Key::Character(keysym_char))
+        }
+        Some(key) => Some(key),
+        None => {
+            let text = utf8?;
+            let ch = text.chars().next()?;
+            match ch {
+                '\r' => Some(Key::Enter),
+                '\t' => Some(Key::Tab),
+                '\u{8}' | '\u{7f}' => Some(Key::Backspace),
+                '\u{1b}' => Some(Key::Escape),
+                other if !other.is_control() => Some(Key::Character(other)),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn map_window_modifiers(modifiers: KeyModifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        super_key: modifiers.super_key,
+    }
+}
+
+impl WindowApplication for NotificationsApp {
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        let style = self.style();
+        let mut bindings = Vec::new();
+        if self.centre_visible {
+            let width = style.centre_width.max(1.0).round() as u32;
+            let height = self
+                .centre
+                .panel
+                .height
+                .max(style.centre_min_height)
+                .max(1.0)
+                .round() as u32;
+            let spec = WindowSpec::layer(
+                LayerSurfaceSpec::new(
+                    self.env
+                        .identity
+                        .layer_namespace(LayerNamespace::NotificationsCentre),
+                    Layer::Top,
+                )
+                .anchors(Anchors::TOP)
+                .keyboard(KeyboardInteractivity::Exclusive)
+                .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
+            );
+            bindings.push(WindowBinding::new("centre", spec));
+        }
+        if self.popups.visible {
+            let spec = WindowSpec::layer(
+                LayerSurfaceSpec::new(
+                    self.env
+                        .identity
+                        .layer_namespace(LayerNamespace::NotificationsPopup),
+                    Layer::Overlay,
+                )
+                .anchors(Anchors::TOP.union(Anchors::LEFT).union(Anchors::RIGHT))
+                .keyboard(KeyboardInteractivity::None)
+                .size(SurfaceDimension::Auto, SurfaceDimension::Auto),
+            );
+            let style = self.style();
+            let entries: Vec<NotificationEntry> =
+                self.store.popup_entries().into_iter().cloned().collect();
+            let frame = self.popups.frame(
+                &entries,
+                &style,
+                now_ms().max(0) as u64,
+                self.popup_surface_width,
+            );
+            let binding = WindowBinding::new("popups", spec);
+            if let Some(rect) = frame.input_region {
+                let mut region = tinshell_window::InputRegion::new();
+                region.add(RectI::new(rect.x, rect.y, rect.width, rect.height));
+                bindings.push(binding.input_region(region));
+            } else {
+                bindings.push(binding);
+            }
+        }
+        bindings
+    }
+
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        match key {
+            "centre" => self.handle_centre_window_event(event),
+            "popups" => self.handle_popups_window_event(event),
+            _ => {}
+        }
+    }
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> Result<ImageSurface, String> {
+        let style = self.style();
+        match key {
+            "centre" => {
+                let history: Vec<NotificationEntry> =
+                    self.store.history().into_iter().cloned().collect();
+                self.centre
+                    .render_surface(&history, &style, now_ms().div_euclid(1000), scale)
+                    .map_err(|error| error.to_string())
+            }
+            "popups" => {
+                self.popup_surface_width = f64::from(width.max(1));
+                self.popup_surface_height = f64::from(height.max(1));
+                let entries: Vec<NotificationEntry> =
+                    self.store.popup_entries().into_iter().cloned().collect();
+                let now = now_ms().max(0) as u64;
+                self.popups
+                    .render_surface(
+                        &entries,
+                        &style,
+                        now,
+                        scale,
+                        self.popup_surface_width,
+                        self.popup_surface_height,
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            other => Err(format!("unknown notifications window '{other}'")),
+        }
+    }
+
+    fn output_event(&mut self, event: &tinshell_app::OutputEvent) {
+        let info = &event.output;
+        let width = if info.mode_width > 0 {
+            f64::from(info.mode_width)
+        } else if info.physical_width > 0 {
+            f64::from(info.physical_width)
+        } else {
+            return;
+        };
+        let height = if info.mode_height > 0 {
+            f64::from(info.mode_height)
+        } else {
+            f64::from(info.physical_height.max(0))
+        };
+        let scale = if info.scale > 0 {
+            f64::from(info.scale)
+        } else {
+            1.0
+        };
+        self.popup_surface_width = (width / scale).max(1.0);
+        self.popup_surface_height = (height / scale).max(1.0);
+    }
+}
+
+impl NotificationsApp {
+    fn handle_centre_window_event(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Configure { .. } => {}
+            WindowEvent::Close(_) => self.hide_centre(),
+            WindowEvent::Focus { focused: false, .. } => self.hide_centre(),
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let Some(key) = map_window_key(*keysym, utf8.as_deref()) else {
+                    return;
+                };
+                let mods = map_window_modifiers(*modifiers);
+                let _ = self.handle_centre_key(key, mods);
+            }
+            WindowEvent::Key { .. } => {}
+            WindowEvent::Pointer { kind, x, y, .. } => match kind {
+                PointerKind::Enter | PointerKind::Motion => self.centre.hover_at(*x, *y),
+                PointerKind::Leave => self.centre.hovered_hit = None,
+                PointerKind::Press(button) if *button == 0x110 => {
+                    let action = self.centre.click(*x, *y);
+                    self.apply_centre_action(action);
+                }
+                PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+                    let _ = self.centre.scroll_by(*dy);
+                }
+                PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
+            },
+            WindowEvent::Touch { .. } => {}
+        }
+    }
+
+    fn handle_popups_window_event(&mut self, event: &WindowEvent) {
+        let style = self.style();
+        match event {
+            WindowEvent::Configure { width, height, .. } => {
+                self.popup_surface_width = f64::from((*width).max(1));
+                self.popup_surface_height = f64::from((*height).max(1));
+            }
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                let now = now_ms().max(0) as u64;
+                let entries: Vec<NotificationEntry> =
+                    self.store.popup_entries().into_iter().cloned().collect();
+                match kind {
+                    PointerKind::Enter | PointerKind::Motion => {
+                        self.popups.hovered = self.popups.hit_test(
+                            &entries,
+                            &style,
+                            now,
+                            self.popup_surface_width,
+                            *x,
+                            *y,
+                        );
+                    }
+                    PointerKind::Leave => self.popups.hovered = None,
+                    PointerKind::Press(button) if *button == 0x110 => {
+                        let Some(hit) = self.popups.hit_test(
+                            &entries,
+                            &style,
+                            now,
+                            self.popup_surface_width,
+                            *x,
+                            *y,
+                        ) else {
+                            return;
+                        };
+                        match hit.target {
+                            PopupTarget::Close => {
+                                self.dismiss(hit.card_id);
+                            }
+                            PopupTarget::Action(index) => {
+                                let action_id = self
+                                    .store
+                                    .live_entry(hit.card_id)
+                                    .and_then(|entry| entry.actions.get(index))
+                                    .map(|action| action.id.clone());
+                                if let Some(action_id) = action_id {
+                                    self.invoke(hit.card_id, Some(&action_id));
+                                }
+                            }
+                            PopupTarget::Card => {
+                                self.invoke(hit.card_id, None);
+                            }
+                        }
+                    }
+                    PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
+                }
+            }
+            WindowEvent::Close(_) | WindowEvent::Focus { .. } | WindowEvent::Key { .. } => {}
+            WindowEvent::Touch { .. } => {}
+        }
+    }
 }
 
 impl ConfigApp for NotificationsApp {

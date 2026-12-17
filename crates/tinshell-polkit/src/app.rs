@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use tinshell_app::{AppEnv, AppError, CommandRegistry, Service, ServiceError, ServiceHooks};
+use cairo::ImageSurface;
+use tinshell_app::{
+    AppEnv, AppError, CommandRegistry, Service, ServiceError, ServiceHooks, WindowApplication,
+    WindowBinding, WindowEvent,
+};
 use tinshell_paths::Deployment;
 use tinshell_services::ServiceNames;
 
@@ -296,6 +300,25 @@ pub fn attach_service(service: &mut Service<PolkitApp>) -> Result<(), AgentError
             .with_tick(|app: &mut PolkitApp, now_ms| app.tick_service(now_ms)),
     );
     started
+}
+
+impl WindowApplication for PolkitApp {
+    // Password prompts are promptd's window, selected by the promptd rule.
+    fn window_bindings(&self) -> Vec<WindowBinding> {
+        Vec::new()
+    }
+
+    fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+    fn render_window(
+        &mut self,
+        key: &str,
+        _width: u32,
+        _height: u32,
+        _scale: f64,
+    ) -> Result<ImageSurface, String> {
+        Err(format!("polkit owns no window '{key}'"))
+    }
 }
 
 impl Drop for PolkitApp {

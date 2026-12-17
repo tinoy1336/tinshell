@@ -868,6 +868,7 @@ dependencies = [
 name = "tinshell-cli"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "sha2",
@@ -892,6 +893,7 @@ dependencies = [
  "tinshell-promptd",
  "tinshell-services",
  "tinshell-theme",
+ "tinshell-window",
 ]
 
 [[package]]
@@ -910,6 +912,7 @@ dependencies = [
  "tinshell-state",
  "tinshell-theme",
  "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]
@@ -957,6 +960,7 @@ dependencies = [
 name = "tinshell-files"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -965,6 +969,7 @@ dependencies = [
  "tinshell-draw",
  "tinshell-ipc",
  "tinshell-paths",
+ "tinshell-services",
  "tinshell-state",
  "tinshell-ui",
  "tinshell-window",
@@ -978,6 +983,7 @@ version = "0.1.0"
 name = "tinshell-greeter"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -1026,6 +1032,7 @@ dependencies = [
 name = "tinshell-launcher"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "sha2",
@@ -1037,6 +1044,7 @@ dependencies = [
  "tinshell-paths",
  "tinshell-state",
  "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]
@@ -1069,6 +1077,7 @@ dependencies = [
 name = "tinshell-notes"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -1086,6 +1095,7 @@ dependencies = [
 name = "tinshell-notifications"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -1096,6 +1106,7 @@ dependencies = [
  "tinshell-services",
  "tinshell-state",
  "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]
@@ -1109,6 +1120,7 @@ dependencies = [
 name = "tinshell-polkit"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -1122,6 +1134,8 @@ dependencies = [
 name = "tinshell-portal"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -1141,6 +1155,7 @@ dependencies = [
 name = "tinshell-promptd"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "serde",
  "serde_json",
  "thiserror",
@@ -1152,6 +1167,7 @@ dependencies = [
  "tinshell-services",
  "tinshell-state",
  "tinshell-ui",
+ "tinshell-window",
 ]
 
 [[package]]

@@ -1076,21 +1076,21 @@ fn build_app_service(
         "launcher" => {
             let app = LauncherApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "notifications" => {
             let mut app = NotificationsApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             NotificationsApp::attach_service_hooks(&mut service);
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "clipboard" => {
             let mut app = ClipboardApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let registry = app.register_commands();
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             ClipboardApp::attach_service_hooks(&mut service);
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "keyboard" => {
             let mut app = KeyboardApp::mount(env, &[]).map_err(|error| error.to_string())?;
@@ -1102,17 +1102,17 @@ fn build_app_service(
         "promptd" => {
             let app = PromptdApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "portal" => {
             let app = PortalApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "polkit" => {
             let app = PolkitApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            Ok(HostServiceBox::new(service).into_host())
+            Ok(HostServiceBox::new_windowed(service).into_host())
         }
         "notes" => {
             let mut app = NotesApp::mount(env, args).map_err(|error| error.to_string())?;
