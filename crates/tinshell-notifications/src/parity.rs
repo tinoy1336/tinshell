@@ -23,6 +23,15 @@ pub enum NotificationScenario {
     CentreEmpty,
     CentrePopulated,
     CentreDndOn,
+    PopupActionsHover,
+    PopupImageCritical,
+    CentreActionRow,
+    CentreDndOff,
+    CentreGroupedApp,
+    CentreImageCard,
+    CentrePersistedRestored,
+    CentreRowHover,
+    CentreRowSelected,
 }
 
 impl NotificationScenario {
@@ -36,6 +45,15 @@ impl NotificationScenario {
             "notifications-centre-empty" => Some(Self::CentreEmpty),
             "notifications-centre-populated" => Some(Self::CentrePopulated),
             "notifications-centre-dnd-on" => Some(Self::CentreDndOn),
+            "notifications-popup-actions-hover" => Some(Self::PopupActionsHover),
+            "notifications-popup-image-critical" => Some(Self::PopupImageCritical),
+            "notifications-centre-action-row" => Some(Self::CentreActionRow),
+            "notifications-centre-dnd-off" => Some(Self::CentreDndOff),
+            "notifications-centre-grouped-app" => Some(Self::CentreGroupedApp),
+            "notifications-centre-image-card" => Some(Self::CentreImageCard),
+            "notifications-centre-persisted-restored" => Some(Self::CentrePersistedRestored),
+            "notifications-centre-row-hover" => Some(Self::CentreRowHover),
+            "notifications-centre-row-selected" => Some(Self::CentreRowSelected),
             _ => None,
         }
     }
@@ -50,6 +68,15 @@ impl NotificationScenario {
             Self::CentreEmpty => "notifications-centre-empty",
             Self::CentrePopulated => "notifications-centre-populated",
             Self::CentreDndOn => "notifications-centre-dnd-on",
+            Self::PopupActionsHover => "notifications-popup-actions-hover",
+            Self::PopupImageCritical => "notifications-popup-image-critical",
+            Self::CentreActionRow => "notifications-centre-action-row",
+            Self::CentreDndOff => "notifications-centre-dnd-off",
+            Self::CentreGroupedApp => "notifications-centre-grouped-app",
+            Self::CentreImageCard => "notifications-centre-image-card",
+            Self::CentrePersistedRestored => "notifications-centre-persisted-restored",
+            Self::CentreRowHover => "notifications-centre-row-hover",
+            Self::CentreRowSelected => "notifications-centre-row-selected",
         }
     }
 }
@@ -116,6 +143,38 @@ fn draw_text_group_clipped(
     canvas.draw_layout(rect.x, y, &layout);
 }
 
+fn draw_text_ink_clipped(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+) {
+    let style = text_style(size, colour, weight);
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let matrix = canvas.context().matrix();
+    let clip_x = (matrix.xx() * (rect.x + metrics.ink_x) + matrix.x0()).round();
+    let clip_y = (matrix.yy() * (y + metrics.ink_y) + matrix.y0()).round();
+    let clip_x = (clip_x - matrix.x0()) / matrix.xx();
+    let clip_y = (clip_y - matrix.y0()) / matrix.yy();
+    // Gsk clips text antialias to the rounded ink box; align Cairo's edge to it.
+    let half_px = 0.5 / matrix.yy();
+    canvas.draw_layout_clipped(rect.x, y, clip_x, clip_y + half_px, 4000.0, 4000.0, &layout);
+}
+
+/// Which edge the captured centre body text clips against.
+#[derive(Clone, Copy)]
+enum BodyClip {
+    Auto,
+    Never,
+    InkBox,
+    Grouped,
+}
+
 fn draw_wrapped(
     canvas: &Canvas,
     rect: Rect,
@@ -129,7 +188,19 @@ fn draw_wrapped(
     let layout = canvas.pango_layout_logical(text, &style);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
-    canvas.draw_layout(rect.x, y, &layout);
+    let metrics = canvas.layout_metrics(&layout);
+    let matrix = canvas.context().matrix();
+    let right = matrix.xx() * (rect.x + metrics.ink_x + metrics.ink_width) + matrix.x0();
+    let clip_right = (right - matrix.x0()) / matrix.xx();
+    canvas.draw_layout_clipped(
+        rect.x,
+        y,
+        -10000.0,
+        -10000.0,
+        clip_right + 10000.0,
+        30000.0,
+        &layout,
+    );
 }
 
 fn rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
@@ -361,6 +432,7 @@ struct CardSpec<'a> {
     body: &'a str,
     body_rect: Rect,
     action: Option<(Rect, &'a str)>,
+    action_hover: bool,
     image: Option<Rect>,
 }
 
@@ -474,7 +546,12 @@ fn draw_card_layer(
         let _ = cr.restore();
     }
     if let Some((button, label)) = card.action {
-        rounded(canvas, button, 12.0, paint(style, style.action_bg));
+        let action_fill = if card.action_hover {
+            style.hover_bg
+        } else {
+            style.action_bg
+        };
+        rounded(canvas, button, 12.0, paint(style, action_fill));
         draw_text(
             canvas,
             button,
@@ -503,6 +580,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
         body: "The fixture build completed with zero errors.",
         body_rect: Rect::new(24.0, y + 47.0, 329.0, 35.0),
         action: Some((Rect::new(20.0, y + 94.0, 114.0, 39.0), "Dismiss")),
+        action_hover: false,
         image: None,
     };
     match scenario {
@@ -532,7 +610,16 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body: "A low priority fixture notice.",
                 body_rect: Rect::new(24.0, 47.0, 329.0, 18.0),
                 action: None,
+                action_hover: false,
                 image: None,
+            }],
+        ),
+        NotificationScenario::PopupActionsHover => (
+            360.0,
+            155.0,
+            vec![CardSpec {
+                action_hover: true,
+                ..normal_card(0.0, 360.0)
             }],
         ),
         NotificationScenario::PopupCritical => (
@@ -553,7 +640,30 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body: "A critical fixture notice that stays until dismissed.",
                 body_rect: Rect::new(24.0, 47.0, 312.0, 35.0),
                 action: None,
+                action_hover: false,
                 image: None,
+            }],
+        ),
+        NotificationScenario::PopupImageCritical => (
+            420.0,
+            116.0,
+            vec![CardSpec {
+                y: 0.0,
+                width: 420.0,
+                height: 108.0,
+                critical: true,
+                icon: "dialog-warning",
+                icon_rect: Rect::new(113.0, 12.0, 18.0, 18.0),
+                app_name: Rect::new(139.0, 6.0, 51.0, 31.0),
+                summary: "Battery low",
+                summary_rect: Rect::new(198.0, 6.0, 93.0, 31.0),
+                time_rect: Rect::new(298.0, 6.0, 85.0, 31.0),
+                close_rect: Rect::new(392.0, 6.0, 22.0, 31.0),
+                body: "A critical fixture notice that stays until dismissed.",
+                body_rect: Rect::new(117.0, 47.0, 279.0, 35.0),
+                action: None,
+                action_hover: false,
+                image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
             }],
         ),
         NotificationScenario::PopupImageNormal => (
@@ -574,6 +684,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body: "The fixture build completed with zero errors.",
                 body_rect: Rect::new(117.0, 47.0, 304.0, 35.0),
                 action: Some((Rect::new(113.0, 94.0, 114.0, 39.0), "Dismiss")),
+                action_hover: false,
                 image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
             }],
         ),
@@ -600,6 +711,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                     body: "A low priority fixture notice.",
                     body_rect: Rect::new(24.0, 202.0, 329.0, 18.0),
                     action: None,
+                    action_hover: false,
                     image: None,
                 },
             ],
@@ -610,6 +722,55 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
 
 fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
     let _ = canvas.draw_glyph_boxed(rect, glyph, FAMILY, size, colour, TextStyleWeight::Normal);
+}
+
+fn clip_list_top(canvas: &Canvas, draw: impl FnOnce()) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(0.0, 60.0, 500.0, 400.0);
+    cr.clip();
+    draw();
+    let _ = cr.restore();
+}
+
+fn centre_group_header(canvas: &Canvas, style: &NotificationStyle, count: &str) {
+    let ink = paint(style, style.ink);
+    let muted = paint(style, style.muted);
+    fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));
+    draw_text(
+        canvas,
+        Rect::new(72.0, 66.0, 320.0, 36.0),
+        "Harness",
+        DEFAULT_FONT_SIZE,
+        ink,
+        TextStyleWeight::Normal,
+        0.0,
+    );
+    draw_text(
+        canvas,
+        Rect::new(400.0, 66.0, 14.0, 36.0),
+        count,
+        DEFAULT_FONT_SIZE,
+        muted,
+        TextStyleWeight::Normal,
+        0.5,
+    );
+    draw_text(
+        canvas,
+        Rect::new(422.0, 66.0, 14.0, 36.0),
+        "▾",
+        DEFAULT_FONT_SIZE,
+        muted,
+        TextStyleWeight::Normal,
+        0.5,
+    );
+    draw_centre_glyph(
+        canvas,
+        Rect::new(444.0, 66.0, 28.0, 36.0),
+        "\u{f039f}",
+        muted,
+        16.0,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -623,6 +784,8 @@ fn centre_card(
     summary: &str,
     body: &str,
     action: bool,
+    image: Option<&Path>,
+    body_clip: BodyClip,
 ) {
     let fill = if critical {
         paint(style, style.card_fill(true).with_alpha(0.62))
@@ -649,15 +812,27 @@ fn centre_card(
         draw_icon_clipped(canvas, rect, &icon, 9.0);
     }
     canvas.paint_group(0.75, |group| {
-        draw_text(
-            group,
-            Rect::new(62.0, head_y, 51.0, 31.0),
-            "Harness",
-            12.0,
-            app_ink,
-            TextStyleWeight::Normal,
-            0.0,
-        );
+        let rect = Rect::new(62.0, head_y, 51.0, 31.0);
+        if matches!(body_clip, BodyClip::Grouped) {
+            draw_text_ink_clipped(
+                group,
+                rect,
+                "Harness",
+                12.0,
+                app_ink,
+                TextStyleWeight::Normal,
+            );
+        } else {
+            draw_text(
+                group,
+                rect,
+                "Harness",
+                12.0,
+                app_ink,
+                TextStyleWeight::Normal,
+                0.0,
+            );
+        }
     });
     draw_text(
         canvas,
@@ -691,18 +866,45 @@ fn centre_card(
         TextStyleWeight::Bold,
         0.5,
     );
+    let shift = if image.is_some() { 60.0 } else { 0.0 };
+    if let Some(path) = image {
+        let rect = Rect::new(36.0, y + 47.0, 48.0, 48.0);
+        if let Ok(surface) = tinshell_ui::image::load_still_capped(path, 96, 96) {
+            let cr = canvas.context();
+            let _ = cr.save();
+            canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(24.0));
+            cr.clip();
+            tinshell_ui::image::paint_image(canvas, &surface, rect, 1.0);
+            let _ = cr.restore();
+        }
+    }
     canvas.paint_group(0.92, |group| {
-        draw_text_group_clipped(
-            group,
-            Rect::new(40.0, y + 47.0, 420.0, 16.0),
-            body,
-            12.0,
-            body_ink,
-            TextStyleWeight::Normal,
-        );
+        let rect = Rect::new(40.0 + shift, y + 47.0, 420.0 - shift, 16.0);
+        match body_clip {
+            BodyClip::Auto | BodyClip::Grouped => {
+                draw_text_group_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
+            }
+            BodyClip::Never => draw_text(
+                group,
+                rect,
+                body,
+                12.0,
+                body_ink,
+                TextStyleWeight::Normal,
+                0.0,
+            ),
+            BodyClip::InkBox => {
+                draw_text_ink_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
+            }
+        }
     });
     if action {
-        let button = Rect::new(36.0, y + 75.0, 114.0, 39.0);
+        let button = Rect::new(
+            36.0,
+            y + 75.0 + if image.is_some() { 32.0 } else { 0.0 },
+            114.0,
+            39.0,
+        );
         rounded(canvas, button, 12.0, paint(style, style.action_bg));
         draw_text(
             canvas,
@@ -724,12 +926,23 @@ pub fn render_scenario(
 ) -> Result<Vec<u8>, UiError> {
     let (width, height) = match scenario {
         NotificationScenario::PopupLow => (377.0, 87.0),
-        NotificationScenario::PopupNormal => (360.0, 155.0),
+        NotificationScenario::PopupNormal | NotificationScenario::PopupActionsHover => {
+            (360.0, 155.0)
+        }
         NotificationScenario::PopupCritical => (360.0, 116.0),
         NotificationScenario::PopupImageNormal => (445.0, 155.0),
+        NotificationScenario::PopupImageCritical => (420.0, 116.0),
         NotificationScenario::PopupStackedTwo => (377.0, 242.0),
-        NotificationScenario::CentreEmpty => (484.0, 204.0),
-        NotificationScenario::CentrePopulated | NotificationScenario::CentreDndOn => (484.0, 430.0),
+        NotificationScenario::CentreEmpty
+        | NotificationScenario::CentreActionRow
+        | NotificationScenario::CentreDndOff => (484.0, 204.0),
+        NotificationScenario::CentreGroupedApp => (484.0, 384.0),
+        NotificationScenario::CentreImageCard => (484.0, 228.0),
+        NotificationScenario::CentrePersistedRestored => (484.0, 282.0),
+        NotificationScenario::CentrePopulated
+        | NotificationScenario::CentreDndOn
+        | NotificationScenario::CentreRowHover
+        | NotificationScenario::CentreRowSelected => (484.0, 430.0),
     };
     let target = RenderTarget::new(width, height, 2.0);
     HeadlessSurface::render_png(target, |canvas| {
@@ -739,7 +952,14 @@ pub fn render_scenario(
         match scenario {
             NotificationScenario::CentreEmpty
             | NotificationScenario::CentrePopulated
-            | NotificationScenario::CentreDndOn => {
+            | NotificationScenario::CentreDndOn
+            | NotificationScenario::CentreActionRow
+            | NotificationScenario::CentreDndOff
+            | NotificationScenario::CentreGroupedApp
+            | NotificationScenario::CentreImageCard
+            | NotificationScenario::CentrePersistedRestored
+            | NotificationScenario::CentreRowHover
+            | NotificationScenario::CentreRowSelected => {
                 let scene_w = 500.0;
                 let scene_h = height + 16.0;
                 cr.scale(
@@ -803,75 +1023,143 @@ pub fn render_scenario(
                         );
                     });
                 } else {
-                    // Group header.
-                    fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));
-                    draw_text(
-                        canvas,
-                        Rect::new(72.0, 66.0, 320.0, 36.0),
-                        "Harness",
-                        DEFAULT_FONT_SIZE,
-                        ink,
-                        TextStyleWeight::Normal,
-                        0.0,
-                    );
-                    draw_text(
-                        canvas,
-                        Rect::new(400.0, 66.0, 14.0, 36.0),
-                        "3",
-                        DEFAULT_FONT_SIZE,
-                        muted,
-                        TextStyleWeight::Normal,
-                        0.5,
-                    );
-                    draw_text(
-                        canvas,
-                        Rect::new(422.0, 66.0, 14.0, 36.0),
-                        "▾",
-                        DEFAULT_FONT_SIZE,
-                        muted,
-                        TextStyleWeight::Normal,
-                        0.5,
-                    );
-                    draw_centre_glyph(
-                        canvas,
-                        Rect::new(444.0, 66.0, 28.0, 36.0),
-                        "\u{f039f}",
-                        muted,
-                        16.0,
-                    );
-                    centre_card(
-                        canvas,
-                        style,
-                        108.0,
-                        128.0,
-                        false,
-                        "utilities-terminal",
-                        "Build finished",
-                        "The fixture build completed with zero errors.",
-                        true,
-                    );
-                    centre_card(
-                        canvas,
-                        style,
-                        244.0,
-                        77.0,
-                        false,
-                        "dialog-information",
-                        "Background update",
-                        "A low priority fixture notice.",
-                        false,
-                    );
-                    centre_card(
-                        canvas,
-                        style,
-                        329.0,
-                        89.0,
-                        true,
-                        "dialog-warning",
-                        "Battery low",
-                        "A critical fixture notice that stays until dismissed.",
-                        false,
-                    );
+                    match scenario {
+                        NotificationScenario::CentreActionRow
+                        | NotificationScenario::CentreDndOff => {
+                            clip_list_top(canvas, || {
+                                centre_card(
+                                    canvas,
+                                    style,
+                                    60.0,
+                                    128.0,
+                                    false,
+                                    "utilities-terminal",
+                                    "Build finished",
+                                    "The fixture build completed with zero errors.",
+                                    true,
+                                    None,
+                                    BodyClip::Never,
+                                );
+                            });
+                        }
+                        NotificationScenario::CentreImageCard => {
+                            clip_list_top(canvas, || {
+                                centre_card(
+                                    canvas,
+                                    style,
+                                    60.0,
+                                    160.0,
+                                    false,
+                                    "utilities-terminal",
+                                    "Build finished",
+                                    "The fixture build completed with zero errors.",
+                                    true,
+                                    image_path,
+                                    BodyClip::InkBox,
+                                );
+                            });
+                        }
+                        NotificationScenario::CentreGroupedApp => {
+                            centre_group_header(canvas, style, "2");
+                            centre_card(
+                                canvas,
+                                style,
+                                108.0,
+                                128.0,
+                                false,
+                                "utilities-terminal",
+                                "Build finished",
+                                "The fixture build completed with zero errors.",
+                                true,
+                                None,
+                                BodyClip::Grouped,
+                            );
+                            centre_card(
+                                canvas,
+                                style,
+                                244.0,
+                                128.0,
+                                false,
+                                "utilities-terminal",
+                                "Build finished",
+                                "The fixture build completed with zero errors.",
+                                true,
+                                None,
+                                BodyClip::Grouped,
+                            );
+                        }
+                        NotificationScenario::CentrePersistedRestored => {
+                            centre_group_header(canvas, style, "2");
+                            centre_card(
+                                canvas,
+                                style,
+                                108.0,
+                                77.0,
+                                false,
+                                "utilities-terminal",
+                                "Build finished",
+                                "The fixture build completed with zero errors.",
+                                false,
+                                None,
+                                BodyClip::Auto,
+                            );
+                            centre_card(
+                                canvas,
+                                style,
+                                193.0,
+                                77.0,
+                                true,
+                                "dialog-warning",
+                                "Battery low",
+                                "A critical fixture notice that stays until dismissed.",
+                                false,
+                                None,
+                                BodyClip::Never,
+                            );
+                        }
+                        _ => {
+                            centre_group_header(canvas, style, "3");
+                            centre_card(
+                                canvas,
+                                style,
+                                108.0,
+                                128.0,
+                                false,
+                                "utilities-terminal",
+                                "Build finished",
+                                "The fixture build completed with zero errors.",
+                                true,
+                                None,
+                                BodyClip::Auto,
+                            );
+                            centre_card(
+                                canvas,
+                                style,
+                                244.0,
+                                77.0,
+                                false,
+                                "dialog-information",
+                                "Background update",
+                                "A low priority fixture notice.",
+                                false,
+                                None,
+                                BodyClip::Auto,
+                            );
+                            centre_card(
+                                canvas,
+                                style,
+                                329.0,
+                                89.0,
+                                true,
+                                "dialog-warning",
+                                "Battery low",
+                                "A critical fixture notice that stays until dismissed.",
+                                false,
+                                None,
+                                BodyClip::Auto,
+                            );
+                        }
+                    }
                 }
             }
             _ => {
@@ -917,6 +1205,15 @@ mod tests {
             (NotificationScenario::CentreEmpty, 968, 408),
             (NotificationScenario::CentrePopulated, 968, 860),
             (NotificationScenario::CentreDndOn, 968, 860),
+            (NotificationScenario::PopupActionsHover, 720, 310),
+            (NotificationScenario::PopupImageCritical, 840, 232),
+            (NotificationScenario::CentreActionRow, 968, 408),
+            (NotificationScenario::CentreDndOff, 968, 408),
+            (NotificationScenario::CentreGroupedApp, 968, 768),
+            (NotificationScenario::CentreImageCard, 968, 456),
+            (NotificationScenario::CentrePersistedRestored, 968, 564),
+            (NotificationScenario::CentreRowHover, 968, 860),
+            (NotificationScenario::CentreRowSelected, 968, 860),
         ];
         for (scenario, width, height) in scenarios {
             let first = render_scenario(scenario, &style, None).unwrap();
@@ -939,6 +1236,15 @@ mod tests {
             "notifications-centre-empty",
             "notifications-centre-populated",
             "notifications-centre-dnd-on",
+            "notifications-popup-actions-hover",
+            "notifications-popup-image-critical",
+            "notifications-centre-action-row",
+            "notifications-centre-dnd-off",
+            "notifications-centre-grouped-app",
+            "notifications-centre-image-card",
+            "notifications-centre-persisted-restored",
+            "notifications-centre-row-hover",
+            "notifications-centre-row-selected",
         ] {
             let scenario = NotificationScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);

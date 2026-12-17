@@ -28,6 +28,8 @@ pub enum LauncherScenario {
     Url,
     ResultsApps,
     EmojiGrid,
+    Calculator,
+    EmojiRecents,
 }
 
 impl LauncherScenario {
@@ -39,6 +41,8 @@ impl LauncherScenario {
             "launcher-url" => Some(Self::Url),
             "launcher-results-apps" => Some(Self::ResultsApps),
             "launcher-emoji-grid" => Some(Self::EmojiGrid),
+            "launcher-calculator" => Some(Self::Calculator),
+            "launcher-emoji-recents" => Some(Self::EmojiRecents),
             _ => None,
         }
     }
@@ -51,6 +55,8 @@ impl LauncherScenario {
             Self::Url => "launcher-url",
             Self::ResultsApps => "launcher-results-apps",
             Self::EmojiGrid => "launcher-emoji-grid",
+            Self::Calculator => "launcher-calculator",
+            Self::EmojiRecents => "launcher-emoji-recents",
         }
     }
 }
@@ -266,6 +272,8 @@ pub fn render_scenario(
         LauncherScenario::Units | LauncherScenario::Url => (295.0, 84.0),
         LauncherScenario::ResultsApps => (456.0, 262.0),
         LauncherScenario::EmojiGrid => (1196.0, 262.0),
+        LauncherScenario::Calculator => (295.0, 84.0),
+        LauncherScenario::EmojiRecents => (308.0, 214.0),
     };
     let scene_w = content_w + 12.0;
     let scene_h = content_h + 12.0;
@@ -328,6 +336,44 @@ pub fn render_scenario(
                     false,
                 );
             }
+            LauncherScenario::Calculator => {
+                draw_entry(canvas, content_w, "12*(3+4)");
+                draw_result_row(
+                    canvas,
+                    content_w,
+                    "84",
+                    "12*(3+4)",
+                    true,
+                    "accessories-calculator",
+                    false,
+                );
+            }
+            LauncherScenario::EmojiRecents => {
+                draw_entry(canvas, content_w, "");
+                let entries = vec![
+                    EmojiEntry {
+                        glyph: "🐱".into(),
+                        name: "cat".into(),
+                        keywords: Vec::new(),
+                    },
+                    EmojiEntry {
+                        glyph: "🚀".into(),
+                        name: "rocket".into(),
+                        keywords: Vec::new(),
+                    },
+                ];
+                draw_emoji_section(
+                    canvas,
+                    store,
+                    Rect::new(0.0, 42.0, 308.0, 172.0),
+                    Rect::new(14.0, 48.0, 200.0, 16.0),
+                    Rect::new(8.0, 70.0, 292.0, 136.0),
+                    "Emoji - 2 recents",
+                    &entries,
+                    true,
+                    true,
+                );
+            }
             LauncherScenario::EmojiGrid => {
                 draw_entry(canvas, content_w, ":face");
                 let entries = crate::sources::emoji::search_entries(":face", usize::MAX);
@@ -371,6 +417,8 @@ mod tests {
             (LauncherScenario::Url, 590, 168),
             (LauncherScenario::ResultsApps, 912, 524),
             (LauncherScenario::EmojiGrid, 2392, 524),
+            (LauncherScenario::Calculator, 590, 168),
+            (LauncherScenario::EmojiRecents, 616, 428),
         ];
         for (scenario, width, height) in expected_sizes {
             let first = render_scenario(scenario, &store).unwrap();
@@ -391,6 +439,8 @@ mod tests {
             "launcher-url",
             "launcher-results-apps",
             "launcher-emoji-grid",
+            "launcher-calculator",
+            "launcher-emoji-recents",
         ] {
             let scenario = LauncherScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);

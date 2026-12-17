@@ -87,10 +87,6 @@ fn ink_muted_paint() -> Paint {
     Paint::from_rgb8(166, 166, 166, 1.0)
 }
 
-fn ink_faint_paint() -> Paint {
-    Paint::from_rgb8(166, 166, 166, 0.55)
-}
-
 fn body_paint() -> Paint {
     Paint::from_rgb8(BODY_COLOUR.0, BODY_COLOUR.1, BODY_COLOUR.2, 1.0)
 }
@@ -318,7 +314,6 @@ fn actions_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
 
 fn show_list(state: &DialogState) -> bool {
     matches!(state.kind, Some(DialogKind::Approve | DialogKind::Choice))
-        && (!state.commands.is_empty() || !state.choice_options.is_empty())
 }
 
 fn command_rows_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
@@ -770,33 +765,66 @@ fn draw_entry_text(
     placeholder: &str,
     size: f64,
     colour: Paint,
-    error: bool,
+    selection: Option<(usize, usize)>,
 ) {
-    let _ = canvas.context().save();
-    canvas
-        .context()
-        .rectangle(rect.x, rect.y, rect.width, rect.height);
-    canvas.context().clip();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+    cr.clip();
     let text = if display.is_empty() {
         placeholder
     } else {
         display
     };
     if !text.is_empty() {
-        let paint = if display.is_empty() {
-            ink_faint_paint()
-        } else {
-            colour
-        };
+        let placeholder = display.is_empty();
+        let paint = if placeholder { ink_paint() } else { colour };
         let style = text_style(size, paint, TextStyleWeight::Normal);
         let layout = canvas.pango_layout_logical(text, &style);
         let metrics = canvas.layout_metrics(&layout);
         let line_h = metrics.logical_height.ceil();
         let y = rect.y + (((rect.height - line_h).max(0.0)) / 2.0).floor();
-        canvas.draw_layout(rect.x, y, &layout);
+        if placeholder {
+            canvas.paint_group(0.55, |group| group.draw_layout(rect.x, y, &layout));
+        } else {
+            canvas.draw_layout(rect.x, y, &layout);
+        }
+        let chars: Vec<char> = text.chars().collect();
+        if let Some((start, end)) = display_selection(selection, chars.len()) {
+            let start_text: String = chars[..start].iter().collect();
+            let end_text: String = chars[..end].iter().collect();
+            let start_style = text_style(size, paint, TextStyleWeight::Normal);
+            let start_w = if start_text.is_empty() {
+                0.0
+            } else {
+                let layout = canvas.pango_layout_logical(&start_text, &start_style);
+                canvas.layout_metrics(&layout).logical_width
+            };
+            let end_w = {
+                let layout = canvas.pango_layout_logical(&end_text, &start_style);
+                canvas.layout_metrics(&layout).logical_width
+            };
+            let sx = rect.x + start_w.round();
+            let sw = (end_w.round() - start_w.round()).max(0.0);
+            let sh = (metrics.logical_height - 0.2).ceil();
+            cr.new_path();
+            cr.rectangle(sx, y, sw, sh);
+            cr.set_source_rgba(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0);
+            let _ = cr.fill();
+        }
     }
-    let _ = error;
-    let _ = canvas.context().restore();
+    let _ = cr.restore();
+}
+
+fn display_selection(selection: Option<(usize, usize)>, len: usize) -> Option<(usize, usize)> {
+    let (start, end) = selection?;
+    let start = start.min(len);
+    let end = end.min(len);
+    if start >= end {
+        None
+    } else {
+        Some((start, end))
+    }
 }
 
 fn draw_glyph(
@@ -945,6 +973,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         let _ = cr.save();
         cr.rectangle(list_rect.x, list_rect.y, list_rect.width, list_rect.height);
         cr.clip();
+        cr.translate(0.0, -layout.list_scroll / sy);
         if state.kind == Some(DialogKind::Approve) {
             for (index, row) in layout.commands.iter().enumerate() {
                 let Some(command) = state.commands.get(index) else {
@@ -1048,7 +1077,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             "",
             FORM_ENTRY_SIZE,
             ink_paint(),
-            false,
+            state.form_fields[row.index].selection,
         );
     }
 
@@ -1073,7 +1102,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             &state.placeholder,
             ENTRY_SIZE,
             colour,
-            state.entry_red_error,
+            state.selection,
         );
     }
 

@@ -30,69 +30,61 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 85] = [
-    "dock-pill-default",
-    "slice-clock-digital-stacked",
-    "slice-clock-digital-one-line",
-    "slice-clock-analogue-stacked",
-    "slice-clock-clean-stacked",
-    "slice-clock-transient-volume",
-    "slice-clock-hover",
-    "slice-clock-active",
-    "dock-pill-bottom-middle-closed",
-    "dock-pill-bottom-middle-overflow-revealed",
-    "dock-pill-bottom-left-closed",
-    "dock-pill-bottom-left-overflow-revealed",
-    "dock-pill-bottom-right-closed",
-    "dock-pill-bottom-right-overflow-revealed",
-    "dock-pill-top-middle-closed",
-    "dock-pill-top-middle-overflow-revealed",
-    "dock-pill-top-left-closed",
-    "dock-pill-top-left-overflow-revealed",
-    "dock-pill-top-right-closed",
-    "dock-pill-top-right-overflow-revealed",
-    "dock-pill-left-middle-closed",
-    "dock-pill-left-middle-overflow-revealed",
-    "dock-pill-left-top-closed",
-    "dock-pill-left-top-overflow-revealed",
-    "dock-pill-left-bottom-closed",
-    "dock-pill-left-bottom-overflow-revealed",
-    "dock-pill-right-middle-closed",
-    "dock-pill-right-middle-overflow-revealed",
-    "dock-pill-right-top-closed",
-    "dock-pill-right-top-overflow-revealed",
-    "dock-pill-right-bottom-closed",
-    "dock-pill-right-bottom-overflow-revealed",
-    "dock-overflow-auto-expanded",
-    "dock-overflow-show-expanded",
-    "dock-overflow-hide-expanded",
-    "dock-move-idle",
-    "dock-move-handle-collapsed",
-    "dock-move-snapped-resting",
-    "applet-performance-resting",
-    "applet-performance-panel-open",
-    "applet-battery-resting",
+pub const SCENARIOS: [&str; 135] = [
     "applet-battery-panel-open",
-    "applet-media-resting",
-    "applet-media-panel-open",
-    "applet-volume-resting",
-    "applet-volume-panel-open",
-    "applet-brightness-resting",
-    "applet-brightness-panel-open",
-    "applet-screengrab-resting",
-    "applet-screengrab-panel-open",
-    "applet-wifi-resting",
-    "applet-wifi-panel-open",
-    "applet-bluetooth-resting",
+    "applet-battery-resting",
+    "applet-battery-variant-0",
+    "applet-battery-variant-1",
+    "applet-battery-variant-2",
+    "applet-battery-variant-3",
+    "applet-battery-variant-4",
+    "applet-battery-variant-5",
+    "applet-battery-variant-7",
+    "applet-bluetooth-bluetoothConnected-2",
+    "applet-bluetooth-bluetoothDisabled-0",
+    "applet-bluetooth-bluetoothIdle-1",
     "applet-bluetooth-panel-open",
-    "applet-workspaces-resting",
-    "applet-workspaces-panel-open",
-    "applet-keyboard-resting",
+    "applet-bluetooth-resting",
+    "applet-brightness-panel-open",
+    "applet-brightness-resting",
+    "applet-brightness-variant-0",
+    "applet-brightness-variant-1",
+    "applet-brightness-variant-2",
+    "applet-brightness-variant-3",
     "applet-keyboard-panel-open",
-    "applet-lockSession-resting",
+    "applet-keyboard-resting",
     "applet-lockSession-panel-open",
-    "applet-power-resting",
+    "applet-lockSession-resting",
+    "applet-media-panel-open",
+    "applet-media-resting",
+    "applet-media-variant-0",
+    "applet-media-variant-1",
+    "applet-media-variant-2",
+    "applet-media-variant-3",
+    "applet-media-variant-5",
+    "applet-media-variant-8",
+    "applet-performance-cpu-0",
+    "applet-performance-cpu-1",
+    "applet-performance-cpu-2",
+    "applet-performance-panel-open",
+    "applet-performance-profile-6",
+    "applet-performance-profile-7",
+    "applet-performance-profile-8",
+    "applet-performance-profile-9",
+    "applet-performance-ram-3",
+    "applet-performance-resting",
+    "applet-performance-temperature-4",
+    "applet-performance-temperature-5",
     "applet-power-panel-open",
+    "applet-power-resting",
+    "applet-screengrab-idle-0",
+    "applet-screengrab-panel-open",
+    "applet-screengrab-recording-5",
+    "applet-screengrab-recording-6",
+    "applet-screengrab-recording-7",
+    "applet-screengrab-resting",
+    "applet-volume-panel-open",
+    "applet-volume-resting",
     "applet-volume-variant-0",
     "applet-volume-variant-1",
     "applet-volume-variant-2",
@@ -100,11 +92,25 @@ pub const SCENARIOS: [&str; 85] = [
     "applet-volume-variant-4",
     "applet-volume-variant-5",
     "applet-volume-variant-6",
-    "applet-brightness-variant-0",
-    "applet-brightness-variant-1",
-    "applet-brightness-variant-2",
-    "applet-brightness-variant-3",
+    "applet-volume-variant-9",
+    "applet-wifi-panel-open",
+    "applet-wifi-resting",
+    "applet-wifi-wifiConnectedFair-6",
+    "applet-wifi-wifiConnectedGood-7",
+    "applet-wifi-wifiConnectedStrong-8",
+    "applet-wifi-wifiConnectedWeak-5",
+    "applet-wifi-wifiDisabled-0",
+    "applet-wifi-wifiNoInternetFair-10",
+    "applet-wifi-wifiNoInternetGood-11",
+    "applet-wifi-wifiNoInternetStrong-12",
+    "applet-wifi-wifiNoInternetWeak-9",
+    "applet-wifi-wifiScanningFair-2",
+    "applet-wifi-wifiScanningGood-3",
+    "applet-wifi-wifiScanningStrong-4",
+    "applet-wifi-wifiScanningWeak-1",
     "applet-workspaces-1-0",
+    "applet-workspaces-10-9",
+    "applet-workspaces-11-10",
     "applet-workspaces-2-1",
     "applet-workspaces-3-2",
     "applet-workspaces-4-3",
@@ -113,9 +119,53 @@ pub const SCENARIOS: [&str; 85] = [
     "applet-workspaces-7-6",
     "applet-workspaces-8-7",
     "applet-workspaces-9-8",
-    "applet-workspaces-10-9",
-    "applet-workspaces-11-10",
+    "applet-workspaces-panel-open",
+    "applet-workspaces-resting",
     "applet-workspaces-variant-11",
+    "dock-clock-clean-stacked",
+    "dock-clock-digital-one-line",
+    "dock-clock-digital-stacked",
+    "dock-clock-overflow-auto",
+    "dock-clock-overflow-hide",
+    "dock-clock-overflow-show",
+    "dock-move-handle-collapsed",
+    "dock-move-idle",
+    "dock-move-snapped-resting",
+    "dock-overflow-auto-expanded",
+    "dock-overflow-hide-expanded",
+    "dock-overflow-show-expanded",
+    "dock-pill-bottom-left-closed",
+    "dock-pill-bottom-left-overflow-revealed",
+    "dock-pill-bottom-middle-closed",
+    "dock-pill-bottom-middle-overflow-revealed",
+    "dock-pill-bottom-right-closed",
+    "dock-pill-bottom-right-overflow-revealed",
+    "dock-pill-default",
+    "dock-pill-left-bottom-closed",
+    "dock-pill-left-bottom-overflow-revealed",
+    "dock-pill-left-middle-closed",
+    "dock-pill-left-middle-overflow-revealed",
+    "dock-pill-left-top-closed",
+    "dock-pill-left-top-overflow-revealed",
+    "dock-pill-right-bottom-closed",
+    "dock-pill-right-bottom-overflow-revealed",
+    "dock-pill-right-middle-closed",
+    "dock-pill-right-middle-overflow-revealed",
+    "dock-pill-right-top-closed",
+    "dock-pill-right-top-overflow-revealed",
+    "dock-pill-top-left-closed",
+    "dock-pill-top-left-overflow-revealed",
+    "dock-pill-top-middle-closed",
+    "dock-pill-top-middle-overflow-revealed",
+    "dock-pill-top-right-closed",
+    "dock-pill-top-right-overflow-revealed",
+    "slice-clock-active",
+    "slice-clock-analogue-stacked",
+    "slice-clock-clean-stacked",
+    "slice-clock-digital-one-line",
+    "slice-clock-digital-stacked",
+    "slice-clock-hover",
+    "slice-clock-transient-volume",
 ];
 
 /// Render one captured dock scenario at scale 2.
@@ -123,6 +173,36 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     let config = DockConfig::default();
     if id == "dock-pill-default" {
         return Some(render_dock_pill_default(&config));
+    }
+    if id == "dock-clock-clean-stacked" {
+        let mut config = config.clone();
+        config.appearance.clock.mode = crate::config::ClockMode::Clean;
+        return Some(render_position(&config, "bottom-middle", false));
+    }
+    if id == "dock-clock-digital-one-line" {
+        let mut config = config.clone();
+        config.appearance.clock.digital_layout = crate::config::ClockLayout::OneLine;
+        return Some(render_position(&config, "bottom-middle", false));
+    }
+    if id == "dock-clock-digital-stacked" || id == "dock-clock-overflow-auto" {
+        return Some(render_position(&config, "bottom-middle", false));
+    }
+    if id == "dock-clock-overflow-show" {
+        return Some(render_show_expanded(&config));
+    }
+    if id == "dock-clock-overflow-hide" {
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let entries = vec![entry("overflow", 0.0, AppletState::new("overflow"))];
+        return Some(render_frame(
+            &config,
+            &geometry,
+            ICON,
+            PILL,
+            ICON,
+            &entries,
+            None,
+            Some(OverflowVisual::NotchClock),
+        ));
     }
     if let Some(rest) = id.strip_prefix("slice-clock-") {
         return Some(render_slice_clock(&config, rest));
@@ -249,9 +329,27 @@ struct AppletState {
     volume: f64,
     muted: bool,
     kind: String,
+    volume_available: bool,
     brightness: f64,
     workspace: u32,
     inhibit: bool,
+    cpu: f64,
+    ram: f64,
+    temp: Option<f64>,
+    gpu_colour: String,
+    percentage: f64,
+    status: String,
+    wattage: Option<f64>,
+    cap: f64,
+    counter: Option<String>,
+    playback: String,
+    player: String,
+    progress: f64,
+    wifi_icon: String,
+    wifi_rate: String,
+    bluetooth_icon: String,
+    recording: bool,
+    blink: f64,
 }
 
 impl AppletState {
@@ -261,9 +359,27 @@ impl AppletState {
             volume: 72.0,
             muted: false,
             kind: "speaker".to_string(),
+            volume_available: true,
             brightness: 60.0,
             workspace: 3,
             inhibit: false,
+            cpu: 35.0,
+            ram: 60.0,
+            temp: Some(52.0),
+            gpu_colour: "none".to_string(),
+            percentage: 60.0,
+            status: "Discharging".to_string(),
+            wattage: Some(8.0),
+            cap: 80.0,
+            counter: None,
+            playback: "Paused".to_string(),
+            player: "fixture".to_string(),
+            progress: 0.25,
+            wifi_icon: String::new(),
+            wifi_rate: String::new(),
+            bluetooth_icon: String::new(),
+            recording: false,
+            blink: 0.0,
         }
     }
 }
@@ -309,6 +425,7 @@ fn track_paint(config: &DockConfig) -> Paint {
 fn draw_performance(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
     w: f64,
@@ -325,8 +442,8 @@ fn draw_performance(
     if rf > 0.001 {
         let thickness = config.appearance.ring_thickness;
         let radius = (size - thickness) / 2.0;
-        let cpu_pct = 35.0f64;
-        let ram_pct = 60.0f64;
+        let cpu_pct = state.cpu;
+        let ram_pct = state.ram;
         let ring = &config.appearance.ring_colours.cpu;
         let cpu_colour = if cpu_pct > config.appearance.thresholds.cpu_high {
             ring.get("high")
@@ -363,16 +480,15 @@ fn draw_performance(
             -std::f64::consts::FRAC_PI_2,
         );
     }
-    draw_performance_temp(canvas, config, cx, cy, w, h, rf);
+    draw_performance_temp(canvas, config, state, cx, cy, rf);
 }
 
 fn draw_performance_temp(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
-    _w: f64,
-    _h: f64,
     alpha: f64,
 ) {
     if alpha < 0.001 {
@@ -383,12 +499,16 @@ fn draw_performance_temp(
     let colour = config
         .appearance
         .performance_temp_colours
-        .get("none")
+        .get(&state.gpu_colour)
         .copied()
         .map(paint_of)
         .unwrap_or(Paint::new(0.95, 0.95, 0.95, 0.9));
     let a = colour.a * alpha;
-    let num = "52";
+    let num = match state.temp {
+        Some(value) => format!("{}", value.round()),
+        None => "0".to_string(),
+    };
+    let num = num.as_str();
     let deg = "°";
     cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(config.fonts.label_size);
@@ -480,9 +600,9 @@ fn battery_bands(
 fn draw_battery(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
-    value: f64,
     ring_fill: f64,
     skip_disc: bool,
     text_value: f64,
@@ -498,7 +618,8 @@ fn draw_battery(
         draw_disc(cr, cx, cy, size / 2.0, config.disc_paint());
     }
     if overlay_alpha > 0.001 {
-        let bands = battery_bands(config, 60.0, "Discharging", Some(value.clamp(0.0, 100.0)));
+        let cap = state.cap.clamp(0.0, 100.0);
+        let bands = battery_bands(config, state.percentage, &state.status, Some(cap));
         let level = bands[0];
         let reserved: Vec<(f64, f64, Paint)> = bands[1..]
             .iter()
@@ -524,13 +645,25 @@ fn draw_battery(
             .unwrap_or(Paint::new(0.95, 0.95, 0.95, 1.0));
         let glyph_colour = Paint::new(colour.r, colour.g, colour.b, 0.9 * overlay_alpha);
         let shadow_alpha = config.appearance.text_shadow.alpha * overlay_alpha;
+        let (glyph, size) = if let Some(counter) = state.counter.as_deref() {
+            (counter.to_string(), config.fonts.label_size)
+        } else {
+            match state.wattage {
+                Some(0.0) => (
+                    config.appearance.icons.battery_idle.clone(),
+                    config.fonts.icon_size,
+                ),
+                Some(watts) => (format!("{}W", watts.round()), config.fonts.label_size),
+                None => ("--W".to_string(), config.fonts.label_size),
+            }
+        };
         draw_glyph(
             cr,
             config,
             cx,
             cy,
-            "8W",
-            config.fonts.label_size,
+            &glyph,
+            size,
             glyph_colour,
             &config.fonts.family,
             shadow_alpha,
@@ -566,6 +699,31 @@ fn draw_volume(
 ) {
     let cr = canvas.context();
     let size = ICON;
+    if !state.volume_available {
+        let dd = config.appearance.disabled_disc;
+        let dg = config.appearance.disabled_glyph;
+        let alpha = (dd.alpha - config.appearance.backdrop.alpha).clamp(0.0, 1.0);
+        draw_disc(
+            cr,
+            cx,
+            cy,
+            size / 2.0,
+            Paint::new(dd.rgb[0], dd.rgb[1], dd.rgb[2], alpha),
+        );
+        draw_glyph(
+            cr,
+            config,
+            cx,
+            cy,
+            &config.appearance.icons.volume_silent,
+            config.fonts.icon_size,
+            Paint::new(dg.rgb[0], dg.rgb[1], dg.rgb[2], dg.alpha),
+            &config.fonts.family,
+            0.31,
+            false,
+        );
+        return;
+    }
     let thickness = config.appearance.ring_thickness;
     let radius = (size - thickness) / 2.0;
     if !skip_disc {
@@ -716,6 +874,7 @@ fn draw_workspaces(
 fn draw_media(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
     ring_fill: f64,
@@ -728,9 +887,23 @@ fn draw_media(
         draw_disc(cr, cx, cy, size / 2.0, config.disc_paint());
     }
     if rf > 0.001 {
-        let progress = 0.25;
+        let progress = state.progress;
         if progress > 0.001 {
-            let mc = paint_of(config.appearance.ring_colours.media);
+            let mc = config
+                .appearance
+                .ring_colours
+                .media_by_player
+                .get(&state.player)
+                .or_else(|| {
+                    config
+                        .appearance
+                        .ring_colours
+                        .media_by_player
+                        .get("fixture")
+                })
+                .copied()
+                .map(paint_of)
+                .unwrap_or_else(|| paint_of(config.appearance.ring_colours.media));
             let radius = (size - config.appearance.ring_thickness) / 2.0;
             draw_rings(
                 cr,
@@ -744,7 +917,12 @@ fn draw_media(
             );
         }
     }
-    let glyph = &config.appearance.icons.media_playing;
+    let playing = state.playback == "Playing";
+    let glyph = if playing {
+        &config.appearance.icons.media_paused
+    } else {
+        &config.appearance.icons.media_playing
+    };
     draw_glyph(
         cr,
         config,
@@ -760,9 +938,30 @@ fn draw_media(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn wifi_glyph<'a>(config: &'a DockConfig, state: &AppletState) -> &'a str {
+    let icons = &config.appearance.icons;
+    match state.wifi_icon.as_str() {
+        "wifiDisabled" => &icons.wifi_disabled,
+        "wifiScanningWeak" => &icons.wifi_scanning_weak,
+        "wifiScanningFair" => &icons.wifi_scanning_fair,
+        "wifiScanningGood" => &icons.wifi_scanning_good,
+        "wifiScanningStrong" => &icons.wifi_scanning_strong,
+        "wifiConnectedWeak" => &icons.wifi_connected_weak,
+        "wifiConnectedFair" => &icons.wifi_connected_fair,
+        "wifiConnectedGood" => &icons.wifi_connected_good,
+        "wifiConnectedStrong" => &icons.wifi_connected_strong,
+        "wifiNoInternetWeak" => &icons.wifi_no_internet_weak,
+        "wifiNoInternetFair" => &icons.wifi_no_internet_fair,
+        "wifiNoInternetGood" => &icons.wifi_no_internet_good,
+        "wifiNoInternetStrong" => &icons.wifi_no_internet_strong,
+        _ => &icons.wifi_connected_strong,
+    }
+}
+
 fn draw_wifi(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
     ring_fill: f64,
@@ -777,6 +976,11 @@ fn draw_wifi(
         draw_disc(cr, cx, cy, size / 2.0, config.disc_paint());
     }
     if rf > 0.001 {
+        let (down_value, up_value) = match state.wifi_rate.as_str() {
+            "down" => (60.0, 10.0),
+            "up" => (10.0, 60.0),
+            _ => (20.0, 10.0),
+        };
         let down = config
             .appearance
             .ring_colours
@@ -795,13 +999,13 @@ fn draw_wifi(
             .unwrap_or(Paint::new(0.5, 0.5, 0.5, 1.0));
         let rings = [
             OverlapRing {
-                value: 20.0,
+                value: down_value,
                 colour: down,
                 radius_offset: 0.0,
                 thickness: None,
             },
             OverlapRing {
-                value: 10.0,
+                value: up_value,
                 colour: up,
                 radius_offset: 0.0,
                 thickness: None,
@@ -818,7 +1022,7 @@ fn draw_wifi(
         );
     }
     let gc = config.appearance.glyph_colour;
-    let glyph = &config.appearance.icons.wifi_connected_strong;
+    let glyph = wifi_glyph(config, state);
     draw_glyph(
         cr,
         config,
@@ -836,6 +1040,7 @@ fn draw_wifi(
 fn draw_bluetooth(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
     ring_fill: f64,
@@ -847,7 +1052,12 @@ fn draw_bluetooth(
         draw_disc(cr, cx, cy, ICON / 2.0, config.disc_paint());
     }
     let gc = config.appearance.glyph_colour;
-    let glyph = &config.appearance.icons.bluetooth_idle;
+    let icons = &config.appearance.icons;
+    let glyph = match state.bluetooth_icon.as_str() {
+        "bluetoothDisabled" => &icons.bluetooth_disabled,
+        "bluetoothConnected" => &icons.bluetooth_connected,
+        _ => &icons.bluetooth_idle,
+    };
     draw_glyph(
         cr,
         config,
@@ -865,6 +1075,7 @@ fn draw_bluetooth(
 fn draw_screengrab(
     canvas: &Canvas,
     config: &DockConfig,
+    state: &AppletState,
     cx: f64,
     cy: f64,
     ring_fill: f64,
@@ -876,19 +1087,48 @@ fn draw_screengrab(
         draw_disc(cr, cx, cy, ICON / 2.0, config.disc_paint());
     }
     let gc = config.appearance.glyph_colour;
-    let glyph = &config.appearance.icons.screengrab_idle;
-    draw_glyph(
-        cr,
-        config,
-        cx,
-        cy,
-        glyph,
-        config.fonts.icon_size,
-        Paint::new(gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf),
-        &config.fonts.family,
-        config.appearance.text_shadow.alpha * rf,
-        false,
-    );
+    if state.recording {
+        let rc = config.appearance.recording_colour;
+        let attention = 0.5 + 0.5 * (std::f64::consts::TAU * state.blink / 1200.0).sin();
+        let pulse = gc.alpha * rf * (0.3 + 0.7 * attention);
+        draw_glyph(
+            cr,
+            config,
+            cx,
+            cy,
+            &config.appearance.icons.screengrab_recording,
+            config.fonts.icon_size,
+            Paint::new(rc.rgb[0], rc.rgb[1], rc.rgb[2], pulse),
+            &config.fonts.family,
+            config.appearance.text_shadow.alpha * rf,
+            false,
+        );
+        let text = "1:05";
+        let pt = config.appearance.pct_text_colour;
+        cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
+        cr.set_font_size(config.fonts.label_size);
+        let ext = cr.text_extents(text).unwrap();
+        cr.set_source_rgba(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * rf);
+        cr.move_to(
+            cx - ext.width() / 2.0 - ext.x_bearing(),
+            cy + ICON / 2.0 - 5.0 - ext.height() / 2.0 - ext.y_bearing(),
+        );
+        let _ = cr.show_text(text);
+    } else {
+        let glyph = &config.appearance.icons.screengrab_idle;
+        draw_glyph(
+            cr,
+            config,
+            cx,
+            cy,
+            glyph,
+            config.fonts.icon_size,
+            Paint::new(gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf),
+            &config.fonts.family,
+            config.appearance.text_shadow.alpha * rf,
+            false,
+        );
+    }
 }
 
 fn draw_keyboard(
@@ -994,18 +1234,19 @@ fn draw_applet(
     text_value: Option<f64>,
 ) {
     match state.name.as_str() {
-        "performance" => draw_performance(canvas, config, cx, cy, ICON, ICON, ring_fill, skip_disc),
+        "performance" => draw_performance(
+            canvas, config, state, cx, cy, ICON, ICON, ring_fill, skip_disc,
+        ),
         "battery" => {
-            let cap = 80.0;
-            let tv = text_value.unwrap_or(cap);
-            draw_battery(canvas, config, cx, cy, cap, ring_fill, skip_disc, tv)
+            let tv = text_value.unwrap_or(state.cap);
+            draw_battery(canvas, config, state, cx, cy, ring_fill, skip_disc, tv)
         }
-        "media" => draw_media(canvas, config, cx, cy, ring_fill, skip_disc),
+        "media" => draw_media(canvas, config, state, cx, cy, ring_fill, skip_disc),
         "volume" => draw_volume(canvas, config, state, cx, cy, ring_fill, skip_disc),
         "brightness" => draw_brightness(canvas, config, state, cx, cy, ring_fill, skip_disc),
-        "screengrab" => draw_screengrab(canvas, config, cx, cy, ring_fill, skip_disc),
-        "wifi" => draw_wifi(canvas, config, cx, cy, ring_fill, skip_disc),
-        "bluetooth" => draw_bluetooth(canvas, config, cx, cy, ring_fill, skip_disc),
+        "screengrab" => draw_screengrab(canvas, config, state, cx, cy, ring_fill, skip_disc),
+        "wifi" => draw_wifi(canvas, config, state, cx, cy, ring_fill, skip_disc),
+        "bluetooth" => draw_bluetooth(canvas, config, state, cx, cy, ring_fill, skip_disc),
         "workspaces" => draw_workspaces(canvas, config, state, cx, cy, text_value, skip_disc),
         "keyboard" => draw_keyboard(canvas, config, cx, cy, ring_fill, skip_disc),
         "lockSession" => draw_lock_session(canvas, config, state, cx, cy, ring_fill, skip_disc),
@@ -2008,11 +2249,151 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
             if suffix == "-panel-open" {
                 return (name.to_string(), true, AppletState::new(name));
             }
+            if name == "performance" {
+                let mut state = AppletState::new(name);
+                match suffix {
+                    "-cpu-0" => state.cpu = 20.0,
+                    "-cpu-1" => state.cpu = 60.0,
+                    "-cpu-2" => state.cpu = 92.0,
+                    "-ram-3" => state.ram = 61.0,
+                    "-temperature-4" => {
+                        state.temp = Some(55.0);
+                        state.gpu_colour = "green".to_string();
+                    }
+                    "-temperature-5" => {
+                        state.temp = None;
+                        state.gpu_colour = "none".to_string();
+                    }
+                    "-profile-6" | "-profile-7" | "-profile-8" | "-profile-9" => {}
+                    _ => return (name.to_string(), false, AppletState::new(name)),
+                }
+                if suffix.starts_with("-cpu-")
+                    || suffix.starts_with("-ram-")
+                    || suffix.starts_with("-temperature-")
+                    || suffix.starts_with("-profile-")
+                {
+                    return (name.to_string(), false, state);
+                }
+            }
+            if name == "battery"
+                && let Some(index) = suffix.strip_prefix("-variant-")
+            {
+                let mut state = AppletState::new(name);
+                match index {
+                    "0" => {
+                        state.percentage = 42.0;
+                        state.status = "Charging".to_string();
+                        state.wattage = Some(45.0);
+                    }
+                    "1" => {}
+                    "2" => {
+                        state.percentage = 25.0;
+                        state.wattage = Some(7.0);
+                    }
+                    "3" => {
+                        state.percentage = 10.0;
+                        state.wattage = Some(6.0);
+                    }
+                    "4" => {
+                        state.percentage = 80.0;
+                        state.status = "Full".to_string();
+                        state.wattage = Some(0.0);
+                    }
+                    "5" => {
+                        state.percentage = 90.0;
+                        state.status = "Charging".to_string();
+                        state.wattage = Some(30.0);
+                        state.cap = 80.0;
+                    }
+                    "7" => {
+                        state.percentage = 50.0;
+                        state.wattage = None;
+                    }
+                    _ => return (name.to_string(), false, AppletState::new(name)),
+                }
+                return (name.to_string(), false, state);
+            }
+            if name == "media"
+                && let Some(index) = suffix.strip_prefix("-variant-")
+            {
+                let mut state = AppletState::new(name);
+                let mut panel_open = false;
+                match index {
+                    "0" => {
+                        state.playback = "Stopped".to_string();
+                        state.progress = 0.0;
+                    }
+                    "1" => {
+                        state.playback = "Playing".to_string();
+                        state.player = "chromium".to_string();
+                        state.progress = 0.25;
+                    }
+                    "2" => {
+                        state.playback = "Playing".to_string();
+                        state.player = "mpv".to_string();
+                        state.progress = 0.72;
+                    }
+                    "3" => {
+                        state.playback = "Paused".to_string();
+                        state.player = "chromium".to_string();
+                        state.progress = 0.5;
+                    }
+                    "5" => {
+                        state.playback = "Playing".to_string();
+                        state.progress = 1.0;
+                    }
+                    "8" => panel_open = true,
+                    _ => return (name.to_string(), false, AppletState::new(name)),
+                }
+                return (name.to_string(), panel_open, state);
+            }
+            if name == "wifi" && suffix.starts_with("-wifi") {
+                let mut state = AppletState::new(name);
+                let trimmed = suffix.trim_start_matches('-');
+                let icon = trimmed
+                    .rsplit_once('-')
+                    .map(|(icon, _)| icon)
+                    .unwrap_or(trimmed);
+                state.wifi_icon = icon.to_string();
+                state.wifi_rate = match trimmed {
+                    "wifiConnectedWeak-5" => "down".to_string(),
+                    "wifiConnectedFair-6" => "up".to_string(),
+                    _ => String::new(),
+                };
+                return (name.to_string(), false, state);
+            }
+            if name == "bluetooth" && suffix.starts_with("-bluetooth") {
+                let mut state = AppletState::new(name);
+                let trimmed = suffix.trim_start_matches('-');
+                let icon = trimmed
+                    .rsplit_once('-')
+                    .map(|(icon, _)| icon)
+                    .unwrap_or(trimmed);
+                state.bluetooth_icon = icon.to_string();
+                return (name.to_string(), false, state);
+            }
+            if name == "screengrab" {
+                if suffix == "-idle-0" {
+                    return (name.to_string(), false, AppletState::new(name));
+                }
+                if let Some(index) = suffix.strip_prefix("-recording-") {
+                    let mut state = AppletState::new(name);
+                    state.recording = true;
+                    state.blink = match index {
+                        "5" => 0.0,
+                        "6" => 600.0,
+                        "7" => 1200.0,
+                        _ => 0.0,
+                    };
+                    return (name.to_string(), false, state);
+                }
+            }
             if name == "volume"
                 && let Some(index) = suffix.strip_prefix("-variant-")
             {
                 let mut state = AppletState::new(name);
                 match index {
+                    "9" => state.volume_available = false,
                     "0" => state.volume = 0.0,
                     "1" => state.volume = 25.0,
                     "2" => state.volume = 72.0,

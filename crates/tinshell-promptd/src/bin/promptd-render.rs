@@ -103,7 +103,33 @@ fn scenarios() -> Vec<(String, DialogState)> {
     let mut approve_default = approve(false);
     approve_default.entry.set_text("fixture-password");
     states.push(("promptd-approve-default".into(), approve_default));
+    let mut approve_typed = approve(false);
+    approve_typed.entry.set_text("fixture value");
+    approve_typed.selection = Some((0, "fixture value".len()));
+    states.push(("promptd-approve-typed".into(), approve_typed));
     states.push(("promptd-approve-cached".into(), approve(true)));
+
+    let mut long_scroll = new_state();
+    long_scroll
+        .open_approve(
+            ApprovePayload {
+                title: Some("Approve as root?".into()),
+                commands: (1..=12)
+                    .map(|index| ApproveCommand {
+                        command: format!("fixture command {index:02}"),
+                        justification: (index % 2 == 1)
+                            .then(|| "Fixture justification line".into()),
+                    })
+                    .collect(),
+                justification: Some("Allow this request to run as root?".into()),
+                error: None,
+                cache_valid: Some(false),
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("approve dialog opens");
+    long_scroll.choice_scroll = 120.0;
+    states.push(("promptd-long-body-scroll".into(), long_scroll));
 
     let mut confirm = new_state();
     confirm
@@ -136,6 +162,19 @@ fn scenarios() -> Vec<(String, DialogState)> {
         .expect("choice dialog opens");
     states.push(("promptd-choice-default".into(), choice));
 
+    let mut choice_empty = new_state();
+    choice_empty
+        .open_choice(
+            ChoicePayload {
+                title: "Choose an option".into(),
+                body: Some("No fixture items.".into()),
+                options: Vec::new(),
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("choice dialog opens");
+    states.push(("promptd-choice-empty".into(), choice_empty));
+
     let mut form = new_state();
     form.open_form(
         FormPayload {
@@ -166,6 +205,37 @@ fn scenarios() -> Vec<(String, DialogState)> {
     form.form_fields[1].input.set_text("fixture secret");
     form.form_fields[2].input.set_text("/tmp/fixture/note.txt");
     states.push(("promptd-form-default".into(), form));
+
+    let mut form_typed = new_state();
+    form_typed
+        .open_form(
+            FormPayload {
+                title: "Edit values".into(),
+                body: Some("Fill in the fixture fields.".into()),
+                fields: vec![
+                    FormField {
+                        key: "name".into(),
+                        label: "Name".into(),
+                        masked: false,
+                    },
+                    FormField {
+                        key: "secret".into(),
+                        label: "Secret".into(),
+                        masked: true,
+                    },
+                    FormField {
+                        key: "path".into(),
+                        label: "Path".into(),
+                        masked: false,
+                    },
+                ],
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("form dialog opens");
+    form_typed.form_fields[0].input.set_text("fixture value");
+    form_typed.form_fields[0].selection = Some((0, "fixture value".len()));
+    states.push(("promptd-form-typed".into(), form_typed));
 
     let auth_title = "Authentication required";
     let auth_body = "A program wants to change system settings. Authenticate to continue.";
