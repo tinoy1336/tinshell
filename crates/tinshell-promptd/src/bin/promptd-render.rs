@@ -6,8 +6,8 @@ use tinshell_promptd::dialog::{
     ApproveCommand, ApprovePayload, ChoicePayload, ConfirmPayload, FormField, FormPayload,
     InputMode, PromptRequest,
 };
-use tinshell_promptd::render::render_dialog_png;
-use tinshell_promptd::state::{DialogState, NoteLine};
+use tinshell_promptd::render::{ID_CONFIRM, render_dialog_png};
+use tinshell_promptd::state::{DialogState, FocusTarget, NoteLine};
 
 const FIXED_NOW_MS: u64 = 1_767_268_800_000;
 
@@ -28,6 +28,73 @@ fn ask(mode: InputMode, title: &str, body: &str) -> DialogState {
             FIXED_NOW_MS,
         )
         .expect("ask dialog opens");
+    state
+}
+
+fn form_payload() -> FormPayload {
+    FormPayload {
+        title: "Edit values".into(),
+        body: Some("Fill in the fixture fields.".into()),
+        fields: vec![
+            FormField {
+                key: "name".into(),
+                label: "Name".into(),
+                masked: false,
+            },
+            FormField {
+                key: "secret".into(),
+                label: "Secret".into(),
+                masked: true,
+            },
+            FormField {
+                key: "path".into(),
+                label: "Path".into(),
+                masked: false,
+            },
+        ],
+    }
+}
+
+fn empty_form() -> DialogState {
+    let mut state = new_state();
+    state
+        .open_form(form_payload(), FIXED_NOW_MS)
+        .expect("form dialog opens");
+    state
+}
+
+fn confirm_state() -> DialogState {
+    let mut state = new_state();
+    state
+        .open_confirm(
+            ConfirmPayload {
+                title: "Confirm action".into(),
+                body: Some("Run the fixture action?".into()),
+                ok_label: Some("Run".into()),
+                cancel_label: Some("Cancel".into()),
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("confirm dialog opens");
+    state
+}
+
+fn choice_state() -> DialogState {
+    let mut state = new_state();
+    state
+        .open_choice(
+            ChoicePayload {
+                title: "Choose an option".into(),
+                body: Some("Pick one fixture item.".into()),
+                options: vec![
+                    "First option".into(),
+                    "Second option".into(),
+                    "Third option".into(),
+                ],
+            },
+            FIXED_NOW_MS,
+        )
+        .expect("choice dialog opens");
     state
 }
 
@@ -79,6 +146,20 @@ fn scenarios() -> Vec<(String, DialogState)> {
             "Enter the password.",
         ),
     ));
+    let mut askpass_focus = ask(
+        InputMode::Masked,
+        "Password required",
+        "Enter the password.",
+    );
+    askpass_focus.focus = FocusTarget::Entry;
+    states.push(("promptd-askpass-focus-input".into(), askpass_focus));
+    let mut askpass_hover = ask(
+        InputMode::Masked,
+        "Password required",
+        "Enter the password.",
+    );
+    askpass_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-askpass-button-hover".into(), askpass_hover));
     let mut typed = ask(
         InputMode::Masked,
         "Password required",
@@ -91,6 +172,12 @@ fn scenarios() -> Vec<(String, DialogState)> {
         "promptd-input-default".into(),
         ask(InputMode::Text, "Input", "Enter a value."),
     ));
+    let mut input_focus = ask(InputMode::Text, "Input", "Enter a value.");
+    input_focus.focus = FocusTarget::Entry;
+    states.push(("promptd-input-focus-input".into(), input_focus));
+    let mut input_hover = ask(InputMode::Text, "Input", "Enter a value.");
+    input_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-input-button-hover".into(), input_hover));
     let mut typed = ask(InputMode::Text, "Input", "Enter a value.");
     typed.entry.set_text("fixture value");
     states.push(("promptd-input-typed".into(), typed));
@@ -103,6 +190,12 @@ fn scenarios() -> Vec<(String, DialogState)> {
     let mut approve_default = approve(false);
     approve_default.entry.set_text("fixture-password");
     states.push(("promptd-approve-default".into(), approve_default));
+    let mut approve_focus = approve(false);
+    approve_focus.focus = FocusTarget::Entry;
+    states.push(("promptd-approve-focus-input".into(), approve_focus));
+    let mut approve_hover = approve(false);
+    approve_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-approve-button-hover".into(), approve_hover));
     let mut approve_typed = approve(false);
     approve_typed.entry.set_text("fixture value");
     approve_typed.selection = Some((0, "fixture value".len()));
@@ -131,36 +224,15 @@ fn scenarios() -> Vec<(String, DialogState)> {
     long_scroll.choice_scroll = 120.0;
     states.push(("promptd-long-body-scroll".into(), long_scroll));
 
-    let mut confirm = new_state();
-    confirm
-        .open_confirm(
-            ConfirmPayload {
-                title: "Confirm action".into(),
-                body: Some("Run the fixture action?".into()),
-                ok_label: Some("Run".into()),
-                cancel_label: Some("Cancel".into()),
-            },
-            FIXED_NOW_MS,
-        )
-        .expect("confirm dialog opens");
-    states.push(("promptd-confirm-default".into(), confirm));
+    states.push(("promptd-confirm-default".into(), confirm_state()));
+    let mut confirm_hover = confirm_state();
+    confirm_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-confirm-button-hover".into(), confirm_hover));
 
-    let mut choice = new_state();
-    choice
-        .open_choice(
-            ChoicePayload {
-                title: "Choose an option".into(),
-                body: Some("Pick one fixture item.".into()),
-                options: vec![
-                    "First option".into(),
-                    "Second option".into(),
-                    "Third option".into(),
-                ],
-            },
-            FIXED_NOW_MS,
-        )
-        .expect("choice dialog opens");
-    states.push(("promptd-choice-default".into(), choice));
+    states.push(("promptd-choice-default".into(), choice_state()));
+    let mut choice_hover = choice_state();
+    choice_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-choice-button-hover".into(), choice_hover));
 
     let mut choice_empty = new_state();
     choice_empty
@@ -175,64 +247,20 @@ fn scenarios() -> Vec<(String, DialogState)> {
         .expect("choice dialog opens");
     states.push(("promptd-choice-empty".into(), choice_empty));
 
-    let mut form = new_state();
-    form.open_form(
-        FormPayload {
-            title: "Edit values".into(),
-            body: Some("Fill in the fixture fields.".into()),
-            fields: vec![
-                FormField {
-                    key: "name".into(),
-                    label: "Name".into(),
-                    masked: false,
-                },
-                FormField {
-                    key: "secret".into(),
-                    label: "Secret".into(),
-                    masked: true,
-                },
-                FormField {
-                    key: "path".into(),
-                    label: "Path".into(),
-                    masked: false,
-                },
-            ],
-        },
-        FIXED_NOW_MS,
-    )
-    .expect("form dialog opens");
+    let mut form_focus = empty_form();
+    form_focus.focus = FocusTarget::FormField(0);
+    states.push(("promptd-form-focus-input".into(), form_focus));
+    let mut form_hover = empty_form();
+    form_hover.hovered_action = Some(ID_CONFIRM);
+    states.push(("promptd-form-button-hover".into(), form_hover));
+
+    let mut form = empty_form();
     form.form_fields[0].input.set_text("fixture note");
     form.form_fields[1].input.set_text("fixture secret");
     form.form_fields[2].input.set_text("/tmp/fixture/note.txt");
     states.push(("promptd-form-default".into(), form));
 
-    let mut form_typed = new_state();
-    form_typed
-        .open_form(
-            FormPayload {
-                title: "Edit values".into(),
-                body: Some("Fill in the fixture fields.".into()),
-                fields: vec![
-                    FormField {
-                        key: "name".into(),
-                        label: "Name".into(),
-                        masked: false,
-                    },
-                    FormField {
-                        key: "secret".into(),
-                        label: "Secret".into(),
-                        masked: true,
-                    },
-                    FormField {
-                        key: "path".into(),
-                        label: "Path".into(),
-                        masked: false,
-                    },
-                ],
-            },
-            FIXED_NOW_MS,
-        )
-        .expect("form dialog opens");
+    let mut form_typed = empty_form();
     form_typed.form_fields[0].input.set_text("fixture value");
     form_typed.form_fields[0].selection = Some((0, "fixture value".len()));
     states.push(("promptd-form-typed".into(), form_typed));

@@ -785,7 +785,20 @@ fn draw_entry_text(
         let line_h = metrics.logical_height.ceil();
         let y = rect.y + (((rect.height - line_h).max(0.0)) / 2.0).floor();
         if placeholder {
-            canvas.paint_group(0.55, |group| group.draw_layout(rect.x, y, &layout));
+            let matrix = cr.matrix();
+            let clip_y = (matrix.y0() + matrix.yy() * (y + metrics.ink_y)).round();
+            let clip_y = (clip_y - matrix.y0()) / matrix.yy() + 0.5 / matrix.yy();
+            canvas.paint_group(0.55, |group| {
+                group.draw_layout_clipped(
+                    rect.x,
+                    y,
+                    rect.x,
+                    clip_y,
+                    rect.width,
+                    rect.height * 2.0,
+                    &layout,
+                );
+            });
         } else {
             canvas.draw_layout(rect.x, y, &layout);
         }
@@ -836,36 +849,71 @@ fn draw_glyph(
     disabled: bool,
 ) {
     let family = UiStyle::builtin().font_family;
-    let cx = rect.x + rect.width / 2.0;
-    let cy = rect.y + rect.height / 2.0;
     let draw = |painter: &Canvas| {
         if hovered && !disabled {
-            painter.fill_circle(
-                cx,
-                cy,
-                rect.width / 2.0,
-                Paint::from_rgb8(255, 255, 255, 0.18),
+            let paint = Paint::from_rgb8(255, 255, 255, 1.0);
+            let _ = draw_hover_glyph(painter, rect, kind.codepoint(), &family, paint);
+        } else {
+            let _ = painter.draw_glyph_boxed(
+                rect,
+                kind.codepoint(),
+                &family,
+                GLYPH_FONT_SIZE,
+                colour,
+                TextStyleWeight::Normal,
             );
         }
-        let paint = if hovered && !disabled {
-            Paint::from_rgb8(255, 255, 255, 1.0)
-        } else {
-            colour
-        };
-        let _ = painter.draw_glyph_boxed(
-            rect,
-            kind.codepoint(),
-            &family,
-            GLYPH_FONT_SIZE,
-            paint,
-            TextStyleWeight::Normal,
-        );
     };
     if disabled {
         canvas.paint_group(0.35, draw);
     } else {
         draw(canvas);
     }
+}
+
+fn draw_hover_glyph(
+    canvas: &Canvas,
+    rect: Rect,
+    glyph: &str,
+    family: &str,
+    colour: Paint,
+) -> Result<(), cairo::Error> {
+    let (probe_surface, probe_cr) = Canvas::new_surface(1, 1)?;
+    let probe = Canvas::new(&probe_cr);
+    probe
+        .context()
+        .select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    probe.context().set_font_size(GLYPH_FONT_SIZE);
+    let extents = probe.context().text_extents(glyph)?;
+    drop(probe_surface);
+    let box_size = rect.width;
+    let half = box_size / 2.0;
+    let tx = half - extents.width() / 2.0 - extents.x_bearing();
+    let ty = half - extents.height() / 2.0 - extents.y_bearing();
+    let box_y = rect.y + rect.height / 2.0 - half;
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, box_size, box_size)),
+    )?;
+    {
+        let cr = cairo::Context::new(&recording)?;
+        let glow = cairo::RadialGradient::new(half, half, 0.5, half, half, half);
+        glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.18);
+        glow.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, 0.18 * 0.36);
+        glow.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+        cr.set_source(&glow)?;
+        cr.arc(half, half, half, 0.0, std::f64::consts::TAU);
+        cr.fill()?;
+        cr.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(GLYPH_FONT_SIZE);
+        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+        cr.move_to(tx, ty);
+        cr.show_text(glyph)?;
+    }
+    let cr = canvas.context();
+    cr.set_source_surface(&recording, rect.x, box_y)?;
+    cr.paint()?;
+    Ok(())
 }
 
 /// Draw the dialog into a canvas.

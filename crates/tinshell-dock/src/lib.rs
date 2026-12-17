@@ -8,6 +8,7 @@ pub mod fade;
 pub mod host;
 pub mod input;
 pub mod layout;
+pub mod menu;
 pub mod panels;
 pub mod parity;
 pub mod region;

@@ -1,6 +1,6 @@
 //! Scroll offset state, visible range and scrollbar thumb geometry.
 
-use tinshell_draw::{Canvas, CornerRadii, Rect};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect};
 
 use crate::style::UiStyle;
 
@@ -91,6 +91,53 @@ impl ScrollState {
             track.y
         };
         Some(Rect::new(track.x, y, track.width, height))
+    }
+}
+
+/// Paint a GTK overlay scrollbar thumb with its trough wash and overlap.
+pub fn draw_overlay_scrollbar(canvas: &Canvas, thumb: Rect, horizontal: bool) {
+    let radii = CornerRadii::uniform(1.0);
+    canvas.fill_rounded_rect_masked(thumb, radii, Paint::new(1.0, 1.0, 1.0, 0.22));
+    let (wash, overlap) = if horizontal {
+        (
+            Rect::new(
+                thumb.x + 5.0,
+                thumb.y - 3.0,
+                (thumb.width - 10.0).max(0.0),
+                8.0,
+            ),
+            Rect::new(
+                thumb.x + 5.0,
+                thumb.y,
+                (thumb.width - 10.0).max(0.0),
+                thumb.height,
+            ),
+        )
+    } else {
+        (
+            Rect::new(
+                thumb.x - 3.0,
+                thumb.y + 5.0,
+                8.0,
+                (thumb.height - 10.0).max(0.0),
+            ),
+            Rect::new(
+                thumb.x,
+                thumb.y + 5.0,
+                thumb.width,
+                (thumb.height - 10.0).max(0.0),
+            ),
+        )
+    };
+    canvas.fill_rect(wash, Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0));
+    if overlap.width > 0.0 && overlap.height > 0.0 {
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(74.0 / 255.0, 74.0 / 255.0, 75.0 / 255.0, 173.0 / 255.0);
+        cr.rectangle(overlap.x, overlap.y, overlap.width, overlap.height);
+        let _ = cr.fill();
+        let _ = cr.restore();
     }
 }
 

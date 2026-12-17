@@ -30,7 +30,7 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 135] = [
+pub const SCENARIOS: [&str; 136] = [
     "applet-battery-panel-open",
     "applet-battery-resting",
     "applet-battery-variant-0",
@@ -122,6 +122,7 @@ pub const SCENARIOS: [&str; 135] = [
     "applet-workspaces-panel-open",
     "applet-workspaces-resting",
     "applet-workspaces-variant-11",
+    "dock-clock-analogue-stacked",
     "dock-clock-clean-stacked",
     "dock-clock-digital-one-line",
     "dock-clock-digital-stacked",
@@ -173,6 +174,11 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     let config = DockConfig::default();
     if id == "dock-pill-default" {
         return Some(render_dock_pill_default(&config));
+    }
+    if id == "dock-clock-analogue-stacked" {
+        let mut config = config.clone();
+        config.appearance.clock.mode = crate::config::ClockMode::Analogue;
+        return Some(render_position(&config, "bottom-middle", false));
     }
     if id == "dock-clock-clean-stacked" {
         let mut config = config.clone();

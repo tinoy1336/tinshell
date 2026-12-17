@@ -171,6 +171,23 @@ pub struct IconsConfig {
     pub keyboard_show: String,
     pub keyboard_hide: String,
     pub keyboard_cycle: String,
+    pub menu_wifi_weak: String,
+    pub menu_wifi_fair: String,
+    pub menu_wifi_good: String,
+    pub menu_wifi_strong: String,
+    pub menu_lock: String,
+    pub menu_check: String,
+    pub menu_forget: String,
+    pub menu_bluetooth: String,
+    pub menu_audio: String,
+    pub menu_keyboard: String,
+    pub menu_mouse: String,
+    pub menu_phone: String,
+    pub menu_watch: String,
+    pub menu_headphones: String,
+    pub menu_spinner: String,
+    pub menu_eye: String,
+    pub menu_eye_off: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -962,6 +962,7 @@ impl LauncherWindow {
             weight: TextStyleWeight::Normal,
             ellipsize: false,
             wrap_width: None,
+            letter_spacing: 0.0,
         };
         let grid_active = self.emoji_grid_active();
         for (entry_index, rect) in &slot.emoji_cells {

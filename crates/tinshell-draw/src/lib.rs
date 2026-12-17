@@ -214,6 +214,7 @@ pub struct TextStyle {
     pub weight: TextStyleWeight,
     pub ellipsize: bool,
     pub wrap_width: Option<f64>,
+    pub letter_spacing: f64,
 }
 
 impl TextStyle {
@@ -226,6 +227,7 @@ impl TextStyle {
             weight: TextStyleWeight::Normal,
             ellipsize: false,
             wrap_width: None,
+            letter_spacing: 0.0,
         }
     }
 
@@ -246,6 +248,12 @@ impl TextStyle {
 
     pub fn with_wrap_width(mut self, width: f64) -> Self {
         self.wrap_width = Some(width);
+        self
+    }
+
+    /// Extra advance between glyphs in pixels.
+    pub fn with_letter_spacing(mut self, spacing: f64) -> Self {
+        self.letter_spacing = spacing;
         self
     }
 }
@@ -1736,6 +1744,11 @@ fn build_layout(context: &pango::Context, text: &str, style: &TextStyle) -> Layo
     let alpha = (style.colour.a.clamp(0.0, 1.0) * 65535.0).round() as u16;
     attrs.insert(AttrColor::new_foreground(red, green, blue));
     attrs.insert(pango::AttrInt::new_foreground_alpha(alpha));
+    if style.letter_spacing != 0.0 {
+        attrs.insert(pango::AttrInt::new_letter_spacing(
+            (style.letter_spacing * f64::from(pango::SCALE)).round() as i32,
+        ));
+    }
     layout.set_attributes(Some(&attrs));
     if style.ellipsize {
         layout.set_ellipsize(EllipsizeMode::End);

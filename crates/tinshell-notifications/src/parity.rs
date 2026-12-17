@@ -32,6 +32,7 @@ pub enum NotificationScenario {
     CentrePersistedRestored,
     CentreRowHover,
     CentreRowSelected,
+    CentreScrolled,
 }
 
 impl NotificationScenario {
@@ -54,6 +55,7 @@ impl NotificationScenario {
             "notifications-centre-persisted-restored" => Some(Self::CentrePersistedRestored),
             "notifications-centre-row-hover" => Some(Self::CentreRowHover),
             "notifications-centre-row-selected" => Some(Self::CentreRowSelected),
+            "notifications-centre-scrolled" => Some(Self::CentreScrolled),
             _ => None,
         }
     }
@@ -77,6 +79,7 @@ impl NotificationScenario {
             Self::CentrePersistedRestored => "notifications-centre-persisted-restored",
             Self::CentreRowHover => "notifications-centre-row-hover",
             Self::CentreRowSelected => "notifications-centre-row-selected",
+            Self::CentreScrolled => "notifications-centre-scrolled",
         }
     }
 }
@@ -943,6 +946,7 @@ pub fn render_scenario(
         | NotificationScenario::CentreDndOn
         | NotificationScenario::CentreRowHover
         | NotificationScenario::CentreRowSelected => (484.0, 430.0),
+        NotificationScenario::CentreScrolled => (484.0, 584.0),
     };
     let target = RenderTarget::new(width, height, 2.0);
     HeadlessSurface::render_png(target, |canvas| {
@@ -959,7 +963,8 @@ pub fn render_scenario(
             | NotificationScenario::CentreImageCard
             | NotificationScenario::CentrePersistedRestored
             | NotificationScenario::CentreRowHover
-            | NotificationScenario::CentreRowSelected => {
+            | NotificationScenario::CentreRowSelected
+            | NotificationScenario::CentreScrolled => {
                 let scene_w = 500.0;
                 let scene_h = height + 16.0;
                 cr.scale(
@@ -1088,6 +1093,82 @@ pub fn render_scenario(
                                 BodyClip::Grouped,
                             );
                         }
+                        NotificationScenario::CentreScrolled => {
+                            let _ = cr.save();
+                            cr.rectangle(8.0, 60.0, scene_w - 16.0, scene_h - 68.0);
+                            cr.clip();
+                            cr.translate(0.0, -160.0);
+                            centre_group_header(canvas, style, "12");
+                            let heights = [128.0, 77.0, 89.0];
+                            let mut y = 108.0;
+                            for index in 0..12 {
+                                let kind = index % 3;
+                                let height = heights[kind];
+                                match kind {
+                                    0 => centre_card(
+                                        canvas,
+                                        style,
+                                        y,
+                                        height,
+                                        false,
+                                        "utilities-terminal",
+                                        "Build finished",
+                                        "The fixture build completed with zero errors.",
+                                        true,
+                                        None,
+                                        BodyClip::Auto,
+                                    ),
+                                    1 => centre_card(
+                                        canvas,
+                                        style,
+                                        y,
+                                        height,
+                                        false,
+                                        "dialog-information",
+                                        "Background update",
+                                        "A low priority fixture notice.",
+                                        false,
+                                        None,
+                                        BodyClip::Auto,
+                                    ),
+                                    _ => centre_card(
+                                        canvas,
+                                        style,
+                                        y,
+                                        height,
+                                        true,
+                                        "dialog-warning",
+                                        "Battery low",
+                                        "A critical fixture notice that stays until dismissed.",
+                                        false,
+                                        None,
+                                        BodyClip::Auto,
+                                    ),
+                                }
+                                y += height + 8.0;
+                            }
+                            let _ = cr.restore();
+                            let _ = cr.restore();
+                            let page = scene_h - 68.0;
+                            let content = 1334.0;
+                            let thumb_h = page * page / content;
+                            let thumb_y = 60.0 + (160.0 / (content - page)) * (page - thumb_h);
+                            let thumb = Rect::new(490.0, thumb_y, 2.0, thumb_h);
+                            canvas.fill_rounded_rect_masked(
+                                thumb,
+                                CornerRadii::uniform(1.0),
+                                Paint::new(1.0, 1.0, 1.0, 0.22),
+                            );
+                            canvas.fill_rect(
+                                Rect::new(
+                                    thumb.x - 3.0,
+                                    thumb.y + 5.0,
+                                    8.0,
+                                    (thumb.height - 10.0).max(0.0),
+                                ),
+                                Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0),
+                            );
+                        }
                         NotificationScenario::CentrePersistedRestored => {
                             centre_group_header(canvas, style, "2");
                             centre_card(
@@ -1214,6 +1295,7 @@ mod tests {
             (NotificationScenario::CentrePersistedRestored, 968, 564),
             (NotificationScenario::CentreRowHover, 968, 860),
             (NotificationScenario::CentreRowSelected, 968, 860),
+            (NotificationScenario::CentreScrolled, 968, 1168),
         ];
         for (scenario, width, height) in scenarios {
             let first = render_scenario(scenario, &style, None).unwrap();
@@ -1245,10 +1327,11 @@ mod tests {
             "notifications-centre-persisted-restored",
             "notifications-centre-row-hover",
             "notifications-centre-row-selected",
+            "notifications-centre-scrolled",
         ] {
             let scenario = NotificationScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);
         }
-        assert!(NotificationScenario::parse("notifications-centre-scrolled").is_none());
+        assert!(NotificationScenario::parse("notifications-centre-unknown").is_none());
     }
 }

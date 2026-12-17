@@ -1,0 +1,1167 @@
+//! Deterministic renders of the captured dock menu scenarios.
+
+use cairo::{FontSlant, FontWeight};
+use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
+use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+
+use crate::config::{ConfigColour, DockConfig};
+
+const SHELL_WIDTH: f64 = 560.0;
+const SHELL_HEIGHT: f64 = 296.0;
+const ROW_L: f64 = 14.0;
+const ROW_R: f64 = 18.0;
+const ACTION_BOX: f64 = 24.0;
+const CAPTURE_WIDTH: f64 = 142.0;
+const CAPTURE_HEIGHT: f64 = 40.0;
+const OVERLAY_BUTTON: f64 = 32.0;
+const OVERLAY_GAP: f64 = 2.0;
+const OVERLAY_PAD: f64 = 4.0;
+const ROW_HEIGHT: f64 = 40.0;
+const MENU_PAD: f64 = 8.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Text,
+    Muted,
+    Accent,
+    Danger,
+}
+
+fn colour(config: &DockConfig, role: Role) -> ConfigColour {
+    let menu = &config.appearance.menu;
+    match role {
+        Role::Text => menu.text,
+        Role::Muted => menu.muted_text,
+        Role::Accent => menu.accent,
+        Role::Danger => menu.danger,
+    }
+}
+
+fn paint(colour: ConfigColour, alpha: f64) -> Paint {
+    Paint::new(colour.rgb[0], colour.rgb[1], colour.rgb[2], alpha)
+}
+
+fn rounded_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    if r <= 0.0 {
+        cr.rectangle(x, y, w, h);
+        return;
+    }
+    let rr = r.min(w / 2.0).min(h / 2.0);
+    cr.new_path();
+    cr.arc(
+        x + rr,
+        y + rr,
+        rr,
+        std::f64::consts::PI,
+        1.5 * std::f64::consts::PI,
+    );
+    cr.arc(
+        x + w - rr,
+        y + rr,
+        rr,
+        1.5 * std::f64::consts::PI,
+        2.0 * std::f64::consts::PI,
+    );
+    cr.arc(x + w - rr, y + h - rr, rr, 0.0, 0.5 * std::f64::consts::PI);
+    cr.arc(
+        x + rr,
+        y + h - rr,
+        rr,
+        0.5 * std::f64::consts::PI,
+        std::f64::consts::PI,
+    );
+    cr.close_path();
+}
+
+fn draw_recorded(
+    canvas: &Canvas,
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+    draw: impl FnOnce(&cairo::Context),
+) {
+    let Ok(recording) = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, width, height)),
+    ) else {
+        return;
+    };
+    let Ok(cr) = cairo::Context::new(&recording) else {
+        return;
+    };
+    draw(&cr);
+    let cr = canvas.context();
+    let _ = cr.save();
+    let _ = cr.set_source_surface(&recording, origin_x, origin_y);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
+fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    draw_recorded(canvas, rect.x, rect.y, rect.width, rect.height, |cr| {
+        rounded_path(cr, 0.0, 0.0, rect.width, rect.height, radius);
+        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+        let _ = cr.fill();
+    });
+}
+
+#[derive(Clone)]
+enum Status {
+    None,
+    Glyph(String),
+    Label(String),
+}
+
+#[derive(Clone)]
+enum RowKind {
+    Menu {
+        emoji: Option<String>,
+        text: String,
+        status: Status,
+        muted: bool,
+        active: bool,
+        action: Option<String>,
+        status_role: Role,
+    },
+    Info {
+        text: String,
+        role: Role,
+    },
+    Spinner,
+    Entry {
+        label: String,
+        label_is_emoji: bool,
+        value: String,
+        hovered: bool,
+        focused: bool,
+    },
+    PasswordEntry {
+        placeholder: String,
+        eye: String,
+    },
+}
+
+#[derive(Clone)]
+struct Row {
+    kind: RowKind,
+    hovered: bool,
+}
+
+fn label_layout(
+    canvas: &Canvas,
+    config: &DockConfig,
+    text: &str,
+    size: f64,
+    colour: Paint,
+) -> tinshell_ui::pango::Layout {
+    let mut style = TextStyle::new(size, colour);
+    style.family = config.fonts.family.clone();
+    canvas.pango_layout_logical(text, &style)
+}
+
+fn measure_text(canvas: &Canvas, config: &DockConfig, text: &str, size: f64) -> f64 {
+    let layout = label_layout(
+        canvas,
+        config,
+        text,
+        size,
+        Paint::from_rgb8(255, 255, 255, 1.0),
+    );
+    canvas.layout_metrics(&layout).logical_width.ceil()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label_centered(
+    canvas: &Canvas,
+    config: &DockConfig,
+    x: f64,
+    row: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    max_width: Option<f64>,
+) -> f64 {
+    let mut style = TextStyle::new(size, colour);
+    style.family = config.fonts.family.clone();
+    if let Some(width) = max_width {
+        style.wrap_width = Some(width);
+        style.ellipsize = true;
+    }
+    let layout = canvas.pango_layout_logical(text, &style);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = row.y + ((row.height - f64::from(pixel_h)) / 2.0).floor();
+    canvas.draw_layout(x, y, &layout);
+    canvas.layout_metrics(&layout).logical_width
+}
+
+fn draw_glyph_box(
+    canvas: &Canvas,
+    config: &DockConfig,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: ConfigColour,
+    alpha: f64,
+) {
+    let family = config.fonts.family.clone();
+    draw_recorded(canvas, rect.x, rect.y, rect.width, rect.height, |cr| {
+        cr.select_font_face(&family, FontSlant::Normal, FontWeight::Normal);
+        cr.set_font_size(size);
+        let Ok(ext) = cr.text_extents(text) else {
+            return;
+        };
+        let w = rect.width.min(rect.height);
+        let h = w;
+        cr.move_to(
+            w / 2.0 - ext.width() / 2.0 - ext.x_bearing(),
+            h / 2.0 - ext.height() / 2.0 - ext.y_bearing(),
+        );
+        cr.set_source_rgba(colour.rgb[0], colour.rgb[1], colour.rgb[2], alpha);
+        let _ = cr.show_text(text);
+    });
+}
+
+fn glyph_alpha(config: &DockConfig, role: Role, hovered: bool) -> f64 {
+    if hovered {
+        1.0
+    } else {
+        colour(config, role).alpha.min(1.0)
+    }
+}
+
+fn status_box_width() -> f64 {
+    15.0
+}
+
+fn row_trailing_widths(
+    canvas: &Canvas,
+    config: &DockConfig,
+    status: &Status,
+    action: bool,
+) -> (f64, f64) {
+    let font_size = config.appearance.menu.font_size;
+    match status {
+        Status::None => {
+            if action {
+                (ACTION_BOX, 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        Status::Glyph(_) => {
+            let margin_end = (12.0 - status_box_width() / 2.0).max(0.0).round();
+            if action {
+                (10.0 + ACTION_BOX + 8.0 + status_box_width(), margin_end)
+            } else {
+                (10.0 + status_box_width(), margin_end)
+            }
+        }
+        Status::Label(text) => {
+            let width = measure_text(canvas, config, text, font_size);
+            let margin_end = if text.chars().count() <= 2 || action {
+                0.0
+            } else {
+                4.0
+            };
+            if action {
+                (10.0 + ACTION_BOX + 8.0 + width, margin_end)
+            } else {
+                (10.0 + width, margin_end)
+            }
+        }
+    }
+}
+
+fn natural_row_width(canvas: &Canvas, config: &DockConfig, row: &Row) -> f64 {
+    let menu = &config.appearance.menu;
+    match &row.kind {
+        RowKind::Menu {
+            emoji,
+            text,
+            status,
+            action,
+            ..
+        } => {
+            let leading = if emoji.is_some() {
+                menu.emoji_size + 14.0
+            } else {
+                0.0
+            };
+            let text_w = measure_text(canvas, config, text, menu.font_size);
+            let (trailing, _) = row_trailing_widths(canvas, config, status, action.is_some());
+            ROW_L + leading + text_w + trailing + ROW_R
+        }
+        RowKind::Info { text, .. } => ROW_L + measure_text(canvas, config, text, menu.font_size),
+        RowKind::Spinner => ROW_L + 20.0,
+        RowKind::Entry { label, value, .. } => {
+            let leading = measure_text(canvas, config, label, menu.emoji_size) + 12.0;
+            let entry = measure_text(canvas, config, value, menu.font_size);
+            ROW_L + leading + entry + ROW_R
+        }
+        RowKind::PasswordEntry { .. } => ROW_L + 20.0 + 8.0 + 15.0 + ROW_R + 20.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    emoji: &Option<String>,
+    text: &str,
+    status: &Status,
+    muted: bool,
+    action: &Option<String>,
+    status_role: Role,
+    row_hovered: bool,
+) {
+    let menu = &config.appearance.menu;
+    let text_colour = colour(config, if muted { Role::Muted } else { Role::Text });
+    let glyph_size = menu.emoji_size;
+    let content_left = row_rect.x + ROW_L;
+    let content_right = row_rect.right() - ROW_R;
+    let mut cursor = content_left;
+    if let Some(emoji) = emoji {
+        let box_rect = Rect::new(
+            cursor,
+            row_rect.y + (row_rect.height - glyph_size) / 2.0,
+            glyph_size,
+            glyph_size,
+        );
+        draw_glyph_box(
+            canvas,
+            config,
+            box_rect,
+            emoji,
+            glyph_size,
+            text_colour,
+            glyph_alpha(
+                config,
+                if muted { Role::Muted } else { Role::Text },
+                row_hovered,
+            ),
+        );
+        cursor += glyph_size + 14.0;
+    }
+    // Trailing layout is computed from the right edge inward.
+    let mut right = content_right;
+    match status {
+        Status::None => {}
+        Status::Glyph(glyph) => {
+            let margin_end = (12.0 - status_box_width() / 2.0).max(0.0).round();
+            let box_rect = Rect::new(
+                right - margin_end - status_box_width(),
+                row_rect.y + (row_rect.height - glyph_size) / 2.0,
+                status_box_width(),
+                glyph_size,
+            );
+            draw_glyph_box(
+                canvas,
+                config,
+                box_rect,
+                glyph,
+                glyph_size,
+                text_colour,
+                glyph_alpha(
+                    config,
+                    if muted { Role::Muted } else { Role::Text },
+                    row_hovered,
+                ),
+            );
+            right = box_rect.x;
+        }
+        Status::Label(value) => {
+            let width = measure_text(canvas, config, value, menu.font_size);
+            let margin_end = if value.chars().count() <= 2 || action.is_some() {
+                0.0
+            } else {
+                4.0
+            };
+            let right_edge = right - margin_end;
+            let status_colour = colour(config, status_role);
+            draw_label_centered(
+                canvas,
+                config,
+                right_edge - width,
+                row_rect,
+                value,
+                menu.font_size,
+                paint(status_colour, status_colour.alpha.min(1.0)),
+                None,
+            );
+            right = right_edge - width;
+        }
+    }
+    if let Some(glyph) = action {
+        let margin_end = if matches!(status, Status::None) {
+            0.0
+        } else {
+            8.0
+        };
+        let box_rect = Rect::new(
+            right - margin_end - ACTION_BOX,
+            row_rect.y + (row_rect.height - ACTION_BOX) / 2.0,
+            ACTION_BOX,
+            ACTION_BOX,
+        );
+        let rest = colour(config, Role::Muted);
+        draw_glyph_box(
+            canvas,
+            config,
+            box_rect,
+            glyph,
+            menu.emoji_size,
+            rest,
+            rest.alpha.min(1.0),
+        );
+        right = box_rect.x;
+    }
+    let max_width = (right - 10.0 - cursor).max(0.0);
+    draw_label_centered(
+        canvas,
+        config,
+        cursor,
+        row_rect,
+        text,
+        menu.font_size,
+        paint(text_colour, text_colour.alpha.min(1.0)),
+        Some(max_width),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_entry_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    label: &str,
+    label_is_emoji: bool,
+    value: &str,
+    hovered: bool,
+    focused: bool,
+) {
+    let menu = &config.appearance.menu;
+    let content_left = row_rect.x + ROW_L;
+    let content_right = row_rect.right() - ROW_R;
+    let label_size = if label_is_emoji {
+        menu.emoji_size
+    } else {
+        menu.font_size
+    };
+    let leading_paint = paint(menu.text, menu.text.alpha.min(1.0));
+    let layout = label_layout(canvas, config, label, label_size, leading_paint);
+    let metrics = canvas.layout_metrics(&layout);
+    let margin_start = (12.0 - metrics.ink_x - metrics.ink_width / 2.0)
+        .max(0.0)
+        .round();
+    let label_x = content_left + margin_start;
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let label_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
+    canvas.draw_layout(label_x, label_y, &layout);
+    let label_w = metrics.logical_width;
+    let value_colour = if hovered { menu.text } else { menu.muted_text };
+    let (value_colour, value_alpha) = if focused {
+        let alpha = value_colour.alpha.min(1.0);
+        let weight = (1.0 - alpha) * 0.25;
+        let accent = [51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0];
+        let colour = ConfigColour {
+            rgb: [
+                value_colour.rgb[0] * (1.0 - weight) + accent[0] * weight,
+                value_colour.rgb[1] * (1.0 - weight) + accent[1] * weight,
+                value_colour.rgb[2] * (1.0 - weight) + accent[2] * weight,
+            ],
+            alpha,
+        };
+        (colour, alpha)
+    } else {
+        (value_colour, value_colour.alpha.min(1.0))
+    };
+    let value_style = TextStyle::new(menu.font_size, paint(value_colour, value_alpha))
+        .with_wrap_width((content_right - (label_x + label_w + 12.0)).max(0.0));
+    let mut value_style = value_style;
+    value_style.family = config.fonts.family.clone();
+    let value_layout = canvas.pango_layout_logical(value, &value_style);
+    let metrics = canvas.layout_metrics(&value_layout);
+    let (_, pixel_h) = canvas.layout_pixel_size(&value_layout);
+    let value_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let value_x = (content_right - metrics.logical_width.round()).max(label_x + label_w + 12.0);
+    if focused {
+        let sel_h = (metrics.logical_height - 0.2).ceil();
+        canvas.fill_rect(
+            Rect::new(value_x, value_y, metrics.logical_width.round(), sel_h),
+            Paint::new(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0),
+        );
+    }
+    canvas.draw_layout(value_x, value_y, &value_layout);
+    if focused {
+        canvas.draw_layout(value_x, value_y, &value_layout);
+    }
+}
+
+fn draw_password_entry_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    placeholder: &str,
+    eye: &str,
+) {
+    let menu = &config.appearance.menu;
+    let content_right = row_rect.right() - ROW_R;
+    let eye_rect = Rect::new(
+        content_right - menu.emoji_size,
+        row_rect.y + (row_rect.height - menu.emoji_size) / 2.0,
+        menu.emoji_size,
+        menu.emoji_size,
+    );
+    let entry_left = row_rect.x + ROW_L;
+    let entry_right = eye_rect.x - 8.0 - ROW_R;
+    let entry_width = (entry_right - entry_left).max(0.0);
+    let mut style = TextStyle::new(
+        menu.font_size,
+        Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0),
+    )
+    .with_wrap_width(entry_width);
+    style.family = config.fonts.family.clone();
+    style.ellipsize = true;
+    style.letter_spacing = 3.0;
+    let layout = canvas.pango_layout_logical(placeholder, &style);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let metrics = canvas.layout_metrics(&layout);
+    let matrix = canvas.context().matrix();
+    let clip_y = (matrix.y0() + matrix.yy() * (y + metrics.ink_y)).round();
+    let clip_y = (clip_y - matrix.y0()) / matrix.yy() + 0.5 / matrix.yy();
+    canvas.paint_group(0.495, |group| {
+        group.draw_layout_clipped(
+            entry_left,
+            y,
+            entry_left,
+            clip_y,
+            entry_width,
+            4000.0,
+            &layout,
+        );
+    });
+    let rest = colour(config, Role::Muted);
+    draw_glyph_box(
+        canvas,
+        config,
+        eye_rect,
+        eye,
+        menu.emoji_size,
+        rest,
+        rest.alpha.min(1.0),
+    );
+}
+
+fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row) {
+    let menu = &config.appearance.menu;
+    match &row.kind {
+        RowKind::Menu {
+            emoji,
+            text,
+            status,
+            muted,
+            active,
+            action,
+            status_role,
+        } => {
+            if *active || row.hovered {
+                let fill = if *active {
+                    menu.row_active
+                } else {
+                    menu.row_highlight
+                };
+                let col = paint(fill, fill.alpha.min(1.0));
+                let cap_radius = 10.0_f64.min(menu.row_height / 2.0);
+                draw_recorded(
+                    canvas,
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.width,
+                    row_rect.height,
+                    |cr| {
+                        rounded_path(
+                            cr,
+                            2.0,
+                            2.0,
+                            row_rect.width - 4.0,
+                            row_rect.height - 4.0,
+                            cap_radius,
+                        );
+                        cr.set_source_rgba(col.r, col.g, col.b, col.a);
+                        let _ = cr.fill();
+                    },
+                );
+            }
+            draw_menu_row(
+                canvas,
+                config,
+                row_rect,
+                emoji,
+                text,
+                status,
+                *muted,
+                action,
+                *status_role,
+                row.hovered,
+            );
+        }
+        RowKind::Info { text, role } => {
+            let col = colour(config, *role);
+            draw_label_centered(
+                canvas,
+                config,
+                row_rect.x + ROW_L,
+                row_rect,
+                text,
+                menu.font_size,
+                paint(col, col.alpha.min(1.0)),
+                Some((row_rect.width - ROW_L).max(0.0)),
+            );
+        }
+        RowKind::Spinner => {}
+        RowKind::Entry {
+            label,
+            label_is_emoji,
+            value,
+            hovered,
+            focused,
+        } => {
+            draw_inline_entry_row(
+                canvas,
+                config,
+                row_rect,
+                label,
+                *label_is_emoji,
+                value,
+                row.hovered || *hovered,
+                *focused,
+            );
+        }
+        RowKind::PasswordEntry { placeholder, eye } => {
+            draw_password_entry_row(canvas, config, row_rect, placeholder, eye);
+        }
+    }
+}
+
+fn render_shell_menu(
+    config: &DockConfig,
+    rows: &[Row],
+    scroll: f64,
+    scrollbar: bool,
+    scrollbar_range: (f64, f64),
+) -> Result<Vec<u8>, UiError> {
+    let measure = |canvas: &Canvas| -> f64 {
+        rows.iter()
+            .map(|row| natural_row_width(canvas, config, row))
+            .fold(0.0, f64::max)
+    };
+    let max_natural = {
+        let (_, cr) = Canvas::new_surface(8, 8).map_err(|e| UiError::Cairo(e.to_string()))?;
+        let canvas = Canvas::new(&cr);
+        measure(&canvas)
+    };
+    let panel = crate::panels::menu_panel_rect(config, rows.len(), max_natural);
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
+    HeadlessSurface::render_png(target, |canvas| {
+        let menu = &config.appearance.menu;
+        fill_rounded(
+            canvas,
+            panel,
+            menu.corner_radius,
+            paint(menu.bg, menu.bg.alpha),
+        );
+        let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
+        let row_width = (panel.width - 2.0 * MENU_PAD - if scrollbar { 2.0 } else { 0.0 }).max(0.0);
+        let clip_top = panel.y + MENU_PAD;
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(panel.x + MENU_PAD, clip_top, row_width, inner_h);
+        cr.clip();
+        for (index, row) in rows.iter().enumerate() {
+            let y = clip_top + index as f64 * ROW_HEIGHT - scroll;
+            if y + ROW_HEIGHT <= clip_top || y >= clip_top + inner_h {
+                continue;
+            }
+            let row_rect = Rect::new(panel.x + MENU_PAD, y, row_width, ROW_HEIGHT);
+            draw_row(canvas, config, row_rect, row);
+        }
+        let _ = cr.restore();
+        if scrollbar {
+            let (value, content) = scrollbar_range;
+            let track = Rect::new(
+                panel.x + panel.width - MENU_PAD - 2.0,
+                clip_top,
+                2.0,
+                inner_h,
+            );
+            let thumb_h = 140.0_f64.min(track.height);
+            let max_offset = (content - inner_h).max(1.0);
+            let travel = (track.height - thumb_h).max(0.0);
+            let offset = ((value.clamp(0.0, max_offset) / max_offset) * travel).round();
+            let thumb = Rect::new(track.x, track.y + offset, 2.0, thumb_h);
+            canvas.fill_rounded_rect_masked(
+                thumb,
+                CornerRadii::uniform(1.0),
+                Paint::new(1.0, 1.0, 1.0, 0.22),
+            );
+        }
+    })
+}
+
+fn wifi_glyph(config: &DockConfig, signal: f64) -> String {
+    let icons = &config.appearance.icons;
+    if signal >= 75.0 {
+        icons.menu_wifi_strong.clone()
+    } else if signal >= 50.0 {
+        icons.menu_wifi_good.clone()
+    } else if signal >= 25.0 {
+        icons.menu_wifi_fair.clone()
+    } else {
+        icons.menu_wifi_weak.clone()
+    }
+}
+
+fn wifi_connected_glyph(config: &DockConfig, signal: f64) -> String {
+    let icons = &config.appearance.icons;
+    if signal >= 75.0 {
+        icons.wifi_connected_strong.clone()
+    } else if signal >= 50.0 {
+        icons.wifi_connected_good.clone()
+    } else if signal >= 25.0 {
+        icons.wifi_connected_fair.clone()
+    } else {
+        icons.wifi_connected_weak.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_menu(
+    emoji: Option<String>,
+    text: &str,
+    status: Status,
+    muted: bool,
+    active: bool,
+    action: Option<String>,
+    status_role: Role,
+    hovered: bool,
+) -> Row {
+    Row {
+        kind: RowKind::Menu {
+            emoji,
+            text: text.to_string(),
+            status,
+            muted,
+            active,
+            action,
+            status_role,
+        },
+        hovered,
+    }
+}
+
+fn wifi_rows(config: &DockConfig, id: &str) -> Vec<Row> {
+    let icons = &config.appearance.icons;
+    let hovered = id.ends_with("row-hover");
+    let state = id.strip_prefix("dock-menu-wifi-").unwrap_or_default();
+    if state == "scanning" {
+        return vec![Row {
+            kind: RowKind::Info {
+                text: "Scanning…".into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        }];
+    }
+    if state == "empty" {
+        return vec![Row {
+            kind: RowKind::Info {
+                text: "No networks found".into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        }];
+    }
+    if state == "connected" {
+        return vec![row_menu(
+            Some(wifi_connected_glyph(config, 80.0)),
+            "FixtureNet",
+            Status::Glyph(icons.menu_check.clone()),
+            false,
+            true,
+            Some(icons.menu_forget.clone()),
+            Role::Accent,
+            false,
+        )];
+    }
+    if state == "password-entry" {
+        return vec![
+            row_menu(
+                Some(wifi_glyph(config, 55.0)),
+                "OfficeNet",
+                Status::Glyph(icons.menu_lock.clone()),
+                false,
+                false,
+                None,
+                Role::Muted,
+                false,
+            ),
+            Row {
+                kind: RowKind::PasswordEntry {
+                    placeholder: "Password for OfficeNet".into(),
+                    eye: icons.menu_eye_off.clone(),
+                },
+                hovered: false,
+            },
+        ];
+    }
+    let mut rows = vec![row_menu(
+        Some(wifi_connected_glyph(config, 80.0)),
+        "FixtureNet",
+        Status::Glyph(icons.menu_check.clone()),
+        false,
+        true,
+        Some(icons.menu_forget.clone()),
+        Role::Accent,
+        hovered,
+    )];
+    rows.push(row_menu(
+        Some(wifi_glyph(config, 55.0)),
+        "OfficeNet",
+        Status::Glyph(icons.menu_lock.clone()),
+        false,
+        false,
+        Some(icons.menu_forget.clone()),
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        Some(wifi_glyph(config, 30.0)),
+        "GuestNet",
+        Status::None,
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows
+}
+
+fn bluetooth_rows(config: &DockConfig, id: &str) -> Vec<Row> {
+    let icons = &config.appearance.icons;
+    let hovered = id.ends_with("row-hover");
+    let state = id.strip_prefix("dock-menu-bluetooth-").unwrap_or_default();
+    match state {
+        "off" => vec![Row {
+            kind: RowKind::Info {
+                text: "Bluetooth is off".into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        }],
+        "scanning" => vec![Row {
+            kind: RowKind::Spinner,
+            hovered: false,
+        }],
+        "connected" => vec![
+            row_menu(
+                Some(icons.menu_headphones.clone()),
+                "Fixture Headset",
+                Status::Glyph(icons.menu_check.clone()),
+                false,
+                false,
+                Some(icons.menu_forget.clone()),
+                Role::Accent,
+                false,
+            ),
+            row_menu(
+                Some(icons.menu_audio.clone()),
+                "Fixture Speaker",
+                Status::Glyph(icons.menu_check.clone()),
+                false,
+                false,
+                Some(icons.menu_forget.clone()),
+                Role::Muted,
+                false,
+            ),
+        ],
+        _ => vec![
+            row_menu(
+                Some(icons.menu_keyboard.clone()),
+                "Fixture Keyboard",
+                Status::Glyph(icons.menu_check.clone()),
+                false,
+                false,
+                Some(icons.menu_forget.clone()),
+                Role::Accent,
+                hovered,
+            ),
+            row_menu(
+                Some(icons.menu_phone.clone()),
+                "Fixture Phone",
+                Status::None,
+                true,
+                false,
+                None,
+                Role::Muted,
+                false,
+            ),
+        ],
+    }
+}
+
+fn screengrab_settings_rows(config: &DockConfig, hovered: bool) -> Vec<Row> {
+    let icons = &config.appearance.icons;
+    let sg = &config.screengrab;
+    let mut rows = vec![Row {
+        kind: RowKind::Entry {
+            label: icons.screengrab_storage.clone(),
+            label_is_emoji: true,
+            value: sg.dir.clone(),
+            hovered,
+            focused: true,
+        },
+        hovered,
+    }];
+    rows.push(row_menu(
+        None,
+        "Still format",
+        Status::Label("PNG".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Video codec",
+        Status::Label("H.264 (.mp4)".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Frame rate",
+        Status::Label("60".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Video quality",
+        Status::Label("Medium".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Record audio",
+        Status::Label("Off".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Hardware encode (VAAPI)",
+        Status::Label("On".into()),
+        false,
+        true,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(Row {
+        kind: RowKind::Info {
+            text: "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails".into(),
+            role: Role::Muted,
+        },
+        hovered: false,
+    });
+    rows.push(Row {
+        kind: RowKind::Entry {
+            label: "Filename".into(),
+            label_is_emoji: false,
+            value: sg.name_template.clone(),
+            hovered: false,
+            focused: false,
+        },
+        hovered: false,
+    });
+    rows.push(Row {
+        kind: RowKind::Info {
+            text: "Example: capture-20260101-120000.png".into(),
+            role: Role::Muted,
+        },
+        hovered: false,
+    });
+    rows.push(row_menu(
+        None,
+        "Capture cursor (stills)",
+        Status::Label("Off".into()),
+        false,
+        false,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(Row {
+        kind: RowKind::Info {
+            text: "Cursor is stills-only — wf-recorder 0.6 has no cursor capture".into(),
+            role: Role::Muted,
+        },
+        hovered: false,
+    });
+    rows.push(row_menu(
+        None,
+        "Notify on capture",
+        Status::Label("On".into()),
+        false,
+        true,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Show dock",
+        Status::Label("On".into()),
+        false,
+        true,
+        None,
+        Role::Muted,
+        false,
+    ));
+    rows.push(row_menu(
+        None,
+        "Reset to defaults",
+        Status::None,
+        false,
+        false,
+        None,
+        Role::Danger,
+        false,
+    ));
+    rows
+}
+
+fn render_capture_overlay(config: &DockConfig) -> Result<Vec<u8>, UiError> {
+    let icons = &config.appearance.icons;
+    let menu = &config.appearance.menu;
+    let glyphs = [
+        icons.screengrab_fullscreen.clone(),
+        icons.screengrab_window.clone(),
+        icons.screengrab_select.clone(),
+        icons.screengrab_cancel.clone(),
+    ];
+    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, 2.0);
+    HeadlessSurface::render_png(target, |canvas| {
+        fill_rounded(
+            canvas,
+            Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
+            CAPTURE_HEIGHT / 2.0,
+            paint(menu.bg, menu.bg.alpha),
+        );
+        let rest = config.appearance.glyph_colour;
+        for (index, glyph) in glyphs.iter().enumerate() {
+            let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+            let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
+            draw_glyph_box(
+                canvas,
+                config,
+                rect,
+                glyph,
+                config.fonts.icon_size,
+                rest,
+                rest.alpha.min(1.0),
+            );
+        }
+    })
+}
+
+/// Render one captured dock-menu scenario, or none when the id is not a menu.
+pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
+    if !id.starts_with("dock-menu-") {
+        return None;
+    }
+    let config = DockConfig::default();
+    match id {
+        "dock-menu-screengrab-capture-open" => Some(render_capture_overlay(&config)),
+        "dock-menu-screengrab-settings-open" => Some(render_shell_menu(
+            &config,
+            &screengrab_settings_rows(&config, false),
+            0.0,
+            true,
+            (0.0, 15.0 * ROW_HEIGHT - 280.0),
+        )),
+        "dock-menu-screengrab-settings-row-hover" => Some(render_shell_menu(
+            &config,
+            &screengrab_settings_rows(&config, true),
+            0.0,
+            true,
+            (0.0, 15.0 * ROW_HEIGHT - 280.0),
+        )),
+        _ if id.starts_with("dock-menu-wifi-") => Some(render_shell_menu(
+            &config,
+            &wifi_rows(&config, id),
+            0.0,
+            false,
+            (0.0, 0.0),
+        )),
+        _ if id.starts_with("dock-menu-bluetooth-") => Some(render_shell_menu(
+            &config,
+            &bluetooth_rows(&config, id),
+            0.0,
+            false,
+            (0.0, 0.0),
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_menu_scenarios_render_deterministically_at_manifest_sizes() {
+        let ids = [
+            ("dock-menu-wifi-open", 1120, 592),
+            ("dock-menu-wifi-scanning", 1120, 592),
+            ("dock-menu-wifi-empty", 1120, 592),
+            ("dock-menu-wifi-row-hover", 1120, 592),
+            ("dock-menu-wifi-password-entry", 1120, 592),
+            ("dock-menu-wifi-connected", 1120, 592),
+            ("dock-menu-bluetooth-open", 1120, 592),
+            ("dock-menu-bluetooth-scanning", 1120, 592),
+            ("dock-menu-bluetooth-connected", 1120, 592),
+            ("dock-menu-bluetooth-row-hover", 1120, 592),
+            ("dock-menu-bluetooth-off", 1120, 592),
+            ("dock-menu-screengrab-capture-open", 284, 80),
+            ("dock-menu-screengrab-settings-open", 1120, 592),
+            ("dock-menu-screengrab-settings-row-hover", 1120, 592),
+        ];
+        for (id, width, height) in ids {
+            let first = render_scenario(id).unwrap().unwrap();
+            let second = render_scenario(id).unwrap().unwrap();
+            assert_eq!(first, second, "{id} render is deterministic");
+            let surface = tinshell_ui::image::decode_still(&first).unwrap();
+            assert_eq!((surface.width(), surface.height()), (width, height), "{id}");
+        }
+    }
+}

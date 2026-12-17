@@ -139,6 +139,13 @@ fn render_scenario(name: &str) -> BrowserWindow {
             window.rerender();
             window
         }
+        "files-row-hover" => {
+            let mut window = window(LISTING_DIR, 620.0, false, None);
+            window.items = listing_entries();
+            window.rerender();
+            window.hover_row = Some(0);
+            window
+        }
         "files-empty" => {
             let mut window = window(EMPTY_DIR, 620.0, false, None);
             window.items.clear();
@@ -214,6 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&out)?;
     let scenarios = [
         "files-listing",
+        "files-row-hover",
         "files-empty",
         "files-error",
         "files-row-selected",

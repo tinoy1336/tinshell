@@ -219,5 +219,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_png(&out, &format!("{id}.png"), &result?)?;
         }
     }
+    for id in [
+        "dock-menu-wifi-open",
+        "dock-menu-wifi-scanning",
+        "dock-menu-wifi-empty",
+        "dock-menu-wifi-row-hover",
+        "dock-menu-wifi-password-entry",
+        "dock-menu-wifi-connected",
+        "dock-menu-bluetooth-open",
+        "dock-menu-bluetooth-scanning",
+        "dock-menu-bluetooth-connected",
+        "dock-menu-bluetooth-row-hover",
+        "dock-menu-bluetooth-off",
+        "dock-menu-screengrab-capture-open",
+        "dock-menu-screengrab-settings-open",
+        "dock-menu-screengrab-settings-row-hover",
+    ] {
+        if let Some(result) = tinshell_dock::menu::render_scenario(id) {
+            write_png(&out, &format!("{id}.png"), &result?)?;
+        }
+    }
     Ok(())
 }

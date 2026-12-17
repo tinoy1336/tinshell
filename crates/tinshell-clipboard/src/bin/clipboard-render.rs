@@ -25,27 +25,55 @@ fn fixture_store(name: &str) -> Result<ConfigStore, Box<dyn std::error::Error>> 
     ))
 }
 
+fn sample_entry(id: &str, entry_id: &str, age_ms: i64) -> Option<ClipboardEntry> {
+    match id {
+        "text-short" => Some(ClipboardEntry::text(
+            entry_id,
+            FIXED_NOW_MS - age_ms,
+            "fixture text one",
+        )),
+        "text-long" => Some(ClipboardEntry::text(
+            entry_id,
+            FIXED_NOW_MS - age_ms,
+            "fixture text two with a longer line\nsecond line for preview wrapping",
+        )),
+        "image" => {
+            let mut entry =
+                ClipboardEntry::image(entry_id, FIXED_NOW_MS - age_ms, ImageExt::Png, None);
+            entry.image_path = Some("image.png".to_string());
+            Some(entry)
+        }
+        _ => None,
+    }
+}
+
 fn entries(which: &[&str]) -> Vec<ClipboardEntry> {
     let mut out = Vec::new();
     for id in which {
-        match *id {
-            "text-short" => out.push(ClipboardEntry::text(
-                "text-short",
-                FIXED_NOW_MS,
-                "fixture text one",
-            )),
-            "text-long" => out.push(ClipboardEntry::text(
-                "text-long",
-                FIXED_NOW_MS - 90_000,
-                "fixture text two with a longer line\nsecond line for preview wrapping",
-            )),
-            "image" => {
-                let mut entry =
-                    ClipboardEntry::image("image", FIXED_NOW_MS - 600_000, ImageExt::Png, None);
-                entry.image_path = Some("image.png".to_string());
-                out.push(entry);
-            }
-            _ => {}
+        let age_ms = match *id {
+            "text-short" => 0,
+            "text-long" => 90_000,
+            "image" => 600_000,
+            _ => 0,
+        };
+        if let Some(entry) = sample_entry(id, id, age_ms) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn scrolled_entries() -> Vec<ClipboardEntry> {
+    let mut out = Vec::new();
+    for index in 0..16i64 {
+        let (sample, age) = if index % 2 == 0 {
+            ("text-short", 0)
+        } else {
+            ("text-long", 90_000)
+        };
+        let id = format!("{sample}-{index}");
+        if let Some(entry) = sample_entry(sample, &id, age + index * 60_000) {
+            out.push(entry);
         }
     }
     out
@@ -77,36 +105,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !thumbs.ensure_thumb("image", ImageExt::Png) {
         return Err("cannot build fixture thumbnail".into());
     }
-    let scenarios: [(&str, Vec<&str>, Vec<&str>, &str); 6] = [
-        ("clipboard-empty", vec![], vec![], ""),
+    type ScenarioSpec = (
+        &'static str,
+        Vec<&'static str>,
+        Vec<&'static str>,
+        &'static str,
+        Option<usize>,
+        f64,
+    );
+    let scenarios: [ScenarioSpec; 8] = [
+        ("clipboard-empty", vec![], vec![], "", Some(0), 0.0),
         (
             "clipboard-history",
             vec!["text-short", "text-long", "image"],
             vec![],
             "",
+            Some(0),
+            0.0,
         ),
         (
             "clipboard-pinned",
             vec!["text-short", "text-long", "image"],
             vec!["text-long"],
             "",
+            Some(0),
+            0.0,
         ),
-        ("clipboard-image-entry", vec!["image"], vec![], ""),
+        (
+            "clipboard-image-entry",
+            vec!["image"],
+            vec![],
+            "",
+            Some(0),
+            0.0,
+        ),
         (
             "clipboard-search-query",
             vec!["text-short", "text-long", "image"],
             vec![],
             "fixture",
+            Some(0),
+            0.0,
         ),
         (
             "clipboard-search-empty",
             vec!["text-short", "text-long", "image"],
             vec![],
             "no-match",
+            Some(0),
+            0.0,
         ),
+        (
+            "clipboard-row-selected",
+            vec!["text-short", "text-long"],
+            vec![],
+            "",
+            Some(0),
+            0.0,
+        ),
+        ("clipboard-scrolled", vec![], vec![], "", Some(0), 120.0),
     ];
-    for (name, ids, pins, query) in scenarios {
-        let entries = entries(&ids);
+    for (name, ids, pins, query, selected, scroll_offset) in scenarios {
+        let entries = if name == "clipboard-scrolled" {
+            scrolled_entries()
+        } else {
+            entries(&ids)
+        };
         let pinned: BTreeSet<String> = pins.iter().map(|id| id.to_string()).collect();
         let mut state = PickerRenderState {
             thumbs: None,
@@ -115,11 +179,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pinned: &pinned,
             query,
             search_focused: false,
-            selected: Some(0),
+            selected,
             hovered_row: None,
             hovered_control: None,
             focused_control: None,
-            scroll_offset: 0.0,
+            scroll_offset,
             monitor_width: 1000.0,
             monitor_height: 768.0,
             now_ms: FIXED_NOW_MS,

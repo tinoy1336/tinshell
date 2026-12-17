@@ -603,7 +603,7 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
             .map(|height| ROW_MARGIN_TOP + height)
             .sum()
     };
-    let target_height = (ENTRY_HEIGHT + rows_natural).min(max_height);
+    let target_height = ENTRY_HEIGHT + rows_natural.min(max_height);
     let natural_width = width + CARD_PADDING * 2.0;
     let natural_height = target_height + CARD_PADDING * 2.0;
     let scale_x = width / natural_width;

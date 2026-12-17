@@ -6,6 +6,7 @@ use tinshell_draw::{
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{decode_still, fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
+use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::{HitMap, HitRegion, UiStyle, WidgetId};
 
 use crate::browser::{
@@ -73,7 +74,6 @@ const PREVIEW_GLYPH_RELOAD: &str = "\u{f0453}";
 const PREVIEW_GLYPH_CHEVRON: &str = "\u{f0142}";
 const PRIMARY_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 const HEADER_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.4);
-const SCROLLBAR_THUMB: Paint = Paint::new(1.0, 1.0, 1.0, 0.22);
 
 /// One placed header control.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -921,52 +921,6 @@ fn draw_path_scrollbar(canvas: &Canvas, layout: &BrowserLayout) {
     let offset = ((value / max_offset) * travel).floor();
     let thumb = Rect::new(track.x + offset, track.y, length.min(track.width), 2.0);
     draw_overlay_scrollbar(canvas, thumb, true);
-}
-
-fn draw_overlay_scrollbar(canvas: &Canvas, thumb: Rect, horizontal: bool) {
-    let radii = CornerRadii::uniform(1.0);
-    canvas.fill_rounded_rect_masked(thumb, radii, SCROLLBAR_THUMB);
-    let (wash, overlap) = if horizontal {
-        (
-            Rect::new(
-                thumb.x + 5.0,
-                thumb.y - 3.0,
-                (thumb.width - 10.0).max(0.0),
-                8.0,
-            ),
-            Rect::new(
-                thumb.x + 5.0,
-                thumb.y,
-                (thumb.width - 10.0).max(0.0),
-                thumb.height,
-            ),
-        )
-    } else {
-        (
-            Rect::new(
-                thumb.x - 3.0,
-                thumb.y + 5.0,
-                8.0,
-                (thumb.height - 10.0).max(0.0),
-            ),
-            Rect::new(
-                thumb.x,
-                thumb.y + 5.0,
-                thumb.width,
-                (thumb.height - 10.0).max(0.0),
-            ),
-        )
-    };
-    canvas.fill_rect(wash, Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0));
-    if overlap.width > 0.0 && overlap.height > 0.0 {
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.set_operator(cairo::Operator::Source);
-        cr.set_source_rgba(74.0 / 255.0, 74.0 / 255.0, 75.0 / 255.0, 173.0 / 255.0);
-        cr.rectangle(overlap.x, overlap.y, overlap.width, overlap.height);
-        let _ = cr.fill();
-        let _ = cr.restore();
-    }
 }
 
 fn draw_path_entry(
