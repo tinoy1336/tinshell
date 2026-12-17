@@ -34,18 +34,30 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn fixture_paths() -> Result<(Paths, PathBuf), Box<dyn std::error::Error>> {
-    let root = std::env::var_os("TINSHELL_PORTAL_RENDER_ROOT")
+fn fixture_paths(
+    fixture: &str,
+    root_name: &str,
+) -> Result<(Paths, PathBuf), Box<dyn std::error::Error>> {
+    let base = std::env::var_os("TINSHELL_PORTAL_RENDER_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/pix2-scratch/portal"));
+    let root = base.join(root_name);
+    std::fs::create_dir_all(&base)?;
     let _ = std::fs::remove_dir_all(&root);
     let home = root.join("home");
     let listing = root.join("fixture");
     let empty = root.join("empty");
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&empty)?;
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harness/fixtures/portal/listing");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../harness/fixtures/portal")
+        .join(fixture);
     copy_tree(&src, &listing)?;
+    let subdir = listing.join("subdir");
+    if !subdir.exists() {
+        let file = File::create(&subdir)?;
+        file.set_modified(fixed_mtime())?;
+    }
     let paths = Paths::resolve(
         &MapEnv::new()
             .with("HOME", home.to_string_lossy())
@@ -91,9 +103,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     std::fs::create_dir_all(&out)?;
-    let (paths, root) = fixture_paths()?;
+    let (paths, root) = fixture_paths("listing", "portal")?;
+    let (paths_large, root_large) = fixture_paths("listing-large", "portal-large")?;
     let listing = root.join("fixture");
     let empty = root.join("empty");
+    let listing_large = root_large.join("fixture");
 
     let scenarios: Vec<(&str, ChooserMode, ChooserOptions)> = vec![
         (
@@ -191,18 +205,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ChooserOptions::default()
             },
         ),
+        (
+            "portal-row-hover",
+            ChooserMode::OpenFile,
+            ChooserOptions {
+                title: "Open File".into(),
+                accept_label: Some("Open".into()),
+                current_folder: Some(listing.to_string_lossy().into_owned()),
+                ..ChooserOptions::default()
+            },
+        ),
+        (
+            "portal-scrolled",
+            ChooserMode::OpenFile,
+            ChooserOptions {
+                title: "Open File".into(),
+                accept_label: Some("Open".into()),
+                current_folder: Some(listing_large.to_string_lossy().into_owned()),
+                ..ChooserOptions::default()
+            },
+        ),
     ];
     for (name, mode, options) in scenarios {
-        let mut window = ChooserWindow::new(mode, options, PortalSettings::defaults(), &paths);
+        let (paths, root) = if name == "portal-scrolled" {
+            (&paths_large, &root_large)
+        } else {
+            (&paths, &root)
+        };
+        let mut window = ChooserWindow::new(mode, options, PortalSettings::defaults(), paths);
         let actual_root = root.to_string_lossy();
         if let Some(suffix) = window.path.strip_prefix(actual_root.as_ref()) {
             window.display_path = Some(format!("/tmp/tinshell-harness-portal{suffix}"));
-            window.fixture_free_bytes = Some(64 * 1024 * 1024);
+            window.fixture_free_bytes = Some(if name == "portal-scrolled" {
+                64 * 1024 * 1024 - 104 * 1024
+            } else {
+                64 * 1024 * 1024
+            });
         }
         let mut hover = ChooserHover::default();
         match name {
             "portal-selected" => {
                 window.select_row(1, false, false);
+            }
+            "portal-row-hover" => {
+                hover.row = Some(0);
+            }
+            "portal-scrolled" => {
+                window.scroll_offset = 200.0;
             }
             "portal-path-edit" => {
                 window.begin_path_edit();

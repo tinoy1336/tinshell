@@ -3,6 +3,7 @@
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::UiStyle;
+use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
 
 use crate::config::PortalAppearance;
@@ -371,6 +372,44 @@ fn draw_text(
         canvas.draw_layout(x, y, &layout);
     }
     metrics
+}
+
+fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
+    let top = list.y + 28.0;
+    let rect = Rect::new(list.x, top, list.width, 4.0);
+    let cr = canvas.context();
+    let _ = cr.save();
+    let gradient = cairo::LinearGradient::new(0.0, top, 0.0, top + 4.0);
+    gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.1875);
+    gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = cr.set_source(&gradient);
+    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    canvas.fill_rect(
+        Rect::new(list.x, top, list.width, 1.0),
+        Paint::new(0.0, 0.0, 0.0, 0.1875),
+    );
+}
+
+fn draw_list_scrollbar(canvas: &Canvas, list: Rect, rows: usize, scroll: f64) {
+    let viewport = (list.height - 28.0).max(0.0);
+    let content = rows as f64 * 46.0;
+    if content <= viewport || viewport <= 0.0 {
+        return;
+    }
+    let track = Rect::new(list.x + list.width - 2.0, list.y + 28.0, 2.0, viewport);
+    let length = (track.height * viewport / content).floor().max(2.0);
+    let max_offset = (content - viewport).max(1.0);
+    let travel = (track.height - length).max(0.0);
+    let offset = scroll.clamp(0.0, max_offset);
+    let thumb = Rect::new(
+        track.x,
+        track.y + ((offset / max_offset) * travel).floor(),
+        track.width,
+        length.min(track.height),
+    );
+    draw_overlay_scrollbar(canvas, thumb, false);
 }
 
 fn draw_header_text(
@@ -767,8 +806,19 @@ fn draw_listing(
     }
 
     let scroll = window.scroll_offset;
-    let clip_top = layout.body.y;
-    let clip_bottom = layout.body.bottom();
+    let viewport = Rect::new(
+        layout.listing.x,
+        layout.listing.y + 28.0,
+        layout.listing.width,
+        (layout.listing.height - 28.0).max(0.0),
+    );
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.new_path();
+    cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+    cr.clip();
+    let clip_top = viewport.y;
+    let clip_bottom = viewport.bottom();
     for (index, entry) in rows.iter().enumerate() {
         let row = layout.row_rect(index, scroll);
         if row.bottom() < clip_top || row.y > clip_bottom {
@@ -864,6 +914,11 @@ fn draw_listing(
             &meta_style,
             TextAlign::Left,
         );
+    }
+    let _ = cr.restore();
+    if scroll > 0.0 {
+        draw_undershoot_top(canvas, layout.listing);
+        draw_list_scrollbar(canvas, layout.listing, rows.len(), scroll);
     }
     if rows.is_empty() && !window.loading {
         let empty_style = style_text(style, 14.0, palette.muted, TextStyleWeight::Normal);
@@ -1461,6 +1516,38 @@ mod tests {
             (row.y + row.height / 2.0) as usize,
         );
         assert_eq!(edge_alpha, 255, "accent edge is opaque");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scrolled_listing_clips_rows_and_draws_scrollbar() {
+        let (paths, dir, home) = fixture("scrolled");
+        for index in 0..20 {
+            std::fs::write(home.join(format!("scroll-{index:02}.txt")), b"row").unwrap();
+        }
+        let mut window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        let top = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.scroll_offset = 300.0;
+        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let header_x = (layout.listing.x + 40.0) as usize;
+        let header_y = (layout.header.y + 15.0) as usize;
+        assert_eq!(
+            pixel(&scrolled, header_x, header_y),
+            pixel(&top, header_x, header_y)
+        );
+        let status_x = (layout.listing.x + 10.0) as usize;
+        let status_y = (layout.status.y + 6.0) as usize;
+        assert_eq!(
+            pixel(&scrolled, status_x, status_y),
+            pixel(&top, status_x, status_y)
+        );
+        let scrollbar_x = (layout.listing.right() - 1.0) as usize;
+        let mut max_alpha = 0;
+        for y in (layout.listing.y + 28.0) as usize..layout.listing.bottom() as usize {
+            max_alpha = max_alpha.max(pixel(&scrolled, scrollbar_x, y).3);
+        }
+        assert!(max_alpha > 150, "overlay scrollbar thumb is visible");
         let _ = std::fs::remove_dir_all(dir);
     }
 

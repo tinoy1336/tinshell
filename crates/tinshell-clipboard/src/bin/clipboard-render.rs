@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Option<usize>,
         f64,
     );
-    let scenarios: [ScenarioSpec; 8] = [
+    let scenarios: [ScenarioSpec; 9] = [
         ("clipboard-empty", vec![], vec![], "", Some(0), 0.0),
         (
             "clipboard-history",
@@ -157,6 +157,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "clipboard-row-selected",
+            vec!["text-short", "text-long"],
+            vec![],
+            "",
+            Some(0),
+            0.0,
+        ),
+        (
+            "clipboard-row-hover",
             vec!["text-short", "text-long"],
             vec![],
             "",

@@ -30,8 +30,10 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 136] = [
+pub const SCENARIOS: [&str; 174] = [
+    "applet-battery-hover",
     "applet-battery-panel-open",
+    "applet-battery-pressed",
     "applet-battery-resting",
     "applet-battery-variant-0",
     "applet-battery-variant-1",
@@ -43,47 +45,76 @@ pub const SCENARIOS: [&str; 136] = [
     "applet-bluetooth-bluetoothConnected-2",
     "applet-bluetooth-bluetoothDisabled-0",
     "applet-bluetooth-bluetoothIdle-1",
+    "applet-bluetooth-hover",
     "applet-bluetooth-panel-open",
+    "applet-bluetooth-pressed",
     "applet-bluetooth-resting",
+    "applet-brightness-hover",
     "applet-brightness-panel-open",
+    "applet-brightness-pressed",
     "applet-brightness-resting",
     "applet-brightness-variant-0",
     "applet-brightness-variant-1",
     "applet-brightness-variant-2",
     "applet-brightness-variant-3",
+    "applet-keyboard-hover",
+    "applet-keyboard-hover-4",
+    "applet-keyboard-off-0",
+    "applet-keyboard-on-1",
     "applet-keyboard-panel-open",
+    "applet-keyboard-pressed",
     "applet-keyboard-resting",
+    "applet-lockSession-hover",
+    "applet-lockSession-hover-1",
     "applet-lockSession-panel-open",
+    "applet-lockSession-pressed",
+    "applet-lockSession-pressed-2",
     "applet-lockSession-resting",
+    "applet-lockSession-resting-0",
+    "applet-media-hover",
     "applet-media-panel-open",
+    "applet-media-pressed",
     "applet-media-resting",
     "applet-media-variant-0",
     "applet-media-variant-1",
     "applet-media-variant-2",
     "applet-media-variant-3",
+    "applet-media-variant-4",
     "applet-media-variant-5",
     "applet-media-variant-8",
     "applet-performance-cpu-0",
     "applet-performance-cpu-1",
     "applet-performance-cpu-2",
+    "applet-performance-hover",
     "applet-performance-panel-open",
+    "applet-performance-pressed",
     "applet-performance-profile-6",
     "applet-performance-profile-7",
     "applet-performance-profile-8",
     "applet-performance-profile-9",
     "applet-performance-ram-3",
+    "applet-performance-readout-10",
     "applet-performance-resting",
     "applet-performance-temperature-4",
     "applet-performance-temperature-5",
+    "applet-power-hover",
+    "applet-power-hover-1",
+    "applet-power-menu-open-4",
     "applet-power-panel-open",
+    "applet-power-pressed",
     "applet-power-resting",
+    "applet-power-resting-0",
+    "applet-screengrab-hover",
     "applet-screengrab-idle-0",
     "applet-screengrab-panel-open",
+    "applet-screengrab-pressed",
     "applet-screengrab-recording-5",
     "applet-screengrab-recording-6",
     "applet-screengrab-recording-7",
     "applet-screengrab-resting",
+    "applet-volume-hover",
     "applet-volume-panel-open",
+    "applet-volume-pressed",
     "applet-volume-resting",
     "applet-volume-variant-0",
     "applet-volume-variant-1",
@@ -93,7 +124,9 @@ pub const SCENARIOS: [&str; 136] = [
     "applet-volume-variant-5",
     "applet-volume-variant-6",
     "applet-volume-variant-9",
+    "applet-wifi-hover",
     "applet-wifi-panel-open",
+    "applet-wifi-pressed",
     "applet-wifi-resting",
     "applet-wifi-wifiConnectedFair-6",
     "applet-wifi-wifiConnectedGood-7",
@@ -119,7 +152,9 @@ pub const SCENARIOS: [&str; 136] = [
     "applet-workspaces-7-6",
     "applet-workspaces-8-7",
     "applet-workspaces-9-8",
+    "applet-workspaces-hover",
     "applet-workspaces-panel-open",
+    "applet-workspaces-pressed",
     "applet-workspaces-resting",
     "applet-workspaces-variant-11",
     "dock-clock-analogue-stacked",
@@ -128,6 +163,9 @@ pub const SCENARIOS: [&str; 136] = [
     "dock-clock-digital-stacked",
     "dock-clock-overflow-auto",
     "dock-clock-overflow-hide",
+    "dock-clock-transient-battery",
+    "dock-clock-transient-brightness",
+    "dock-clock-transient-volume",
     "dock-clock-overflow-show",
     "dock-move-handle-collapsed",
     "dock-move-idle",
@@ -195,6 +233,9 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     }
     if id == "dock-clock-overflow-show" {
         return Some(render_show_expanded(&config));
+    }
+    if let Some(kind) = id.strip_prefix("dock-clock-transient-") {
+        return Some(render_clock_transient(&config, kind));
     }
     if id == "dock-clock-overflow-hide" {
         let geometry = dock_geometry("bottom-middle", &config.layout);
@@ -1790,6 +1831,9 @@ fn render_frame(
                         OverflowVisual::Caret(angle) => {
                             draw_caret_glyph(config, local, cx, cy, angle, 1.0);
                         }
+                        OverflowVisual::State(state) => {
+                            draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
+                        }
                     }
                     return;
                 }
@@ -1811,6 +1855,7 @@ enum OverflowVisual {
     Clock,
     NotchClock,
     Caret(f64),
+    State(ClockState),
 }
 
 fn entry(name: &str, slot: f64, state: AppletState) -> EntrySpec {
@@ -1935,6 +1980,83 @@ fn render_position(
 
 fn geometry_reveal_angle(geometry: &DockGeometry) -> f64 {
     crate::layout::overflow_caret_angles(geometry).1
+}
+
+fn render_clock_transient(config: &DockConfig, kind: &str) -> Result<Vec<u8>, UiError> {
+    let time = DialTime::fixed(12, 0, 0);
+    let state = match kind {
+        "volume" => {
+            let colours = &config.appearance.ring_colours;
+            let colour = colours
+                .volume_by_type
+                .get("speaker")
+                .copied()
+                .unwrap_or(colours.volume);
+            ClockState::resting(time)
+                .with_notch(
+                    45.0,
+                    vec![crate::clock::NotchBand {
+                        start: 0.0,
+                        end: 100.0,
+                        colour,
+                    }],
+                )
+                .with_readout("45")
+        }
+        "brightness" => {
+            let colour = config.appearance.ring_colours.brightness;
+            ClockState::resting(time)
+                .with_notch(
+                    80.0,
+                    vec![crate::clock::NotchBand {
+                        start: 0.0,
+                        end: 100.0,
+                        colour,
+                    }],
+                )
+                .with_readout("80")
+        }
+        "battery" => {
+            let bands = crate::clock::battery_ring_bands(
+                65.0,
+                "Charging",
+                &config.appearance.thresholds,
+                &config.appearance.ring_colours,
+                Some(80.0),
+            );
+            ClockState::resting(time)
+                .with_notch(65.0, bands)
+                .with_readout("65")
+        }
+        _ => ClockState::resting(time),
+    };
+    let geometry = dock_geometry("bottom-middle", &config.layout);
+    let visible: Vec<&str> = AppletOrder::visible_for(false, &geometry);
+    let mut names: Vec<&str> = visible.clone();
+    names.push("overflow");
+    let count = names.len() as f64;
+    let width = count * ICON + (count - 1.0) * SPACING;
+    let entries: Vec<EntrySpec> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            entry(
+                name,
+                index as f64 * (ICON + SPACING),
+                AppletState::new(name),
+            )
+        })
+        .collect();
+    render_frame(
+        config,
+        &geometry,
+        width,
+        PILL,
+        width,
+        &entries,
+        None,
+        Some(OverflowVisual::State(state)),
+    )
 }
 
 fn render_hide_expanded(config: &DockConfig) -> Result<Vec<u8>, UiError> {
@@ -2255,6 +2377,9 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
             if suffix == "-panel-open" {
                 return (name.to_string(), true, AppletState::new(name));
             }
+            if suffix == "-hover" || suffix == "-pressed" {
+                return (name.to_string(), true, AppletState::new(name));
+            }
             if name == "performance" {
                 let mut state = AppletState::new(name);
                 match suffix {
@@ -2270,12 +2395,17 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                         state.temp = None;
                         state.gpu_colour = "none".to_string();
                     }
+                    "-readout-10" => {
+                        state.temp = Some(67.0);
+                        state.gpu_colour = "yellow".to_string();
+                    }
                     "-profile-6" | "-profile-7" | "-profile-8" | "-profile-9" => {}
                     _ => return (name.to_string(), false, AppletState::new(name)),
                 }
                 if suffix.starts_with("-cpu-")
                     || suffix.starts_with("-ram-")
                     || suffix.starts_with("-temperature-")
+                    || suffix.starts_with("-readout-")
                     || suffix.starts_with("-profile-")
                 {
                     return (name.to_string(), false, state);
@@ -2344,6 +2474,10 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                         state.player = "chromium".to_string();
                         state.progress = 0.5;
                     }
+                    "4" => {
+                        state.playback = "Playing".to_string();
+                        state.progress = 0.0;
+                    }
                     "5" => {
                         state.playback = "Playing".to_string();
                         state.progress = 1.0;
@@ -2377,6 +2511,37 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                     .unwrap_or(trimmed);
                 state.bluetooth_icon = icon.to_string();
                 return (name.to_string(), false, state);
+            }
+            if name == "keyboard" {
+                match suffix {
+                    "-off-0" | "-on-1" => {
+                        return (name.to_string(), false, AppletState::new(name));
+                    }
+                    "-hover-4" => return (name.to_string(), true, AppletState::new(name)),
+                    _ => {}
+                }
+            }
+            if name == "lockSession" {
+                match suffix {
+                    "-resting-0" => {
+                        return (name.to_string(), false, AppletState::new(name));
+                    }
+                    "-hover-1" | "-pressed-2" => {
+                        return (name.to_string(), true, AppletState::new(name));
+                    }
+                    _ => {}
+                }
+            }
+            if name == "power" {
+                match suffix {
+                    "-resting-0" => {
+                        return (name.to_string(), false, AppletState::new(name));
+                    }
+                    "-hover-1" | "-menu-open-4" => {
+                        return (name.to_string(), true, AppletState::new(name));
+                    }
+                    _ => {}
+                }
             }
             if name == "screengrab" {
                 if suffix == "-idle-0" {

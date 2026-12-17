@@ -1092,6 +1092,58 @@ impl<'a> Canvas<'a> {
         let _ = self.cr.paint_with_alpha(alpha);
     }
 
+    /// Draw a closure into a clipped offscreen image and apply a brightness
+    /// filter through an 8-bit unpremultiplied matrix pass.
+    pub fn paint_brightness(&self, clip: Rect, factor: f64, draw: impl FnOnce(&Canvas)) {
+        if !factor.is_finite() || factor == 1.0 {
+            draw(self);
+            return;
+        }
+        let cr = self.cr;
+        let (x0, y0) = cr.user_to_device(clip.x, clip.y);
+        let (x1, y1) = cr.user_to_device(clip.x + clip.width, clip.y + clip.height);
+        let left = x0.floor();
+        let top = y0.floor();
+        let width = (x1.ceil() - left).max(1.0) as i32;
+        let height = (y1.ceil() - top).max(1.0) as i32;
+        let mut surface = match ImageSurface::create(Format::ARgb32, width, height) {
+            Ok(surface) => surface,
+            Err(_) => {
+                draw(self);
+                return;
+            }
+        };
+        let matrix = cr.matrix();
+        let local = cairo::Matrix::new(
+            matrix.xx(),
+            matrix.yx(),
+            matrix.xy(),
+            matrix.yy(),
+            matrix.x0() - left,
+            matrix.y0() - top,
+        );
+        {
+            let group_cr = Context::new(&surface).expect("image context");
+            group_cr.set_matrix(local);
+            group_cr.set_operator(Operator::Source);
+            group_cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            let _ = group_cr.paint();
+            group_cr.set_operator(Operator::Over);
+            draw(&Canvas::new(&group_cr));
+        }
+        apply_brightness_surface(&mut surface, factor);
+        let _ = cr.save();
+        cr.new_path();
+        cr.rectangle(clip.x, clip.y, clip.width, clip.height);
+        cr.clip();
+        let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+        let pattern = cr.source();
+        pattern.set_matrix(local);
+        let _ = cr.set_source(&pattern);
+        let _ = cr.paint();
+        let _ = cr.restore();
+    }
+
     /// Mark the target dirty for a widget with backdrop blur.
     /// Gtk draws a transparent blur pass before the widget's shadow and
     /// background; pixels do not change, but Cairo leaves its clear fast path.
@@ -1760,6 +1812,44 @@ fn build_layout(context: &pango::Context, text: &str, style: &TextStyle) -> Layo
     layout
 }
 
+/// Apply the Gsk brightness colour matrix to 8-bit unpremultiplied pixels.
+fn apply_brightness_surface(surface: &mut ImageSurface, factor: f64) {
+    let width = surface.width() as usize;
+    let height = surface.height() as usize;
+    let stride = surface.stride() as usize;
+    let Ok(mut data) = surface.data() else {
+        return;
+    };
+    let scale = factor as f32;
+    for y in 0..height {
+        for x in 0..width {
+            let offset = y * stride + x * 4;
+            let raw = u32::from_ne_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            let alpha = (f64::from((raw >> 24) & 0xff) / 255.0) as f32;
+            let out = if alpha == 0.0 {
+                0u32
+            } else {
+                let denominator = 255.0 * f64::from(alpha);
+                let red = (f64::from((raw >> 16) & 0xff) / denominator) as f32 * scale;
+                let green = (f64::from((raw >> 8) & 0xff) / denominator) as f32 * scale;
+                let blue = (f64::from(raw & 0xff) / denominator) as f32 * scale;
+                let a = alpha.min(1.0);
+                let out_a = (a * 255.0).round() as u32;
+                let out_r = (red.clamp(0.0, 1.0) * a * 255.0).round() as u32;
+                let out_g = (green.clamp(0.0, 1.0) * a * 255.0).round() as u32;
+                let out_b = (blue.clamp(0.0, 1.0) * a * 255.0).round() as u32;
+                (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b
+            };
+            data[offset..offset + 4].copy_from_slice(&out.to_ne_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1896,6 +1986,24 @@ mod tests {
         assert_eq!(surface_pixel(&surface, 1, 1), (255, 0, 0, 255));
         assert_eq!(surface_pixel(&surface, 2, 2), (255, 0, 0, 255));
         assert_eq!(surface_pixel(&surface, 3, 3), (0, 0, 0, 255));
+    }
+
+    #[test]
+    fn brightness_filter_clips_the_group_and_scales_colour() {
+        let (surface, cr) = Canvas::new_surface(4, 2).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        canvas.paint_brightness(Rect::new(1.0, 0.0, 2.0, 2.0), 1.5, |inner| {
+            inner.fill_rect(
+                Rect::new(0.0, 0.0, 4.0, 2.0),
+                Paint::from_rgb8(100, 80, 40, 1.0),
+            );
+        });
+        surface.flush();
+        assert_eq!(surface_pixel(&surface, 0, 0).3, 0);
+        assert_eq!(surface_pixel(&surface, 3, 0).3, 0);
+        assert_eq!(surface_pixel(&surface, 1, 1), (150, 120, 60, 255));
+        assert_eq!(surface_pixel(&surface, 2, 1), (150, 120, 60, 255));
     }
 
     #[test]

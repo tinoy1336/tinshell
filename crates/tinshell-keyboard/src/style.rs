@@ -89,8 +89,8 @@ impl KeyboardStyle {
         }
     }
 
-    /// Background and label colours for one key in its current visual state.
-    pub fn key_colours(&self, is_action: bool, state: KeyVisualState) -> (Paint, Paint) {
+    /// Unfiltered background and label colours for one key in its visual state.
+    pub fn key_base_colours(&self, is_action: bool, state: KeyVisualState) -> (Paint, Paint) {
         let background = if state.pressed || state.shift_active {
             self.key_pressed
         } else if is_action {
@@ -98,7 +98,12 @@ impl KeyboardStyle {
         } else {
             self.key
         };
-        let brightness = if state.shift_active {
+        (background, self.text)
+    }
+
+    /// Brightness filter factor for one key state.
+    pub fn key_brightness(state: KeyVisualState) -> f64 {
+        if state.shift_active {
             1.5
         } else if state.pressed {
             1.4
@@ -106,11 +111,14 @@ impl KeyboardStyle {
             1.15
         } else {
             1.0
-        };
-        (
-            brighten(background, brightness),
-            brighten(self.text, brightness),
-        )
+        }
+    }
+
+    /// Background and label colours for one key in its current visual state.
+    pub fn key_colours(&self, is_action: bool, state: KeyVisualState) -> (Paint, Paint) {
+        let (background, text) = self.key_base_colours(is_action, state);
+        let brightness = Self::key_brightness(state);
+        (brighten(background, brightness), brighten(text, brightness))
     }
 }
 
@@ -270,6 +278,37 @@ mod tests {
         assert_eq!(
             css,
             "\n/* ── keyboard dynamic tokens (config.appearance.*) ── */\nwindow.keyboard-main .keyboard-root {\n  background: rgba(23, 26, 33, 0.72);\n  /* The frost: the compositor blurs a widget's region only when its\n     stylesheet asks for a background effect. */\n  backdrop-filter: blur(var(--tinshell-blur));\n}\nwindow.keyboard-main .keycap {\n  background: rgba(43, 46, 59, 0.9);\n  color: rgba(235, 237, 242, 1);\n}\nwindow.keyboard-main .keycap.action {\n  background: rgba(31, 33, 43, 0.9);\n}\nwindow.keyboard-main .keycap:active,\nwindow.keyboard-main .keycap.pressed,\nwindow.keyboard-main .keycap.shift-active {\n  background: rgba(84, 97, 133, 0.95);\n  color: rgba(235, 237, 242, 1);\n}\n"
+        );
+    }
+
+    #[test]
+    fn key_brightness_matches_state_precedence() {
+        assert_eq!(
+            KeyboardStyle::key_brightness(KeyVisualState::default()),
+            1.0
+        );
+        assert_eq!(
+            KeyboardStyle::key_brightness(KeyVisualState {
+                hovered: true,
+                ..Default::default()
+            }),
+            1.15
+        );
+        assert_eq!(
+            KeyboardStyle::key_brightness(KeyVisualState {
+                hovered: true,
+                pressed: true,
+                shift_active: false,
+            }),
+            1.4
+        );
+        assert_eq!(
+            KeyboardStyle::key_brightness(KeyVisualState {
+                pressed: true,
+                shift_active: true,
+                ..Default::default()
+            }),
+            1.5
         );
     }
 

@@ -158,27 +158,36 @@ pub fn draw_keyboard(
             pressed: view.pressed.contains(&placement.id),
             shift_active,
         };
-        let (background, text_colour) = style.key_colours(key.action.is_some(), state);
-        canvas.fill_rounded_rect(rect, CornerRadii::uniform(style.key_radius), background);
-
-        let label = key.display_label();
-        if label.is_empty() {
-            continue;
-        }
-        let mut text_style = TextStyle::new(KEY_FONT_SIZE, text_colour);
-        text_style.family = style.font_family.clone();
-        text_style.weight = TextStyleWeight::SemiBold;
-        let layout = canvas.pango_layout_logical(label, &text_style);
-        let metrics = canvas.layout_metrics(&layout);
-        let x = match key.align {
-            crate::layout::KeyAlign::Left => rect.x + ALIGN_MARGIN,
-            crate::layout::KeyAlign::Right => rect.right() - ALIGN_MARGIN - metrics.logical_width,
-            crate::layout::KeyAlign::Center => {
-                rect.x + ((rect.width - metrics.logical_width) / 2.0).floor()
+        let (background, text_colour) = style.key_base_colours(key.action.is_some(), state);
+        let brightness = KeyboardStyle::key_brightness(state);
+        let draw_key = |target: &Canvas| {
+            target.fill_rounded_rect(rect, CornerRadii::uniform(style.key_radius), background);
+            let label = key.display_label();
+            if label.is_empty() {
+                return;
             }
+            let mut text_style = TextStyle::new(KEY_FONT_SIZE, text_colour);
+            text_style.family = style.font_family.clone();
+            text_style.weight = TextStyleWeight::SemiBold;
+            let layout = target.pango_layout_logical(label, &text_style);
+            let metrics = target.layout_metrics(&layout);
+            let x = match key.align {
+                crate::layout::KeyAlign::Left => rect.x + ALIGN_MARGIN,
+                crate::layout::KeyAlign::Right => {
+                    rect.right() - ALIGN_MARGIN - metrics.logical_width
+                }
+                crate::layout::KeyAlign::Center => {
+                    rect.x + ((rect.width - metrics.logical_width) / 2.0).floor()
+                }
+            };
+            let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
+            target.draw_layout(x, y, &layout);
         };
-        let y = rect.y + ((rect.height - metrics.logical_height) / 2.0).floor();
-        canvas.draw_layout(x, y, &layout);
+        if brightness == 1.0 {
+            draw_key(canvas);
+        } else {
+            canvas.paint_brightness(rect, brightness, draw_key);
+        }
     }
     let _ = &view.repeat_active;
 }

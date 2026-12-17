@@ -25,11 +25,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let value: serde_json::Value = serde_json::from_str(&text)?;
     let style = KeyboardStyle::from_value(&value);
 
-    for name in ["keyboard-standard-none", "keyboard-thumbs-none"] {
-        let layout = name.strip_prefix("keyboard-").unwrap();
-        let layout_name = layout.split('-').next().unwrap();
+    let scenarios: [(&str, &str); 7] = [
+        ("keyboard-standard-none", "standard"),
+        ("keyboard-standard-shift", "standard"),
+        ("keyboard-standard-caps", "standard"),
+        ("keyboard-thumbs-none", "thumbs"),
+        ("keyboard-thumbs-shift", "thumbs"),
+        ("keyboard-hover", "standard"),
+        ("keyboard-pressed", "standard"),
+    ];
+    for (name, layout_name) in scenarios {
         let mut view = tinshell_keyboard::render::KeyboardView::new(layout_name);
-        view.monitor_width = 0.0;
+        view.monitor_width = if name.ends_with("-none") { 0.0 } else { 1440.0 };
+        match name {
+            "keyboard-standard-shift" | "keyboard-thumbs-shift" => view.shift = true,
+            "keyboard-standard-caps" => view.caps = true,
+            "keyboard-hover" => {
+                let frame = view.frame().ok_or("missing keyboard frame")?;
+                view.hovered = frame.find_label("a").map(|key| key.id);
+            }
+            "keyboard-pressed" => {
+                let frame = view.frame().ok_or("missing keyboard frame")?;
+                if let Some(key) = frame.find_label("a") {
+                    view.pressed.insert(key.id);
+                }
+            }
+            _ => {}
+        }
         let png = render_png(&view, &style, HEIGHT, 2.0)?;
         let path = out.join(format!("{name}.png"));
         std::fs::write(&path, png)?;
