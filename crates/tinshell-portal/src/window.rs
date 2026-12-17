@@ -434,6 +434,7 @@ impl ChooserWindow {
     pub fn begin_path_edit(&mut self) {
         self.path_editing = true;
         self.path_input.set_text(self.path.clone());
+        self.path_input.select_all();
         self.focus = Focus::Path;
     }
 

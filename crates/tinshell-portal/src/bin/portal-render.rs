@@ -161,6 +161,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ChooserOptions::default()
             },
         ),
+        (
+            "portal-selected",
+            ChooserMode::OpenFile,
+            ChooserOptions {
+                title: "Open File".into(),
+                accept_label: Some("Open".into()),
+                current_folder: Some(listing.to_string_lossy().into_owned()),
+                ..ChooserOptions::default()
+            },
+        ),
+        (
+            "portal-path-edit",
+            ChooserMode::OpenFile,
+            ChooserOptions {
+                title: "Open File".into(),
+                accept_label: Some("Open".into()),
+                current_folder: Some(listing.to_string_lossy().into_owned()),
+                ..ChooserOptions::default()
+            },
+        ),
+        (
+            "portal-cancel-hover",
+            ChooserMode::OpenFile,
+            ChooserOptions {
+                title: "Open File".into(),
+                accept_label: Some("Open".into()),
+                current_folder: Some(listing.to_string_lossy().into_owned()),
+                ..ChooserOptions::default()
+            },
+        ),
     ];
     for (name, mode, options) in scenarios {
         let mut window = ChooserWindow::new(mode, options, PortalSettings::defaults(), &paths);
@@ -169,8 +199,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window.display_path = Some(format!("/tmp/tinshell-harness-portal{suffix}"));
             window.fixture_free_bytes = Some(64 * 1024 * 1024);
         }
+        let mut hover = ChooserHover::default();
+        match name {
+            "portal-selected" => {
+                window.select_row(1, false, false);
+            }
+            "portal-path-edit" => {
+                window.begin_path_edit();
+                let shown = window
+                    .display_path
+                    .clone()
+                    .unwrap_or_else(|| window.path.clone());
+                window.path_input.set_text(shown);
+                window.path_input.select_all();
+            }
+            "portal-cancel-hover" => {
+                hover.cancel = true;
+            }
+            _ => {}
+        }
         let png = HeadlessSurface::render_png(RenderTarget::new(630.0, 420.0, 2.0), |canvas| {
-            draw_chooser(canvas, &window, &ChooserHover::default());
+            draw_chooser(canvas, &window, &hover);
         })?;
         let path = out.join(format!("{name}.png"));
         std::fs::write(&path, png)?;

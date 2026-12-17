@@ -186,7 +186,7 @@ impl ChooserLayout {
         let up_button = Rect::new(75.0, 6.0, 32.0, 34.0);
         let hidden_button = Rect::new(width - 75.0, 6.0, 32.0, 34.0);
         let reload_button = Rect::new(width - 41.0, 6.0, 32.0, 34.0);
-        let path_area = Rect::new(110.0, 6.0, (width - 126.0).max(0.0), 34.0);
+        let path_area = Rect::new(110.0, 6.0, (width - 186.0).max(0.0), 34.0);
         let has_filter = window.active_filter_name().is_some();
         let inner_action_height = if has_filter { 39.0 } else { 37.0 };
         let action_height = inner_action_height + 12.0;
@@ -603,22 +603,39 @@ fn draw_path_bar(
 ) {
     let area = layout.path_area;
     if window.path_editing {
-        canvas.fill_rounded_rect(area, CornerRadii::uniform(8.0), palette.card);
-        canvas.stroke_rounded_rect(area, CornerRadii::uniform(8.0), palette.dim, 1.0);
+        canvas.fill_gsk_border(area, CornerRadii::uniform(8.0), 1.0, palette.dim);
         let text_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Normal);
         let inner = Rect::new(
-            area.x + 8.0,
+            area.x + 9.0,
             area.y + 3.0,
-            (area.width - 16.0).max(0.0),
+            (area.width - 18.0).max(0.0),
             28.0,
         );
-        draw_text(
-            canvas,
-            inner,
-            window.path_input.text(),
-            &text_style,
-            TextAlign::Left,
-        );
+        let text = window.path_input.text();
+        draw_text(canvas, inner, text, &text_style, TextAlign::Left);
+        if let Some((start, end)) = window.path_input.selection() {
+            let layout_obj = canvas.pango_layout_logical(text, &text_style);
+            let metrics = canvas.layout_metrics(&layout_obj);
+            let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout_obj);
+            let y = inner.y + ((inner.height - f64::from(pixel_h)) / 2.0).floor();
+            let chars: Vec<char> = text.chars().collect();
+            let prefix: String = chars[..start.min(chars.len())].iter().collect();
+            let selected: String = chars[start.min(chars.len())..end.min(chars.len())]
+                .iter()
+                .collect();
+            let prefix_layout = canvas.pango_layout_logical(&prefix, &text_style);
+            let prefix_width = canvas.layout_metrics(&prefix_layout).logical_width;
+            let selected_layout = canvas.pango_layout_logical(&selected, &text_style);
+            let selected_width = if start == 0 && end == chars.len() {
+                f64::from(pixel_w)
+            } else {
+                canvas.layout_metrics(&selected_layout).logical_width.ceil()
+            };
+            let x = inner.x + prefix_width.round();
+            let width = selected_width.min((inner.right() - x).max(0.0));
+            let height = metrics.logical_height.floor();
+            canvas.fill_rect(Rect::new(x, y, width, height), palette.selection);
+        }
         return;
     }
     let mut x = area.x;
@@ -1508,6 +1525,30 @@ mod tests {
         )
         .unwrap();
         assert_ne!(edit, empty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn path_edit_selects_text_and_fits_the_header_title_slot() {
+        let (paths, dir, home) = fixture("path-edit");
+        let mut window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        assert_eq!(layout.path_area, Rect::new(110.0, 6.0, 444.0, 34.0));
+        assert!(layout.path_area.right() < layout.hidden_button.x);
+        let base = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.begin_path_edit();
+        assert_eq!(
+            window.path_input.selection(),
+            Some((0, window.path_input.char_count()))
+        );
+        let selected = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(pixel(&base, 553, 20), pixel(&selected, 553, 20));
+        let (red, _, blue, _) = pixel(&selected, 125, 14);
+        assert!(blue > red, "selected path text carries the selection fill");
+        window.path_input.clear_selection();
+        let unselected = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(selected, unselected);
+        assert_eq!(pixel(&selected, 125, 31), pixel(&unselected, 125, 31));
         let _ = std::fs::remove_dir_all(dir);
     }
 
