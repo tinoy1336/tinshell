@@ -850,6 +850,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
     let ty = CARD_PADDING * sy;
     let content = |rect: Rect| to_content_rect(rect, w, h);
     let cr = canvas.context();
+    canvas.mark_backdrop_filter();
     let _ = cr.save();
     cr.translate(tx, ty);
     cr.scale(sx, sy);

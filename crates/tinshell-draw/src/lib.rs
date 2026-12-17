@@ -1084,6 +1084,13 @@ impl<'a> Canvas<'a> {
         let _ = self.cr.paint_with_alpha(alpha);
     }
 
+    /// Mark the target dirty for a widget with backdrop blur.
+    /// Gtk draws a transparent blur pass before the widget's shadow and
+    /// background; pixels do not change, but Cairo leaves its clear fast path.
+    pub fn mark_backdrop_filter(&self) {
+        self.cr.target().mark_dirty();
+    }
+
     /// Paint a translucent glass fill and return its blur request.
     pub fn fill_frost(&self, rect: Rect, radii: CornerRadii, frost: &Frost) -> Frost {
         self.fill_rounded_rect(rect, radii, frost.colour);

@@ -136,38 +136,186 @@ fn rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), colour);
 }
 
-fn rounded_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
-    canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
-}
-
-// Gtk paints the backdrop-filter copy layer with a ten-device-pixel rim whose
-// partial edge rows composite one step lower than the interior.
-fn rounded_backdrop_masked(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+fn rounded_clipped(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     let cr = canvas.context();
-    let matrix = cr.matrix();
-    let dx0 = matrix.xx() * rect.x + matrix.x0();
-    let dx1 = matrix.xx() * (rect.x + rect.width) + matrix.x0();
-    let dy0 = matrix.yy() * rect.y + matrix.y0();
-    let dy1 = matrix.yy() * (rect.y + rect.height) + matrix.y0();
-    let inner = Rect::new(
-        (dx0.round() + 10.0 - matrix.x0()) / matrix.xx(),
-        (dy0.round() + 11.0 - matrix.y0()) / matrix.yy(),
-        ((dx1.round() - 10.0) - (dx0.round() + 10.0)) / matrix.xx(),
-        ((dy1.round() - 9.0) - (dy0.round() + 11.0)) / matrix.yy(),
-    );
     let _ = cr.save();
-    cr.set_fill_rule(cairo::FillRule::EvenOdd);
     cr.new_path();
     canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
-    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(0.0));
     cr.clip();
-    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a * 0.995);
-    let _ = cr.paint();
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+    let _ = cr.fill();
     let _ = cr.restore();
+}
+
+/// CSS backdrop blur radius in scene pixels.
+const BACKDROP_BLUR_STD_DEV: f64 = 20.0;
+/// Gaussian-to-three-box-blur conversion factor from Gsk.
+const GAUSSIAN_SCALE_FACTOR: f64 = 1.879_971_205_973_250_4;
+
+fn blur_compute_pixels(radius: f64) -> f64 {
+    (radius * GAUSSIAN_SCALE_FACTOR * 1.5 + 0.5).floor()
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    if right <= x || bottom <= y {
+        None
+    } else {
+        Some(Rect::new(x, y, right - x, bottom - y))
+    }
+}
+
+fn blur_once(
+    data: &mut [u8],
+    tmp: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    radius: usize,
+    div: &[u8],
+) {
+    let kernel = radius * 2 + 1;
+    let radius_plus_one = radius + 1;
+    for y in 0..height {
+        let row = y * stride;
+        let mut sums = [0i32; 4];
+        for i in 0..kernel {
+            let sx = (i as isize - radius as isize).clamp(0, width as isize - 1) as usize;
+            for ch in 0..4 {
+                sums[ch] += i32::from(data[row + sx * 4 + ch]);
+            }
+        }
+        for x in 0..width {
+            for ch in 0..4 {
+                tmp[row + x * 4 + ch] = div[sums[ch] as usize];
+            }
+            let add = (x + radius_plus_one).min(width - 1);
+            let remove = x.saturating_sub(radius);
+            for ch in 0..4 {
+                sums[ch] += i32::from(data[row + add * 4 + ch]);
+                sums[ch] -= i32::from(data[row + remove * 4 + ch]);
+            }
+        }
+    }
+    for x in 0..width {
+        let mut sums = [0i32; 4];
+        for i in 0..kernel {
+            let sy = (i as isize - radius as isize).clamp(0, height as isize - 1) as usize;
+            for ch in 0..4 {
+                sums[ch] += i32::from(tmp[sy * stride + x * 4 + ch]);
+            }
+        }
+        for y in 0..height {
+            for ch in 0..4 {
+                data[y * stride + x * 4 + ch] = div[sums[ch] as usize];
+            }
+            let add = (y + radius_plus_one).min(height - 1);
+            let remove = y.saturating_sub(radius);
+            for ch in 0..4 {
+                sums[ch] += i32::from(tmp[add * stride + x * 4 + ch]);
+                sums[ch] -= i32::from(tmp[remove * stride + x * 4 + ch]);
+            }
+        }
+    }
+}
+
+fn blur_argb32(surface: &mut cairo::ImageSurface, radius: usize, iterations: usize) {
+    let width = surface.width() as usize;
+    let height = surface.height() as usize;
+    let stride = surface.stride() as usize;
+    let kernel = radius * 2 + 1;
+    let mut div = vec![0u8; 256 * kernel];
+    for (i, entry) in div.iter_mut().enumerate() {
+        *entry = (i / kernel) as u8;
+    }
+    let mut tmp = vec![0u8; stride * height];
+    let Ok(mut data) = surface.data() else {
+        return;
+    };
+    for _ in 0..iterations {
+        blur_once(data.as_mut(), &mut tmp, width, height, stride, radius, &div);
+    }
+    drop(data);
+    surface.mark_dirty();
+}
+
+// Gtk's Cairo renderer draws the pasted background through a blur node sized
+// and offset in user coordinates, then scales that surface onto the target.
+// The card backdrop reproduces that node: the pasted panel fill is confined to
+// the repeat bounds, blurred in the node surface, and composited under the
+// card's rounded clip.
+fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
-    canvas.gsk_rounded_rect_path(inner, CornerRadii::uniform(0.0));
-    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
+    cr.clip();
+    let Ok((x1, y1, x2, y2)) = cr.clip_extents() else {
+        let _ = cr.restore();
+        return;
+    };
+    let clip_radius = blur_compute_pixels(BACKDROP_BLUR_STD_DEV);
+    let extra = clip_radius;
+    let repeat_bounds = Rect::new(
+        rect.x - extra,
+        rect.y - extra,
+        rect.width + extra * 2.0,
+        rect.height + extra * 2.0,
+    );
+    let node_bounds = Rect::new(
+        repeat_bounds.x - clip_radius,
+        repeat_bounds.y - clip_radius,
+        repeat_bounds.width + clip_radius * 2.0,
+        repeat_bounds.height + clip_radius * 2.0,
+    );
+    let blur_bounds = intersect(
+        Rect::new(
+            x1 - clip_radius,
+            y1 - clip_radius,
+            x2 - x1 + clip_radius * 2.0,
+            y2 - y1 + clip_radius * 2.0,
+        ),
+        node_bounds,
+    );
+    let Some(blur_bounds) = blur_bounds else {
+        let _ = cr.restore();
+        return;
+    };
+    let width = blur_bounds.width.ceil() as i32;
+    let height = blur_bounds.height.ceil() as i32;
+    if width <= 0 || height <= 0 {
+        let _ = cr.restore();
+        return;
+    }
+    let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height) else {
+        let _ = cr.restore();
+        return;
+    };
+    surface.set_device_offset(-blur_bounds.x, -blur_bounds.y);
+    let Ok(surface_cr) = cairo::Context::new(&surface) else {
+        let _ = cr.restore();
+        return;
+    };
+    if let Ok((cx1, cy1, cx2, cy2)) = surface_cr.clip_extents()
+        && let Some(fill) = intersect(Rect::new(cx1, cy1, cx2 - cx1, cy2 - cy1), repeat_bounds)
+    {
+        surface_cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+        surface_cr.rectangle(fill.x, fill.y, fill.width, fill.height);
+        let _ = surface_cr.fill();
+    }
+    drop(surface_cr);
+    blur_argb32(&mut surface, BACKDROP_BLUR_STD_DEV.ceil() as usize, 3);
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    cr.rectangle(
+        node_bounds.x,
+        node_bounds.y,
+        node_bounds.width,
+        node_bounds.height,
+    );
     let _ = cr.fill();
     let _ = cr.restore();
 }
@@ -482,14 +630,14 @@ fn centre_card(
         Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5)
     };
     let card = Rect::new(16.0, y, 468.0, height);
-    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 16.0 / 255.0, 0.5);
-    rounded_backdrop_masked(canvas, card, 14.0, backdrop);
+    let backdrop = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
+    painted_backdrop_blur(canvas, card, 14.0, backdrop);
     if critical {
         crate::shadow::draw_critical_shadow(canvas, card, 14.0, paint(style, style.accent));
     } else {
         crate::shadow::draw_card_shadow(canvas, card, 14.0);
     }
-    rounded_masked(canvas, card, 14.0, fill);
+    rounded_clipped(canvas, card, 14.0, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
@@ -585,6 +733,7 @@ pub fn render_scenario(
     };
     let target = RenderTarget::new(width, height, 2.0);
     HeadlessSurface::render_png(target, |canvas| {
+        canvas.mark_backdrop_filter();
         let cr = canvas.context();
         let _ = cr.save();
         match scenario {
@@ -593,7 +742,10 @@ pub fn render_scenario(
             | NotificationScenario::CentreDndOn => {
                 let scene_w = 500.0;
                 let scene_h = height + 16.0;
-                cr.scale(width / scene_w, height / scene_h);
+                cr.scale(
+                    f64::from((width / scene_w) as f32),
+                    f64::from((height / scene_h) as f32),
+                );
                 let panel = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
                 canvas.fill_rounded_rect_masked(
                     Rect::new(0.0, 0.0, scene_w, scene_h),
