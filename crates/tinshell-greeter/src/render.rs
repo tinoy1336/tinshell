@@ -246,7 +246,7 @@ pub fn card_layout(scene: &CardScene<'_>) -> CardLayout {
     let password_field = Rect::new(0.0, cursor_y, field_width, FIELD_HEIGHT);
     cursor_y += FIELD_HEIGHT + FIELD_MARGIN_BOTTOM;
     let submit = Rect::new(
-        field_width - FIELD_PAD_X - SUBMIT_BOX,
+        field_width - 1.0 - FIELD_PAD_X - SUBMIT_BOX,
         password_field.y + (FIELD_HEIGHT - SUBMIT_BOX) / 2.0,
         SUBMIT_BOX,
         SUBMIT_BOX,
@@ -423,26 +423,30 @@ fn draw_shadowed_line(
     let layout = canvas.pango_layout_logical(text, &style_fit);
     let metrics = canvas.layout_metrics(&layout);
     let x = if align_center {
-        rect.x + (rect.width - metrics.logical_width) / 2.0
+        rect.x + (rect.width - metrics.logical_width.ceil()) / 2.0
     } else {
         rect.x
     };
     let y = rect.y - 1.0;
     let mut shadow_style = style_fit;
-    shadow_style.colour = Paint::new(1.0, 1.0, 1.0, 1.0);
+    shadow_style.colour = shadow;
     let shadow_layout = canvas.pango_layout_logical(text, &shadow_style);
+    let shadow_metrics = canvas.layout_metrics(&shadow_layout);
     draw_text_shadow(
         canvas,
         &shadow_layout,
         x,
         y + shadow_offset,
-        &metrics,
+        &shadow_metrics,
         shadow,
         TEXT_SHADOW_BLUR,
     );
     canvas.draw_layout(x, y, &layout);
 }
 
+const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
+
+/// Gsk draws text shadows as a blurred logical-resolution glyph node.
 fn draw_text_shadow(
     canvas: &Canvas,
     layout: &tinshell_ui::pango::Layout,
@@ -455,121 +459,91 @@ fn draw_text_shadow(
     if shadow.a <= 0.0 {
         return;
     }
-    let radius = (blur * 1.0) as i32;
-    let clip_radius = (blur * 1.0 * GAUSSIAN_SCALE * 1.5 + 0.5).floor().max(0.0);
-    let margin = clip_radius + 2.0;
-    let origin_x = (x + metrics.logical_x - margin).floor();
-    let origin_y = (y + metrics.logical_y - margin).floor();
-    let width = (metrics.logical_width + margin * 2.0).ceil().max(1.0) as i32;
-    let height = (metrics.logical_height + margin * 2.0).ceil().max(1.0) as i32;
-    let mut mask = match ImageSurface::create(cairo::Format::A8, width, height) {
+    let cr = canvas.context();
+    let radius = blur as i32;
+    let clip_radius = (0.5 * blur * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
+    let child_x = x + metrics.ink_x;
+    let child_y = y + metrics.ink_y;
+    let child_w = metrics.ink_width;
+    let child_h = metrics.ink_height;
+    let origin_x = child_x - clip_radius;
+    let origin_y = child_y - clip_radius;
+    let bounds_w = child_w + clip_radius * 2.0;
+    let bounds_h = child_h + clip_radius * 2.0;
+    let width = bounds_w.ceil().max(1.0) as i32;
+    let height = bounds_h.ceil().max(1.0) as i32;
+    let mut surface = match ImageSurface::create(cairo::Format::ARgb32, width, height) {
         Ok(surface) => surface,
         Err(_) => return,
     };
+    surface.set_device_offset(-origin_x, -origin_y);
     {
-        let Ok(mask_cr) = cairo::Context::new(&mask) else {
+        let Ok(mask_cr) = cairo::Context::new(&surface) else {
             return;
         };
-        mask_cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-        let _ = mask_cr.save();
-        mask_cr.translate(x - origin_x, y - origin_y);
+        mask_cr.translate(x, y);
         tinshell_ui::pangocairo::functions::show_layout(&mask_cr, layout);
-        let _ = mask_cr.restore();
     }
-    mask.flush();
+    surface.flush();
     if radius > 1 {
-        let stride = mask.stride() as usize;
-        let height_px = mask.height() as usize;
-        if let Ok(mut data) = mask.data() {
-            box_blur_flags(&mut data, stride, height_px, radius, true, true);
+        let width_px = width as usize;
+        let height_px = height as usize;
+        let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
+        if let Ok(mut data) = surface.data() {
+            blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
         }
-        mask.mark_dirty();
+        surface.mark_dirty();
     }
-    let cr = canvas.context();
     let _ = cr.save();
-    cr.translate(origin_x, origin_y + 0.25);
-    let pattern = cairo::SurfacePattern::create(&mask);
-    cr.set_source_rgba(shadow.r, shadow.g, shadow.b, shadow.a);
-    let _ = cr.mask(&pattern);
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    cr.new_path();
+    cr.rectangle(origin_x, origin_y, bounds_w, bounds_h);
+    let _ = cr.fill();
     let _ = cr.restore();
 }
 
-const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
-
-fn box_blur_flags(
-    buffer: &mut [u8],
-    stride: usize,
-    height: usize,
-    radius: i32,
-    blur_x: bool,
-    blur_y: bool,
-) {
-    if radius <= 1 || stride == 0 || height == 0 || (!blur_x && !blur_y) {
+fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, iterations: usize) {
+    if width == 0 || height == 0 {
         return;
     }
-    let d = (GAUSSIAN_SCALE * f64::from(radius)) as usize;
-    if d == 0 {
-        return;
-    }
-    let width = stride;
-    let mut flipped = vec![0u8; width * height];
-    if blur_y {
-        flip_buffer(&mut flipped, buffer, width, height);
-        blur_rows(&mut flipped, buffer, height, width, d);
-        flip_buffer(buffer, &flipped, height, width);
-    }
-    if blur_x {
-        blur_rows(buffer, &mut flipped, width, height, d);
-    }
-}
-
-fn flip_buffer(dst: &mut [u8], src: &[u8], width: usize, height: usize) {
-    for y in 0..height {
+    let kernel = 2 * radius + 1;
+    let stride = width * 4;
+    let mut tmp = vec![0u8; stride * height];
+    for _ in 0..iterations {
+        for y in 0..height {
+            let row = y * stride;
+            for x in 0..width {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sx = (x + i).saturating_sub(radius).min(width - 1);
+                    let offset = row + sx * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(buffer[offset + c]);
+                    }
+                }
+                let dest = row + x * 4;
+                for c in 0..4 {
+                    tmp[dest + c] = (sum[c] / kernel) as u8;
+                }
+            }
+        }
         for x in 0..width {
-            dst[x * height + y] = src[y * width + x];
-        }
-    }
-}
-
-fn blur_rows(dst: &mut [u8], tmp: &mut [u8], width: usize, height: usize, d: usize) {
-    for y in 0..height {
-        let start = y * width;
-        let row = &mut dst[start..start + width];
-        let temp = &mut tmp[..width];
-        if d % 2 == 1 {
-            blur_xspan(row, temp, width, d, 0);
-            blur_xspan(row, temp, width, d, 0);
-            blur_xspan(row, temp, width, d, 0);
-        } else {
-            blur_xspan(row, temp, width, d, 1);
-            blur_xspan(row, temp, width, d, -1);
-            blur_xspan(row, temp, width, d + 1, 0);
-        }
-    }
-}
-
-fn blur_xspan(row: &mut [u8], tmp: &mut [u8], width: usize, d: usize, shift: i32) {
-    let offset = if d % 2 == 1 {
-        (d / 2) as i32
-    } else {
-        ((d as i32) - shift) / 2
-    };
-    let mut sum: i32 = 0;
-    for i in (offset - d as i32)..(width as i32 + offset) {
-        if i >= 0 && (i as usize) < width {
-            sum += i32::from(row[i as usize]);
-        }
-        if i >= offset {
-            if i >= d as i32 {
-                sum -= i32::from(row[(i - d as i32) as usize]);
-            }
-            let idx = (i - offset) as usize;
-            if idx < width {
-                tmp[idx] = ((sum + (d as i32) / 2) / (d as i32)) as u8;
+            for y in 0..height {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sy = (y + i).saturating_sub(radius).min(height - 1);
+                    let offset = sy * stride + x * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(tmp[offset + c]);
+                    }
+                }
+                let dest = y * stride + x * 4;
+                for c in 0..4 {
+                    buffer[dest + c] = (sum[c] / kernel) as u8;
+                }
             }
         }
     }
-    row.copy_from_slice(&tmp[..width]);
 }
 
 fn draw_field(
@@ -610,18 +584,18 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
     canvas.context().clip();
     if spec.text.is_empty() {
         if !spec.placeholder.is_empty() {
-            let style = style_for(
-                palette,
-                spec.size,
-                palette.text.with_alpha(palette.text.a * 0.55),
-                TextStyleWeight::Normal,
-            );
+            let style = style_for(palette, spec.size, palette.text, TextStyleWeight::Normal);
             let mut fitted = style.clone();
             fitted.wrap_width = Some(inner.width);
             let layout = canvas.pango_layout_logical(spec.placeholder, &fitted);
             let metrics = canvas.layout_metrics(&layout);
-            let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
-            canvas.draw_layout(inner.x, y, &layout);
+            // Gtk centres entry text using its integer pixel height.
+            let text_height = metrics.logical_height.round();
+            let y = inner.y + (inner.height - text_height) / 2.0;
+            // Gtk draws placeholders with group opacity over the entry colour.
+            canvas.paint_group(0.55, |group| {
+                group.draw_layout(inner.x, y, &layout);
+            });
         }
     } else {
         let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
@@ -630,8 +604,10 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
         fitted.ellipsize = true;
         let layout = canvas.pango_layout_logical(spec.text, &fitted);
         let metrics = canvas.layout_metrics(&layout);
-        let y = inner.y + (inner.height - metrics.logical_height) / 2.0;
-        canvas.draw_text(inner.x, y, spec.text, &fitted);
+        // Gtk centres entry text using its integer pixel height.
+        let text_height = metrics.logical_height.round();
+        let y = inner.y + (inner.height - text_height) / 2.0;
+        canvas.draw_layout(inner.x, y, &layout);
     }
     if spec.focused {
         let visible: String = spec.text.chars().take(spec.cursor_chars).collect();
@@ -659,6 +635,13 @@ fn draw_glyph_box(
     palette: &GreeterPalette,
 ) {
     let style = UiStyle::builtin();
+    let mut options = cairo::FontOptions::new().expect("font options should be creatable");
+    options.set_antialias(cairo::Antialias::Gray);
+    options.set_hint_style(cairo::HintStyle::Slight);
+    // Gtk's Cairo drawing areas hint metrics; toy text matches only with it on.
+    options.set_hint_metrics(cairo::HintMetrics::On);
+    let cr = canvas.context();
+    let _ = cr.save();
     let mut colour = colour;
     if hovered {
         colour = colour.with_alpha(1.0);
@@ -672,16 +655,38 @@ fn draw_glyph_box(
             paint_with_alpha(palette.accent, palette.glow_alpha * 0.36),
         );
     }
-    let _ = canvas.draw_glyph(
-        rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
-        glyph,
-        &style.font_family,
-        size,
-        colour,
-        TextStyleWeight::Normal,
-        None,
-    );
+    // Gtk snapshots Cairo drawing areas through a logical-resolution recording surface.
+    if let Ok(recording) = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+        )),
+    ) && let Ok(rec_cr) = cairo::Context::new(&recording)
+    {
+        rec_cr.set_font_options(&options);
+        rec_cr.select_font_face(
+            &style.font_family,
+            cairo::FontSlant::Normal,
+            cairo::FontWeight::Normal,
+        );
+        rec_cr.set_font_size(size);
+        if let Ok(extents) = rec_cr.text_extents(glyph) {
+            let cx = rect.x + rect.width / 2.0;
+            let cy = rect.y + rect.height / 2.0;
+            rec_cr.move_to(
+                cx - extents.width() / 2.0 - extents.x_bearing(),
+                cy - extents.height() / 2.0 - extents.y_bearing(),
+            );
+            rec_cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a.min(1.0));
+            let _ = rec_cr.show_text(glyph);
+        }
+        let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+        let _ = cr.paint();
+    }
+    let _ = cr.restore();
 }
 
 fn draw_session_row(
@@ -714,10 +719,21 @@ fn draw_session_row(
         };
         canvas.fill_gsk_border(*rect, radii, 1.0, border);
         if let Some(session) = state.sessions.get(index) {
-            let metrics = measure_text(&session.name, &style, Some(rect.width));
-            let y = rect.y + (rect.height - metrics.1) / 2.0 - 1.0;
-            let centred = Rect::new(rect.x, y, rect.width, metrics.1);
-            draw_text_at(canvas, centred, &session.name, &style, true);
+            // Gtk centres the label inside the integer-pixel content box.
+            let content_x = rect.x + 1.0 + SESSION_PAD_X;
+            let content_y = rect.y + 1.0 + SESSION_PAD_Y;
+            let content_w = (rect.width - 2.0 - SESSION_PAD_X * 2.0).max(0.0);
+            let content_h = (rect.height - 2.0 - SESSION_PAD_Y * 2.0).max(0.0);
+            let mut fitted = style.clone();
+            fitted.wrap_width = Some(content_w);
+            let layout = canvas.pango_layout_logical(&session.name, &fitted);
+            let metrics = canvas.layout_metrics(&layout);
+            let x = content_x + ((content_w - metrics.logical_width) / 2.0).floor().max(0.0);
+            let y = content_y
+                + ((content_h - metrics.logical_height) / 2.0)
+                    .floor()
+                    .max(0.0);
+            canvas.draw_layout(x, y, &layout);
         }
     }
 }
@@ -774,10 +790,15 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
 
     if let (Some(time_rect), Some(date_rect)) = (layout.clock_time, layout.clock_date) {
         let time_style = style_for(palette, TIME_SIZE, palette.text, TextStyleWeight::Bold);
-        let date_style = style_for(palette, DATE_SIZE, palette.text, TextStyleWeight::Normal);
-        canvas.paint_group(body_alpha, |group| {
+        let date_style = style_for(
+            palette,
+            DATE_SIZE,
+            Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 0.95),
+            TextStyleWeight::Normal,
+        );
+        let draw_clock = |target: &Canvas| {
             draw_shadowed_line(
-                group,
+                target,
                 time_rect,
                 &card_scene.clock_time,
                 &time_style,
@@ -786,7 +807,7 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
                 true,
             );
             draw_shadowed_line(
-                group,
+                target,
                 date_rect,
                 &card_scene.clock_date,
                 &date_style,
@@ -794,7 +815,12 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
                 shadow_offset,
                 true,
             );
-        });
+        };
+        if body_alpha >= 1.0 {
+            draw_clock(canvas);
+        } else {
+            canvas.paint_group(body_alpha, draw_clock);
+        }
     }
 
     let field_accent = palette.field_accent();
@@ -885,16 +911,32 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
             palette.text.with_alpha(0.95)
         };
         let style = style_for(palette, STATUS_SIZE, colour, TextStyleWeight::Normal);
-        let mut fitted = style.clone();
-        fitted.wrap_width = Some(layout.status.width.max(0.0));
-        fitted.ellipsize = true;
         let mut layout_text = status.text.clone();
         if let Some(detail) = &status.detail {
             layout_text.push('\n');
             layout_text.push_str(detail);
         }
-        let _ = fitted;
-        draw_text_at(canvas, layout.status, &layout_text, &style, false);
+        let text_height = measure_text(&layout_text, &style, Some(layout.status.width))
+            .1
+            .round();
+        let offset_y = ((layout.status.height - text_height) / 2.0)
+            .floor()
+            .max(0.0);
+        let status_rect = Rect::new(
+            layout.status.x,
+            layout.status.y + offset_y,
+            layout.status.width,
+            text_height,
+        );
+        draw_shadowed_line(
+            canvas,
+            status_rect,
+            &layout_text,
+            &style,
+            shadow,
+            shadow_offset,
+            true,
+        );
     }
 
     if settings.session_picker_visible && !state.lock_mode {

@@ -27,7 +27,7 @@ fn sessions() -> Vec<SessionEntry> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut out = PathBuf::from("/tmp/uma-scratch/renders");
+    let mut out = PathBuf::from("/tmp/tinshell-greeter-renders");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--out" {
@@ -69,6 +69,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut state = LoginCardState::new(lock, "", "", sessions(), Some(0));
         state.user.set_text(user);
         state.password.set_text(password);
+        if name == "greeter-login-typing" {
+            state.user.move_home();
+        }
+        if matches!(
+            name,
+            "greeter-lock-typing" | "greeter-lock-error" | "greeter-login-error"
+        ) {
+            state.password.move_home();
+        }
         state.focus = if lock {
             CardFocus::Password
         } else if user.is_empty() || name == "greeter-login-typing" {
