@@ -11,10 +11,13 @@ import theme from "@common/shell/theme.css"
 import Launcher, { launcherControl } from "@apps/launcher/Launcher"
 import { buildLauncherEmojiCss } from "@apps/launcher/emoji-style"
 import { reload as appsReload } from "@apps/launcher/sources/apps"
+import { recordGlyph } from "@common/emoji/recency"
 import style from "@apps/launcher/style.css"
 import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
 
 const scenario = GLib.getenv("TINSHELL_HARNESS_SCENARIO") ?? "launcher-empty"
+const FIXED_MS = 1767268800000
+Date.now = () => FIXED_MS
 
 Gtk.init()
 const display = Gdk.Display.get_default()
@@ -56,15 +59,21 @@ function findEntries(widget: any, out: any[] = []): any[] {
   return out
 }
 
-let query = ""
+let query: string | null = ""
 control.show()
 if (scenario === "launcher-empty") query = ""
 else if (scenario === "launcher-results-apps" || scenario === "launcher-querying") query = "term"
 else if (scenario === "launcher-results-empty") query = "zzzzzz"
 else if (scenario === "launcher-units") query = "10 km in mi"
 else if (scenario === "launcher-url") query = "https://example.invalid/"
+else if (scenario === "launcher-calculator") query = "12*(3+4)"
 else if (scenario === "launcher-emoji-grid") {
   query = ":face"
+} else if (scenario === "launcher-emoji-recents") {
+  query = null
+  recordGlyph("🐱", 50)
+  recordGlyph("🚀", 50)
+  control.emoji()
 } else {
   throw new Error(`unknown launcher scenario ${scenario}`)
 }
@@ -73,17 +82,27 @@ if (query !== null) {
   if (entry) entry.set_text(query)
 }
 
-const loop = GLib.MainLoop.new(null, false)
-let done = false
-const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "700")
-GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
-  win.queue_draw()
-  snapshotWindow(win, (error) => {
-    if (error) print(`FAILED ${String(error)}`)
-    else done = true
-    loop.quit()
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+      resolve()
+      return GLib.SOURCE_REMOVE
+    })
   })
-  return GLib.SOURCE_REMOVE
+}
+
+const settleMs = Number(
+  GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? (scenario === "launcher-calculator" ? "1500" : "700"),
+)
+await delay(settleMs)
+win.queue_draw()
+await new Promise<void>((resolve, reject) => {
+  snapshotWindow(win, (error) => {
+    if (error) {
+      print(`FAILED ${String(error)}`)
+      reject(error)
+    } else {
+      resolve()
+    }
+  })
 })
-loop.run()
-if (!done) throw new Error("snapshot failed")

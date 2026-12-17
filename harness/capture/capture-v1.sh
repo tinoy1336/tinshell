@@ -22,17 +22,25 @@ M2_SCENARIOS="
 promptd-askpass-default promptd-askpass-typed promptd-input-default
 promptd-input-typed promptd-approve-default promptd-approve-cached
 promptd-confirm-default promptd-choice-default promptd-form-default
-promptd-wrong-password polkit-approval-pending polkit-password-masked
+promptd-wrong-password promptd-approve-typed promptd-form-typed
+promptd-choice-empty promptd-long-body-scroll
+polkit-approval-pending polkit-password-masked
 polkit-approval-error notifications-popup-low notifications-popup-normal
 notifications-popup-critical notifications-popup-image-normal
 notifications-popup-stacked-two notifications-centre-empty
 notifications-centre-populated notifications-centre-dnd-on
+notifications-popup-actions-hover notifications-popup-image-critical
+notifications-centre-dnd-off notifications-centre-action-row
+notifications-centre-image-card notifications-centre-persisted-restored
+notifications-centre-grouped-app notifications-centre-row-hover
+notifications-centre-row-selected
 clipboard-empty clipboard-history clipboard-pinned clipboard-image-entry
 clipboard-search-query clipboard-search-empty keyboard-standard-none
 keyboard-thumbs-none launcher-empty launcher-results-apps
 launcher-results-empty launcher-units launcher-url launcher-emoji-grid
+launcher-calculator launcher-emoji-recents
 portal-listing portal-empty portal-error portal-save portal-accept-enabled
-portal-accept-disabled
+portal-accept-disabled portal-selected portal-path-edit portal-cancel-hover
 "
 
 M3_SCENARIOS="
@@ -86,7 +94,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*)
+    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*)
       SCENARIOS+=("$1")
       shift
       ;;
@@ -567,7 +575,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-greeter.ts" \
         "$SCRATCH/render-v1-greeter.sh"
       ;;
-    applet-*|dock-pill-*|dock-overflow-*|dock-move-*)
+    applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*)
       snapshot_broadway "$scenario" \
         "$HARNESS/capture/render-v1-dock.ts" \
         "$SCRATCH/render-v1-dock.sh" \

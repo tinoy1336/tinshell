@@ -212,6 +212,48 @@ CAPTURED = {
     "notes-window-small": ('notes-window', 'notes', 'gtk-broadway-cairo', 'gtk-snapshot', 'cairo', 'v1-offscreen', 250, 250),
 }
 
+CAPTURED.update({
+    "notifications-popup-actions-hover": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notifications-popup-image-critical": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 420, 116),
+    "notifications-centre-action-row": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 204),
+    "notifications-centre-dnd-off": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 204),
+    "notifications-centre-grouped-app": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 384),
+    "notifications-centre-image-card": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 228),
+    "notifications-centre-persisted-restored": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 282),
+    "notifications-centre-row-hover": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 430),
+    "notifications-centre-row-selected": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 430),
+    "promptd-approve-typed": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 161),
+    "promptd-choice-empty": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 144, 92),
+    "promptd-form-typed": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 268, 216),
+    "promptd-long-body-scroll": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 396),
+    "portal-cancel-hover": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-path-edit": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "portal-selected": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "launcher-calculator": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 295, 84),
+    "launcher-emoji-recents": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 308, 214),
+    "dock-clock-clean-stacked": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 274, 140),
+    "dock-clock-digital-one-line": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 274, 140),
+    "dock-clock-digital-stacked": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 274, 140),
+    "dock-clock-overflow-auto": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 274, 140),
+    "dock-clock-overflow-hide": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "dock-clock-overflow-show": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 514, 140),
+})
+
+for _id in (
+    "applet-battery-variant-0", "applet-battery-variant-1", "applet-battery-variant-2", "applet-battery-variant-3",
+    "applet-battery-variant-4", "applet-battery-variant-5", "applet-battery-variant-7", "applet-bluetooth-bluetoothConnected-2",
+    "applet-bluetooth-bluetoothDisabled-0", "applet-bluetooth-bluetoothIdle-1", "applet-media-variant-0", "applet-media-variant-1",
+    "applet-media-variant-2", "applet-media-variant-3", "applet-media-variant-5", "applet-media-variant-8",
+    "applet-performance-cpu-0", "applet-performance-cpu-1", "applet-performance-cpu-2", "applet-performance-profile-6",
+    "applet-performance-profile-7", "applet-performance-profile-8", "applet-performance-profile-9", "applet-performance-ram-3",
+    "applet-performance-temperature-4", "applet-performance-temperature-5", "applet-screengrab-idle-0", "applet-screengrab-recording-5",
+    "applet-screengrab-recording-6", "applet-screengrab-recording-7", "applet-volume-variant-9", "applet-wifi-wifiConnectedFair-6",
+    "applet-wifi-wifiConnectedGood-7", "applet-wifi-wifiConnectedStrong-8", "applet-wifi-wifiConnectedWeak-5", "applet-wifi-wifiDisabled-0",
+    "applet-wifi-wifiNoInternetFair-10", "applet-wifi-wifiNoInternetGood-11", "applet-wifi-wifiNoInternetStrong-12", "applet-wifi-wifiNoInternetWeak-9",
+    "applet-wifi-wifiScanningFair-2", "applet-wifi-wifiScanningGood-3", "applet-wifi-wifiScanningStrong-4", "applet-wifi-wifiScanningWeak-1",
+):
+    CAPTURED[_id] = ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140)
+
 scenarios: list[dict] = []
 seen: set[str] = set()
 

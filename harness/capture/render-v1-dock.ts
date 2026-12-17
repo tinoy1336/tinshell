@@ -9,7 +9,7 @@ import Gtk from "gi://Gtk?version=4.0"
 import { createRoot } from "gnim"
 import theme from "@common/shell/theme.css"
 import dockStyle from "@apps/dock/style.css"
-import { config } from "@apps/dock/config"
+import { config, dock as dockStore } from "@apps/dock/config"
 import { dockGeometry } from "@common/applets/layout"
 import type { AppletSurfaceHost } from "@common/applets/surface/host"
 import { createAppletSurface } from "@common/applets/surface/surface"
@@ -90,25 +90,48 @@ const rowScenario = scenario.startsWith("dock-")
 const applet: string = values.applets?.[0] ?? ""
 const singleApplet = !rowScenario
 
+const wifiIcons = [
+  "wifiDisabled",
+  "wifiScanningWeak",
+  "wifiScanningFair",
+  "wifiScanningGood",
+  "wifiScanningStrong",
+  "wifiConnectedWeak",
+  "wifiConnectedFair",
+  "wifiConnectedGood",
+  "wifiConnectedStrong",
+  "wifiNoInternetWeak",
+  "wifiNoInternetFair",
+  "wifiNoInternetGood",
+  "wifiNoInternetStrong",
+]
+const bluetoothIcons = ["bluetoothDisabled", "bluetoothIdle", "bluetoothConnected"]
+
+function supportedSingleApplet(): boolean {
+  if (scenario === `applet-${applet}-resting` || scenario === `applet-${applet}-panel-open`) {
+    return true
+  }
+  if (/^applet-volume-variant-([0-6]|9)$/.test(scenario)) return true
+  if (/^applet-brightness-variant-[0-3]$/.test(scenario)) return true
+  if (/^applet-workspaces-(\d+-\d+|variant-11)$/.test(scenario)) return true
+  if (/^applet-battery-variant-([0-5]|7)$/.test(scenario)) return true
+  if (
+    /^applet-performance-(cpu-[0-2]|ram-3|temperature-[45]|profile-[6-9])$/.test(scenario)
+  ) {
+    return true
+  }
+  if (/^applet-media-variant-([0-35]|8)$/.test(scenario)) return true
+  if (/^applet-screengrab-(idle-0|recording-[567])$/.test(scenario)) return true
+  if (applet === "wifi" && wifiIcons.includes(String(values.icon ?? ""))) return true
+  if (applet === "bluetooth" && bluetoothIcons.includes(String(values.icon ?? ""))) return true
+  return false
+}
+
 if (singleApplet) {
   if (scenario.includes("-panel-opening") || scenario.includes("-panel-closing")) {
     throw new Error(`mid-animation panel state is not captured: ${scenario}`)
   }
-  if (values.ringFill === 0 || values.readout === true || values.available === false) {
-    throw new Error(`transient readout variant is not captured: ${scenario}`)
-  }
-  if (applet === "workspaces" && values.tablet === false) {
-    throw new Error(`deactivated workspace variant is not captured: ${scenario}`)
-  }
-  const simpleVariant =
-    (applet === "volume" && scenario.startsWith("applet-volume-variant-")) ||
-    (applet === "brightness" && scenario.startsWith("applet-brightness-variant-")) ||
-    (applet === "workspaces" && /^applet-workspaces-(\d+-\d+|variant-11)$/.test(scenario))
-  if (
-    scenario !== `applet-${applet}-resting` &&
-    scenario !== `applet-${applet}-panel-open` &&
-    !simpleVariant
-  ) {
+  if (!supportedSingleApplet()) {
     throw new Error(`state variant is not captured: ${scenario}`)
   }
 } else {
@@ -118,23 +141,97 @@ if (singleApplet) {
     scenario.endsWith("-expanded") ||
     scenario === "dock-move-idle" ||
     scenario === "dock-move-handle-collapsed" ||
-    scenario === "dock-move-snapped-resting"
+    scenario === "dock-move-snapped-resting" ||
+    /^dock-clock-(analogue-stacked|clean-stacked|digital-stacked|digital-one-line)$/.test(
+      scenario,
+    ) ||
+    /^dock-clock-overflow-(auto|show|hide)$/.test(scenario)
   if (!supported) throw new Error(`row state is not captured: ${scenario}`)
 }
 
-const panelOpen = !rowScenario && values.panel === applet && values.panel_phase === "open"
+if (values.clock?.mode) dockStore.setLive("appearance.clock.mode", values.clock.mode)
+if (values.clock?.digitalLayout) {
+  dockStore.setLive("appearance.clock.digitalLayout", values.clock.digitalLayout)
+}
+
+const panelOpen =
+  !rowScenario &&
+  ((values.panel === applet && values.panel_phase === "open") || values.panel_open === true)
 const valueStates = values.values ?? {}
 
 const volumeState = makeSink({
-  available: true,
+  available: values.available !== false,
   volume: Number(values.volume ?? valueStates.volume ?? 72),
   muted: Boolean(values.muted ?? false),
   kind: String(values.kind ?? "speaker"),
 })
 const brightnessState = makeSink({ screen: Number(values.value ?? valueStates.brightness ?? 60) })
-const batteryState = makeSink({ percentage: 60, status: "Discharging", wattage: 8 })
+const batteryState = makeSink({
+  percentage: values.percentage != null ? Number(values.percentage) : 60,
+  status: String(values.status ?? "Discharging"),
+  wattage: values.wattage === null ? null : values.wattage != null ? Number(values.wattage) : 8,
+})
+const chargeCap = values.charge_cap != null ? Number(values.charge_cap) : 80
+const FIXED_MONO_US = 1_000_000_000
+const pluggedSince = values.counter ? Math.floor(FIXED_MS / 1000) - 62 : 0
 const workspace = Number(values.workspace ?? valueStates.workspace ?? 3)
 const tabletActive = values.tablet !== false
+
+const perfCpu = values.cpu != null ? Number(values.cpu) : 35
+const perfRam = values.ram != null ? Number(values.ram) : 60
+const perfTemp = values.temp === null ? null : values.temp != null ? Number(values.temp) : 52
+const gpuColourAliases: Record<string, string> = {
+  normal: "green",
+  warm: "yellow",
+  disabled: "none",
+}
+const perfGpu = gpuColourAliases[String(values.gpu_colour ?? "")] ?? "none"
+const perfProfile = values.mode === "profile" ? String(values.profile ?? "balanced") : "balanced"
+const perfAuto = perfProfile === "auto"
+const perfStored = perfAuto ? "balanced" : perfProfile
+
+const playback = values.playback !== undefined ? String(values.playback) : "Paused"
+const mediaPlaying = playback === "Playing"
+const mediaProgress =
+  values.progress != null ? Number(values.progress) : values.playback !== undefined ? 0 : 0.25
+const mediaLengthUs = 120_000_000
+const mediaPlayer = String(values.player ?? "fixture")
+
+const sgRecording = values.state === "recording"
+const sgAttention = sgRecording
+  ? 0.5 + 0.5 * Math.sin(2 * Math.PI * (Number(values.blink ?? 0) / 1200))
+  : 0
+
+const wifiIcon = String(values.icon ?? "")
+const wifiSignal: Record<string, number> = { Weak: 25, Fair: 50, Good: 75, Strong: 100 }
+const wifiStatus = (() => {
+  if (!wifiIcon) return { enabled: true, connected: true, signal: 80, connectivity: "full" }
+  if (wifiIcon === "wifiDisabled") {
+    return { enabled: false, connected: false, signal: 0, connectivity: "none" }
+  }
+  const strength = wifiIcon.replace(/^wifi(Scanning|Connected|NoInternet)/, "")
+  const signal = wifiSignal[strength] ?? 80
+  if (wifiIcon.startsWith("wifiScanning")) {
+    return { enabled: true, connected: false, signal, connectivity: "none" }
+  }
+  if (wifiIcon.startsWith("wifiNoInternet")) {
+    return { enabled: true, connected: true, signal, connectivity: "none" }
+  }
+  return { enabled: true, connected: true, signal, connectivity: "full" }
+})()
+const wifiRings =
+  values.rate === "down"
+    ? { downRing: 60, upRing: 10 }
+    : values.rate === "up"
+      ? { downRing: 10, upRing: 60 }
+      : { downRing: 20, upRing: 10 }
+
+const bluetoothStatus = (() => {
+  const icon = String(values.icon ?? "")
+  if (icon === "bluetoothDisabled") return { enabled: false, connected: false }
+  if (icon === "bluetoothConnected") return { enabled: true, connected: true }
+  return { enabled: true, connected: false }
+})()
 
 const backend: any = {
   volume: {
@@ -150,8 +247,8 @@ const backend: any = {
   },
   battery: {
     batteryState: () => batteryState,
-    pluggedSinceStore: { get: () => 0, set: () => {} },
-    chargeThresholdStore: { get: () => 80, set: () => {}, reload: () => {} },
+    pluggedSinceStore: { get: () => pluggedSince, set: () => {} },
+    chargeThresholdStore: { get: () => chargeCap, set: () => {}, reload: () => {} },
   },
   tlp: { tlpProfile: () => makeSink("balanced"), tlpProfileColour: () => "none" },
   powerSupplyEvents: { onPowerSupplyEvent: () => () => {} },
@@ -165,16 +262,17 @@ const backend: any = {
     writeUserFileAsync: async () => false,
   },
   cpu: {
-    cpuUtilization: () => makeSink(35),
-    ramUtilization: () => makeSink(60),
-    cpuTemperature: () => makeSink(52),
+    cpuUtilization: () => makeSink(perfCpu),
+    ramUtilization: () => makeSink(perfRam),
+    cpuTemperature: () => makeSink(perfTemp),
   },
   powerProfile: {
     profileStore: {
-      get: (k: string) => (k === "autoProfile" ? false : k === "profile" ? "balanced" : null),
+      get: (k: string) =>
+        k === "autoProfile" ? perfAuto : k === "profile" ? perfStored : null,
       set: () => {},
     },
-    readProfile: async () => "balanced",
+    readProfile: async () => perfStored,
     writeProfile: async () => {},
     onProfileChanged: () => () => {},
   },
@@ -182,13 +280,13 @@ const backend: any = {
     mprisState: (cb: (state: any) => void) => {
       cb({
         noPlayer: false,
-        playing: false,
-        player: "fixture",
+        playing: mediaPlaying,
+        player: mediaPlayer,
         title: "Fixture Track",
         artist: "Fixture Artist",
-        positionUs: 30_000_000,
-        lengthUs: 120_000_000,
-        sampledAtUs: GLib.get_monotonic_time(),
+        positionUs: Math.round(mediaProgress * mediaLengthUs),
+        lengthUs: mediaLengthUs,
+        sampledAtUs: FIXED_MONO_US,
       })
       return { stop: () => {}, safetyRefresh: () => {} }
     },
@@ -214,20 +312,19 @@ const backend: any = {
   },
   system: {
     systemUptime: async () => 3661,
-    systemTick: () => makeSink({ gpuStatus: null }),
-    gpuColour: (status: string | null) =>
-      status === "active" ? "red" : status === "suspended" ? "green" : "none",
+    systemTick: () => makeSink({ gpuStatus: perfGpu === "none" ? null : "fixture" }),
+    gpuColour: () => perfGpu,
   },
   wifi: {
-    wifiStatus: async () => ({ enabled: true, connected: true, signal: 80, connectivity: "full" }),
+    wifiStatus: async () => wifiStatus,
     subscribeWifiStatus: () => () => {},
     rescanWifi: async () => {},
     setWifiEnabled: async () => {},
   },
-  network: { netState: () => makeSink({ downRing: 20, upRing: 10 }) },
+  network: { netState: () => makeSink(wifiRings) },
   bluetooth: {
     bluetoothEnabledStore: { get: () => true, set: () => {} },
-    bluetoothStatus: async () => ({ enabled: true, connected: false }),
+    bluetoothStatus: async () => bluetoothStatus,
     subscribeBluetoothStatus: () => () => {},
     adapterExists: async () => true,
     adapterDiscovering: async () => false,
@@ -237,8 +334,8 @@ const backend: any = {
     stopDiscovery: async () => {},
   },
   screengrab: {
-    isRecording: () => false,
-    recordingStartUs: () => 0,
+    isRecording: () => sgRecording,
+    recordingStartUs: () => (sgRecording ? FIXED_MONO_US - 65_000_000 : 0),
     stopRecording: () => {},
     subscribeRecording: () => () => {},
     subscribeShowDock: () => () => {},
@@ -315,10 +412,13 @@ const store: any = {
   getDefaults: () => ({}),
   queueWrite: async () => true,
 }
+let awRef: any = null
 const hooks: any = {
   setAppletHidden: () => {},
   setAppletDeactivated: () => {},
-  setAppletAttention: () => {},
+  setAppletAttention: (_name: string, active: boolean) => {
+    if (active && awRef) awRef.render.attention = sgAttention
+  },
   setDockVisible: () => {},
 }
 const singleRow: any = {
@@ -333,10 +433,22 @@ const singleRow: any = {
 
 let disposeRoot: (() => void) | null = null
 let dockRow: any = null
+let mediaTickId: number | null = null
+// The playing media applet redraws every 50 ms, which leaves Gtk.WidgetPaintable
+// without a node. Stop the tick after settle and repaint the fixed frame once.
+if (mediaPlaying && values.playback !== undefined) {
+  const realTimeoutAdd = GLib.timeout_add
+  GLib.timeout_add = ((prio: number, interval: number, fn: any) => {
+    const id = realTimeoutAdd(prio, interval, fn)
+    if (interval === 50) mediaTickId = id
+    return id
+  }) as any
+}
 createRoot((dispose) => {
   disposeRoot = dispose
   if (singleApplet) {
     const aw = createSurfaceApplet(surface, applet)
+    awRef = aw
     aw.row = singleRow
     surface.setSlot(applet, 0)
     mountTable[applet]({ port: aw, hooks, config: config as any, store, backend })
@@ -421,9 +533,20 @@ if (singleApplet && panelOpen) {
       dockRow.exitMoveMode()
       await delay(800)
     }
+  } else if (scenario.startsWith("dock-clock-overflow-") && mode) {
+    dockRow.setMode(mode)
+    await delay(600)
   }
 }
 
+if (mediaTickId !== null) {
+  GLib.source_remove(mediaTickId)
+  mediaTickId = null
+}
+if (sgRecording || (mediaPlaying && values.playback !== undefined)) {
+  GLib.get_monotonic_time = () => FIXED_MONO_US
+  if (awRef) awRef.icon.queue_draw()
+}
 win.queue_draw()
 await new Promise<void>((resolve, reject) => {
   snapshotWindow(win, (error) => {

@@ -84,6 +84,7 @@ switch (scenario) {
     void control.ask({ mode: "text", title: "Input", body: "Enter a value." })
     break
   case "approve-default":
+  case "approve-typed":
     void control.approve({
       title: "Approve as root?",
       commands: [
@@ -118,6 +119,7 @@ switch (scenario) {
     })
     break
   case "form-default":
+  case "form-typed":
     void control.askForm({
       title: "Edit values",
       body: "Fill in the fixture fields.",
@@ -126,6 +128,24 @@ switch (scenario) {
         { key: "secret", label: "Secret", masked: true },
         { key: "path", label: "Path" },
       ],
+    })
+    break
+  case "choice-empty":
+    void control.askChoice({
+      title: "Choose an option",
+      body: "No fixture items.",
+      options: [],
+    })
+    break
+  case "long-body-scroll":
+    void control.approve({
+      title: "Approve as root?",
+      commands: Array.from({ length: 12 }, (_, i) => ({
+        command: `fixture command ${String(i + 1).padStart(2, "0")}`,
+        justification: i % 2 === 0 ? "Fixture justification line" : undefined,
+      })),
+      justification: "Allow this request to run as root?",
+      cacheValid: false,
     })
     break
   case "polkit-approval-pending":
@@ -157,10 +177,24 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
       primary?.set_text("fixture value")
     } else if (scenario === "approve-default") {
       primary?.set_text("fixture-password")
+    } else if (scenario === "approve-typed") {
+      primary?.set_text("fixture value")
+      primary?.grab_focus()
     } else if (scenario === "form-default") {
       entries[0]?.set_text("fixture note")
       entries[1]?.set_text("fixture secret")
       entries[2]?.set_text("/tmp/fixture/note.txt")
+    } else if (scenario === "form-typed") {
+      entries[0]?.set_text("fixture value")
+      entries[0]?.grab_focus()
+    } else if (scenario === "long-body-scroll") {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+        const scroller = findClass(win, "prompt-commands-scroll")[0]
+        const adj = scroller?.get_vadjustment?.()
+        if (adj) adj.set_value(120)
+        win.queue_draw()
+        return GLib.SOURCE_REMOVE
+      })
     } else if (scenario === "polkit-approval-error") {
       primary?.set_text("wrong-password")
       primary?.add_css_class("prompt-entry-error")
@@ -174,7 +208,9 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
     void FIXED_SECONDS
     win.queue_draw()
     win.get_child()?.queue_draw()
-    const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "150")
+    const settleMs = Number(
+      GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? (scenario === "long-body-scroll" ? "300" : "150"),
+    )
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
       snapshotWindow(win, (error) => {
         if (error) print(`FAILED ${String(error)}`)

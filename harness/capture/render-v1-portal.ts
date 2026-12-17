@@ -167,6 +167,17 @@ if (scenario === "portal-listing") {
     currentFile: scenario === "portal-accept-enabled" ? GLib.build_filenamev([fixtureDir, "b-second.png"]) : undefined,
     filters: [["PNG images", [[0, "*.png"]]]],
   })
+} else if (
+  scenario === "portal-selected" ||
+  scenario === "portal-path-edit" ||
+  scenario === "portal-cancel-hover"
+) {
+  handle = createChooserWindow("open", {
+    title: "Open File",
+    acceptLabel: "Open",
+    currentFolder: fixtureDir,
+    filters: [],
+  })
 } else {
   throw new Error(`unknown portal scenario ${scenario}`)
 }
@@ -183,6 +194,43 @@ function delay(ms: number): Promise<void> {
   })
 }
 for (let i = 0; i < 8; i++) await delay(100)
+
+function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): any[] {
+  if (predicate(widget)) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findAll(child, predicate, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
+if (scenario === "portal-selected") {
+  const view = findAll(handle.win, (w) => w instanceof Gtk.ColumnView)[0]
+  const model = view?.get_model?.()
+  if (model?.set_selected) model.set_selected(1)
+  else if (model?.select_item) model.select_item(1, true)
+  await delay(250)
+} else if (scenario === "portal-path-edit") {
+  const stacks = findAll(handle.win, (w) => w instanceof Gtk.Stack)
+  const stack = stacks.find((s) => s.get_child_by_name("crumbs") && s.get_child_by_name("entry"))
+  const entry = findAll(handle.win, (w) => w instanceof Gtk.Entry)[0]
+  if (!stack || !entry) throw new Error("path bar widgets not found")
+  entry.set_text(fixtureDir)
+  stack.set_visible_child_name("entry")
+  entry.grab_focus()
+  entry.select_region(0, -1)
+  await delay(250)
+} else if (scenario === "portal-cancel-hover") {
+  const cancel = findAll(
+    handle.win,
+    (w) => w instanceof Gtk.Button && w.has_css_class("card-action") && w.get_label?.() === "Cancel",
+  )[0]
+  if (!cancel) throw new Error("cancel button not found")
+  cancel.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  await delay(250)
+}
+
 await new Promise<void>((resolve, reject) => {
   snapshotWindow(handle.win, (error) => {
     if (error) {

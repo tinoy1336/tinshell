@@ -104,15 +104,15 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 161 are captured and 364 remain scaffold
+The manifest holds 525 scenarios. 229 are captured and 296 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
 states, portal chooser states, note windows, files browser windows, annotate
 editor states, media viewer states, greeter login and lock cards, every dock
 applet icon and open panel, dock applet value variants and dock row positions,
-overflow reveal and move states. Every captured image is committed under
-`harness/expected/v1/` at scale 2.
+overflow reveal and move states, and the dock clock mode and overflow states.
+Every captured image is committed under `harness/expected/v1/` at scale 2.
 
 ## Reference capture
 
@@ -138,22 +138,28 @@ captured scenario in the manifest is accepted as an argument.
   `Gsk.CairoRenderer`.
 - `clock-*` renders the slice clock scenarios with the old dock paint functions.
 - `promptd-*` and `polkit-*` mount the old `Prompt` component under `createRoot`
-  and drive its control interface with fixed payloads. Error states set the entry
-  error class and warning note on the rendered widgets.
+  and drive its control interface with fixed payloads. Typed, empty-choice and
+  long scroll fixtures set the entry text and command-list adjustment; error
+  states set the entry error class and warning note on the rendered widgets.
 - `notifications-*` renders the old `NotificationCard` for popup states and the
   old `Centre` component for the centre states, with fixture history seeded into
-  the notification state and a fixed clock.
+  the notification state and a fixed clock. Popup image and action-hover states
+  and centre action-row, image, DND-off, restored, grouped-app, row-hover and
+  row-selected states use the same fixtures.
 - `clipboard-*` writes generated history entries, pinned ids and the fixture image
   into the isolated data directory, then mounts the old `Picker` component and
   drives its control interface.
 - `keyboard-*` mounts the old `Main` component and selects the standard or thumbs
   layout. Monitor width comes from the pinned `hyprctl` fixture stub.
 - `launcher-*` mounts the old `Launcher` component with generated desktop entries
-  in the isolated data directory and sets the entry query text.
+  in the isolated data directory and sets the entry query text. The calculator
+  state runs the pinned `qalc` query; emoji recents record generated glyph uses
+  through the old recency store.
 - `portal-*` builds the old chooser window through `createChooserWindow` with the
   pinned fixture folder. The chooser runs inside a private mount namespace with a
   fixed 64 MiB tmpfs at `/tmp/tinshell-harness-portal`, so the breadcrumb path
-  and free-space status text are deterministic.
+  and free-space status text are deterministic. Selected, path-edit and
+  cancel-hover states drive the old listing model, path bar and button state.
 - `notes-*` mounts the old note window factory with generated text in an
   isolated XDG tree. Large, small and scrolled note states use the old config
   and scroll adjustment.
@@ -173,11 +179,15 @@ captured scenario in the manifest is accepted as an argument.
 - `applet-*` mounts one old applet module on the shared dock surface over a
   plain GTK window with fixed backend samples taken from the scenario manifest
   values. Panel states open through the shared surface router press path.
-- `dock-pill-*`, `dock-overflow-*` and `dock-move-*` mount all twelve old applet
-  modules, the overflow applet and the old dock row coordinator with fixed
-  backend samples. Reveal and move states drive the old row and surface
-  routing. The clock is pinned to the fixed manifest time through a fixed Date
-  constructor.
+  Battery, performance, media, volume, screengrab, wifi and bluetooth value
+  variants feed the matching backend readings; the playing media redraw tick is
+  stopped after settle so the fixed frame renders deterministically.
+- `dock-pill-*`, `dock-overflow-*`, `dock-clock-*` and `dock-move-*` mount all
+  twelve old applet modules, the overflow applet and the old dock row
+  coordinator with fixed backend samples. Reveal, move and clock states drive
+  the old row and surface routing. The clock is pinned to the fixed manifest
+  time through a fixed Date constructor, and clock mode and overflow states
+  apply the scenario clock settings to the isolated dock config store.
 
 `capture-v1.sh` exports the old tree as `TINSHELL_HOME` so each app config store
 reads its schema and defaults from the read-only tree. Each scenario resets its
@@ -249,7 +259,7 @@ each capture against its committed image, then checks two failure paths:
 Last run result:
 
 ```text
-manifest: 525 scenarios, 161 captured
+manifest: 525 scenarios, 229 captured
 PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
@@ -325,23 +335,33 @@ window).
 
 ## Known limits
 
-- 161 of the 525 manifest entries are captured; the other 364 remain scaffold
+- 229 of the 525 manifest entries are captured; the other 296 remain scaffold
   entries.
 - Dock menus are not captured. The old menu framework opens a pre-created
   layer-shell shell whose size is applied by delayed timers after map;
   `gtk4-broadwayd` maps it as a plain GTK window at the default size and the
   menu API returns no window handle. Dock menu, scrim and corner rows stay
   scaffold.
+- Dock clock variant `dock-clock-analogue-stacked` produces no render node
+  under `gtk4-broadwayd`; the other clock modes, layouts and overflow modes are
+  captured. Clock transient readouts and reappear animation frames need the live
+  clock tick and transient hold timing.
 - Dock applet captures mount the old applet modules on the shared surface with
   fixed backend samples. Closed panels, mid-animation opening and closing
   frames, hover and pressed icon states, touch states, transition series, move
-  drag frames, transient ring readouts, tablet-deactivated workspace variants
-  and applet value variants beyond volume, brightness and workspaces stay
-  scaffold.
+  drag frames, transient ring readouts and tablet-deactivated workspace variants
+  stay scaffold. Also scaffold: battery counter variant 6 (v1 formats elapsed
+  time differently and only counts plugged-idle `Full` or `Not charging`),
+  battery variants 8 and 9, volume variants 7 and 8, brightness variants 4 and
+  5, performance readout 10, media variants 4 and 6 to 9, screengrab states
+  other than idle and recording, wifi step-glyph rows (`wifiOff`, `wifiOn`,
+  `wifiReconnect`, `wifiOpen`, idle), bluetooth step-glyph rows, keyboard
+  variants, lockSession interaction variants, power menu variants and workspace
+  tablet-off variant.
 - Notes has no session list, history list or markdown preview surface in v1.
   `notes-markdown-preview`, `notes-session-list`, `notes-history` and
   `notes-hover-row` stay scaffold.
-- Files has no search or overlay surface in v1. `files-loading` and
+- Files has no search, loading or overlay surface in v1. `files-loading` and
   `files-row-hover` stay scaffold.
 - Annotate colour and stroke-width popovers are separate GTK popover surfaces
   and do not appear in the window widget snapshot. `annotate-colour-picker` and
@@ -359,10 +379,28 @@ window).
   v1 (the session row is always visible), `greeter-login-power-hover` has no
   power control in the card, and unlocking and error-shake rows have no v1
   animation state.
-- Captured milestone 2 states are a subset of their manifest matrices. Hover,
-  pointer, scroll, keyboard-selection and transition states need input or state
-  injection the old components do not expose through their control interfaces;
-  promptd typed and focus variants are limited to the entry values captured.
+- Launcher has no querying, history, preview or file-result surface in v1.
+  `launcher-bang-search` leaves a rotating busy spinner while the bang preview
+  fetch is pending, and the row-hover, keyboard-navigation and scroll rows need
+  pointer or key input or a longer fixture result list; timing, long-content
+  and open/close animation rows stay scaffold.
+- Promptd focus, button-hover, attempts, lockout, timeout, disabled and
+  validation states need PAM validation or glyph motion injection; confirm and
+  choice have no typed entry; the close animation rows have no v1 animation
+  state.
+- Notification popup entrance and exit animation phases and centre open
+  animation frames stay scaffold; the centre clear-confirm row has no v1
+  confirm state, and the fixture history fits below the configured maximum so
+  the centre scrolled row produces no scroll range.
+- Portal loading and row-hover states have no stable headless surface; the
+  fixture listing fits the viewport so the scrolled row produces no range.
+- Clipboard preview rows spawn the media viewer rather than a picker surface;
+  persist-image toggles have no picker visual, delete is immediate, and the
+  remaining hover, selected, scrolled and open animation rows stay scaffold.
+- Keyboard modifier, hover, pressed, repeat, touch and show/hide animation rows
+  need key event injection or frame scheduling the old component does not
+  expose through its control interface; polkit timeout and cancelled rows stay
+  scaffold.
 - The broadway display is 1024x768 logical, so clipboard and launcher widths
   derive from 1024 logical pixels while the keyboard width is pinned to 1440.
   Captured geometry rows record the actual rendered sizes.

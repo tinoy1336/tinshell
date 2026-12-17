@@ -98,6 +98,11 @@ if (scenario.startsWith("popup-")) {
   else if (scenario === "popup-image-normal") {
     entries = [buildNotification(sampleById("normal"), 1)]
     image = true
+  } else if (scenario === "popup-image-critical") {
+    entries = [buildNotification(sampleById("critical"), 3)]
+    image = true
+  } else if (scenario === "popup-actions-hover") {
+    entries = [buildNotification(sampleById("normal"), 1)]
   } else if (scenario === "popup-stacked-two") {
     entries = [buildNotification(sampleById("normal"), 1), buildNotification(sampleById("low"), 2)]
   } else {
@@ -125,14 +130,42 @@ if (scenario.startsWith("popup-")) {
   if (!control) throw new Error("centre control was not created")
   if (scenario === "centre-empty") {
     control.showCentre()
-  } else if (scenario === "centre-populated" || scenario === "centre-dnd-on") {
-    const entries = [
+  } else if (scenario !== "centre-empty") {
+    let entries: any[] = [
       { noti: buildNotification(sampleById("normal"), 1), live: true },
       { noti: buildNotification(sampleById("low"), 2), live: true },
       { noti: buildNotification(sampleById("critical"), 3), live: true },
     ]
+    if (scenario === "centre-dnd-on" || scenario === "centre-dnd-off") {
+      entries = [{ noti: buildNotification(sampleById("normal"), 1), live: true }]
+      setDndEnabled(scenario === "centre-dnd-on")
+    } else if (scenario === "centre-action-row" || scenario === "centre-row-hover") {
+      entries = [
+        { noti: buildNotification(sampleById("normal"), 1), live: true },
+        { noti: buildNotification(sampleById("low"), 2), live: true },
+        { noti: buildNotification(sampleById("critical"), 3), live: true },
+      ]
+      if (scenario === "centre-action-row") {
+        entries = [{ noti: buildNotification(sampleById("normal"), 1), live: true }]
+      }
+    } else if (scenario === "centre-image-card") {
+      const noti = buildNotification(sampleById("normal"), 1)
+      noti.image = imagePath
+      entries = [{ noti, live: true }]
+    } else if (scenario === "centre-persisted-restored") {
+      entries = [
+        { noti: buildNotification(sampleById("normal"), 1), live: false },
+        { noti: buildNotification(sampleById("critical"), 3), live: false },
+      ]
+    } else if (scenario === "centre-grouped-app") {
+      entries = [
+        { noti: buildNotification(sampleById("normal"), 1), live: true },
+        { noti: buildNotification(sampleById("normal"), 4), live: true },
+      ]
+    } else if (!["centre-populated", "centre-row-selected"].includes(scenario)) {
+      throw new Error(`unknown notifications scenario ${scenario}`)
+    }
     setHistory(entries)
-    if (scenario === "centre-dnd-on") setDndEnabled(true)
     control.showCentre()
   } else {
     throw new Error(`unknown notifications scenario ${scenario}`)
@@ -141,11 +174,30 @@ if (scenario.startsWith("popup-")) {
   throw new Error(`unknown notifications scenario ${scenario}`)
 }
 
+function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): any[] {
+  if (predicate(widget)) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findAll(child, predicate, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
 loop = GLib.MainLoop.new(null, false)
 const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "800")
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
   // Settled popup state: the entry fade ends at full opacity.
   for (const card of cards) card.opacity = 1
+  const rows = findAll(win, (w) => w.has_css_class?.("centre-row"))
+  if (scenario === "popup-actions-hover") {
+    const button = findAll(win, (w) => w instanceof Gtk.Button && w.has_css_class("action"))[0]
+    if (button) button.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  } else if (scenario === "centre-row-hover") {
+    if (rows[1]) rows[1].set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  } else if (scenario === "centre-row-selected") {
+    if (rows[1]) rows[1].add_css_class("selected")
+  }
   win.queue_draw()
   snapshotWindow(win, (error) => {
     if (error) print(`FAILED ${String(error)}`)
