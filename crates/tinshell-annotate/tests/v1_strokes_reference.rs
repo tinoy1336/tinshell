@@ -1,6 +1,6 @@
-//! Pixel comparison of the Rust stroke renderer with a tinshell v1 Cairo
-//! reference capture. The fixture is synthetic strokes over a solid fill,
-//! written by the v1 `renderStroke` path.
+//! Pixel comparison of the Rust stroke renderer with a Cairo reference
+//! capture. The fixture is synthetic strokes over a solid fill, written by the
+//! reference `renderStroke` path.
 
 use std::path::Path;
 

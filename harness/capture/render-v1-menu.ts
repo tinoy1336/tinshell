@@ -1,4 +1,4 @@
-// Renders tinshell v1 dock menu states through gtk4-broadwayd and
+// Renders reference dock menu states through gtk4-broadwayd and
 // Gsk.CairoRenderer. Wifi, bluetooth and screengrab menus mount their real
 // menu components over fixed backend samples read from the scenario manifest.
 

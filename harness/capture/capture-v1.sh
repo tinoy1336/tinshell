@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Capture deterministic reference images from the tinshell v1 tree.
+# Capture deterministic reference images from the reference tree.
 #
 # Usage:
 #   capture-v1.sh --v1-root DIR --out DIR [scenario ...]
 #
-# TINSHELL_V1_ROOT is used when --v1-root is omitted. The old tree is read
+# TINSHELL_V1_ROOT is used when --v1-root is omitted. The reference tree is read
 # only. All XDG directories, HOME, caches and generated bundles live in a
 # temporary directory removed on exit.
 
@@ -117,7 +117,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$V1_ROOT" ] || [ ! -f "$V1_ROOT/common/applets/backdrop.ts" ]; then
-  echo "capture-v1.sh: --v1-root or TINSHELL_V1_ROOT must name the tinshell v1 tree" >&2
+  echo "capture-v1.sh: --v1-root or TINSHELL_V1_ROOT must name the reference tree" >&2
   exit 2
 fi
 if [ -z "$OUT_DIR" ]; then

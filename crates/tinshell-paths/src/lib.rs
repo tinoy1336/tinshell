@@ -1,9 +1,9 @@
-//! Path resolution for tinshell v2.
+//! Path resolution for tinshell.
 //!
-//! Production paths match tinshell v1. Development runs require isolated XDG
-//! directories and explicit path overrides, and refuse to resolve any live
-//! tinshell v1 path. Internal runtime files use `v2-` names while developing
-//! beside a live shell.
+//! Production paths use the installed locations. Development runs require
+//! isolated XDG directories and explicit path overrides, and refuse to resolve
+//! any live path. Internal runtime files use `v2-` names while developing
+//! beside an installed shell.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-// Renders the tinshell v1 on-screen keyboard layouts with the Main component
+// Renders the reference on-screen keyboard layouts with the Main component
 // under gtk4-broadwayd and Gsk.CairoRenderer. The Hyprland monitor read is
 // answered by the pinned hyprctl fixture stub in the capture environment.
 

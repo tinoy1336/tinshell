@@ -1,4 +1,4 @@
-// Renders tinshell v1 annotate editor window states through gtk4-broadwayd and
+// Renders reference annotate editor window states through gtk4-broadwayd and
 // Gsk.CairoRenderer. The source image is a generated fixture copied into the
 // isolated scratch directory.
 

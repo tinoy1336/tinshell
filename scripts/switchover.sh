@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Switch installed user files from tinshell v1 to tinshell v2, with rollback.
+# Switch installed user files to this shell, with rollback.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"

@@ -1,4 +1,4 @@
-// Renders tinshell v1 greeter login and lock card states through
+// Renders reference greeter login and lock card states through
 // gtk4-broadwayd and Gsk.CairoRenderer. The greeter config directory and the
 // session list are generated fixtures mounted in a private namespace.
 

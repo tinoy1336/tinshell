@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare the two GSK renderers used by tinshell v1 GTK surfaces.
+# Compare the two GSK renderers used by the reference GTK surfaces.
 #
 # Usage:
 #   compare-gsk.sh --v1-root DIR --out DIR [--runtime-dir DIR]
@@ -44,7 +44,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$V1_ROOT" ] || [ ! -f "$V1_ROOT/common/card/app-css.ts" ]; then
-  echo "compare-gsk.sh: --v1-root or TINSHELL_V1_ROOT must name the tinshell v1 tree" >&2
+  echo "compare-gsk.sh: --v1-root or TINSHELL_V1_ROOT must name the reference tree" >&2
   exit 2
 fi
 if [ -z "$OUT_DIR" ]; then

@@ -1,4 +1,4 @@
-// Renders tinshell v1 dock applet states and dock row states through
+// Renders reference dock applet states and dock row states through
 // gtk4-broadwayd and Gsk.CairoRenderer. Applets mount on the shared surface
 // with fixed backend samples read from the scenario manifest values.
 

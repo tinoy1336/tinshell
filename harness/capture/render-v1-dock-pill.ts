@@ -1,6 +1,6 @@
-// Renders the tinshell v1 dock pill paint functions to a transparent ARGB32
+// Renders the reference dock pill paint functions to a transparent ARGB32
 // surface. Inputs come from the pinned config fixture and the scenario values
-// below; the paint functions come from the tinshell v1 tree unchanged.
+// below; the paint functions come from the reference tree unchanged.
 
 import cairo from "gi://cairo"
 import GLib from "gi://GLib"

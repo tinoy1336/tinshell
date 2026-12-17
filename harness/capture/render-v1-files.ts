@@ -1,4 +1,4 @@
-// Renders tinshell v1 files browser window states through gtk4-broadwayd and
+// Renders reference files browser window states through gtk4-broadwayd and
 // Gsk.CairoRenderer. Directory content, modification times and free space come
 // from the fixed tmpfs fixture provided by the capture runner.
 

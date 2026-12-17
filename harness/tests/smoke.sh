@@ -28,7 +28,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ -z "$V1_ROOT" ] || [ ! -f "$V1_ROOT/common/applets/backdrop.ts" ]; then
-  echo "smoke.sh: --v1-root or TINSHELL_V1_ROOT must name the tinshell v1 tree" >&2
+  echo "smoke.sh: --v1-root or TINSHELL_V1_ROOT must name the reference tree" >&2
   exit 2
 fi
 command -v python3 >/dev/null 2>&1 || { echo "smoke.sh: python3 is not on PATH" >&2; exit 2; }

@@ -1,4 +1,4 @@
-// Renders promptd dialog states with the tinshell v1 Prompt component under
+// Renders promptd dialog states with the reference Prompt component under
 // gtk4-broadwayd and Gsk.CairoRenderer. Polkit prompts use the same component
 // because the v1 polkit agent asks promptd for its password dialog.
 

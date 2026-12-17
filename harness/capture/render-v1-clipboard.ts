@@ -1,4 +1,4 @@
-// Renders the clipboard picker states with the tinshell v1 Picker component
+// Renders the clipboard picker states with the reference Picker component
 // under gtk4-broadwayd and Gsk.CairoRenderer. History entries come from the
 // generated fixture samples written into the isolated XDG data directory.
 

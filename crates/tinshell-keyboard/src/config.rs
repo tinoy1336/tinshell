@@ -15,7 +15,7 @@ pub const DEFAULT_REPEAT_DELAY_MS: u64 = 400;
 /// Default repeat rate in hertz.
 pub const DEFAULT_REPEAT_RATE_HZ: f64 = 30.0;
 
-/// Approved tinshell v2 default for the startup gate.
+/// Default startup gate state.
 pub fn enabled_default() -> bool {
     false
 }

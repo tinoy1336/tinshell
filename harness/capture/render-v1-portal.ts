@@ -1,4 +1,4 @@
-// Renders the tinshell v1 portal file chooser states with the chooser window
+// Renders the reference portal file chooser states with the chooser window
 // component under gtk4-broadwayd and Gsk.CairoRenderer. Listings come from the
 // generated fixture directory in the isolated scratch tree.
 

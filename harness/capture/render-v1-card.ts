@@ -1,6 +1,6 @@
-// Captures the tinshell v1 files card header and action bar through GTK's
-// widget snapshot. The widget builders and CSS emitters come from the tinshell
-// v1 tree unchanged.
+// Captures the reference files card header and action bar through GTK's
+// widget snapshot. The widget builders and CSS emitters come from the
+// reference tree unchanged.
 //
 // TINSHELL_HARNESS_RENDERER=cairo runs under gtk4-broadwayd with Gsk.CairoRenderer.
 // TINSHELL_HARNESS_RENDERER=gl runs under a Wayland display with Gsk.GLRenderer.

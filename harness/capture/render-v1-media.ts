@@ -1,4 +1,4 @@
-// Renders tinshell v1 media viewer window states through gtk4-broadwayd and
+// Renders reference media viewer window states through gtk4-broadwayd and
 // Gsk.CairoRenderer. Generated still and animated fixtures are copied into the
 // isolated scratch directory before opening.
 

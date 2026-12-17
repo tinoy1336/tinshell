@@ -1,7 +1,7 @@
 # Deterministic pixel harness
 
-This standalone crate and script set captures reference pixels from tinshell v1
-and compares them with the new implementation. It is not part of the root Cargo
+This standalone crate and script set captures reference pixels from the GTK
+reference renderer and compares them with the Rust implementation. It is not part of the root Cargo
 workspace.
 
 The comparison rule is exact. Two images must have the same dimensions and the
@@ -17,7 +17,7 @@ tolerances, masks or perceptual thresholds.
 | `manifest/schema.json` | JSON Schema for the deterministic scenario manifest. |
 | `manifest/generate.py` | Builds `manifest/scenarios.json` from the state matrix tables. |
 | `manifest/scenarios.json` | 525 pinned scenarios with expected image paths and status. |
-| `capture/capture-v1.sh` | Isolated tinshell v1 capture pipeline for every captured scenario. |
+| `capture/capture-v1.sh` | Isolated reference capture pipeline for every captured scenario. |
 | `capture/snapshot-window.ts` | Shared GTK window snapshot helper with Cairo raw-buffer export. |
 | `capture/render-v1-dock-pill.ts` | Renders the v1 dock paint primitives to a transparent Cairo image. |
 | `capture/render-v1-card.ts` | Renders a v1 files card header through a GTK snapshot. |
@@ -40,7 +40,7 @@ tolerances, masks or perceptual thresholds.
 | `tests/smoke.sh` | End-to-end smoke test for capture, zero-diff pass and failure reporting. |
 | `tests/make-synthetic.py` | Builds a mutated image and a cropped image for the smoke failure checks. |
 
-## Requirements
+## Dependencies
 
 - `cargo` and `rustc`
 - `gjs`, `ags` 3.1, `gtk4-broadwayd` and `timeout`
@@ -50,8 +50,8 @@ tolerances, masks or perceptual thresholds.
 - JetBrainsMono Nerd Font at `/usr/share/fonts/TTF/`, checked by
   `fixtures/fonts/fonts.sha256`
 
-The tinshell v1 tree path is never recorded in this repository. Pass it with
-`--v1-root DIR` or `TINSHELL_V1_ROOT`. The old tree is read only. Generated
+The reference tree path is never recorded in this repository. Pass it with
+`--v1-root DIR` or `TINSHELL_V1_ROOT`. The reference tree is read only. Generated
 bundles, XDG directories, `HOME`, caches and font caches stay inside a temporary
 directory that is removed on exit.
 
@@ -128,13 +128,13 @@ harness/capture/capture-v1.sh \
 ```
 
 Without scenario names it captures `dock-pill` and `card`. Render scripts are
-bundled from the old tree with `ags bundle --gtk 4 -r "$V1_ROOT"`. Every
+bundled from the reference tree with `ags bundle --gtk 4 -r "$V1_ROOT"`. Every
 captured scenario in the manifest is accepted as an argument.
 
 - `dock-pill` imports `@common/applets/backdrop`, `@common/applets/shared/draw-utils`
   and the pinned dock config, then paints a three-applet strip (volume 72,
   brightness 60, workspace 3) to a transparent ARGB32 surface at scale 2. The
-  paint functions are the old tree's own functions.
+  paint functions are the reference tree's own functions.
 - `card` builds the old `createCardHeader` controls and the old `cardAppCss`
   stylesheet for the files card, maps a fixed 320x165 window on
   `gtk4-broadwayd`, and renders `Gtk.WidgetPaintable` through
@@ -185,7 +185,7 @@ captured scenario in the manifest is accepted as an argument.
   The greeter config directory, session list, passwd user name and last-user
   state file are generated fixtures inside a private mount namespace. The clock
   labels are pinned to the fixed manifest time.
-- `applet-*` mounts one old applet module on the shared dock surface over a
+- `applet-*` mounts one reference applet module on the shared dock surface over a
   plain GTK window with fixed backend samples taken from the scenario manifest
   values. Panel states open through the shared surface router press path.
   Battery, performance, media, volume, screengrab, wifi and bluetooth value
@@ -199,13 +199,13 @@ captured scenario in the manifest is accepted as an argument.
   row so the old connect fallback opens the inline password entry. Clock and
   date are pinned so the settings example filename is deterministic.
 - `dock-pill-*`, `dock-overflow-*`, `dock-clock-*` and `dock-move-*` mount all
-  twelve old applet modules, the overflow applet and the old dock row
+  twelve old applet modules, the overflow applet and the reference dock row
   coordinator with fixed backend samples. Reveal, move and clock states drive
   the old row and surface routing. The clock is pinned to the fixed manifest
   time through a fixed Date constructor, and clock mode and overflow states
   apply the scenario clock settings to the isolated dock config store.
 
-`capture-v1.sh` exports the old tree as `TINSHELL_HOME` so each app config store
+`capture-v1.sh` exports the reference tree as `TINSHELL_HOME` so each app config store
 reads its schema and defaults from the read-only tree. Each scenario resets its
 isolated XDG directories, copies the config fixtures, desktop entries and
 settings, and starts its own `gtk4-broadwayd` on display `:90`; the daemon is
@@ -361,7 +361,7 @@ window).
   settings toggle-on and toggle-off stay scaffold.
 - Dock clock transient readouts and reappear animation frames need the live
   clock tick and transient hold timing.
-- Dock applet captures mount the old applet modules on the shared surface with
+- Dock applet captures mount the reference applet modules on the shared surface with
   fixed backend samples. Closed panels, mid-animation opening and closing
   frames, hover and pressed icon states, touch states, transition series, move
   drag frames, transient ring readouts and tablet-deactivated workspace variants

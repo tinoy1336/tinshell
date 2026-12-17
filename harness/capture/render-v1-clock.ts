@@ -1,5 +1,5 @@
-// Renders the tinshell v1 dock clock applet paint functions to a transparent
-// ARGB32 surface at scale 2. The paint functions come from the tinshell v1
+// Renders the reference dock clock applet paint functions to a transparent
+// ARGB32 surface at scale 2. The paint functions come from the reference
 // tree; the clock face code mirrors apps/dock/Overflow.tsx.
 
 import cairo from "gi://cairo"

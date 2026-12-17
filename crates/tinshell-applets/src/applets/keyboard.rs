@@ -61,7 +61,7 @@ pub struct KeyboardAppletSettings {
 
 impl Default for KeyboardAppletSettings {
     fn default() -> Self {
-        // Approved tinshell v2 startup gate default.
+        // Default startup gate state.
         Self {
             enabled: false,
             show_mode: "hide".to_string(),

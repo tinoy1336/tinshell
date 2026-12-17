@@ -1,4 +1,4 @@
-// Renders the tinshell v1 launcher states with the Launcher component under
+// Renders the reference launcher states with the Launcher component under
 // gtk4-broadwayd and Gsk.CairoRenderer. Application rows come from the
 // generated fixture desktop entries in the isolated XDG data directory.
 

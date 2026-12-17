@@ -1,4 +1,4 @@
-// Renders tinshell v1 note window states through gtk4-broadwayd and
+// Renders reference note window states through gtk4-broadwayd and
 // Gsk.CairoRenderer. Note text and size are pinned fixtures written into the
 // isolated XDG directories by the capture runner.
 
