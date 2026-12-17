@@ -11,9 +11,9 @@ use crate::editor::EditorWindow;
 use crate::layout::{
     CHIP_BOX, CHIP_GAP, CHIP_SWATCH, ControlKind, ControlPlacement, DENSE_PAD_X, DENSE_PAD_Y,
     EditorLayout, GLYPH_SIZE, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS,
-    POPOVER_WIDTH, PRIMARY_PAD_X, PRIMARY_PAD_Y, PopoverBox, PopoverLayout, STATUS_FONT_SIZE,
-    STATUS_HEIGHT, STATUS_PAD_SIDE, TRAILING_HEIGHT, TRAILING_PAD_X, TRAILING_PAD_Y, WELL_SWATCH,
-    ids, slider_x_for_width,
+    POPOVER_WIDTH, PRIMARY_GLYPH_SIZE, PRIMARY_PAD_X, PRIMARY_PAD_Y, PopoverBox, PopoverLayout,
+    STATUS_FONT_SIZE, STATUS_HEIGHT, STATUS_PAD_SIDE, TRAILING_HEIGHT, TRAILING_PAD_X,
+    TRAILING_PAD_Y, WELL_SWATCH, ids, slider_x_for_width,
 };
 use crate::style::AnnotateStyle;
 
@@ -183,6 +183,7 @@ fn draw_control(
                 canvas,
                 placement.rect,
                 placement.glyph,
+                PRIMARY_GLYPH_SIZE,
                 palette.primary_ink,
                 TextStyleWeight::SemiBold,
                 PRIMARY_PAD_X,
@@ -204,9 +205,15 @@ fn draw_control(
                     palette.hover,
                 );
             }
+            let content = Rect::new(
+                placement.rect.x + DENSE_PAD_X,
+                placement.rect.y + DENSE_PAD_Y,
+                (placement.rect.width - 2.0 * DENSE_PAD_X).max(0.0),
+                (placement.rect.height - 2.0 * DENSE_PAD_Y).max(0.0),
+            );
             let swatch = Rect::new(
-                placement.rect.x + (placement.rect.width - WELL_SWATCH) / 2.0,
-                placement.rect.y + (placement.rect.height - WELL_SWATCH) / 2.0,
+                content.x + ((content.width - WELL_SWATCH) / 2.0).floor(),
+                content.y + ((content.height - WELL_SWATCH) / 2.0).floor(),
                 WELL_SWATCH,
                 WELL_SWATCH,
             );
@@ -231,21 +238,37 @@ fn draw_control(
             } else {
                 (TRAILING_PAD_X, TRAILING_PAD_Y)
             };
-            let colour = if enabled {
-                palette.ink
+            if enabled {
+                draw_glyph(
+                    canvas,
+                    placement.rect,
+                    placement.glyph,
+                    GLYPH_SIZE,
+                    palette.ink,
+                    TextStyleWeight::Normal,
+                    pad_x,
+                    pad_y,
+                    font_family,
+                );
             } else {
-                palette.ink_dim
-            };
-            draw_glyph(
-                canvas,
-                placement.rect,
-                placement.glyph,
-                colour,
-                TextStyleWeight::Normal,
-                pad_x,
-                pad_y,
-                font_family,
-            );
+                // The GTK theme fades disabled buttons to half opacity on top
+                // of the dimmed ink.
+                let cr = canvas.context();
+                cr.push_group();
+                draw_glyph(
+                    canvas,
+                    placement.rect,
+                    placement.glyph,
+                    GLYPH_SIZE,
+                    palette.ink_dim,
+                    TextStyleWeight::Normal,
+                    pad_x,
+                    pad_y,
+                    font_family,
+                );
+                let _ = cr.pop_group_to_source();
+                let _ = cr.paint_with_alpha(0.5);
+            }
         }
     }
 }
@@ -255,13 +278,14 @@ fn draw_glyph(
     canvas: &Canvas,
     rect: Rect,
     glyph: &str,
+    size: f64,
     colour: Paint,
     weight: TextStyleWeight,
     pad_x: f64,
     pad_y: f64,
     font_family: &str,
 ) {
-    let mut style = TextStyle::new(GLYPH_SIZE, colour);
+    let mut style = TextStyle::new(size, colour);
     style.family = font_family.to_string();
     style.weight = weight;
     let layout = canvas.pango_layout_logical(glyph, &style);
@@ -307,7 +331,13 @@ fn draw_status(
     );
     let mut style = TextStyle::new(STATUS_FONT_SIZE, palette.ink_muted);
     style.family = font_family.to_string();
-    draw_text(canvas, inner, &text, &style, TextAlign::Left);
+    style.wrap_width = Some(inner.width.max(0.0));
+    style.ellipsize = true;
+    let layout = canvas.pango_layout_logical(&text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let x = inner.x;
+    let y = inner.y + ((inner.height - metrics.logical_height) / 2.0).floor();
+    canvas.draw_layout(x, y, &layout);
 }
 
 fn draw_popovers(
@@ -548,7 +578,7 @@ mod tests {
         // Save button fill sits on the primary accent at the trailing edge.
         assert_eq!(pixel(&surface, 600, 8), (138, 181, 247, 255));
         // The header hairline is visible across the window.
-        assert!(pixel(&surface, 300, 44).3 > pixel(&surface, 300, 45).3);
+        assert!(pixel(&surface, 300, 51).3 > pixel(&surface, 300, 52).3);
         // Active freehand tool carries the selection tint over the card fill.
         assert_ne!(pixel(&surface, 10, 10), pixel(&surface, 300, 46));
         let scaled = editor.render(630.0, 450.0, 2.0, &config).unwrap();

@@ -10,7 +10,7 @@ pub const CARD_MIN_WIDTH: f64 = 520.0;
 /// Minimum card window height.
 pub const CARD_MIN_HEIGHT: f64 = 360.0;
 /// Header bar height with its hairline.
-pub const HEADER_HEIGHT: f64 = 45.0;
+pub const HEADER_HEIGHT: f64 = 52.0;
 /// Header top padding.
 pub const HEADER_PAD_TOP: f64 = 6.0;
 /// Header side padding.
@@ -18,9 +18,9 @@ pub const HEADER_PAD_SIDE: f64 = 6.0;
 /// Header bottom padding.
 pub const HEADER_PAD_BOTTOM: f64 = 4.0;
 /// Header content height.
-pub const HEADER_CONTENT_HEIGHT: f64 = 34.0;
+pub const HEADER_CONTENT_HEIGHT: f64 = 41.0;
 /// Header hairline y.
-pub const HEADER_HAIRLINE_Y: f64 = 44.0;
+pub const HEADER_HAIRLINE_Y: f64 = 51.0;
 
 /// Status bar height.
 pub const STATUS_HEIGHT: f64 = 26.0;
@@ -36,7 +36,7 @@ pub const STATUS_FONT_SIZE: f64 = 12.0;
 /// Dense tool control width.
 pub const DENSE_WIDTH: f64 = 32.0;
 /// Dense tool control height.
-pub const DENSE_HEIGHT: f64 = 34.0;
+pub const DENSE_HEIGHT: f64 = 41.0;
 /// Dense control gap.
 pub const DENSE_GAP: f64 = 1.0;
 /// Dense control horizontal padding.
@@ -45,11 +45,14 @@ pub const DENSE_PAD_X: f64 = 6.0;
 pub const DENSE_PAD_Y: f64 = 3.0;
 /// Header glyph size.
 pub const GLYPH_SIZE: f64 = 14.0;
+/// Save glyph size: the primary control has no card-btn font size and inherits
+/// GTK's 10pt default at the pinned 168 dpi.
+pub const PRIMARY_GLYPH_SIZE: f64 = 23.333333333333332;
 
 /// Trailing action control width.
 pub const TRAILING_WIDTH: f64 = 54.0;
 /// Trailing action control height.
-pub const TRAILING_HEIGHT: f64 = 34.0;
+pub const TRAILING_HEIGHT: f64 = 41.0;
 /// Trailing action gap.
 pub const TRAILING_GAP: f64 = 1.0;
 /// Trailing action horizontal padding.
@@ -595,13 +598,13 @@ mod tests {
         let header = layout_header(630.0, 0.0);
         assert_eq!(header.leading.len(), 11);
         assert_eq!(header.trailing.len(), 3);
-        assert_eq!(header.leading_viewport, Rect::new(6.0, 6.0, 453.0, 34.0));
-        assert_eq!(header.leading[0].rect, Rect::new(6.0, 6.0, 32.0, 34.0));
-        assert_eq!(header.leading[10].rect, Rect::new(336.0, 6.0, 32.0, 34.0));
-        assert_eq!(header.trailing[0].rect, Rect::new(460.0, 6.0, 54.0, 34.0));
-        assert_eq!(header.trailing[1].rect, Rect::new(515.0, 6.0, 54.0, 34.0));
-        assert_eq!(header.trailing[2].rect, Rect::new(570.0, 6.0, 54.0, 34.0));
-        assert_eq!(header.hairline_y, 44.0);
+        assert_eq!(header.leading_viewport, Rect::new(6.0, 6.0, 453.0, 41.0));
+        assert_eq!(header.leading[0].rect, Rect::new(6.0, 6.0, 32.0, 41.0));
+        assert_eq!(header.leading[10].rect, Rect::new(336.0, 6.0, 32.0, 41.0));
+        assert_eq!(header.trailing[0].rect, Rect::new(460.0, 6.0, 54.0, 41.0));
+        assert_eq!(header.trailing[1].rect, Rect::new(515.0, 6.0, 54.0, 41.0));
+        assert_eq!(header.trailing[2].rect, Rect::new(570.0, 6.0, 54.0, 41.0));
+        assert_eq!(header.hairline_y, 51.0);
         assert_eq!(header.tools_width, 362.0);
         assert_eq!(header.scroll_max, 0.0);
     }
@@ -618,7 +621,7 @@ mod tests {
     #[test]
     fn layout_stacks_header_body_and_status() {
         let layout = layout(630.0, 450.0, 0.0);
-        assert_eq!(layout.body, Rect::new(0.0, 45.0, 630.0, 379.0));
+        assert_eq!(layout.body, Rect::new(0.0, 52.0, 630.0, 372.0));
         assert_eq!(layout.status, Rect::new(0.0, 424.0, 630.0, 26.0));
     }
 
@@ -627,7 +630,7 @@ mod tests {
         let pops = layout_popovers(630.0, 450.0, 0.0, true, 6, true, Some([100.0, 120.0]));
         let colour = pops.colour.unwrap();
         assert_eq!(colour.rect.width, 154.0);
-        assert_eq!(colour.rect.height, 74.0);
+        assert_eq!(colour.rect.height, 81.0);
         assert!(!colour.arrow_below);
         let width = pops.width.unwrap();
         assert_eq!(width.rect.width, 154.0);

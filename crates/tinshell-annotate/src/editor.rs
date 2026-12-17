@@ -101,6 +101,8 @@ pub struct EditorWindow {
     pub flash: Option<String>,
     flash_until: Option<Instant>,
     pub last_scale: f64,
+    /// Scale shown in the status line at the last status update.
+    status_scale: f64,
     drag: Option<DragState>,
     dragged_this_press: bool,
     pub text_popover: Option<TextPopover>,
@@ -152,6 +154,7 @@ impl EditorWindow {
             flash: None,
             flash_until: None,
             last_scale: 1.0,
+            status_scale: 1.0,
             drag: None,
             dragged_this_press: false,
             text_popover: None,
@@ -226,6 +229,7 @@ impl EditorWindow {
             self.reset_history();
             self.dirty = false;
             self.frame.set_title("annotate");
+            self.sync_status();
             return;
         };
         if !path.exists() {
@@ -234,6 +238,7 @@ impl EditorWindow {
             self.source_path = None;
             self.reset_history();
             self.dirty = false;
+            self.sync_status();
             return;
         }
         match load_image(path) {
@@ -259,6 +264,7 @@ impl EditorWindow {
                 self.dirty = false;
             }
         }
+        self.sync_status();
     }
 
     fn reset_history(&mut self) {
@@ -269,6 +275,7 @@ impl EditorWindow {
     fn mark_drawn(&mut self) {
         self.redo_stack.clear();
         self.dirty = true;
+        self.sync_status();
     }
 
     /// Status bar text for the current state.
@@ -285,7 +292,7 @@ impl EditorWindow {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let mut parts = vec![
-            format!("{}%", (self.last_scale * 100.0).round() as i64),
+            format!("{}%", (self.status_scale * 100.0).round() as i64),
             name,
         ];
         if self.dirty {
@@ -301,16 +308,22 @@ impl EditorWindow {
         parts.join("  ·  ")
     }
 
+    fn sync_status(&mut self) {
+        self.status_scale = self.last_scale;
+    }
+
     /// Set a transient status flash. The caller clears it after the timeout.
     pub fn set_flash(&mut self, text: impl Into<String>) {
         self.flash = Some(text.into());
         self.flash_until =
             Some(Instant::now() + std::time::Duration::from_millis(FLASH_TIMEOUT_MS));
+        self.sync_status();
     }
 
     pub fn clear_flash(&mut self) {
         self.flash = None;
         self.flash_until = None;
+        self.sync_status();
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
@@ -331,6 +344,7 @@ impl EditorWindow {
         };
         self.redo_stack.push(stroke);
         self.dirty = !self.strokes.is_empty();
+        self.sync_status();
     }
 
     pub fn redo(&mut self) {
@@ -339,6 +353,7 @@ impl EditorWindow {
         };
         self.strokes.push(stroke);
         self.dirty = true;
+        self.sync_status();
     }
 
     pub fn clear_all(&mut self) {
@@ -347,6 +362,7 @@ impl EditorWindow {
         }
         self.reset_history();
         self.dirty = false;
+        self.sync_status();
     }
 
     /// Layout for the current window size and tool-row scroll.
@@ -945,6 +961,7 @@ impl EditorWindow {
         }
         self.working_path = Some(path.to_path_buf());
         self.dirty = false;
+        self.sync_status();
         effects.notify_saved(path);
         if AnnotateConfig::from_store(config).copy_to_clipboard {
             effects.copy_text(&path.to_string_lossy());

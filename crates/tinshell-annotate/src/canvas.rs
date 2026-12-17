@@ -2,11 +2,10 @@
 
 use std::path::PathBuf;
 
-use cairo::ImageSurface;
+use cairo::{ImageSurface, Matrix, SurfacePattern};
 use tinshell_draw::{Canvas, Rect};
-use tinshell_ui::paint_image;
 
-use crate::tools::{Stroke, render_stroke};
+use crate::tools::Stroke;
 
 /// A decoded source image bound to its file path.
 pub struct LoadedImage {
@@ -90,31 +89,70 @@ pub fn render_canvas(
     if transform.scale <= 0.0 {
         return 1.0;
     }
+    let picture_width = (image.width() * transform.scale).ceil().min(viewport.width);
+    let picture_height = (image.height() * transform.scale)
+        .ceil()
+        .min(viewport.height);
     let dest = Rect::new(
-        viewport.x + transform.offset_x,
-        viewport.y + transform.offset_y,
-        image.width() * transform.scale,
-        image.height() * transform.scale,
+        viewport.x + ((viewport.width - picture_width) / 2.0).floor(),
+        viewport.y + ((viewport.height - picture_height) / 2.0).floor(),
+        picture_width,
+        picture_height,
     );
-    paint_image(canvas, &image.surface, dest, 1.0);
-
     let cr = canvas.context();
     let _ = cr.save();
-    cr.translate(
-        viewport.x + transform.offset_x,
-        viewport.y + transform.offset_y,
-    );
-    cr.scale(transform.scale, transform.scale);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.12);
-    cr.set_line_width(1.0 / transform.scale);
-    cr.new_path();
-    cr.rectangle(0.0, 0.0, image.width(), image.height());
-    let _ = cr.stroke();
-    for stroke in strokes {
-        render_stroke(canvas, stroke, 1.0);
+    cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+    cr.clip();
+    paint_fitted_image(cr, &image.surface, dest);
+    // Gtk.DrawingArea records its Cairo overlay at logical size and Gsk scales
+    // the recording, so paths rasterize with those coordinates.
+    let recording = cairo::RecordingSurface::create(cairo::Content::ColorAlpha, None)
+        .expect("recording surface");
+    {
+        let rec_cr = cairo::Context::new(&recording).expect("recording context");
+        let overlay = Canvas::new(&rec_cr);
+        rec_cr.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
+        rec_cr.clip();
+        rec_cr.translate(
+            viewport.x + transform.offset_x,
+            viewport.y + transform.offset_y,
+        );
+        rec_cr.scale(transform.scale, transform.scale);
+        rec_cr.set_source_rgba(0.0, 0.0, 0.0, 0.12);
+        rec_cr.set_line_width(1.0 / transform.scale);
+        rec_cr.new_path();
+        rec_cr.rectangle(0.0, 0.0, image.width(), image.height());
+        let _ = rec_cr.stroke();
+        for stroke in strokes {
+            crate::tools::render_stroke_with_context_scale(&overlay, stroke, 1.0, transform.scale);
+        }
     }
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
     let _ = cr.restore();
     transform.scale
+}
+
+/// Draw the fitted picture node: Gtk.Picture clips the texture to the
+/// integer-rounded device bounds and extends the edge texels inside it.
+fn paint_fitted_image(cr: &cairo::Context, surface: &ImageSurface, dest: Rect) {
+    let device_scale = cr.matrix().xx();
+    let clip_x = (dest.x * device_scale).floor() / device_scale;
+    let clip_y = (dest.y * device_scale).floor() / device_scale;
+    let clip_right = (dest.right() * device_scale).ceil() / device_scale;
+    let clip_bottom = (dest.bottom() * device_scale).ceil() / device_scale;
+    let _ = cr.save();
+    cr.rectangle(clip_x, clip_y, clip_right - clip_x, clip_bottom - clip_y);
+    cr.clip();
+    let sx = f64::from(surface.width()) / dest.width;
+    let sy = f64::from(surface.height()) / dest.height;
+    let pattern = SurfacePattern::create(surface);
+    pattern.set_extend(cairo::Extend::Pad);
+    pattern.set_filter(cairo::Filter::Bilinear);
+    pattern.set_matrix(Matrix::new(sx, 0.0, 0.0, sy, -dest.x * sx, -dest.y * sy));
+    let _ = cr.set_source(&pattern);
+    let _ = cr.paint();
+    let _ = cr.restore();
 }
 
 /// Draw a rounded swatch used by the toolbar well and colour chips.

@@ -181,6 +181,20 @@ pub fn stroke_line_width(stroke: &Stroke) -> f64 {
 /// Replay one stroke onto a Cairo canvas. `scale` maps image-space units to
 /// device pixels; the canvas passes the fit scale, the export passes 1.
 pub fn render_stroke(canvas: &Canvas, stroke: &Stroke, scale: f64) {
+    render_stroke_impl(canvas, stroke, scale, None);
+}
+
+/// Replay one stroke using `context_scale` for the Pango layout matrix.
+pub fn render_stroke_with_context_scale(
+    canvas: &Canvas,
+    stroke: &Stroke,
+    scale: f64,
+    context_scale: f64,
+) {
+    render_stroke_impl(canvas, stroke, scale, Some(context_scale));
+}
+
+fn render_stroke_impl(canvas: &Canvas, stroke: &Stroke, scale: f64, context_scale: Option<f64>) {
     let [r, g, b] = hex_to_rgb(stroke_colour(stroke));
     let cr = canvas.context();
     let _ = cr.save();
@@ -280,13 +294,24 @@ pub fn render_stroke(canvas: &Canvas, stroke: &Stroke, scale: f64) {
             font_size,
             ..
         } => {
-            let layout = pangocairo::functions::create_layout(cr);
+            let ctx_scale = context_scale.unwrap_or_else(|| cr.matrix().xx());
+            let temp_surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1)
+                .expect("one pixel surface");
+            let temp_cr = cairo::Context::new(&temp_surface).expect("temporary context");
+            temp_cr.scale(ctx_scale, ctx_scale);
+            let mut options = cairo::FontOptions::new().expect("font options");
+            options.set_antialias(cairo::Antialias::Gray);
+            options.set_hint_style(cairo::HintStyle::Slight);
+            options.set_hint_metrics(cairo::HintMetrics::On);
+            temp_cr.set_font_options(&options);
+            let layout = pangocairo::functions::create_layout(&temp_cr);
             layout.set_text(text);
             let mut description = pango::FontDescription::new();
             description.set_family(&tinshell_ui::UiStyle::builtin().font_family);
             description.set_absolute_size(*font_size * f64::from(pango::SCALE));
             layout.set_font_description(Some(&description));
             layout.set_alignment(pango::Alignment::Left);
+            cr.set_font_options(&options);
             cr.move_to(pos[0], pos[1]);
             pangocairo::functions::show_layout(cr, &layout);
         }
