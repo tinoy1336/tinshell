@@ -988,7 +988,7 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
     let scene = DockScene::manual(&strip.config, &geometry, entries, &clock, &samples);
     let cr = canvas.context();
     let _ = cr.save();
-    cr.translate(origin_x, origin_y + 0.25);
+    cr.translate(origin_x, origin_y);
     draw_scene(canvas, &scene);
     let _ = cr.restore();
 }
