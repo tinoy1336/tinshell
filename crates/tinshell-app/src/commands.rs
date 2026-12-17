@@ -120,12 +120,16 @@ impl<S> CommandRegistry<S> {
 
     /// Register a placeholder handler that reports an unfinished command.
     pub fn register_stub(&mut self, path: &[&str]) {
-        self.register(path, unavailable_command);
+        self.register(path, |_, _| {
+            Reply::error(ErrorKind::Unavailable, "command not implemented")
+        });
     }
 
     /// Register a placeholder handler under an explicit namespace.
     pub fn register_stub_in(&mut self, namespace: &str, path: &[&str]) {
-        self.register_in(namespace, path, unavailable_command);
+        self.register_in(namespace, path, |_, _| {
+            Reply::error(ErrorKind::Unavailable, "command not implemented")
+        });
     }
 
     /// Namespaces this registry answers.
@@ -236,11 +240,6 @@ impl<S> CommandRegistry<S> {
             }
         }
     }
-}
-
-/// Placeholder reply for a command that the app scaffold has not implemented.
-pub fn unavailable_command<S>(_: &mut S, _: &[String]) -> Reply {
-    Reply::error(ErrorKind::Unavailable, "command not implemented")
 }
 
 /// Standard `ping` handler.
