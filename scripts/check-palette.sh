@@ -24,8 +24,15 @@ fi
 
 binary="${TINSHELL_PALETTE_BIN:-}"
 if [ -z "$binary" ]; then
-  if command -v tinshell-palette >/dev/null 2>&1; then
-    binary="tinshell-palette"
+  root="$(cd -- "$dir/.." && pwd)"
+  # shellcheck source=lib/tinshell-bin.sh
+  . "$dir/lib/tinshell-bin.sh"
+  if ! binary="$(tin_find_bin "$root" tinshell-palette)"; then
+    if command -v tinshell-palette >/dev/null 2>&1; then
+      binary="$(command -v tinshell-palette)"
+    else
+      binary=""
+    fi
   fi
 fi
 if [ -z "$binary" ] || [ ! -x "$binary" ]; then

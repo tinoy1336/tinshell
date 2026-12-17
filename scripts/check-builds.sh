@@ -26,7 +26,7 @@ for arg in "$@"; do
   esac
 done
 
-required=(tinshell-host tinshell-mode tinshell-route tinshell-boot tinshell-greeter)
+required=(tinshell-host tinshell-mode tinshell-route tinshell-boot tinshell-greeter tinshell-rules tinshell-palette tinshell-emoji)
 if [ "$dry_run" -eq 1 ]; then
   for bin in "${required[@]}"; do
     printf 'dry-run: requires binary %s\n' "$bin"

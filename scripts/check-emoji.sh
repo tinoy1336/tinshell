@@ -60,10 +60,18 @@ if [ -n "$annotations_arg" ]; then
   esac
 fi
 
+dir="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 binary="${TINSHELL_EMOJI_BIN:-}"
 if [ -z "$binary" ]; then
-  if command -v tinshell-emoji >/dev/null 2>&1; then
-    binary="tinshell-emoji"
+  root="$(cd -- "$dir/.." && pwd)"
+  # shellcheck source=lib/tinshell-bin.sh
+  . "$dir/lib/tinshell-bin.sh"
+  if ! binary="$(tin_find_bin "$root" tinshell-emoji)"; then
+    if command -v tinshell-emoji >/dev/null 2>&1; then
+      binary="$(command -v tinshell-emoji)"
+    else
+      binary=""
+    fi
   fi
 fi
 if [ -z "$binary" ] || [ ! -x "$binary" ]; then

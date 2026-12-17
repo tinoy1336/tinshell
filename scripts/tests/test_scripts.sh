@@ -284,7 +284,7 @@ rc=$?
 set -e
 assert_eq "1" "$rc" "palette drift exit"
 set +e
-PATH="/usr/bin:/bin" "$scripts/check-palette.sh" >/dev/null 2>&1
+TINSHELL_PALETTE_BIN="$client_tmp/missing-palette" "$scripts/check-palette.sh" >/dev/null 2>&1
 rc=$?
 set -e
 assert_eq "2" "$rc" "palette missing binary exit"
@@ -372,7 +372,7 @@ out="$(TINSHELL_SPLASH_SRC="$tmp/no-splash" "$scripts/install-boot-splash.sh" --
 assert_contains "$out" "boot splash source directory" "boot splash dry-run"
 
 # check-builds passes with fake binaries and a matching temporary stamp.
-for bin in tinshell-host tinshell-mode tinshell-route tinshell-boot tinshell-greeter; do
+for bin in tinshell-host tinshell-mode tinshell-route tinshell-boot tinshell-greeter tinshell-rules tinshell-palette tinshell-emoji; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/greeter-bin/$bin"
   chmod +x "$tmp/greeter-bin/$bin"
 done
