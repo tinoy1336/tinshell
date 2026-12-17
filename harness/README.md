@@ -33,6 +33,7 @@ tolerances, masks or perceptual thresholds.
 | `capture/render-v1-media.ts` | Renders the media viewer states. |
 | `capture/render-v1-greeter.ts` | Renders the greeter login and lock card states. |
 | `capture/render-v1-dock.ts` | Renders dock applet icons, panels and row states from manifest values and fixed samples. |
+| `capture/render-v1-menu.ts` | Renders dock wifi, bluetooth and screengrab menu states in the shared menu shell. |
 | `capture/compare-gsk.sh` | Compares `Gsk.CairoRenderer` with `Gsk.GLRenderer` in a nested compositor. |
 | `fixtures/` | Pinned configs, fontconfig, font hashes, GTK settings, generated desktop entries, portal and files listings, media images, Hyprland monitor fixture and generated test data. |
 | `expected/v1/` | Committed reference captures for the captured scenarios. |
@@ -104,15 +105,17 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 229 are captured and 296 remain scaffold
+The manifest holds 525 scenarios. 258 are captured and 267 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
 states, portal chooser states, note windows, files browser windows, annotate
 editor states, media viewer states, greeter login and lock cards, every dock
 applet icon and open panel, dock applet value variants and dock row positions,
-overflow reveal and move states, and the dock clock mode and overflow states.
-Every captured image is committed under `harness/expected/v1/` at scale 2.
+overflow reveal and move states, the dock clock mode and overflow states, dock
+menu states, promptd hover and focus states, and clipboard and notification
+list scroll states. Every captured image is committed under
+`harness/expected/v1/` at scale 2.
 
 ## Reference capture
 
@@ -141,14 +144,20 @@ captured scenario in the manifest is accepted as an argument.
   and drive its control interface with fixed payloads. Typed, empty-choice and
   long scroll fixtures set the entry text and command-list adjustment; error
   states set the entry error class and warning note on the rendered widgets.
+  Hover states send a motion enter to the primary action glyph's controller and
+  focus states call `grab_focus` on the entry.
 - `notifications-*` renders the old `NotificationCard` for popup states and the
   old `Centre` component for the centre states, with fixture history seeded into
-  the notification state and a fixed clock. Popup image and action-hover states
-  and centre action-row, image, DND-off, restored, grouped-app, row-hover and
-  row-selected states use the same fixtures.
+  the notification state and a fixed clock. Popup image and action-hover states,
+  centre action-row, image, DND-off, restored, grouped-app, row-hover,
+  row-selected and scrolled states use the same fixtures. The scrolled state
+  repeats the generated samples with distinct ids so the history exceeds the
+  centre height cap.
 - `clipboard-*` writes generated history entries, pinned ids and the fixture image
   into the isolated data directory, then mounts the old `Picker` component and
-  drives its control interface.
+  drives its control interface. The selected-row state sends the old entry key
+  controller a Down key event; the scrolled state repeats the generated text
+  samples with distinct ids so the list exceeds the card height cap.
 - `keyboard-*` mounts the old `Main` component and selects the standard or thumbs
   layout. Monitor width comes from the pinned `hyprctl` fixture stub.
 - `launcher-*` mounts the old `Launcher` component with generated desktop entries
@@ -165,8 +174,8 @@ captured scenario in the manifest is accepted as an argument.
   and scroll adjustment.
 - `files-*` mounts the old browser window over a generated listing on a private
   64 MiB tmpfs at `/tmp/tinshell-harness-files` with fixed mtimes. Preview,
-  hidden, selected, path-edit, error and scrolled states use the old window
-  controls and state stores.
+  hidden, selected, hover, path-edit, error and scrolled states use the old
+  window controls and state stores.
 - `annotate-*` mounts the old editor window over the generated sample image in
   the isolated data directory. Tool states select the old header button and
   emit the canvas drag or click signal for a fixed fixture stroke.
@@ -182,6 +191,13 @@ captured scenario in the manifest is accepted as an argument.
   Battery, performance, media, volume, screengrab, wifi and bluetooth value
   variants feed the matching backend readings; the playing media redraw tick is
   stopped after settle so the fixed frame renders deterministically.
+- `dock-menu-*` mounts the old wifi, bluetooth and screengrab menu functions
+  against fixed backend samples and captures the visible menu window's content.
+  The shared menu shell renders at 560x296; the screengrab capture overlay
+  renders its own 142x40 pill. Row-hover states send a motion enter to the first
+  row's controller, and the wifi password-entry state presses the first network
+  row so the old connect fallback opens the inline password entry. Clock and
+  date are pinned so the settings example filename is deterministic.
 - `dock-pill-*`, `dock-overflow-*`, `dock-clock-*` and `dock-move-*` mount all
   twelve old applet modules, the overflow applet and the old dock row
   coordinator with fixed backend samples. Reveal, move and clock states drive
@@ -259,7 +275,7 @@ each capture against its committed image, then checks two failure paths:
 Last run result:
 
 ```text
-manifest: 525 scenarios, 229 captured
+manifest: 525 scenarios, 258 captured
 PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
@@ -279,6 +295,7 @@ PASS differing_pixels=0 total_pixels=5184000 dimensions=2880x1800
 PASS differing_pixels=0 total_pixels=19040 dimensions=68x280
 PASS differing_pixels=0 total_pixels=153440 dimensions=548x280
 PASS differing_pixels=0 total_pixels=287840 dimensions=1028x280
+PASS differing_pixels=0 total_pixels=663040 dimensions=1120x592
 FAIL differing_pixels=3 total_pixels=63840 bbox=10,20,21,21 max_channel_delta=255 diff_image=.../mutated.diff.png
 FAIL dimension_mismatch expected=228x280 actual=227x279
 SMOKE PASS
@@ -335,16 +352,14 @@ window).
 
 ## Known limits
 
-- 229 of the 525 manifest entries are captured; the other 296 remain scaffold
+- 258 of the 525 manifest entries are captured; the other 267 remain scaffold
   entries.
-- Dock menus are not captured. The old menu framework opens a pre-created
-  layer-shell shell whose size is applied by delayed timers after map;
-  `gtk4-broadwayd` maps it as a plain GTK window at the default size and the
-  menu API returns no window handle. Dock menu, scrim and corner rows stay
-  scaffold.
-- Dock clock variant `dock-clock-analogue-stacked` produces no render node
-  under `gtk4-broadwayd`; the other clock modes, layouts and overflow modes are
-  captured. Clock transient readouts and reappear animation frames need the live
+- Dock menu captures mount the shared 560x296 menu shell and the 142x40
+  screengrab capture pill. Menu fade frames, scrim open and closing states,
+  corner idle and pressed states (transparent or non-painted input surfaces),
+  wifi reconnect and forget-confirm, bluetooth reconnect, and screengrab
+  settings toggle-on and toggle-off stay scaffold.
+- Dock clock transient readouts and reappear animation frames need the live
   clock tick and transient hold timing.
 - Dock applet captures mount the old applet modules on the shared surface with
   fixed backend samples. Closed panels, mid-animation opening and closing
@@ -361,8 +376,8 @@ window).
 - Notes has no session list, history list or markdown preview surface in v1.
   `notes-markdown-preview`, `notes-session-list`, `notes-history` and
   `notes-hover-row` stay scaffold.
-- Files has no search, loading or overlay surface in v1. `files-loading` and
-  `files-row-hover` stay scaffold.
+- Files has no search, loading or overlay surface in v1. `files-loading` stays
+  scaffold.
 - Annotate colour and stroke-width popovers are separate GTK popover surfaces
   and do not appear in the window widget snapshot. `annotate-colour-picker` and
   `annotate-line-width` stay scaffold. `annotate-clear-confirm` has no v1 clear
@@ -384,19 +399,20 @@ window).
   fetch is pending, and the row-hover, keyboard-navigation and scroll rows need
   pointer or key input or a longer fixture result list; timing, long-content
   and open/close animation rows stay scaffold.
-- Promptd focus, button-hover, attempts, lockout, timeout, disabled and
-  validation states need PAM validation or glyph motion injection; confirm and
-  choice have no typed entry; the close animation rows have no v1 animation
-  state.
+- Promptd button-hover and entry focus states are captured. The remaining
+  attempts, lockout, timeout, disabled and validation states need PAM
+  validation or v1 has no such UI state; confirm and choice have no typed entry
+  so their focus-input rows stay scaffold; the close animation rows have no v1
+  animation state.
 - Notification popup entrance and exit animation phases and centre open
   animation frames stay scaffold; the centre clear-confirm row has no v1
-  confirm state, and the fixture history fits below the configured maximum so
-  the centre scrolled row produces no scroll range.
+  confirm state. The centre scrolled row is captured.
 - Portal loading and row-hover states have no stable headless surface; the
   fixture listing fits the viewport so the scrolled row produces no range.
-- Clipboard preview rows spawn the media viewer rather than a picker surface;
-  persist-image toggles have no picker visual, delete is immediate, and the
-  remaining hover, selected, scrolled and open animation rows stay scaffold.
+- Clipboard selected-row and scrolled states are captured. Preview rows spawn
+  the media viewer rather than a picker surface; persist-image toggles have no
+  picker visual, delete is immediate, row-hover has no separate row highlight
+  visual in v1, and open animation rows stay scaffold.
 - Keyboard modifier, hover, pressed, repeat, touch and show/hide animation rows
   need key event injection or frame scheduling the old component does not
   expose through its control interface; polkit timeout and cancelled rows stay

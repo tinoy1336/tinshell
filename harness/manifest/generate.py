@@ -239,6 +239,38 @@ CAPTURED.update({
     "dock-clock-overflow-show": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 514, 140),
 })
 
+CAPTURED.update({
+    "dock-menu-wifi-open": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-wifi-scanning": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-wifi-empty": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-wifi-row-hover": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-wifi-password-entry": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-wifi-connected": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-bluetooth-open": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-bluetooth-scanning": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-bluetooth-connected": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-bluetooth-row-hover": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-bluetooth-off": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-screengrab-capture-open": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 142, 40),
+    "dock-menu-screengrab-settings-open": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-menu-screengrab-settings-row-hover": ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296),
+    "dock-clock-analogue-stacked": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 274, 140),
+    "clipboard-row-selected": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 106),
+    "clipboard-scrolled": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 610),
+    "notifications-centre-scrolled": ("notifications-centre", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 484, 584),
+    "files-row-hover": ("files-window", "files", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 620, 390),
+    "promptd-askpass-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-approve-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 161),
+    "promptd-input-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-confirm-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 166, 72),
+    "promptd-choice-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 159, 176),
+    "promptd-form-button-hover": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 268, 216),
+    "promptd-askpass-focus-input": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-approve-focus-input": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 161),
+    "promptd-input-focus-input": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 364, 94),
+    "promptd-form-focus-input": ("promptd", "promptd", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 268, 216),
+})
+
 for _id in (
     "applet-battery-variant-0", "applet-battery-variant-1", "applet-battery-variant-2", "applet-battery-variant-3",
     "applet-battery-variant-4", "applet-battery-variant-5", "applet-battery-variant-7", "applet-bluetooth-bluetoothConnected-2",
@@ -818,8 +850,9 @@ for phase in [0, 1000, 2000]:
     )
 
 # Dock menus, scrim, corner handle.
-# Dock menu captures stay scaffold: the v1 menu shell mounts the live wifi
-# backend and sizes its window to 560x296, not the 380x420 slice surface.
+# Wifi, bluetooth and screengrab capture rows render the real menu components
+# in the shared 560x296 menu shell; the capture overlay renders its own 142x40
+# panel. Rows needing pointer/animation state stay scaffold.
 dock_menus = {
     "wifi": [
         "open",

@@ -55,7 +55,7 @@ function writeFixture(entries: any[], pinned: string[]): void {
   const lines: string[] = []
   for (const sample of entries) {
     const ts = FIXED_MS - Number(sample.age_seconds ?? 0) * 1000
-    const id = sample.id
+    const id = sample._id ?? sample.id
     if (sample.kind === "image") {
       const [imgOk, imgBytes] = GLib.file_get_contents(fixtureImage)
       if (!imgOk) throw new Error(`cannot read fixture image ${fixtureImage}`)
@@ -95,6 +95,15 @@ switch (scenario) {
     break
   case "clipboard-search-empty":
     scenarioEntries = [sampleById("text-short"), sampleById("text-long"), sampleById("image")]
+    break
+  case "clipboard-row-selected":
+    scenarioEntries = [sampleById("text-short"), sampleById("text-long")]
+    break
+  case "clipboard-scrolled":
+    scenarioEntries = Array.from({ length: 16 }, (_, i) => {
+      const sample = sampleById(i % 2 === 0 ? "text-short" : "text-long")
+      return { ...sample, _id: `${sample.id}-${i}`, age_seconds: Number(sample.age_seconds) + i * 60 }
+    })
     break
   default:
     throw new Error(`unknown clipboard scenario ${scenario}`)
@@ -140,6 +149,16 @@ function findEntries(widget: any, out: any[] = []): any[] {
   return out
 }
 
+function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): any[] {
+  if (predicate(widget)) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findAll(child, predicate, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
 control.show()
 if (scenario === "clipboard-search-query") {
   const entry = findEntries(win)[0]
@@ -147,6 +166,30 @@ if (scenario === "clipboard-search-query") {
 } else if (scenario === "clipboard-search-empty") {
   const entry = findEntries(win)[0]
   entry?.set_text("no-match")
+} else if (scenario === "clipboard-row-selected") {
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+    const entry = findEntries(win)[0]
+    const model = entry?.observe_controllers?.()
+    if (!model) throw new Error("clipboard entry has no controller model")
+    for (let i = 0; i < model.get_n_items(); i++) {
+      const controller = model.get_item(i)
+      if (controller instanceof Gtk.EventControllerKey) {
+        controller.emit("key-pressed", Gdk.KEY_Down, 0, 0)
+        break
+      }
+    }
+    win.queue_draw()
+    return GLib.SOURCE_REMOVE
+  })
+} else if (scenario === "clipboard-scrolled") {
+  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+    const scroller = findAll(win, (w) => w instanceof Gtk.ScrolledWindow)[0]
+    const adj = scroller?.get_vadjustment?.()
+    if (!adj) throw new Error("clipboard scroller has no adjustment")
+    adj.set_value(120)
+    win.queue_draw()
+    return GLib.SOURCE_REMOVE
+  })
 }
 
 const loop = GLib.MainLoop.new(null, false)

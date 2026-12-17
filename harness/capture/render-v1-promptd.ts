@@ -69,6 +69,8 @@ const AUTH_BODY = "A program wants to change system settings. Authenticate to co
 
 switch (scenario) {
   case "askpass-default":
+  case "askpass-button-hover":
+  case "askpass-focus-input":
     void control.ask({ mode: "masked", title: "Password required", body: "Enter the password." })
     break
   case "askpass-typed":
@@ -78,6 +80,8 @@ switch (scenario) {
     void control.ask({ mode: "masked", title: "Password required", body: "Wrong password" })
     break
   case "input-default":
+  case "input-button-hover":
+  case "input-focus-input":
     void control.ask({ mode: "text", title: "Input", body: "Enter a value." })
     break
   case "input-typed":
@@ -85,6 +89,8 @@ switch (scenario) {
     break
   case "approve-default":
   case "approve-typed":
+  case "approve-button-hover":
+  case "approve-focus-input":
     void control.approve({
       title: "Approve as root?",
       commands: [
@@ -104,6 +110,7 @@ switch (scenario) {
     })
     break
   case "confirm-default":
+  case "confirm-button-hover":
     void control.askConfirm({
       title: "Confirm action",
       body: "Run the fixture action?",
@@ -112,6 +119,7 @@ switch (scenario) {
     })
     break
   case "choice-default":
+  case "choice-button-hover":
     void control.askChoice({
       title: "Choose an option",
       body: "Pick one fixture item.",
@@ -120,6 +128,8 @@ switch (scenario) {
     break
   case "form-default":
   case "form-typed":
+  case "form-button-hover":
+  case "form-focus-input":
     void control.askForm({
       title: "Edit values",
       body: "Fill in the fixture fields.",
@@ -211,6 +221,24 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
     const settleMs = Number(
       GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? (scenario === "long-body-scroll" ? "300" : "150"),
     )
+    if (scenario.endsWith("-button-hover")) {
+      const actions = findClass(win, "prompt-action")
+      const primary = actions[actions.length - 1]
+      if (!primary) throw new Error("prompt action glyph not found")
+      const model = primary.observe_controllers?.()
+      let hovered = false
+      for (let i = 0; i < (model?.get_n_items?.() ?? 0); i++) {
+        const controller = model.get_item(i)
+        if (controller instanceof Gtk.EventControllerMotion) {
+          controller.emit("enter", 12, 12)
+          hovered = true
+          break
+        }
+      }
+      if (!hovered) throw new Error("prompt action glyph has no motion controller")
+    } else if (scenario.endsWith("-focus-input") && primary) {
+      primary.grab_focus()
+    }
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
       snapshotWindow(win, (error) => {
         if (error) print(`FAILED ${String(error)}`)

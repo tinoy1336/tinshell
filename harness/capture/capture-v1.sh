@@ -39,6 +39,12 @@ clipboard-search-query clipboard-search-empty keyboard-standard-none
 keyboard-thumbs-none launcher-empty launcher-results-apps
 launcher-results-empty launcher-units launcher-url launcher-emoji-grid
 launcher-calculator launcher-emoji-recents
+clipboard-row-selected clipboard-scrolled
+notifications-centre-scrolled
+promptd-askpass-button-hover promptd-approve-button-hover promptd-input-button-hover
+promptd-confirm-button-hover promptd-choice-button-hover promptd-form-button-hover
+promptd-askpass-focus-input promptd-approve-focus-input promptd-input-focus-input
+promptd-form-focus-input
 portal-listing portal-empty portal-error portal-save portal-accept-enabled
 portal-accept-disabled portal-selected portal-path-edit portal-cancel-hover
 "
@@ -47,7 +53,7 @@ M3_SCENARIOS="
 notes-empty notes-editing notes-window-small notes-window-large notes-scroll
 files-listing files-empty files-row-selected files-row-hover
 files-preview-side files-preview-full files-hidden-shown files-path-edit
-files-error files-scrolled
+files-error files-scrolled files-row-hover
 annotate-tool-freehand annotate-tool-highlight annotate-tool-arrow
 annotate-tool-rect annotate-tool-ellipse annotate-tool-text annotate-empty
 annotate-colour-picker annotate-line-width annotate-undo-disabled
@@ -94,7 +100,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*)
+    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-menu-*)
       SCENARIOS+=("$1")
       shift
       ;;
@@ -584,6 +590,13 @@ for scenario in "${SCENARIOS[@]}"; do
         TINSHELL_HARNESS_TARGET=window \
         TINSHELL_HOST_INSTANCE=shell \
         TINSHELL_SHELL=1
+      ;;
+    dock-menu-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-menu.ts" \
+        "$SCRATCH/render-v1-menu.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_MANIFEST="$HARNESS/manifest/scenarios.json"
       ;;
   esac
 done

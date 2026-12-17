@@ -53,6 +53,7 @@ let target = listingDir
 switch (scenario) {
   case "files-listing":
   case "files-row-selected":
+  case "files-row-hover":
   case "files-path-edit":
   case "files-scrolled":
     target = listingDir
@@ -143,6 +144,15 @@ if (scenario === "files-row-selected") {
 }
 
 await delay(500)
+if (scenario === "files-row-hover") {
+  const rows = findAll(win, (w) => w.get_css_name?.() === "row")
+  const row = rows.find((r) =>
+    findAll(r, (w) => w instanceof Gtk.Label && w.get_text?.() === "subdir").length > 0,
+  )
+  if (!row) throw new Error("first listing row not found")
+  row.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  await delay(100)
+}
 win.queue_draw()
 await new Promise<void>((resolve, reject) => {
   snapshotWindow(win, (error) => {

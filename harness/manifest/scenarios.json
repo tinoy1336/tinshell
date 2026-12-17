@@ -9913,14 +9913,14 @@
       "title": "Overflow clock analogue stacked",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 274,
         "height": 140,
         "x": 0,
         "y": 0
@@ -9950,9 +9950,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-clock-analogue-stacked.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "57986cf2a581d8bd1dcc0d3bd7ea6352a3e2f431fc8af0f337cc4ec404c344cc",
+        "dimensions": "548x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10748,15 +10748,15 @@
       "title": "Dock wifi menu open",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10770,9 +10770,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "77e17161df8810e03f3507a4cef53fa7614076f60bcfb495e0f7f3badc3c7459",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10782,15 +10782,15 @@
       "title": "Dock wifi menu scanning",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10803,9 +10803,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-scanning.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2e962d4f80cffc4e34ddf8527fe8ebab281a332d227484b331674b056af8856d",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10815,15 +10815,15 @@
       "title": "Dock wifi menu empty",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10836,9 +10836,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-empty.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "1041c230989eb88d618d40c0c55ed0d24eb08b5e81f89f7b95fdb2176eefd0f1",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10848,15 +10848,15 @@
       "title": "Dock wifi menu row-hover",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10870,9 +10870,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b5ebeb3e0c73772fe0660efc0d16bd4e1e67e241d08b5bc6aee2ef4071fe08df",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10882,15 +10882,15 @@
       "title": "Dock wifi menu password-entry",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10903,9 +10903,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-password-entry.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "31cd6c66f61edd2e7aa99219687fb9bd79cc11b6aa1f2e002af80c5970f6a5ef",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10915,15 +10915,15 @@
       "title": "Dock wifi menu connected",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -10936,9 +10936,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-wifi-connected.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5002610542148f782054f1682c2739984406e02c6f6a5c151063de28f576bf2d",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11014,15 +11014,15 @@
       "title": "Dock bluetooth menu open",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11036,9 +11036,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-bluetooth-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "7f7490a69e6484cdd8cacae809b570bf3ac2eba96e2b51d4c7baecf660f46f08",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11048,15 +11048,15 @@
       "title": "Dock bluetooth menu scanning",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11069,9 +11069,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-bluetooth-scanning.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "ca128c543e1c8940fd38b52b2f48ffd9b2b0e0c6be4cac4eadde6e6bb956dfac",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11081,15 +11081,15 @@
       "title": "Dock bluetooth menu connected",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11102,9 +11102,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-bluetooth-connected.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0a80920ae41a08af182cb3758a660acb5987d178246956e237ce3ef4df66128b",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11114,15 +11114,15 @@
       "title": "Dock bluetooth menu row-hover",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11136,9 +11136,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-bluetooth-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "47ba2e693bf1c0482c5265429b054b2002c7ee82bf0ee0ef3b42297973f7da5b",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11148,15 +11148,15 @@
       "title": "Dock bluetooth menu off",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11169,9 +11169,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-bluetooth-off.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c8e93f1cb57db579f4d364652cdff1531f6d3a6722170ae1b7f6945cd3f7ff32",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11214,15 +11214,15 @@
       "title": "Dock screengrab-capture menu open",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 142,
+        "height": 40,
         "x": 0,
         "y": 0
       },
@@ -11236,9 +11236,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-screengrab-capture-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e5058ba7a64d3776d5d28e5bd65f22cac810bce4e70dd2ac335e8b53f8986c32",
+        "dimensions": "284x80",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11248,15 +11248,15 @@
       "title": "Dock screengrab-settings menu open",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11270,9 +11270,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-screengrab-settings-open.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "833610e10a4dd95111671c0b40fc7627b37bac0225102028b03e9ecaf3dc6ab7",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11282,15 +11282,15 @@
       "title": "Dock screengrab-settings menu row-hover",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11304,9 +11304,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-screengrab-settings-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "19c8d4c9257f6b74413b2fdc47bbba593703acfc2ae23e33887ff1adf9e10aa2",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12993,15 +12993,15 @@
       "title": "Notification centre scrolled",
       "surface": "notifications-centre",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 500,
-        "height": 600,
+        "width": 484,
+        "height": 584,
         "x": 0,
         "y": 0
       },
@@ -13020,9 +13020,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-scrolled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "dcf4ef7c08a42ca0be230d52fd8859ae6c61ad20e40788f01bd872caa6b2e785",
+        "dimensions": "968x1168",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13693,15 +13693,15 @@
       "title": "Clipboard picker row-selected",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 106,
         "x": 0,
         "y": 0
       },
@@ -13718,9 +13718,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-row-selected.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "cab5fbf643bc7adf63b23227bbc1f3f3d0c4040bacccfd3c554457da350c28c6",
+        "dimensions": "1000x212",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13832,15 +13832,15 @@
       "title": "Clipboard picker scrolled",
       "surface": "clipboard-picker",
       "app": "clipboard",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 800,
-        "height": 600,
+        "width": 500,
+        "height": 610,
         "x": 0,
         "y": 0
       },
@@ -13859,9 +13859,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/clipboard-scrolled.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c7eed2307fb9d6e272281292b0a9d8ec58e88a12424419b878b4ee2f29bc9854",
+        "dimensions": "1000x1220",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14878,15 +14878,15 @@
       "title": "Promptd askpass dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -14899,9 +14899,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-askpass-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "e1e9e837b00bcf4af25e37642802bb164ae2ce6d6f92e6464886334715e63069",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14911,15 +14911,15 @@
       "title": "Promptd askpass dialog input focused",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -14932,9 +14932,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-askpass-focus-input.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2b70d25936ce755a6d62d6dc1e94df007a8d6c4365229266267d2e99c048a7c2",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15010,15 +15010,15 @@
       "title": "Promptd approve dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 161,
         "x": 0,
         "y": 0
       },
@@ -15031,9 +15031,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-approve-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d836cde116543069cf1b3ead40958201751379119e3b4ad2518bee2adf83ea06",
+        "dimensions": "728x322",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15043,15 +15043,15 @@
       "title": "Promptd approve dialog input focused",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 161,
         "x": 0,
         "y": 0
       },
@@ -15064,9 +15064,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-approve-focus-input.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "ce36df244b09daaba828c7d3516ddd5d2d43576ed12aea3eb227891d5d802d8d",
+        "dimensions": "728x322",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15142,15 +15142,15 @@
       "title": "Promptd input dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -15163,9 +15163,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-input-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4e1de4b45e94e46b7f640d7c5d11f3ca39bc3c24f6384569b30178cd4141f895",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15175,15 +15175,15 @@
       "title": "Promptd input dialog input focused",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 364,
+        "height": 94,
         "x": 0,
         "y": 0
       },
@@ -15196,9 +15196,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-input-focus-input.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fb7a884e65ee7654cfc34bdfd7b1a2240f275f52d716a56e086f18ea83c8ddb9",
+        "dimensions": "728x188",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15274,15 +15274,15 @@
       "title": "Promptd confirm dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 166,
+        "height": 72,
         "x": 0,
         "y": 0
       },
@@ -15295,9 +15295,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-confirm-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "22537868dccc80c77bfdde724469d45b014dcaddc5b05c33dd6b08d05a6c55fe",
+        "dimensions": "332x144",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15406,15 +15406,15 @@
       "title": "Promptd choice dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 159,
+        "height": 176,
         "x": 0,
         "y": 0
       },
@@ -15427,9 +15427,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-choice-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "31aae030f814732d82a9f159ef6fc99e849a330008b2f0eb049d295c1ae7b306",
+        "dimensions": "318x352",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15538,15 +15538,15 @@
       "title": "Promptd form dialog button hovered",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 268,
+        "height": 216,
         "x": 0,
         "y": 0
       },
@@ -15559,9 +15559,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-form-button-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bf8da62311eb7907417875b464c047227c6e9477b2378969b68d3f4c257d747d",
+        "dimensions": "536x432",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15571,15 +15571,15 @@
       "title": "Promptd form dialog input focused",
       "surface": "promptd",
       "app": "promptd",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 460,
-        "height": 260,
+        "width": 268,
+        "height": 216,
         "x": 0,
         "y": 0
       },
@@ -15592,9 +15592,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/promptd-form-focus-input.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5037932dfd6eb7c7f868bd85072af611344f7241d615c50f407baa05410e484a",
+        "dimensions": "536x432",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16870,11 +16870,11 @@
       "title": "Files window row-hover",
       "surface": "files-window",
       "app": "files",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 620,
@@ -16893,9 +16893,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9e864ef2eb91bb8a196d98053f3bd24dac25467d84f46e7a2cf232b746bcd68c",
+        "dimensions": "1240x780",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

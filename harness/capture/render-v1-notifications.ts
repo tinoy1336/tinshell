@@ -162,11 +162,27 @@ if (scenario.startsWith("popup-")) {
         { noti: buildNotification(sampleById("normal"), 1), live: true },
         { noti: buildNotification(sampleById("normal"), 4), live: true },
       ]
+    } else if (scenario === "centre-scrolled") {
+      const names = ["normal", "low", "critical"]
+      entries = Array.from({ length: 12 }, (_, i) => ({
+        noti: buildNotification(sampleById(names[i % names.length]), i + 1),
+        live: true,
+      }))
     } else if (!["centre-populated", "centre-row-selected"].includes(scenario)) {
       throw new Error(`unknown notifications scenario ${scenario}`)
     }
     setHistory(entries)
     control.showCentre()
+    if (scenario === "centre-scrolled") {
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+        const scroller = findAll(win, (w) => w instanceof Gtk.ScrolledWindow)[0]
+        const adj = scroller?.get_vadjustment?.()
+        if (!adj) throw new Error("centre scroller has no adjustment")
+        adj.set_value(160)
+        win.queue_draw()
+        return GLib.SOURCE_REMOVE
+      })
+    }
   } else {
     throw new Error(`unknown notifications scenario ${scenario}`)
   }
