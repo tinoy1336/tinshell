@@ -864,7 +864,14 @@ impl SessionBus {
 
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read_timeout = timeout;
-        let _ = self.stream.set_read_timeout(Some(timeout));
+        // A zero socket timeout means blocking on Linux, so zero polls use
+        // non-blocking reads instead.
+        if timeout.is_zero() {
+            let _ = self.stream.set_nonblocking(true);
+        } else {
+            let _ = self.stream.set_nonblocking(false);
+            let _ = self.stream.set_read_timeout(Some(timeout));
+        }
     }
 
     fn authenticate(&mut self) -> Result<(), DbusError> {
@@ -1084,6 +1091,19 @@ fn current_uid() -> u32 {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn zero_read_timeout_returns_would_block_without_blocking() {
+        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut bus = SessionBus {
+            stream: left,
+            next_serial: 1,
+            unique_name: String::new(),
+            read_timeout: Duration::from_millis(500),
+        };
+        bus.set_read_timeout(Duration::ZERO);
+        assert_eq!(bus.read_message().unwrap(), None);
+    }
 
     #[test]
     fn notify_signature_marshals_and_unmarshals() {
