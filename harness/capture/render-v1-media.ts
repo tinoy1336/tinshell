@@ -7,7 +7,7 @@ import GLib from "gi://GLib"
 import Gtk from "gi://Gtk?version=4.0"
 import app from "ags/gtk4/app"
 import { mediaCss } from "@apps/media/mount"
-import { activeViewer, openPath, setActiveZoom } from "@apps/media/window"
+import { activePipeline, activeViewer, openPath, setActiveZoom } from "@apps/media/window"
 import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
 
 function env(name: string): string {
@@ -28,15 +28,18 @@ function delay(ms: number): Promise<void> {
 const scenario = GLib.getenv("TINSHELL_HARNESS_SCENARIO") ?? "media-image"
 const stillFixture = env("TINSHELL_HARNESS_MEDIA_STILL")
 const animatedFixture = env("TINSHELL_HARNESS_MEDIA_ANIMATED")
+const audioFixture = env("TINSHELL_HARNESS_MEDIA_AUDIO")
 
 const dataHome = GLib.get_user_data_dir()
 const sourceDir = GLib.build_filenamev([dataHome, "fixtures", "media"])
 GLib.mkdir_with_parents(sourceDir, 0o755)
 const stillPath = GLib.build_filenamev([sourceDir, "still.png"])
 const animatedPath = GLib.build_filenamev([sourceDir, "animated.gif"])
+const audioPath = GLib.build_filenamev([sourceDir, "audio.wav"])
 for (const [src, dst] of [
   [stillFixture, stillPath],
   [animatedFixture, animatedPath],
+  [audioFixture, audioPath],
 ] as [string, string][]) {
   const [ok, bytes] = GLib.file_get_contents(src)
   if (!ok) throw new Error(`cannot read media fixture ${src}`)
@@ -63,15 +66,32 @@ if (scenario === "media-image" || scenario === "media-zoom-in" || scenario === "
   mediaPath = stillPath
 } else if (scenario === "media-animated") {
   mediaPath = animatedPath
+} else if (scenario === "media-audio") {
+  mediaPath = audioPath
 } else {
   throw new Error(`unknown media scenario ${scenario}`)
 }
 
 const refused = openPath(mediaPath)
 if (refused !== null) throw new Error(`media refused ${mediaPath}: ${refused}`)
+if (scenario === "media-audio") {
+  // Pause at the start so the transport time readout does not depend on
+  // playback timing.
+  activePipeline()?.pause()
+  activePipeline()?.seekSeconds(0)
+}
 const surface = activeViewer()
-if (!surface) throw new Error("media viewer was not created")
-const win = surface.win
+let win: any = surface?.win ?? null
+if (!win) {
+  for (let i = 0; i < 40; i++) {
+    const toplevels = Gtk.Window.list_toplevels()
+    const list = Array.isArray(toplevels) ? toplevels : []
+    win = list.find((w: any) => w.get_visible?.() && w.get_title?.()?.startsWith("media")) ?? null
+    if (win) break
+    await delay(100)
+  }
+}
+if (!win) throw new Error("media window was not created")
 prepareHeadlessWindow(win)
 
 for (let i = 0; i < 40; i++) {

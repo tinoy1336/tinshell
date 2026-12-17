@@ -47,6 +47,37 @@ try {
 }
 const control = launcherControl()
 if (!control) throw new Error("launcher control was not created")
+
+function writeExtraApps(count: number): void {
+  if (count === 0) return
+  const dir = GLib.build_filenamev([GLib.get_user_data_dir(), "applications"])
+  GLib.mkdir_with_parents(dir, 0o755)
+  for (let i = 1; i <= count; i++) {
+    const n = String(i).padStart(2, "0")
+    const body = [
+      "[Desktop Entry]",
+      "Type=Application",
+      `Name=Harness Term ${n}`,
+      "GenericName=Terminal",
+      `Comment=Fixture term application ${n}`,
+      "Exec=/usr/bin/true",
+      "Icon=utilities-terminal",
+      "Terminal=true",
+      "Categories=System;TerminalEmulator;",
+      `Keywords=term;fixture${n};`,
+      "",
+    ].join("\n")
+    GLib.file_set_contents(GLib.build_filenamev([dir, `harness-term-${n}.desktop`]), body)
+  }
+}
+
+const extraApps =
+  scenario === "launcher-scroll-results"
+    ? 11
+    : scenario === "launcher-keyboard-navigation" || scenario === "launcher-row-hover"
+      ? 2
+      : 0
+writeExtraApps(extraApps)
 appsReload()
 
 function findEntries(widget: any, out: any[] = []): any[] {
@@ -63,6 +94,9 @@ let query: string | null = ""
 control.show()
 if (scenario === "launcher-empty") query = ""
 else if (scenario === "launcher-results-apps" || scenario === "launcher-querying") query = "term"
+else if (scenario === "launcher-keyboard-navigation" || scenario === "launcher-scroll-results") {
+  query = "term"
+} else if (scenario === "launcher-row-hover") query = "term"
 else if (scenario === "launcher-results-empty") query = "zzzzzz"
 else if (scenario === "launcher-units") query = "10 km in mi"
 else if (scenario === "launcher-url") query = "https://example.invalid/"
@@ -94,7 +128,50 @@ function delay(ms: number): Promise<void> {
 const settleMs = Number(
   GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? (scenario === "launcher-calculator" ? "1500" : "700"),
 )
+function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): any[] {
+  if (predicate(widget)) out.push(widget)
+  let child = widget.get_first_child?.() ?? null
+  while (child) {
+    findAll(child, predicate, out)
+    child = child.get_next_sibling()
+  }
+  return out
+}
+
+function keyControllers(widget: any): any[] {
+  const model = widget.observe_controllers?.()
+  if (!model) return []
+  const out: any[] = []
+  for (let i = 0; i < model.get_n_items(); i++) {
+    const c = model.get_item(i)
+    if (c instanceof Gtk.EventControllerKey) out.push(c)
+  }
+  return out
+}
+
 await delay(settleMs)
+
+if (scenario === "launcher-keyboard-navigation") {
+  const entry = findEntries(win)[0]
+  const key = entry ? keyControllers(entry)[0] : null
+  if (!key) throw new Error("launcher entry has no key controller")
+  for (let i = 0; i < 2; i++) key.emit("key-pressed", Gdk.KEY_Down, 0, 0)
+  await delay(200)
+} else if (scenario === "launcher-row-hover") {
+  const rows = findAll(win, (w) => w.has_css_class?.("match"))
+  if (rows.length < 2) throw new Error("launcher has fewer than two result rows")
+  rows[1].set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  await delay(100)
+} else if (scenario === "launcher-scroll-results") {
+  const scroller = findAll(win, (w) => w instanceof Gtk.ScrolledWindow).find((s) => {
+    const adj = s.get_vadjustment?.()
+    return adj && adj.get_upper() > adj.get_page_size()
+  })
+  const adj = scroller?.get_vadjustment?.()
+  if (!adj) throw new Error("launcher result scroller has no scrollable adjustment")
+  adj.set_value(240)
+  await delay(150)
+}
 win.queue_draw()
 await new Promise<void>((resolve, reject) => {
   snapshotWindow(win, (error) => {

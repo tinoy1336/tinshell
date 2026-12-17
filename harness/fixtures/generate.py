@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate deterministic fixture images for the pixel harness.
 
-Requires python3 with Pillow for the PNG fixtures. The generated files are
+Requires python3 with Pillow for the image fixtures. The generated files are
 committed; run this script only when the fixture definition changes.
 """
 
+import wave
 from pathlib import Path
 
 from PIL import Image
@@ -93,6 +94,14 @@ def animated_gif(path: Path, width: int = 48, height: int = 24) -> None:
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=100, loop=0)
 
 
+def silent_wav(path: Path, seconds: int = 2, rate: int = 8000) -> None:
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(1)
+        out.setframerate(rate)
+        out.writeframes(bytes([128]) * (seconds * rate))
+
+
 def files_listing(root: Path) -> None:
     out = root / "files" / "listing"
     files = {
@@ -147,6 +156,7 @@ def main() -> None:
     (root / "media").mkdir(parents=True, exist_ok=True)
     pattern_image(root / "media" / "still.png", 320, 200)
     animated_gif(root / "media" / "animated.gif")
+    silent_wav(root / "media" / "audio.wav")
 
 
 if __name__ == "__main__":

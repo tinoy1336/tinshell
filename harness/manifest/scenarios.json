@@ -6610,14 +6610,14 @@
       "title": "battery applet variant-8",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -6637,9 +6637,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-battery-variant-8.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4039b585a99beb1f4d057a80a62e5f1359015a8f3147f6171a235fb6872ca783",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7304,14 +7304,14 @@
       "title": "volume applet variant-7",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7330,9 +7330,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-7.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a25ef1c1e8621a35b207cc9e44d8803cb43662d8899416b6f43b181d02325341",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7342,14 +7342,14 @@
       "title": "volume applet variant-8",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7369,9 +7369,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-variant-8.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "6890f2ee4ae640394bae2155bdf01004d01ed4dcbc6aaa87f909e27e725566d9",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7557,14 +7557,14 @@
       "title": "brightness applet variant-4",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7581,9 +7581,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-4.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a25ef1c1e8621a35b207cc9e44d8803cb43662d8899416b6f43b181d02325341",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7593,14 +7593,14 @@
       "title": "brightness applet variant-5",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7618,9 +7618,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-variant-5.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4559acd8f55abbb525838a1f5c35a91dd2dd25901e3dfe714f473873a044ca36",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12144,15 +12144,15 @@
       "title": "Launcher keyboard-navigation",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 456,
+        "height": 276,
         "x": 0,
         "y": 0
       },
@@ -12165,9 +12165,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-keyboard-navigation.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "082d57489c67fc830145f777e9b487fe457378fe005ac3617fa56b782a2117f2",
+        "dimensions": "912x552",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12177,15 +12177,15 @@
       "title": "Launcher row-hover",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 456,
+        "height": 276,
         "x": 0,
         "y": 0
       },
@@ -12198,9 +12198,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-row-hover.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3fefbdd9a44c14abdbe415616851baa2ff7c6e9c2cbc6fb7dea29062318501f8",
+        "dimensions": "912x552",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12210,15 +12210,15 @@
       "title": "Launcher scroll-results",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 456,
+        "height": 276,
         "x": 0,
         "y": 0
       },
@@ -12234,9 +12234,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-scroll-results.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b4d975a012ea4d2fc8089915987ed808291d4bbbbe4e9da8bdae25e03e0d6421",
+        "dimensions": "912x552",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12663,15 +12663,15 @@
       "title": "Notification popup entrance at 0 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12689,9 +12689,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b41c6ddb8f7bee788c9cb56e5109c46afd1a6c170481c9456572e3bbc9f7c7f8",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12701,15 +12701,15 @@
       "title": "Notification popup entrance at 80 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12727,9 +12727,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t80ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c4bf0a1bc5940f7b51de8b8107436d604d1dcdcd215f5cc82fc8345eb6ae41aa",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12739,15 +12739,15 @@
       "title": "Notification popup entrance at 160 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12765,9 +12765,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t160ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bb05436af5b9df923f70f3a2fceaa116b0897b9b1b1bf143c98bc27e976b2c9f",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12777,15 +12777,15 @@
       "title": "Notification popup entrance at 240 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -12803,9 +12803,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t240ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17948,11 +17948,11 @@
       "title": "Media window audio",
       "surface": "media-window",
       "app": "media",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
         "width": 670,
@@ -17970,9 +17970,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/media-audio.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "61e6d1e2e798433ece45a7eb1307ebcab34adda8b73f70c97e2f5b731e67081a",
+        "dimensions": "1340x760",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19251,15 +19251,15 @@
       "title": "Transition notification-popup-in at frame 0, 0 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -19276,9 +19276,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f0-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b41c6ddb8f7bee788c9cb56e5109c46afd1a6c170481c9456572e3bbc9f7c7f8",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19288,15 +19288,15 @@
       "title": "Transition notification-popup-in at frame 5, 80 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -19313,9 +19313,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f5-t80ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c4bf0a1bc5940f7b51de8b8107436d604d1dcdcd215f5cc82fc8345eb6ae41aa",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19325,15 +19325,15 @@
       "title": "Transition notification-popup-in at frame 10, 160 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -19350,9 +19350,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f10-t160ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bb05436af5b9df923f70f3a2fceaa116b0897b9b1b1bf143c98bc27e976b2c9f",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19362,15 +19362,15 @@
       "title": "Transition notification-popup-in at frame 15, 240 ms",
       "surface": "notifications-popup",
       "app": "notifications",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 110,
+        "width": 360,
+        "height": 155,
         "x": 0,
         "y": 0
       },
@@ -19387,9 +19387,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f15-t240ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
+        "dimensions": "720x310",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

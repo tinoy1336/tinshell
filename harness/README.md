@@ -105,21 +105,23 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 304 are captured and 221 remain scaffold
+The manifest holds 525 scenarios. 321 are captured and 204 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
 states, portal chooser states, note windows, files browser windows, annotate
-editor states, media viewer states, greeter login and lock cards, every dock
-applet icon and open panel, dock applet value variants and dock row positions,
-overflow reveal and move states, the dock clock mode and overflow states, dock
-menu states, promptd hover and focus states, clipboard and notification list
-scroll states, dock applet hover and pressed states, lockSession, power and
-keyboard dock variants, the media progress-zero and performance temperature
-variants, dock clock transient volume, brightness and battery readouts,
-keyboard shift, caps, hover and pressed states, clipboard row hover, and portal
-row hover and scrolled states. Every captured image is committed under
-`harness/expected/v1/` at scale 2.
+editor states, media viewer and audio transport states, greeter login and lock
+cards, every dock applet icon and open panel, dock applet value variants and
+dock row positions, overflow reveal and move states, the dock clock mode and
+overflow states, dock menu states, promptd hover and focus states, clipboard
+and notification list scroll states, dock applet hover and pressed states,
+lockSession, power and keyboard dock variants, the media progress-zero and
+performance temperature variants, dock clock transient volume, brightness and
+battery readouts, keyboard shift, caps, hover and pressed states, clipboard row
+hover, portal row hover and scrolled states, applet volume, brightness and
+battery readout variants, launcher keyboard navigation, scroll and row hover,
+and notification popup entrance frames. Every captured image is committed
+under `harness/expected/v1/` at scale 2.
 
 ## Reference capture
 
@@ -156,7 +158,11 @@ captured scenario in the manifest is accepted as an argument.
   centre action-row, image, DND-off, restored, grouped-app, row-hover,
   row-selected and scrolled states use the same fixtures. The scrolled state
   repeats the generated samples with distinct ids so the history exceeds the
-  centre height cap.
+  centre height cap. Entrance frames set a fixed monotonic clock to the sampled
+  phase so the card's own tick callback paints that frame opacity; the zero
+  frame has no render node and is recorded as a zeroed transparent premultiplied
+  frame. The `notification-popup-in-*` alias rows record the same entrance
+  frames.
 - `clipboard-*` writes generated history entries, pinned ids and the fixture image
   into the isolated data directory, then mounts the old `Picker` component and
   drives its control interface. The selected-row state sends the old entry key
@@ -171,7 +177,11 @@ captured scenario in the manifest is accepted as an argument.
 - `launcher-*` mounts the old `Launcher` component with generated desktop entries
   in the isolated data directory and sets the entry query text. The calculator
   state runs the pinned `qalc` query; emoji recents record generated glyph uses
-  through the old recency store.
+  through the old recency store. Keyboard-navigation, scroll-results and
+  row-hover write extra generated term desktop entries into the isolated data
+  directory before indexing; keyboard navigation emits two Down keys on the
+  entry key controller, scroll results sets the result scroller adjustment to
+  240, and row-hover sets `PRELIGHT` on the second result row.
 - `portal-*` builds the old chooser window through `createChooserWindow` with the
   pinned fixture folder. The chooser runs inside a private mount namespace with a
   fixed 64 MiB tmpfs at `/tmp/tinshell-harness-portal`, so the breadcrumb path
@@ -190,7 +200,9 @@ captured scenario in the manifest is accepted as an argument.
   the isolated data directory. Tool states select the old header button and
   emit the canvas drag or click signal for a fixed fixture stroke.
 - `media-*` mounts the old viewer window over the generated still fixture in
-  the isolated data directory. Zoom states call the old zoom command.
+  the isolated data directory. Zoom states call the old zoom command. The audio
+  state copies the generated silent WAV fixture, opens it in transport mode,
+  and pauses at the start so the time readout is fixed.
 - `greeter-*` mounts the old `LoginCard` widget in a fixed 1440x900 window.
   The greeter config directory, session list, passwd user name and last-user
   state file are generated fixtures inside a private mount namespace. The clock
@@ -202,8 +214,9 @@ captured scenario in the manifest is accepted as an argument.
   states route a press. Battery, performance, media, volume, screengrab, wifi
   and bluetooth value variants feed the matching backend readings; the playing
   media redraw tick is stopped after settle so the fixed frame renders
-  deterministically. LockSession, power and keyboard variant rows select the
-  matching resting, hover, pressed or open panel state.
+  deterministically. Readout variants set the applet render ring fill to 0 so
+  the value text replaces the ring. LockSession, power and keyboard variant rows
+  select the matching resting, hover, pressed or open panel state.
 - `dock-menu-*` mounts the old wifi, bluetooth and screengrab menu functions
   against fixed backend samples and captures the visible menu window's content.
   The shared menu shell renders at 560x296; the screengrab capture overlay
@@ -251,8 +264,9 @@ Pinned capture inputs:
   entries, image, subfolder and hidden file used by the files browser captures.
 - `fixtures/annotate/sample.png`: generated pattern image copied into the
   isolated data directory before opening the annotate editor.
-- `fixtures/media/still.png` and `fixtures/media/animated.gif`: generated still
-  and animation fixtures copied into the isolated data directory.
+- `fixtures/media/still.png`, `fixtures/media/animated.gif` and
+  `fixtures/media/audio.wav`: generated still, animation and silent audio
+  fixtures copied into the isolated data directory.
 - Greeter fixtures: the old greeter config trio, two generated session desktop
   entries and a generated passwd entry named `fixture-user` live in private
   tmpfs mounts; the state file path is isolated under the scratch directory.
@@ -371,7 +385,7 @@ window).
 
 ## Known limits
 
-- 304 of the 525 manifest entries are captured; the other 221 remain scaffold
+- 321 of the 525 manifest entries are captured; the other 204 remain scaffold
   entries.
 - Dock menu captures mount the shared 560x296 menu shell and the 142x40
   screengrab capture pill. Menu fade frames, scrim open and closing states,
@@ -390,10 +404,9 @@ window).
   frames, overflow reveal animation frames, dock-pill position hover rows
   (volume is parked in overflow under auto mode), battery counter variant 6 (v1
   formats elapsed time differently and only counts plugged-idle `Full` or `Not
-  charging`), battery variants 8 and 9, volume variants 7 and 8 and brightness
-  variants 4 and 5 (v1 has no closed-icon ring-fill or readout state), media
-  variants 6 and 7 (hover action rows) and 9 (v1 despawns the applet with no
-  player), screengrab states other than idle, recording and the captured
+  charging`), battery variant 9 (no unavailable-battery state in the applet),
+  media variants 6 and 7 (hover action rows) and 9 (v1 despawns the applet with
+  no player), screengrab states other than idle, recording and the captured
   hover/pressed panel states, wifi step-glyph rows (`wifiOff`, `wifiOn`,
   `wifiReconnect`, `wifiOpen`, idle), bluetooth step-glyph rows, workspaces
   tablet-off variant, keyboard tablet on and off variants, power
@@ -408,9 +421,10 @@ window).
   and do not appear in the window widget snapshot. `annotate-colour-picker` and
   `annotate-line-width` stay scaffold. `annotate-clear-confirm` has no v1 clear
   confirmation state.
-- Media video and audio transport states need live GStreamer playback with
-  unpinned frames; rotation, fullscreen, loading and error surfaces do not
-  exist in v1. Only the still viewer states are captured.
+- Media video transport states need live GStreamer playback with unpinned
+  frames; controls hover needs a live video frame, and rotation, fullscreen,
+  loading and error surfaces do not exist in v1. Still viewer and audio
+  transport states are captured.
 - Greeter login and lock captures show the card without the bottom applet
   strip. The v1 strip mounts a subset of six applets and gates each cell on
   live sysfs, proc or session socket readings, so `greeter-strip-default`,
@@ -422,17 +436,19 @@ window).
   animation state.
 - Launcher has no querying, history, preview or file-result surface in v1.
   `launcher-bang-search` leaves a rotating busy spinner while the bang preview
-  fetch is pending, and the row-hover, keyboard-navigation and scroll rows need
-  pointer or key input or a longer fixture result list; timing, long-content
-  and open/close animation rows stay scaffold.
+  fetch is pending; timing, long-content and open/close animation rows stay
+  scaffold. The row-hover state has no separate hover fill in v1, so its row
+  stays at the selected first row.
 - Promptd button-hover and entry focus states are captured. The remaining
   attempts, lockout, timeout, disabled and validation states need PAM
   validation or v1 has no such UI state; confirm and choice have no typed entry
   so their focus-input rows stay scaffold; the close animation rows have no v1
   animation state.
-- Notification popup entrance and exit animation phases and centre open
-  animation frames stay scaffold; the centre clear-confirm row has no v1
-  confirm state. The centre scrolled row is captured.
+- Notification popup entrance frames and the `notification-popup-in-*` alias
+  rows are captured. Exit animation phases and `notification-popup-out-*`
+  aliases stay scaffold because the exit collapse lives in the popup slot
+  revealer; centre open animation frames stay scaffold; the centre clear-confirm
+  row has no v1 confirm state. The centre scrolled row is captured.
 - Portal loading has no v1 loading surface and stays scaffold. Row-hover and
   scrolled states are captured; the scrolled state uses the larger generated
   fixture folder.

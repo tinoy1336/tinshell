@@ -10,6 +10,7 @@ import { labelButtonRowCss } from "@common/css/card-chrome"
 import theme from "@common/shell/theme.css"
 import NotificationCard from "@apps/notifications/NotificationCard"
 import Centre, { centreControl } from "@apps/notifications/Centre"
+import { get as getConfig } from "@apps/notifications/config"
 import { setDndEnabled, setHistory } from "@apps/notifications/Notifd"
 import { buildDynamicCss } from "@apps/notifications/style"
 import style from "@apps/notifications/style.css"
@@ -26,6 +27,10 @@ const samplesPath = env("TINSHELL_HARNESS_NOTIFICATION_SAMPLES")
 const imagePath = env("TINSHELL_HARNESS_FIXTURE_IMAGE")
 const FIXED_MS = 1767268800000 // 2026-01-01T12:00:00Z
 Date.now = () => FIXED_MS
+const entrance = scenario.match(/^(?:popup-entrance|notification-popup-in-f\d+)-t(\d+)ms$/)
+const FIXED_MONO_US = 1_000_000_000
+let clockUs = FIXED_MONO_US
+if (entrance) GLib.get_monotonic_time = () => clockUs
 
 Gtk.init()
 const display = Gdk.Display.get_default()
@@ -77,7 +82,7 @@ let loop: any = null
 let done = false
 const cards: any[] = []
 
-if (scenario.startsWith("popup-")) {
+if (scenario.startsWith("popup-") || entrance) {
   win = new Gtk.Window()
   win.add_css_class("notifications-popup")
   prepareHeadlessWindow(win)
@@ -93,7 +98,9 @@ if (scenario.startsWith("popup-")) {
   let entries: any[] = []
   let image = false
   if (scenario === "popup-low") entries = [buildNotification(sampleById("low"), 2)]
-  else if (scenario === "popup-normal") entries = [buildNotification(sampleById("normal"), 1)]
+  else if (scenario === "popup-normal" || entrance) {
+    entries = [buildNotification(sampleById("normal"), 1)]
+  }
   else if (scenario === "popup-critical") entries = [buildNotification(sampleById("critical"), 3)]
   else if (scenario === "popup-image-normal") {
     entries = [buildNotification(sampleById("normal"), 1)]
@@ -203,9 +210,42 @@ function findAll(widget: any, predicate: (w: any) => boolean, out: any[] = []): 
 loop = GLib.MainLoop.new(null, false)
 const settleMs = Number(GLib.getenv("TINSHELL_HARNESS_SETTLE_MS") ?? "800")
 GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
+  const rows = findAll(win, (w) => w.has_css_class?.("centre-row"))
+  if (entrance) {
+    // Advance the patched monotonic clock to the sampled entrance phase; the
+    // card's own tick callback paints the frame opacity.
+    const durMs = Number(getConfig("timing.transitionMs", 200))
+    const phaseMs = Math.min(Number(entrance[1]), durMs === 0 ? 0 : durMs)
+    const phase = durMs === 0 ? 1 : phaseMs / durMs
+    const expected = 1 - (1 - phase) * (1 - phase)
+    clockUs = FIXED_MONO_US + phaseMs * 1000
+    const finish = (): void => {
+      win.queue_draw()
+      snapshotWindow(win, (error) => {
+        if (error) print(`FAILED ${String(error)}`)
+        else done = true
+        loop.quit()
+      })
+    }
+    const poll = (attempt = 0): void => {
+      const opacity = cards[0] ? Number(cards[0].opacity) : expected
+      if (Math.abs(opacity - expected) < 0.0001 || attempt >= 40) {
+        finish()
+        return
+      }
+      GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+        poll(attempt + 1)
+        return GLib.SOURCE_REMOVE
+      })
+    }
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
+      poll()
+      return GLib.SOURCE_REMOVE
+    })
+    return GLib.SOURCE_REMOVE
+  }
   // Settled popup state: the entry fade ends at full opacity.
   for (const card of cards) card.opacity = 1
-  const rows = findAll(win, (w) => w.has_css_class?.("centre-row"))
   if (scenario === "popup-actions-hover") {
     const button = findAll(win, (w) => w instanceof Gtk.Button && w.has_css_class("action"))[0]
     if (button) button.set_state_flags(Gtk.StateFlags.PRELIGHT, false)

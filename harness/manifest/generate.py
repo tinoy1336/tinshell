@@ -333,6 +333,23 @@ CAPTURED.update({
     "clipboard-row-hover": ("clipboard-picker", "clipboard", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 500, 106),
     "portal-row-hover": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
     "portal-scrolled": ("portal", "portal", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 630, 420),
+    "applet-volume-variant-7": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "applet-volume-variant-8": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "applet-brightness-variant-4": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "applet-brightness-variant-5": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "applet-battery-variant-8": ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140),
+    "launcher-keyboard-navigation": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 456, 276),
+    "launcher-scroll-results": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 456, 276),
+    "launcher-row-hover": ("launcher", "launcher", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 456, 276),
+    "media-audio": ("media-window", "media", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 670, 380),
+    "notifications-popup-entrance-t0ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notifications-popup-entrance-t80ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notifications-popup-entrance-t160ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notifications-popup-entrance-t240ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notification-popup-in-f0-t0ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notification-popup-in-f5-t80ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notification-popup-in-f10-t160ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
+    "notification-popup-in-f15-t240ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
 })
 
 scenarios: list[dict] = []

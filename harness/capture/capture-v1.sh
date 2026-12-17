@@ -38,7 +38,8 @@ clipboard-empty clipboard-history clipboard-pinned clipboard-image-entry
 clipboard-search-query clipboard-search-empty keyboard-standard-none
 keyboard-thumbs-none launcher-empty launcher-results-apps
 launcher-results-empty launcher-units launcher-url launcher-emoji-grid
-launcher-calculator launcher-emoji-recents
+launcher-calculator launcher-emoji-recents launcher-keyboard-navigation
+launcher-scroll-results launcher-row-hover
 clipboard-row-selected clipboard-scrolled
 notifications-centre-scrolled
 promptd-askpass-button-hover promptd-approve-button-hover promptd-input-button-hover
@@ -49,7 +50,9 @@ portal-listing portal-empty portal-error portal-save portal-accept-enabled
 portal-accept-disabled portal-selected portal-path-edit portal-cancel-hover
 clipboard-row-hover portal-row-hover portal-scrolled
 keyboard-standard-shift keyboard-standard-caps keyboard-thumbs-shift
-keyboard-hover keyboard-pressed
+keyboard-hover keyboard-pressed notifications-popup-entrance-t0ms
+notifications-popup-entrance-t80ms notifications-popup-entrance-t160ms
+notifications-popup-entrance-t240ms
 "
 
 M3_SCENARIOS="
@@ -103,7 +106,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-menu-*)
+    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-menu-*|notification-popup-in-*)
       SCENARIOS+=("$1")
       shift
       ;;
@@ -184,6 +187,7 @@ export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL_MOUNTPOINT/empty"
 export TINSHELL_HARNESS_ANNOTATE_IMAGE="$HARNESS/fixtures/annotate/sample.png"
 export TINSHELL_HARNESS_MEDIA_STILL="$HARNESS/fixtures/media/still.png"
 export TINSHELL_HARNESS_MEDIA_ANIMATED="$HARNESS/fixtures/media/animated.gif"
+export TINSHELL_HARNESS_MEDIA_AUDIO="$HARNESS/fixtures/media/audio.wav"
 export PATH="$SCRATCH/bin:$PATH"
 export TZ=UTC
 export LANG=C.UTF-8
@@ -530,10 +534,22 @@ for scenario in "${SCENARIOS[@]}"; do
       ;;
     notifications-*)
       internal="${scenario#notifications-}"
+      extra_env=()
+      case "$scenario" in
+        notifications-popup-entrance-*) extra_env+=(TINSHELL_HARNESS_ALLOW_EMPTY=1) ;;
+      esac
       snapshot_broadway "$internal" \
         "$HARNESS/capture/render-v1-notifications.ts" \
         "$SCRATCH/render-v1-notifications.sh" \
-        "$scenario"
+        "$scenario" \
+        "${extra_env[@]}"
+      ;;
+    notification-popup-in-*)
+      snapshot_broadway "$scenario" \
+        "$HARNESS/capture/render-v1-notifications.ts" \
+        "$SCRATCH/render-v1-notifications.sh" \
+        "$scenario" \
+        TINSHELL_HARNESS_ALLOW_EMPTY=1
       ;;
     clipboard-*)
       snapshot_broadway "$scenario" \

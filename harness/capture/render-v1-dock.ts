@@ -118,10 +118,10 @@ function supportedSingleApplet(): boolean {
   if (scenario === `applet-${applet}-resting` || scenario === `applet-${applet}-panel-open`) {
     return true
   }
-  if (/^applet-volume-variant-([0-6]|9)$/.test(scenario)) return true
-  if (/^applet-brightness-variant-[0-3]$/.test(scenario)) return true
+  if (/^applet-volume-variant-[0-9]$/.test(scenario)) return true
+  if (/^applet-brightness-variant-[0-5]$/.test(scenario)) return true
   if (/^applet-workspaces-(\d+-\d+|variant-11)$/.test(scenario)) return true
-  if (/^applet-battery-variant-([0-5]|7)$/.test(scenario)) return true
+  if (/^applet-battery-variant-([0-5]|7|8)$/.test(scenario)) return true
   if (
     /^applet-performance-(cpu-[0-2]|ram-3|temperature-[45]|profile-[6-9]|readout-10)$/.test(
       scenario,
@@ -582,6 +582,20 @@ if (singleApplet && (panelOpen || singlePanelOpen || singleHover || singlePresse
     dockRow.setMode(mode)
     await delay(600)
   }
+}
+
+// Readout variants paint the icon with ringFill 0, the state the panel
+// transition uses while the value text replaces the ring.
+const readout =
+  /^applet-(volume-variant-[78]|brightness-variant-[45]|battery-variant-8)$/.test(
+    scenario,
+  )
+if (readout) {
+  if (awRef) {
+    awRef.render.ringFill = 0
+    awRef.icon.queue_draw()
+  }
+  await delay(150)
 }
 
 if (mediaTickId !== null) {

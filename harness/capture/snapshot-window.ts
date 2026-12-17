@@ -38,7 +38,25 @@ function snapshotOnce(win: any): boolean {
   if (outScale !== 1) snap.scale(outScale, outScale)
   paintable.snapshot(snap, width, height)
   const node = snap.to_node()
-  if (!node) return false
+  if (!node) {
+    if (GLib.getenv("TINSHELL_HARNESS_ALLOW_EMPTY") !== "1") return false
+    // A fully transparent widget paints no render node; record its zeroed
+    // premultiplied BGRA frame at the scaled size.
+    const texWidth = Math.round(width * outScale)
+    const texHeight = Math.round(height * outScale)
+    const stride = texWidth * 4
+    const rawFile = Gio.File.new_for_path(rawOutPath)
+    rawFile.replace_contents(
+      new Uint8Array(stride * texHeight),
+      null,
+      false,
+      Gio.FileCreateFlags.REPLACE_DESTINATION,
+      null,
+    )
+    GLib.file_set_contents(metaOutPath, JSON.stringify({ width: texWidth, height: texHeight, stride }))
+    print(`rendered empty ${rawOutPath} ${texWidth}x${texHeight} logical=${width}x${height}`)
+    return true
+  }
   const renderer = new Gsk.CairoRenderer()
   const realized = renderer.realize_for_display(display)
   if (!realized) throw new Error("renderer could not be realized")
