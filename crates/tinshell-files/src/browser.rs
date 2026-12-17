@@ -16,9 +16,9 @@ use crate::preview::{PreviewSession, PreviewSettings, PreviewStore, PreviewView}
 use crate::style::FilesStyle;
 
 /// Listing row height in logical pixels.
-pub const ROW_HEIGHT: f64 = 34.0;
+pub const ROW_HEIGHT: f64 = 46.0;
 /// Column header height in logical pixels.
-pub const COLUMN_HEADER_HEIGHT: f64 = 32.0;
+pub const COLUMN_HEADER_HEIGHT: f64 = 30.0;
 /// Header height including its bottom hairline.
 pub const HEADER_HEIGHT: f64 = 45.0;
 /// Status bar height.

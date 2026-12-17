@@ -1,16 +1,18 @@
 //! Deterministic Cairo/Pango drawing for the file browser.
 
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{
+    Canvas, CornerRadii, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
+};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{decode_still, fit_rect, paint_image};
-use tinshell_ui::text::{TextAlign, draw_text, style_text};
-use tinshell_ui::{HitMap, HitRegion, ScrollState, UiStyle, WidgetId};
+use tinshell_ui::pango::Layout;
+use tinshell_ui::{HitMap, HitRegion, UiStyle, WidgetId};
 
 use crate::browser::{
     BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT,
 };
 use crate::fs::{DirEntry, SortKey, glyph_for, listing_modified_text, listing_size_text};
-use crate::preview::{PREVIEW_MIN_WIDTH, PreviewContent, PreviewMode, PreviewView};
+use crate::preview::{PreviewContent, PreviewMode, PreviewView};
 use crate::style::FilesStyle;
 
 const HEADER_PAD_SIDE: f64 = 6.0;
@@ -18,11 +20,46 @@ const HEADER_PAD_TOP: f64 = 6.0;
 const HEADER_CONTENT_HEIGHT: f64 = 34.0;
 const CONTROL_WIDTH: f64 = 32.0;
 const CONTROL_HEIGHT: f64 = 34.0;
+const CONTROL_PAD_X: f64 = 6.0;
+const CONTROL_PAD_Y: f64 = 3.0;
+const CONTROL_CONTENT_WIDTH: f64 = 20.0;
+const CONTROL_CONTENT_HEIGHT: f64 = 28.0;
 const CONTROL_GAP: f64 = 2.0;
-const SIZE_COLUMN: f64 = 72.0;
-const MODIFIED_COLUMN: f64 = 96.0;
-const PANE_PAD_X: f64 = 10.0;
-const PANE_PAD_Y: f64 = 8.0;
+const CONTROL_GLYPH_SIZE: f64 = 14.0;
+const PATH_FONT_SIZE: f64 = 13.0;
+const PATH_PAD_X: f64 = 8.0;
+const PATH_PAD_Y: f64 = 3.0;
+const PATH_CONTENT_HEIGHT: f64 = 28.0;
+const SEPARATOR_FONT_SIZE: f64 = 11.0;
+const ENTRY_PAD_X: f64 = 8.0;
+const ENTRY_PAD_Y: f64 = 3.0;
+const HEADER_TITLE_FONT_SIZE: f64 = 21.0;
+const HEADER_TITLE_LINE_HEIGHT: f64 = 23.333333333333332;
+const COLUMN_TITLE_HEIGHT: f64 = 30.0;
+const COLUMN_TITLE_PAD_Y: f64 = 3.0;
+const COLUMN_TITLE_PAD_X: f64 = 6.0;
+const COLUMN_TITLE_SPACING: f64 = 6.0;
+const COLUMN_INDICATOR_WIDTH: f64 = 16.0;
+const SIZE_COLUMN: f64 = 86.0;
+const MODIFIED_COLUMN: f64 = 136.0;
+const CELL_PAD_X: f64 = 6.0;
+const CELL_PAD_Y: f64 = 8.0;
+const CELL_BORDER_LEFT: f64 = 1.0;
+const CELL_SPACING: f64 = 10.0;
+const GRAB_RESERVE: f64 = 8.0;
+const PANED_HANDLE_STRIP: f64 = 9.0;
+const STATUS_FONT_SIZE: f64 = 12.0;
+const STATUS_PAD_SIDE: f64 = 10.0;
+const STATUS_PAD_TOP: f64 = 4.0;
+const STATUS_CONTENT_HEIGHT: f64 = 16.0;
+const EMPTY_FONT_SIZE: f64 = 14.0;
+const PANE_SPACING: f64 = 6.0;
+const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
+const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
+const PANE_BUTTON_PAD_X: f64 = 10.0;
+const PANE_BUTTON_PAD_Y: f64 = 3.0;
+const ACTION_FONT_SIZE: f64 = 23.333333333333332;
+const WINDOW_RADIUS: f64 = 12.0;
 const PREVIEW_GLYPH_BACK: &str = "\u{f004d}";
 const PREVIEW_GLYPH_FWD: &str = "\u{f0054}";
 const PREVIEW_GLYPH_UP: &str = "\u{f005d}";
@@ -35,6 +72,8 @@ const PREVIEW_GLYPH_EYE_OFF: &str = "\u{f0209}";
 const PREVIEW_GLYPH_RELOAD: &str = "\u{f0453}";
 const PREVIEW_GLYPH_CHEVRON: &str = "\u{f0142}";
 const PRIMARY_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
+const HEADER_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.4);
+const SCROLLBAR_THUMB: Paint = Paint::new(1.0, 1.0, 1.0, 0.22);
 
 /// One placed header control.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +126,7 @@ pub struct BrowserLayout {
     pub body: Rect,
     pub list: Option<Rect>,
     pub preview: Option<PreviewLayout>,
+    pub preview_outer: Option<Rect>,
     pub divider_x: Option<f64>,
     pub columns: Option<ColumnLayout>,
     pub status: Rect,
@@ -125,7 +165,9 @@ impl BrowserLayout {
         } else {
             map.push(HitRegion::new(WidgetId(9), self.path_area).focusable());
         }
-        if let Some(list) = self.list {
+        if let Some(list) = self.list
+            && !window.rows.is_empty()
+        {
             map.push(HitRegion::new(WidgetId(10), list).scrollable());
             if let Some(columns) = &self.columns {
                 for header in [
@@ -157,14 +199,13 @@ impl BrowserLayout {
             return 0..0;
         };
         let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
-        let state = ScrollState {
-            offset: window.scroll.offset,
-            content: window.rows.len() as f64 * ROW_HEIGHT,
-            viewport,
-        };
-        let (start, end) = state.visible_range(ROW_HEIGHT);
-        let start = start.min(window.rows.len());
-        let end = end.min(window.rows.len());
+        let start =
+            ((window.scroll.offset / ROW_HEIGHT).floor().max(0.0) as usize).min(window.rows.len());
+        let end = (((window.scroll.offset + viewport) / ROW_HEIGHT)
+            .ceil()
+            .max(0.0) as usize)
+            .min(window.rows.len())
+            .max(start);
         start..end
     }
 }
@@ -175,33 +216,125 @@ pub fn row_rect(list: Rect, index: usize, scroll: f64) -> Rect {
         list.x + 2.0,
         list.y + COLUMN_HEADER_HEIGHT + index as f64 * ROW_HEIGHT - scroll,
         (list.width - 4.0).max(0.0),
-        ROW_HEIGHT - 2.0,
+        ROW_HEIGHT,
     )
 }
 
-fn text_width(style: &UiStyle, size: f64, text: &str) -> f64 {
+fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
     let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
     let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
     drop(surface);
-    let text_style = style_text(
-        style,
-        size,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        TextStyleWeight::Normal,
-    );
-    let layout = canvas.pango_layout_logical(text, &text_style);
-    canvas.layout_metrics(&layout).logical_width
+    out
 }
 
-fn text_metrics(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -> (f64, f64) {
-    let (_surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
-    let canvas = Canvas::new(&cr);
-    let mut text_style = TextStyle::new(size, Paint::new(1.0, 1.0, 1.0, 1.0));
+fn text_layout(
+    canvas: &Canvas,
+    style: &UiStyle,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    text: &str,
+) -> (Layout, LayoutMetrics) {
+    let mut text_style = TextStyle::new(size, colour);
     text_style.family = style.font_family.clone();
     text_style.weight = weight;
     let layout = canvas.pango_layout_logical(text, &text_style);
     let metrics = canvas.layout_metrics(&layout);
-    (metrics.logical_width, metrics.logical_height)
+    (layout, metrics)
+}
+
+fn styled_layout(
+    canvas: &Canvas,
+    style: &UiStyle,
+    text: &str,
+    spec: LayoutSpec,
+) -> (Layout, LayoutMetrics) {
+    let mut text_style = TextStyle::new(spec.size, spec.colour);
+    text_style.family = style.font_family.clone();
+    text_style.weight = spec.weight;
+    text_style.wrap_width = spec.wrap_width;
+    text_style.ellipsize = spec.ellipsize;
+    let layout = canvas.pango_layout_logical(text, &text_style);
+    let metrics = canvas.layout_metrics(&layout);
+    (layout, metrics)
+}
+
+#[derive(Clone, Copy)]
+struct LayoutSpec {
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    wrap_width: Option<f64>,
+    ellipsize: bool,
+}
+
+fn natural_width(metrics: &LayoutMetrics) -> f64 {
+    metrics.logical_width.ceil()
+}
+
+fn natural_height(metrics: &LayoutMetrics) -> f64 {
+    metrics.logical_height.ceil()
+}
+
+fn draw_layout_at(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
+    let metrics = canvas.layout_metrics(layout);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        x + metrics.ink_x,
+        y + metrics.ink_y,
+        metrics.ink_width.max(0.0),
+        metrics.ink_height.max(0.0),
+    );
+    cr.clip();
+    canvas.draw_layout(x, y, layout);
+    let _ = cr.restore();
+}
+
+fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
+    let metrics = canvas.layout_metrics(layout);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        x + metrics.ink_x,
+        -10000.0,
+        metrics.ink_width.max(0.0),
+        20000.0,
+    );
+    cr.clip();
+    canvas.draw_layout(x, y, layout);
+    let _ = cr.restore();
+}
+
+fn draw_aligned(
+    canvas: &Canvas,
+    rect: Rect,
+    layout: &Layout,
+    metrics: &LayoutMetrics,
+    xalign: f64,
+    yalign: f64,
+) {
+    let pixel_width = metrics.logical_width.ceil();
+    let pixel_height = metrics.logical_height.ceil();
+    let x = rect.x + ((rect.width - pixel_width) * xalign).floor();
+    let y = rect.y + ((rect.height - pixel_height) * yalign).floor();
+    draw_layout_at(canvas, x, y, layout);
+}
+
+fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -> f64 {
+    measure_canvas(|canvas| {
+        let (_, metrics) = text_layout(
+            canvas,
+            style,
+            size,
+            Paint::new(1.0, 1.0, 1.0, 1.0),
+            weight,
+            text,
+        );
+        natural_width(&metrics)
+    })
 }
 
 /// Compute frame geometry for one browser window.
@@ -261,39 +394,78 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
     );
     controls.extend(trailing_placements);
 
-    let segments = compute_segments(window, path_area, &style);
+    let segments = if window.path_bar.is_editing() {
+        Vec::new()
+    } else {
+        compute_segments(window, path_area, &style)
+    };
     let body = Rect::new(
         0.0,
         HEADER_HEIGHT,
         width,
         (height - HEADER_HEIGHT - STATUS_HEIGHT).max(0.0),
     );
-    let mut list = Some(body);
+    let mut list = Some(Rect::new(
+        body.x,
+        body.y,
+        (body.width - GRAB_RESERVE).max(0.0),
+        body.height,
+    ));
     let mut preview = None;
+    let mut preview_outer = None;
     let mut divider_x = None;
     if window.preview.enabled {
         if window.preview.mode == PreviewMode::Full {
             list = None;
-            preview = Some(compute_preview_layout(&window.preview, body, &style));
+            preview_outer = Some(body);
+            preview = Some(compute_preview_layout(
+                &window.preview,
+                body,
+                &style,
+                window.style.font_size,
+            ));
         } else {
-            let pane_width = window
-                .preview
-                .width
-                .max(PREVIEW_MIN_WIDTH)
-                .min(body.width.max(0.0));
-            let pane = Rect::new(body.right() - pane_width, body.y, pane_width, body.height);
+            let stored = window.preview.width.max(0.0);
+            let position = (body.right() - stored - PANED_HANDLE_STRIP).max(1.0);
+            let outer = Rect::new(
+                position,
+                body.y,
+                (body.right() - position).max(0.0),
+                body.height,
+            );
+            let pane = Rect::new(
+                outer.x + 1.0,
+                outer.y,
+                (outer.width - 1.0).max(0.0),
+                outer.height,
+            );
             let list_rect = Rect::new(
                 body.x,
                 body.y,
-                (pane.x - body.x - 1.0).max(0.0),
+                (position - PANED_HANDLE_STRIP).max(0.0),
                 body.height,
             );
-            divider_x = Some(pane.x - 1.0);
+            divider_x = Some(position - 1.0);
+            preview_outer = Some(outer);
             list = Some(list_rect);
-            preview = Some(compute_preview_layout(&window.preview, pane, &style));
+            preview = Some(compute_preview_layout(
+                &window.preview,
+                pane,
+                &style,
+                window.style.font_size,
+            ));
         }
     }
-    let columns = list.map(|rect| compute_columns(rect, window.policy.visible_columns()));
+    let columns = list.map(|rect| {
+        compute_columns(
+            rect,
+            if window.rows.is_empty() {
+                Vec::new()
+            } else {
+                window.policy.visible_columns()
+            },
+        )
+    });
     let status = Rect::new(0.0, height - STATUS_HEIGHT, width, STATUS_HEIGHT);
     BrowserLayout {
         surface,
@@ -305,6 +477,7 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         body,
         list,
         preview,
+        preview_outer,
         divider_x,
         columns,
         status,
@@ -317,28 +490,45 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
     for item in items {
         match item {
             tinshell_ui::card::PathBarItem::Segment(segment) => {
-                let width = text_width(style, 13.0, &segment.label) + 16.0;
+                let width = text_width(
+                    style,
+                    PATH_FONT_SIZE,
+                    &segment.label,
+                    TextStyleWeight::Normal,
+                ) + 2.0 * PATH_PAD_X;
                 entries.push((segment.label, segment.target, segment.current, width));
             }
             tinshell_ui::card::PathBarItem::Separator => {
+                let width = text_width(
+                    style,
+                    SEPARATOR_FONT_SIZE,
+                    PREVIEW_GLYPH_CHEVRON,
+                    TextStyleWeight::Normal,
+                );
                 entries.push((
                     PREVIEW_GLYPH_CHEVRON.to_string(),
                     String::new(),
                     false,
-                    12.0,
+                    width,
                 ));
             }
         }
     }
-    let total: f64 = entries.iter().map(|entry| entry.3).sum();
-    let mut x = if total > area.width {
-        area.right() - total
-    } else {
-        area.x
-    };
+    let mut total = 0.0;
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            total += 2.0;
+        }
+        total += entry.3;
+    }
+    let offset = (total - area.width).max(0.0);
+    let mut x = area.x - offset;
     let mut placements = Vec::new();
-    for (label, target, current, width) in entries {
-        let rect = Rect::new(x, area.y, width, area.height);
+    for (index, (label, target, current, width)) in entries.into_iter().enumerate() {
+        if index > 0 {
+            x += 2.0;
+        }
+        let rect = Rect::new(x, area.y, width, HEADER_CONTENT_HEIGHT);
         placements.push(SegmentPlacement {
             label,
             target,
@@ -354,57 +544,27 @@ fn compute_columns(listing: Rect, visible: Vec<SortKey>) -> ColumnLayout {
     let header = Rect::new(listing.x, listing.y, listing.width, COLUMN_HEADER_HEIGHT);
     let has_modified = visible.contains(&SortKey::Modified);
     let has_size = visible.contains(&SortKey::Size);
+    let modified_width = if has_modified { MODIFIED_COLUMN } else { 0.0 };
+    let size_width = if has_size { SIZE_COLUMN } else { 0.0 };
+    let name_width = (listing.width - size_width - modified_width).max(0.0);
+    let row_top = listing.y + COLUMN_HEADER_HEIGHT;
+    let row_height = (listing.height - COLUMN_HEADER_HEIGHT).max(0.0);
+    let size_column =
+        has_size.then(|| Rect::new(listing.x + name_width, row_top, SIZE_COLUMN, row_height));
     let modified_column = has_modified.then(|| {
         Rect::new(
-            listing.right() - MODIFIED_COLUMN - 6.0,
-            listing.y + COLUMN_HEADER_HEIGHT,
+            listing.x + name_width + size_width,
+            row_top,
             MODIFIED_COLUMN,
-            (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
+            row_height,
         )
     });
-    let size_right = modified_column
-        .map(|rect| rect.x - 4.0)
-        .unwrap_or(listing.right());
-    let size_column = has_size.then(|| {
-        Rect::new(
-            size_right - SIZE_COLUMN,
-            listing.y + COLUMN_HEADER_HEIGHT,
-            SIZE_COLUMN,
-            (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
-        )
-    });
-    let name_right = size_column
-        .map(|rect| rect.x)
-        .or_else(|| modified_column.map(|rect| rect.x))
-        .unwrap_or(listing.right());
-    let name_column = Rect::new(
-        listing.x,
-        listing.y + COLUMN_HEADER_HEIGHT,
-        (name_right - listing.x).max(0.0),
-        (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
-    );
-    let name_header = Rect::new(
-        listing.x + 4.0,
-        listing.y + 2.0,
-        (name_right - listing.x - 4.0).max(0.0),
-        COLUMN_HEADER_HEIGHT - 4.0,
-    );
-    let size_header = size_column.map(|rect| {
-        Rect::new(
-            rect.x,
-            listing.y + 2.0,
-            SIZE_COLUMN,
-            COLUMN_HEADER_HEIGHT - 4.0,
-        )
-    });
-    let modified_header = modified_column.map(|rect| {
-        Rect::new(
-            rect.x,
-            listing.y + 2.0,
-            MODIFIED_COLUMN,
-            COLUMN_HEADER_HEIGHT - 4.0,
-        )
-    });
+    let name_column = Rect::new(listing.x, row_top, name_width, row_height);
+    let name_header = Rect::new(listing.x, listing.y, name_width, COLUMN_HEADER_HEIGHT);
+    let size_header =
+        size_column.map(|rect| Rect::new(rect.x, listing.y, SIZE_COLUMN, COLUMN_HEADER_HEIGHT));
+    let modified_header = modified_column
+        .map(|rect| Rect::new(rect.x, listing.y, MODIFIED_COLUMN, COLUMN_HEADER_HEIGHT));
     ColumnLayout {
         header,
         name_header,
@@ -416,39 +576,50 @@ fn compute_columns(listing: Rect, visible: Vec<SortKey>) -> ColumnLayout {
     }
 }
 
-fn compute_preview_layout(preview: &PreviewView, pane: Rect, style: &UiStyle) -> PreviewLayout {
-    let inner = Rect::new(
-        pane.x + PANE_PAD_X,
-        pane.y + PANE_PAD_Y,
-        (pane.width - 2.0 * PANE_PAD_X).max(0.0),
-        (pane.height - 2.0 * PANE_PAD_Y).max(0.0),
-    );
-    let caption_height = if preview
-        .current
-        .as_ref()
-        .is_some_and(|entry| !entry.display_name.is_empty())
-    {
-        18.0
-    } else {
-        0.0
-    };
+fn compute_preview_layout(
+    preview: &PreviewView,
+    pane: Rect,
+    style: &UiStyle,
+    font_size: f64,
+) -> PreviewLayout {
+    let note_size = (font_size - 3.0).max(10.0);
+    let (_, note_metrics) = measure_canvas(|canvas| {
+        text_layout(
+            canvas,
+            style,
+            note_size,
+            Paint::new(1.0, 1.0, 1.0, 1.0),
+            TextStyleWeight::Normal,
+            "Ag",
+        )
+    });
+    let caption_height = natural_height(&note_metrics);
     let details_height = if preview.details.is_empty() {
         0.0
     } else {
-        preview.details.len() as f64 * 18.0 - 2.0
+        let rows = preview.details.len() as f64;
+        rows * caption_height + (rows - 1.0) * PANE_DETAILS_ROW_SPACING
     };
     let (button_width, button_height) = if preview.openable && preview.current.is_some() {
-        let (width, height) = text_metrics(
-            style,
-            tinshell_ui::card::CARD_ACTION_FONT_SIZE,
-            "open",
-            TextStyleWeight::SemiBold,
-        );
-        (width + 20.0, height + 6.0)
+        let (_, label_metrics) = measure_canvas(|canvas| {
+            text_layout(
+                canvas,
+                style,
+                ACTION_FONT_SIZE,
+                PRIMARY_INK,
+                TextStyleWeight::SemiBold,
+                "open",
+            )
+        });
+        (
+            natural_width(&label_metrics) + 2.0 * PANE_BUTTON_PAD_X,
+            natural_height(&label_metrics) + 2.0 * PANE_BUTTON_PAD_Y,
+        )
     } else {
         (0.0, 0.0)
     };
-    let mut child_heights = Vec::new();
+    let mut child_heights = vec![0.0; 0];
+    child_heights.push(0.0); // view placeholder slot, expands
     if caption_height > 0.0 {
         child_heights.push(caption_height);
     }
@@ -458,24 +629,33 @@ fn compute_preview_layout(preview: &PreviewView, pane: Rect, style: &UiStyle) ->
     if button_height > 0.0 {
         child_heights.push(button_height);
     }
-    let gaps = child_heights.len() as f64 * 6.0;
+    let gaps = (child_heights.len() as f64 - 1.0).max(0.0) * PANE_SPACING;
     let fixed: f64 = child_heights.iter().sum::<f64>() + gaps;
-    let view_height = (inner.height - fixed).max(0.0);
-    let view = Rect::new(inner.x, inner.y, inner.width, view_height);
-    let mut y = view.bottom() + if child_heights.is_empty() { 0.0 } else { 6.0 };
+    let view_height = (pane.height - fixed).max(0.0);
+    let view = Rect::new(pane.x, pane.y, pane.width, view_height);
+    let mut y = view.bottom();
+    if caption_height > 0.0 {
+        y += PANE_SPACING;
+    }
     let caption = (caption_height > 0.0).then(|| {
-        let rect = Rect::new(inner.x, y, inner.width, caption_height);
-        y += caption_height + 6.0;
+        let rect = Rect::new(pane.x, y, pane.width, caption_height);
+        y += caption_height;
         rect
     });
+    if details_height > 0.0 {
+        y += PANE_SPACING;
+    }
     let details = (details_height > 0.0).then(|| {
-        let rect = Rect::new(inner.x, y, inner.width, details_height);
-        y += details_height + 6.0;
+        let rect = Rect::new(pane.x, y, pane.width, details_height);
+        y += details_height;
         rect
     });
+    if button_height > 0.0 {
+        y += PANE_SPACING;
+    }
     let open_button = (button_height > 0.0).then(|| {
         Rect::new(
-            inner.x + ((inner.width - button_width) / 2.0).floor(),
+            pane.x + ((pane.width - button_width) / 2.0).floor(),
             y,
             button_width,
             button_height,
@@ -483,30 +663,11 @@ fn compute_preview_layout(preview: &PreviewView, pane: Rect, style: &UiStyle) ->
     });
     PreviewLayout {
         pane,
-        inner,
+        inner: pane,
         view,
         caption,
         details,
         open_button,
-    }
-}
-
-fn palette(style: &FilesStyle) -> tinshell_ui::card::CardPalette {
-    tinshell_ui::card::CardPalette {
-        card: style.card,
-        ink: style.ink,
-        ink_text: style.text,
-        ink_icon: style.icon,
-        ink_muted: style.muted,
-        ink_dim: style.dim,
-        accent: style.accent,
-        accent_hover: style.accent.with_alpha(0.85),
-        hover: style.hover,
-        selection: style.selection,
-        hairline: style.hairline,
-        primary_ink: PRIMARY_INK,
-        danger: Paint::from_rgb8(230, 77, 77, 0.95),
-        font_size: style.font_size,
     }
 }
 
@@ -547,16 +708,63 @@ fn control_enabled(window: &BrowserWindow, control: BrowserControl) -> bool {
 pub fn draw_browser(canvas: &Canvas, window: &BrowserWindow) {
     let layout = compute_layout(window);
     let ui_style = UiStyle::builtin();
-    let card = palette(&window.style);
-    canvas.fill_rect(layout.surface, window.style.card);
-    draw_header(canvas, window, &layout, &ui_style, &card);
+    draw_window_chrome(canvas, layout.surface, window.style.card);
+    draw_header(canvas, window, &layout, &ui_style);
     if let Some(list) = layout.list {
-        draw_listing(canvas, window, &layout, list, &ui_style, &card);
+        draw_listing(canvas, window, list, &ui_style);
     }
-    if let Some(preview) = &layout.preview {
-        draw_preview(canvas, window, &layout, preview, &ui_style, &card);
+    if let (Some(outer), Some(preview)) = (layout.preview_outer, &layout.preview) {
+        draw_preview(canvas, window, &layout, outer, preview, &ui_style);
     }
     draw_status(canvas, window, &layout, &ui_style);
+    draw_window_outline(canvas, layout.surface);
+}
+
+fn draw_window_chrome(canvas: &Canvas, rect: Rect, card: Paint) {
+    let radii = CornerRadii::uniform(WINDOW_RADIUS);
+    let shadows = [
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            spread: 2.0,
+            blur_radius: 8.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.13),
+        },
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 3.0,
+            spread: 10.0,
+            blur_radius: 20.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.09),
+        },
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 6.0,
+            spread: 16.0,
+            blur_radius: 32.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.04),
+        },
+        GskShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            spread: 1.0,
+            blur_radius: 0.0,
+            colour: Paint::new(0.0, 0.0, 0.0, 0.05),
+        },
+    ];
+    for shadow in shadows {
+        canvas.fill_gsk_outset_shadow(rect, radii, &shadow);
+    }
+    canvas.fill_rounded_rect_masked(rect, radii, card);
+}
+
+fn draw_window_outline(canvas: &Canvas, rect: Rect) {
+    canvas.fill_gsk_border(
+        rect,
+        CornerRadii::uniform(WINDOW_RADIUS),
+        1.0,
+        Paint::new(1.0, 1.0, 1.0, 0.07),
+    );
 }
 
 fn draw_header(
@@ -564,7 +772,6 @@ fn draw_header(
     window: &BrowserWindow,
     layout: &BrowserLayout,
     ui_style: &UiStyle,
-    card: &tinshell_ui::card::CardPalette,
 ) {
     canvas.fill_rect(
         Rect::new(0.0, HEADER_HEIGHT - 1.0, layout.surface.width, 1.0),
@@ -586,246 +793,390 @@ fn draw_header(
             None
         };
         if let Some(fill) = fill {
-            canvas.fill_rounded_rect(placement.rect, CornerRadii::uniform(8.0), fill);
+            canvas.fill_rounded_rect_masked(placement.rect, CornerRadii::uniform(8.0), fill);
         }
         if focused && enabled {
-            canvas.stroke_rounded_rect(
+            canvas.fill_gsk_border(
                 placement.rect,
                 CornerRadii::uniform(8.0),
-                window.style.accent,
                 1.5,
+                window.style.accent,
             );
         }
-        let colour = if enabled { card.ink } else { card.ink_dim };
-        draw_browser_glyph_button(
-            canvas,
-            ui_style,
-            placement.rect,
-            control_glyph(window, control),
-            colour,
-        );
+        let glyph = control_glyph(window, control);
+        if enabled {
+            draw_control_glyph(canvas, ui_style, placement.rect, glyph, window.style.ink);
+        } else {
+            canvas.paint_group(0.5, |group| {
+                draw_control_glyph(group, ui_style, placement.rect, glyph, window.style.dim);
+            });
+        }
     }
     if window.path_bar.is_editing() {
-        let inner = Rect::new(
-            layout.path_area.x + 8.0,
-            layout.path_area.y + 3.0,
-            (layout.path_area.width - 16.0).max(0.0),
-            layout.path_area.height - 6.0,
-        );
-        let input_style = style_text(ui_style, 13.0, card.ink, TextStyleWeight::Normal);
-        draw_text(
-            canvas,
-            inner,
-            window.path_bar.input().text(),
-            &input_style,
-            TextAlign::Left,
-        );
+        draw_path_entry(canvas, window, layout, ui_style);
     } else {
+        draw_path_segments(canvas, window, layout, ui_style);
+        draw_path_scrollbar(canvas, layout);
+    }
+}
+
+fn draw_control_glyph(canvas: &Canvas, ui_style: &UiStyle, rect: Rect, glyph: &str, colour: Paint) {
+    let (layout, metrics) = text_layout(
+        canvas,
+        ui_style,
+        CONTROL_GLYPH_SIZE,
+        colour,
+        TextStyleWeight::Bold,
+        glyph,
+    );
+    let dx = metrics.ink_center_offset_x();
+    let margin_end = if dx > 0.0 { dx * 2.0 } else { 0.0 };
+    let label = Rect::new(
+        rect.x + CONTROL_PAD_X,
+        rect.y + CONTROL_PAD_Y,
+        (CONTROL_CONTENT_WIDTH - margin_end).max(0.0),
+        CONTROL_CONTENT_HEIGHT,
+    );
+    draw_aligned(canvas, label, &layout, &metrics, 0.5, 0.5);
+}
+
+fn draw_path_segments(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+    ui_style: &UiStyle,
+) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        layout.path_area.x,
+        layout.path_area.y,
+        layout.path_area.width.max(0.0),
+        layout.path_area.height,
+    );
+    cr.clip();
+    for segment in &layout.segments {
+        if segment.target.is_empty() {
+            let (sep_layout, metrics) = text_layout(
+                canvas,
+                ui_style,
+                SEPARATOR_FONT_SIZE,
+                window.style.dim,
+                TextStyleWeight::Normal,
+                &segment.label,
+            );
+            let label = Rect::new(
+                segment.rect.x,
+                layout.path_area.y,
+                segment.rect.width,
+                HEADER_CONTENT_HEIGHT,
+            );
+            draw_aligned(canvas, label, &sep_layout, &metrics, 0.0, 0.5);
+            continue;
+        }
+        let colour = if segment.current {
+            window.style.accent
+        } else {
+            window.style.ink
+        };
+        let (seg_layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            PATH_FONT_SIZE,
+            colour,
+            TextStyleWeight::Bold,
+            &segment.label,
+        );
+        let label = Rect::new(
+            segment.rect.x + PATH_PAD_X,
+            segment.rect.y + PATH_PAD_Y,
+            (segment.rect.width - 2.0 * PATH_PAD_X).max(0.0),
+            PATH_CONTENT_HEIGHT,
+        );
+        draw_aligned(canvas, label, &seg_layout, &metrics, 0.0, 0.5);
+    }
+    let _ = cr.restore();
+}
+
+fn draw_path_scrollbar(canvas: &Canvas, layout: &BrowserLayout) {
+    let total: f64 = layout
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| segment.rect.width + if index > 0 { 2.0 } else { 0.0 })
+        .sum();
+    if total <= layout.path_area.width || layout.segments.is_empty() {
+        return;
+    }
+    let track = Rect::new(
+        layout.path_area.x,
+        layout.path_area.y + HEADER_CONTENT_HEIGHT - 2.0,
+        layout.path_area.width,
+        2.0,
+    );
+    let length = (track.width * track.width / total).floor().max(2.0);
+    let max_offset = (total - track.width).max(1.0);
+    let value = (total - track.width).max(0.0);
+    let travel = (track.width - length).max(0.0);
+    let offset = ((value / max_offset) * travel).floor();
+    let thumb = Rect::new(track.x + offset, track.y, length.min(track.width), 2.0);
+    draw_overlay_scrollbar(canvas, thumb, true);
+}
+
+fn draw_overlay_scrollbar(canvas: &Canvas, thumb: Rect, horizontal: bool) {
+    let radii = CornerRadii::uniform(1.0);
+    canvas.fill_rounded_rect_masked(thumb, radii, SCROLLBAR_THUMB);
+    let (wash, overlap) = if horizontal {
+        (
+            Rect::new(
+                thumb.x + 5.0,
+                thumb.y - 3.0,
+                (thumb.width - 10.0).max(0.0),
+                8.0,
+            ),
+            Rect::new(
+                thumb.x + 5.0,
+                thumb.y,
+                (thumb.width - 10.0).max(0.0),
+                thumb.height,
+            ),
+        )
+    } else {
+        (
+            Rect::new(
+                thumb.x - 3.0,
+                thumb.y + 5.0,
+                8.0,
+                (thumb.height - 10.0).max(0.0),
+            ),
+            Rect::new(
+                thumb.x,
+                thumb.y + 5.0,
+                thumb.width,
+                (thumb.height - 10.0).max(0.0),
+            ),
+        )
+    };
+    canvas.fill_rect(wash, Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0));
+    if overlap.width > 0.0 && overlap.height > 0.0 {
         let cr = canvas.context();
         let _ = cr.save();
-        cr.rectangle(
-            layout.path_area.x,
-            layout.path_area.y,
-            layout.path_area.width.max(0.0),
-            layout.path_area.height,
-        );
-        cr.clip();
-        for segment in &layout.segments {
-            if segment.target.is_empty() {
-                let colour = window.style.dim;
-                let _ = canvas.draw_glyph(
-                    segment.rect.x + segment.rect.width / 2.0,
-                    segment.rect.y + segment.rect.height / 2.0,
-                    &segment.label,
-                    &ui_style.font_family,
-                    11.0,
-                    colour,
-                    TextStyleWeight::Normal,
-                    None,
-                );
-                continue;
-            }
-            let colour = if segment.current {
-                window.style.accent
-            } else {
-                card.ink
-            };
-            let segment_style = style_text(ui_style, 13.0, colour, TextStyleWeight::Normal);
-            let text_rect = Rect::new(
-                segment.rect.x + 8.0,
-                segment.rect.y,
-                (segment.rect.width - 16.0).max(0.0),
-                segment.rect.height,
-            );
-            draw_text(
-                canvas,
-                text_rect,
-                &segment.label,
-                &segment_style,
-                TextAlign::Left,
-            );
-        }
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(74.0 / 255.0, 74.0 / 255.0, 75.0 / 255.0, 173.0 / 255.0);
+        cr.rectangle(overlap.x, overlap.y, overlap.width, overlap.height);
+        let _ = cr.fill();
         let _ = cr.restore();
     }
 }
 
-fn draw_browser_glyph_button(
-    canvas: &Canvas,
-    ui_style: &UiStyle,
-    rect: Rect,
-    glyph: &str,
-    colour: Paint,
-) {
-    let mut text_style = TextStyle::new(14.0, colour).bold();
-    text_style.family = ui_style.font_family.clone();
-    let layout = canvas.pango_layout_logical(glyph, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    let dx = ((metrics.ink_x + metrics.ink_width / 2.0)
-        - (metrics.logical_x + metrics.logical_width / 2.0))
-        .round();
-    let margin_end = if dx > 0.0 { dx * 2.0 } else { 0.0 };
-    let content = Rect::new(
-        rect.x + 6.0,
-        rect.y + 3.0,
-        (rect.width - 12.0).max(0.0),
-        (rect.height - 6.0).max(0.0),
-    );
-    let label = Rect::new(
-        content.x,
-        content.y,
-        (content.width - margin_end).max(0.0),
-        content.height,
-    );
-    let x = label.x + ((label.width - metrics.logical_width) / 2.0).floor();
-    let y = label.y + ((label.height - metrics.logical_height) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
-}
-
-fn draw_listing(
+fn draw_path_entry(
     canvas: &Canvas,
     window: &BrowserWindow,
     layout: &BrowserLayout,
-    list: Rect,
     ui_style: &UiStyle,
-    card: &tinshell_ui::card::CardPalette,
 ) {
+    let content = Rect::new(
+        layout.path_area.x + ENTRY_PAD_X,
+        layout.path_area.y + ENTRY_PAD_Y,
+        (layout.path_area.width - 2.0 * ENTRY_PAD_X).max(0.0),
+        PATH_CONTENT_HEIGHT,
+    );
+    let text = window.path_bar.input().text();
+    let (entry_layout, metrics) = text_layout(
+        canvas,
+        ui_style,
+        PATH_FONT_SIZE,
+        window.style.ink,
+        TextStyleWeight::Normal,
+        text,
+    );
+    let y = content.y + ((content.height - metrics.logical_height.ceil()) * 0.5).floor();
+    draw_layout_at(canvas, content.x, y, &entry_layout);
+    if let Some((start, end)) = window.path_bar.input().selection()
+        && end > start
+    {
+        let bytes: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let start_byte = bytes.get(start).copied().unwrap_or(0);
+        let end_byte = bytes.get(end).copied().unwrap_or(text.len());
+        let scale = f64::from(tinshell_ui::pango::SCALE);
+        let start_pos = entry_layout.index_to_pos(start_byte as i32);
+        let last_pos = entry_layout.index_to_pos((end_byte.saturating_sub(1)) as i32);
+        let x0 = (f64::from(start_pos.x()) / scale).round();
+        let x1 = (f64::from(last_pos.x() + last_pos.width()) / scale).round();
+        let height = metrics.logical_height.floor();
+        let selection_y = content.y + ((content.height - height) * 0.5).floor();
+        canvas.fill_rect(
+            Rect::new(content.x + x0, selection_y, (x1 - x0).max(0.0), height),
+            Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+        );
+    }
+}
+
+fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &UiStyle) {
     if window.rows.is_empty() {
-        let empty_style = style_text(
+        let (empty_layout, metrics) = text_layout(
+            canvas,
             ui_style,
-            window.style.empty_size,
+            EMPTY_FONT_SIZE,
             window.style.muted,
             TextStyleWeight::Normal,
-        );
-        draw_text(
-            canvas,
-            list,
             window.empty_text(),
-            &empty_style,
-            TextAlign::Center,
         );
+        let width = natural_width(&metrics);
+        let height = natural_height(&metrics);
+        let rect = Rect::new(
+            list.x + ((list.width - width) / 2.0).floor(),
+            list.y + ((list.height - height) / 2.0).floor(),
+            width,
+            height,
+        );
+        draw_layout_at(canvas, rect.x, rect.y, &empty_layout);
         return;
     }
-    let Some(columns) = &layout.columns else {
-        return;
-    };
-    let header_style = style_text(ui_style, 12.0, window.style.muted, TextStyleWeight::Normal);
-    draw_text(
-        canvas,
-        columns.name_header,
-        "name",
-        &header_style,
-        TextAlign::Left,
-    );
-    if let Some(rect) = columns.size_header {
-        draw_text(canvas, rect, "size", &header_style, TextAlign::Right);
-    }
-    if let Some(rect) = columns.modified_header {
-        draw_text(canvas, rect, "modified", &header_style, TextAlign::Left);
-    }
-    let sorted_header = match window.order.key {
-        SortKey::Name => Some(columns.name_header),
-        SortKey::Size => columns.size_header,
-        SortKey::Modified => columns.modified_header,
-    };
-    if let Some(rect) = sorted_header {
-        let _ = canvas.draw_glyph(
-            rect.right() - 6.0,
-            rect.y + rect.height / 2.0,
-            PREVIEW_GLYPH_CHEVRON,
-            &ui_style.font_family,
-            9.0,
-            window.style.dim,
-            TextStyleWeight::Normal,
-            None,
-        );
-    }
+    let columns = compute_columns(list, window.policy.visible_columns());
+    draw_column_titles(canvas, window, &columns, ui_style);
     let cr = canvas.context();
     let _ = cr.save();
-    cr.rectangle(list.x, list.y, list.width.max(0.0), list.height.max(0.0));
+    cr.rectangle(
+        list.x,
+        list.y + COLUMN_HEADER_HEIGHT,
+        list.width.max(0.0),
+        (list.height - COLUMN_HEADER_HEIGHT).max(0.0),
+    );
     cr.clip();
-    let visible = layout.visible_row_range(window);
-    let start = visible.start;
-    let end = visible.end;
-    let name_style = style_text(
-        ui_style,
-        window.style.font_size,
-        card.ink,
-        TextStyleWeight::Normal,
-    );
-    let meta_style = style_text(
-        ui_style,
-        window.style.meta_size,
-        window.style.text,
-        TextStyleWeight::Normal,
-    );
+    let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+    let start = (window.scroll.offset / ROW_HEIGHT).floor().max(0.0) as usize;
+    let end = (((window.scroll.offset + viewport) / ROW_HEIGHT).ceil() as usize)
+        .min(window.rows.len())
+        .max(start);
     for index in start..end {
         let Some(entry) = window.rows.get(index) else {
             continue;
         };
         let row = row_rect(list, index, window.scroll.offset);
-        let selected = window.selection == Some(index);
-        if selected {
-            canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), window.style.selection);
-            canvas.fill_rect(
-                Rect::new(row.x, row.y, 3.0, row.height),
-                window.style.accent,
+        if window.selection == Some(index) {
+            let radii = CornerRadii::uniform(8.0);
+            canvas.fill_rounded_rect_masked(row, radii, window.style.selection);
+            canvas.fill_gsk_inset_shadow(
+                row,
+                radii,
+                &GskShadow {
+                    offset_x: 3.0,
+                    offset_y: 0.0,
+                    spread: 0.0,
+                    blur_radius: 0.0,
+                    colour: window.style.accent,
+                },
             );
         } else if window.hover_row == Some(index) {
-            canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), window.style.hover);
+            canvas.fill_rounded_rect_masked(row, CornerRadii::uniform(8.0), window.style.hover);
         }
-        draw_row_content(
-            canvas,
-            window,
-            entry,
-            row,
-            columns,
-            ui_style,
-            &name_style,
-            &meta_style,
-        );
+        draw_row_content(canvas, window, entry, row, &columns, ui_style);
     }
     let _ = cr.restore();
-    let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
-    let content_height = COLUMN_HEADER_HEIGHT + window.rows.len() as f64 * ROW_HEIGHT;
-    if content_height > list.height && list.height > 0.0 {
-        let scroll_state = ScrollState {
-            offset: window.scroll.offset,
-            content: content_height,
-            viewport: list.height,
-        };
-        let track = Rect::new(
-            list.right() - 6.0,
-            list.y + COLUMN_HEADER_HEIGHT,
-            4.0,
-            viewport,
-        );
-        if let Some(thumb) = scroll_state.thumb_rect(track) {
-            canvas.fill_rounded_rect(thumb, CornerRadii::uniform(2.0), window.style.dim);
-        }
+    if window.scroll.offset > 0.0 {
+        draw_undershoot_top(canvas, list);
+        draw_list_scrollbar(canvas, window, list);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn draw_column_titles(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    columns: &ColumnLayout,
+    ui_style: &UiStyle,
+) {
+    let draw_title = |cell: Rect, title: &str, first: bool, sorted: bool, _icon: &str| {
+        let border = if first { 0.0 } else { CELL_BORDER_LEFT };
+        let label = Rect::new(
+            cell.x + border + COLUMN_TITLE_PAD_X,
+            cell.y + COLUMN_TITLE_PAD_Y,
+            0.0,
+            (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
+        );
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            HEADER_TITLE_FONT_SIZE,
+            HEADER_INK,
+            TextStyleWeight::Bold,
+            title,
+        );
+        let y = label.y - (metrics.logical_height - HEADER_TITLE_LINE_HEIGHT) * 0.5;
+        draw_layout_hclip(canvas, label.x, y, &layout);
+        if sorted {
+            let icon_x = label.x + natural_width(&metrics) + COLUMN_TITLE_SPACING;
+            draw_sort_indicator(
+                canvas,
+                Rect::new(icon_x, label.y, COLUMN_INDICATOR_WIDTH, label.height),
+                window.order.ascending,
+            );
+        }
+    };
+    draw_title(
+        columns.name_header,
+        "name",
+        true,
+        window.order.key == SortKey::Name,
+        "ascending",
+    );
+    if let Some(rect) = columns.size_header {
+        draw_title(
+            rect,
+            "size",
+            false,
+            window.order.key == SortKey::Size,
+            "unsorted",
+        );
+    }
+    if let Some(rect) = columns.modified_header {
+        draw_title(
+            rect,
+            "modified",
+            false,
+            window.order.key == SortKey::Modified,
+            "unsorted",
+        );
+    }
+}
+
+fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0 - 0.5;
+    let half_width = 5.0;
+    let half_height = 2.5;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.new_path();
+    if ascending {
+        cr.move_to(cx, cy - half_height);
+        cr.line_to(cx + half_width, cy + half_height);
+        cr.line_to(cx - half_width, cy + half_height);
+    } else {
+        cr.move_to(cx, cy + half_height);
+        cr.line_to(cx + half_width, cy - half_height);
+        cr.line_to(cx - half_width, cy - half_height);
+    }
+    cr.close_path();
+    Paint::new(1.0, 1.0, 1.0, 0.16).apply_for_render(cr);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+trait PaintApply {
+    fn apply_for_render(self, cr: &cairo::Context);
+}
+
+impl PaintApply for Paint {
+    fn apply_for_render(self, cr: &cairo::Context) {
+        cr.set_source_rgba(self.r, self.g, self.b, self.a);
+    }
+}
+
 fn draw_row_content(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -833,148 +1184,317 @@ fn draw_row_content(
     row: Rect,
     columns: &ColumnLayout,
     ui_style: &UiStyle,
-    name_style: &TextStyle,
-    meta_style: &TextStyle,
 ) {
-    let hidden_alpha = if entry.hidden { 0.5 } else { 1.0 };
-    let icon_colour = window
-        .style
-        .icon
-        .with_alpha(window.style.icon.a * hidden_alpha);
-    let glyph_center_x = columns.name_column.x + 4.0 + window.style.icon_size / 2.0;
-    let _ = canvas.draw_glyph(
-        glyph_center_x,
-        row.y + row.height / 2.0,
-        glyph_for(entry),
-        &ui_style.font_family,
-        window.style.icon_size,
-        icon_colour,
-        TextStyleWeight::Normal,
-        None,
-    );
-    let name_x = columns.name_column.x + 4.0 + window.style.icon_size + 4.0;
-    let name_rect = Rect::new(
-        name_x,
-        row.y,
-        (columns.name_column.right() - name_x - 4.0).max(0.0),
-        row.height,
-    );
-    let mut row_name_style = name_style.clone();
-    row_name_style.colour = name_style
-        .colour
-        .with_alpha(name_style.colour.a * hidden_alpha);
-    draw_text(
+    let content_y = row.y + CELL_PAD_Y;
+    let content_height = ROW_HEIGHT - 2.0 * CELL_PAD_Y;
+    let first_x = row.x + CELL_PAD_X;
+    let opacity = if entry.hidden { 0.5 } else { 1.0 };
+    let (icon_layout, icon_metrics) = text_layout(
         canvas,
-        name_rect,
-        &entry.display_name,
-        &row_name_style,
-        TextAlign::Left,
+        ui_style,
+        window.style.icon_size,
+        window.style.icon,
+        TextStyleWeight::Normal,
+        glyph_for(entry),
     );
-    if let Some(size_column) = columns.size_column {
+    let icon_rect = Rect::new(
+        first_x,
+        content_y,
+        natural_width(&icon_metrics),
+        content_height,
+    );
+    if opacity < 1.0 {
+        canvas.paint_group(opacity, |group| {
+            draw_aligned(group, icon_rect, &icon_layout, &icon_metrics, 0.0, 0.5);
+        });
+    } else {
+        draw_aligned(canvas, icon_rect, &icon_layout, &icon_metrics, 0.0, 0.5);
+    }
+    let name_x = first_x + natural_width(&icon_metrics) + CELL_SPACING;
+    let name_width = (columns.name_column.right() - name_x - CELL_PAD_X).max(0.0);
+    let (name_layout, name_metrics) = styled_layout(
+        canvas,
+        ui_style,
+        &entry.display_name,
+        LayoutSpec {
+            size: window.style.font_size,
+            colour: window.style.ink,
+            weight: TextStyleWeight::Normal,
+            wrap_width: Some(name_width),
+            ellipsize: true,
+        },
+    );
+    let name_draw_width = if name_width < natural_width(&name_metrics) {
+        name_width
+    } else {
+        natural_width(&name_metrics)
+    };
+    let name_box = Rect::new(name_x, content_y, name_draw_width, content_height);
+    if opacity < 1.0 {
+        canvas.paint_group(opacity, |group| {
+            draw_aligned(group, name_box, &name_layout, &name_metrics, 0.0, 0.5);
+        });
+    } else {
+        draw_aligned(canvas, name_box, &name_layout, &name_metrics, 0.0, 0.5);
+    }
+    if let Some(size_col) = columns.size_column {
         let size_text = listing_size_text(entry);
-        draw_text(
-            canvas,
-            Rect::new(
-                size_column.x,
-                row.y,
-                (size_column.width - 4.0).max(0.0),
-                row.height,
-            ),
-            &size_text,
-            meta_style,
-            TextAlign::Right,
-        );
+        if !size_text.is_empty() {
+            let (layout, metrics) = text_layout(
+                canvas,
+                ui_style,
+                window.style.meta_size,
+                window.style.text,
+                TextStyleWeight::Normal,
+                &size_text,
+            );
+            let w = natural_width(&metrics);
+            let cell_x = row.x + (size_col.x - columns.name_column.x);
+            let cell_content_right = cell_x + size_col.width - CELL_PAD_X;
+            let label = Rect::new(cell_content_right - w, content_y, w, content_height);
+            draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+        }
     }
-    if let Some(modified_column) = columns.modified_column {
+    if let Some(modified_col) = columns.modified_column {
         let modified_text = listing_modified_text(entry);
-        draw_text(
-            canvas,
-            Rect::new(
-                modified_column.x,
-                row.y,
-                (modified_column.width - 4.0).max(0.0),
-                row.height,
-            ),
-            &modified_text,
-            meta_style,
-            TextAlign::Left,
-        );
+        if !modified_text.is_empty() {
+            let (layout, metrics) = text_layout(
+                canvas,
+                ui_style,
+                window.style.meta_size,
+                window.style.text,
+                TextStyleWeight::Normal,
+                &modified_text,
+            );
+            let w = natural_width(&metrics);
+            let cell_x = row.x + (modified_col.x - columns.name_column.x);
+            let cell_content_x = cell_x + CELL_BORDER_LEFT + CELL_PAD_X;
+            let label = Rect::new(cell_content_x, content_y, w, content_height);
+            draw_aligned(canvas, label, &layout, &metrics, 0.0, 0.5);
+        }
     }
+}
+
+fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
+    let top = list.y + COLUMN_HEADER_HEIGHT;
+    let rect = Rect::new(list.x, top, list.width, 4.0);
+    let cr = canvas.context();
+    let _ = cr.save();
+    let gradient = cairo::LinearGradient::new(0.0, top, 0.0, top + 4.0);
+    gradient.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.1875);
+    gradient.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = cr.set_source(&gradient);
+    cr.rectangle(rect.x, rect.y, rect.width, rect.height);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    canvas.fill_rect(
+        Rect::new(list.x, top, list.width, 1.0),
+        Paint::new(0.0, 0.0, 0.0, 0.1875),
+    );
+}
+
+fn draw_list_scrollbar(canvas: &Canvas, window: &BrowserWindow, list: Rect) {
+    let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+    let content = window.rows.len() as f64 * ROW_HEIGHT;
+    if content <= viewport || viewport <= 0.0 {
+        return;
+    }
+    let track = Rect::new(
+        list.x + list.width - 2.0,
+        list.y + COLUMN_HEADER_HEIGHT,
+        2.0,
+        viewport,
+    );
+    let length = (track.height * viewport / content).floor().max(2.0);
+    let max_offset = (content - viewport).max(1.0);
+    let travel = (track.height - length).max(0.0);
+    let offset = ((window.scroll.offset.clamp(0.0, max_offset) / max_offset) * travel).floor();
+    let thumb = Rect::new(
+        track.x,
+        track.y + offset,
+        track.width,
+        length.min(track.height),
+    );
+    draw_overlay_scrollbar(canvas, thumb, false);
 }
 
 fn draw_preview(
     canvas: &Canvas,
     window: &BrowserWindow,
     layout: &BrowserLayout,
+    outer: Rect,
     preview_layout: &PreviewLayout,
     ui_style: &UiStyle,
-    card: &tinshell_ui::card::CardPalette,
 ) {
-    if window.preview.mode != PreviewMode::Full
-        && let Some(divider) = layout.divider_x
-    {
+    if window.preview.mode == PreviewMode::Pane {
+        if let Some(divider) = layout.divider_x {
+            canvas.fill_rect(
+                Rect::new(divider, outer.y, 1.0, outer.height),
+                Paint::new(1.0, 1.0, 1.0, 0.15),
+            );
+        }
         canvas.fill_rect(
-            Rect::new(
-                divider,
-                preview_layout.pane.y,
-                1.0,
-                preview_layout.pane.height,
-            ),
+            Rect::new(outer.x, outer.y, 1.0, outer.height),
             window.style.hairline,
         );
     }
-    let note_size = window.style.meta_size;
+    let note_size = (window.style.font_size - 3.0).max(10.0);
     let view = preview_layout.view;
-    match &window.preview.content {
-        PreviewContent::Empty => {
-            let _ = canvas.draw_glyph(
-                view.x + view.width / 2.0,
-                view.y + view.height / 2.0 - 8.0,
-                crate::preview::PREVIEW_GLYPH_FILE,
-                &ui_style.font_family,
-                window.style.icon_size * 2.0,
-                window.style.dim,
-                TextStyleWeight::Normal,
-                None,
-            );
-            let note_style = style_text(
+    draw_preview_view(canvas, window, view, note_size, ui_style);
+    if let (Some(caption), Some(entry)) = (&preview_layout.caption, &window.preview.current) {
+        let (caption_layout, metrics) = styled_layout(
+            canvas,
+            ui_style,
+            &entry.display_name,
+            LayoutSpec {
+                size: note_size,
+                colour: window.style.ink.with_alpha(0.65),
+                weight: TextStyleWeight::Normal,
+                wrap_width: Some(caption.width),
+                ellipsize: true,
+            },
+        );
+        let rect = Rect::new(caption.x, caption.y, caption.width, caption.height);
+        draw_aligned(canvas, rect, &caption_layout, &metrics, 0.0, 0.5);
+    }
+    if let Some(details) = &preview_layout.details {
+        let (_, row_metrics) = measure_canvas(|canvas| {
+            text_layout(
+                canvas,
                 ui_style,
                 note_size,
-                window.style.muted,
+                window.style.dim,
                 TextStyleWeight::Normal,
-            );
-            draw_text(
+                "Ag",
+            )
+        });
+        let row_height = natural_height(&row_metrics);
+        let label_width = window
+            .preview
+            .details
+            .iter()
+            .map(|row| text_width(ui_style, note_size, &row.label, TextStyleWeight::Normal))
+            .fold(0.0_f64, f64::max);
+        let value_x = details.x + label_width + PANE_DETAILS_COLUMN_SPACING;
+        let value_width = (details.right() - value_x).max(0.0);
+        for (index, row) in window.preview.details.iter().enumerate() {
+            let y = details.y + index as f64 * (row_height + PANE_DETAILS_ROW_SPACING);
+            let label_rect = Rect::new(details.x, y, label_width, row_height);
+            let (label_layout, label_metrics) = text_layout(
                 canvas,
-                Rect::new(view.x, view.y + view.height / 2.0 + 14.0, view.width, 18.0),
+                ui_style,
+                note_size,
+                window.style.ink.with_alpha(0.45),
+                TextStyleWeight::Normal,
+                &row.label,
+            );
+            draw_aligned(canvas, label_rect, &label_layout, &label_metrics, 0.0, 0.5);
+            let value_rect = Rect::new(value_x, y, value_width, row_height);
+            let (value_layout, value_metrics) = styled_layout(
+                canvas,
+                ui_style,
+                &row.value,
+                LayoutSpec {
+                    size: note_size,
+                    colour: window.style.ink.with_alpha(0.75),
+                    weight: TextStyleWeight::Normal,
+                    wrap_width: Some(value_width),
+                    ellipsize: true,
+                },
+            );
+            draw_aligned(canvas, value_rect, &value_layout, &value_metrics, 0.0, 0.5);
+        }
+    }
+    if let Some(button) = preview_layout.open_button {
+        canvas.fill_rounded_rect_masked(button, CornerRadii::uniform(8.0), window.style.accent);
+        let (button_layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            ACTION_FONT_SIZE,
+            PRIMARY_INK,
+            TextStyleWeight::SemiBold,
+            "open",
+        );
+        let label = Rect::new(
+            button.x + PANE_BUTTON_PAD_X,
+            button.y + PANE_BUTTON_PAD_Y,
+            natural_width(&metrics),
+            natural_height(&metrics),
+        );
+        draw_aligned(canvas, label, &button_layout, &metrics, 0.5, 0.5);
+    }
+}
+
+fn placeholder_text(
+    canvas: &Canvas,
+    ui_style: &UiStyle,
+    view: Rect,
+    glyph: &str,
+    note: &str,
+    note_size: f64,
+    window: &BrowserWindow,
+) {
+    let glyph_colour = window.style.ink.with_alpha(0.4);
+    let note_colour = window.style.ink.with_alpha(0.5);
+    let (glyph_layout, glyph_metrics) = text_layout(
+        canvas,
+        ui_style,
+        window.style.icon_size * 2.0,
+        glyph_colour,
+        TextStyleWeight::Normal,
+        glyph,
+    );
+    let (note_layout, note_metrics) = text_layout(
+        canvas,
+        ui_style,
+        note_size,
+        note_colour,
+        TextStyleWeight::Normal,
+        note,
+    );
+    let glyph_w = natural_width(&glyph_metrics);
+    let glyph_h = natural_height(&glyph_metrics);
+    let note_w = natural_width(&note_metrics);
+    let note_h = natural_height(&note_metrics);
+    let total = glyph_h + 8.0 + note_h;
+    let top = view.y + ((view.height - total) / 2.0).floor();
+    let glyph_rect = Rect::new(
+        view.x + ((view.width - glyph_w) / 2.0).floor(),
+        top,
+        glyph_w,
+        glyph_h,
+    );
+    draw_aligned(canvas, glyph_rect, &glyph_layout, &glyph_metrics, 0.5, 0.5);
+    let note_rect = Rect::new(
+        view.x + ((view.width - note_w) / 2.0).floor(),
+        top + glyph_h + 8.0,
+        note_w,
+        note_h,
+    );
+    draw_aligned(canvas, note_rect, &note_layout, &note_metrics, 0.5, 0.5);
+}
+
+fn draw_preview_view(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    view: Rect,
+    note_size: f64,
+    ui_style: &UiStyle,
+) {
+    match &window.preview.content {
+        PreviewContent::Empty => {
+            placeholder_text(
+                canvas,
+                ui_style,
+                view,
+                crate::preview::PREVIEW_GLYPH_FILE,
                 "nothing selected",
-                &note_style,
-                TextAlign::Center,
+                note_size,
+                window,
             );
         }
         PreviewContent::Placeholder { glyph, note } => {
-            let _ = canvas.draw_glyph(
-                view.x + view.width / 2.0,
-                view.y + view.height / 2.0 - 8.0,
-                glyph,
-                &ui_style.font_family,
-                window.style.icon_size * 2.0,
-                window.style.dim,
-                TextStyleWeight::Normal,
-                None,
-            );
-            let note_style = style_text(
-                ui_style,
-                note_size,
-                window.style.muted,
-                TextStyleWeight::Normal,
-            );
-            draw_text(
-                canvas,
-                Rect::new(view.x, view.y + view.height / 2.0 + 14.0, view.width, 18.0),
-                note,
-                &note_style,
-                TextAlign::Center,
-            );
+            placeholder_text(canvas, ui_style, view, glyph, note, note_size, window);
         }
         PreviewContent::Still { png, width, height } => {
             if *width > 0
@@ -992,67 +1512,6 @@ fn draw_preview(
             }
         }
     }
-    if let (Some(caption), Some(entry)) = (&preview_layout.caption, &window.preview.current) {
-        let caption_style = style_text(
-            ui_style,
-            note_size,
-            window.style.text,
-            TextStyleWeight::Normal,
-        );
-        draw_text(
-            canvas,
-            *caption,
-            &entry.display_name,
-            &caption_style,
-            TextAlign::Left,
-        );
-    }
-    if let Some(details) = &preview_layout.details {
-        let label_style = style_text(
-            ui_style,
-            note_size,
-            window.style.dim,
-            TextStyleWeight::Normal,
-        );
-        let value_style = style_text(
-            ui_style,
-            note_size,
-            window.style.icon,
-            TextStyleWeight::Normal,
-        );
-        let mut y = details.y;
-        for row in &window.preview.details {
-            if y + 16.0 > details.bottom() + 0.5 {
-                break;
-            }
-            draw_text(
-                canvas,
-                Rect::new(details.x, y, 70.0, 16.0),
-                &row.label,
-                &label_style,
-                TextAlign::Left,
-            );
-            draw_text(
-                canvas,
-                Rect::new(details.x + 76.0, y, (details.width - 76.0).max(0.0), 16.0),
-                &row.value,
-                &value_style,
-                TextAlign::Left,
-            );
-            y += 18.0;
-        }
-    }
-    if let Some(button) = preview_layout.open_button {
-        canvas.fill_rounded_rect(button, CornerRadii::uniform(8.0), window.style.accent);
-        let button_style = style_text(
-            ui_style,
-            tinshell_ui::card::CARD_ACTION_FONT_SIZE,
-            PRIMARY_INK,
-            TextStyleWeight::SemiBold,
-        );
-        draw_text(canvas, button, "open", &button_style, TextAlign::Center);
-    }
-    let _ = card;
 }
 
 fn draw_status(
@@ -1061,20 +1520,21 @@ fn draw_status(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let text_style = style_text(ui_style, 12.0, window.style.muted, TextStyleWeight::Normal);
-    let rect = Rect::new(
-        layout.status.x + 10.0,
-        layout.status.y + 4.0,
-        (layout.status.width - 20.0).max(0.0),
-        (layout.status.height - 10.0).max(0.0),
-    );
-    draw_text(
+    let (status_layout, metrics) = text_layout(
         canvas,
-        rect,
-        &window.status.text,
-        &text_style,
-        TextAlign::Left,
+        ui_style,
+        STATUS_FONT_SIZE,
+        window.style.muted,
+        TextStyleWeight::Normal,
+        &window.status_text(),
     );
+    let label = Rect::new(
+        layout.status.x + STATUS_PAD_SIDE,
+        layout.status.y + STATUS_PAD_TOP,
+        natural_width(&metrics),
+        STATUS_CONTENT_HEIGHT,
+    );
+    draw_aligned(canvas, label, &status_layout, &metrics, 0.0, 0.5);
 }
 
 /// Render one browser frame into a Cairo surface.
@@ -1278,14 +1738,14 @@ mod tests {
         );
         assert_eq!(layout.path_area.x, 108.0);
         assert_eq!(layout.path_area.width, 336.0);
-        assert_eq!(layout.list, Some(Rect::new(0.0, 45.0, 620.0, 319.0)));
+        assert_eq!(layout.list, Some(Rect::new(0.0, 45.0, 612.0, 319.0)));
         assert_eq!(layout.status, Rect::new(0.0, 364.0, 620.0, 26.0));
         let columns = layout.columns.unwrap();
-        assert_eq!(columns.modified_column.unwrap().width, 96.0);
-        assert_eq!(columns.size_column.unwrap().width, 72.0);
+        assert_eq!(columns.modified_column.unwrap().width, MODIFIED_COLUMN);
+        assert_eq!(columns.size_column.unwrap().width, SIZE_COLUMN);
         assert_eq!(
             row_rect(layout.list.unwrap(), 0, 0.0),
-            Rect::new(2.0, 77.0, 616.0, 32.0)
+            Rect::new(2.0, 75.0, 608.0, 46.0)
         );
         let hits = layout.hit_map(&window);
         assert!(hits.hit(point(20.0, 20.0)).is_some());
@@ -1307,7 +1767,7 @@ mod tests {
         assert!(r <= 10 && g <= 12 && b <= 17);
         let hairline = pixel(&image, 300, 44);
         assert!(hairline.3 > 128);
-        let selected = pixel(&image, 300, 77 + 34 + 16);
+        let selected = pixel(&image, 300, 75 + 46 + 20);
         assert_ne!(selected, pixel(&image, 300, 200));
         let status = pixel(&image, 12, 370);
         assert!(status.3 > 0);
@@ -1350,7 +1810,6 @@ mod tests {
 
     #[test]
     fn browser_preview_side_and_full_modes_change_layout() {
-        let window = sample_window(false, 620.0, 390.0);
         let mut options = sample_options();
         options.preview_settings = PreviewSettings {
             enabled: true,
@@ -1359,11 +1818,12 @@ mod tests {
         };
         let mut pane_window = BrowserWindow::new(3, "/tmp/demo", options);
         pane_window.items = sample_entries();
+        pane_window.preview_session = PreviewSession { enabled: true };
         pane_window.rerender();
         let layout = compute_layout(&pane_window);
-        assert_eq!(layout.preview.as_ref().unwrap().pane.width, 260.0);
-        assert_eq!(layout.list.unwrap().width, 620.0 - 260.0 - 1.0);
-        assert_eq!(layout.divider_x, Some(359.0));
+        assert_eq!(layout.preview.as_ref().unwrap().pane.width, 268.0);
+        assert_eq!(layout.list.unwrap().width, 342.0);
+        assert_eq!(layout.divider_x, Some(350.0));
         let pane_image = render_rgba(&pane_window, 1.0);
         assert_eq!((pane_image.0, pane_image.1), (620, 390));
 
@@ -1383,7 +1843,6 @@ mod tests {
         assert_eq!(full_layout.preview.as_ref().unwrap().pane, full_layout.body);
         let full_image = render_rgba(&full_window, 1.0);
         assert_eq!((full_image.0, full_image.1), (620, 390));
-        let _ = window.scroll.offset;
     }
 
     #[test]
