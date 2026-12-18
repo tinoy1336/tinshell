@@ -43,7 +43,7 @@ pub const GLYPH_FWD: &str = "\u{f0054}"; // md-arrow_right
 pub const GLYPH_RELOAD: &str = "\u{f0453}"; // md-reload
 pub const GLYPH_EYE: &str = "\u{f0208}"; // md-eye
 
-// `.card-primary` sets color #1a1a1a.
+// `.card-primary` sets colour #1a1a1a.
 const PRIMARY_ACTION_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 
 #[derive(Debug, Clone, PartialEq)]

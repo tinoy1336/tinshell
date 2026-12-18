@@ -312,7 +312,7 @@ impl SurfaceRouter {
         }
     }
 
-    /// Initialise the band from the row's displayed entries.
+    /// Initialize the band from the row's displayed entries.
     pub fn attach(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) {
         self.axes = CaptureAxes::from_geometry(row.geometry());
         self.now_ms = now_ms;
