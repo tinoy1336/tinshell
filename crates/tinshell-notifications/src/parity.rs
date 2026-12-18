@@ -41,6 +41,14 @@ pub enum NotificationScenario {
     CentreRowHover,
     CentreRowSelected,
     CentreScrolled,
+    PopupEntrance0,
+    PopupEntrance80,
+    PopupEntrance160,
+    PopupEntrance240,
+    NotificationPopupInF0,
+    NotificationPopupInF5,
+    NotificationPopupInF10,
+    NotificationPopupInF15,
 }
 
 impl NotificationScenario {
@@ -64,6 +72,14 @@ impl NotificationScenario {
             "notifications-centre-row-hover" => Some(Self::CentreRowHover),
             "notifications-centre-row-selected" => Some(Self::CentreRowSelected),
             "notifications-centre-scrolled" => Some(Self::CentreScrolled),
+            "notifications-popup-entrance-t0ms" => Some(Self::PopupEntrance0),
+            "notifications-popup-entrance-t80ms" => Some(Self::PopupEntrance80),
+            "notifications-popup-entrance-t160ms" => Some(Self::PopupEntrance160),
+            "notifications-popup-entrance-t240ms" => Some(Self::PopupEntrance240),
+            "notification-popup-in-f0-t0ms" => Some(Self::NotificationPopupInF0),
+            "notification-popup-in-f5-t80ms" => Some(Self::NotificationPopupInF5),
+            "notification-popup-in-f10-t160ms" => Some(Self::NotificationPopupInF10),
+            "notification-popup-in-f15-t240ms" => Some(Self::NotificationPopupInF15),
             _ => None,
         }
     }
@@ -88,6 +104,24 @@ impl NotificationScenario {
             Self::CentreRowHover => "notifications-centre-row-hover",
             Self::CentreRowSelected => "notifications-centre-row-selected",
             Self::CentreScrolled => "notifications-centre-scrolled",
+            Self::PopupEntrance0 => "notifications-popup-entrance-t0ms",
+            Self::PopupEntrance80 => "notifications-popup-entrance-t80ms",
+            Self::PopupEntrance160 => "notifications-popup-entrance-t160ms",
+            Self::PopupEntrance240 => "notifications-popup-entrance-t240ms",
+            Self::NotificationPopupInF0 => "notification-popup-in-f0-t0ms",
+            Self::NotificationPopupInF5 => "notification-popup-in-f5-t80ms",
+            Self::NotificationPopupInF10 => "notification-popup-in-f10-t160ms",
+            Self::NotificationPopupInF15 => "notification-popup-in-f15-t240ms",
+        }
+    }
+
+    fn entrance_phase_ms(self) -> Option<u32> {
+        match self {
+            Self::PopupEntrance0 | Self::NotificationPopupInF0 => Some(0),
+            Self::PopupEntrance80 | Self::NotificationPopupInF5 => Some(80),
+            Self::PopupEntrance160 | Self::NotificationPopupInF10 => Some(160),
+            Self::PopupEntrance240 | Self::NotificationPopupInF15 => Some(240),
+            _ => None,
         }
     }
 }
@@ -640,7 +674,15 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
         image: None,
     };
     match scenario {
-        NotificationScenario::PopupNormal => (
+        NotificationScenario::PopupNormal
+        | NotificationScenario::PopupEntrance0
+        | NotificationScenario::PopupEntrance80
+        | NotificationScenario::PopupEntrance160
+        | NotificationScenario::PopupEntrance240
+        | NotificationScenario::NotificationPopupInF0
+        | NotificationScenario::NotificationPopupInF5
+        | NotificationScenario::NotificationPopupInF10
+        | NotificationScenario::NotificationPopupInF15 => (
             360.0,
             155.0,
             vec![CardSpec {
@@ -1028,9 +1070,16 @@ pub fn render_scenario(
 ) -> Result<Vec<u8>, UiError> {
     let (width, height) = match scenario {
         NotificationScenario::PopupLow => (377.0, 87.0),
-        NotificationScenario::PopupNormal | NotificationScenario::PopupActionsHover => {
-            (360.0, 155.0)
-        }
+        NotificationScenario::PopupNormal
+        | NotificationScenario::PopupActionsHover
+        | NotificationScenario::PopupEntrance0
+        | NotificationScenario::PopupEntrance80
+        | NotificationScenario::PopupEntrance160
+        | NotificationScenario::PopupEntrance240
+        | NotificationScenario::NotificationPopupInF0
+        | NotificationScenario::NotificationPopupInF5
+        | NotificationScenario::NotificationPopupInF10
+        | NotificationScenario::NotificationPopupInF15 => (360.0, 155.0),
         NotificationScenario::PopupCritical => (360.0, 116.0),
         NotificationScenario::PopupImageNormal => (445.0, 155.0),
         NotificationScenario::PopupImageCritical => (420.0, 116.0),
@@ -1349,8 +1398,21 @@ pub fn render_scenario(
             }
             _ => {
                 let (_, _, cards) = popup_cards(scenario);
-                for card in &cards {
-                    draw_card_layer(canvas, style, card, image_path);
+                if let Some(phase_ms) = scenario.entrance_phase_ms() {
+                    let duration_ms = 200.0;
+                    let phase = (f64::from(phase_ms) / duration_ms).clamp(0.0, 1.0);
+                    let opacity = 1.0 - (1.0 - phase) * (1.0 - phase);
+                    if opacity > 0.0 {
+                        canvas.paint_group(opacity, |group| {
+                            for card in &cards {
+                                draw_card_layer(group, style, card, image_path);
+                            }
+                        });
+                    }
+                } else {
+                    for card in &cards {
+                        draw_card_layer(canvas, style, card, image_path);
+                    }
                 }
             }
         }
@@ -1432,6 +1494,14 @@ mod tests {
             "notifications-centre-row-hover",
             "notifications-centre-row-selected",
             "notifications-centre-scrolled",
+            "notifications-popup-entrance-t0ms",
+            "notifications-popup-entrance-t80ms",
+            "notifications-popup-entrance-t160ms",
+            "notifications-popup-entrance-t240ms",
+            "notification-popup-in-f0-t0ms",
+            "notification-popup-in-f5-t80ms",
+            "notification-popup-in-f10-t160ms",
+            "notification-popup-in-f15-t240ms",
         ] {
             let scenario = NotificationScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);

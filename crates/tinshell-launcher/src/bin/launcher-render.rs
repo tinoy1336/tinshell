@@ -32,6 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LauncherScenario::EmojiGrid,
         LauncherScenario::Calculator,
         LauncherScenario::EmojiRecents,
+        LauncherScenario::KeyboardNavigation,
+        LauncherScenario::ScrollResults,
+        LauncherScenario::RowHover,
     ];
     for scenario in scenarios {
         if let Some(ref filter) = only

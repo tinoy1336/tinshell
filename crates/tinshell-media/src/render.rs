@@ -258,16 +258,23 @@ pub fn compute_media_layout(canvas: &Canvas, input: &MediaRenderInput<'_>) -> Me
             }
         }
         MediaWindowMode::Transport => {
-            let line = measure_text(canvas, "Ag", &body).logical_height;
-            let row_h = line.max(16.0);
+            // GtkScale: 16px minimum content height inside 12px vertical
+            // padding, so the controls row is 40px tall.
+            let row_h = 40.0;
             let controls = Rect::new(0.0, input.height - row_h, input.width, row_h);
             layout.controls = Some(controls);
             let zoom_text = state.zoom_label();
-            let zoom_w = measure_text(canvas, &zoom_text, &body).logical_width + 12.0;
+            let zoom_w = logical_metrics(canvas, &zoom_text, &body)
+                .logical_width
+                .ceil()
+                + 12.0;
             let zoom_rect = Rect::new(input.width - 2.0 - zoom_w, controls.y, zoom_w, row_h);
             layout.zoom = Some(zoom_rect);
             let time_text = state.time_label();
-            let time_w = measure_text(canvas, &time_text, &body).logical_width + 2.0;
+            let time_w = logical_metrics(canvas, &time_text, &body)
+                .logical_width
+                .ceil()
+                + 2.0;
             let time_x = zoom_rect.x - 2.0 - time_w;
             let seek_w = (time_x - 2.0 - 2.0).max(0.0);
             layout.seek = Some(Rect::new(2.0, controls.y, seek_w, row_h));
@@ -411,10 +418,13 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
         let _ = canvas.context().restore();
     } else if state.placeholder_visible() {
         let placeholder = style_text(input.ui, 56.0, input.style.text, TextStyleWeight::Normal);
-        let metrics = measure_text(canvas, "▶", &placeholder);
-        let x = (surface_rect.width - metrics.logical_width) / 2.0;
-        let y = (surface_rect.height - metrics.logical_height) / 2.0;
-        canvas.draw_text(x, y, "▶", &placeholder);
+        let layout = canvas.pango_layout_logical("▶", &placeholder);
+        let metrics = canvas.layout_metrics(&layout);
+        let width = metrics.logical_width.ceil();
+        let height = metrics.logical_height.ceil();
+        let x = (surface_rect.width - width) / 2.0;
+        let y = (surface_rect.height - height) / 2.0;
+        canvas.draw_layout(x, y, &layout);
     }
 
     if !state.controls.visible || state.controls.opacity <= 0.0 {
@@ -424,18 +434,21 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
         return;
     };
     let opacity = state.controls.opacity.clamp(0.0, 1.0);
-    canvas.paint_group(opacity, |canvas| {
+    let draw_controls = |canvas: &Canvas| {
         canvas.fill_rect(controls, input.style.card);
         let muted = input.style.text.with_alpha(0.5);
         let emphasis = input.ui.ink_emphasis;
         let body = style_text(input.ui, input.ui.body_size, muted, TextStyleWeight::Normal);
         if let Some(seek_rect) = layout.seek {
-            let seek_w = seek_rect.width;
-            let centre_y = seek_rect.y + seek_rect.height / 2.0;
-            let trough = Rect::new(seek_rect.x, centre_y - 1.5, seek_w, 3.0);
+            // GtkScale content box sits inside 12px padding.
+            let left = seek_rect.x + 12.0;
+            let right = seek_rect.x + seek_rect.width - 12.0;
+            let seek_w = right - left;
+            let trough_y = seek_rect.y + 18.0;
+            let trough = Rect::new(left, trough_y, seek_w, 3.0);
             canvas.fill_rounded_rect(
                 trough,
-                CornerRadii::uniform(3.0),
+                CornerRadii::uniform(1.5),
                 Paint::new(0.0, 0.0, 0.0, 0.12),
             );
             let fraction = if state.scrubbing {
@@ -445,19 +458,35 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
             };
             let highlight_w = seek_w * fraction;
             if highlight_w > 0.0 {
-                let highlight = Rect::new(seek_rect.x, centre_y - 1.5, highlight_w, 3.0);
+                let highlight = Rect::new(left, trough_y, highlight_w, 3.0);
                 canvas.fill_rounded_rect(
                     highlight,
-                    CornerRadii::uniform(3.0),
+                    CornerRadii::uniform(1.5),
                     Paint::new(0.0, 0.0, 0.0, 0.25),
                 );
             }
-            let knob_x = seek_rect.x + seek_w * fraction;
-            canvas.fill_circle(knob_x, centre_y, 4.0, Paint::new(1.0, 1.0, 1.0, 1.0));
+            let knob_x = left + seek_w * fraction;
+            let knob_y = seek_rect.y + 19.0;
+            let knob_r = 8.0;
+            canvas.fill_gsk_outset_shadow(
+                Rect::new(knob_x - knob_r, knob_y - knob_r, knob_r * 2.0, knob_r * 2.0),
+                CornerRadii::uniform(knob_r),
+                &GskShadow {
+                    offset_x: 0.0,
+                    offset_y: 1.0,
+                    spread: 0.0,
+                    blur_radius: 3.0,
+                    colour: Paint::new(0.0, 0.0, 0.0, 0.4),
+                },
+            );
+            canvas.fill_circle(knob_x, knob_y, knob_r, Paint::new(1.0, 1.0, 1.0, 1.0));
         }
         if let Some(zoom_rect) = layout.zoom {
             let time_text = state.time_label();
-            let time_w = measure_text(canvas, &time_text, &body).logical_width + 2.0;
+            let time_w = logical_metrics(canvas, &time_text, &body)
+                .logical_width
+                .ceil()
+                + 2.0;
             let time_x = zoom_rect.x - 2.0 - time_w;
             let time_rect = Rect::new(time_x, controls.y, time_w, controls.height);
             let inner = Rect::new(
@@ -466,15 +495,10 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
                 (time_rect.width - 2.0).max(0.0),
                 time_rect.height,
             );
-            draw_text(canvas, inner, &time_text, &body, TextAlign::Left);
+            draw_logical_text(canvas, inner, &time_text, &body, TextAlign::Left);
 
             let colour = if input.hover.zoom { emphasis } else { muted };
-            let style = style_text(
-                input.ui,
-                input.ui.body_size,
-                colour,
-                TextStyleWeight::Normal,
-            );
+            let style = style_text(input.ui, input.ui.body_size, colour, TextStyleWeight::Bold);
             let inner = Rect::new(
                 zoom_rect.x + 6.0,
                 zoom_rect.y,
@@ -482,9 +506,14 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
                 zoom_rect.height,
             );
             let label = state.zoom_label();
-            draw_text(canvas, inner, &label, &style, TextAlign::Center);
+            draw_logical_text(canvas, inner, &label, &style, TextAlign::Center);
         }
-    });
+    };
+    if opacity >= 1.0 {
+        draw_controls(canvas);
+    } else {
+        canvas.paint_group(opacity, draw_controls);
+    }
 }
 
 fn picture_dest(source_w: f64, source_h: f64, state: &MediaWindowState, viewport: Rect) -> Rect {
@@ -689,10 +718,12 @@ mod tests {
         state.tick_controls(150.0);
         assert_eq!(state.controls.opacity, 1.0);
         let (layout, surface) = render(&state, MediaHover::default());
+        let controls = layout.controls.unwrap();
+        assert_eq!(controls.height, 40.0);
         let seek = layout.seek.unwrap();
         let zoom = layout.zoom.unwrap();
         assert!(seek.x < zoom.x);
-        assert_eq!(seek.height, layout.controls.unwrap().height);
+        assert_eq!(seek.height, controls.height);
         let centre_y = (seek.y + seek.height / 2.0) as i32;
         let knob_x = (seek.x + seek.width * 0.5).round() as i32;
         let knob = pixel(&surface, knob_x, centre_y);

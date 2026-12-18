@@ -47,6 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         NotificationScenario::CentreRowHover,
         NotificationScenario::CentreRowSelected,
         NotificationScenario::CentreScrolled,
+        NotificationScenario::PopupEntrance0,
+        NotificationScenario::PopupEntrance80,
+        NotificationScenario::PopupEntrance160,
+        NotificationScenario::PopupEntrance240,
+        NotificationScenario::NotificationPopupInF0,
+        NotificationScenario::NotificationPopupInF5,
+        NotificationScenario::NotificationPopupInF10,
+        NotificationScenario::NotificationPopupInF15,
     ];
     for scenario in scenarios {
         if let Some(ref filter) = only

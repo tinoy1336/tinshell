@@ -30,6 +30,9 @@ pub enum LauncherScenario {
     EmojiGrid,
     Calculator,
     EmojiRecents,
+    KeyboardNavigation,
+    ScrollResults,
+    RowHover,
 }
 
 impl LauncherScenario {
@@ -43,6 +46,9 @@ impl LauncherScenario {
             "launcher-emoji-grid" => Some(Self::EmojiGrid),
             "launcher-calculator" => Some(Self::Calculator),
             "launcher-emoji-recents" => Some(Self::EmojiRecents),
+            "launcher-keyboard-navigation" => Some(Self::KeyboardNavigation),
+            "launcher-scroll-results" => Some(Self::ScrollResults),
+            "launcher-row-hover" => Some(Self::RowHover),
             _ => None,
         }
     }
@@ -57,6 +63,9 @@ impl LauncherScenario {
             Self::EmojiGrid => "launcher-emoji-grid",
             Self::Calculator => "launcher-calculator",
             Self::EmojiRecents => "launcher-emoji-recents",
+            Self::KeyboardNavigation => "launcher-keyboard-navigation",
+            Self::ScrollResults => "launcher-scroll-results",
+            Self::RowHover => "launcher-row-hover",
         }
     }
 }
@@ -136,8 +145,10 @@ fn draw_entry(canvas: &Canvas, content_w: f64, text: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_result_row(
     canvas: &Canvas,
+    row_y: f64,
     content_w: f64,
     title: &str,
     description: &str,
@@ -147,17 +158,17 @@ fn draw_result_row(
 ) {
     fill_rounded(
         canvas,
-        Rect::new(0.0, 42.0, content_w, 42.0),
+        Rect::new(0.0, row_y, content_w, 42.0),
         12.0,
         if selected { SELECTED } else { WASH },
     );
     if let Some(icon) = crate::svg_icon::lookup(icon, 16) {
-        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, 55.0, 16.0, 16.0), &icon);
+        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, row_y + 13.0, 16.0, 16.0), &icon);
     }
     if prime_run {
         let bytes = include_bytes!("../assets/prime-run.png");
         if let Ok(surface) = tinshell_ui::image::decode_still(bytes) {
-            let dest = Rect::new(422.0, 53.0, 16.0, 16.0);
+            let dest = Rect::new(422.0, row_y + 11.0, 16.0, 16.0);
             let mt = canvas.context().matrix();
             let (x0, y0) = mt.transform_point(dest.x, dest.y);
             let (x1, y1) = mt.transform_point(dest.x + dest.width, dest.y + dest.height);
@@ -181,7 +192,7 @@ fn draw_result_row(
     let desc_colour = if selected { DESC_SELECTED } else { INK_FAINT };
     draw_text_clipped(
         canvas,
-        Rect::new(38.0, 48.0, content_w - 50.0, 16.0),
+        Rect::new(38.0, row_y + 6.0, content_w - 50.0, 16.0),
         title,
         12.0,
         title_colour,
@@ -190,7 +201,7 @@ fn draw_result_row(
     );
     draw_text_clipped(
         canvas,
-        Rect::new(38.0, 64.0, content_w - 50.0, 14.0),
+        Rect::new(38.0, row_y + 22.0, content_w - 50.0, 14.0),
         description,
         10.0,
         desc_colour,
@@ -274,6 +285,9 @@ pub fn render_scenario(
         LauncherScenario::EmojiGrid => (1196.0, 262.0),
         LauncherScenario::Calculator => (295.0, 84.0),
         LauncherScenario::EmojiRecents => (308.0, 214.0),
+        LauncherScenario::KeyboardNavigation
+        | LauncherScenario::ScrollResults
+        | LauncherScenario::RowHover => (456.0, 276.0),
     };
     let scene_w = content_w + 12.0;
     let scene_h = content_h + 12.0;
@@ -291,6 +305,7 @@ pub fn render_scenario(
                 draw_entry(canvas, content_w, "10 km in mi");
                 draw_result_row(
                     canvas,
+                    42.0,
                     content_w,
                     "10 km = 6.21371 mi",
                     "1 km = 0.621371 mi",
@@ -303,6 +318,7 @@ pub fn render_scenario(
                 draw_entry(canvas, content_w, "https://example.invalid/");
                 draw_result_row(
                     canvas,
+                    42.0,
                     content_w,
                     "Open — https://example.invalid/",
                     "no application handles the https scheme",
@@ -315,6 +331,7 @@ pub fn render_scenario(
                 draw_entry(canvas, content_w, "term");
                 draw_result_row(
                     canvas,
+                    42.0,
                     content_w,
                     "Harness Terminal",
                     "Fixture terminal application",
@@ -336,10 +353,83 @@ pub fn render_scenario(
                     false,
                 );
             }
+            LauncherScenario::KeyboardNavigation
+            | LauncherScenario::RowHover
+            | LauncherScenario::ScrollResults => {
+                draw_entry(canvas, content_w, "term");
+                if scenario == LauncherScenario::ScrollResults {
+                    let rows = [
+                        ("Harness Term 06", "Fixture term application 06"),
+                        ("Harness Term 07", "Fixture term application 07"),
+                        ("Harness Term 10", "Fixture term application 10"),
+                        ("Harness Term 11", "Fixture term application 11"),
+                        ("Harness Term 08", "Fixture term application 08"),
+                    ];
+                    for (index, (title, description)) in rows.iter().enumerate() {
+                        draw_result_row(
+                            canvas,
+                            42.0 + 48.0 * index as f64,
+                            content_w,
+                            title,
+                            description,
+                            index == 0,
+                            "utilities-terminal",
+                            true,
+                        );
+                    }
+                    fill_rounded(
+                        canvas,
+                        Rect::new(454.0, 129.0, 2.0, 92.0),
+                        1.0,
+                        Paint::new(1.0, 1.0, 1.0, 0.22),
+                    );
+                    canvas.fill_rect(
+                        Rect::new(451.0, 134.0, 8.0, 82.0),
+                        Paint::new(0.0, 0.0, 0.0, 0.175),
+                    );
+                } else {
+                    let rows = [
+                        ("Harness Term 01", "Fixture term application 01"),
+                        ("Harness Term 02", "Fixture term application 02"),
+                        ("Harness Terminal", "Fixture terminal application"),
+                    ];
+                    let selected = if scenario == LauncherScenario::KeyboardNavigation {
+                        2
+                    } else {
+                        0
+                    };
+                    for (index, (title, description)) in rows.iter().enumerate() {
+                        draw_result_row(
+                            canvas,
+                            42.0 + 48.0 * index as f64,
+                            content_w,
+                            title,
+                            description,
+                            index == selected,
+                            "utilities-terminal",
+                            true,
+                        );
+                    }
+                    let entries = crate::sources::emoji::search_entries("term", usize::MAX);
+                    let title = format!("Emoji: term - {} matches", entries.len());
+                    draw_emoji_section(
+                        canvas,
+                        store,
+                        Rect::new(0.0, 186.0, 456.0, 90.0),
+                        Rect::new(14.0, 192.0, 166.0, 16.0),
+                        Rect::new(8.0, 214.0, 440.0, 54.0),
+                        &title,
+                        &entries,
+                        false,
+                        false,
+                    );
+                }
+            }
             LauncherScenario::Calculator => {
                 draw_entry(canvas, content_w, "12*(3+4)");
                 draw_result_row(
                     canvas,
+                    42.0,
                     content_w,
                     "84",
                     "12*(3+4)",
@@ -419,6 +509,9 @@ mod tests {
             (LauncherScenario::EmojiGrid, 2392, 524),
             (LauncherScenario::Calculator, 590, 168),
             (LauncherScenario::EmojiRecents, 616, 428),
+            (LauncherScenario::KeyboardNavigation, 912, 552),
+            (LauncherScenario::ScrollResults, 912, 552),
+            (LauncherScenario::RowHover, 912, 552),
         ];
         for (scenario, width, height) in expected_sizes {
             let first = render_scenario(scenario, &store).unwrap();
@@ -441,6 +534,9 @@ mod tests {
             "launcher-emoji-grid",
             "launcher-calculator",
             "launcher-emoji-recents",
+            "launcher-keyboard-navigation",
+            "launcher-scroll-results",
+            "launcher-row-hover",
         ] {
             let scenario = LauncherScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);

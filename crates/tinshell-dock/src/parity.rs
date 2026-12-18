@@ -30,7 +30,7 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 174] = [
+pub const SCENARIOS: [&str; 179] = [
     "applet-battery-hover",
     "applet-battery-panel-open",
     "applet-battery-pressed",
@@ -42,6 +42,7 @@ pub const SCENARIOS: [&str; 174] = [
     "applet-battery-variant-4",
     "applet-battery-variant-5",
     "applet-battery-variant-7",
+    "applet-battery-variant-8",
     "applet-bluetooth-bluetoothConnected-2",
     "applet-bluetooth-bluetoothDisabled-0",
     "applet-bluetooth-bluetoothIdle-1",
@@ -57,6 +58,8 @@ pub const SCENARIOS: [&str; 174] = [
     "applet-brightness-variant-1",
     "applet-brightness-variant-2",
     "applet-brightness-variant-3",
+    "applet-brightness-variant-4",
+    "applet-brightness-variant-5",
     "applet-keyboard-hover",
     "applet-keyboard-hover-4",
     "applet-keyboard-off-0",
@@ -123,6 +126,8 @@ pub const SCENARIOS: [&str; 174] = [
     "applet-volume-variant-4",
     "applet-volume-variant-5",
     "applet-volume-variant-6",
+    "applet-volume-variant-7",
+    "applet-volume-variant-8",
     "applet-volume-variant-9",
     "applet-wifi-hover",
     "applet-wifi-panel-open",
@@ -397,6 +402,7 @@ struct AppletState {
     bluetooth_icon: String,
     recording: bool,
     blink: f64,
+    ring_fill: f64,
 }
 
 impl AppletState {
@@ -427,6 +433,7 @@ impl AppletState {
             bluetooth_icon: String::new(),
             recording: false,
             blink: 0.0,
+            ring_fill: 1.0,
         }
     }
 }
@@ -1844,7 +1851,16 @@ fn render_frame(
                     "workspaces" => (entry.state.workspace as f64 - 1.0) * 10.0,
                     _ => 0.0,
                 };
-                draw_applet(local, config, &entry.state, cx, cy, 1.0, false, Some(value));
+                draw_applet(
+                    local,
+                    config,
+                    &entry.state,
+                    cx,
+                    cy,
+                    entry.state.ring_fill,
+                    false,
+                    Some(value),
+                );
             });
         }
     })
@@ -2445,6 +2461,12 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                         state.percentage = 50.0;
                         state.wattage = None;
                     }
+                    "8" => {
+                        state.percentage = 50.0;
+                        state.status = "Discharging".to_string();
+                        state.wattage = Some(9.0);
+                        state.ring_fill = 0.0;
+                    }
                     _ => return (name.to_string(), false, AppletState::new(name)),
                 }
                 return (name.to_string(), false, state);
@@ -2584,6 +2606,14 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                         state.volume = 55.0;
                         state.kind = "usb".to_string();
                     }
+                    "7" => {
+                        state.volume = 50.0;
+                        state.ring_fill = 0.0;
+                    }
+                    "8" => {
+                        state.volume = 64.0;
+                        state.ring_fill = 0.0;
+                    }
                     _ => {}
                 }
                 return (name.to_string(), false, state);
@@ -2597,6 +2627,14 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                     "1" => 25.0,
                     "2" => 60.0,
                     "3" => 100.0,
+                    "4" => {
+                        state.ring_fill = 0.0;
+                        50.0
+                    }
+                    "5" => {
+                        state.ring_fill = 0.0;
+                        80.0
+                    }
                     _ => 60.0,
                 };
                 return (name.to_string(), false, state);
