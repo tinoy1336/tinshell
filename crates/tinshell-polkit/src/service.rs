@@ -1066,18 +1066,20 @@ mod tests {
         child: std::process::Child,
         dir: PathBuf,
         address: String,
-        _keep_open: mpsc::Sender<()>,
     }
 
     impl PrivateBus {
         fn start(name: &str) -> Self {
-            let base = std::env::temp_dir().join("willc-scratch");
-            let _ = std::fs::create_dir_all(&base);
-            let dir = base.join(format!("polkit-bus-{}-{name}", std::process::id()));
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static COUNTER: AtomicU32 = AtomicU32::new(1);
+            let base = std::env::temp_dir().join(format!("tinshell-polkit-{}", std::process::id()));
+            let dir = base.join(format!("{}-{name}", COUNTER.fetch_add(1, Ordering::SeqCst)));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let sock = dir.join("bus.sock");
             let address = format!("unix:path={}", sock.display());
+            let stderr_path = dir.join("dbus.stderr");
+            let stderr = std::fs::File::create(&stderr_path).unwrap();
             let mut child = std::process::Command::new("dbus-daemon")
                 .args([
                     "--session",
@@ -1086,29 +1088,36 @@ mod tests {
                     "--nopidfile",
                     &format!("--address={address}"),
                 ])
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(stderr))
                 .spawn()
                 .expect("private dbus-daemon starts");
             let stdout = child.stdout.take().unwrap();
             let (sender, receiver) = mpsc::channel();
-            let (keep_open, keep_rx) = mpsc::channel::<()>();
             thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 let mut line = String::new();
                 let _ = BufReader::new(stdout).read_line(&mut line);
                 let _ = sender.send(line.trim().to_string());
-                let _ = keep_rx.recv();
             });
             let printed = receiver
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(15))
                 .unwrap_or_default();
-            assert!(printed.starts_with("unix:path="), "no private bus address");
+            if !printed.starts_with("unix:path=") {
+                let _ = child.kill();
+                let _ = child.wait();
+                let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!(
+                    "private dbus-daemon did not report an address (stderr: {})",
+                    detail.trim()
+                );
+            }
             Self {
                 child,
                 dir,
                 address: printed,
-                _keep_open: keep_open,
             }
         }
     }
