@@ -46,14 +46,18 @@ All replacements above are present in the workspace: the Rust CLI binaries
 under `crates/tinshell-cli/src/bin/`, the launcher scripts under `scripts/`,
 the install and switchover scripts, the C boot splash sources under
 `scripts/boot-splash/`, and the deterministic pixel harness under `harness/`.
-The 366 captured harness scenarios pass zero-diff pixel comparison; the other
-159 manifest rows remain scaffold. The generator scripts and the Rust
+The 369 captured harness scenarios pass zero-diff pixel comparison; the other
+156 manifest rows remain scaffold and are classified by their reference or
+capture limit in `harness/README.md`. The generator scripts and the Rust
 `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
-Palette carriers are current and `scripts/check-palette.sh` passes while a
-`tinshell-palette` binary exists. Release binaries are built but their source
-stamp is stale, so `scripts/check-builds.sh` without `--dry-run` exits 1 until
-`scripts/build-all.sh` runs. Every app, including portal, uses the shared media
-preview store and attaches through `WindowApplication`.
+Palette carriers are current and `scripts/check-palette.sh` exits 0. Release
+binaries and their source stamp are current, so `scripts/check-builds.sh`
+exits 0 after `scripts/build-all.sh`, which must rerun after any crate source
+change. `scripts/check-emoji.sh` needs an external Unicode emoji source and
+`scripts/check-boot-splash.sh` needs external boot assets or a prepared
+staging sysroot. Every app, including portal, uses the shared media preview
+store, attaches through `WindowApplication` and routes pointer and touch input
+through the bridge.
 
 ## Not replaced
 

@@ -32,28 +32,30 @@ differing pixels and no tolerances.
 
 ## Milestone 5 audit evidence
 
-The manifest has 525 scenarios: 366 have committed reference captures and 159
-remain `scaffold`. All 366 captured scenarios were re-rendered from the
-current workspace binaries with `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf`
-and an isolated `XDG_CACHE_HOME`, then compared with
-`harness/target/debug/pixdiff` against `harness/expected/v1/`. The run reported
-366 PASS, zero differing pixels and exact manifest dimensions. The 159 scaffold
-rows have no reference image, so no pixel comparison exists for them. No row
-in this checklist is marked `done`: the full 525-scenario matrix is not
-captured, and live Wayland, compositor and install rehearsals have not run.
-`in-progress` means code and crate tests exist and, where rendered, the
-captured scenarios in that area pass; row-specific proof is not recorded for
-every item.
+The manifest has 525 scenarios: 369 have committed reference captures and 156
+remain `scaffold`. All 369 captured scenarios were rendered from the current
+workspace binaries with `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf` and
+an isolated `XDG_CACHE_HOME`, then compared with `harness/target/debug/pixdiff`
+against `harness/expected/v1/`. The run reported 369 PASS, zero differing
+pixels and exact manifest dimensions. The three milestone 5 captures are
+`applet-screengrab-hover-1`, `launcher-bang-search` and
+`launcher-bang-preview`. The 156 scaffold rows have no reference image and each
+row is classified by its reference-behaviour or capture-limit reason in
+`harness/README.md`. No row in this checklist is marked `done`: the full
+525-scenario matrix is not captured, real compositor validation has not run,
+and host installation and switchover have not run. `in-progress` means code and
+crate tests exist and, where rendered, the captured scenarios in that area
+pass; row-specific proof is not recorded for every item.
 
 | Family | Captured rows | Total rows | Render entry | Pixel result |
 | --- | --- | --- | --- | --- |
-| dock, applets and slice clocks | 238 | 304 | `dock-render`, `tinshell-slice render` | 238/238 zero diff |
+| dock, applets and slice clocks | 239 | 304 | `dock-render`, `tinshell-slice render` | 239/239 zero diff |
 | annotate | 11 | 14 | `annotate-render` | 11/11 zero diff |
 | clipboard | 9 | 17 | `clipboard-render` | 9/9 zero diff |
 | files | 11 | 12 | `files-render`, `tinshell-slice render` for `files-card-default` | 11/11 zero diff |
 | greeter | 6 | 14 | `greeter-render` | 6/6 zero diff; strip unit test passes |
 | keyboard | 7 | 24 | `keyboard-render` | 7/7 zero diff |
-| launcher | 11 | 30 | `launcher-render` | 11/11 zero diff |
+| launcher | 13 | 30 | `launcher-render` | 13/13 zero diff |
 | media | 4 | 11 | `media-render` | 4/4 zero diff |
 | notes | 5 | 9 | `notes-render` | 5/5 zero diff |
 | notifications | 26 | 37 | `notifications-render` | 26/26 zero diff |
@@ -64,20 +66,25 @@ every item.
 Verification run results: `cargo fmt --all -- --check` exit 0;
 `cargo clippy --offline --all-targets -- -D warnings` exit 0;
 `cargo check --offline --workspace --all-targets` exit 0;
-`cargo test --offline --workspace --no-fail-fast` exit 0 with 1420 tests
-passed; `cargo test --offline --manifest-path harness/Cargo.toml` exit 0 with 3
-tests passed; `harness/tests/smoke.sh --v1-root <old tree>` passed on the
-first run; `scripts/check-scripts.sh` exit 0 with 59 scripts;
-`scripts/tests/run.sh` exit 0 with all shell checks and 16 Python tests
-passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 605 tracked
-text files; `scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`
-exit 0 with 14 fragments; `scripts/check-builds.sh --dry-run` and
-`scripts/build-all.sh --dry-run` exit 0; `scripts/check-palette.sh` exit 0 with
-carriers current at revision 2575377; `scripts/check-emoji.sh` exits 2 without
-`--source`; `scripts/check-boot-splash.sh` exits 1 because `/efi/grub/bgrt-splash.bmp`
-is missing on this host. `scripts/check-builds.sh` without dry-run exits 1
-because the release artifacts and their stamp are stale relative to current
-sources; the install and switchover rehearsals remain open.
+`cargo test --offline --workspace --no-fail-fast` exit 0 with 1423 tests
+passed across 81 suites; `cargo test --offline --manifest-path harness/Cargo.toml`
+exit 0 with 3 tests passed; `harness/tests/smoke.sh --v1-root <old tree>`
+passed with 23 zero-diff family captures and both failure-path checks;
+`scripts/check-scripts.sh` exit 0 with 59 scripts; `scripts/tests/run.sh` exit 0
+with all shell checks and 16 Python tests passed; `python3 scripts/check-paths.py`
+exit 0 with 0 hits in 605 tracked text files;
+`scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check` exit 0 with 14
+fragments; `scripts/build-all.sh` exit 0 and `scripts/check-builds.sh` exit 0
+with current release binaries and source stamp over 415 source files;
+`scripts/build-all.sh --dry-run` and `scripts/check-builds.sh --dry-run` exit 0;
+`scripts/check-palette.sh` exit 0 with carriers current at revision 2575377;
+`scripts/check-emoji.sh` exits 2 without `--source`;
+`scripts/check-boot-splash.sh` exits 1 because `/efi/grub/bgrt-splash.bmp` is
+missing on this host and exits 0 with a prepared `TINSHELL_SYSROOT`. Isolated
+staging rehearsal passed `install-user.sh --skip-xdg`, `install-root.sh
+--no-boot`, `switchover.sh apply --user-only` and `switchover.sh rollback`
+with scratch HOME, sysroot and fake tool wrappers; no host unit, package,
+compositor or installed config path was touched.
 
 Live host validation ran in an isolated environment: private fake Wayland
 compositor socket `v2-probe`, private `dbus-daemon`, private `HOME`,
@@ -99,19 +106,26 @@ chooser pointer input now routes through `WindowApplication`: hit testing for
 header buttons, breadcrumbs, places, rows, preview divider, action buttons and
 modal buttons, hover rendering, row selection and double-click accept, scroll
 and divider drag. Integration tests: `portal_window_routes_pointer_hover_selection_and_accept`
-and `portal_pointer_clicks_header_toggle_and_cancel_button`.
+and `portal_pointer_clicks_header_toggle_and_cancel_button`. Portal touch
+events route through the same bridge: touch down hit-tests and presses, touch
+motion drags only an active preview divider, touch up ends a drag and cancel
+resets hover and drag state; tests
+`touch_tap_selects_and_double_tap_accepts_file_through_bridge` and
+`touch_drags_preview_divider_and_cancel_ends_drag_through_bridge` pass.
 
-Known gaps: the 159 uncaptured scenarios cover dock hover, press and move
-states, additional dock menu states, launcher and notification extras, promptd
-variants, keyboard layouts, portal loading, media transport states, greeter
-preview and strip, and lazy app edge states. Live validation used a fake Wayland
-compositor, so real compositor configure, layer-shell keyboard interactivity,
-XDG popup/parent behaviour and libinput/tablet/touch delivery remain unverified.
-The host marks every bridged window dirty each loop and the fake compositor
-recorded dock redraws at loop cadence. No real-compositor rules reload, service
-installation or switchover rehearsal has run. Release artifacts are stale
-until `scripts/build-all.sh` runs; no tracked build artifacts or scratch files
-remain in the tree.
+Known gaps: the 156 uncaptured scenarios cover dock hover, press and move
+states, additional dock menu and applet variants, launcher and notification
+extras, promptd variants, keyboard layouts, portal loading, media video states,
+greeter preview and strip, and lazy app edge states; each row carries its
+reason in `harness/README.md`. Live validation used a fake Wayland compositor,
+so real compositor configure, layer-shell keyboard interactivity, XDG
+popup/parent behaviour and libinput/tablet/touch delivery remain unverified. The
+host marks every bridged window dirty each loop and the fake compositor recorded
+dock redraws at loop cadence. Host installation, compositor reload and host
+switchover have not run; the isolated staging rehearsal passed. External host
+inputs remain absent: the Unicode emoji-test source and CLDR annotations,
+`/efi/grub/bgrt-splash.bmp` and `/etc/pam.d/astal-auth`. No tracked build
+artifacts or scratch files remain in the tree.
 
 ## Surfaces, apps and modes
 
@@ -1281,8 +1295,7 @@ output, a zero-diff pixel result.
 - `tinshell_media::classify` owns the extension predicate. Annotate, files and
   portal import it instead of defining another table.
 - The shared preview preference lives in `tinshell_services::media_preview`.
-  Files and media read it from that store. Portal still carries its own copy
-  and is due to adopt the shared store.
+  Files, media and portal read it from that store.
 - Greeter dock config resolution prefers the live dock config once that file is
   readable and otherwise uses the deployed dock directory under
   `paths.greeter_dir`; neither present omits the strip.
@@ -1292,9 +1305,10 @@ output, a zero-diff pixel result.
 These rows track the machine integration work. Script, unit and generator
 tests run in isolated temporary directories and dry-run mode. The workspace
 binaries for the CLI launchers, boot orchestrator, greeter, rules, palette and
-emoji commands exist and their unit and CLI integration tests pass. No live
-install, unit start, compositor reload or switchover rehearsal has run, and the
-release build stamp is not generated.
+emoji commands exist and their unit and CLI integration tests pass. Release
+binaries and the source stamp are current. No host install, unit start,
+compositor reload or host switchover has run; user install, root install and
+switchover apply and rollback passed in an isolated staging rehearsal.
 
 | Work package | Owned paths | Contract and tests | Status |
 | --- | --- | --- | --- |
@@ -1303,9 +1317,9 @@ release build stamp is not generated.
 | Systemd, tmpfiles and pacman files | `systemd/**` | Shell, warm, fallback fleet, dev promptd, portal, polkit and amdgpu units; applets tmpfiles; session-log hook. Tests: rendered into an isolated HOME by `scripts/install-user.sh` in `test_scripts.sh`; shellcheck and `bash -n` through `scripts/check-scripts.sh`. | in-progress |
 | Desktop entries and portal files | `desktop/**` | Four templates with tree and home tokens, mime types unchanged, portal file installed and `portals.conf` merged idempotently. Tests: `test_scripts.sh` user install checks. | in-progress |
 | Hyprland rules and binds | `scripts/hypr-rules.json`, `scripts/gen-hypr-rules.py`, `scripts/gen-hypr-rules.sh`, `scripts/check-hypr-rules.sh` | Fixed three-digit fragment names, duplicate normalized key rejection, placeholder, local config size reader with defaults fallback, atomic writes and stale check. Tests: `scripts/tests/test_rules.py`. | in-progress |
-| Palette and emoji gates | `scripts/palette/**`, `scripts/check-palette.sh`, `scripts/check-emoji.sh`, `scripts/lib/palette_pin_check.py` | Pin validation, exit codes 0, 1 and 2, input checks, wrapper argument forwarding. Tests: `test_scripts.sh` gate checks and `test_tools.py` pin checks. Rust generators and pinned inputs are pending. | in-progress |
+| Palette and emoji gates | `scripts/palette/**`, `scripts/check-palette.sh`, `scripts/check-emoji.sh`, `scripts/lib/palette_pin_check.py` | Pin validation, exit codes 0, 1 and 2, input checks, wrapper argument forwarding. Rust `tinshell-palette` and `tinshell-emoji` generators and committed carriers exist; palette is current at revision 2575377. Emoji source data is external and absent on this host, so `check-emoji.sh` exits 2 without `--source`. Tests: `test_scripts.sh` gate checks and `test_tools.py` pin checks. | in-progress |
 | Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 575 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; the release stamp check is open until `scripts/build-all.sh` runs. | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 605 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp. | in-progress |
 | Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; portal crate tests `app::tests::pointer_filter_dropdown_opens_and_selects_option_through_bridge` and `app::tests::pointer_preview_open_button_accepts_selected_file_through_bridge`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland live validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Gaps: real compositor configure path and popup/parent behaviour unverified; host redraws all bridged windows each loop. | in-progress |

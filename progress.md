@@ -133,10 +133,10 @@
 - Nothing. Milestone 1 foundations, the deterministic pixel comparison harness
   and the vertical slice are complete.
 
-Remaining milestone 1 follow-ups listed in `harness/README.md`: only the dock
-pill and files card header have captured reference images, the other 514
-manifest entries are scaffold entries, and compositor blur and wallpaper
-scenarios are not captured yet.
+At milestone 1 only the dock pill and files card header had captured reference
+images, and the other 514 manifest entries were scaffold entries. The final
+manifest has 369 captured scenarios and 156 scaffold entries, recorded under
+Milestone 5 below; compositor blur and wallpaper scenarios are not captured.
 
 ### Blocked
 
@@ -328,50 +328,59 @@ test suite.
 
 - Closed in milestone 5: every app attaches through a `WindowApplication`
   implementation and portal uses the shared media-preview store.
-- Live Wayland, compositor and install switchover verification stays deferred
-  while the installed production shell must not be touched.
-- Release binaries exist but their source stamp is stale, so
-  `scripts/check-builds.sh` without `--dry-run` exits 1 until
-  `scripts/build-all.sh` runs.
+- Host service installation, compositor reload and host switchover stay
+  deferred while the installed production shell must not be touched. Staging
+  rehearsal of user install, root install and switchover apply and rollback
+  passed in isolated scratch HOME and sysroot with fake tool wrappers.
+- Release binaries and the source stamp are current after `scripts/build-all.sh`.
 
 ### Blocked
 
 - No user blockers.
-- No technical blockers. Live machine rehearsal needs an approved window that
-  leaves the installed production shell untouched.
+- No technical blockers. Live host machine rehearsal needs an approved window
+  that leaves the installed production shell untouched; the staging run
+  reported `/etc/pam.d/astal-auth` missing as a host PAM prerequisite.
 
 ## Milestone 5: parity audit
 
 ### Done
 
-- Manifest: 525 scenarios. 366 are captured under `harness/expected/v1/` and
-  159 remain `scaffold` with no reference image.
-- Re-rendered all 366 captured scenarios from current workspace binaries with
+- Manifest: 525 scenarios. 369 are captured under `harness/expected/v1/` and
+  156 remain `scaffold` with no reference image. The 156 rows are classified
+  by their reference-behaviour reason in `harness/README.md`.
+- Re-rendered all 369 captured scenarios from current workspace binaries with
   `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf` and an isolated
   `XDG_CACHE_HOME`, then compared each with `harness/target/debug/pixdiff`
-  against the committed reference: 366 PASS, zero differing pixels, exact
-  manifest dimensions. Families: dock, applets and clock 238; annotate 11;
-  clipboard 9; files 11; greeter 6; keyboard 7; launcher 11; media 4; notes 5;
-  notifications 26; polkit 3; portal 11; promptd 24.
+  against the committed reference: 369 PASS, zero differing pixels, exact
+  manifest dimensions. Families: dock, applets and clock 239; annotate 11;
+  clipboard 9; files 11; greeter 6; keyboard 7; launcher 13; media 4; notes 5;
+  notifications 26; polkit 3; portal 11; promptd 24. New captures in milestone
+  5: `applet-screengrab-hover-1`, `launcher-bang-search` and
+  `launcher-bang-preview`.
 - `cargo fmt --all -- --check`, `cargo clippy --offline --all-targets -- -D
   warnings`, `cargo check --offline --workspace --all-targets` and
-  `cargo test --offline --workspace --no-fail-fast` pass; 1420 workspace tests
-  pass. Harness crate tests pass (3 tests).
-- `harness/tests/smoke.sh --v1-root <old-tree>` passed on the first run. It covers manifest verification, reference capture, zero-diff
-  comparisons for every capture family, synthetic differing-pixel failure and
-  dimension mismatch failure.
+  `cargo test --offline --workspace --no-fail-fast` pass; 1423 workspace tests
+  pass across 81 suites. Harness crate tests pass (3 tests).
+- `harness/tests/smoke.sh --v1-root <old-tree>` passed. It covers manifest
+  verification, reference capture, zero-diff comparisons for every capture
+  family, synthetic differing-pixel failure and dimension mismatch failure.
 - `scripts/check-scripts.sh` passes with 59 scripts; `scripts/tests/run.sh`
   passes all shell checks and 16 Python tests; `python3 scripts/check-paths.py`
   reports 0 hits in 605 tracked text files; `scripts/check-hypr-rules.sh`
-  renders 14 fragments; `scripts/check-builds.sh --dry-run` and
-  `scripts/build-all.sh --dry-run` pass; `scripts/check-palette.sh` passes with
-  carriers current at revision 2575377; `scripts/check-emoji.sh` exits 2
-  without `--source`; `scripts/check-boot-splash.sh` exits 1 because the host
-  lacks `/efi/grub/bgrt-splash.bmp`; `scripts/check-builds.sh` without dry-run
-  exits 1 because the release artifacts are stale against current sources.
+  renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh`
+  pass with current release binaries and source stamp; `scripts/check-palette.sh`
+  passes with carriers current at revision 2575377; `scripts/check-emoji.sh`
+  exits 2 without `--source`; `scripts/check-boot-splash.sh` exits 1 because
+  the host lacks `/efi/grub/bgrt-splash.bmp` and exits 0 with a prepared
+  staging sysroot.
+- Isolated staging rehearsal passed for `install-user.sh --skip-xdg`,
+  `install-root.sh --no-boot`, `switchover.sh apply --user-only` and
+  `switchover.sh rollback` with scratch HOME, sysroot and fake `systemctl`,
+  `loginctl`, `xdg-mime` and `update-desktop-database` wrappers. No host unit,
+  package, compositor or installed config path was touched.
 - Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
   `parity-open-questions.md`, `harness/README.md` and this file with the
-  verified evidence, exact zero-diff coverage, remaining scaffold rows and open
+  verified evidence, zero-diff coverage, remaining scaffold rows and open
   gaps.
 - Portal chooser pointer input routes through `WindowApplication` and the
   host bridge: hover, row selection, double-click accept, places, breadcrumbs,
@@ -407,24 +416,26 @@ test suite.
 
 ### In flight
 
-- Capture and compare the 159 scaffold scenarios: dock hover, press and move
-  states, additional dock menu states, launcher extras, promptd variants,
-  keyboard layouts, portal loading, media transport states, greeter preview and
-  strip, and lazy app edge states.
+- The 156 scaffold scenarios stay uncaptured; each row in `harness/README.md`
+  records the reference behaviour or capture limit that prevents a deterministic
+  Cairo reference. They cover dock hover, press and move states, additional dock
+  menu and applet variants, launcher extras, promptd variants, keyboard layouts,
+  portal loading, media video states, greeter preview and strip, and lazy app
+  edge states.
 - Verify the host attach and input path against a real compositor (private
   nested or headless session, never production): real layer-shell configure,
   keyboard interactivity, XDG configure, and pointer/key/touch event delivery.
 - Avoid marking every bridged window dirty each host loop; the live fake
   compositor recorded redraws at loop cadence for the dock windows.
-- Refresh release artifacts with `scripts/build-all.sh` so the source stamp
-  matches the tree; run the release build, palette, emoji and boot-splash gates
-  with their required external inputs.
+- Host service install, compositor reload and host switchover stay unperformed.
+  External inputs remain absent on this host: the Unicode emoji source and
+  CLDR annotations, `/efi/grub/bgrt-splash.bmp`, and `/etc/pam.d/astal-auth`.
 
 ### Blocked
 
 - No user blockers.
-- Live Wayland, compositor, service and switchover rehearsal stays deferred to
-  avoid touching the installed production shell.
+- Live host Wayland, compositor, service and switchover rehearsal stays
+  deferred to avoid touching the installed production shell.
 
 ## Milestone plan
 
@@ -446,6 +457,8 @@ test suite.
 
 ## Next work
 
-Capture and implement the 159 scaffold scenarios, run the host and input path
-against a real private compositor, refresh the release build stamp, and run
-the staging-root install and switchover rehearsal before any switchover.
+Run the host attach and input path against a real private compositor, perform
+host service installation and switchover rehearsal in an approved window, and
+provide the external emoji source, boot splash frame asset and host PAM file
+before installing on the host. The 156 scaffold rows remain classified by their
+reference or capture limit.

@@ -112,7 +112,8 @@ python3 harness/manifest/generate.py
 ```
 
 The manifest holds 525 scenarios. 369 are captured and 156 remain scaffold
-entries. Captured scenarios cover the dock pill and clock renders, the files
+entries. All 369 captured scenarios compare zero-diff against their committed
+references. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
 states, portal chooser states, note windows, files browser windows, annotate

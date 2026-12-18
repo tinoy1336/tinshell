@@ -19,33 +19,38 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The pixel manifest holds
-525 scenarios. 366 have committed reference images under
-`harness/expected/v1/` and 159 remain `scaffold` with no reference image. All
-366 captured scenarios render with zero differing pixels against their
+525 scenarios. 369 have committed reference images under
+`harness/expected/v1/` and 156 remain `scaffold` with no reference image. All
+369 captured scenarios render with zero differing pixels against their
 references. Render binaries need `FONTCONFIG_FILE` set to
 `harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
 glyphs use the pinned font instead of the system colour font.
 
 Known gaps:
 
-- 159 scaffold scenarios are not captured yet. They cover dock hover, press and
-  move states, additional dock menu states, launcher extras, promptd variants,
-  keyboard layouts, portal loading, media transport states, greeter preview and
-  strip states, and lazy app edge states.
+- 156 scaffold scenarios stay uncaptured because the reference build has no
+  such state, paints nothing, drives an undriven animation clock or needs live
+  hardware state. Each row and its reason are listed in `harness/README.md`.
+  They cover dock hover, press and move states, additional dock menu and applet
+  variants, launcher extras, promptd variants, keyboard layouts, portal
+  loading, media video states, greeter preview and strip states, and lazy app
+  edge states.
 - Live host attach and input have run only in an isolated fake Wayland
   compositor. Real layer-shell configure, keyboard interactivity, XDG
   popup/parent behaviour and libinput/tablet/touch delivery are unverified.
 - The host marks every bridged window dirty each loop and redraws at loop
   cadence.
-- No compositor reload, service installation or switchover rehearsal has run.
-- Release binaries are built but their source stamp is stale relative to the
-  current tree. `scripts/check-builds.sh` without `--dry-run` exits 1 until
-  `scripts/build-all.sh` runs and rewrites the stamp. Palette carriers are
-  current and `scripts/check-palette.sh` exits 0 while a `tinshell-palette`
-  binary exists.
-- `scripts/check-emoji.sh` exits 2 without its `--source` inputs.
-  `scripts/check-boot-splash.sh` exits 1 on a host missing the external frame
-  asset `/efi/grub/bgrt-splash.bmp`.
+- User install, root install and switchover apply and rollback passed in an
+  isolated staging rehearsal with scratch HOME, sysroot and fake tool wrappers.
+  Host service installation, compositor reload and host switchover have not
+  run. Staging reports `/etc/pam.d/astal-auth` as a missing host PAM file.
+- Release artifacts and their source stamp are current; `scripts/check-builds.sh`
+  exits 0 and `scripts/build-all.sh` must run after any crate source change.
+  `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
+- `scripts/check-emoji.sh` exits 2 without its external Unicode emoji source
+  inputs. `scripts/check-boot-splash.sh` exits 1 on a host missing the external
+  frame asset `/efi/grub/bgrt-splash.bmp` and exits 0 with a prepared
+  `TINSHELL_SYSROOT` staging root.
 
 ## Architecture
 
@@ -772,7 +777,7 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
 
 - `manifest/scenarios.json` holds 525 pinned scenarios: theme tokens, config
   fixtures, fonts, display scale and size, fixed clock, animation phase,
-  compositor inputs and base state. 366 are `captured` and 159 are `scaffold`.
+  compositor inputs and base state. 369 are `captured` and 156 are `scaffold`.
 - `capture/capture-v1.sh` produces reference captures through the reference
   toolkit tree supplied with `--v1-root DIR` or `TINSHELL_V1_ROOT`. The path is
   never recorded in this repository. The reference tree is read only; bundles,

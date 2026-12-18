@@ -8,13 +8,15 @@ The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 ## Milestone 5 audit status
 
 The audit found no new conflict between tinshell v1 documentation and code.
-All 366 captured reference scenarios render with zero differing pixels against
-`harness/expected/v1/`, while 159 manifest rows remain `scaffold` with no
-reference image. The rulings below stay as recorded; the remaining open work is
-capture and implementation of the 159 scaffold rows, live validation against a
-real private compositor, release artifact refresh with `scripts/build-all.sh`,
-and the install and switchover rehearsal. Those gaps are tracked in
-`parity.md` and `progress.md`.
+All 369 captured reference scenarios render with zero differing pixels against
+`harness/expected/v1/`, while 156 manifest rows remain `scaffold` with no
+reference image and are classified by their reference or capture limit in
+`harness/README.md`. Release binaries and their source stamp are current. The
+rulings below stay as recorded. Remaining open work is validation against a
+real private compositor, host installation and switchover rehearsal (isolated
+staging rehearsal passed), and providing external emoji source data, the boot
+splash frame asset and the host `/etc/pam.d/astal-auth` file. Those gaps are
+tracked in `parity.md` and `progress.md`.
 
 ## Resolved questions
 
