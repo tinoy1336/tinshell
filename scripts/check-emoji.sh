@@ -46,7 +46,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$source_arg" ]; then
-  printf 'check-emoji: --source is required\n' >&2
+  printf 'check-emoji: missing required --source input\n' >&2
+  usage >&2
+  printf 'check-emoji: pass the Unicode emoji-test file or URL\n' >&2
   exit 2
 fi
 case "$source_arg" in

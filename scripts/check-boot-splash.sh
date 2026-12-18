@@ -3,7 +3,11 @@
 set -euo pipefail
 
 usage() {
-  printf 'usage: check-boot-splash.sh [--installed]\n'
+  cat <<'EOF'
+usage: check-boot-splash.sh [--installed]
+Checks external boot splash prerequisites. --installed also checks deployed files.
+Set TINSHELL_SYSROOT to check a staging root.
+EOF
 }
 installed=0
 for arg in "$@"; do
@@ -22,8 +26,8 @@ missing=0
 require_path() {
   local kind="$1" path="$2"
   if [ ! -e "$path" ]; then
-    printf 'boot-splash prerequisite missing (%s): %s\n' "$kind" "$path" >&2
-    missing=1
+    printf 'boot-splash: missing external prerequisite (%s): %s\n' "$kind" "$path" >&2
+    missing=$((missing + 1))
   fi
 }
 
@@ -44,7 +48,7 @@ if [ "$installed" -eq 1 ]; then
 fi
 
 if [ "$missing" -ne 0 ]; then
-  printf 'boot-splash: required prerequisites are missing\n' >&2
+  printf 'boot-splash: %d external prerequisite(s) missing; provide them or set TINSHELL_SYSROOT for a staging root\n' "$missing" >&2
   exit 1
 fi
 printf 'boot-splash: prerequisites present\n'

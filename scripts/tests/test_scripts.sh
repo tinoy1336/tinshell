@@ -247,7 +247,10 @@ out="$(COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" "$scripts/c
 rc=$?
 set -e
 assert_eq "1" "$rc" "boot splash missing asset"
-assert_contains "$out" "mark" "boot splash names missing mark"
+assert_contains "$out" "missing external prerequisite (mark)" "boot splash names missing mark"
+assert_contains "$out" "TINSHELL_SYSROOT" "boot splash names staging override"
+out="$("$scripts/check-boot-splash.sh" --help)"
+assert_contains "$out" "usage: check-boot-splash.sh" "boot splash help usage"
 
 # Ported boot splash sources and default install source directory.
 [ -f "$scripts/boot-splash/tinshell-splash.c" ] || fail "boot splash C source missing"
@@ -298,6 +301,12 @@ set +e
 rc=$?
 set -e
 assert_eq "2" "$rc" "emoji missing input"
+set +e
+out="$("$scripts/check-emoji.sh" 2>&1)"
+rc=$?
+set -e
+assert_eq "2" "$rc" "emoji missing source exit"
+assert_contains "$out" "usage: check-emoji.sh --source <path|url>" "emoji missing source usage"
 set +e
 TINSHELL_EMOJI_BIN="$client_tmp/fake-emoji" FAKE_LOG="$client_tmp/gate.log" FAKE_RC=1 \
   "$scripts/check-emoji.sh" --source "$client_tmp/emoji.txt" >/dev/null
