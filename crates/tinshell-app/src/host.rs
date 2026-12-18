@@ -68,6 +68,7 @@ struct HostWindow {
     buffer: Option<wl_buffer::WlBuffer>,
     shm_file: Option<File>,
     shm_path: Option<PathBuf>,
+    buffer_generation: u64,
 }
 
 #[derive(Default)]
@@ -247,6 +248,7 @@ pub(crate) fn create_window(
         buffer: None,
         shm_file: None,
         shm_path: None,
+        buffer_generation: 0,
         spec: spec.clone(),
     };
     surface.set_buffer_scale(window.buffer_scale);
@@ -366,6 +368,19 @@ pub(crate) fn set_keyboard_mode(
     Ok(())
 }
 
+/// wl_shm pools need a read-write descriptor so the compositor can map them.
+fn create_shm_file(path: &Path, bytes: &[u8]) -> Result<File, HostError> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(file)
+}
+
 fn surface_bytes(surface: &ImageSurface) -> Result<(Vec<u8>, i32), HostError> {
     surface.flush();
     let stride = surface.stride();
@@ -398,15 +413,15 @@ pub(crate) fn present(
     if !window.visible {
         return Ok(());
     }
+    window.buffer_generation += 1;
     let path = shm_dir.join(format!(
-        "shm-{}-{}-{}.buf",
+        "shm-{}-{}-{}-{}.buf",
         std::process::id(),
         id.0,
+        window.buffer_generation,
         surface.width()
     ));
-    let mut file = File::create(&path)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
+    let file = create_shm_file(&path, &bytes)?;
     let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
@@ -418,18 +433,18 @@ pub(crate) fn present(
         (),
     );
     pool.destroy();
-    if let Some(old_path) = window.shm_path.replace(path) {
-        let _ = fs::remove_file(old_path);
-    }
-    if let Some(old_buffer) = window.buffer.replace(buffer.clone()) {
-        old_buffer.destroy();
-    }
-    window.shm_file = Some(file);
     window.surface.attach(Some(&buffer), 0, 0);
     window
         .surface
         .damage(0, 0, surface.width(), surface.height());
     window.surface.commit();
+    if let Some(old_buffer) = window.buffer.replace(buffer) {
+        old_buffer.destroy();
+    }
+    if let Some(old_path) = window.shm_path.replace(path) {
+        let _ = fs::remove_file(old_path);
+    }
+    window.shm_file = Some(file);
     let _ = compositor;
     Ok(())
 }
@@ -1230,6 +1245,25 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shm_file_is_readable_by_the_compositor() {
+        use std::io::{Seek, SeekFrom};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("v2-shm-test-{}-{}.buf", std::process::id(), serial));
+        let bytes = vec![0x5au8; 16 * 4 * 4];
+        let mut file = create_shm_file(&path, &bytes).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut readback = Vec::new();
+        file.read_to_end(&mut readback).unwrap();
+        assert_eq!(readback, bytes);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn host_error_display_names_missing_window() {
