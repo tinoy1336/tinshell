@@ -35,6 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LauncherScenario::KeyboardNavigation,
         LauncherScenario::ScrollResults,
         LauncherScenario::RowHover,
+        LauncherScenario::BangSearch,
+        LauncherScenario::BangPreview,
     ];
     for scenario in scenarios {
         if let Some(ref filter) = only

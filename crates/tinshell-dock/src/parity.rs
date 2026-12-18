@@ -30,7 +30,7 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 221] = [
+pub const SCENARIOS: [&str; 222] = [
     "applet-battery-hover",
     "applet-battery-panel-open",
     "applet-battery-pressed",
@@ -108,6 +108,7 @@ pub const SCENARIOS: [&str; 221] = [
     "applet-power-resting",
     "applet-power-resting-0",
     "applet-screengrab-hover",
+    "applet-screengrab-hover-1",
     "applet-screengrab-idle-0",
     "applet-screengrab-panel-open",
     "applet-screengrab-pressed",
@@ -3158,6 +3159,9 @@ fn parse_applet(rest: &str) -> (String, bool, AppletState) {
                 }
             }
             if name == "screengrab" {
+                if suffix == "-hover-1" {
+                    return (name.to_string(), true, AppletState::new(name));
+                }
                 if suffix == "-idle-0" {
                     return (name.to_string(), false, AppletState::new(name));
                 }

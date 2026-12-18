@@ -33,6 +33,8 @@ pub enum LauncherScenario {
     KeyboardNavigation,
     ScrollResults,
     RowHover,
+    BangSearch,
+    BangPreview,
 }
 
 impl LauncherScenario {
@@ -49,6 +51,8 @@ impl LauncherScenario {
             "launcher-keyboard-navigation" => Some(Self::KeyboardNavigation),
             "launcher-scroll-results" => Some(Self::ScrollResults),
             "launcher-row-hover" => Some(Self::RowHover),
+            "launcher-bang-search" => Some(Self::BangSearch),
+            "launcher-bang-preview" => Some(Self::BangPreview),
             _ => None,
         }
     }
@@ -66,6 +70,8 @@ impl LauncherScenario {
             Self::KeyboardNavigation => "launcher-keyboard-navigation",
             Self::ScrollResults => "launcher-scroll-results",
             Self::RowHover => "launcher-row-hover",
+            Self::BangSearch => "launcher-bang-search",
+            Self::BangPreview => "launcher-bang-preview",
         }
     }
 }
@@ -120,6 +126,57 @@ fn draw_text_clipped(
 
 fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
+}
+
+fn draw_spinner(canvas: &Canvas) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.set_font_options(&cairo::FontOptions::new().expect("default font options"));
+    cr.translate(274.97, 18.34);
+    cr.select_font_face(FAMILY, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    cr.set_font_size(16.0);
+    let glyph = "\u{f0450}";
+    if let Ok(ext) = cr.text_extents(glyph) {
+        cr.move_to(
+            -ext.width() / 2.0 - ext.x_bearing(),
+            -ext.height() / 2.0 - ext.y_bearing(),
+        );
+    }
+    cr.set_source_rgba(0.54, 0.71, 0.97, 1.0);
+    let _ = cr.show_text(glyph);
+    let _ = cr.restore();
+}
+
+fn draw_preview_row(
+    canvas: &Canvas,
+    row_y: f64,
+    content_w: f64,
+    title: &str,
+    description: &str,
+    icon: &str,
+) {
+    fill_rounded(
+        canvas,
+        Rect::new(0.0, row_y, content_w, 55.0),
+        12.0,
+        SELECTED,
+    );
+    if let Some(icon) = crate::svg_icon::lookup(icon, 16) {
+        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, row_y + 19.0, 16.0, 16.0), &icon);
+    }
+    draw_text_clipped(
+        canvas,
+        Rect::new(38.0, row_y + 6.0, content_w - 50.0, 16.0),
+        title,
+        12.0,
+        INK_EMPHASIS,
+        TextStyleWeight::Normal,
+        245.0,
+    );
+    let mut desc_style = style(10.0, DESC_SELECTED, TextStyleWeight::Normal);
+    desc_style.wrap_width = Some(245.0);
+    let layout = canvas.pango_layout_logical(description, &desc_style);
+    canvas.draw_layout(38.0, row_y + 22.0, &layout);
 }
 
 fn draw_entry(canvas: &Canvas, content_w: f64, text: &str) {
@@ -288,6 +345,8 @@ pub fn render_scenario(
         LauncherScenario::KeyboardNavigation
         | LauncherScenario::ScrollResults
         | LauncherScenario::RowHover => (456.0, 276.0),
+        LauncherScenario::BangSearch => (295.0, 84.0),
+        LauncherScenario::BangPreview => (295.0, 97.0),
     };
     let scene_w = content_w + 12.0;
     let scene_h = content_h + 12.0;
@@ -425,6 +484,31 @@ pub fn render_scenario(
                     );
                 }
             }
+            LauncherScenario::BangSearch => {
+                draw_entry(canvas, content_w, "!w tinshell");
+                draw_spinner(canvas);
+                draw_result_row(
+                    canvas,
+                    42.0,
+                    content_w,
+                    "Wikipedia: tinshell",
+                    "no application handles the https scheme",
+                    true,
+                    "help-browser",
+                    false,
+                );
+            }
+            LauncherScenario::BangPreview => {
+                draw_entry(canvas, content_w, "!w tinshell");
+                draw_preview_row(
+                    canvas,
+                    42.0,
+                    content_w,
+                    "Wikipedia: tinshell",
+                    "Tinshell is a fixture desktop shell used for deterministic harness captures.",
+                    "help-browser",
+                );
+            }
             LauncherScenario::Calculator => {
                 draw_entry(canvas, content_w, "12*(3+4)");
                 draw_result_row(
@@ -512,6 +596,8 @@ mod tests {
             (LauncherScenario::KeyboardNavigation, 912, 552),
             (LauncherScenario::ScrollResults, 912, 552),
             (LauncherScenario::RowHover, 912, 552),
+            (LauncherScenario::BangSearch, 590, 168),
+            (LauncherScenario::BangPreview, 590, 194),
         ];
         for (scenario, width, height) in expected_sizes {
             let first = render_scenario(scenario, &store).unwrap();
@@ -520,6 +606,50 @@ mod tests {
             assert!(first.starts_with(&[0x89, b'P', b'N', b'G']));
             let surface = tinshell_ui::image::decode_still(&first).unwrap();
             assert_eq!((surface.width(), surface.height()), (width, height));
+        }
+    }
+
+    #[test]
+    fn bang_scenarios_match_v1_cairo_pixels() {
+        let store = store();
+        for scenario in [LauncherScenario::BangSearch, LauncherScenario::BangPreview] {
+            let actual = render_scenario(scenario, &store).unwrap();
+            let expected = std::fs::read(format!(
+                "{}/../../harness/expected/v1/{}.png",
+                env!("CARGO_MANIFEST_DIR"),
+                scenario.name()
+            ))
+            .unwrap();
+            let decode = |bytes: &[u8]| {
+                let surface =
+                    cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(bytes)).unwrap();
+                let (width, height) = (surface.width(), surface.height());
+                let stride = surface.stride();
+                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+                surface
+                    .with_data(|data| {
+                        for y in 0..height {
+                            let row = (y * stride) as usize;
+                            rgba.extend_from_slice(&data[row..row + (width * 4) as usize]);
+                        }
+                    })
+                    .unwrap();
+                (width, height, rgba)
+            };
+            let (expected_w, expected_h, expected_pixels) = decode(&expected);
+            let (actual_w, actual_h, actual_pixels) = decode(&actual);
+            assert_eq!(
+                (actual_w, actual_h),
+                (expected_w, expected_h),
+                "{}: dimensions",
+                scenario.name()
+            );
+            let differing = expected_pixels
+                .chunks_exact(4)
+                .zip(actual_pixels.chunks_exact(4))
+                .filter(|(left, right)| left != right)
+                .count();
+            assert_eq!(differing, 0, "{}: differing pixels", scenario.name());
         }
     }
 
@@ -537,6 +667,8 @@ mod tests {
             "launcher-keyboard-navigation",
             "launcher-scroll-results",
             "launcher-row-hover",
+            "launcher-bang-search",
+            "launcher-bang-preview",
         ] {
             let scenario = LauncherScenario::parse(name).unwrap();
             assert_eq!(scenario.name(), name);
