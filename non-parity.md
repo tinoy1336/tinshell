@@ -46,13 +46,14 @@ All replacements above are present in the workspace: the Rust CLI binaries
 under `crates/tinshell-cli/src/bin/`, the launcher scripts under `scripts/`,
 the install and switchover scripts, the C boot splash sources under
 `scripts/boot-splash/`, and the deterministic pixel harness under `harness/`.
-The 161 captured harness scenarios pass zero-diff pixel comparison; the other
-364 manifest rows remain scaffold. The generator scripts and the Rust
-`tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist, while
-the release build stamp and release palette binary are not built, so the
-non-dry-run build gate and palette gate remain open. Portal still carries its
-own preview state store; clipboard, launcher, notifications, promptd, polkit
-and portal still lack live window application attachments.
+The 366 captured harness scenarios pass zero-diff pixel comparison; the other
+159 manifest rows remain scaffold. The generator scripts and the Rust
+`tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
+Palette carriers are current and `scripts/check-palette.sh` passes while a
+`tinshell-palette` binary exists. Release binaries are built but their source
+stamp is stale, so `scripts/check-builds.sh` without `--dry-run` exits 1 until
+`scripts/build-all.sh` runs. Every app, including portal, uses the shared media
+preview store and attaches through `WindowApplication`.
 
 ## Not replaced
 

@@ -8,13 +8,13 @@ The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 ## Milestone 5 audit status
 
 The audit found no new conflict between tinshell v1 documentation and code.
-All 161 captured reference scenarios render with zero differing pixels against
-`harness/expected/v1/`, while 364 manifest rows remain `scaffold` with no
+All 366 captured reference scenarios render with zero differing pixels against
+`harness/expected/v1/`, while 159 manifest rows remain `scaffold` with no
 reference image. The rulings below stay as recorded; the remaining open work is
-capture and implementation of the scaffold rows, live window application
-attachments for clipboard, launcher, notifications, promptd, polkit and portal,
-the portal shared preview store, and live Wayland, compositor and install
-rehearsal. Those gaps are tracked in `parity.md` and `progress.md`.
+capture and implementation of the 159 scaffold rows, live validation against a
+real private compositor, release artifact refresh with `scripts/build-all.sh`,
+and the install and switchover rehearsal. Those gaps are tracked in
+`parity.md` and `progress.md`.
 
 ## Resolved questions
 

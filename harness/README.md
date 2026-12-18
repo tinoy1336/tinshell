@@ -65,6 +65,11 @@ cargo build --manifest-path harness/Cargo.toml --bin pixdiff
 harness/target/debug/pixdiff EXPECTED ACTUAL --diff /tmp/out.diff.png
 ```
 
+When rendering the workspace binaries directly outside the capture pipeline,
+set `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf` and an isolated
+`XDG_CACHE_HOME`. Without the pinned fontconfig, emoji keys can fall back to
+the system colour font and differ from the committed reference.
+
 `--diff` defaults to `<actual>.diff.png`. The tool decodes PNG, PPM, BMP, GIF or
 JPEG to straight RGBA8 and compares every byte.
 

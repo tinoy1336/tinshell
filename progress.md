@@ -309,8 +309,7 @@ test suite.
 - Added last-window unload signals for files, annotate and media, passed to the
   host idle unload timer; notes already exposed its unload, lazy mount and
   unmount hooks and they stay wired.
-- Adopted `tinshell_services::media_preview` in `tinshell-files`; portal still
-  carries its own duplicate preview store and is owned by another worker.
+- Adopted `tinshell_services::media_preview` in `tinshell-files` and portal.
 - Implemented palette write mode in `tinshell-cli`: `write` renders
   `theme.css`, `tokens.rs` and both carrier records under
   `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
@@ -327,14 +326,13 @@ test suite.
 
 ### In flight
 
-- Remaining host gaps: clipboard, launcher, notifications, promptd, polkit and
-  portal have no live `WindowApplication` attachment; portal still duplicates
-  the media-preview store.
+- Closed in milestone 5: every app attaches through a `WindowApplication`
+  implementation and portal uses the shared media-preview store.
 - Live Wayland, compositor and install switchover verification stays deferred
   while the installed production shell must not be touched.
-- The release build stamp and release palette binary are not built, so
-  `scripts/check-builds.sh` without `--dry-run` exits 1 and
-  `scripts/check-palette.sh` exits 2.
+- Release binaries exist but their source stamp is stale, so
+  `scripts/check-builds.sh` without `--dry-run` exits 1 until
+  `scripts/build-all.sh` runs.
 
 ### Blocked
 
@@ -346,37 +344,46 @@ test suite.
 
 ### Done
 
-- Manifest: 525 scenarios. 161 are captured under `harness/expected/v1/` and
-  364 remain `scaffold` with no reference image.
-- Re-rendered all 161 captured scenarios from current workspace binaries and
-  compared each with `harness/target/debug/pixdiff` against the committed
-  reference: 161 PASS, zero differing pixels, exact manifest dimensions.
-  Families: dock, applets and clock 85; annotate 11; clipboard 6; files 10;
-  greeter 6; keyboard 2; launcher 6; media 3; notes 5; notifications 8;
-  polkit 3; portal 6; promptd 10.
+- Manifest: 525 scenarios. 366 are captured under `harness/expected/v1/` and
+  159 remain `scaffold` with no reference image.
+- Re-rendered all 366 captured scenarios from current workspace binaries with
+  `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf` and an isolated
+  `XDG_CACHE_HOME`, then compared each with `harness/target/debug/pixdiff`
+  against the committed reference: 366 PASS, zero differing pixels, exact
+  manifest dimensions. Families: dock, applets and clock 238; annotate 11;
+  clipboard 9; files 11; greeter 6; keyboard 7; launcher 11; media 4; notes 5;
+  notifications 26; polkit 3; portal 11; promptd 24.
 - `cargo fmt --all -- --check`, `cargo clippy --offline --all-targets -- -D
   warnings`, `cargo check --offline --workspace --all-targets` and
-  `cargo test --offline --workspace --no-fail-fast` pass; 1406 workspace tests
+  `cargo test --offline --workspace --no-fail-fast` pass; 1420 workspace tests
   pass. Harness crate tests pass (3 tests).
-- `harness/tests/smoke.sh --v1-root <old-tree>` passed on the second run after
-  one capture aborted in gjs under Broadway; rerunning that capture alone
-  passed. It covers manifest verification, reference capture, nineteen
-  zero-diff comparisons, synthetic differing-pixel failure and dimension
-  mismatch failure.
+- `harness/tests/smoke.sh --v1-root <old-tree>` passed on the first run. It covers manifest verification, reference capture, zero-diff
+  comparisons for every capture family, synthetic differing-pixel failure and
+  dimension mismatch failure.
 - `scripts/check-scripts.sh` passes with 59 scripts; `scripts/tests/run.sh`
-  passes all suites; `python3 scripts/check-paths.py` reports 0 hits in 575
-  tracked text files; `scripts/check-hypr-rules.sh` renders 14 fragments;
-  `scripts/check-builds.sh --dry-run` and `scripts/build-all.sh --dry-run`
-  pass.
+  passes all shell checks and 16 Python tests; `python3 scripts/check-paths.py`
+  reports 0 hits in 605 tracked text files; `scripts/check-hypr-rules.sh`
+  renders 14 fragments; `scripts/check-builds.sh --dry-run` and
+  `scripts/build-all.sh --dry-run` pass; `scripts/check-palette.sh` passes with
+  carriers current at revision 2575377; `scripts/check-emoji.sh` exits 2
+  without `--source`; `scripts/check-boot-splash.sh` exits 1 because the host
+  lacks `/efi/grub/bgrt-splash.bmp`; `scripts/check-builds.sh` without dry-run
+  exits 1 because the release artifacts are stale against current sources.
 - Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
-  `parity-open-questions.md` and this file with the verified evidence, exact
-  zero-diff coverage, remaining scaffold rows and open gaps.
+  `parity-open-questions.md`, `harness/README.md` and this file with the
+  verified evidence, exact zero-diff coverage, remaining scaffold rows and open
+  gaps.
 - Portal chooser pointer input routes through `WindowApplication` and the
   host bridge: hover, row selection, double-click accept, places, breadcrumbs,
-  header and action buttons, preview divider drag, listing scroll and modal
-  buttons. Integration tests cover hover render change, row selection, accept
-  and cancel. Portal pointer routing does not open the filter dropdown popup
-  or a preview-pane open button.
+  header and action buttons, preview divider drag, listing scroll, modal
+  buttons, filter dropdown open and option select, and the preview-pane open
+  button. Tests in `crates/tinshell-portal/src/app.rs` use a fake presenter and
+  bridge for the filter popup and preview open flows.
+- Fixed the flaky private-bus polkit test: the test now creates a unique
+  temporary directory, removes inherited `DBUS_SESSION_BUS_ADDRESS`, bounds
+  startup to 15 seconds, records daemon stderr for diagnostics and removes the
+  child and directory on failure. Portal's private bus guard uses the same
+  fix. `cargo test --offline -p tinshell-polkit -p tinshell-portal` passes.
 - Isolated live Wayland validation of `tinshell-host internal-serve --set
   dock,notifications,promptd,portal --name v2probe` against a private fake
   Wayland compositor (`v2-probe` socket), private `dbus-daemon`, private
@@ -400,17 +407,18 @@ test suite.
 
 ### In flight
 
-- Capture and compare the 364 scaffold scenarios: dock hover, press and
-  animation frames, dock menus, launcher and notification extras, promptd
-  variants, keyboard layouts, portal options, media transport states, greeter
-  preview and strip, and lazy app edge states.
+- Capture and compare the 159 scaffold scenarios: dock hover, press and move
+  states, additional dock menu states, launcher extras, promptd variants,
+  keyboard layouts, portal loading, media transport states, greeter preview and
+  strip, and lazy app edge states.
 - Verify the host attach and input path against a real compositor (private
   nested or headless session, never production): real layer-shell configure,
-  keyboard interactivity, XDG configure, and pointer/key event delivery.
+  keyboard interactivity, XDG configure, and pointer/key/touch event delivery.
 - Avoid marking every bridged window dirty each host loop; the live fake
   compositor recorded redraws at loop cadence for the dock windows.
-- Remove the three tracked `__pycache__` bytecode files under `harness/` and
-  resolve the root `Cargo.lock` drift left by recent crate dependency changes.
+- Refresh release artifacts with `scripts/build-all.sh` so the source stamp
+  matches the tree; run the release build, palette, emoji and boot-splash gates
+  with their required external inputs.
 
 ### Blocked
 
@@ -438,7 +446,6 @@ test suite.
 
 ## Next work
 
-Capture and implement the 364 scaffold scenarios, close the remaining live
-window application and shared preview-store gaps, run the release build and
-staging-root install rehearsal, then repeat the full pixel matrix and script
-checks before any switchover.
+Capture and implement the 159 scaffold scenarios, run the host and input path
+against a real private compositor, refresh the release build stamp, and run
+the staging-root install and switchover rehearsal before any switchover.

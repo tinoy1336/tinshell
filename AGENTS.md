@@ -19,28 +19,33 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The pixel manifest holds
-525 scenarios. 258 have committed reference images under `harness/expected/v1/`
-and 267 remain `scaffold` with no reference image. All captured scenarios match
-their references with zero differing pixels.
+525 scenarios. 366 have committed reference images under
+`harness/expected/v1/` and 159 remain `scaffold` with no reference image. All
+366 captured scenarios render with zero differing pixels against their
+references. Render binaries need `FONTCONFIG_FILE` set to
+`harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
+glyphs use the pinned font instead of the system colour font.
 
 Known gaps:
 
-- 267 scaffold scenarios are not captured yet. They cover dock interaction and
-  animation states, extra dock menu states, launcher extras, promptd variants,
-  keyboard layouts, portal options, media transport states, greeter preview and
+- 159 scaffold scenarios are not captured yet. They cover dock hover, press and
+  move states, additional dock menu states, launcher extras, promptd variants,
+  keyboard layouts, portal loading, media transport states, greeter preview and
   strip states, and lazy app edge states.
 - Live host attach and input have run only in an isolated fake Wayland
-  compositor. Real layer-shell configure, keyboard interactivity and XDG
-  popup/parent behaviour are unverified.
+  compositor. Real layer-shell configure, keyboard interactivity, XDG
+  popup/parent behaviour and libinput/tablet/touch delivery are unverified.
 - The host marks every bridged window dirty each loop and redraws at loop
   cadence.
-- Portal pointer input does not open the filter dropdown popup or the
-  preview-pane open button.
 - No compositor reload, service installation or switchover rehearsal has run.
-- The release build stamp and the release palette binary are not built.
-  `scripts/check-builds.sh` without `--dry-run` exits 1 and
-  `scripts/check-palette.sh` exits 2 until they exist.
-- Three tracked `__pycache__` bytecode files sit under `harness/`.
+- Release binaries are built but their source stamp is stale relative to the
+  current tree. `scripts/check-builds.sh` without `--dry-run` exits 1 until
+  `scripts/build-all.sh` runs and rewrites the stamp. Palette carriers are
+  current and `scripts/check-palette.sh` exits 0 while a `tinshell-palette`
+  binary exists.
+- `scripts/check-emoji.sh` exits 2 without its `--source` inputs.
+  `scripts/check-boot-splash.sh` exits 1 on a host missing the external frame
+  asset `/efi/grub/bgrt-splash.bmp`.
 
 ## Architecture
 
@@ -663,6 +668,10 @@ Portal:
   deeply, preserving suggested name, folder, filters, directory, multiple and
   modal flags. Shared card listing, places rail, preview pane, multi-select,
   save-name and overwrite guards apply.
+- Chooser pointer input routes hover, row and place selection, double-click
+  accept, navigation, path edit, name focus, modal buttons, listing scroll,
+  preview divider drag, filter dropdown open and option select, and the
+  preview-pane open button through `WindowApplication` and the host bridge.
 
 Launcher:
 
@@ -763,7 +772,7 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
 
 - `manifest/scenarios.json` holds 525 pinned scenarios: theme tokens, config
   fixtures, fonts, display scale and size, fixed clock, animation phase,
-  compositor inputs and base state. 258 are `captured` and 267 are `scaffold`.
+  compositor inputs and base state. 366 are `captured` and 159 are `scaffold`.
 - `capture/capture-v1.sh` produces reference captures through the reference
   toolkit tree supplied with `--v1-root DIR` or `TINSHELL_V1_ROOT`. The path is
   never recorded in this repository. The reference tree is read only; bundles,
@@ -809,12 +818,14 @@ bash scripts/build-all.sh --dry-run
 ```
 
 `scripts/build-all.sh` writes the release stamp and binary artifacts;
-`scripts/check-builds.sh` without `--dry-run` requires that stamp. Build
-release artifacts with `cargo build --release` and the script gates before
-installing. `scripts/check-paths.py` checks tracked text files for checkout
-location and portability hits and reports stale allowlist entries.
+`scripts/check-builds.sh` without `--dry-run` requires that stamp to match the
+current sources. Run `scripts/build-all.sh` before installing. Release
+binaries are stale when their stamp no longer matches the tree.
+`scripts/check-paths.py` checks tracked text files for checkout location and
+portability hits and reports stale allowlist entries.
 
-Running `scripts/check-palette.sh` needs the release palette binary built;
+`scripts/check-palette.sh` runs `tinshell-palette` from `TINSHELL_BIN_DIR`,
+target/release or target/debug; it exits 2 when no binary exists.
 `scripts/check-hypr-rules.sh` renders the fragments to a target directory and
 fails on duplicate keys or stale fragments.
 
