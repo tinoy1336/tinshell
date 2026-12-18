@@ -17,7 +17,7 @@ use tinshell_window::{WindowAppId, WindowSizeRules, WindowSpec};
 use crate::commands;
 use crate::config;
 use crate::dbus::{DbusError, PortalDbus};
-use crate::pointer::{PortalPointerState, handle_pointer};
+use crate::pointer::{PortalPointerState, handle_pointer, handle_touch};
 use crate::render::render_chooser_surface;
 use crate::request::PortalBackend;
 
@@ -296,7 +296,7 @@ impl WindowApplication for PortalApp {
                     self.backend.sync_handle(&handle);
                 }
             }
-            WindowEvent::Pointer { .. } => {
+            WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } => {
                 let Self {
                     backend, pointers, ..
                 } = self;
@@ -304,13 +304,16 @@ impl WindowApplication for PortalApp {
                     return;
                 };
                 let state = pointers.entry(handle.clone()).or_default();
-                let _ = handle_pointer(window, state, event);
+                if matches!(event, WindowEvent::Touch { .. }) {
+                    let _ = handle_touch(window, state, event);
+                } else {
+                    let _ = handle_pointer(window, state, event);
+                }
                 if window.was_destroyed() {
                     pointers.remove(&handle);
                     backend.sync_handle(&handle);
                 }
             }
-            WindowEvent::Touch { .. } => {}
         }
     }
 
@@ -392,7 +395,7 @@ mod tests {
     use crate::render::{ChooserLayout, filter_option_boxes, preview_open_box};
     use std::path::Path;
     use tinshell_app::{
-        HostError, InputSource, PointerKind, WindowBridge, WindowId, WindowPresenter,
+        HostError, InputSource, PointerKind, TouchPhase, WindowBridge, WindowId, WindowPresenter,
     };
     use tinshell_paths::Deployment;
     use tinshell_paths::{MapEnv, Paths};
@@ -474,6 +477,16 @@ mod tests {
             window,
             kind,
             source: InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn touch_event(window: WindowId, phase: TouchPhase, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Touch {
+            window,
+            phase,
+            id: 1,
             x,
             y,
         }
@@ -760,6 +773,187 @@ mod tests {
         );
         bridge.sync(&mut presenter, &app).unwrap();
         assert!(bridge.window_id(&handle).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_tap_selects_and_double_tap_accepts_file_through_bridge() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-touch-tap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let (mut app, handle) = mount_request(&dir, "touch_tap", &BTreeMap::new());
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let row = {
+            let window = app.backend.window(&handle).unwrap();
+            ChooserLayout::compute(window).row_rect(0, 0.0)
+        };
+        let x = row.x + row.width / 2.0;
+        let y = row.y + row.height / 2.0;
+        let base = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Motion, x, y),
+            )
+            .unwrap();
+        let after_motion = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+        assert_eq!(base, after_motion);
+
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Down, x, y),
+            )
+            .unwrap();
+        let hovered = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+        assert_ne!(base, hovered);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Up, x, y),
+            )
+            .unwrap();
+        assert!(app.backend.window(&handle).is_some_and(|window| {
+            window
+                .picked_entries()
+                .iter()
+                .any(|entry| entry.name == "alpha.txt")
+        }));
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Down, x, y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Up, x, y),
+            )
+            .unwrap();
+        let replies = app.backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 0);
+        assert!(
+            replies[0]
+                .uris
+                .as_ref()
+                .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
+        );
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.window_id(&handle).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_drags_preview_divider_and_cancel_ends_drag_through_bridge() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-touch-drag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let (mut app, handle) = mount_request(&dir, "touch_drag", &BTreeMap::new());
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let (row, toggle) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            (layout.row_rect(0, 0.0), layout.preview_toggle)
+        };
+        for (x, y) in [
+            (row.x + row.width / 2.0, row.y + row.height / 2.0),
+            (
+                toggle.x + toggle.width / 2.0,
+                toggle.y + toggle.height / 2.0,
+            ),
+        ] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &touch_event(id, TouchPhase::Down, x, y),
+                )
+                .unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &touch_event(id, TouchPhase::Up, x, y),
+                )
+                .unwrap();
+        }
+        let (divider_x, divider_y, target_x, other_x) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            let pane = layout.preview.expect("preview pane visible");
+            (
+                pane.x,
+                pane.y + pane.height / 2.0,
+                layout.surface.width - 8.0 - 320.0,
+                layout.surface.width - 8.0 - 420.0,
+            )
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Down, divider_x, divider_y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Motion, target_x, divider_y),
+            )
+            .unwrap();
+        assert_eq!(
+            app.backend
+                .window(&handle)
+                .map(|window| window.preview_width()),
+            Some(320.0)
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Cancel, target_x, divider_y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &touch_event(id, TouchPhase::Motion, other_x, divider_y),
+            )
+            .unwrap();
+        assert_eq!(
+            app.backend
+                .window(&handle)
+                .map(|window| window.preview_width()),
+            Some(320.0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

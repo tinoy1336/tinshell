@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use tinshell_app::{PointerKind, WindowEvent};
+use tinshell_app::{PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::Rect;
 use tinshell_ui::Modifiers;
 
@@ -212,9 +212,7 @@ pub fn handle_pointer(
     match kind {
         PointerKind::Enter | PointerKind::Motion => {
             if state.dragging_preview {
-                let layout = ChooserLayout::compute(window);
-                let asked = (layout.surface.width - 8.0 - x).max(0.0);
-                let _ = window.divider_drag(asked);
+                drag_preview(window, *x);
                 let hit = hit_test(window, state.filter_open, *x, *y);
                 state.hover = hover_for(&hit, state.filter_open);
                 return true;
@@ -233,18 +231,7 @@ pub fn handle_pointer(
         }
         PointerKind::Press(button) if *button == 0x110 => {
             let hit = hit_test(window, state.filter_open, *x, *y);
-            if state.filter_open
-                && !matches!(
-                    hit,
-                    ChooserHit::Filter | ChooserHit::FilterPopup | ChooserHit::FilterOption(_)
-                )
-            {
-                state.filter_open = false;
-                state.hover = hover_for(&ChooserHit::None, false);
-                return true;
-            }
-            state.hover = hover_for(&hit, state.filter_open);
-            press(window, state, hit, now)
+            begin_press(window, state, hit, now)
         }
         PointerKind::Release(button) if *button == 0x110 => {
             state.dragging_preview = false;
@@ -259,6 +246,71 @@ pub fn handle_pointer(
         }
         PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => false,
     }
+}
+
+/// Apply one touch event to a chooser window. Touch motion updates a divider
+/// drag without updating hover.
+pub fn handle_touch(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    event: &WindowEvent,
+) -> bool {
+    let WindowEvent::Touch { phase, x, y, .. } = event else {
+        return false;
+    };
+    let now = Instant::now();
+    match phase {
+        TouchPhase::Down => {
+            let hit = hit_test(window, state.filter_open, *x, *y);
+            begin_press(window, state, hit, now)
+        }
+        TouchPhase::Motion => {
+            if state.dragging_preview {
+                drag_preview(window, *x)
+            } else {
+                false
+            }
+        }
+        TouchPhase::Up => {
+            state.dragging_preview = false;
+            false
+        }
+        TouchPhase::Cancel => {
+            state.hover = ChooserHover {
+                filter_open: state.filter_open,
+                ..ChooserHover::default()
+            };
+            state.dragging_preview = false;
+            true
+        }
+    }
+}
+
+fn drag_preview(window: &mut ChooserWindow, x: f64) -> bool {
+    let layout = ChooserLayout::compute(window);
+    let asked = (layout.surface.width - 8.0 - x).max(0.0);
+    let _ = window.divider_drag(asked);
+    true
+}
+
+fn begin_press(
+    window: &mut ChooserWindow,
+    state: &mut PortalPointerState,
+    hit: ChooserHit,
+    now: Instant,
+) -> bool {
+    if state.filter_open
+        && !matches!(
+            hit,
+            ChooserHit::Filter | ChooserHit::FilterPopup | ChooserHit::FilterOption(_)
+        )
+    {
+        state.filter_open = false;
+        state.hover = hover_for(&ChooserHit::None, false);
+        return true;
+    }
+    state.hover = hover_for(&hit, state.filter_open);
+    press(window, state, hit, now)
 }
 
 fn press(
