@@ -19,6 +19,7 @@ tolerances, masks or perceptual thresholds.
 | `manifest/scenarios.json` | 525 pinned scenarios with expected image paths and status. |
 | `capture/capture-v1.sh` | Isolated reference capture pipeline for every captured scenario. |
 | `capture/snapshot-window.ts` | Shared GTK window snapshot helper with Cairo raw-buffer export. |
+| `capture/frame-driver.ts` | Manual frame clock for deterministic v1 animation captures: queues JS widget tick callbacks and pins `GLib.get_monotonic_time`. |
 | `capture/render-v1-dock-pill.ts` | Renders the v1 dock paint primitives to a transparent Cairo image. |
 | `capture/render-v1-card.ts` | Renders a v1 files card header through a GTK snapshot. |
 | `capture/render-v1-promptd.ts` | Renders promptd dialogs and polkit password prompts. |
@@ -105,7 +106,7 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 321 are captured and 204 remain scaffold
+The manifest holds 525 scenarios. 366 are captured and 159 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
@@ -120,8 +121,10 @@ performance temperature variants, dock clock transient volume, brightness and
 battery readouts, keyboard shift, caps, hover and pressed states, clipboard row
 hover, portal row hover and scrolled states, applet volume, brightness and
 battery readout variants, launcher keyboard navigation, scroll and row hover,
-and notification popup entrance frames. Every captured image is committed
-under `harness/expected/v1/` at scale 2.
+and notification popup entrance frames, applet panel opening and closing
+frames, dock panel opening and closing frames, dock overflow reveal and
+auto/hide collapse frames, and dock menu fade frames. Every captured image is
+committed under `harness/expected/v1/` at scale 2.
 
 ## Reference capture
 
@@ -211,19 +214,26 @@ captured scenario in the manifest is accepted as an argument.
   plain GTK window with fixed backend samples taken from the scenario manifest
   values. Panel states open through the shared surface router press path;
   hover states route an enter and motion at the applet centre, and pressed
-  states route a press. Battery, performance, media, volume, screengrab, wifi
-  and bluetooth value variants feed the matching backend readings; the playing
-  media redraw tick is stopped after settle so the fixed frame renders
-  deterministically. Readout variants set the applet render ring fill to 0 so
-  the value text replaces the ring. LockSession, power and keyboard variant rows
-  select the matching resting, hover, pressed or open panel state.
+  states route a press. Panel opening frames install the frame driver before
+  the press and pump the tick source at the manifest phase; panel closing frames
+  open the panel at full height, route enter and leave, advance the leave grace
+  timer, then pump the close animation at the manifest phase. Battery,
+  performance, media, volume, screengrab, wifi and bluetooth value variants feed
+  the matching backend readings; the playing media redraw tick is stopped after
+  settle so the fixed frame renders deterministically. Readout variants set the
+  applet render ring fill to 0 so the value text replaces the ring. LockSession,
+  power and keyboard variant rows select the matching resting, hover, pressed
+  or open panel state.
 - `dock-menu-*` mounts the old wifi, bluetooth and screengrab menu functions
   against fixed backend samples and captures the visible menu window's content.
   The shared menu shell renders at 560x296; the screengrab capture overlay
   renders its own 142x40 pill. Row-hover states send a motion enter to the first
   row's controller, and the wifi password-entry state presses the first network
   row so the old connect fallback opens the inline password entry. Clock and
-  date are pinned so the settings example filename is deterministic.
+  date are pinned so the settings example filename is deterministic. The menu
+  fade frames install the frame driver before the menu opens and pump the
+  shared window opacity fade at the manifest phase; those frames snapshot the
+  toplevel window so the window opacity is included.
 - `dock-pill-*`, `dock-overflow-*`, `dock-clock-*` and `dock-move-*` mount all
   twelve old applet modules, the overflow applet and the reference dock row
   coordinator with fixed backend samples. Reveal, move and clock states drive
@@ -233,7 +243,12 @@ captured scenario in the manifest is accepted as an argument.
   transient volume, brightness and battery readouts update the pinned backend
   sinks after mount and pin `timing.fadeAnim` to 0 so the settled readout paints
   without a frame-clock fade; the battery transient pins the charge to 65 and
-  switches the supply status to charging.
+  switches the supply status to charging. Reveal frames install the frame driver
+  before the overflow hover opens the panel and pump the reveal animation at the
+  manifest phase. Auto and hide collapse frames reveal to settle, close the
+  panel, advance the overflow idle timer, and pump the collapse animation at the
+  manifest phase. `dock-panel-open-*` and `dock-panel-close-*` render the volume
+  applet panel opening and closing at the manifest phase.
 
 `capture-v1.sh` exports the reference tree as `TINSHELL_HOME` so each app config store
 reads its schema and defaults from the read-only tree. Each scenario resets its
@@ -308,7 +323,7 @@ each capture against its committed image, then checks two failure paths:
 Last run result:
 
 ```text
-manifest: 525 scenarios, 304 captured
+manifest: 525 scenarios, 366 captured
 PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
@@ -327,6 +342,9 @@ PASS differing_pixels=0 total_pixels=1018400 dimensions=1340x760
 PASS differing_pixels=0 total_pixels=5184000 dimensions=2880x1800
 PASS differing_pixels=0 total_pixels=19040 dimensions=68x280
 PASS differing_pixels=0 total_pixels=153440 dimensions=548x280
+PASS differing_pixels=0 total_pixels=287840 dimensions=1028x280
+PASS differing_pixels=0 total_pixels=663040 dimensions=1120x592
+PASS differing_pixels=0 total_pixels=19040 dimensions=68x280
 PASS differing_pixels=0 total_pixels=287840 dimensions=1028x280
 PASS differing_pixels=0 total_pixels=663040 dimensions=1120x592
 FAIL differing_pixels=3 total_pixels=63840 bbox=10,20,21,21 max_channel_delta=255 diff_image=.../mutated.diff.png
@@ -385,33 +403,42 @@ window).
 
 ## Known limits
 
-- 321 of the 525 manifest entries are captured; the other 204 remain scaffold
+- 366 of the 525 manifest entries are captured; the other 159 remain scaffold
   entries.
 - Dock menu captures mount the shared 560x296 menu shell and the 142x40
-  screengrab capture pill. Menu fade frames, scrim open and closing states,
-  corner idle and pressed states (transparent or non-painted input surfaces),
-  wifi reconnect and forget-confirm, bluetooth reconnect, and screengrab
-  settings toggle-on and toggle-off stay scaffold.
+  screengrab capture pill. Menu fade frames are captured by pumping the shared
+  window opacity fade. Scrim open and closing states, corner idle and pressed
+  states (transparent or non-painted input surfaces), wifi reconnect and
+  forget-confirm, bluetooth reconnect, and screengrab settings toggle-on and
+  toggle-off stay scaffold. The v1 wifi menu has no reconnect row and forgets
+  immediately; the bluetooth menu has no reconnect state; the screengrab
+  settings menu renders its toggles only as part of the open menu.
 - Dock clock transient volume, brightness and battery readouts are captured.
   The v1 overflow dial has no cpu, ram, temperature or uptime transient readout,
   so `dock-clock-transient-cpu`, `dock-clock-transient-ram`,
-  `dock-clock-transient-temp` and `dock-clock-transient-uptime` stay scaffold;
-  the reappear animation frames (`dock-clock-reappear-t*`) need live fade timing
-  and stay scaffold.
+  `dock-clock-transient-temp` and `dock-clock-transient-uptime` stay scaffold.
+  The reappear rows stay scaffold because v1 arms a 2000 ms reappear timer and
+  then fades the clock over `timing.pillAnim` (300 ms), so the manifest
+  0/1000/2000 ms phases do not map onto the fade.
 - Dock applet captures mount the reference applet modules on the shared surface
-  with fixed backend samples. Still scaffold: mid-animation panel opening and
-  closing frames, touch states, transition series, move drag and committed-snap
-  frames, overflow reveal animation frames, dock-pill position hover rows
-  (volume is parked in overflow under auto mode), battery counter variant 6 (v1
-  formats elapsed time differently and only counts plugged-idle `Full` or `Not
-  charging`), battery variant 9 (no unavailable-battery state in the applet),
-  media variants 6 and 7 (hover action rows) and 9 (v1 despawns the applet with
-  no player), screengrab states other than idle, recording and the captured
-  hover/pressed panel states, wifi step-glyph rows (`wifiOff`, `wifiOn`,
-  `wifiReconnect`, `wifiOpen`, idle), bluetooth step-glyph rows, workspaces
-  tablet-off variant, keyboard tablet on and off variants, power
-  sleepBlocked/sleepAllowed rows (v1 paints those icons on lockSession) and
-  power menu-hover rows (v1 step panels have no pointer hover state).
+  with fixed backend samples. Panel opening and closing frames and dock panel
+  opening and closing frames are captured with the frame driver. Still
+  scaffold: touch states, transition series, move drag and committed-snap frames
+  (v1 drag follows pointer events directly and the release snap is a 200 ms
+  `moveSnap` fly with no phase in the rows), dock-pill position hover rows
+  (volume is parked in overflow under auto mode), `dock-hover-fade` rows (v1
+  hover opens the applet panel and has no separate hover fade), overflow
+  `show` collapse rows (show mode parks no applets, so no reveal session
+  exists), battery counter variant 6 (v1 formats elapsed time differently and
+  only counts plugged-idle `Full` or `Not charging`), battery variant 9 (no
+  unavailable-battery state in the applet), media variants 6 and 7 (hover
+  action rows) and 9 (v1 despawns the applet with no player), screengrab states
+  other than idle, recording and the captured hover/pressed panel states, wifi
+  step-glyph rows (`wifiOff`, `wifiOn`, `wifiReconnect`, `wifiOpen`, idle),
+  bluetooth step-glyph rows, workspaces tablet-off variant, keyboard tablet on
+  and off variants, power sleepBlocked/sleepAllowed rows (v1 paints those icons
+  on lockSession) and power menu-hover rows (v1 step panels have no pointer
+  hover state).
 - Notes has no session list, history list or markdown preview surface in v1.
   `notes-markdown-preview`, `notes-session-list`, `notes-history` and
   `notes-hover-row` stay scaffold.
@@ -437,8 +464,9 @@ window).
 - Launcher has no querying, history, preview or file-result surface in v1.
   `launcher-bang-search` leaves a rotating busy spinner while the bang preview
   fetch is pending; timing, long-content and open/close animation rows stay
-  scaffold. The row-hover state has no separate hover fill in v1, so its row
-  stays at the selected first row.
+  scaffold because v1 toggles the window visibility directly. The row-hover
+  state has no separate hover fill in v1, so its row stays at the selected first
+  row.
 - Promptd button-hover and entry focus states are captured. The remaining
   attempts, lockout, timeout, disabled and validation states need PAM
   validation or v1 has no such UI state; confirm and choice have no typed entry
@@ -446,9 +474,11 @@ window).
   animation state.
 - Notification popup entrance frames and the `notification-popup-in-*` alias
   rows are captured. Exit animation phases and `notification-popup-out-*`
-  aliases stay scaffold because the exit collapse lives in the popup slot
-  revealer; centre open animation frames stay scaffold; the centre clear-confirm
-  row has no v1 confirm state. The centre scrolled row is captured.
+  aliases stay scaffold because the exit collapse runs in a `Gtk.Revealer`
+  C frame-clock transition outside the JS tick driver; centre open animation
+  frames stay scaffold because v1 toggles the centre window visibility with no
+  fade; the centre clear-confirm row has no v1 confirm state. The centre scrolled
+  row is captured.
 - Portal loading has no v1 loading surface and stays scaffold. Row-hover and
   scrolled states are captured; the scrolled state uses the larger generated
   fixture folder.
@@ -456,12 +486,13 @@ window).
   row-hover state paints the same first-row selection because v1 has no
   separate row hover fill. Preview rows spawn the media viewer rather than a
   picker surface; persist-image toggles have no picker visual, delete is
-  immediate, and open animation rows stay scaffold.
+  immediate, and open animation rows stay scaffold because v1 shows and hides
+  the picker window directly.
 - Keyboard shift, caps, hover and pressed states are captured for the layouts
   that define them. The ctrl, alt and meta rows and thumbs-caps row have no key
   in the v1 layouts; repeat and touch states have no separate visual state;
-  show/hide animation rows need live frame scheduling, so those stay scaffold.
-  Polkit timeout and cancelled rows stay scaffold.
+  show/hide animation rows stay scaffold because v1 toggles window visibility
+  directly. Polkit timeout and cancelled rows stay scaffold.
 - The broadway display is 1024x768 logical, so clipboard and launcher widths
   derive from 1024 logical pixels while the keyboard width is pinned to 1440.
   Captured geometry rows record the actual rendered sizes.

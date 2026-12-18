@@ -81,7 +81,9 @@ timeout 480s bash "$HARNESS/capture/capture-v1.sh" --v1-root "$V1_ROOT" --out "$
   keyboard-standard-none launcher-results-apps portal-listing portal-error \
   notes-editing files-listing annotate-tool-rect media-image \
   greeter-login-empty applet-volume-panel-open dock-pill-bottom-middle-closed \
-  dock-overflow-auto-expanded dock-menu-wifi-open
+  dock-overflow-auto-expanded dock-menu-wifi-open \
+  applet-volume-panel-opening dock-overflow-reveal-f6-t100ms \
+  dock-menu-fade-f5-t90ms
 
 for pair in \
   "dock-pill-default:dock-pill-default.png" \
@@ -103,7 +105,10 @@ for pair in \
   "applet-volume-panel-open:applet-volume-panel-open.png" \
   "dock-pill-bottom-middle-closed:dock-pill-bottom-middle-closed.png" \
   "dock-overflow-auto-expanded:dock-overflow-auto-expanded.png" \
-  "dock-menu-wifi-open:dock-menu-wifi-open.png"; do
+  "dock-menu-wifi-open:dock-menu-wifi-open.png" \
+  "applet-volume-panel-opening:applet-volume-panel-opening.png" \
+  "dock-overflow-reveal-f6-t100ms:dock-overflow-reveal-f6-t100ms.png" \
+  "dock-menu-fade-f5-t90ms:dock-menu-fade-f5-t90ms.png"; do
   id="${pair%%:*}"
   file="${pair##*:}"
   expected="$HARNESS/expected/v1/$id.png"

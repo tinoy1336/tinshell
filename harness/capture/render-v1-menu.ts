@@ -15,6 +15,7 @@ import {
   openScreenGrabSettingsMenu,
 } from "@common/applets/screengrab/menu"
 import { openWifiMenu } from "@common/applets/wifi/menu"
+import { createFrameDriver } from "./frame-driver.ts"
 import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
 
 function env(name: string): string {
@@ -56,7 +57,10 @@ if (!entry) throw new Error(`unknown scenario ${scenario}`)
 const values: Record<string, any> = entry.state?.values ?? {}
 const menu = String(values.menu ?? "")
 const state = String(values.state ?? "")
+const fadePhaseMs = entry.state?.animation?.phase_ms
+const fadeCapture = typeof fadePhaseMs === "number" && /^dock-menu-fade-/.test(scenario)
 if (menu !== "screengrab-capture") GLib.get_monotonic_time = () => FIXED_US
+const fadeDriver = fadeCapture ? createFrameDriver(FIXED_US) : null
 
 const wifiNets = [
   { ssid: "FixtureNet", signal: 80, security: "WPA2", inUse: true },
@@ -328,6 +332,12 @@ if (passwordEntry) {
   if (!motion) throw new Error("menu row has no motion controller")
   motion.emit("enter", 10, 10)
   await delay(50)
+}
+
+if (fadeDriver) {
+  fadeDriver.pump(FIXED_US + Number(fadePhaseMs) * 1000)
+  GLib.setenv("TINSHELL_HARNESS_TARGET", "window", true)
+  await delay(80)
 }
 
 menuWin.queue_draw()

@@ -106,7 +106,7 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-menu-*|notification-popup-in-*)
+    dock-pill|card|clock-*|applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-menu-*|dock-panel-*|notification-popup-in-*)
       SCENARIOS+=("$1")
       shift
       ;;
@@ -611,7 +611,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-greeter.ts" \
         "$SCRATCH/render-v1-greeter.sh"
       ;;
-    applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*)
+    applet-*|dock-pill-*|dock-overflow-*|dock-move-*|dock-clock-*|dock-panel-*)
       snapshot_broadway "$scenario" \
         "$HARNESS/capture/render-v1-dock.ts" \
         "$SCRATCH/render-v1-dock.sh" \

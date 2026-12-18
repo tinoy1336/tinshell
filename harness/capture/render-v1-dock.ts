@@ -28,6 +28,7 @@ import mountScreenGrab from "@common/applets/screengrab"
 import mountVolume from "@common/applets/volume"
 import mountWifi from "@common/applets/wifi"
 import mountWorkspaces from "@common/applets/workspaces"
+import { createFrameDriver } from "./frame-driver.ts"
 import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
 
 const FIXED_MS = 1767268800000 // 2026-01-01T12:00:00Z
@@ -86,7 +87,7 @@ const entry = manifest.scenarios.find((item: any) => item.id === scenario)
 if (!entry) throw new Error(`unknown scenario ${scenario}`)
 const values: Record<string, any> = entry.state?.values ?? {}
 
-const rowScenario = scenario.startsWith("dock-")
+const rowScenario = scenario.startsWith("dock-") && !/^dock-panel-/.test(scenario)
 const applet: string = values.applets?.[0] ?? ""
 const singleApplet = !rowScenario
 const singlePanelOpen = /^applet-power-menu-open-4$/.test(scenario)
@@ -96,6 +97,11 @@ const singleHover =
 const singlePressed =
   (singleApplet && scenario === `applet-${applet}-pressed`) ||
   /^applet-lockSession-pressed-2$/.test(scenario)
+const panelPhase = singleApplet && values.panel === applet ? values.panel_phase : null
+const panelOpening = panelPhase === "opening"
+const panelClosing = panelPhase === "closing"
+const overflowRevealFrame = /^dock-overflow-reveal-f/.test(scenario)
+const overflowCollapseFrame = /^dock-overflow-(auto|show|hide)-collapsed-t/.test(scenario)
 
 const wifiIcons = [
   "wifiDisabled",
@@ -115,7 +121,12 @@ const wifiIcons = [
 const bluetoothIcons = ["bluetoothDisabled", "bluetoothIdle", "bluetoothConnected"]
 
 function supportedSingleApplet(): boolean {
-  if (scenario === `applet-${applet}-resting` || scenario === `applet-${applet}-panel-open`) {
+  if (
+    scenario === `applet-${applet}-resting` ||
+    scenario === `applet-${applet}-panel-open` ||
+    panelOpening ||
+    panelClosing
+  ) {
     return true
   }
   if (/^applet-volume-variant-[0-9]$/.test(scenario)) return true
@@ -141,9 +152,6 @@ function supportedSingleApplet(): boolean {
 }
 
 if (singleApplet) {
-  if (scenario.includes("-panel-opening") || scenario.includes("-panel-closing")) {
-    throw new Error(`mid-animation panel state is not captured: ${scenario}`)
-  }
   if (!supportedSingleApplet()) {
     throw new Error(`state variant is not captured: ${scenario}`)
   }
@@ -159,7 +167,9 @@ if (singleApplet) {
       scenario,
     ) ||
     /^dock-clock-overflow-(auto|show|hide)$/.test(scenario) ||
-    /^dock-clock-transient-(volume|brightness|battery)$/.test(scenario)
+    /^dock-clock-transient-(volume|brightness|battery)$/.test(scenario) ||
+    overflowRevealFrame ||
+    overflowCollapseFrame
   if (!supported) throw new Error(`row state is not captured: ${scenario}`)
 }
 
@@ -536,7 +546,26 @@ function singleAppletCenter(): { x: number; y: number } {
   }
 }
 
-if (singleApplet && (panelOpen || singlePanelOpen || singleHover || singlePressed)) {
+const animPhaseMs = Number(entry.state?.animation?.phase_ms ?? 0)
+if (panelOpening) {
+  const c = singleAppletCenter()
+  const baseUs = GLib.get_monotonic_time()
+  const driver = createFrameDriver(baseUs)
+  surface.route("press", c.x, c.y)
+  driver.pump(baseUs + animPhaseMs * 1000)
+  await delay(120)
+} else if (panelClosing) {
+  const c = singleAppletCenter()
+  surface.route("press", c.x, c.y)
+  await delay(900)
+  const baseUs = GLib.get_monotonic_time()
+  const driver = createFrameDriver(baseUs)
+  surface.route("enter", c.x, c.y)
+  surface.route("leave", 0, 0)
+  await delay(320)
+  driver.pump(baseUs + animPhaseMs * 1000)
+  await delay(120)
+} else if (singleApplet && (panelOpen || singlePanelOpen || singleHover || singlePressed)) {
   const c = singleAppletCenter()
   if (singleHover && !panelOpen && !singlePanelOpen && !singlePressed) {
     surface.route("enter", c.x, c.y)
@@ -547,7 +576,35 @@ if (singleApplet && (panelOpen || singlePanelOpen || singleHover || singlePresse
   await delay(900)
 } else if (rowScenario) {
   const mode = values.overflowMode ?? values.mode
-  if (scenario.endsWith("-expanded") && mode) {
+  if (overflowRevealFrame) {
+    const baseUs = GLib.get_monotonic_time()
+    const driver = createFrameDriver(baseUs)
+    const c = overflowCenter()
+    surface.route("enter", c.x, c.y)
+    await delay(100)
+    driver.pump(baseUs + animPhaseMs * 1000)
+    await delay(120)
+  } else if (overflowCollapseFrame) {
+    if (mode) {
+      dockRow.setMode(mode)
+      await delay(600)
+    }
+    const baseUs = GLib.get_monotonic_time()
+    const driver = createFrameDriver(baseUs)
+    const c = overflowCenter()
+    surface.route("enter", c.x, c.y)
+    await delay(100)
+    const settleBase = baseUs + 10_000_000
+    driver.pump(settleBase)
+    await delay(120)
+    surface.route("leave", 0, 0)
+    await delay(320)
+    const collapseBase = settleBase + 10_000_000
+    driver.pump(collapseBase)
+    await delay(3300)
+    driver.pump(collapseBase + animPhaseMs * 1000)
+    await delay(120)
+  } else if (scenario.endsWith("-expanded") && mode) {
     dockRow.setMode(mode)
     await delay(600)
     const c = overflowCenter()

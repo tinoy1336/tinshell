@@ -2268,14 +2268,14 @@
       "title": "Dock overflow auto collapsed at 0 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2307,9 +2307,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-auto-collapsed-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0323aab19539a31e7daa0cb0ec81ab29e654201a08b473132f749747bc2744a4",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2319,14 +2319,14 @@
       "title": "Dock overflow auto collapsed at 150 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2358,9 +2358,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-auto-collapsed-t150ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3033f59a687c52f2736e19413d5c6d4321ae29ed589cc806fcabf2e8f16563ef",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2370,14 +2370,14 @@
       "title": "Dock overflow auto collapsed at 300 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2409,9 +2409,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-auto-collapsed-t300ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fbc8098bf75f1f25143aae4053bb12492286e294dcb9efdb6c744bf92dc99d39",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2668,14 +2668,14 @@
       "title": "Dock overflow hide collapsed at 0 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2707,9 +2707,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-hide-collapsed-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "dbfe1c625e16d2eb7dba76474ce70379a86b1383320784af885f711a7b5d8091",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2719,14 +2719,14 @@
       "title": "Dock overflow hide collapsed at 150 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2758,9 +2758,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-hide-collapsed-t150ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "80917342f1a14ee7049608fe4ad1eebc60d7fb6c7205ed9cae18a712c865ea7b",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2770,14 +2770,14 @@
       "title": "Dock overflow hide collapsed at 300 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
@@ -2809,9 +2809,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-hide-collapsed-t300ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "df778695212fe64da4f7daa2a600764a728b26601ffddc84bd8ad3869dc23537",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3261,15 +3261,15 @@
       "title": "performance panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3290,9 +3290,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-performance-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b11ce3e6ae3cf3224911a7272e08237a82933276bc16dbe01f8adeb5f3c19d4e",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3338,15 +3338,15 @@
       "title": "performance panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3367,9 +3367,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-performance-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fbf351ef7cb6283c4a4badeec82c422d131386212130b3002b98da0df4506b1f",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3490,15 +3490,15 @@
       "title": "battery panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3519,9 +3519,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-battery-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "05a86ec842da42befd34f1f8fe9cf8506ecc85e82349041df6017da71e919a23",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3567,15 +3567,15 @@
       "title": "battery panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3596,9 +3596,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-battery-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fcb585516faed434c48706238d9d26ac186b119bf516e543e3dc4650009a0239",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3719,15 +3719,15 @@
       "title": "media panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3748,9 +3748,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-media-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "ed13bdd62038c0b9c4aafee42d2730ac43ccc1dbd8bd8fa59dcb4727864496eb",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3796,15 +3796,15 @@
       "title": "media panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3825,9 +3825,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-media-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "3321343353bb7b2ee369442bad16e691a8eaa7324288f3ec75f080cc308a991b",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3948,15 +3948,15 @@
       "title": "volume panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -3977,9 +3977,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "baf41629e6cb094dcf51c64da2c7671fbebe728c6572d92bab6921490b62191c",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4025,15 +4025,15 @@
       "title": "volume panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4054,9 +4054,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-volume-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c45c8a9b0c1f351d06de2e035f8ba315a12748cf4f9aed5785e6ea0b08f94aa6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4177,15 +4177,15 @@
       "title": "brightness panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4206,9 +4206,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "51d2ea76b0ab43610150ca05159ae2e8e9b4a43b6c62c255111c55f1e5ca7f39",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4254,15 +4254,15 @@
       "title": "brightness panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4283,9 +4283,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-brightness-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "851bbe60f91cd4c65d9e41794f65fd067b301942d5e5ea45efa42aa287e715cb",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4406,15 +4406,15 @@
       "title": "screengrab panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4435,9 +4435,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-screengrab-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2d6dc7654a308f584eae6eb78a09635868b72a411bd913da45bc8248d3370b90",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4483,15 +4483,15 @@
       "title": "screengrab panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4512,9 +4512,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-screengrab-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "8eb0293c39ac119ea4ae13aa49c83432fd8fba0519514153c37d78eb2fceeb6e",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4635,15 +4635,15 @@
       "title": "wifi panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4664,9 +4664,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-wifi-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "07dc6ef9e8e0682bf6fa7a16ac3500662c563c4bbe8b9e43a0c35a5d5accddd8",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4712,15 +4712,15 @@
       "title": "wifi panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4741,9 +4741,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-wifi-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2f927c52e64ce82928b7035e7792d1789cb24f3616ca65512bf33162258beac1",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4864,15 +4864,15 @@
       "title": "bluetooth panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4893,9 +4893,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-bluetooth-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "a22c90034cc7eecfc1e81e5fd4d35b2158de3a30ae52d61905eb4a72f9088e00",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -4941,15 +4941,15 @@
       "title": "bluetooth panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -4970,9 +4970,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-bluetooth-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4d27d6a19d31082e48a925309ba36cc3a721bf24c9689190915dd43faf13de57",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5093,15 +5093,15 @@
       "title": "workspaces panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5122,9 +5122,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2c45b3f8a896de63adbd4b7d6cb25043657c11b0fa0ad504799d83c398f064f8",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5170,15 +5170,15 @@
       "title": "workspaces panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5199,9 +5199,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-workspaces-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "5286acc33e3cbd49b280fb0722b23edf0b6cfed2d81f15868a3c644f9f3bb71a",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5322,15 +5322,15 @@
       "title": "keyboard panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5351,9 +5351,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-keyboard-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "fddec477cc97da23f23fbce282084c337354bc08ec0b18f5720e5702de42b03b",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5399,15 +5399,15 @@
       "title": "keyboard panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5428,9 +5428,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-keyboard-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "b1b8245e60a12a045c098a05c10ce9fce18587449fa46d5cbba6d8a852e359b1",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5551,15 +5551,15 @@
       "title": "lockSession panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5580,9 +5580,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-lockSession-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "40c4e5bec285bd5171501722a078c7c5bb2088ef60d413b71aac4a440c54c0d6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5628,15 +5628,15 @@
       "title": "lockSession panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5657,9 +5657,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-lockSession-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "87f32043151bf5709a53a554f2a5949984f3095a55a8a61a63c11d983f6cf2b0",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5780,15 +5780,15 @@
       "title": "power panel opening",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5809,9 +5809,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-power-panel-opening.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bc708885c157568d0df3345f9f1e6bf018aba6ea6371e242a2b6816f64583d50",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -5857,15 +5857,15 @@
       "title": "power panel closing",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
@@ -5886,9 +5886,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-power-panel-closing.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2b1d1d1b497e17f55cae9fee5195f90f1706ed09ad3f5faceafcacc29627608d",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11382,15 +11382,15 @@
       "title": "Dock menu fade at frame 0, 0 ms",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11409,9 +11409,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-fade-f0-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "329f24e2ac5ea2d6ab58888cdb5239c8e0fd4a9eba5b15e2ae13d279f96cdfb7",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11421,15 +11421,15 @@
       "title": "Dock menu fade at frame 5, 90 ms",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11448,9 +11448,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-fade-f5-t90ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "18ac3f417567a68d586b5799055f6d76e18c6b58500e80d8d121bb6c62ef0fc4",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11460,15 +11460,15 @@
       "title": "Dock menu fade at frame 11, 180 ms",
       "surface": "dock-menu",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 380,
-        "height": 420,
+        "width": 560,
+        "height": 296,
         "x": 0,
         "y": 0
       },
@@ -11487,9 +11487,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-menu-fade-f11-t180ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "9f5a0281558d53e2c110c24a05ce5a0f8333c18d77d6259fda31d4b1b3df2d82",
+        "dimensions": "1120x592",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18474,20 +18474,26 @@
       "title": "Transition dock-panel-open at frame 0, 0 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "opening",
           "animation_frame": 0,
           "animation_phase_ms": 0
         },
@@ -18499,9 +18505,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-open-f0-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0b4363ec10a28eb10eb9552417742c12eea0e8e50e195c5ec5624f8ff8dbc535",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18511,20 +18517,26 @@
       "title": "Transition dock-panel-open at frame 4, 75 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "opening",
           "animation_frame": 4,
           "animation_phase_ms": 75
         },
@@ -18536,9 +18548,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-open-f4-t75ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "6b7458d51b522f6cab1d51e9a1a8f18e44f78fa52b9cc00935d25b537cf5f43b",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18548,20 +18560,26 @@
       "title": "Transition dock-panel-open at frame 9, 150 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "opening",
           "animation_frame": 9,
           "animation_phase_ms": 150
         },
@@ -18573,9 +18591,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-open-f9-t150ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "baf41629e6cb094dcf51c64da2c7671fbebe728c6572d92bab6921490b62191c",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18585,20 +18603,26 @@
       "title": "Transition dock-panel-open at frame 14, 225 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "opening",
           "animation_frame": 14,
           "animation_phase_ms": 225
         },
@@ -18610,9 +18634,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-open-f14-t225ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "92943fb6255ee45ed931c70a6e0a11fd8de3ae6914d8de75262d94b954a85226",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18622,20 +18646,26 @@
       "title": "Transition dock-panel-open at frame 18, 300 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "opening",
           "animation_frame": 18,
           "animation_phase_ms": 300
         },
@@ -18647,9 +18677,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-open-f18-t300ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4fbfe43d062158014bc7bf464ea027876d11cd949e7567c21f78b7bfcdcd9ce6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18659,20 +18689,26 @@
       "title": "Transition dock-panel-close at frame 0, 0 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "closing",
           "animation_frame": 0,
           "animation_phase_ms": 0
         },
@@ -18684,9 +18720,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-close-f0-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "4fbfe43d062158014bc7bf464ea027876d11cd949e7567c21f78b7bfcdcd9ce6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18696,20 +18732,26 @@
       "title": "Transition dock-panel-close at frame 9, 150 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "closing",
           "animation_frame": 9,
           "animation_phase_ms": 150
         },
@@ -18721,9 +18763,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-close-f9-t150ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "c45c8a9b0c1f351d06de2e035f8ba315a12748cf4f9aed5785e6ea0b08f94aa6",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18733,20 +18775,26 @@
       "title": "Transition dock-panel-close at frame 18, 300 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
-        "height": 480,
+        "width": 34,
+        "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "applets": [
+            "volume"
+          ],
+          "panel": "volume",
+          "panel_phase": "closing",
           "animation_frame": 18,
           "animation_phase_ms": 300
         },
@@ -18758,9 +18806,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-panel-close-f18-t300ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "d50b52ac014509ef88f7e2bdc742e0e8e32714d4ef645f2bc207337ca5d6134d",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18881,20 +18929,36 @@
       "title": "Transition dock-overflow-reveal at frame 0, 0 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "performance",
+            "battery",
+            "media",
+            "volume",
+            "brightness",
+            "screengrab",
+            "wifi",
+            "bluetooth",
+            "workspaces",
+            "keyboard",
+            "lockSession",
+            "power"
+          ],
           "animation_frame": 0,
           "animation_phase_ms": 0
         },
@@ -18906,9 +18970,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-reveal-f0-t0ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "546c6cea11ee9b37b0a4d17f1ddfa5cebbc7bea905953e9aa1775c88efcb3fdc",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18918,20 +18982,36 @@
       "title": "Transition dock-overflow-reveal at frame 6, 100 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "performance",
+            "battery",
+            "media",
+            "volume",
+            "brightness",
+            "screengrab",
+            "wifi",
+            "bluetooth",
+            "workspaces",
+            "keyboard",
+            "lockSession",
+            "power"
+          ],
           "animation_frame": 6,
           "animation_phase_ms": 100
         },
@@ -18943,9 +19023,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-reveal-f6-t100ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "ec6edf087efa3df76e42cd29af659c8c165dbd536bea4f9bb3f318725d20d406",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18955,20 +19035,36 @@
       "title": "Transition dock-overflow-reveal at frame 12, 200 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "performance",
+            "battery",
+            "media",
+            "volume",
+            "brightness",
+            "screengrab",
+            "wifi",
+            "bluetooth",
+            "workspaces",
+            "keyboard",
+            "lockSession",
+            "power"
+          ],
           "animation_frame": 12,
           "animation_phase_ms": 200
         },
@@ -18980,9 +19076,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-reveal-f12-t200ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "88b4298e750e717a365e6c13102b83d18d1596a4874f15a17d98ef0e3820f2fb",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18992,20 +19088,36 @@
       "title": "Transition dock-overflow-reveal at frame 18, 300 ms",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 514,
         "height": 140,
         "x": 0,
         "y": 0
       },
       "state": {
         "values": {
+          "position": "bottom-middle",
+          "overflowMode": "auto",
+          "applets": [
+            "performance",
+            "battery",
+            "media",
+            "volume",
+            "brightness",
+            "screengrab",
+            "wifi",
+            "bluetooth",
+            "workspaces",
+            "keyboard",
+            "lockSession",
+            "power"
+          ],
           "animation_frame": 18,
           "animation_phase_ms": 300
         },
@@ -19017,9 +19129,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/dock-overflow-reveal-f18-t300ms.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "0b5fcc5465d0d86e9629f96779f709c4b9dfffa720789fc9b59592b42c72987e",
+        "dimensions": "1028x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

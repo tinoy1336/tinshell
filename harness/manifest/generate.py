@@ -352,6 +352,27 @@ CAPTURED.update({
     "notification-popup-in-f15-t240ms": ("notifications-popup", "notifications", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 360, 155),
 })
 
+for applet_name in APPLETS:
+    for phase in ["opening", "closing"]:
+        CAPTURED[f"applet-{applet_name}-panel-{phase}"] = (
+            "dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140
+        )
+for name in [
+    "dock-panel-open-f0-t0ms", "dock-panel-open-f4-t75ms", "dock-panel-open-f9-t150ms",
+    "dock-panel-open-f14-t225ms", "dock-panel-open-f18-t300ms",
+    "dock-panel-close-f0-t0ms", "dock-panel-close-f9-t150ms", "dock-panel-close-f18-t300ms",
+]:
+    CAPTURED[name] = ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 34, 140)
+for name in [
+    "dock-overflow-reveal-f0-t0ms", "dock-overflow-reveal-f6-t100ms",
+    "dock-overflow-reveal-f12-t200ms", "dock-overflow-reveal-f18-t300ms",
+    "dock-overflow-auto-collapsed-t0ms", "dock-overflow-auto-collapsed-t150ms", "dock-overflow-auto-collapsed-t300ms",
+    "dock-overflow-hide-collapsed-t0ms", "dock-overflow-hide-collapsed-t150ms", "dock-overflow-hide-collapsed-t300ms",
+]:
+    CAPTURED[name] = ("dock-pill", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 514, 140)
+for name in ["dock-menu-fade-f0-t0ms", "dock-menu-fade-f5-t90ms", "dock-menu-fade-f11-t180ms"]:
+    CAPTURED[name] = ("dock-menu", "dock", "gtk-broadway-cairo", "gtk-snapshot", "cairo", "v1-offscreen", 560, 296)
+
 scenarios: list[dict] = []
 seen: set[str] = set()
 
@@ -1483,20 +1504,21 @@ for name, surface, width, height, values, extra in greeter_states:
     )
 
 # Explicit sampled transitions.
+panel_values = {"position": "bottom-middle", "applets": ["volume"], "panel": "volume"}
 transitions = [
-    ("dock-panel-open", "dock-pill", "dock", 480, 480, [(0, 0), (4, 75), (9, 150), (14, 225), (18, 300)]),
-    ("dock-panel-close", "dock-pill", "dock", 480, 480, [(0, 0), (9, 150), (18, 300)]),
-    ("dock-hover-fade", "dock-pill", "dock", 480, 140, [(0, 0), (5, 90), (11, 180)]),
-    ("dock-overflow-reveal", "dock-pill", "dock", 480, 140, [(0, 0), (6, 100), (12, 200), (18, 300)]),
-    ("launcher-open", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)]),
-    ("launcher-close", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)]),
-    ("notification-popup-in", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160), (15, 240)]),
-    ("notification-popup-out", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160)]),
-    ("notifications-centre-open", "notifications-centre", "notifications", 500, 600, [(0, 0), (9, 150), (18, 300)]),
-    ("promptd-close", "promptd", "promptd", 460, 260, [(0, 0), (5, 90), (11, 180)]),
+    ("dock-panel-open", "dock-pill", "dock", 480, 480, [(0, 0), (4, 75), (9, 150), (14, 225), (18, 300)], {**panel_values, "panel_phase": "opening"}),
+    ("dock-panel-close", "dock-pill", "dock", 480, 480, [(0, 0), (9, 150), (18, 300)], {**panel_values, "panel_phase": "closing"}),
+    ("dock-hover-fade", "dock-pill", "dock", 480, 140, [(0, 0), (5, 90), (11, 180)], None),
+    ("dock-overflow-reveal", "dock-pill", "dock", 480, 140, [(0, 0), (6, 100), (12, 200), (18, 300)], {"position": "bottom-middle", "overflowMode": "auto", "applets": APPLETS}),
+    ("launcher-open", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)], None),
+    ("launcher-close", "launcher", "launcher", 620, 420, [(0, 0), (9, 150), (18, 300)], None),
+    ("notification-popup-in", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160), (15, 240)], None),
+    ("notification-popup-out", "notifications-popup", "notifications", 380, 110, [(0, 0), (5, 80), (10, 160)], None),
+    ("notifications-centre-open", "notifications-centre", "notifications", 500, 600, [(0, 0), (9, 150), (18, 300)], None),
+    ("promptd-close", "promptd", "promptd", 460, 260, [(0, 0), (5, 90), (11, 180)], None),
 ]
-for name, surface, app, width, height, points in transitions:
-    add_animation_series(name, f"Transition {name}", surface, app, width, height, points)
+for name, surface, app, width, height, points, values in transitions:
+    add_animation_series(name, f"Transition {name}", surface, app, width, height, points, values=values)
 
 manifest = {
     "schema_version": 1,
