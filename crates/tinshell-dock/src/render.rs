@@ -178,14 +178,14 @@ pub fn draw_pill_backdrop(
     config: &DockConfig,
     canvas: &Canvas,
     geometry: &DockGeometry,
-    band_len: f64,
+    strip_span: (f64, f64),
     panels: &[(f64, f64)],
     disc_slots: &[f64],
 ) {
     let th = config.layout.icon_size.round();
     let lg = config.layout.pill_height.round();
     let flush = if geometry.grow_dir < 0 { lg - th } else { 0.0 }.round();
-    let strip = band_rect(geometry, 0.0, band_len, flush, flush + th);
+    let strip = band_rect(geometry, strip_span.0, strip_span.1, flush, flush + th);
     let mut stadiums = Vec::new();
     for (slot, panel_oh) in panels {
         let oh = panel_oh.round().clamp(th, lg);
@@ -411,7 +411,7 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
         scene.config,
         canvas,
         scene.geometry,
-        scene.band_len,
+        (0.0, scene.band_len),
         &panels,
         &disc_slots,
     );

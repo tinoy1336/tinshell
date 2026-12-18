@@ -30,7 +30,7 @@ const APP_ORDER: [&str; 12] = [
 ];
 
 /// Every captured dock-pill scenario rendered by this module.
-pub const SCENARIOS: [&str; 179] = [
+pub const SCENARIOS: [&str; 221] = [
     "applet-battery-hover",
     "applet-battery-panel-open",
     "applet-battery-pressed",
@@ -210,6 +210,48 @@ pub const SCENARIOS: [&str; 179] = [
     "slice-clock-digital-stacked",
     "slice-clock-hover",
     "slice-clock-transient-volume",
+    "applet-battery-panel-closing",
+    "applet-battery-panel-opening",
+    "applet-bluetooth-panel-closing",
+    "applet-bluetooth-panel-opening",
+    "applet-brightness-panel-closing",
+    "applet-brightness-panel-opening",
+    "applet-keyboard-panel-closing",
+    "applet-keyboard-panel-opening",
+    "applet-lockSession-panel-closing",
+    "applet-lockSession-panel-opening",
+    "applet-media-panel-closing",
+    "applet-media-panel-opening",
+    "applet-performance-panel-closing",
+    "applet-performance-panel-opening",
+    "applet-power-panel-closing",
+    "applet-power-panel-opening",
+    "applet-screengrab-panel-closing",
+    "applet-screengrab-panel-opening",
+    "applet-volume-panel-closing",
+    "applet-volume-panel-opening",
+    "applet-wifi-panel-closing",
+    "applet-wifi-panel-opening",
+    "applet-workspaces-panel-closing",
+    "applet-workspaces-panel-opening",
+    "dock-overflow-auto-collapsed-t0ms",
+    "dock-overflow-auto-collapsed-t150ms",
+    "dock-overflow-auto-collapsed-t300ms",
+    "dock-overflow-hide-collapsed-t0ms",
+    "dock-overflow-hide-collapsed-t150ms",
+    "dock-overflow-hide-collapsed-t300ms",
+    "dock-overflow-reveal-f0-t0ms",
+    "dock-overflow-reveal-f6-t100ms",
+    "dock-overflow-reveal-f12-t200ms",
+    "dock-overflow-reveal-f18-t300ms",
+    "dock-panel-close-f0-t0ms",
+    "dock-panel-close-f9-t150ms",
+    "dock-panel-close-f18-t300ms",
+    "dock-panel-open-f0-t0ms",
+    "dock-panel-open-f14-t225ms",
+    "dock-panel-open-f18-t300ms",
+    "dock-panel-open-f4-t75ms",
+    "dock-panel-open-f9-t150ms",
 ];
 
 /// Render one captured dock scenario at scale 2.
@@ -250,7 +292,7 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
             &geometry,
             ICON,
             PILL,
-            ICON,
+            (0.0, ICON),
             &entries,
             None,
             Some(OverflowVisual::NotchClock),
@@ -258,6 +300,17 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     }
     if let Some(rest) = id.strip_prefix("slice-clock-") {
         return Some(render_slice_clock(&config, rest));
+    }
+    if let Some(rest) = id.strip_prefix("dock-panel-") {
+        return Some(render_dock_panel(&config, rest));
+    }
+    if let Some(rest) = id.strip_prefix("dock-overflow-reveal-") {
+        return Some(render_overflow_reveal(&config, rest));
+    }
+    if id.starts_with("dock-overflow-auto-collapsed-")
+        || id.starts_with("dock-overflow-hide-collapsed-")
+    {
+        return Some(render_overflow_collapse(&config, id));
     }
     if let Some(rest) = id.strip_prefix("applet-") {
         return Some(render_applet_scenario(&config, rest));
@@ -1355,19 +1408,29 @@ fn panel_icon_centre(geometry: &DockGeometry, icon_top: f64) -> f64 {
     }
 }
 
-fn paint_continuous_pill(canvas: &Canvas, config: &DockConfig, icon_centre: f64) {
+fn paint_continuous_pill(
+    canvas: &Canvas,
+    config: &DockConfig,
+    top_y: f64,
+    oh: f64,
+    icon_centre: f64,
+) {
     let cr = canvas.context();
     let cx = ICON / 2.0;
     let semi_r = ICON / 2.0;
-    let cap_bottom = PILL - semi_r;
+    let cap_bottom = top_y + oh - semi_r;
     let disc_top = icon_centre - semi_r;
     let _ = cr.save();
-    if disc_top > 0.5 {
+    if oh < PILL {
+        cr.rectangle(0.0, top_y, ICON, oh);
+        cr.clip();
+    }
+    if disc_top > top_y + 0.5 {
         cr.new_path();
-        cr.move_to(cx - semi_r, semi_r);
+        cr.move_to(cx - semi_r, top_y + semi_r);
         cr.arc(
             cx,
-            semi_r,
+            top_y + semi_r,
             semi_r,
             std::f64::consts::PI,
             2.0 * std::f64::consts::PI,
@@ -1390,35 +1453,39 @@ fn paint_continuous_pill(canvas: &Canvas, config: &DockConfig, icon_centre: f64)
     cr.line_to(cx + semi_r, cap_bottom);
     cr.arc(cx, cap_bottom, semi_r, 0.0, std::f64::consts::PI);
     cr.close_path();
-    let disc = config.appearance.disc;
     cr.set_source_rgba(
-        disc.rgb[0],
-        disc.rgb[1],
-        disc.rgb[2],
+        config.appearance.disc.rgb[0],
+        config.appearance.disc.rgb[1],
+        config.appearance.disc.rgb[2],
         effective_disc_alpha(config),
     );
     let _ = cr.fill();
     let _ = cr.restore();
 }
 
-fn paint_step_pill(canvas: &Canvas, config: &DockConfig, icon_centre: f64) {
+fn paint_step_pill(canvas: &Canvas, config: &DockConfig, top_y: f64, oh: f64, icon_centre: f64) {
     let cr = canvas.context();
     let cx = ICON / 2.0;
     let semi_r = ICON / 2.0;
-    let cap_bottom = PILL - semi_r;
+    let cap_bottom = top_y + oh - semi_r;
     let track = track_paint(config);
     let _ = cr.save();
     cr.new_path();
-    cr.rectangle(0.0, 0.0, ICON, PILL);
+    cr.rectangle(0.0, top_y, ICON, oh);
     cr.set_fill_rule(cairo::FillRule::EvenOdd);
     cr.new_sub_path();
     cr.arc(cx, icon_centre, semi_r, 0.0, std::f64::consts::TAU);
     cr.clip();
     cr.set_fill_rule(cairo::FillRule::Winding);
     cr.new_path();
-    cr.rectangle(cx - semi_r, semi_r, 2.0 * semi_r, icon_centre - semi_r);
+    cr.rectangle(
+        cx - semi_r,
+        top_y + semi_r,
+        2.0 * semi_r,
+        icon_centre - top_y - semi_r,
+    );
     cr.new_sub_path();
-    cr.arc(cx, semi_r, semi_r, 0.0, std::f64::consts::TAU);
+    cr.arc(cx, top_y + semi_r, semi_r, 0.0, std::f64::consts::TAU);
     set_paint(cr, track);
     let _ = cr.fill();
     cr.new_path();
@@ -1468,6 +1535,8 @@ fn paint_step_emojis(
     geometry: &DockGeometry,
     options: &[StepOption],
     skip_step0: bool,
+    fade: f64,
+    clip: Option<(f64, f64)>,
 ) {
     let horizontal = geometry.grow_axis == Axis::X;
     let (w, h) = if horizontal {
@@ -1475,6 +1544,15 @@ fn paint_step_emojis(
     } else {
         (ICON, PILL)
     };
+    let fade = fade.clamp(0.0, 1.0);
+    if fade <= 0.001 {
+        return;
+    }
+    let _ = cr.save();
+    if let Some((clip_top, clip_h)) = clip {
+        cr.rectangle(0.0, clip_top, w, clip_h);
+        cr.clip();
+    }
     let count = options.len() as f64;
     cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(config.fonts.icon_size);
@@ -1495,14 +1573,15 @@ fn paint_step_emojis(
         } else {
             pos - ext.height() / 2.0 - ext.y_bearing()
         };
-        cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], 0.4);
+        cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], 0.4 * fade);
         cr.move_to(tx + sh.offset, ty + sh.offset);
         let _ = cr.show_text(&option.emoji);
         let colour = option.colour;
-        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a.max(0.9));
+        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a.max(0.9) * fade);
         cr.move_to(tx, ty);
         let _ = cr.show_text(&option.emoji);
     }
+    let _ = cr.restore();
 }
 
 fn continuous_panel_state(
@@ -1562,7 +1641,7 @@ fn draw_panel(
         paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
             with_panel_transform(local, geometry, |cr| {
                 let inner = Canvas::new(cr);
-                paint_continuous_pill(&inner, config, icon_centre);
+                paint_continuous_pill(&inner, config, 0.0, PILL, icon_centre);
             });
         });
         let (ix, iy) = match geometry.grow_axis {
@@ -1596,7 +1675,7 @@ fn draw_panel(
     paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
         with_panel_transform(local, geometry, |cr| {
             let inner = Canvas::new(cr);
-            paint_step_pill(&inner, config, icon_centre);
+            paint_step_pill(&inner, config, 0.0, PILL, icon_centre);
         });
     });
     let (ix, iy) = match geometry.grow_axis {
@@ -1621,7 +1700,211 @@ fn draw_panel(
         }
     });
     paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
-        paint_step_emojis(local.context(), config, geometry, &options, skip_step0);
+        paint_step_emojis(
+            local.context(),
+            config,
+            geometry,
+            &options,
+            skip_step0,
+            1.0,
+            None,
+        );
+    });
+}
+
+fn panel_growth_oh(growth: f64) -> f64 {
+    (ICON + growth.clamp(0.0, 1.0) * (PILL - ICON)).round()
+}
+
+fn panel_icon_top_for_growth(geometry: &DockGeometry, oh: f64, target_iy: f64) -> f64 {
+    let top_y = if geometry.grow_dir < 0 {
+        PILL - oh
+    } else {
+        0.0
+    };
+    let lead = if geometry.grow_dir < 0 {
+        top_y
+    } else {
+        oh - ICON
+    };
+    let iy140 = if geometry.grow_dir < 0 {
+        target_iy.max(lead)
+    } else {
+        target_iy.min(lead)
+    };
+    let iy = if geometry.grow_dir < 0 {
+        (iy140 - lead).round()
+    } else {
+        iy140.round()
+    };
+    top_y + iy
+}
+
+fn overflow_clock_state(config: &DockConfig, fade: f64) -> ClockState {
+    let bands = crate::clock::battery_ring_bands(
+        60.0,
+        "Discharging",
+        &config.appearance.thresholds,
+        &config.appearance.ring_colours,
+        Some(80.0),
+    );
+    let mut state = ClockState::resting(DialTime::fixed(12, 0, 0)).with_notch(60.0, bands);
+    state.fade = fade.clamp(0.0, 1.0);
+    state
+}
+
+fn draw_overflow_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    cx: f64,
+    cy: f64,
+    ring_fill: f64,
+    clock_fade: f64,
+    angle: f64,
+) {
+    let rf = ring_fill.clamp(0.0, 1.0);
+    draw_disc(canvas.context(), cx, cy, ICON / 2.0, config.disc_paint());
+    let clock_on = config.appearance.clock.enabled && clock_fade > 0.001;
+    let caret_fade = if clock_on { 1.0 - clock_fade } else { 1.0 };
+    draw_caret_glyph(config, canvas, cx, cy, angle, rf * caret_fade);
+    if clock_on {
+        let state = overflow_clock_state(config, clock_fade * rf);
+        draw_clock_face(config, canvas, cx, cy, ICON / 2.0, &state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_growth(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    name: &str,
+    state: &AppletState,
+    step_index: usize,
+    growth: f64,
+    overflow_icon: OverflowIconState,
+) {
+    let growth = growth.clamp(0.0, 1.0);
+    let oh = panel_growth_oh(growth);
+    let top_y = if geometry.grow_dir < 0 {
+        PILL - oh
+    } else {
+        0.0
+    };
+    let continuous = matches!(name, "volume" | "brightness" | "battery" | "workspaces");
+    if continuous {
+        let (value, text_value, _) = continuous_panel_state(geometry, name, state);
+        let centre = model_centre_y(geometry, value, 0.0, 100.0);
+        let target_iy = (centre - ICON / 2.0).round();
+        let dock_icon_top = if geometry.grow_dir < 0 {
+            PILL - ICON
+        } else {
+            0.0
+        };
+        let travel = (dock_icon_top - target_iy).abs();
+        let risen = if travel > 0.001 {
+            ((oh - ICON) / travel).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ring_fill = (1.0 - risen).max(0.0);
+        let icon_top = panel_icon_top_for_growth(geometry, oh, target_iy);
+        let icon_local = icon_top - top_y;
+        paint_widget(canvas, slot, top_y, ICON, oh, |local| {
+            let cr = local.context();
+            let _ = cr.save();
+            if geometry.grow_dir > 0 {
+                cr.translate(0.0, oh);
+                cr.scale(1.0, -1.0);
+            }
+            let centre_local = if geometry.grow_dir < 0 {
+                icon_local + ICON / 2.0
+            } else {
+                oh - (icon_local + ICON / 2.0)
+            };
+            let inner = Canvas::new(cr);
+            paint_continuous_pill(&inner, config, 0.0, oh, centre_local);
+            let _ = cr.restore();
+        });
+        paint_widget(canvas, slot, icon_top, ICON, ICON, |local| {
+            draw_applet(
+                local,
+                config,
+                state,
+                ICON / 2.0,
+                ICON / 2.0,
+                ring_fill,
+                true,
+                Some(text_value),
+            );
+        });
+        return;
+    }
+    let (options, _, _) = step_options(config, geometry, name, state, step_index);
+    let count = options.len() as f64;
+    let centre = model_centre_y(geometry, step_index as f64, 0.0, count - 1.0);
+    let target_iy = (centre - ICON / 2.0).round();
+    let icon_top = panel_icon_top_for_growth(geometry, oh, target_iy);
+    let icon_local = icon_top - top_y;
+    let same_as_step0 = matches!(name, "media" | "lockSession");
+    let ring_fill = if same_as_step0 && step_index == 0 {
+        1.0
+    } else {
+        1.0 - growth
+    };
+    let skip_step0 = same_as_step0 && step_index == 0 && geometry.grow_axis == Axis::Y;
+    paint_widget(canvas, slot, top_y, ICON, oh, |local| {
+        let cr = local.context();
+        let _ = cr.save();
+        if geometry.grow_dir > 0 {
+            cr.translate(0.0, oh);
+            cr.scale(1.0, -1.0);
+        }
+        let centre_local = if geometry.grow_dir < 0 {
+            icon_local + ICON / 2.0
+        } else {
+            oh - (icon_local + ICON / 2.0)
+        };
+        let inner = Canvas::new(cr);
+        paint_step_pill(&inner, config, 0.0, oh, centre_local);
+        let _ = cr.restore();
+    });
+    paint_widget(canvas, slot, icon_top, ICON, ICON, |local| {
+        if name == "overflow" {
+            draw_overflow_icon(
+                local,
+                config,
+                ICON / 2.0,
+                ICON / 2.0,
+                ring_fill,
+                overflow_icon.clock_fade,
+                overflow_icon.caret_angle,
+            );
+        } else {
+            draw_applet(
+                local,
+                config,
+                state,
+                ICON / 2.0,
+                ICON / 2.0,
+                ring_fill,
+                false,
+                None,
+            );
+        }
+    });
+    paint_widget(canvas, slot, 0.0, ICON, PILL, |local| {
+        let clip = if oh < PILL { Some((top_y, oh)) } else { None };
+        paint_step_emojis(
+            local.context(),
+            config,
+            geometry,
+            &options,
+            skip_step0,
+            growth,
+            clip,
+        );
     });
 }
 
@@ -1730,6 +2013,56 @@ struct EntrySpec {
     name: String,
     slot: f64,
     state: AppletState,
+    intro: f64,
+    suppressed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OverflowIconState {
+    clock_fade: f64,
+    caret_angle: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PanelSpec<'a> {
+    name: &'a str,
+    slot: f64,
+    growth: f64,
+    overflow_icon: OverflowIconState,
+}
+
+impl<'a> PanelSpec<'a> {
+    fn settled(name: &'a str, slot: f64) -> Self {
+        Self {
+            name,
+            slot,
+            growth: 1.0,
+            overflow_icon: OverflowIconState {
+                clock_fade: 0.0,
+                caret_angle: 0.0,
+            },
+        }
+    }
+
+    fn animated(name: &'a str, slot: f64, growth: f64) -> Self {
+        Self {
+            name,
+            slot,
+            growth,
+            overflow_icon: OverflowIconState {
+                clock_fade: 0.0,
+                caret_angle: 0.0,
+            },
+        }
+    }
+
+    fn with_overflow_icon(mut self, clock_fade: f64, caret_angle: f64) -> Self {
+        self.overflow_icon = OverflowIconState {
+            clock_fade,
+            caret_angle,
+        };
+        self
+    }
 }
 
 fn closed_panel_for(name: &str) -> (usize, bool) {
@@ -1771,96 +2104,118 @@ fn paint_widget(
     let _ = cr.restore();
 }
 
+fn draw_closed_entry(
+    local: &Canvas,
+    config: &DockConfig,
+    entry: &EntrySpec,
+    overflow_visual: &Option<OverflowVisual>,
+) {
+    let cx = ICON / 2.0;
+    let cy = ICON / 2.0;
+    let cr = local.context();
+    if entry.name == "overflow" {
+        draw_disc(cr, cx, cy, ICON / 2.0, config.disc_paint());
+        match overflow_visual.clone().unwrap_or(OverflowVisual::Clock) {
+            OverflowVisual::Clock => {
+                let state = ClockState::resting(DialTime::fixed(12, 0, 0));
+                draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
+            }
+            OverflowVisual::NotchClock => {
+                let state = overflow_clock_state(config, 1.0);
+                draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
+            }
+            OverflowVisual::Caret(angle) => {
+                draw_caret_glyph(config, local, cx, cy, angle, 1.0);
+            }
+            OverflowVisual::State(state) => {
+                draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
+            }
+        }
+        return;
+    }
+    let value = match entry.name.as_str() {
+        "volume" => entry.state.volume,
+        "brightness" => entry.state.brightness,
+        "battery" => 80.0,
+        "workspaces" => (entry.state.workspace as f64 - 1.0) * 10.0,
+        _ => 0.0,
+    };
+    draw_applet(
+        local,
+        config,
+        &entry.state,
+        cx,
+        cy,
+        entry.state.ring_fill,
+        false,
+        Some(value),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frame(
     config: &DockConfig,
     geometry: &DockGeometry,
     width: f64,
     height: f64,
-    band_len: f64,
+    strip: (f64, f64),
     entries: &[EntrySpec],
-    panel: Option<(&str, f64)>,
+    panel: Option<PanelSpec<'_>>,
     overflow_visual: Option<OverflowVisual>,
 ) -> Result<Vec<u8>, UiError> {
     let target = RenderTarget::new(width, height, SCALE);
     HeadlessSurface::render_png(target, |canvas| {
         let panels: Vec<(f64, f64)> = panel
-            .map(|(_, slot)| vec![(slot, PILL)])
+            .map(|spec| vec![(spec.slot, panel_growth_oh(spec.growth))])
             .unwrap_or_default();
         let disc_slots: Vec<f64> = entries
             .iter()
-            .filter(|entry| panel.is_none_or(|(name, _)| entry.name != name))
+            .filter(|entry| !entry.suppressed && panel.is_none_or(|spec| entry.name != spec.name))
             .map(|entry| entry.slot)
             .collect();
         paint_widget(canvas, 0.0, 0.0, width, height, |local| {
-            draw_pill_backdrop(config, local, geometry, band_len, &panels, &disc_slots);
+            draw_pill_backdrop(config, local, geometry, strip, &panels, &disc_slots);
         });
         for entry in entries {
-            if let Some((panel_name, panel_slot)) = panel
-                && entry.name == panel_name
+            if let Some(spec) = panel
+                && entry.name == spec.name
             {
                 let (step_index, _) = closed_panel_for(&entry.name);
-                draw_panel(
-                    canvas,
-                    config,
-                    geometry,
-                    panel_slot,
-                    &entry.name,
-                    &entry.state,
-                    step_index,
-                );
+                if (spec.growth - 1.0).abs() < 1e-9 {
+                    draw_panel(
+                        canvas,
+                        config,
+                        geometry,
+                        spec.slot,
+                        &entry.name,
+                        &entry.state,
+                        step_index,
+                    );
+                } else {
+                    draw_panel_growth(
+                        canvas,
+                        config,
+                        geometry,
+                        spec.slot,
+                        &entry.name,
+                        &entry.state,
+                        step_index,
+                        spec.growth,
+                        spec.overflow_icon,
+                    );
+                }
                 continue;
             }
             let (x, y) = icon_xy(geometry, entry.slot);
             paint_widget(canvas, x, y, ICON, ICON, |local| {
-                let cx = ICON / 2.0;
-                let cy = ICON / 2.0;
-                let cr = local.context();
-                if entry.name == "overflow" {
-                    draw_disc(cr, cx, cy, ICON / 2.0, config.disc_paint());
-                    match overflow_visual.clone().unwrap_or(OverflowVisual::Clock) {
-                        OverflowVisual::Clock => {
-                            let state = ClockState::resting(DialTime::fixed(12, 0, 0));
-                            draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
-                        }
-                        OverflowVisual::NotchClock => {
-                            let bands = crate::clock::battery_ring_bands(
-                                60.0,
-                                "Discharging",
-                                &config.appearance.thresholds,
-                                &config.appearance.ring_colours,
-                                Some(80.0),
-                            );
-                            let state = ClockState::resting(DialTime::fixed(12, 0, 0))
-                                .with_notch(60.0, bands);
-                            draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
-                        }
-                        OverflowVisual::Caret(angle) => {
-                            draw_caret_glyph(config, local, cx, cy, angle, 1.0);
-                        }
-                        OverflowVisual::State(state) => {
-                            draw_clock_face(config, local, cx, cy, ICON / 2.0, &state);
-                        }
-                    }
-                    return;
+                let intro = entry.intro.clamp(0.0, 1.0);
+                if intro >= 1.0 {
+                    draw_closed_entry(local, config, entry, &overflow_visual);
+                } else if intro > 0.0 {
+                    local.paint_group(intro, |group| {
+                        draw_closed_entry(group, config, entry, &overflow_visual);
+                    });
                 }
-                let value = match entry.name.as_str() {
-                    "volume" => entry.state.volume,
-                    "brightness" => entry.state.brightness,
-                    "battery" => 80.0,
-                    "workspaces" => (entry.state.workspace as f64 - 1.0) * 10.0,
-                    _ => 0.0,
-                };
-                draw_applet(
-                    local,
-                    config,
-                    &entry.state,
-                    cx,
-                    cy,
-                    entry.state.ring_fill,
-                    false,
-                    Some(value),
-                );
             });
         }
     })
@@ -1879,6 +2234,8 @@ fn entry(name: &str, slot: f64, state: AppletState) -> EntrySpec {
         name: name.to_string(),
         slot,
         state,
+        intro: 1.0,
+        suppressed: false,
     }
 }
 
@@ -1937,7 +2294,7 @@ fn render_position(
             &geometry,
             width,
             height,
-            band_len,
+            (0.0, band_len),
             &entries,
             None,
             Some(OverflowVisual::NotchClock),
@@ -1974,9 +2331,9 @@ fn render_position(
                 &geometry,
                 width,
                 height,
-                band_len,
+                (0.0, band_len),
                 &entries,
-                Some(("overflow", overflow_slot)),
+                Some(PanelSpec::settled("overflow", overflow_slot)),
                 None,
             )
         } else {
@@ -1985,7 +2342,7 @@ fn render_position(
                 &geometry,
                 width,
                 height,
-                band_len,
+                (0.0, band_len),
                 &entries,
                 None,
                 Some(OverflowVisual::Caret(geometry_reveal_angle(&geometry))),
@@ -2068,7 +2425,7 @@ fn render_clock_transient(config: &DockConfig, kind: &str) -> Result<Vec<u8>, Ui
         &geometry,
         width,
         PILL,
-        width,
+        (0.0, width),
         &entries,
         None,
         Some(OverflowVisual::State(state)),
@@ -2097,7 +2454,7 @@ fn render_hide_expanded(config: &DockConfig) -> Result<Vec<u8>, UiError> {
         &geometry,
         width,
         PILL,
-        width,
+        (0.0, width),
         &entries,
         None,
         Some(OverflowVisual::Caret(geometry_reveal_angle(&geometry))),
@@ -2113,7 +2470,7 @@ fn render_move_collapsed(config: &DockConfig) -> Result<Vec<u8>, UiError> {
         &geometry,
         PILL,
         ICON,
-        ICON,
+        (0.0, ICON),
         &entries,
         None,
         Some(OverflowVisual::Caret(angle)),
@@ -2144,7 +2501,7 @@ fn render_move_snapped(config: &DockConfig) -> Result<Vec<u8>, UiError> {
         &geometry,
         PILL,
         height,
-        height,
+        (0.0, height),
         &entries,
         None,
         Some(OverflowVisual::Caret(angle)),
@@ -2166,7 +2523,7 @@ fn render_dock_pill_default(config: &DockConfig) -> Result<Vec<u8>, UiError> {
     let target = RenderTarget::new(width, PILL, SCALE);
     HeadlessSurface::render_png(target, |canvas| {
         let disc_slots: Vec<f64> = entries.iter().map(|entry| entry.slot).collect();
-        draw_pill_backdrop(config, canvas, &geometry, width, &[], &disc_slots);
+        draw_pill_backdrop(config, canvas, &geometry, (0.0, width), &[], &disc_slots);
         let cr = canvas.context();
         for entry in &entries {
             let (x, y) = icon_xy(&geometry, entry.slot);
@@ -2270,7 +2627,7 @@ fn render_slice_clock(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiErro
     let target = RenderTarget::new(width, PILL, SCALE);
     HeadlessSurface::render_png(target, |canvas| {
         let slots = [0.0, ICON + SPACING, 2.0 * (ICON + SPACING)];
-        draw_pill_backdrop(&config, canvas, &geometry, width, &[], &slots);
+        draw_pill_backdrop(&config, canvas, &geometry, (0.0, width), &[], &slots);
         let cr = canvas.context();
         let time = DialTime::fixed(12, 0, 0);
         // Volume slot uses the base ring colour in this paint path.
@@ -2339,9 +2696,235 @@ fn render_slice_clock(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiErro
     })
 }
 
-fn render_applet_scenario(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiError> {
-    let (name, panel_open, state) = parse_applet(rest);
+fn ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_quad_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        -1.0 + (4.0 - 2.0 * t) * t
+    }
+}
+
+fn ease_cubic_in(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t
+}
+
+fn parse_phase_ms(rest: &str) -> f64 {
+    rest.rsplit_once("-t")
+        .and_then(|(_, tail)| tail.strip_suffix("ms"))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+fn render_dock_panel(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiError> {
     let geometry = dock_geometry("bottom-middle", &config.layout);
+    let phase = parse_phase_ms(rest);
+    let pill_anim = config.timing.pill_anim;
+    let growth = if rest.starts_with("open-") {
+        (phase / pill_anim).clamp(0.0, 1.0)
+    } else if phase >= pill_anim {
+        0.0
+    } else {
+        1.0 - ease_cubic_in(phase / pill_anim)
+    };
+    let entries = vec![entry("volume", 0.0, AppletState::new("volume"))];
+    if rest.starts_with("close-") && phase >= pill_anim {
+        return render_frame(
+            config,
+            &geometry,
+            ICON,
+            PILL,
+            (0.0, ICON),
+            &entries,
+            None,
+            None,
+        );
+    }
+    render_frame(
+        config,
+        &geometry,
+        ICON,
+        PILL,
+        (0.0, ICON),
+        &entries,
+        Some(PanelSpec::animated("volume", 0.0, growth)),
+        None,
+    )
+}
+
+fn render_overflow_reveal(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiError> {
+    let phase = parse_phase_ms(rest);
+    let t = (phase / config.timing.pill_anim).clamp(0.0, 1.0);
+    let geometry = dock_geometry("bottom-middle", &config.layout);
+    let step = ICON + SPACING;
+    let width = 13.0 * ICON + 12.0 * SPACING;
+    let overflow_slot = 6.0 * step;
+    let visible = [
+        "performance",
+        "media",
+        "wifi",
+        "bluetooth",
+        "workspaces",
+        "keyboard",
+    ];
+    let hidden = [
+        "battery",
+        "volume",
+        "brightness",
+        "screengrab",
+        "lockSession",
+        "power",
+    ];
+    let mut entries: Vec<EntrySpec> = visible
+        .iter()
+        .enumerate()
+        .map(|(index, name)| entry(name, index as f64 * step, AppletState::new(name)))
+        .collect();
+    entries.push(entry(
+        "overflow",
+        overflow_slot,
+        AppletState::new("overflow"),
+    ));
+    let spread = ease_out_cubic(t);
+    let intro = ease_cubic_in(t);
+    for (index, name) in hidden.iter().enumerate() {
+        let target = overflow_slot + step * (index as f64 + 1.0);
+        let slot = overflow_slot + (target - overflow_slot) * spread;
+        let mut e = entry(name, slot, AppletState::new(name));
+        e.intro = intro;
+        entries.push(e);
+    }
+    let max_end = entries.iter().map(|e| e.slot + ICON).fold(ICON, f64::max);
+    let (resting, reveal_angle) = crate::layout::overflow_caret_angles(&geometry);
+    let caret_angle = resting + (reveal_angle - resting) * spread;
+    let clock_fade = 1.0 - ease_quad_in_out(t);
+    render_frame(
+        config,
+        &geometry,
+        width,
+        PILL,
+        (0.0, max_end.min(width)),
+        &entries,
+        Some(
+            PanelSpec::animated("overflow", overflow_slot, t)
+                .with_overflow_icon(clock_fade, caret_angle),
+        ),
+        None,
+    )
+}
+
+fn render_overflow_collapse(config: &DockConfig, id: &str) -> Result<Vec<u8>, UiError> {
+    let phase = parse_phase_ms(id);
+    let slide_ms = config.timing.appear_out_anim.max(config.timing.pill_anim);
+    let t = (phase / slide_ms).clamp(0.0, 1.0);
+    let geometry = dock_geometry("bottom-middle", &config.layout);
+    let step = ICON + SPACING;
+    let width = 13.0 * ICON + 12.0 * SPACING;
+    let overflow_slot = 6.0 * step;
+    let hide_mode = id.starts_with("dock-overflow-hide-");
+    let ease = ease_out_cubic(t);
+    let intro = 1.0 - ease;
+    let (resting, reveal_angle) = crate::layout::overflow_caret_angles(&geometry);
+    let caret_t = (phase / config.timing.appear_anim).clamp(0.0, 1.0);
+    let caret_angle = reveal_angle + (resting - reveal_angle) * ease_cubic_in(caret_t);
+    let mut entries: Vec<EntrySpec> = Vec::new();
+    if hide_mode {
+        for (index, name) in APP_ORDER.iter().enumerate() {
+            let to = step * (index as f64 + 1.0);
+            let slot = to * (1.0 - ease);
+            let mut e = entry(name, slot, AppletState::new(name));
+            e.intro = intro;
+            e.suppressed = true;
+            entries.push(e);
+        }
+        entries.push(entry("overflow", 0.0, AppletState::new("overflow")));
+    } else {
+        let visible = [
+            "performance",
+            "media",
+            "wifi",
+            "bluetooth",
+            "workspaces",
+            "keyboard",
+        ];
+        entries.extend(
+            visible
+                .iter()
+                .enumerate()
+                .map(|(index, name)| entry(name, index as f64 * step, AppletState::new(name))),
+        );
+        let hidden = [
+            "battery",
+            "volume",
+            "brightness",
+            "screengrab",
+            "lockSession",
+            "power",
+        ];
+        for (index, name) in hidden.iter().enumerate() {
+            let from = overflow_slot + step * (index as f64 + 1.0);
+            let slot = from + (overflow_slot - from) * ease;
+            let mut e = entry(name, slot, AppletState::new(name));
+            e.intro = intro;
+            e.suppressed = true;
+            entries.push(e);
+        }
+        entries.push(entry(
+            "overflow",
+            overflow_slot,
+            AppletState::new("overflow"),
+        ));
+    }
+    let max_end = entries.iter().map(|e| e.slot + ICON).fold(ICON, f64::max);
+    render_frame(
+        config,
+        &geometry,
+        width,
+        PILL,
+        (0.0, max_end.min(width)),
+        &entries,
+        None,
+        Some(OverflowVisual::Caret(caret_angle)),
+    )
+}
+
+fn render_applet_scenario(config: &DockConfig, rest: &str) -> Result<Vec<u8>, UiError> {
+    let geometry = dock_geometry("bottom-middle", &config.layout);
+    if let Some(name) = rest.strip_suffix("-panel-opening") {
+        let entries = vec![entry(name, 0.0, AppletState::new(name))];
+        let growth = 150.0 / config.timing.pill_anim;
+        return render_frame(
+            config,
+            &geometry,
+            ICON,
+            PILL,
+            (0.0, ICON),
+            &entries,
+            Some(PanelSpec::animated(name, 0.0, growth)),
+            None,
+        );
+    }
+    if let Some(name) = rest.strip_suffix("-panel-closing") {
+        let entries = vec![entry(name, 0.0, AppletState::new(name))];
+        let growth = 1.0 - ease_cubic_in(150.0 / config.timing.pill_anim);
+        return render_frame(
+            config,
+            &geometry,
+            ICON,
+            PILL,
+            (0.0, ICON),
+            &entries,
+            Some(PanelSpec::animated(name, 0.0, growth)),
+            None,
+        );
+    }
+    let (name, panel_open, state) = parse_applet(rest);
     let entries = vec![entry(&name, 0.0, state)];
     if panel_open {
         render_frame(
@@ -2349,9 +2932,9 @@ fn render_applet_scenario(config: &DockConfig, rest: &str) -> Result<Vec<u8>, Ui
             &geometry,
             ICON,
             PILL,
-            ICON,
+            (0.0, ICON),
             &entries,
-            Some((&name, 0.0)),
+            Some(PanelSpec::settled(&name, 0.0)),
             None,
         )
     } else if name == "overflow" {
@@ -2360,13 +2943,22 @@ fn render_applet_scenario(config: &DockConfig, rest: &str) -> Result<Vec<u8>, Ui
             &geometry,
             ICON,
             PILL,
-            ICON,
+            (0.0, ICON),
             &entries,
             None,
             Some(OverflowVisual::Clock),
         )
     } else {
-        render_frame(config, &geometry, ICON, PILL, ICON, &entries, None, None)
+        render_frame(
+            config,
+            &geometry,
+            ICON,
+            PILL,
+            (0.0, ICON),
+            &entries,
+            None,
+            None,
+        )
     }
 }
 
@@ -2699,7 +3291,7 @@ fn render_show_expanded(config: &DockConfig) -> Result<Vec<u8>, UiError> {
         &geometry,
         width,
         PILL,
-        width,
+        (0.0, width),
         &entries,
         None,
         Some(OverflowVisual::Clock),

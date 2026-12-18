@@ -228,6 +228,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dock-menu-screengrab-capture-open",
         "dock-menu-screengrab-settings-open",
         "dock-menu-screengrab-settings-row-hover",
+        "dock-menu-fade-f0-t0ms",
+        "dock-menu-fade-f5-t90ms",
+        "dock-menu-fade-f11-t180ms",
     ] {
         if let Some(result) = tinshell_dock::menu::render_scenario(id) {
             write_png(&out, &format!("{id}.png"), &result?)?;

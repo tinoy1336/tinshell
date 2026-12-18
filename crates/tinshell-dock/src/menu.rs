@@ -1,7 +1,7 @@
 //! Deterministic renders of the captured dock menu scenarios.
 
 use cairo::{FontSlant, FontWeight};
-use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle};
+use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::config::{ConfigColour, DockConfig};
@@ -181,6 +181,7 @@ fn draw_label_centered(
     size: f64,
     colour: Paint,
     max_width: Option<f64>,
+    clip_runs: bool,
 ) -> f64 {
     let mut style = TextStyle::new(size, colour);
     style.family = config.fonts.family.clone();
@@ -191,7 +192,11 @@ fn draw_label_centered(
     let layout = canvas.pango_layout_logical(text, &style);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = row.y + ((row.height - f64::from(pixel_h)) / 2.0).floor();
-    canvas.draw_layout(x, y, &layout);
+    if clip_runs {
+        draw_layout_by_runs(canvas, x, y, &layout);
+    } else {
+        canvas.draw_layout(x, y, &layout);
+    }
     canvas.layout_metrics(&layout).logical_width
 }
 
@@ -315,6 +320,7 @@ fn draw_menu_row(
     action: &Option<String>,
     status_role: Role,
     row_hovered: bool,
+    clip_runs: bool,
 ) {
     let menu = &config.appearance.menu;
     let text_colour = colour(config, if muted { Role::Muted } else { Role::Text });
@@ -389,6 +395,7 @@ fn draw_menu_row(
                 menu.font_size,
                 paint(status_colour, status_colour.alpha.min(1.0)),
                 None,
+                clip_runs,
             );
             right = right_edge - width;
         }
@@ -427,6 +434,7 @@ fn draw_menu_row(
         menu.font_size,
         paint(text_colour, text_colour.alpha.min(1.0)),
         Some(max_width),
+        clip_runs,
     );
 }
 
@@ -545,7 +553,7 @@ fn draw_password_entry_row(
     );
 }
 
-fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row) {
+fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, clip_runs: bool) {
     let menu = &config.appearance.menu;
     match &row.kind {
         RowKind::Menu {
@@ -596,6 +604,7 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row) {
                 action,
                 *status_role,
                 row.hovered,
+                clip_runs,
             );
         }
         RowKind::Info { text, role } => {
@@ -609,6 +618,7 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row) {
                 menu.font_size,
                 paint(col, col.alpha.min(1.0)),
                 Some((row_rect.width - ROW_L).max(0.0)),
+                clip_runs,
             );
         }
         RowKind::Spinner => {}
@@ -636,6 +646,77 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row) {
     }
 }
 
+fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
+    let measure = |canvas: &Canvas| -> f64 {
+        rows.iter()
+            .map(|row| natural_row_width(canvas, config, row))
+            .fold(0.0, f64::max)
+    };
+    let (_, cr) = Canvas::new_surface(8, 8).map_err(|e| UiError::Cairo(e.to_string()))?;
+    let canvas = Canvas::new(&cr);
+    let max_natural = measure(&canvas);
+    Ok(crate::panels::menu_panel_rect(
+        config,
+        rows.len(),
+        max_natural,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shell_menu_content(
+    canvas: &Canvas,
+    config: &DockConfig,
+    rows: &[Row],
+    panel: Rect,
+    scroll: f64,
+    scrollbar: bool,
+    scrollbar_range: (f64, f64),
+    clip_runs: bool,
+) {
+    let menu = &config.appearance.menu;
+    fill_rounded(
+        canvas,
+        panel,
+        menu.corner_radius,
+        paint(menu.bg, menu.bg.alpha),
+    );
+    let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
+    let row_width = (panel.width - 2.0 * MENU_PAD - if scrollbar { 2.0 } else { 0.0 }).max(0.0);
+    let clip_top = panel.y + MENU_PAD;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(panel.x + MENU_PAD, clip_top, row_width, inner_h);
+    cr.clip();
+    for (index, row) in rows.iter().enumerate() {
+        let y = clip_top + index as f64 * ROW_HEIGHT - scroll;
+        if y + ROW_HEIGHT <= clip_top || y >= clip_top + inner_h {
+            continue;
+        }
+        let row_rect = Rect::new(panel.x + MENU_PAD, y, row_width, ROW_HEIGHT);
+        draw_row(canvas, config, row_rect, row, clip_runs);
+    }
+    let _ = cr.restore();
+    if scrollbar {
+        let (value, content) = scrollbar_range;
+        let track = Rect::new(
+            panel.x + panel.width - MENU_PAD - 2.0,
+            clip_top,
+            2.0,
+            inner_h,
+        );
+        let thumb_h = 140.0_f64.min(track.height);
+        let max_offset = (content - inner_h).max(1.0);
+        let travel = (track.height - thumb_h).max(0.0);
+        let offset = ((value.clamp(0.0, max_offset) / max_offset) * travel).round();
+        let thumb = Rect::new(track.x, track.y + offset, 2.0, thumb_h);
+        canvas.fill_rounded_rect_masked(
+            thumb,
+            CornerRadii::uniform(1.0),
+            Paint::new(1.0, 1.0, 1.0, 0.22),
+        );
+    }
+}
+
 fn render_shell_menu(
     config: &DockConfig,
     rows: &[Row],
@@ -643,61 +724,70 @@ fn render_shell_menu(
     scrollbar: bool,
     scrollbar_range: (f64, f64),
 ) -> Result<Vec<u8>, UiError> {
-    let measure = |canvas: &Canvas| -> f64 {
-        rows.iter()
-            .map(|row| natural_row_width(canvas, config, row))
-            .fold(0.0, f64::max)
-    };
-    let max_natural = {
-        let (_, cr) = Canvas::new_surface(8, 8).map_err(|e| UiError::Cairo(e.to_string()))?;
-        let canvas = Canvas::new(&cr);
-        measure(&canvas)
-    };
-    let panel = crate::panels::menu_panel_rect(config, rows.len(), max_natural);
+    let panel = shell_menu_panel(config, rows)?;
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
     HeadlessSurface::render_png(target, |canvas| {
-        let menu = &config.appearance.menu;
-        fill_rounded(
+        draw_shell_menu_content(
             canvas,
+            config,
+            rows,
             panel,
-            menu.corner_radius,
-            paint(menu.bg, menu.bg.alpha),
+            scroll,
+            scrollbar,
+            scrollbar_range,
+            false,
         );
-        let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
-        let row_width = (panel.width - 2.0 * MENU_PAD - if scrollbar { 2.0 } else { 0.0 }).max(0.0);
-        let clip_top = panel.y + MENU_PAD;
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.rectangle(panel.x + MENU_PAD, clip_top, row_width, inner_h);
-        cr.clip();
-        for (index, row) in rows.iter().enumerate() {
-            let y = clip_top + index as f64 * ROW_HEIGHT - scroll;
-            if y + ROW_HEIGHT <= clip_top || y >= clip_top + inner_h {
-                continue;
-            }
-            let row_rect = Rect::new(panel.x + MENU_PAD, y, row_width, ROW_HEIGHT);
-            draw_row(canvas, config, row_rect, row);
-        }
-        let _ = cr.restore();
-        if scrollbar {
-            let (value, content) = scrollbar_range;
-            let track = Rect::new(
-                panel.x + panel.width - MENU_PAD - 2.0,
-                clip_top,
-                2.0,
-                inner_h,
-            );
-            let thumb_h = 140.0_f64.min(track.height);
-            let max_offset = (content - inner_h).max(1.0);
-            let travel = (track.height - thumb_h).max(0.0);
-            let offset = ((value.clamp(0.0, max_offset) / max_offset) * travel).round();
-            let thumb = Rect::new(track.x, track.y + offset, 2.0, thumb_h);
-            canvas.fill_rounded_rect_masked(
-                thumb,
-                CornerRadii::uniform(1.0),
-                Paint::new(1.0, 1.0, 1.0, 0.22),
-            );
-        }
+    })
+}
+
+fn ease_cubic_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+fn draw_window_csd(canvas: &Canvas, width: f64, height: f64) {
+    let outline = Rect::new(0.0, 0.0, width, height);
+    let radii = CornerRadii::uniform(12.0);
+    let layers = [
+        ((0.0, 2.0), 2.0, 8.0, 0.13),
+        ((0.0, 3.0), 10.0, 20.0, 0.09),
+        ((0.0, 6.0), 16.0, 32.0, 0.04),
+        ((0.0, 0.0), 1.0, 0.0, 0.05),
+    ];
+    for ((dx, dy), spread, blur, alpha) in layers {
+        canvas.fill_gsk_outset_shadow(
+            outline,
+            radii,
+            &GskShadow {
+                offset_x: dx,
+                offset_y: dy,
+                spread,
+                blur_radius: blur,
+                colour: Paint::new(0.0, 0.0, 0.0, alpha),
+            },
+        );
+    }
+    canvas.fill_gsk_border(outline, radii, 1.0, Paint::new(1.0, 1.0, 1.0, 0.07));
+}
+
+fn render_menu_fade(config: &DockConfig, phase_ms: f64) -> Result<Vec<u8>, UiError> {
+    let rows = wifi_rows(config, "dock-menu-wifi-open");
+    let panel = shell_menu_panel(config, &rows)?;
+    let t = (phase_ms / config.timing.menu_fade).clamp(0.0, 1.0);
+    let opacity = 0.01 + 0.99 * ease_cubic_in_out(t);
+    // GTK quantizes window opacity to eight bits before applying it.
+    let opacity = (opacity * 255.0).round() / 255.0;
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
+    HeadlessSurface::render_png(target, |canvas| {
+        canvas.paint_group(opacity, |group| {
+            draw_window_csd(group, SHELL_WIDTH, SHELL_HEIGHT);
+            // Window snapshots clip each text run to its ink box.
+            draw_shell_menu_content(group, config, &rows, panel, 0.0, false, (0.0, 0.0), true);
+        });
     })
 }
 
@@ -1092,6 +1182,9 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     let config = DockConfig::default();
     match id {
         "dock-menu-screengrab-capture-open" => Some(render_capture_overlay(&config)),
+        "dock-menu-fade-f0-t0ms" => Some(render_menu_fade(&config, 0.0)),
+        "dock-menu-fade-f5-t90ms" => Some(render_menu_fade(&config, 90.0)),
+        "dock-menu-fade-f11-t180ms" => Some(render_menu_fade(&config, 180.0)),
         "dock-menu-screengrab-settings-open" => Some(render_shell_menu(
             &config,
             &screengrab_settings_rows(&config, false),
@@ -1128,6 +1221,52 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
 mod tests {
     use super::*;
 
+    fn decode_rgba(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
+        let surface = tinshell_ui::image::decode_still(bytes).unwrap();
+        let width = surface.width();
+        let height = surface.height();
+        let stride = surface.stride();
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        surface
+            .with_data(|data| {
+                for y in 0..height {
+                    let row = (y * stride) as usize;
+                    rgba.extend_from_slice(&data[row..row + (width * 4) as usize]);
+                }
+            })
+            .unwrap();
+        (width, height, rgba)
+    }
+
+    #[test]
+    fn captured_menu_fade_scenarios_match_v1_cairo_pixels() {
+        for id in [
+            "dock-menu-fade-f0-t0ms",
+            "dock-menu-fade-f5-t90ms",
+            "dock-menu-fade-f11-t180ms",
+        ] {
+            let actual = render_scenario(id).unwrap().unwrap();
+            let expected = std::fs::read(format!(
+                "{}/../../harness/expected/v1/{id}.png",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let (expected_w, expected_h, expected_pixels) = decode_rgba(&expected);
+            let (actual_w, actual_h, actual_pixels) = decode_rgba(&actual);
+            assert_eq!(
+                (actual_w, actual_h),
+                (expected_w, expected_h),
+                "{id}: dimensions"
+            );
+            let differing = expected_pixels
+                .chunks_exact(4)
+                .zip(actual_pixels.chunks_exact(4))
+                .filter(|(left, right)| left != right)
+                .count();
+            assert_eq!(differing, 0, "{id}: differing pixels");
+        }
+    }
+
     #[test]
     fn captured_menu_scenarios_render_deterministically_at_manifest_sizes() {
         let ids = [
@@ -1145,6 +1284,9 @@ mod tests {
             ("dock-menu-screengrab-capture-open", 284, 80),
             ("dock-menu-screengrab-settings-open", 1120, 592),
             ("dock-menu-screengrab-settings-row-hover", 1120, 592),
+            ("dock-menu-fade-f0-t0ms", 1120, 592),
+            ("dock-menu-fade-f5-t90ms", 1120, 592),
+            ("dock-menu-fade-f11-t180ms", 1120, 592),
         ];
         for (id, width, height) in ids {
             let first = render_scenario(id).unwrap().unwrap();
