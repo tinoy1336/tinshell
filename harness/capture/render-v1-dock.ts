@@ -93,7 +93,7 @@ const singleApplet = !rowScenario
 const singlePanelOpen = /^applet-power-menu-open-4$/.test(scenario)
 const singleHover =
   (singleApplet && scenario === `applet-${applet}-hover`) ||
-  /^applet-(lockSession-hover-1|power-hover-1|keyboard-hover-4)$/.test(scenario)
+  /^applet-(lockSession-hover-1|power-hover-1|keyboard-hover-4|screengrab-hover-1)$/.test(scenario)
 const singlePressed =
   (singleApplet && scenario === `applet-${applet}-pressed`) ||
   /^applet-lockSession-pressed-2$/.test(scenario)

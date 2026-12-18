@@ -1,11 +1,13 @@
 // Renders the reference launcher states with the Launcher component under
 // gtk4-broadwayd and Gsk.CairoRenderer. Application rows come from the
-// generated fixture desktop entries in the isolated XDG data directory.
+// generated fixture desktop entries in the isolated XDG data directory. Bang
+// preview states replace the Soup session with a fixed payload.
 
 import Gdk from "gi://Gdk?version=4.0"
 import Gio from "gi://Gio"
 import GLib from "gi://GLib"
 import Gtk from "gi://Gtk?version=4.0"
+import Soup from "gi://Soup"
 import { createRoot } from "ags"
 import theme from "@common/shell/theme.css"
 import Launcher, { launcherControl } from "@apps/launcher/Launcher"
@@ -13,11 +15,69 @@ import { buildLauncherEmojiCss } from "@apps/launcher/emoji-style"
 import { reload as appsReload } from "@apps/launcher/sources/apps"
 import { recordGlyph } from "@common/emoji/recency"
 import style from "@apps/launcher/style.css"
+import { createFrameDriver } from "./frame-driver.ts"
 import { prepareHeadlessWindow, snapshotWindow } from "./snapshot-window.ts"
 
 const scenario = GLib.getenv("TINSHELL_HARNESS_SCENARIO") ?? "launcher-empty"
 const FIXED_MS = 1767268800000
+const FIXED_MONO_US = 1_000_000_000
 Date.now = () => FIXED_MS
+
+const WIKI_TINSHELL_RESPONSE = JSON.stringify({
+  batchcomplete: "",
+  query: {
+    pages: {
+      "1": {
+        pageid: 1,
+        ns: 0,
+        title: "Tinshell",
+        index: 1,
+        extract: "Tinshell is a fixture desktop shell used for deterministic harness captures.",
+      },
+    },
+  },
+})
+
+function installSoupStub(pending: boolean): void {
+  class FakeMessage {
+    url: string
+    request_headers = { append: (_name: string, _value: string) => {} }
+    constructor(url: string) {
+      this.url = url
+    }
+    get_status(): number {
+      return 200
+    }
+  }
+  class FakeSession {
+    user_agent = ""
+    timeout = 0
+    bytes: any = null
+    send_and_read_async(
+      msg: any,
+      _priority: number,
+      _cancellable: any,
+      callback: (session: FakeSession, result: any) => void,
+    ): void {
+      if (pending) return
+      const payload = String(msg?.url ?? "").includes("en.wikipedia.org/w/api.php")
+        ? WIKI_TINSHELL_RESPONSE
+        : '{"batchcomplete":""}'
+      this.bytes = GLib.Bytes.new(payload)
+      GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        callback(this, null)
+        return GLib.SOURCE_REMOVE
+      })
+    }
+    send_and_read_finish(_result: any): any {
+      return this.bytes
+    }
+  }
+  ;(Soup as any).Session = FakeSession
+  ;(Soup as any).Message = {
+    new: (_method: string, url: string) => new FakeMessage(url),
+  }
+}
 
 Gtk.init()
 const display = Gdk.Display.get_default()
@@ -34,6 +94,12 @@ Gtk.StyleContext.add_provider_for_display(
   provider,
   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
 )
+
+if (scenario === "launcher-bang-search" || scenario === "launcher-bang-preview") {
+  installSoupStub(scenario === "launcher-bang-search")
+}
+const bangSearchFrameDriver =
+  scenario === "launcher-bang-search" ? createFrameDriver(FIXED_MONO_US) : null
 
 let win: any
 createRoot(() => {
@@ -108,6 +174,8 @@ else if (scenario === "launcher-emoji-grid") {
   recordGlyph("🐱", 50)
   recordGlyph("🚀", 50)
   control.emoji()
+} else if (scenario === "launcher-bang-search" || scenario === "launcher-bang-preview") {
+  query = "!w tinshell"
 } else {
   throw new Error(`unknown launcher scenario ${scenario}`)
 }
@@ -151,7 +219,11 @@ function keyControllers(widget: any): any[] {
 
 await delay(settleMs)
 
-if (scenario === "launcher-keyboard-navigation") {
+if (scenario === "launcher-bang-search" && bangSearchFrameDriver) {
+  // Settle the card height and pin the busy spinner at one full turn.
+  bangSearchFrameDriver.pump(FIXED_MONO_US + 2_500_000)
+  await delay(100)
+} else if (scenario === "launcher-keyboard-navigation") {
   const entry = findEntries(win)[0]
   const key = entry ? keyControllers(entry)[0] : null
   if (!key) throw new Error("launcher entry has no key controller")

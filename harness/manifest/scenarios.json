@@ -7665,14 +7665,14 @@
       "title": "screengrab applet hover-1",
       "surface": "dock-pill",
       "app": "dock",
-      "tier": "cairo-draw",
+      "tier": "gtk-broadway-cairo",
       "capture": {
-        "tool": "cairo-surface",
+        "tool": "gtk-snapshot",
         "renderer": "cairo",
-        "reference": "v1-cairo"
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 480,
+        "width": 34,
         "height": 140,
         "x": 0,
         "y": 0
@@ -7688,9 +7688,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/applet-screengrab-hover-1.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "91259952916eaae6c0457e138454084e378aec23d7d9e10ae101b003737a4215",
+        "dimensions": "68x280",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11914,15 +11914,15 @@
       "title": "Launcher bang-search",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 84,
         "x": 0,
         "y": 0
       },
@@ -11934,9 +11934,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-bang-search.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "bb6292a084590b3e36f88f1327f7429945353b716aac0c8346f143f574c9cf16",
+        "dimensions": "590x168",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11946,15 +11946,15 @@
       "title": "Launcher bang-preview",
       "surface": "launcher",
       "app": "launcher",
-      "tier": "gtk-wayland-gl",
+      "tier": "gtk-broadway-cairo",
       "capture": {
         "tool": "gtk-snapshot",
-        "renderer": "gl",
-        "reference": "v1-gl"
+        "renderer": "cairo",
+        "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 620,
-        "height": 420,
+        "width": 295,
+        "height": 97,
         "x": 0,
         "y": 0
       },
@@ -11967,9 +11967,9 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-bang-preview.png",
-        "sha256": null,
-        "dimensions": null,
-        "status": "scaffold",
+        "sha256": "2da3d9ee57abc96c4f6ca1f17a7b9dcf4c93f1c438f3be73790126193167275b",
+        "dimensions": "590x194",
+        "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

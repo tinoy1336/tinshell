@@ -111,7 +111,7 @@ Regenerate after editing the tables:
 python3 harness/manifest/generate.py
 ```
 
-The manifest holds 525 scenarios. 366 are captured and 159 remain scaffold
+The manifest holds 525 scenarios. 369 are captured and 156 remain scaffold
 entries. Captured scenarios cover the dock pill and clock renders, the files
 card, promptd dialogs and error states, polkit prompts, notification popups and
 the notification centre, clipboard picker states, keyboard layouts, launcher
@@ -126,6 +126,7 @@ performance temperature variants, dock clock transient volume, brightness and
 battery readouts, keyboard shift, caps, hover and pressed states, clipboard row
 hover, portal row hover and scrolled states, applet volume, brightness and
 battery readout variants, launcher keyboard navigation, scroll and row hover,
+bang search and preview states, the screengrab hover value variant,
 and notification popup entrance frames, applet panel opening and closing
 frames, dock panel opening and closing frames, dock overflow reveal and
 auto/hide collapse frames, and dock menu fade frames. Every captured image is
@@ -189,7 +190,10 @@ captured scenario in the manifest is accepted as an argument.
   row-hover write extra generated term desktop entries into the isolated data
   directory before indexing; keyboard navigation emits two Down keys on the
   entry key controller, scroll results sets the result scroller adjustment to
-  240, and row-hover sets `PRELIGHT` on the second result row.
+  240, and row-hover sets `PRELIGHT` on the second result row. Bang states
+  replace the Soup session with a fixed Wikipedia payload; `launcher-bang-search`
+  keeps the fetch pending and pins the monotonic clock and frame driver so the
+  busy spinner paints at a fixed phase.
 - `portal-*` builds the old chooser window through `createChooserWindow` with the
   pinned fixture folder. The chooser runs inside a private mount namespace with a
   fixed 64 MiB tmpfs at `/tmp/tinshell-harness-portal`, so the breadcrumb path
@@ -328,7 +332,7 @@ each capture against its committed image, then checks two failure paths:
 Last run result:
 
 ```text
-manifest: 525 scenarios, 366 captured
+manifest: 525 scenarios, 369 captured
 PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
@@ -408,8 +412,8 @@ window).
 
 ## Known limits
 
-- 366 of the 525 manifest entries are captured; the other 159 remain scaffold
-  entries.
+- 369 of the 525 manifest entries are captured; the other 156 remain scaffold
+  entries, classified in the Remaining scaffold rows section.
 - Dock menu captures mount the shared 560x296 menu shell and the 142x40
   screengrab capture pill. Menu fade frames are captured by pumping the shared
   window opacity fade. Scrim open and closing states, corner idle and pressed
@@ -466,12 +470,12 @@ window).
   v1 (the session row is always visible), `greeter-login-power-hover` has no
   power control in the card, and unlocking and error-shake rows have no v1
   animation state.
-- Launcher has no querying, history, preview or file-result surface in v1.
-  `launcher-bang-search` leaves a rotating busy spinner while the bang preview
-  fetch is pending; timing, long-content and open/close animation rows stay
-  scaffold because v1 toggles the window visibility directly. The row-hover
-  state has no separate hover fill in v1, so its row stays at the selected first
-  row.
+- Launcher has no querying, history, preview pane or file-result view in v1.
+  `launcher-bang-search` and `launcher-bang-preview` are captured with a fixed
+  Soup payload and a pinned spinner phase. Time parsing, long-content and
+  open/close animation rows stay scaffold because v1 toggles the window
+  visibility directly. The row-hover state has no separate hover fill in v1, so
+  its row stays at the selected first row.
 - Promptd button-hover and entry focus states are captured. The remaining
   attempts, lockout, timeout, disabled and validation states need PAM
   validation or v1 has no such UI state; confirm and choice have no typed entry
@@ -512,6 +516,83 @@ window).
 - The nested compositor output size is constrained by the parent compositor's
   window placement. The card geometry is pinned by a Hyprland window rule, so
   captures do not depend on the output size.
-- Compositor blur and wallpaper scenarios in the manifest are not captured yet.
+- The manifest has no compositor blur or wallpaper scenario; those defaults are
+  metadata only.
 - No user config, clipboard, notification, session or image data is used as a
   fixture. All fixtures are generated or copied from shipped defaults.
+
+## Remaining scaffold rows
+
+Every remaining scaffold row is classified by the v1 behaviour that prevents a
+deterministic Cairo reference capture.
+
+- Dock: `dock-pill-bottom-middle-hover`, `dock-pill-bottom-left-hover`, `dock-pill-bottom-right-hover`, `dock-pill-top-middle-hover`, `dock-pill-top-left-hover`, `dock-pill-top-right-hover`, `dock-pill-left-middle-hover`, `dock-pill-left-top-hover`, `dock-pill-left-bottom-hover`, `dock-pill-right-middle-hover`, `dock-pill-right-top-hover`, `dock-pill-right-bottom-hover`. Volume is parked in overflow under auto mode, so the closed row has no volume icon to hover.
+- Dock: `dock-overflow-show-collapsed-t0ms`, `dock-overflow-show-collapsed-t150ms`, `dock-overflow-show-collapsed-t300ms`. Show mode parks no applets, so no reveal session or collapse animation exists.
+- Dock: `dock-move-dragging-t100ms`, `dock-move-dragging-t200ms`. The v1 drag follows pointer events directly and the manifest pins no pointer path.
+- Dock: `dock-move-committed-snap`. The v1 commit runs a 200 ms magnet fly and the row carries no animation phase.
+- Dock: `dock-hover-fade-f0-t0ms`, `dock-hover-fade-f5-t90ms`, `dock-hover-fade-f11-t180ms`. A hover opens the applet panel; v1 has no separate hover fade.
+- Dock applets: `applet-battery-variant-6`. The v1 charger counter runs only for plugged-idle Full or Not charging; status Charging paints the idle glyph instead of the 1:02 counter.
+- Dock applets: `applet-battery-variant-9`. The battery applet has no unavailable reading state; the greeter strip gates the cell before mounting.
+- Dock applets: `applet-media-variant-6`, `applet-media-variant-7`. The closed media applet has no previous or next hover action; the panel steps have no pointer hover state.
+- Dock applets: `applet-media-variant-9`. A missing player despawns the media applet, leaving no visible applet window.
+- Dock applets: `applet-screengrab-capture-mode-step-2`, `applet-screengrab-still-3`, `applet-screengrab-video-4`, `applet-screengrab-menu-open-8`, `applet-screengrab-settings-open-9`, `applet-screengrab-after-capture-10`. The closed screengrab icon has only fixed idle and recording states; capture mode, still, video, menu open, settings open and after-capture are separate windows or absent states (the menus are captured under dock-menu-*).
+- Dock applets: `applet-wifi-wifiOff-13`, `applet-wifi-wifiOn-14`, `applet-wifi-wifiReconnect-15`, `applet-wifi-wifiOpen-16`, `applet-wifi-idle-17`. wifiOff, wifiOn, wifiReconnect and wifiOpen are open-panel step glyphs, not closed icon states; idle has no visual state.
+- Dock applets: `applet-bluetooth-bluetoothOff-3`, `applet-bluetooth-bluetoothOn-4`, `applet-bluetooth-bluetoothReconnect-5`, `applet-bluetooth-bluetoothOpen-6`. bluetoothOff, bluetoothOn, bluetoothReconnect and bluetoothOpen are open-panel step glyphs, not closed icon states.
+- Dock applets: `applet-workspaces-variant-12`. Tablet mode false deactivates and hides the applet; no applet window is painted.
+- Dock applets: `applet-keyboard-tablet-on-2`, `applet-keyboard-tablet-off-3`. Tablet mode only toggles applet visibility and paints the same fixed glyph; tablet-off hides the applet and has no visible window.
+- Dock applets: `applet-power-sleepBlocked-2`, `applet-power-sleepAllowed-3`. These glyphs belong to the lockSession inhibit state; the power applet never paints them.
+- Dock applets: `applet-power-menu-hover-5`, `applet-power-menu-hover-6`, `applet-power-menu-hover-7`. v1 step panels have no pointer hover state.
+- Dock clock: `dock-clock-transient-cpu`, `dock-clock-transient-ram`, `dock-clock-transient-temp`, `dock-clock-transient-uptime`. The overflow dial has transient readouts only for volume, brightness and battery.
+- Dock clock: `dock-clock-reappear-t0ms`, `dock-clock-reappear-t1000ms`, `dock-clock-reappear-t2000ms`. v1 hides the clock on overflow hover, waits reappearMs (2000 ms), then fades over pillAnim; the manifest 0, 1000 and 2000 ms phases do not match the timer-plus-fade timeline.
+- Dock menus: `dock-menu-wifi-reconnect`. The v1 wifi menu has no reconnect row or state.
+- Dock menus: `dock-menu-wifi-forget-confirm`. Forget runs immediately; there is no confirm state.
+- Dock menus: `dock-menu-bluetooth-reconnect`. The v1 bluetooth menu has no reconnect state.
+- Dock menus: `dock-menu-screengrab-settings-toggle-on`, `dock-menu-screengrab-settings-toggle-off`. The settings menu renders four independent toggle rows together; there is no single-toggle state.
+- Dock menus: `dock-menu-scrim-open`, `dock-menu-scrim-closing-t90ms`. The scrim is a fully transparent click-dismiss input layer; it paints nothing and has no close animation.
+- Dock menus: `dock-corner-idle`, `dock-corner-pressed`. The corner cancel window is an invisible input-only window; both states paint nothing.
+- Launcher: `launcher-querying`. Ordinary app search is synchronous; the busy spinner runs only for calc and bang previews, so query 'fire' has no querying state.
+- Launcher: `launcher-results-files`. v1 has no file search source; file rows appear only for path-shaped queries, and query 'notes' searches apps.
+- Launcher: `launcher-history`, `launcher-scroll-history`, `launcher-history-long-content`. v1 has no history view or stored history list.
+- Launcher: `launcher-time-parsing`. The v1 time source needs a zone or time phrase; bare '3pm' produces no row.
+- Launcher: `launcher-preview-open`, `launcher-preview-image`. v1 has no preview pane for ordinary results or images; bang preview rows are captured under launcher-bang-preview.
+- Launcher: `launcher-results-empty-long-content`, `launcher-calculator-long-content`, `launcher-emoji-grid-long-content`. v1 defines no long-content fixture for these states: an empty result list has no content, calculator returns one short row, and the emoji grid already renders the full table.
+- Launcher: `launcher-open-f0-t0ms`, `launcher-open-f9-t150ms`, `launcher-open-f18-t300ms`, `launcher-close-f0-t0ms`, `launcher-close-f9-t150ms`, `launcher-close-f18-t300ms`. v1 toggles the launcher window visibility directly; it has no open or close animation.
+- Notifications: `notifications-popup-exit-t0ms`, `notifications-popup-exit-t80ms`, `notifications-popup-exit-t160ms`, `notification-popup-out-f0-t0ms`, `notification-popup-out-f5-t80ms`, `notification-popup-out-f10-t160ms`. The exit collapse runs in a Gtk.Revealer C frame-clock transition with a card opacity tick callback; the JS frame driver cannot drive it.
+- Notifications: `notifications-centre-clear-confirm`. Clear all runs immediately; there is no confirm state.
+- Notifications: `notifications-centre-open-f150ms`, `notifications-centre-open-f0-t0ms`, `notifications-centre-open-f9-t150ms`, `notifications-centre-open-f18-t300ms`. v1 toggles the centre window visibility directly; it has no open fade.
+- Clipboard: `clipboard-preview-open`, `clipboard-preview-image`. Image preview spawns the media viewer; the picker has no preview view.
+- Clipboard: `clipboard-persist-images-on`, `clipboard-persist-images-off`. The persist-images setting has no picker visual state.
+- Clipboard: `clipboard-delete-confirm`. Delete runs immediately; there is no confirm state.
+- Clipboard: `clipboard-open-f0-t0ms`, `clipboard-open-f9-t150ms`, `clipboard-open-f18-t300ms`. v1 toggles the picker window visibility directly; it has no open animation.
+- Keyboard: `keyboard-standard-ctrl`, `keyboard-standard-alt`, `keyboard-standard-meta`. The v1 standard layout Ctrl, Super and Alt keys have no action or active modifier state.
+- Keyboard: `keyboard-thumbs-caps`. The thumbs layout has no caps key.
+- Keyboard: `keyboard-thumbs-ctrl`, `keyboard-thumbs-alt`, `keyboard-thumbs-meta`. The thumbs layout has no ctrl, alt or meta keys.
+- Keyboard: `keyboard-repeat`. Key repeat is client-side input handling with no visual state beyond the pressed key.
+- Keyboard: `keyboard-touch`. Touch changes device routing; it has no visual state.
+- Keyboard: `keyboard-show-f0-t0ms`, `keyboard-show-f4-t75ms`, `keyboard-show-f9-t150ms`, `keyboard-show-f14-t225ms`, `keyboard-show-f18-t300ms`, `keyboard-hide-f0-t0ms`, `keyboard-hide-f4-t75ms`, `keyboard-hide-f9-t150ms`. v1 toggles keyboard visibility directly; it has no show or hide animation.
+- Promptd and polkit: `promptd-confirm-typed`, `promptd-choice-typed`. Confirm and choice dialogs have no entry field, so a typed state does not exist.
+- Promptd and polkit: `promptd-confirm-focus-input`, `promptd-choice-focus-input`. Confirm and choice dialogs have no entry field to focus.
+- Promptd and polkit: `promptd-attempts-remaining`. The askpass wrong-password view has no attempt counter; approve counts attempts internally and closes on the third failure.
+- Promptd and polkit: `promptd-locked-out`. promptd has no lockout dialog state.
+- Promptd and polkit: `promptd-timeout-warning`. promptd has no timeout warning view; validation timeout resolves as an error.
+- Promptd and polkit: `promptd-button-disabled`. Confirm actions are never disabled; the validation lock applies only to the ask and approve entry.
+- Promptd and polkit: `promptd-form-validation-error`. Form submission runs no validation and has no validation error state.
+- Promptd and polkit: `polkit-approval-timeout`, `polkit-approval-cancelled`. The polkit agent has no timeout or cancelled prompt view; it closes or returns an error.
+- Promptd and polkit: `promptd-close-f0-t0ms`, `promptd-close-f5-t90ms`, `promptd-close-f11-t180ms`. promptd hides the window directly; it has no close animation.
+- Portal: `portal-loading`. The v1 chooser has no loading view; the listing enumerates directly.
+- Notes: `notes-markdown-preview`, `notes-session-list`, `notes-history`, `notes-hover-row`. v1 note windows have no markdown preview, session list or history list; edit history exists only as undo and redo.
+- Files: `files-loading`. The v1 browser has no loading view; the listing enumerates directly.
+- Annotate: `annotate-colour-picker`, `annotate-line-width`. The colour and stroke-width pickers are separate GTK popovers outside the window widget snapshot.
+- Annotate: `annotate-clear-confirm`. Clear runs immediately; there is no confirm state.
+- Media: `media-video-playing`, `media-video-paused`. Video states need a real GStreamer video pipeline with a decoded frame and live transport clock; frames and time are unpinned.
+- Media: `media-controls-hover`. The v1 window has no transport controls overlay to hover.
+- Media: `media-rotated-90`. v1 has no rotation control or state.
+- Media: `media-fullscreen`. v1 has no fullscreen control or state.
+- Media: `media-loading`. v1 has no loading view.
+- Media: `media-error`. Load errors are logged only; v1 has no error view.
+- Greeter: `greeter-login-sessions-open`. The session picker is always visible inline; v1 has no open state.
+- Greeter: `greeter-login-power-hover`. The login card has no power control.
+- Greeter: `greeter-lock-unlocking`. Lock submits and calls unlock directly; there is no unlocking animation.
+- Greeter: `greeter-preview-login`, `greeter-preview-lock`. The preview window is 960x640 and includes the live applet strip; the manifest geometry is 620x420 with no strip.
+- Greeter: `greeter-strip-default`, `greeter-strip-values`. The strip mounts six applets and gates cells on live sysfs, proc and applets socket samples; there is no fixed fixture path, and the values row names applets outside the six.
+- Greeter: `greeter-login-error-shake-f75ms`. Authentication failure shows static error text and a red password mask; v1 has no shake animation.

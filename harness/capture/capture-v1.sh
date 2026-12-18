@@ -39,7 +39,8 @@ clipboard-search-query clipboard-search-empty keyboard-standard-none
 keyboard-thumbs-none launcher-empty launcher-results-apps
 launcher-results-empty launcher-units launcher-url launcher-emoji-grid
 launcher-calculator launcher-emoji-recents launcher-keyboard-navigation
-launcher-scroll-results launcher-row-hover
+launcher-scroll-results launcher-row-hover launcher-bang-search
+launcher-bang-preview
 clipboard-row-selected clipboard-scrolled
 notifications-centre-scrolled
 promptd-askpass-button-hover promptd-approve-button-hover promptd-input-button-hover
