@@ -55,7 +55,10 @@ pub struct ChooserHover {
     pub hidden: bool,
     pub reload: bool,
     pub preview: bool,
+    pub preview_open: bool,
     pub filter: bool,
+    pub filter_open: bool,
+    pub filter_option: Option<usize>,
     pub cancel: bool,
     pub accept: bool,
     pub modal_primary: bool,
@@ -595,6 +598,7 @@ pub fn draw_chooser(canvas: &Canvas, window: &ChooserWindow, hover: &ChooserHove
         Paint::new(1.0, 1.0, 1.0, 0.15),
     );
     draw_action_bar(canvas, window, &layout, &mut ui_style, palette, hover);
+    draw_filter_popup(canvas, window, &layout, &mut ui_style, palette, hover);
     if let Some(modal) = &window.modal {
         draw_modal(canvas, &layout, modal, &mut ui_style, palette, hover);
     }
@@ -1103,6 +1107,106 @@ fn action_button_width(label: &str) -> f64 {
     104.0
 }
 
+/// Open-button hit box inside the preview pane, matching `draw_preview`.
+pub fn preview_open_box(window: &ChooserWindow, pane: Rect) -> Option<Rect> {
+    window.preview_path.as_ref()?;
+    let inner = Rect::new(
+        pane.x + 10.0,
+        pane.y + 8.0,
+        (pane.width - 20.0).max(0.0),
+        (pane.height - 16.0).max(0.0),
+    );
+    if inner.height < 34.0 || inner.width < 84.0 {
+        return None;
+    }
+    Some(Rect::new(
+        inner.x + ((inner.width - 84.0) / 2.0).floor(),
+        inner.bottom() - 30.0,
+        84.0,
+        30.0,
+    ))
+}
+
+/// Popup panel for the open filter list.
+pub fn filter_popup_rect(window: &ChooserWindow, layout: &ChooserLayout) -> Option<Rect> {
+    let trigger = layout.filter_dropdown?;
+    let count = window.options.filters.len();
+    if count == 0 {
+        return None;
+    }
+    let width = window
+        .options
+        .filters
+        .iter()
+        .map(|filter| (filter.name.chars().count() as f64 * 14.0).ceil() + 28.0)
+        .fold(trigger.width.max(120.0), f64::max);
+    let height = count as f64 * 30.0 + 8.0;
+    let bottom = trigger.y - 4.0;
+    let top = (bottom - height).max(layout.header.bottom());
+    Some(Rect::new(trigger.x, top, width, bottom - top))
+}
+
+/// Filter option hit boxes in popup order.
+pub fn filter_option_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(Rect, usize)> {
+    let Some(panel) = filter_popup_rect(window, layout) else {
+        return Vec::new();
+    };
+    window
+        .options
+        .filters
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let rect = Rect::new(
+                panel.x + 4.0,
+                panel.y + 4.0 + index as f64 * 30.0,
+                (panel.width - 8.0).max(0.0),
+                30.0,
+            );
+            (rect, index)
+        })
+        .collect()
+}
+
+fn draw_filter_popup(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    style: &mut UiStyle,
+    palette: ChooserPalette,
+    hover: &ChooserHover,
+) {
+    if !hover.filter_open {
+        return;
+    }
+    let Some(panel) = filter_popup_rect(window, layout) else {
+        return;
+    };
+    canvas.fill_rounded_rect(panel, CornerRadii::uniform(10.0), palette.card_solid);
+    canvas.stroke_rounded_rect(panel, CornerRadii::uniform(10.0), palette.hairline, 1.0);
+    for (rect, index) in filter_option_boxes(window, layout) {
+        if hover.filter_option == Some(index) {
+            canvas.fill_rounded_rect(rect, CornerRadii::uniform(6.0), palette.hover);
+        }
+        let Some(filter) = window.options.filters.get(index) else {
+            continue;
+        };
+        let weight = if window.active_filter == Some(index) {
+            TextStyleWeight::Bold
+        } else {
+            TextStyleWeight::Normal
+        };
+        let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, weight);
+        let label = Rect::new(
+            rect.x + 8.0,
+            rect.y + 3.0,
+            (rect.width - 16.0).max(0.0),
+            24.0,
+        );
+        draw_text(canvas, label, &filter.name, &text_style, TextAlign::Left);
+    }
+}
+
 fn draw_preview(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -1125,6 +1229,7 @@ fn draw_preview(
     );
     let preview_height = (inner.height * 0.58).max(0.0);
     let view = Rect::new(inner.x, inner.y, inner.width, preview_height);
+    let open_button = preview_open_box(window, pane);
     let Some(path) = &window.preview_path else {
         let glyph_style = style_text(style, note_size, palette.dim, TextStyleWeight::Normal);
         let _ = glyph_style;
@@ -1191,6 +1296,9 @@ fn draw_preview(
             if y + 16.0 > inner.bottom() {
                 break;
             }
+            if open_button.is_some_and(|button| y + 16.0 > button.y - 4.0) {
+                break;
+            }
             draw_text(
                 canvas,
                 Rect::new(inner.x, y, 70.0, 16.0),
@@ -1207,6 +1315,17 @@ fn draw_preview(
             );
             y += 18.0;
         }
+    }
+    if let Some(button) = open_button {
+        canvas.fill_rounded_rect(button, CornerRadii::uniform(8.0), palette.accent);
+        let label_style = style_text(style, 13.0, PRIMARY_INK, TextStyleWeight::SemiBold);
+        draw_text(
+            canvas,
+            Rect::new(button.x, button.y + 4.0, button.width, 24.0),
+            "open",
+            &label_style,
+            TextAlign::Center,
+        );
     }
 }
 

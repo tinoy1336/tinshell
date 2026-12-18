@@ -6,7 +6,10 @@ use tinshell_app::{PointerKind, WindowEvent};
 use tinshell_draw::Rect;
 use tinshell_ui::Modifiers;
 
-use crate::render::{ChooserHover, ChooserLayout, breadcrumb_boxes, modal_button_boxes};
+use crate::render::{
+    ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
+    modal_button_boxes, preview_open_box,
+};
 use crate::window::ChooserWindow;
 
 const DOUBLE_CLICK_MS: u64 = 400;
@@ -27,7 +30,10 @@ pub enum ChooserHit {
     ListingEmpty,
     PreviewDivider,
     PreviewPane,
+    PreviewOpen,
     Filter,
+    FilterPopup,
+    FilterOption(usize),
     NameEntry,
     PreviewToggle,
     Cancel,
@@ -42,6 +48,7 @@ pub enum ChooserHit {
 pub struct PortalPointerState {
     pub hover: ChooserHover,
     pub modifiers: Modifiers,
+    filter_open: bool,
     dragging_preview: bool,
     last_row_click: Option<(usize, Instant)>,
 }
@@ -51,7 +58,7 @@ fn inside(rect: Rect, x: f64, y: f64) -> bool {
 }
 
 /// Resolve the control under a surface-local point.
-pub fn hit_test(window: &ChooserWindow, x: f64, y: f64) -> ChooserHit {
+pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> ChooserHit {
     let layout = ChooserLayout::compute(window);
     if let Some(modal) = &window.modal {
         let (primary, secondary) = modal_button_boxes(&layout, modal);
@@ -62,6 +69,16 @@ pub fn hit_test(window: &ChooserWindow, x: f64, y: f64) -> ChooserHit {
             return ChooserHit::ModalSecondary;
         }
         return ChooserHit::None;
+    }
+    if filter_open && let Some(panel) = filter_popup_rect(window, &layout) {
+        for (rect, index) in filter_option_boxes(window, &layout) {
+            if inside(rect, x, y) {
+                return ChooserHit::FilterOption(index);
+            }
+        }
+        if inside(panel, x, y) {
+            return ChooserHit::FilterPopup;
+        }
     }
     for (rect, hit) in [
         (layout.back_button, ChooserHit::Back),
@@ -98,6 +115,11 @@ pub fn hit_test(window: &ChooserWindow, x: f64, y: f64) -> ChooserHit {
             return ChooserHit::PreviewDivider;
         }
         if inside(pane, x, y) {
+            if let Some(button) = preview_open_box(window, pane)
+                && inside(button, x, y)
+            {
+                return ChooserHit::PreviewOpen;
+            }
             return ChooserHit::PreviewPane;
         }
     }
@@ -150,8 +172,11 @@ pub fn hit_test(window: &ChooserWindow, x: f64, y: f64) -> ChooserHit {
     ChooserHit::None
 }
 
-fn hover_for(_window: &ChooserWindow, hit: &ChooserHit) -> ChooserHover {
-    let mut hover = ChooserHover::default();
+fn hover_for(hit: &ChooserHit, filter_open: bool) -> ChooserHover {
+    let mut hover = ChooserHover {
+        filter_open,
+        ..ChooserHover::default()
+    };
     match hit {
         ChooserHit::Row(index) => hover.row = Some(*index),
         ChooserHit::Place(index) => hover.place = Some(*index),
@@ -161,7 +186,9 @@ fn hover_for(_window: &ChooserWindow, hit: &ChooserHit) -> ChooserHover {
         ChooserHit::Hidden => hover.hidden = true,
         ChooserHit::Reload => hover.reload = true,
         ChooserHit::Filter => hover.filter = true,
+        ChooserHit::FilterOption(index) => hover.filter_option = Some(*index),
         ChooserHit::PreviewToggle => hover.preview = true,
+        ChooserHit::PreviewOpen => hover.preview_open = true,
         ChooserHit::Cancel => hover.cancel = true,
         ChooserHit::Accept => hover.accept = true,
         ChooserHit::ModalPrimary => hover.modal_primary = true,
@@ -188,20 +215,35 @@ pub fn handle_pointer(
                 let layout = ChooserLayout::compute(window);
                 let asked = (layout.surface.width - 8.0 - x).max(0.0);
                 let _ = window.divider_drag(asked);
-                state.hover = hover_for(window, &hit_test(window, *x, *y));
+                let hit = hit_test(window, state.filter_open, *x, *y);
+                state.hover = hover_for(&hit, state.filter_open);
                 return true;
             }
-            state.hover = hover_for(window, &hit_test(window, *x, *y));
+            let hit = hit_test(window, state.filter_open, *x, *y);
+            state.hover = hover_for(&hit, state.filter_open);
             true
         }
         PointerKind::Leave => {
-            state.hover = ChooserHover::default();
+            state.hover = ChooserHover {
+                filter_open: state.filter_open,
+                ..ChooserHover::default()
+            };
             state.dragging_preview = false;
             true
         }
         PointerKind::Press(button) if *button == 0x110 => {
-            let hit = hit_test(window, *x, *y);
-            state.hover = hover_for(window, &hit);
+            let hit = hit_test(window, state.filter_open, *x, *y);
+            if state.filter_open
+                && !matches!(
+                    hit,
+                    ChooserHit::Filter | ChooserHit::FilterPopup | ChooserHit::FilterOption(_)
+                )
+            {
+                state.filter_open = false;
+                state.hover = hover_for(&ChooserHit::None, false);
+                return true;
+            }
+            state.hover = hover_for(&hit, state.filter_open);
             press(window, state, hit, now)
         }
         PointerKind::Release(button) if *button == 0x110 => {
@@ -304,7 +346,30 @@ fn press(
             true
         }
         ChooserHit::PreviewPane => false,
-        ChooserHit::Filter => false,
+        ChooserHit::PreviewOpen => {
+            if let Some(path) = window.preview_path.clone() {
+                window.preview_open(&path);
+                true
+            } else {
+                false
+            }
+        }
+        ChooserHit::Filter => {
+            if window.active_filter_name().is_some() {
+                state.filter_open = !state.filter_open;
+                state.hover = hover_for(&hit, state.filter_open);
+                true
+            } else {
+                false
+            }
+        }
+        ChooserHit::FilterPopup => true,
+        ChooserHit::FilterOption(index) => {
+            window.set_filter(index);
+            state.filter_open = false;
+            state.hover = hover_for(&ChooserHit::None, false);
+            true
+        }
         ChooserHit::NameEntry => {
             window.focus_name();
             true

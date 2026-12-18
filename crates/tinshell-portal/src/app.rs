@@ -8,6 +8,7 @@ use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, Service, ServiceError,
     ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
+
 use tinshell_config::ConfigStore;
 use tinshell_services::dbus::DbusError as SharedDbusError;
 use tinshell_ui::{Key, Modifiers};
@@ -386,9 +387,138 @@ impl ConfigApp for PortalApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chooser::ChooserMode;
+    use crate::dbus::DbusValue;
+    use crate::render::{ChooserLayout, filter_option_boxes, preview_open_box};
     use std::path::Path;
+    use tinshell_app::{
+        HostError, InputSource, PointerKind, WindowBridge, WindowId, WindowPresenter,
+    };
     use tinshell_paths::Deployment;
     use tinshell_paths::{MapEnv, Paths};
+    use tinshell_window::{InputRegion, KeyboardInteractivity};
+
+    #[derive(Default)]
+    struct FakePresenter {
+        next: u32,
+        presented: Vec<(WindowId, i32, i32)>,
+        destroyed: Vec<WindowId>,
+    }
+
+    impl WindowPresenter for FakePresenter {
+        fn create_window(&mut self, _spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+            self.next += 1;
+            Ok(WindowId(self.next))
+        }
+
+        fn present(
+            &mut self,
+            window: WindowId,
+            surface: &cairo::ImageSurface,
+        ) -> Result<(), HostError> {
+            self.presented
+                .push((window, surface.width(), surface.height()));
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            _window: WindowId,
+            _region: &InputRegion,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: WindowId,
+            _mode: KeyboardInteractivity,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn set_visible(&mut self, _window: WindowId, _visible: bool) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
+            self.destroyed.push(window);
+            Ok(())
+        }
+    }
+
+    fn configure(
+        presenter: &mut FakePresenter,
+        bridge: &mut WindowBridge,
+        app: &mut PortalApp,
+        key: &str,
+        width: u32,
+        height: u32,
+    ) {
+        let id = bridge.window_id(key).expect("window is bound");
+        bridge
+            .handle_event(
+                presenter,
+                app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width,
+                    height,
+                },
+            )
+            .unwrap();
+    }
+
+    fn pointer_event(window: WindowId, kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window,
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn surface_bytes(surface: &cairo::ImageSurface) -> Vec<u8> {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let height = surface.height() as usize;
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(&data[..stride * height]))
+            .unwrap();
+        bytes
+    }
+
+    fn mount_request(
+        fixture: &std::path::Path,
+        name: &str,
+        options: &BTreeMap<String, DbusValue>,
+    ) -> (PortalApp, String) {
+        let mut app = PortalApp::mount_with_bus_address(
+            dev_env(fixture),
+            &[],
+            Some(format!(
+                "unix:path={}",
+                fixture.join("missing-bus.sock").display()
+            )),
+        )
+        .unwrap();
+        app.backend
+            .start_request(
+                ChooserMode::OpenFile,
+                format!("/org/freedesktop/portal/desktop/request/test/{name}"),
+                "test.app".to_string(),
+                String::new(),
+                "Open File".to_string(),
+                options,
+                ":1.99".to_string(),
+                9,
+            )
+            .unwrap();
+        let handle = app.backend.active_handles()[0].clone();
+        (app, handle)
+    }
 
     fn dev_env(dir: &Path) -> AppEnv {
         let home = dir.join("home");
@@ -448,6 +578,188 @@ mod tests {
         assert_eq!(deadline, service.runtime.now_ms() + DBUS_RETRY_INTERVAL_MS);
         let _ = service.poll(Some(Duration::ZERO));
         assert!(service.state.next_deadline_ms().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_filter_dropdown_opens_and_selects_option_through_bridge() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-portal-app-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        std::fs::write(home.join("beta.png"), b"beta").unwrap();
+        let folder = home.to_string_lossy().into_owned();
+        let folder_bytes = DbusValue::Array(
+            folder
+                .bytes()
+                .chain(std::iter::once(0))
+                .map(DbusValue::Byte)
+                .collect(),
+        );
+        let filter = |name: &str, pattern: &str| {
+            DbusValue::Struct(vec![
+                DbusValue::String(name.to_string()),
+                DbusValue::Array(vec![DbusValue::Struct(vec![
+                    DbusValue::UInt32(0),
+                    DbusValue::String(pattern.to_string()),
+                ])]),
+            ])
+        };
+        let mut options = BTreeMap::new();
+        options.insert("current_folder".to_string(), folder_bytes);
+        options.insert(
+            "filters".to_string(),
+            DbusValue::Array(vec![
+                filter("All files", "*"),
+                filter("PNG images", "*.png"),
+            ]),
+        );
+        let (mut app, handle) = mount_request(&dir, "filter", &options);
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let base = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+
+        let trigger = {
+            let window = app.backend.window(&handle).unwrap();
+            ChooserLayout::compute(window).filter_dropdown.unwrap()
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(
+                    id,
+                    PointerKind::Press(0x110),
+                    trigger.x + trigger.width / 2.0,
+                    trigger.y + trigger.height / 2.0,
+                ),
+            )
+            .unwrap();
+        let opened = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+        assert_ne!(base, opened);
+
+        let option = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            filter_option_boxes(window, &layout)[1].0
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(
+                    id,
+                    PointerKind::Press(0x110),
+                    option.x + option.width / 2.0,
+                    option.y + option.height / 2.0,
+                ),
+            )
+            .unwrap();
+        let window = app.backend.window(&handle).unwrap();
+        assert_eq!(window.active_filter_name(), Some("PNG images"));
+        let visible: Vec<String> = window
+            .visible_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(visible, vec!["beta.png".to_string()]);
+        let filtered = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
+        assert_ne!(base, filtered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_preview_open_button_accepts_selected_file_through_bridge() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-preview-open-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let mut options = BTreeMap::new();
+        options.insert(
+            "current_folder".to_string(),
+            DbusValue::Array(
+                home.to_string_lossy()
+                    .bytes()
+                    .chain(std::iter::once(0))
+                    .map(DbusValue::Byte)
+                    .collect(),
+            ),
+        );
+        let (mut app, handle) = mount_request(&dir, "preview", &options);
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+
+        let (row, toggle) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            (layout.row_rect(0, 0.0), layout.preview_toggle)
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(
+                    id,
+                    PointerKind::Press(0x110),
+                    row.x + row.width / 2.0,
+                    row.y + row.height / 2.0,
+                ),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(
+                    id,
+                    PointerKind::Press(0x110),
+                    toggle.x + toggle.width / 2.0,
+                    toggle.y + toggle.height / 2.0,
+                ),
+            )
+            .unwrap();
+        let button = {
+            let window = app.backend.window(&handle).unwrap();
+            assert!(window.preview_path.is_some());
+            let layout = ChooserLayout::compute(window);
+            let pane = layout.preview.expect("preview pane visible");
+            preview_open_box(window, pane).expect("preview open button present")
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(
+                    id,
+                    PointerKind::Press(0x110),
+                    button.x + button.width / 2.0,
+                    button.y + button.height / 2.0,
+                ),
+            )
+            .unwrap();
+        let replies = app.backend.take_replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].code, 0);
+        assert!(
+            replies[0]
+                .uris
+                .as_ref()
+                .is_some_and(|uris| uris.iter().any(|uri| uri.ends_with("/alpha.txt")))
+        );
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.window_id(&handle).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
