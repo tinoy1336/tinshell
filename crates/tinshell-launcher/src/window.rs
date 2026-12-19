@@ -1995,8 +1995,8 @@ mod tests {
     #[test]
     fn tab_autofill_rewrites_bang_argument_with_ghost_selection() {
         let fixture = Fixture::new("window-autofill");
-        std::fs::create_dir_all(fixture.dir.join("apps/media")).unwrap();
-        std::fs::write(fixture.dir.join("apps/media/ensure-open.sh"), "").unwrap();
+        std::fs::create_dir_all(fixture.dir.join("scripts")).unwrap();
+        std::fs::write(fixture.dir.join("scripts/ensure-media-open.sh"), "").unwrap();
         std::fs::create_dir_all(fixture.dir.join("home/bio")).unwrap();
         std::fs::write(fixture.dir.join("home/bio/Chapter 1.pdf"), "x").unwrap();
         let ctx = fixture.context(&[]);

@@ -465,7 +465,7 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                 .icon(entry.icon)
                 .action(RowAction::Spawn(vec![tree_script(
                     ctx,
-                    "common/shell/ensure-screengrab.sh",
+                    "scripts/ensure-screengrab.sh",
                 )])),
         ),
         "!pick" => Some(
@@ -795,7 +795,7 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
                 .description("open or create in the notes app")
                 .icon(entry.icon)
                 .action(RowAction::Spawn(vec![
-                    tree_script(ctx, "apps/notes/ensure-new.sh"),
+                    tree_script(ctx, "scripts/ensure-notes-new.sh"),
                     "open".into(),
                     trimmed.to_string(),
                 ])),
@@ -835,7 +835,7 @@ fn glob_rows(arg: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
                 .description("open in the TINSHELL media app")
                 .icon("video-x-generic")
                 .action(RowAction::Spawn(vec![
-                    tree_script(ctx, "apps/media/ensure-open.sh"),
+                    tree_script(ctx, "scripts/ensure-media-open.sh"),
                     path,
                 ]))
             })
@@ -869,7 +869,7 @@ fn annotate_rows(arg: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
                     .description("open the image in the TINSHELL annotate app")
                     .icon("applications-graphics")
                     .action(RowAction::Spawn(vec![
-                        tree_script(ctx, "apps/annotate/ensure-open.sh"),
+                        tree_script(ctx, "scripts/ensure-annotate-open.sh"),
                         path,
                     ]))
                 })
@@ -1038,6 +1038,123 @@ pub fn system_services() -> &'static crate::text_tools::ServiceTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::combiner::test_support::Fixture;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn spawn_argv(row: &LauncherRow) -> Vec<String> {
+        match &row.action {
+            RowAction::Spawn(argv) => argv.clone(),
+            other => panic!("expected spawn action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bang_rows_spawn_the_v2_tree_scripts_with_router_arguments() {
+        let fixture = Fixture::new("bang-scripts");
+        std::fs::create_dir_all(fixture.dir.join("home")).unwrap();
+        let media = fixture.dir.join("home/clip.mp4");
+        std::fs::write(&media, b"x").unwrap();
+        let image = fixture.dir.join("home/shot.png");
+        std::fs::write(&image, b"x").unwrap();
+        let mut ctx = fixture.context(&[]);
+        ctx.tree_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = ctx.tree_root.clone();
+
+        let grab = &bang_rows("!grab", &ctx)[0];
+        let grab_argv = spawn_argv(grab);
+        assert_eq!(
+            grab_argv,
+            vec![root.join("scripts/ensure-screengrab.sh").to_string_lossy().into_owned()]
+        );
+        assert!(Path::new(&grab_argv[0]).is_file());
+
+        let note = &bang_rows("!n ideas", &ctx)[0];
+        let note_argv = spawn_argv(note);
+        assert_eq!(
+            note_argv,
+            vec![
+                root.join("scripts/ensure-notes-new.sh").to_string_lossy().into_owned(),
+                "open".into(),
+                "ideas".into(),
+            ]
+        );
+        assert!(Path::new(&note_argv[0]).is_file());
+
+        let play = &bang_rows(&format!("!p {}", media.display()), &ctx)[0];
+        let play_argv = spawn_argv(play);
+        assert_eq!(
+            play_argv,
+            vec![
+                root.join("scripts/ensure-media-open.sh").to_string_lossy().into_owned(),
+                media.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(Path::new(&play_argv[0]).is_file());
+
+        let annotate = &bang_rows(&format!("!a {}", image.display()), &ctx)[0];
+        let annotate_argv = spawn_argv(annotate);
+        assert_eq!(
+            annotate_argv,
+            vec![
+                root.join("scripts/ensure-annotate-open.sh").to_string_lossy().into_owned(),
+                image.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(Path::new(&annotate_argv[0]).is_file());
+    }
+
+    #[test]
+    fn bang_scripts_dispatch_through_the_router_script() {
+        let fixture = Fixture::new("bang-router");
+        let media = fixture.dir.join("home/clip.mp4");
+        std::fs::write(&media, b"x").unwrap();
+        let image = fixture.dir.join("home/shot.png");
+        std::fs::write(&image, b"x").unwrap();
+        let mut ctx = fixture.context(&[]);
+        ctx.tree_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bin_dir = fixture.dir.join("fake-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_route = bin_dir.join("tinshell-route");
+        std::fs::write(
+            &fake_route,
+            "#!/usr/bin/env bash\nprintf 'route:%s\\n' \"$*\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_route, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = |query: &str| {
+            let row = &bang_rows(query, &ctx)[0];
+            let argv = spawn_argv(row);
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("HOME", fixture.dir.join("home"))
+                .env("PATH", &path_env)
+                .env("TINSHELL_BIN_DIR", &bin_dir)
+                .env("TINSHELL_HOME", &ctx.tree_root)
+                .env("XDG_CONFIG_HOME", fixture.dir.join("config"))
+                .env("XDG_STATE_HOME", fixture.dir.join("state"))
+                .env("XDG_DATA_HOME", fixture.dir.join("data"))
+                .env("XDG_RUNTIME_DIR", fixture.dir.join("run"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "script failed: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        assert_eq!(run("!grab"), "route:--no-start dock screengrab capture still select");
+        assert_eq!(run("!n ideas"), "route:notes open ideas");
+        assert_eq!(
+            run(&format!("!p {}", media.display())),
+            format!("route:media open {}", media.display())
+        );
+        assert_eq!(
+            run(&format!("!a {}", image.display())),
+            format!("route:annotate open {}", image.display())
+        );
+    }
 
     #[test]
     fn md5_sha_and_uuid_have_expected_shapes() {
