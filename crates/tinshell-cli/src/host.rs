@@ -1153,6 +1153,154 @@ fn fingerprint_of<T: Hash>(value: &T) -> u64 {
     hasher.finish()
 }
 
+/// Content fingerprint for the notification windows. Replacing a live entry
+/// keeps its id, so the fingerprint folds entry content, the centre visibility
+/// and popup membership.
+/// Build stamp path: explicit override, XDG cache, then HOME cache.
+fn build_stamp_path() -> PathBuf {
+    if let Ok(value) = std::env::var("TINSHELL_BUILD_STAMP")
+        && !value.is_empty()
+    {
+        return PathBuf::from(value);
+    }
+    if let Ok(cache) = std::env::var("XDG_CACHE_HOME")
+        && !cache.is_empty()
+    {
+        return Path::new(&cache).join("tinshell-v2/build-stamp.json");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    Path::new(&home).join(".cache/tinshell-v2/build-stamp.json")
+}
+
+/// Report the running artifact and the recorded source stamp.
+fn debug_build_reply(state: &HostState) -> Reply {
+    let artifact = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let stamp_path = build_stamp_path();
+    let stamp = fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("fingerprint")
+                .and_then(|item| item.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "missing".to_string());
+    Reply::text(format!(
+        "artifact: {artifact}\nstamp: {stamp}\nstampPath: {}\nset: {}",
+        stamp_path.display(),
+        state.set.join(",")
+    ))
+}
+
+/// Forward a clipboard preview dispatch to the instance that serves media.
+/// The clipboard island never hosts media itself, so it finds a live media
+/// instance, then falls back to the router or a cold-started media host.
+fn forward_media_invoke(paths: &Paths, self_instance: &str, argv: &[String]) -> Reply {
+    let request = Request::new(
+        1,
+        Call::Invoke {
+            argv: argv.to_vec(),
+        },
+    );
+    for holder in live_instances(paths) {
+        if holder.name == self_instance || !holder.namespaces.iter().any(|name| name == "media") {
+            continue;
+        }
+        let socket = paths.instance_socket_path(&holder.name);
+        if let Ok(response) = tinshell_ipc::send_request(&socket, &request) {
+            return response.reply;
+        }
+    }
+    if let Some(route) = bin_path("tinshell-route") {
+        let mut command = Command::new(route);
+        command
+            .args(argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(output) = command.output() {
+            let text = String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_string();
+            if !text.is_empty() {
+                if text.starts_with('{')
+                    && let Ok(value) = serde_json::from_str(&text)
+                {
+                    return Reply::json(value);
+                }
+                return Reply::text(text);
+            }
+        }
+    }
+    let Some(app) = argv.first().cloned() else {
+        return Reply::error(ErrorKind::Usage, "empty command");
+    };
+    if let Some(host) = bin_path("tinshell-host") {
+        let mut command = Command::new(host);
+        command
+            .args(["start", "--if-absent", "--set", &app])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = command.status();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            for holder in live_instances(paths) {
+                if holder.name == self_instance
+                    || !holder.namespaces.iter().any(|name| name == &app)
+                {
+                    continue;
+                }
+                let socket = paths.instance_socket_path(&holder.name);
+                if let Ok(response) = tinshell_ipc::send_request(&socket, &request) {
+                    return response.reply;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Reply::error(
+        ErrorKind::Unavailable,
+        format!("no instance serves '{app}'"),
+    )
+}
+
+fn notifications_fingerprint(app: &NotificationsApp) -> u64 {
+    let entries: Vec<String> = app
+        .store
+        .history()
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}:{}:{:?}:{}:{}:{}:{:?}:{}:{}",
+                entry.id,
+                entry.live,
+                entry.urgency,
+                entry.app_name,
+                entry.desktop_entry.as_deref().unwrap_or(""),
+                entry.summary,
+                entry.image,
+                entry.body,
+                entry.time
+            )
+        })
+        .collect();
+    fingerprint_of(&(
+        app.store.next_id(),
+        app.next_expiry_ms(),
+        app.centre_visible,
+        app.popups.visible,
+        app.popups.card_ids(),
+        app.popups.exiting_ids(),
+        entries,
+        app.popup_surface_width.to_bits(),
+        app.popup_surface_height.to_bits(),
+    ))
+}
+
 fn identity_for(app: &str, paths: &Paths, instance: &str) -> AppIdentity {
     match paths.deployment {
         Deployment::Production => AppIdentity::production(app),
@@ -1196,17 +1344,7 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             NotificationsApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
-                .on_fingerprint(|app: &NotificationsApp| {
-                    fingerprint_of(&(
-                        app.store.next_id(),
-                        app.store.history().len(),
-                        app.next_expiry_ms(),
-                        app.centre_visible,
-                        app.popups.visible,
-                        app.popups.card_ids(),
-                        app.popups.exiting_ids(),
-                    ))
-                })
+                .on_fingerprint(notifications_fingerprint)
                 .on_force_redraw(|app: &NotificationsApp| app.popups.visible);
             Ok(boxed.into_host())
         }
@@ -1635,6 +1773,16 @@ fn handle_invoke(
         let _ = responder.respond_reply(Reply::error(ErrorKind::Usage, "empty command"));
         return;
     };
+    if namespace == "media" && state.set.len() == 1 && state.set[0] == "clipboard" {
+        let paths = state.paths.clone();
+        let instance = state.instance.clone();
+        let argv = argv.to_vec();
+        std::thread::spawn(move || {
+            let reply = forward_media_invoke(&paths, &instance, &argv);
+            let _ = responder.respond_reply(reply);
+        });
+        return;
+    }
     let command = argv.get(1).map(String::as_str);
     if namespace == "lazy" {
         if command == Some("status") {
@@ -1660,7 +1808,7 @@ fn handle_invoke(
         && argv.get(2).map(String::as_str) == Some("build")
         && !state.app_owns_path(namespace, &["debug", "build"])
     {
-        let _ = responder.respond_reply(Reply::text(format!("set: {}", state.set.join(","))));
+        let _ = responder.respond_reply(debug_build_reply(state));
         return;
     }
     if lazy.is_registered(namespace) {
@@ -1965,6 +2113,59 @@ mod tests {
         boxed.poll();
         assert!(boxed.take_redraw());
         assert!(!boxed.take_redraw());
+    }
+
+    #[test]
+    fn notifications_fingerprint_tracks_replacement_content_and_centre_state() {
+        use tinshell_notifications::notifd::NotificationInput;
+        use tinshell_notifications::persistence::MemoryPersistence;
+
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-host-notif-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", dir.join("home").to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap();
+        let env = AppEnv {
+            identity: AppIdentity::development("notifications", "notifications"),
+            paths,
+        };
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let empty = notifications_fingerprint(&app);
+        let accepted =
+            app.accept_notification(NotificationInput::new("app", "first", "body"), 1_000);
+        let first = notifications_fingerprint(&app);
+        assert_ne!(empty, first);
+        let mut replacement = NotificationInput::new("app", "first", "changed body");
+        replacement.replaces_id = accepted.id;
+        app.accept_notification(replacement, 1_100);
+        let replaced = notifications_fingerprint(&app);
+        assert_ne!(first, replaced);
+        app.centre_visible = true;
+        assert_ne!(replaced, notifications_fingerprint(&app));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

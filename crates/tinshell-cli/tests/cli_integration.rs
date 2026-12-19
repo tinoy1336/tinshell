@@ -824,7 +824,10 @@ fn applets_namespace_invokes_through_the_dock_service_over_ipc() {
     let mut host = HostGuard { child, socket };
 
     let namespaces = namespace_list(&host.socket);
-    assert!(namespaces.contains(&"applets".to_string()), "{namespaces:?}");
+    assert!(
+        namespaces.contains(&"applets".to_string()),
+        "{namespaces:?}"
+    );
 
     let direct = invoke(&host.socket, &["applets", "volume", "volumeState"]);
     match direct {
@@ -857,4 +860,64 @@ fn applets_namespace_invokes_through_the_dock_service_over_ipc() {
         serde_json::from_slice(&routed.stdout).expect("routed reply is a json envelope");
     assert_eq!(body["ok"], true, "{body}");
     host.stop();
+}
+
+#[test]
+fn clipboard_island_forwards_media_preview_to_a_live_media_instance() {
+    let scratch = Scratch::new("clipboard-media");
+    let spawn = |set: &str, name: &str| {
+        let mut command = scratch.command(HOST);
+        command
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .args(["internal-serve", "--set", set, "--name", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let socket = scratch.socket(name);
+        wait_live(&socket);
+        HostGuard { child, socket }
+    };
+    let mut media = spawn("media", "media");
+    let mut clipboard = spawn("clipboard", "clipboard");
+
+    let image = scratch.path("preview.png");
+    fs::write(
+        &image,
+        [
+            0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd,
+            0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+    let reply = invoke(
+        &clipboard.socket,
+        &["media", "new", &image.to_string_lossy()],
+    );
+    assert_eq!(reply, Reply::text("ok"));
+    assert!(
+        loaded_list(&clipboard.socket).is_empty(),
+        "clipboard island must not host media locally"
+    );
+    clipboard.stop();
+    media.stop();
+}
+
+#[test]
+fn instance_debug_build_reports_artifact_and_source_stamp() {
+    let scratch = Scratch::new("debug-build");
+    let host = spawn_internal(&scratch, "promptd", "buildhost");
+    let reply = invoke(&host.socket, &["buildhost", "debug", "build"]);
+    match reply {
+        Reply::Text { text } => {
+            assert!(text.contains("artifact:"), "{text}");
+            assert!(text.contains("stamp:"), "{text}");
+            assert!(text.contains("set: promptd"), "{text}");
+        }
+        other => panic!("expected build text, got {other:?}"),
+    }
 }
