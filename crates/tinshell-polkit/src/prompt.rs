@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tinshell_ipc::{
-    Call, MAX_FRAME_BYTES, PROTOCOL_VERSION, Reply, Request, Response, read_frame, write_frame,
+    Call, ErrorKind, MAX_FRAME_BYTES, PROTOCOL_VERSION, Reply, Request, Response, read_frame,
+    write_frame,
 };
 use tinshell_paths::Paths;
 
@@ -132,13 +133,6 @@ impl IpcPromptClient {
 impl PromptClient for IpcPromptClient {
     fn open_input(&self, request: &PromptRequest) -> Result<Arc<dyn PromptHandle>, PromptError> {
         let payload = request.payload_base64();
-        let id = self.next_request_id();
-        let message = Request::new(
-            id,
-            Call::Invoke {
-                argv: vec!["promptd".to_string(), "input".to_string(), payload],
-            },
-        );
         let mut last_error = String::from("no promptd instance socket configured");
         for socket in &self.sockets {
             let mut stream = match UnixStream::connect(socket) {
@@ -158,6 +152,40 @@ impl PromptClient for IpcPromptClient {
                 last_error = format!("{}: cannot set socket timeouts", socket.display());
                 continue;
             }
+            let probe_id = self.next_request_id();
+            let probe = Request::new(
+                probe_id,
+                Call::Invoke {
+                    argv: vec!["promptd".to_string(), "ping".to_string()],
+                },
+            );
+            if let Err(error) = write_frame(&mut stream, &probe, MAX_FRAME_BYTES) {
+                last_error = format!("{}: {error}", socket.display());
+                continue;
+            }
+            let mut reader: &UnixStream = &stream;
+            match read_frame::<_, Response>(&mut reader, MAX_FRAME_BYTES) {
+                Ok(response) if is_promptd_pong(&response, probe_id) => {}
+                Ok(response) if is_missing_promptd(&response) => {
+                    last_error = format!("{}: promptd not hosted", socket.display());
+                    continue;
+                }
+                Ok(_) => {
+                    last_error = format!("{}: unexpected promptd probe reply", socket.display());
+                    continue;
+                }
+                Err(error) => {
+                    last_error = format!("{}: {error}", socket.display());
+                    continue;
+                }
+            }
+            let id = self.next_request_id();
+            let message = Request::new(
+                id,
+                Call::Invoke {
+                    argv: vec!["promptd".to_string(), "input".to_string(), payload.clone()],
+                },
+            );
             if let Err(error) = write_frame(&mut stream, &message, MAX_FRAME_BYTES) {
                 last_error = format!("{}: {error}", socket.display());
                 continue;
@@ -178,6 +206,24 @@ impl PromptClient for IpcPromptClient {
             }
         }
     }
+}
+
+/// True when the candidate instance answered the promptd liveness probe.
+fn is_promptd_pong(response: &Response, expected_id: u64) -> bool {
+    response.version == PROTOCOL_VERSION
+        && response.id == expected_id
+        && matches!(&response.reply, Reply::Text { text } if text.trim() == "pong")
+}
+
+/// True when an instance socket answered that it does not host promptd.
+fn is_missing_promptd(response: &Response) -> bool {
+    matches!(
+        &response.reply,
+        Reply::Error {
+            error: ErrorKind::UnknownCommand,
+            message,
+        } if message.contains("unknown namespace 'promptd'")
+    )
 }
 
 /// Handle for one open `promptd input` request.
@@ -274,7 +320,13 @@ fn send_close(socket: &Path) -> bool {
         return false;
     }
     let mut reader: &UnixStream = &stream;
-    read_frame::<_, Response>(&mut reader, MAX_FRAME_BYTES).is_ok()
+    matches!(
+        read_frame::<_, Response>(&mut reader, MAX_FRAME_BYTES),
+        Ok(Response {
+            reply: Reply::Text { .. },
+            ..
+        })
+    )
 }
 
 /// Standard base64 encoding for the prompt payload.
@@ -318,10 +370,18 @@ mod tests {
         ))
     }
 
+    fn serve_ping(stream: &mut UnixStream) {
+        let probe: Request = read_frame(stream, MAX_FRAME_BYTES).unwrap();
+        let pong = Response::new(probe.id, Reply::text("pong"));
+        let mut writer: &UnixStream = stream;
+        write_frame(&mut writer, &pong, MAX_FRAME_BYTES).unwrap();
+    }
+
     fn respond_with(path: &Path, reply: Reply) -> thread::JoinHandle<()> {
         let listener = UnixListener::bind(path).unwrap();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            serve_ping(&mut stream);
             let request: Request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
             let response = Response::new(request.id, reply);
             let mut writer: &UnixStream = &stream;
@@ -482,12 +542,102 @@ mod tests {
     }
 
     #[test]
+    fn socket_without_promptd_falls_back_to_the_hosting_instance() {
+        use tinshell_ipc::ErrorKind;
+        let empty = temp_socket("empty-instance");
+        let good = temp_socket("hosting-instance");
+        let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_file(&good);
+        let empty_listener = UnixListener::bind(&empty).unwrap();
+        let good_listener = UnixListener::bind(&good).unwrap();
+        let empty_server = thread::spawn(move || {
+            let (mut stream, _) = empty_listener.accept().unwrap();
+            let request: Request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
+            let response = Response::new(
+                request.id,
+                Reply::error(ErrorKind::UnknownCommand, "unknown namespace 'promptd'"),
+            );
+            let mut writer: &UnixStream = &stream;
+            write_frame(&mut writer, &response, MAX_FRAME_BYTES).unwrap();
+        });
+        let good_server = thread::spawn(move || {
+            let (mut stream, _) = good_listener.accept().unwrap();
+            serve_ping(&mut stream);
+            let request: Request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
+            let response = Response::new(request.id, Reply::text("pw"));
+            let mut writer: &UnixStream = &stream;
+            write_frame(&mut writer, &response, MAX_FRAME_BYTES).unwrap();
+        });
+        let client = IpcPromptClient::from_sockets(vec![empty.clone(), good.clone()]);
+        let prompt = client
+            .open_input(&PromptRequest::for_password("a", "b", "c"))
+            .unwrap();
+        assert_eq!(
+            prompt.wait(Duration::from_secs(2)),
+            PromptOutcome::Password("pw".to_string())
+        );
+        empty_server.join().unwrap();
+        good_server.join().unwrap();
+        let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_file(&good);
+    }
+
+    #[test]
+    fn close_falls_back_when_the_first_instance_does_not_host_promptd() {
+        use tinshell_ipc::ErrorKind;
+        let empty = temp_socket("close-empty");
+        let good = temp_socket("close-good");
+        let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_file(&good);
+        let empty_listener = UnixListener::bind(&empty).unwrap();
+        let good_listener = UnixListener::bind(&good).unwrap();
+        let empty_server = thread::spawn(move || {
+            let (mut stream, _) = empty_listener.accept().unwrap();
+            let request: Request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
+            let response = Response::new(
+                request.id,
+                Reply::error(ErrorKind::UnknownCommand, "unknown namespace 'promptd'"),
+            );
+            let mut writer: &UnixStream = &stream;
+            write_frame(&mut writer, &response, MAX_FRAME_BYTES).unwrap();
+            request
+        });
+        let good_server = thread::spawn(move || {
+            let (mut stream, _) = good_listener.accept().unwrap();
+            let request: Request = read_frame(&mut stream, MAX_FRAME_BYTES).unwrap();
+            let response = Response::new(request.id, Reply::text("closed"));
+            let mut writer: &UnixStream = &stream;
+            write_frame(&mut writer, &response, MAX_FRAME_BYTES).unwrap();
+            request
+        });
+        let client = IpcPromptClient::from_sockets(vec![empty.clone(), good.clone()]);
+        client.close();
+        let first = empty_server.join().unwrap();
+        let second = good_server.join().unwrap();
+        assert_eq!(
+            first.call,
+            Call::Invoke {
+                argv: vec!["promptd".to_string(), "close".to_string()]
+            }
+        );
+        assert_eq!(
+            second.call,
+            Call::Invoke {
+                argv: vec!["promptd".to_string(), "close".to_string()]
+            }
+        );
+        let _ = std::fs::remove_file(&empty);
+        let _ = std::fs::remove_file(&good);
+    }
+
+    #[test]
     fn timeout_and_kill_are_bounded_and_close_requests_are_sent() {
         let path = temp_socket("slow");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            serve_ping(&mut stream);
             let mut reader = stream.try_clone().unwrap();
             let _: Request = read_frame(&mut reader, MAX_FRAME_BYTES).unwrap();
             // Keep the request open: kill must unblock the waiter.
