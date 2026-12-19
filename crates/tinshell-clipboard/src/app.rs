@@ -131,8 +131,12 @@ impl ClipboardApp {
     /// from their event loop tick.
     pub fn poll_capture(&mut self, clock: CaptureClock) {
         let settings = self.capture_settings();
-        if let Some(capture) = self.live_capture.as_mut() {
-            capture.poll(&self.store, settings, clock);
+        let changed = self
+            .live_capture
+            .as_mut()
+            .is_some_and(|capture| capture.poll(&self.store, settings, clock));
+        if changed && self.picker.visible {
+            self.refresh_picker(None);
         }
     }
 
@@ -450,6 +454,9 @@ impl ConfigApp for ClipboardApp {
 }
 
 fn key_from_event(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    if matches!(keysym, Some(0xfe20)) {
+        return Some(Key::Tab);
+    }
     if let Some(ch) = utf8.and_then(|text| text.chars().next())
         && !ch.is_control()
     {
@@ -682,6 +689,73 @@ mod tests {
         assert!(service.state.thumbs.has_thumb("img1"));
         assert!(service.state.live_capture.is_none());
         assert!(!service.state.poll_pending());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn iso_left_tab_moves_picker_selection_back() {
+        let dir = scratch("iso-left-tab");
+        let mut app = app_at(&dir);
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 1, "alpha"), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t2", 2, "beta"), 10)
+                .ok
+        );
+        app.picker.show(&app.store);
+        assert_eq!(app.picker.selected, Some(0));
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let event = WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym: Some(0xfe20),
+            utf8: None,
+            pressed: true,
+            modifiers: KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        };
+        assert!(app.handle_window_event(&event, &mut writer, &mut preview, 1_000));
+        assert_eq!(app.picker.selected, Some(1));
+        assert!(app.picker.query().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_capture_refreshes_open_picker_rows() {
+        let dir = scratch("live-refresh");
+        let mut app = app_at(&dir);
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("old", 1, "old text"), 10)
+                .ok
+        );
+        app.picker.show(&app.store);
+        assert_eq!(app.picker.rows.len(), 1);
+        let mut live = LiveCapture::new();
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        live.machine.start(&app.store, clock);
+        live.backend = Box::new(Stub {
+            text: Some("fresh text".to_string()),
+        });
+        live.watcher = Some(crate::capture::WatchProcess::with_lines(vec![
+            "changed".to_string(),
+        ]));
+        app.live_capture = Some(live);
+        app.poll_capture(clock);
+        assert_eq!(app.store.all().len(), 2);
+        assert_eq!(app.picker.rows.len(), 2);
+        assert_eq!(app.picker.rows[0].text.as_deref(), Some("fresh text"));
+        assert_eq!(app.picker.selected, Some(0));
         let _ = std::fs::remove_dir_all(dir);
     }
 

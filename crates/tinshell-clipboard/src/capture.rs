@@ -520,6 +520,20 @@ pub struct WatchProcess {
 }
 
 impl WatchProcess {
+    #[cfg(test)]
+    pub(crate) fn with_lines(lines: Vec<String>) -> Self {
+        let child = Command::new("true").spawn().expect("true spawns");
+        let (sender, receiver) = mpsc::channel();
+        for line in lines {
+            let _ = sender.send(line);
+        }
+        drop(sender);
+        Self {
+            child,
+            lines: receiver,
+        }
+    }
+
     pub fn spawn() -> Result<Self, std::io::Error> {
         let mut child = Command::new("wl-paste")
             .args(["--watch", "sh", "-c", "echo changed"])
@@ -567,7 +581,7 @@ impl Drop for WatchProcess {
 /// Capture machine plus the live watcher process for an app instance.
 pub struct LiveCapture {
     pub machine: CaptureMachine,
-    pub backend: LiveBackend,
+    pub backend: Box<dyn CaptureBackend>,
     pub watcher: Option<WatchProcess>,
 }
 
@@ -581,7 +595,7 @@ impl LiveCapture {
     pub fn new() -> Self {
         Self {
             machine: CaptureMachine::new(),
-            backend: LiveBackend,
+            backend: Box::new(LiveBackend),
             watcher: None,
         }
     }
@@ -605,22 +619,33 @@ impl LiveCapture {
     }
 
     /// Drain pending watcher lines and respawn a dead watcher after its delay.
-    pub fn poll(&mut self, store: &ClipboardStore, settings: CaptureSettings, clock: CaptureClock) {
+    /// Returns true when a probe changed the stored history.
+    pub fn poll(
+        &mut self,
+        store: &ClipboardStore,
+        settings: CaptureSettings,
+        clock: CaptureClock,
+    ) -> bool {
         if !self.machine.is_running() {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut eof = false;
         if let Some(watcher) = &self.watcher {
             loop {
                 match watcher.try_next_line() {
                     Ok(_line) => {
                         let id = fresh_id();
-                        let _ = self.machine.handle_watch(
-                            &mut self.backend,
+                        let outcome = self.machine.handle_watch(
+                            &mut *self.backend,
                             store,
                             settings,
                             clock,
                             &id,
+                        );
+                        changed |= matches!(
+                            outcome,
+                            CaptureOutcome::Captured { ok: true, .. }
                         );
                     }
                     Err(TryRecvError::Empty) => break,
@@ -638,6 +663,7 @@ impl LiveCapture {
         if self.machine.respawn_due(clock.epoch_ms) {
             self.spawn_watcher();
         }
+        changed
     }
 }
 
