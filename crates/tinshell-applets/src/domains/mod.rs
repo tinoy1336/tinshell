@@ -9,6 +9,7 @@ pub mod battery;
 pub mod bluetooth;
 pub mod brightness;
 pub mod cpu;
+pub mod events;
 pub mod fs;
 pub mod keyboard;
 pub mod media_window;

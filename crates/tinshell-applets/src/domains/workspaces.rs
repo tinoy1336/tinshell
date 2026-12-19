@@ -108,15 +108,20 @@ struct WorkspacesState {
 #[derive(Default)]
 pub struct WorkspacesDomain {
     inner: Option<WorkspacesState>,
+    events: Option<super::events::WorkspaceWatch>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const WorkspacesDomain: WorkspacesDomain = WorkspacesDomain { inner: None };
+pub const WorkspacesDomain: WorkspacesDomain = WorkspacesDomain {
+    inner: None,
+    events: None,
+};
 
 impl WorkspacesDomain {
     pub fn with_provider(provider: Box<dyn WorkspaceProvider>) -> Self {
         Self {
             inner: Some(WorkspacesState { provider }),
+            events: None,
         }
     }
 
@@ -141,6 +146,16 @@ impl Domain for WorkspacesDomain {
             "jumpToWorkspace",
             "onWorkspaceEvents",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<super::DomainEvent> {
+        if self.events.is_none() {
+            self.events = super::events::spawn_workspace_watch();
+        }
+        self.events
+            .as_ref()
+            .map(super::events::WorkspaceWatch::drain)
+            .unwrap_or_default()
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {

@@ -712,8 +712,15 @@ impl DockApp {
             }
             "screengrab" => match step {
                 0 => {
-                    self.menus
-                        .toggle(crate::app::MenuKind::ScreengrabCapture, &config, 1, 142.0);
+                    let opened = self.menus.toggle(
+                        crate::app::MenuKind::ScreengrabCapture,
+                        &config,
+                        1,
+                        142.0,
+                    );
+                    if opened {
+                        self.menus.capture_video = false;
+                    }
                 }
                 1 => {
                     if self.models.screengrab.recording {
@@ -722,12 +729,15 @@ impl DockApp {
                         self.models.screengrab.start_ms = None;
                         self.models.screengrab.hidden = true;
                     } else {
-                        self.menus.toggle(
+                        let opened = self.menus.toggle(
                             crate::app::MenuKind::ScreengrabCapture,
                             &config,
                             1,
                             142.0,
                         );
+                        if opened {
+                            self.menus.capture_video = true;
+                        }
                     }
                 }
                 2 => {
@@ -815,18 +825,12 @@ impl DockApp {
             return;
         };
         if open == crate::app::MenuKind::ScreengrabCapture {
-            if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
-                let index = ((x - crate::menu::OVERLAY_PAD)
-                    / (crate::menu::OVERLAY_BUTTON + crate::menu::OVERLAY_GAP))
-                    .floor() as i64;
+            if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON))
+                && let Some(index) = crate::menu::capture_overlay_button_at(x, y)
+            {
                 let choices = ["fullscreen", "window", "select", "cancel"];
-                if (0..4).contains(&index) {
-                    let mode = choices[index as usize].to_string();
-                    self.apply_menu_action(
-                        crate::menu::MenuAction::Capture { mode },
-                        self.host_now_ms,
-                    );
-                }
+                let mode = choices[index].to_string();
+                self.apply_menu_action(crate::menu::MenuAction::Capture { mode }, self.host_now_ms);
             }
             return;
         }
@@ -1252,6 +1256,14 @@ impl DockApp {
         }
         if let Some(transient) = &self.clock_lanes.transient {
             deadlines.push(transient.until_ms.ceil().max(0.0) as u64);
+        }
+        if self.clock_smooth_active(self.host_now_ms) {
+            let interval = crate::live::frame_interval_ms(self.typed_config.timing.framerate)
+                .unwrap_or(1_000.0);
+            deadlines.push(
+                self.host_now_ms
+                    .saturating_add(interval.ceil().max(1.0) as u64),
+            );
         }
         if let Some(deadline) = self.backend_poll_deadlines.values().copied().min() {
             deadlines.push(deadline);
@@ -2267,5 +2279,518 @@ mod tests {
         let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
         assert_eq!(service.state.panel_hub.current(), Some("wifi"));
         assert!(service.state.next_deadline_ms().is_some());
+    }
+
+    #[test]
+    fn clock_notch_eases_same_source_steps_and_readout_digits_follow() {
+        let mut app = app("clock-notch-ease");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 50.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            1_000.0,
+        );
+        app.seed_clock_lanes();
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 40.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            2_000.0,
+        );
+        app.update_clock_readouts(2_000);
+        let (first, _) = app.clock.notch.clone().expect("transient notch");
+        assert!((first - 40.0).abs() < 0.001);
+        assert_eq!(app.clock.readout.as_deref(), Some("40"));
+
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 45.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            2_016.0,
+        );
+        app.update_clock_readouts(2_016);
+        let (step, _) = app.clock.notch.clone().expect("eased transient notch");
+        assert!(step > 40.0 && step < 45.0, "step value {step}");
+        assert!(app.clock_smooth_active(2_016));
+        let next = app.next_deadline_ms().expect("smooth deadline");
+        assert!(next <= 2_016 + 17, "smooth frame deadline {next}");
+
+        let mut last = step;
+        let mut now = 2_016;
+        for _ in 0..40 {
+            now += 17;
+            app.update_clock_readouts(now);
+            let (value, _) = app.clock.notch.clone().expect("notch");
+            assert!(value >= last - 1e-6 && value <= 45.0 + 1e-6);
+            last = value;
+        }
+        assert!((last - 45.0).abs() < 0.001);
+        assert_eq!(app.clock.readout.as_deref(), Some("45"));
+    }
+
+    #[test]
+    fn clock_notch_eases_battery_charge_and_volume_swap_shows_level_without_glide() {
+        let mut battery_app = app("clock-battery-ease");
+        battery_app.apply_overflow_mode(OverflowMode::Hide);
+        battery_app.seed_clock_lanes();
+        battery_app.update_clock_readouts(1_000);
+        battery_app.models.battery.percentage = 100.0;
+        battery_app.update_clock_readouts(1_016);
+        battery_app.models.battery.percentage = 60.0;
+        battery_app.update_clock_readouts(1_032);
+        let (value, _) = battery_app.clock.notch.clone().expect("battery notch");
+        assert!(value > 60.0 && value < 100.0, "battery eased value {value}");
+
+        let mut swap = app("clock-swap");
+        swap.apply_overflow_mode(OverflowMode::Hide);
+        swap.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 50.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            1_000.0,
+        );
+        swap.seed_clock_lanes();
+        swap.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 30.0,
+                muted: false,
+                kind: SpeakerKind::Headset,
+            },
+            2_000.0,
+        );
+        swap.update_clock_readouts(2_000);
+        assert_eq!(swap.clock.readout.as_deref(), Some("30"));
+        assert!(swap.clock_lanes.transient.is_none());
+    }
+
+    #[test]
+    fn keyboard_step_actions_call_keyboard_domain_when_enabled_and_tablet_active() {
+        struct KeyboardDomain {
+            calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl tinshell_applets::domains::Domain for KeyboardDomain {
+            fn name(&self) -> &'static str {
+                "keyboard"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["showMode", "enabled", "setShowMode", "layout", "nextLayout"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                self.calls.lock().unwrap().push(member.to_string());
+                match member {
+                    "enabled" => Ok(serde_json::json!(true)),
+                    "showMode" => Ok(serde_json::json!("hide")),
+                    "nextLayout" => Ok(serde_json::json!("thumbs")),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(KeyboardDomain {
+            calls: calls.clone(),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.keyboard.tablet_active = true;
+        let config = crate::config::DockConfig::default();
+        crate::applet_live::execute_step_action(
+            &mut backend,
+            &mut models,
+            &config,
+            "keyboard",
+            1,
+            100,
+        );
+        assert_eq!(models.keyboard.show_mode, "show");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name == "setShowMode")
+        );
+        crate::applet_live::execute_step_action(
+            &mut backend,
+            &mut models,
+            &config,
+            "keyboard",
+            3,
+            100,
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name == "nextLayout")
+        );
+    }
+
+    struct MenuFake {
+        name: &'static str,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for MenuFake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn members(&self) -> &'static [&'static str] {
+            match self.name {
+                "wifi" => &[
+                    "wifiStatus",
+                    "subscribeWifiStatus",
+                    "scanWifiNetworks",
+                    "savedSsidList",
+                    "connectWifi",
+                    "disconnectWifi",
+                    "forgetWifiNetwork",
+                    "rescanWifi",
+                ],
+                "network" => &["netState"],
+                "bluetooth" => &[
+                    "bluetoothStatus",
+                    "subscribeBluetoothStatus",
+                    "adapterDiscovering",
+                    "adapterExists",
+                    "isBluetoothEnabled",
+                    "listBluetoothDevices",
+                    "connectDevice",
+                    "disconnectDevice",
+                    "removeDevice",
+                    "pairDevice",
+                    "registerAgent",
+                    "unregisterAgent",
+                    "startDiscovery",
+                    "stopDiscovery",
+                ],
+                "screengrab" => &[
+                    "resolveGeometry",
+                    "takeStill",
+                    "startRecording",
+                    "stopRecording",
+                    "isRecording",
+                ],
+                _ => &["renderCapturePath"],
+            }
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            self.calls.lock().unwrap().push(serde_json::json!({
+                "domain": self.name,
+                "member": member,
+                "args": args,
+            }));
+            match (self.name, member) {
+                ("wifi", "wifiStatus") => Ok(serde_json::json!({
+                    "enabled": true, "connected": true, "signal": 80, "connectivity": "full"
+                })),
+                ("wifi", "scanWifiNetworks") => {
+                    let mut networks = vec![serde_json::json!({
+                        "ssid": "Home", "signal": 80, "security": "", "inUse": true
+                    })];
+                    for index in 0..9 {
+                        networks.push(serde_json::json!({
+                            "ssid": format!("Cafe{index}"),
+                            "signal": 60 - index as i64,
+                            "security": "wpa",
+                            "inUse": false
+                        }));
+                    }
+                    Ok(Value::Array(networks))
+                }
+                ("wifi", "savedSsidList") => Ok(serde_json::json!(["Home", "Cafe0"])),
+                ("wifi", "connectWifi") => {
+                    if args.get(1).and_then(Value::as_str).is_none() {
+                        Ok(serde_json::json!({"ok": false, "error": "needs password"}))
+                    } else {
+                        Ok(serde_json::json!({"ok": true}))
+                    }
+                }
+                ("wifi", "rescanWifi") | ("wifi", "disconnectWifi") => {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                ("wifi", "forgetWifiNetwork") => Ok(serde_json::json!({"ok": true})),
+                ("network", "netState") => Ok(serde_json::json!({"downRing": 60, "upRing": 10})),
+                ("bluetooth", "bluetoothStatus") => Ok(serde_json::json!({
+                    "enabled": true, "connected": false
+                })),
+                ("bluetooth", "adapterDiscovering") => Ok(serde_json::json!(false)),
+                ("bluetooth", "adapterExists") => Ok(serde_json::json!(true)),
+                ("bluetooth", "isBluetoothEnabled") => Ok(serde_json::json!(true)),
+                ("bluetooth", "listBluetoothDevices") => Ok(serde_json::json!([])),
+                ("bluetooth", "registerAgent") | ("bluetooth", "unregisterAgent") => {
+                    Ok(serde_json::Value::Null)
+                }
+                ("bluetooth", "connectDevice") | ("bluetooth", "disconnectDevice") => {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                ("bluetooth", "removeDevice") => Ok(serde_json::json!({"ok": true})),
+                ("screengrab", "resolveGeometry") => {
+                    let mode = args.first().and_then(Value::as_str).unwrap_or("");
+                    if matches!(mode, "fullscreen" | "window" | "select") {
+                        Ok(serde_json::json!("0,0 10x10"))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                ("screengrab", "takeStill") => Ok(serde_json::json!(true)),
+                ("screengrab", "startRecording") | ("screengrab", "stopRecording") => {
+                    Ok(Value::Null)
+                }
+                ("screengrab", "isRecording") => Ok(serde_json::json!(false)),
+                ("screengrab-naming", "renderCapturePath") => {
+                    Ok(serde_json::json!("/tmp/tinshell-menu-capture.png"))
+                }
+                _ => Ok(serde_json::Value::Null),
+            }
+        }
+    }
+
+    fn fake_menu_backend(
+        calls: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> tinshell_applets::Backend {
+        let mut backend = tinshell_applets::Backend::empty();
+        for name in [
+            "wifi",
+            "network",
+            "bluetooth",
+            "screengrab",
+            "screengrab-naming",
+        ] {
+            backend.register_domain(Box::new(MenuFake {
+                name,
+                calls: calls.clone(),
+            }));
+        }
+        backend
+    }
+
+    fn menu_row_point(app: &DockApp, row: usize) -> (f64, f64) {
+        let model = app.live_menu_model().expect("menu model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        (
+            panel.x + crate::menu::MENU_PAD + 40.0,
+            panel.y
+                + crate::menu::MENU_PAD
+                + row as f64 * crate::menu::ROW_HEIGHT
+                + crate::menu::ROW_HEIGHT / 2.0
+                - app.menus.scroll,
+        )
+    }
+
+    #[test]
+    fn wifi_menu_row_click_opens_password_entry_and_submit_connects() {
+        let mut app = app("wifi-menu-flow");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.models.refresh_wifi_menu(&mut app.backend);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.menus.panel_rect = None;
+        app.sync_open_menu_panel();
+        let target = app
+            .live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| matches!(&row.kind, crate::menu::RowKind::Menu { text, .. } if text == "Cafe0"))
+            .expect("Cafe0 row");
+        let (x, y) = menu_row_point(&app, target);
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            100,
+        );
+        assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe0"));
+        for keysym in "secret".chars().map(|ch| ch as u32) {
+            assert!(app.menu_key(keysym));
+        }
+        assert_eq!(app.models.wifi.password_text, "secret");
+        assert!(app.menu_key(0xff0d));
+        let connected_with_password = calls.lock().unwrap().iter().any(|call| {
+            call["domain"] == "wifi"
+                && call["member"] == "connectWifi"
+                && call["args"][0] == "Cafe0"
+                && call["args"][1] == "secret"
+        });
+        assert!(connected_with_password);
+        assert!(app.models.wifi.password_for.is_none());
+
+        app.models.refresh_wifi_menu(&mut app.backend);
+        app.sync_open_menu_panel();
+        let target = app
+            .live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| matches!(&row.kind, crate::menu::RowKind::Menu { text, .. } if text == "Cafe1"))
+            .expect("Cafe1 row");
+        let (x, y) = menu_row_point(&app, target);
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            200,
+        );
+        assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe1"));
+        assert!(app.menu_key(0xff1b));
+        assert!(app.models.wifi.password_for.is_none());
+        assert!(app.models.wifi.password_text.is_empty());
+    }
+
+    #[test]
+    fn menu_pointer_scrolls_settings_and_toggles_rows_and_capture_overlay_runs_still() {
+        let mut app = app("menu-pointer");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        let rows = app.live_menu_model().unwrap().rows;
+        assert!(rows.len() > app.typed_config.appearance.menu.max_rows);
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Axis { dx: 0.0, dy: 90.0 },
+                source: RuntimeInputSource::Pointer,
+                x: 280.0,
+                y: 148.0,
+            },
+            100,
+        );
+        assert!(app.menus.scroll > 0.0);
+        let target = app
+            .live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| matches!(&row.kind, crate::menu::RowKind::Menu { text, .. } if text == "Record audio"))
+            .expect("audio row");
+        let (x, y) = menu_row_point(&app, target);
+        let before = app.typed_config.screengrab.audio;
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            200,
+        );
+        assert_ne!(app.typed_config.screengrab.audio, before);
+
+        app.menus.open = Some(MenuKind::ScreengrabCapture);
+        app.menus.capture_video = false;
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x: 10.0,
+                y: 10.0,
+            },
+            300,
+        );
+        assert_eq!(app.typed_config.screengrab.capture_mode, "fullscreen");
+        let recorded = calls.lock().unwrap().clone();
+        assert!(recorded.iter().any(|call| {
+            call["domain"] == "screengrab"
+                && call["member"] == "resolveGeometry"
+                && call["args"][0] == "fullscreen"
+        }));
+        assert!(
+            recorded
+                .iter()
+                .any(|call| { call["domain"] == "screengrab" && call["member"] == "takeStill" })
+        );
+    }
+
+    #[test]
+    fn performance_drift_restore_reapplies_stored_profile_once() {
+        struct ProfileFake {
+            writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl tinshell_applets::domains::Domain for ProfileFake {
+            fn name(&self) -> &'static str {
+                "power_profile"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &[
+                    "readProfile",
+                    "profileStore.get",
+                    "profileStore.set",
+                    "writeProfile",
+                ]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "readProfile" => Ok(serde_json::json!("performance")),
+                    "profileStore.get" => Ok(serde_json::json!("balanced")),
+                    "writeProfile" => {
+                        self.writes
+                            .lock()
+                            .unwrap()
+                            .push(args[0].as_str().unwrap_or("").to_string());
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::json!(true)),
+                }
+            }
+        }
+        let mut backend = tinshell_applets::Backend::empty();
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        backend.register_domain(Box::new(ProfileFake {
+            writes: writes.clone(),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        models.performance.auto_mode = false;
+        let config = crate::config::DockConfig::default();
+        models.refresh_group(&mut backend, &config, "performance", 1_000, None, None);
+        assert_eq!(models.performance.profile, "balanced");
+        assert_eq!(writes.lock().unwrap().as_slice(), ["balanced"]);
+        models.refresh_group(&mut backend, &config, "performance", 2_000, None, None);
+        assert_eq!(writes.lock().unwrap().len(), 1);
     }
 }

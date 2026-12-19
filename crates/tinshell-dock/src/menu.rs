@@ -771,6 +771,17 @@ fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
     }
 }
 
+/// Index of the capture overlay button at surface-local `x`, `y`, if any.
+pub(crate) fn capture_overlay_button_at(x: f64, y: f64) -> Option<usize> {
+    if !(OVERLAY_PAD..=OVERLAY_PAD + OVERLAY_BUTTON).contains(&y) {
+        return None;
+    }
+    (0..4).find(|index| {
+        let left = OVERLAY_PAD + *index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+        x >= left && x <= left + OVERLAY_BUTTON
+    })
+}
+
 /// Render the capture-mode overlay pill into a surface at `scale`.
 pub(crate) fn render_capture_overlay_surface(
     config: &DockConfig,
@@ -1135,9 +1146,7 @@ pub(crate) fn wifi_menu_model(
                     },
                     hovered: false,
                 },
-                Some(MenuAction::WifiSubmit {
-                    ssid: network.ssid.clone(),
-                }),
+                None,
                 None,
             );
         }
@@ -1598,6 +1607,7 @@ pub(crate) fn render_capture_overlay_png(config: &DockConfig) -> Result<Vec<u8>,
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     fn decode_rgba(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
         let surface = tinshell_ui::image::decode_still(bytes).unwrap();
@@ -1673,5 +1683,15 @@ mod tests {
             let surface = tinshell_ui::image::decode_still(&first).unwrap();
             assert_eq!((surface.width(), surface.height()), (width, height), "{id}");
         }
+    }
+
+    #[test]
+    fn capture_overlay_button_hits_skip_gaps_and_outside_points() {
+        assert_eq!(capture_overlay_button_at(4.0, 4.0), Some(0));
+        assert_eq!(capture_overlay_button_at(20.0, 20.0), Some(0));
+        assert_eq!(capture_overlay_button_at(37.0, 20.0), None);
+        assert_eq!(capture_overlay_button_at(40.0, 20.0), Some(1));
+        assert_eq!(capture_overlay_button_at(108.0, 20.0), Some(3));
+        assert_eq!(capture_overlay_button_at(20.0, 39.0), None);
     }
 }

@@ -666,7 +666,7 @@ fn command_menu_screengrab_settings(app: &mut DockApp, _args: &[String]) -> Repl
     toggle_menu(app, MenuKind::ScreengrabSettings, 1, 320.0)
 }
 
-fn command_screengrab_capture(_app: &mut DockApp, args: &[String]) -> Reply {
+fn command_screengrab_capture(app: &mut DockApp, args: &[String]) -> Reply {
     let mode = args.first().map(String::as_str);
     let geometry = args.get(1).map(String::as_str);
     let valid_mode = matches!(mode, Some("still" | "video"));
@@ -677,10 +677,15 @@ fn command_screengrab_capture(_app: &mut DockApp, args: &[String]) -> Reply {
             "usage: dock screengrab capture <still|video> <fullscreen|window|select>",
         );
     }
-    Reply::error(
-        ErrorKind::Unavailable,
-        "screengrab capture is owned by the screengrab applet module",
-    )
+    let video = mode == Some("video");
+    let now = app.host_now_ms as f64;
+    match app.run_capture(geometry.unwrap_or("select"), video, now) {
+        crate::app::CaptureOutcome::Cancelled => Reply::text("cancelled"),
+        crate::app::CaptureOutcome::Saved { file, .. } => Reply::text(format!("saved: {file}")),
+        crate::app::CaptureOutcome::Failed { file } => {
+            Reply::text(format!("error: capture failed: {file}"))
+        }
+    }
 }
 
 fn command_tablet_get(app: &mut DockApp, _args: &[String]) -> Reply {
@@ -1057,8 +1062,80 @@ mod tests {
         assert!(text.contains("touchCloseMs=5000"));
     }
 
+    type CaptureCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    struct CaptureDomain {
+        name: &'static str,
+        geometry: Option<&'static str>,
+        still_ok: bool,
+        calls: CaptureCalls,
+    }
+
+    impl tinshell_applets::domains::Domain for CaptureDomain {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            if self.name == "screengrab" {
+                &[
+                    "resolveGeometry",
+                    "takeStill",
+                    "startRecording",
+                    "stopRecording",
+                ]
+            } else {
+                &["renderCapturePath"]
+            }
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            self.calls.lock().unwrap().push((
+                member.to_string(),
+                serde_json::to_string(args).unwrap_or_default(),
+            ));
+            match (self.name, member) {
+                ("screengrab", "resolveGeometry") => {
+                    let mode = args.first().and_then(Value::as_str).unwrap_or("");
+                    Ok(match self.geometry {
+                        Some(geo) if mode == "fullscreen" || mode == "window" => {
+                            Value::String(geo.to_string())
+                        }
+                        _ => Value::Null,
+                    })
+                }
+                ("screengrab", "takeStill") => Ok(Value::Bool(self.still_ok)),
+                ("screengrab", "startRecording") => Ok(Value::Null),
+                ("screengrab-naming", "renderCapturePath") => Ok(Value::String(
+                    "/tmp/tinshell-capture-fixture.png".to_string(),
+                )),
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+
+    fn capture_app(geometry: Option<&'static str>, still_ok: bool) -> (DockApp, CaptureCalls) {
+        let mut app = app();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = tinshell_applets::Backend::empty();
+        for name in ["screengrab", "screengrab-naming"] {
+            backend.register_domain(Box::new(CaptureDomain {
+                name,
+                geometry,
+                still_ok,
+                calls: calls.clone(),
+            }));
+        }
+        app.backend = backend;
+        (app, calls)
+    }
+
     #[test]
-    fn screengrab_capture_validates_arguments_then_reports_module_gap() {
+    fn screengrab_capture_runs_stills_video_and_cancel_from_fake_backend() {
         let mut app = app();
         assert!(matches!(
             invoke(&mut app, &["dock", "screengrab", "capture", "still"]),
@@ -1067,17 +1144,65 @@ mod tests {
                 ..
             }
         ));
-        let reply = invoke(
-            &mut app,
-            &["dock", "screengrab", "capture", "still", "select"],
+
+        let (mut app, calls) = capture_app(None, true);
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "still", "select"]
+            ),
+            Reply::text("cancelled")
         );
-        assert!(matches!(
-            reply,
-            Reply::Error {
-                error: ErrorKind::Unavailable,
-                ..
-            }
-        ));
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(member, _)| member == "resolveGeometry")
+        );
+
+        let (mut app, calls) = capture_app(Some("0,0 10x10"), true);
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "still", "window"]
+            ),
+            Reply::text("saved: /tmp/tinshell-capture-fixture.png")
+        );
+        assert_eq!(app.typed_config.screengrab.capture_mode, "window");
+        let recorded = calls.lock().unwrap().clone();
+        assert!(recorded.iter().any(|(member, _)| member == "takeStill"));
+        assert!(
+            recorded
+                .iter()
+                .any(|(member, _)| member == "renderCapturePath")
+        );
+
+        let (mut app, calls) = capture_app(Some("0,0 10x10"), true);
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "video", "fullscreen"]
+            ),
+            Reply::text("saved: /tmp/tinshell-capture-fixture.png")
+        );
+        assert!(app.models.screengrab.recording);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(member, _)| member == "startRecording")
+        );
+
+        let (mut app, _) = capture_app(Some("0,0 10x10"), false);
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "still", "fullscreen"]
+            ),
+            Reply::text("error: capture failed: /tmp/tinshell-capture-fixture.png")
+        );
     }
 
     #[test]

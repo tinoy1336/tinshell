@@ -7,6 +7,7 @@ use tinshell_applets::Backend;
 use tinshell_applets::domains::battery::battery_ac_state;
 use tinshell_ipc::applets::AppletEnvelope;
 
+use crate::clock::ReadoutSource;
 use crate::config::{ConfigColour, DockConfig};
 use crate::input::PanelOrigin;
 use crate::layout::{Axis, DockGeometry};
@@ -514,6 +515,7 @@ pub struct PerformanceLive {
     pub temp_next_ms: Option<f64>,
     pub step: StepLive,
     pub tlp_colour: String,
+    pub profile_restored: bool,
 }
 
 impl Default for PerformanceLive {
@@ -539,6 +541,7 @@ impl Default for PerformanceLive {
             temp_next_ms: None,
             step: StepLive::new(2),
             tlp_colour: "none".to_string(),
+            profile_restored: false,
         }
     }
 }
@@ -869,6 +872,7 @@ pub struct PanelPointer {
 /// One transient dial readout (volume or brightness adjustment).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockTransient {
+    pub source: ReadoutSource,
     pub value: f64,
     pub colour: ConfigColour,
     pub until_ms: f64,
@@ -883,6 +887,8 @@ pub struct ClockLaneState {
     pub brightness_baseline: Option<f64>,
     pub last_ac: Option<String>,
     pub transient: Option<ClockTransient>,
+    pub battery_smoother: EasedValue,
+    pub transient_smoother: EasedValue,
 }
 
 /// Action requested by a step selection, applied by the dock host.
@@ -1525,19 +1531,66 @@ impl LiveModels {
         ) {
             self.performance.auto_mode = auto;
         }
-        if self.performance.auto_mode && self.performance.profile != "unknown" {
-            let on_ac = matches!(
-                tinshell_applets::domains::battery::battery_ac_state(&self.battery.status),
-                Some("charging")
-            );
-            let target = if on_ac { "balanced" } else { "power-saver" };
-            if target != self.performance.profile {
+        if self.performance.auto_mode {
+            if self.performance.profile != "unknown" {
+                let on_ac = match backend.call(
+                    "fs",
+                    "readFileAsync",
+                    &[Value::String(
+                        "/sys/class/power_supply/AC0/online".to_string(),
+                    )],
+                ) {
+                    AppletEnvelope::Ok(Value::String(text)) => {
+                        matches!(text.trim(), "1" | "true" | "yes")
+                    }
+                    _ => matches!(
+                        tinshell_applets::domains::battery::battery_ac_state(&self.battery.status),
+                        Some("charging")
+                    ),
+                };
+                let target = if on_ac { "balanced" } else { "power-saver" };
+                if target != self.performance.profile {
+                    let _ = backend.call(
+                        "power_profile",
+                        "writeProfile",
+                        &[Value::String(target.to_string())],
+                    );
+                    self.performance.profile = target.to_string();
+                    let step = match target {
+                        "power-saver" => 1,
+                        "performance" => 3,
+                        _ => 2,
+                    };
+                    self.performance
+                        .step
+                        .start_external(step, now, config.timing.external_change);
+                }
+            }
+        } else if !self.performance.profile_restored {
+            self.performance.profile_restored = true;
+            if let Some(stored) = call_str(
+                backend,
+                "power_profile",
+                "profileStore.get",
+                &[Value::String("profile".to_string())],
+            ) && matches!(stored.as_str(), "performance" | "balanced" | "power-saver")
+                && self.performance.profile != "unknown"
+                && stored != self.performance.profile
+            {
                 let _ = backend.call(
                     "power_profile",
                     "writeProfile",
-                    &[Value::String(target.to_string())],
+                    &[Value::String(stored.clone())],
                 );
-                self.performance.profile = target.to_string();
+                self.performance.profile = stored.clone();
+                let step = match stored.as_str() {
+                    "power-saver" => 1,
+                    "performance" => 3,
+                    _ => 2,
+                };
+                self.performance
+                    .step
+                    .start_external(step, now, config.timing.external_change);
             }
         }
         if let Some(tlp) = call_str(backend, "tlp", "tlpProfile", &[]) {
@@ -2068,6 +2121,7 @@ pub fn execute_step_action(
                 );
                 models.performance.auto_mode = true;
                 models.performance.profile = target.to_string();
+                models.performance.profile_restored = true;
             }
             other => {
                 let profile = match other {
@@ -2095,6 +2149,7 @@ pub fn execute_step_action(
                 );
                 models.performance.auto_mode = false;
                 models.performance.profile = profile.to_string();
+                models.performance.profile_restored = true;
             }
         },
         "media" => match step {
@@ -2297,10 +2352,7 @@ pub fn execute_step_action(
                     models.keyboard.step.set_direct(step);
                     models.keyboard.step.target = step as f64;
                 } else if step == 3 {
-                    if let Some(layout) = call_str(backend, "keyboard", "nextLayout", &[]) {
-                        models.keyboard.show_mode = models.keyboard.show_mode.clone();
-                        let _ = layout;
-                    }
+                    let _ = backend.call("keyboard", "nextLayout", &[]);
                     models.keyboard.step.set_direct(3);
                     models.keyboard.step.target = 3.0;
                 }
@@ -2366,7 +2418,7 @@ fn write_low_battery_warned(warned: bool) {
         "lowBatteryWarned": warned
     })
     .to_string();
-    let _ = std::fs::write(path, text);
+    let _ = std::fs::write(&path, format!("{text}\n"));
 }
 
 pub fn format_elapsed(seconds: i64) -> String {

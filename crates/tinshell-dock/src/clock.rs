@@ -329,6 +329,21 @@ impl ClockTimeline {
         self.readout = Some((format!("{}", value.round() as i64), source));
         self.readout_until_ms = Some(now_ms + config.appearance.clock.transient_hold_ms.max(0.0));
     }
+
+    /// Source of the readout on the dial, or none when the line shows the time.
+    pub fn readout_source(&self) -> Option<ReadoutSource> {
+        self.readout
+            .as_ref()
+            .filter(|_| self.readout_until_ms.is_some())
+            .map(|(_, source)| *source)
+    }
+
+    /// Update the readout digits without restarting the hold span.
+    pub fn set_readout_value(&mut self, value: f64) {
+        if let Some((text, _)) = &mut self.readout {
+            *text = format!("{}", value.round() as i64);
+        }
+    }
 }
 
 /// Battery colour policy for the dial's charge scale.

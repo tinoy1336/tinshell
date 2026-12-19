@@ -424,10 +424,14 @@ fn store_at(path: PathBuf) -> StateStore {
 #[derive(Default)]
 pub struct BluetoothDomain {
     inner: Option<BluetoothState>,
+    events: Option<super::events::DbusWatch>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const BluetoothDomain: BluetoothDomain = BluetoothDomain { inner: None };
+pub const BluetoothDomain: BluetoothDomain = BluetoothDomain {
+    inner: None,
+    events: None,
+};
 
 impl BluetoothDomain {
     pub fn with_provider(provider: Box<dyn BluetoothProvider>, store_path: PathBuf) -> Self {
@@ -437,6 +441,7 @@ impl BluetoothDomain {
                 store: store_at(store_path),
                 agent_registered: false,
             }),
+            events: None,
         }
     }
 
@@ -495,6 +500,16 @@ impl Domain for BluetoothDomain {
             "registerAgent",
             "unregisterAgent",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<super::DomainEvent> {
+        if self.events.is_none() {
+            self.events = super::events::spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus");
+        }
+        self.events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {

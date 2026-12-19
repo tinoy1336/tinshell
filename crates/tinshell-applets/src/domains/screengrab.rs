@@ -388,8 +388,7 @@ impl Domain for ScreengrabDomain {
                     .get(1)
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad_arg("takeStill expects a file path"))?;
-                let _ = take_still(geo.as_deref(), file);
-                Ok(Value::Null)
+                Ok(json!(take_still(geo.as_deref(), file)))
             }
             "startRecording" => {
                 let geo = optional_string(args, 0)?;

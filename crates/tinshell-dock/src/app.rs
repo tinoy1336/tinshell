@@ -21,7 +21,7 @@ use tinshell_ipc::applets::AppletEnvelope;
 use crate::applet_live::{ClockLaneState, ClockTransient, LiveModels};
 use crate::clock::{ClockState, ClockTimeline, DialTime, NotchBand, ReadoutSource};
 use crate::commands;
-use crate::config::{self, DockConfig};
+use crate::config::{self, ClockMode, DockConfig};
 use crate::fade::{FADE_MS, Fade};
 use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
@@ -108,6 +108,14 @@ impl MenuState {
             content_height(config, shell.max_rows)
         )
     }
+}
+
+/// Outcome of one capture request from the overlay or command route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Cancelled,
+    Saved { file: String, video: bool },
+    Failed { file: String },
 }
 
 /// One dock instance: config, runtime state, applet backend, row model and
@@ -439,6 +447,99 @@ impl DockApp {
             self.apply_brightness_screen(screen, now);
             return;
         }
+        let config = self.typed_config.clone();
+        match (update.domain.as_str(), update.member.as_str()) {
+            ("workspaces", "onWorkspaceEvents") => {
+                let id = update
+                    .value
+                    .get("event")
+                    .and_then(Value::as_array)
+                    .and_then(|events| events.first())
+                    .and_then(Value::as_i64);
+                if let Some(id) = id {
+                    self.models.workspaces.active = id;
+                    let reading = ((id.max(1) - 1) * 10).min(100) as f64;
+                    self.models
+                        .workspaces
+                        .slider
+                        .apply(reading, now, &config, false, false);
+                } else {
+                    self.models.refresh_group(
+                        &mut self.backend,
+                        &config,
+                        "workspaces",
+                        now_ms,
+                        None,
+                        None,
+                    );
+                }
+                self.refresh_live_samples();
+                return;
+            }
+            ("wifi", "subscribeWifiStatus") => {
+                self.models
+                    .refresh_group(&mut self.backend, &config, "wifi", now_ms, None, None);
+                if self.menus.open == Some(MenuKind::Wifi) {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                }
+                self.refresh_live_samples();
+                return;
+            }
+            ("bluetooth", "subscribeBluetoothStatus") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "bluetooth",
+                    now_ms,
+                    None,
+                    None,
+                );
+                if self.menus.open == Some(MenuKind::Bluetooth) {
+                    self.models.refresh_bluetooth_menu(&mut self.backend);
+                }
+                self.refresh_live_samples();
+                return;
+            }
+            ("power-profile", "onProfileChanged") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "performance",
+                    now_ms,
+                    None,
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
+            ("tablet", "onTabletChange") => {
+                let tablet = update
+                    .value
+                    .get("event")
+                    .and_then(Value::as_array)
+                    .and_then(|events| events.first())
+                    .and_then(Value::as_bool);
+                if let Some(tablet) = tablet {
+                    self.models.tablet = tablet;
+                    self.models.tablet_seeded = true;
+                    self.models.keyboard.tablet_active = tablet;
+                    if tablet && self.models.keyboard.show_mode.is_empty() {
+                        self.models.keyboard.show_mode = "auto".to_string();
+                    }
+                    self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("power", "isInhibitActive") => {
+                if let Some(active) = update.value.as_bool() {
+                    self.models.lock_session.inhibit = active;
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            _ => {}
+        }
         for applet in &mut self.mounted_applets {
             applet.on_backend_update(update);
         }
@@ -660,6 +761,77 @@ impl DockApp {
                 .map(str::to_string);
     }
 
+    fn arm_clock_transient(
+        &mut self,
+        source: ReadoutSource,
+        value: f64,
+        colour: crate::config::ConfigColour,
+        now_ms: u64,
+    ) {
+        let same_source = self
+            .clock_lanes
+            .transient
+            .as_ref()
+            .is_some_and(|transient| transient.source == source);
+        if !same_source {
+            self.clock_lanes.transient_smoother.adopt(value);
+        }
+        self.clock_lanes.transient = Some(ClockTransient {
+            source,
+            value,
+            colour,
+            until_ms: now_ms as f64
+                + self
+                    .typed_config
+                    .appearance
+                    .clock
+                    .transient_hold_ms
+                    .max(0.0),
+        });
+    }
+
+    /// Advance the dial's eased values for one frame timestamp.
+    pub fn advance_clock_notch_values(&mut self, now_ms: u64) {
+        let config = &self.typed_config;
+        let readout_mode = self.row.mode() != OverflowMode::Show;
+        if !readout_mode {
+            return;
+        }
+        if config.appearance.clock.mode != ClockMode::Clean {
+            let reading = self.models.battery.percentage;
+            self.clock_lanes.battery_smoother.advance(reading);
+        }
+        let transient = self.clock_lanes.transient.clone();
+        if let Some(transient) = transient
+            && now_ms as f64 <= transient.until_ms
+        {
+            if !self.clock_lanes.transient_smoother.seeded() {
+                self.clock_lanes.transient_smoother.adopt(transient.value);
+            } else {
+                self.clock_lanes.transient_smoother.advance(transient.value);
+            }
+        }
+    }
+
+    /// True while the dial's frame loop must keep stepping and repainting.
+    pub fn clock_smooth_active(&self, now_ms: u64) -> bool {
+        let config = &self.typed_config;
+        if !config.appearance.clock.enabled || self.clock.fade <= 0.001 {
+            return false;
+        }
+        if self.row.mode() == OverflowMode::Show {
+            return false;
+        }
+        let transient_live = self
+            .clock_lanes
+            .transient
+            .as_ref()
+            .is_some_and(|transient| now_ms as f64 <= transient.until_ms);
+        transient_live
+            || self.clock_lanes.battery_smoother.moving()
+            || self.clock_lanes.transient_smoother.moving()
+    }
+
     /// Compare readings against the dial lanes and arm transient readouts.
     pub fn update_clock_readouts(&mut self, now_ms: u64) {
         let now = now_ms as f64;
@@ -691,11 +863,6 @@ impl DockApp {
                             &config,
                         );
                         self.clock_lanes.volume_baseline = Some(applet.reading);
-                        self.clock_lanes.transient = Some(ClockTransient {
-                            value: applet.reading,
-                            colour,
-                            until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
-                        });
                         changed = true;
                     } else if self.clock_lanes.volume_baseline != Some(applet.reading) {
                         let first = self.clock_lanes.volume_baseline.is_none();
@@ -707,11 +874,12 @@ impl DockApp {
                                 now,
                                 &config,
                             );
-                            self.clock_lanes.transient = Some(ClockTransient {
-                                value: applet.reading,
+                            self.arm_clock_transient(
+                                ReadoutSource::Volume,
+                                applet.reading,
                                 colour,
-                                until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
-                            });
+                                now_ms,
+                            );
                             changed = true;
                         }
                     }
@@ -730,11 +898,12 @@ impl DockApp {
                             now,
                             &config,
                         );
-                        self.clock_lanes.transient = Some(ClockTransient {
-                            value: reading,
-                            colour: config.appearance.ring_colours.brightness,
-                            until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
-                        });
+                        self.arm_clock_transient(
+                            ReadoutSource::Brightness,
+                            reading,
+                            config.appearance.ring_colours.brightness,
+                            now_ms,
+                        );
                         changed = true;
                     }
                 }
@@ -758,19 +927,33 @@ impl DockApp {
                 self.clock_lanes.last_ac = Some(current);
             }
         }
+        self.advance_clock_notch_values(now_ms);
         if let Some(transient) = &self.clock_lanes.transient
             && now >= transient.until_ms
         {
             self.clock_lanes.transient = None;
             changed = true;
         }
-        if changed {
-            let mut state = self.clock_timeline.sample();
-            state.panel_toggled = self.clock.panel_toggled;
-            state.cursor_in_overflow = self.clock.cursor_in_overflow;
-            state.notch = self.clock.notch.clone();
-            self.clock = state;
+        if let Some(source) = self.clock_timeline.readout_source() {
+            match source {
+                ReadoutSource::Battery => {
+                    self.clock_timeline
+                        .set_readout_value(self.clock_lanes.battery_smoother.value());
+                }
+                ReadoutSource::Volume | ReadoutSource::Brightness => {
+                    if self.clock_lanes.transient.is_some() {
+                        self.clock_timeline
+                            .set_readout_value(self.clock_lanes.transient_smoother.value());
+                    }
+                }
+            }
         }
+        let _ = changed;
+        let mut state = self.clock_timeline.sample();
+        state.panel_toggled = self.clock.panel_toggled;
+        state.cursor_in_overflow = self.clock.cursor_in_overflow;
+        state.notch = self.clock.notch.clone();
+        self.clock = state;
         self.update_clock_dial(now);
     }
 
@@ -788,8 +971,13 @@ impl DockApp {
             .as_ref()
             .filter(|transient| now_ms <= transient.until_ms);
         if let Some(transient) = transient {
+            let value = if self.clock_lanes.transient_smoother.seeded() {
+                self.clock_lanes.transient_smoother.value()
+            } else {
+                transient.value
+            };
             self.clock.notch = Some((
-                transient.value,
+                value,
                 vec![NotchBand {
                     start: 0.0,
                     end: 100.0,
@@ -799,6 +987,11 @@ impl DockApp {
             return;
         }
         let percentage = self.models.battery.percentage;
+        let value = if self.clock_lanes.battery_smoother.seeded() {
+            self.clock_lanes.battery_smoother.value()
+        } else {
+            percentage
+        };
         let cap = if self.models.battery.cap_verified {
             self.models.battery.cap
         } else {
@@ -809,7 +1002,7 @@ impl DockApp {
                 .into_iter()
                 .map(|(start, end, colour)| NotchBand { start, end, colour })
                 .collect();
-        self.clock.notch = Some((percentage, bands));
+        self.clock.notch = Some((value, bands));
     }
 
     /// Estimate the host clock between ticks so pointer events carry current time.
@@ -1129,7 +1322,7 @@ impl DockApp {
             crate::menu::MenuAction::SgReset => self.reset_screengrab_settings(),
             crate::menu::MenuAction::Capture { mode } => {
                 let video = self.menus.capture_video || self.models.screengrab.recording;
-                self.start_capture(&mode, video, now);
+                let _ = self.run_capture(&mode, video, now);
             }
         }
         self.refresh_open_menu();
@@ -1252,13 +1445,43 @@ impl DockApp {
         self.sync_config();
     }
 
-    fn start_capture(&mut self, mode: &str, video: bool, _now: f64) {
+    /// Run one capture request, persist the geometry choice, and return its
+    /// outcome. A cancelled selection writes nothing and starts no recorder.
+    pub fn run_capture(&mut self, mode: &str, video: bool, now: f64) -> CaptureOutcome {
         let choice = mode.to_string();
         if choice == "cancel" {
             self.close_menu(self.host_now_ms);
-            return;
+            return CaptureOutcome::Cancelled;
         }
-        let sg = &self.typed_config.screengrab;
+        if self.typed_config.screengrab.capture_mode != choice {
+            let _ = self
+                .config
+                .set("screengrab.captureMode", Value::String(choice.clone()));
+            self.sync_config();
+        }
+        let mut geo = match self.backend.call(
+            "screengrab",
+            "resolveGeometry",
+            &[Value::String(choice.clone())],
+        ) {
+            AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
+            _ => None,
+        };
+        if choice == "window" && geo.is_none() {
+            geo = match self.backend.call(
+                "screengrab",
+                "resolveGeometry",
+                &[Value::String("fullscreen".into())],
+            ) {
+                AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
+                _ => None,
+            };
+        }
+        if choice == "select" && geo.is_none() {
+            self.close_menu(self.host_now_ms);
+            return CaptureOutcome::Cancelled;
+        }
+        let sg = self.typed_config.screengrab.clone();
         let dir = if let Some(rest) = sg.dir.strip_prefix("~/") {
             std::env::var("HOME")
                 .map(|home| format!("{home}/{rest}"))
@@ -1267,10 +1490,6 @@ impl DockApp {
             sg.dir.clone()
         };
         let _ = std::fs::create_dir_all(&dir);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let ext = if video {
             if sg.codec == "vp9" { "webm" } else { "mp4" }
         } else if sg.format.eq_ignore_ascii_case("jpg") {
@@ -1278,30 +1497,51 @@ impl DockApp {
         } else {
             "png"
         };
-        let file = format!("{dir}/capture-{stamp}.{ext}");
-        let geo = match self
-            .backend
-            .call("screengrab", "resolveGeometry", &[Value::String(choice)])
-        {
-            AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
-            _ => None,
+        let file = match self.backend.call(
+            "screengrab-naming",
+            "renderCapturePath",
+            &[
+                Value::String(dir.clone()),
+                Value::String(sg.name_template.clone()),
+                Value::String(ext.to_string()),
+            ],
+        ) {
+            AppletEnvelope::Ok(Value::String(file)) => file,
+            _ => {
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{dir}/capture-{stamp}.{ext}")
+            }
         };
         let geo_value = geo.map(Value::String).unwrap_or(Value::Null);
         if video {
             let _ = self.backend.call(
                 "screengrab",
                 "startRecording",
-                &[geo_value, Value::String(file)],
+                &[geo_value, Value::String(file.clone())],
             );
             self.models.screengrab.recording = true;
-            self.models.screengrab.start_ms = Some(_now);
+            self.models.screengrab.start_ms = Some(now);
             self.models.screengrab.hidden = false;
-        } else {
-            let _ = self
-                .backend
-                .call("screengrab", "takeStill", &[geo_value, Value::String(file)]);
+            self.close_menu(self.host_now_ms);
+            return CaptureOutcome::Saved { file, video: true };
         }
+        let ok = matches!(
+            self.backend.call(
+                "screengrab",
+                "takeStill",
+                &[geo_value, Value::String(file.clone())],
+            ),
+            AppletEnvelope::Ok(Value::Bool(true))
+        );
         self.close_menu(self.host_now_ms);
+        if ok {
+            CaptureOutcome::Saved { file, video: false }
+        } else {
+            CaptureOutcome::Failed { file }
+        }
     }
 
     /// Rebuild the row model at the persisted placement and overflow mode.
@@ -1535,5 +1775,76 @@ mod tests {
         let quit = service.handle_request(&Request::new(3, Call::Quit));
         assert!(quit.1);
         assert_eq!(quit.0.reply, Reply::text("ok"));
+    }
+
+    #[test]
+    fn backend_push_updates_refresh_workspace_wifi_and_tablet_models() {
+        struct EventDomain {
+            name: &'static str,
+            events: Vec<tinshell_applets::domains::DomainEvent>,
+        }
+        impl tinshell_applets::domains::Domain for EventDomain {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn members(&self) -> &'static [&'static str] {
+                match self.name {
+                    "workspaces" => &["onWorkspaceEvents", "fetchWorkspaceState"],
+                    "wifi" => &["subscribeWifiStatus", "wifiStatus"],
+                    "network" => &["netState"],
+                    _ => &[
+                        "bluetoothStatus",
+                        "adapterDiscovering",
+                        "adapterExists",
+                        "isBluetoothEnabled",
+                    ],
+                }
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match (self.name, member) {
+                    ("wifi", "wifiStatus") => Ok(serde_json::json!({
+                        "enabled": true, "connected": true, "signal": 80, "connectivity": "full"
+                    })),
+                    ("network", "netState") => Ok(serde_json::json!({
+                        "downRing": 60, "upRing": 10
+                    })),
+                    ("bluetooth", "bluetoothStatus") => Ok(serde_json::json!({
+                        "enabled": true, "connected": true
+                    })),
+                    ("bluetooth", "adapterDiscovering") => Ok(serde_json::json!(false)),
+                    ("bluetooth", "adapterExists") => Ok(serde_json::json!(true)),
+                    ("bluetooth", "isBluetoothEnabled") => Ok(serde_json::json!(true)),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+            fn take_events(&mut self) -> Vec<tinshell_applets::domains::DomainEvent> {
+                std::mem::take(&mut self.events)
+            }
+        }
+        let mut app = app("events");
+        let mut backend = Backend::empty();
+        for name in ["workspaces", "wifi", "network", "bluetooth"] {
+            let events = match name {
+                "workspaces" => vec![tinshell_applets::domains::DomainEvent::new(
+                    "onWorkspaceEvents",
+                    serde_json::json!({"event": [7]}),
+                )],
+                "wifi" => vec![tinshell_applets::domains::DomainEvent::new(
+                    "subscribeWifiStatus",
+                    serde_json::json!({"event": [true]}),
+                )],
+                _ => Vec::new(),
+            };
+            backend.register_domain(Box::new(EventDomain { name, events }));
+        }
+        app.backend = backend;
+        app.poll_backend(2_000);
+        assert_eq!(app.models.workspaces.active, 7);
+        assert!(app.models.wifi.enabled && app.models.wifi.connected);
+        assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
     }
 }

@@ -8,8 +8,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -344,47 +346,116 @@ while fd is not None:
         emit()
 "#;
 
-fn spawn_helper(device: String, accel: String, poll: bool, shared: Arc<Mutex<TabletWatchdog>>) {
-    std::thread::spawn(move || {
-        loop {
-            let mut command = Command::new("python3");
-            command
-                .arg("-u")
-                .arg("-c")
-                .arg(HELPER_PY)
-                .arg(&device)
-                .arg(if poll {
-                    format!("poll:{:.2}", HELPER_POLL_MS as f64 / 1000.0)
-                } else {
-                    String::new()
-                })
-                .arg(&accel)
-                .stdout(Stdio::piped());
-            let Ok(mut child) = command.stdout(Stdio::piped()).spawn() else {
-                std::thread::sleep(Duration::from_millis(1000));
-                continue;
-            };
-            if let Some(stdout) = child.stdout.take() {
-                use std::io::{BufRead, BufReader};
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if let Some(reading) = parse_helper_line(&line)
-                        && let Ok(mut watchdog) = shared.lock()
-                    {
-                        let now = Instant::now();
-                        watchdog.apply_reading(reading, now);
+/// Live sensor helpers stay off in unit tests and isolated development runs.
+fn helper_spawning_enabled() -> bool {
+    !cfg!(test) && std::env::var("TINSHELL_DEV").ok().as_deref() != Some("1")
+}
+
+struct HelperHandle {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for HelperHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock()
+            && let Some(child) = child.as_mut()
+        {
+            let _ = child.kill();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_helper(
+    device: String,
+    accel: String,
+    poll: bool,
+    shared: Arc<Mutex<TabletWatchdog>>,
+) -> HelperHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_slot = Arc::new(Mutex::new(None));
+    if !helper_spawning_enabled() {
+        return HelperHandle {
+            stop,
+            child: child_slot,
+            join: None,
+        };
+    }
+    let thread_stop = stop.clone();
+    let thread_child = child_slot.clone();
+    let join = std::thread::Builder::new()
+        .name("tinshell-tablet-helper".to_string())
+        .spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                let mut command = Command::new("python3");
+                command
+                    .arg("-u")
+                    .arg("-c")
+                    .arg(HELPER_PY)
+                    .arg(&device)
+                    .arg(if poll {
+                        format!("poll:{:.2}", HELPER_POLL_MS as f64 / 1000.0)
+                    } else {
+                        String::new()
+                    })
+                    .arg(&accel)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let Ok(mut child) = command.stdout(Stdio::piped()).spawn() else {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let stdout = child.stdout.take();
+                if let Ok(mut slot) = thread_child.lock() {
+                    *slot = Some(child);
+                }
+                if let Some(stdout) = stdout {
+                    use std::io::{BufRead, BufReader};
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Some(reading) = parse_helper_line(&line)
+                            && let Ok(mut watchdog) = shared.lock()
+                        {
+                            let now = Instant::now();
+                            watchdog.apply_reading(reading, now);
+                        }
                     }
                 }
+                if let Ok(mut slot) = thread_child.lock()
+                    && let Some(mut child) = slot.take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                for _ in 0..4 {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
-            let _ = child.wait();
-            std::thread::sleep(Duration::from_millis(1000));
-        }
-    });
+        })
+        .ok();
+    HelperHandle {
+        stop,
+        child: child_slot,
+        join,
+    }
 }
 
 struct TabletState {
     watchdog: Arc<Mutex<TabletWatchdog>>,
     started: bool,
     last_published: bool,
+    helper: Option<HelperHandle>,
 }
 
 impl Default for TabletState {
@@ -393,6 +464,7 @@ impl Default for TabletState {
             watchdog: Arc::new(Mutex::new(TabletWatchdog::new(TabletFallback::SwitchOnly))),
             started: false,
             last_published: false,
+            helper: None,
         }
     }
 }
@@ -413,6 +485,7 @@ impl TabletDomain {
                 watchdog: Arc::new(Mutex::new(watchdog)),
                 started: false,
                 last_published: initial,
+                helper: None,
             }),
         }
     }
@@ -468,12 +541,14 @@ impl Domain for TabletDomain {
                 let state = self.state();
                 if !state.started {
                     state.started = true;
-                    let device = read_switch_device();
-                    let accel = read_accel_device();
-                    let shared = Arc::clone(&state.watchdog);
-                    match find_event_device() {
-                        Some(event_device) => spawn_helper(event_device, accel, false, shared),
-                        None => spawn_helper(device, accel, true, shared),
+                    if helper_spawning_enabled() {
+                        let device = read_switch_device();
+                        let accel = read_accel_device();
+                        let shared = Arc::clone(&state.watchdog);
+                        state.helper = Some(match find_event_device() {
+                            Some(event_device) => spawn_helper(event_device, accel, false, shared),
+                            None => spawn_helper(device, accel, true, shared),
+                        });
                     }
                 }
                 Ok(Value::Null)
@@ -694,6 +769,16 @@ mod tests {
             domain.call("bogus", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+
+    #[test]
+    fn sensor_helper_stays_off_and_cleans_up_in_tests() {
+        assert!(!helper_spawning_enabled());
+        let mut domain = TabletDomain::default();
+        domain.call("startTabletWatchdog", &[]).unwrap();
+        let state = domain.inner.as_ref().unwrap();
+        assert!(state.started);
+        assert!(state.helper.is_none());
     }
 
     #[test]

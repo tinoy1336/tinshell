@@ -568,15 +568,20 @@ struct WifiState {
 #[derive(Default)]
 pub struct WifiDomain {
     inner: Option<WifiState>,
+    events: Option<super::events::DbusWatch>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const WifiDomain: WifiDomain = WifiDomain { inner: None };
+pub const WifiDomain: WifiDomain = WifiDomain {
+    inner: None,
+    events: None,
+};
 
 impl WifiDomain {
     pub fn with_provider(provider: Box<dyn WifiProvider>) -> Self {
         Self {
             inner: Some(WifiState { provider }),
+            events: None,
         }
     }
 
@@ -625,6 +630,19 @@ impl Domain for WifiDomain {
             "forgetWifiNetwork",
             "disconnectWifi",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<super::DomainEvent> {
+        if self.events.is_none() {
+            self.events = super::events::spawn_dbus_watch(
+                "org.freedesktop.NetworkManager",
+                "subscribeWifiStatus",
+            );
+        }
+        self.events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
