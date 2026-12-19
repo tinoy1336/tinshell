@@ -84,9 +84,12 @@ pub fn media_layout_for_state(
         height,
     };
     let mut layout = MediaLayout::default();
-    let _ = HeadlessSurface::render(RenderTarget::new(width.max(1.0), height.max(1.0), 1.0), |canvas| {
-        layout = compute_media_layout(canvas, &input);
-    });
+    let _ = HeadlessSurface::render(
+        RenderTarget::new(width.max(1.0), height.max(1.0), 1.0),
+        |canvas| {
+            layout = compute_media_layout(canvas, &input);
+        },
+    );
     layout
 }
 

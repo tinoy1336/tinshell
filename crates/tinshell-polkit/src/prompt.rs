@@ -459,8 +459,16 @@ mod tests {
         .unwrap();
         let client = IpcPromptClient::new_for_instance(&paths, Some("livev2"));
         assert_eq!(client.sockets[0], paths.instance_socket_path("livev2"));
-        assert!(client.sockets.contains(&paths.instance_socket_path("shell")));
-        assert!(client.sockets.contains(&paths.instance_socket_path("promptd")));
+        assert!(
+            client
+                .sockets
+                .contains(&paths.instance_socket_path("shell"))
+        );
+        assert!(
+            client
+                .sockets
+                .contains(&paths.instance_socket_path("promptd"))
+        );
         let shell = IpcPromptClient::new_for_instance(&paths, Some("shell"));
         assert_eq!(
             shell

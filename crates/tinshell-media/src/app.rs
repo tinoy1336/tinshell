@@ -29,7 +29,7 @@ use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStor
 use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
 
 use crate::render::{
-    NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON, MediaHover, MediaLayout, MediaRenderInput,
+    MediaHover, MediaLayout, MediaRenderInput, NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON,
     draw_media_window, media_hit_map, media_layout_for_state,
 };
 use crate::style::MediaStyle;
@@ -147,11 +147,13 @@ impl MediaApp {
     /// Attach transport ticking to the shared service loop. No window means
     /// no timer work.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
-        service.set_hooks(ServiceHooks::new().with_tick(|app: &mut Self, now_ms: u64| {
-            if !app.windows.is_empty() {
-                app.tick(now_ms as f64);
-            }
-        }));
+        service.set_hooks(
+            ServiceHooks::new().with_tick(|app: &mut Self, now_ms: u64| {
+                if !app.windows.is_empty() {
+                    app.tick(now_ms as f64);
+                }
+            }),
+        );
     }
 
     /// Wrap the app in the shared service loop with transport ticking attached.
@@ -605,7 +607,7 @@ impl MediaApp {
                 }
                 true
             }
-            PointerKind::Press(button) if button == 0x110 => {
+            PointerKind::Press(0x110) => {
                 if hit == Some(NAME_BUTTON) {
                     if let Some(window) = self.window_mut(id) {
                         window.state.begin_edit();
@@ -632,9 +634,7 @@ impl MediaApp {
                         .unwrap_or(1.0);
                     let mut seek_seconds = None;
                     if let Some(window) = self.window_mut(id) {
-                        seek_seconds = window
-                            .state
-                            .begin_scrub(x - seek.x, seek.width, speed);
+                        seek_seconds = window.state.begin_scrub(x - seek.x, seek.width, speed);
                     }
                     if let Some(seconds) = seek_seconds
                         && let Some(window) = self.window_mut(id)
@@ -648,7 +648,7 @@ impl MediaApp {
                 }
                 true
             }
-            PointerKind::Release(button) if button == 0x110 => {
+            PointerKind::Release(0x110) => {
                 let mut rate = None;
                 if let Some(window) = self.window_mut(id)
                     && window.state.scrubbing
@@ -1115,16 +1115,14 @@ impl WindowApplication for MediaApp {
                     alt: modifiers.alt,
                     super_key: modifiers.super_key,
                 };
-                let editing = self
-                    .window(id)
-                    .is_some_and(|window| window.state.editing);
+                let editing = self.window(id).is_some_and(|window| window.state.editing);
                 if editing {
                     let plain_text = !mods.ctrl
                         && !mods.alt
                         && !mods.super_key
-                        && utf8
-                            .as_deref()
-                            .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| !ch.is_control()));
+                        && utf8.as_deref().is_some_and(|text| {
+                            !text.is_empty() && text.chars().all(|ch| !ch.is_control())
+                        });
                     let mut commit: Option<bool> = None;
                     if let Some(window) = self.window_mut(id) {
                         match key {
@@ -1137,9 +1135,7 @@ impl WindowApplication for MediaApp {
                                 window.state.edit_backspace();
                             }
                             Key::Right => {
-                                if window.state.edit_accept().is_none() {
-                                    let _ = window.state.edit_text.chars().count();
-                                }
+                                let _ = window.state.edit_accept();
                             }
                             Key::Character(ch) if !mods.ctrl && !mods.alt && !mods.super_key => {
                                 if let Some(text) = utf8.as_deref().filter(|text| {
@@ -1488,25 +1484,48 @@ mod tests {
         let (zx, zy) = center(zoom);
         state.window_event(&viewer_key, &window_pointer(PointerKind::Motion, zx, zy));
         assert!(state.window_state(viewer_id).unwrap().hover_zoom);
-        state.window_event(&viewer_key, &window_pointer(PointerKind::Press(0x110), zx, zy));
-        state.window_event(&viewer_key, &window_pointer(PointerKind::Release(0x110), zx, zy));
+        state.window_event(
+            &viewer_key,
+            &window_pointer(PointerKind::Press(0x110), zx, zy),
+        );
+        state.window_event(
+            &viewer_key,
+            &window_pointer(PointerKind::Release(0x110), zx, zy),
+        );
         assert_eq!(state.window_state(viewer_id).unwrap().zoom_label(), "100%");
         state.window_event(&viewer_key, &window_pointer(PointerKind::Leave, 0.0, 0.0));
         assert!(!state.window_state(viewer_id).unwrap().hover_zoom);
 
         let name = state.layout_for(viewer_id).unwrap().name.unwrap();
         let (nx, ny) = center(name);
-        state.window_event(&viewer_key, &window_pointer(PointerKind::Press(0x110), nx, ny));
-        state.window_event(&viewer_key, &window_pointer(PointerKind::Release(0x110), nx, ny));
+        state.window_event(
+            &viewer_key,
+            &window_pointer(PointerKind::Press(0x110), nx, ny),
+        );
+        state.window_event(
+            &viewer_key,
+            &window_pointer(PointerKind::Release(0x110), nx, ny),
+        );
         assert!(state.window_state(viewer_id).unwrap().editing);
         let before = state.window_state(viewer_id).unwrap().edit_text.clone();
         state.window_event(&viewer_key, &window_key("", Some(0xff08)));
         assert_eq!(
-            state.window_state(viewer_id).unwrap().edit_text.chars().count(),
+            state
+                .window_state(viewer_id)
+                .unwrap()
+                .edit_text
+                .chars()
+                .count(),
             before.chars().count().saturating_sub(1)
         );
         state.window_event(&viewer_key, &window_key("x", Some(u32::from('x'))));
-        assert!(state.window_state(viewer_id).unwrap().edit_text.ends_with('x'));
+        assert!(
+            state
+                .window_state(viewer_id)
+                .unwrap()
+                .edit_text
+                .ends_with('x')
+        );
         state.window_event(&viewer_key, &window_key("\u{1b}", Some(0xff1b)));
         assert!(!state.window_state(viewer_id).unwrap().editing);
 
@@ -1544,7 +1563,11 @@ mod tests {
         let id = state.active_window_id().unwrap();
         state.window_state_mut(id).unwrap().controls.visible = true;
         state.window_state_mut(id).unwrap().controls.opacity = 1.0;
-        state.window_state_mut(id).unwrap().controls.hide_deadline_ms = Some(0.0);
+        state
+            .window_state_mut(id)
+            .unwrap()
+            .controls
+            .hide_deadline_ms = Some(0.0);
         let mut service = state.service().unwrap();
         assert_eq!(service.state.now_ms, 0.0);
         std::thread::sleep(std::time::Duration::from_millis(15));

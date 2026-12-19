@@ -688,21 +688,19 @@ impl WindowApplication for NotesApp {
                     match kind {
                         PointerKind::Press(button) if *button == 0x110 => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
-                            self.windows[index].editor.click_caret(
-                                &style, width, height, *x, *y,
-                            );
+                            self.windows[index]
+                                .editor
+                                .click_caret(&style, width, height, *x, *y);
                             self.focus_note(path);
                         }
                         PointerKind::Axis { dy, .. } => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
-                            let input =
-                                crate::render::NoteRenderInput::from_editor(
-                                    &self.windows[index].editor,
-                                    self.now,
-                                );
-                            let geometry = crate::render::note_geometry(
-                                &style, &input, width, height,
+                            let input = crate::render::NoteRenderInput::from_editor(
+                                &self.windows[index].editor,
+                                self.now,
                             );
+                            let geometry =
+                                crate::render::note_geometry(&style, &input, width, height);
                             self.windows[index].editor.scroll_by(
                                 dy * 48.0,
                                 geometry.content_height,
@@ -747,21 +745,19 @@ impl ConfigApp for NotesApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use tinshell_app::AppIdentity;
     use tinshell_paths::MapEnv;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-notes-app-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-notes-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         dir
     }
 
-    fn env(dir: &PathBuf) -> AppEnv {
+    fn env(dir: &Path) -> AppEnv {
         let map = MapEnv::new()
             .with("HOME", dir.join("home").to_string_lossy())
             .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
@@ -772,9 +768,15 @@ mod tests {
             .with("TINSHELL_DEV", "1")
             .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
             .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-            .with("TINSHELL_GREETER_DIR", dir.join("greeter").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
             .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-            .with("TINSHELL_CRASH_LOG", dir.join("crash.log").to_string_lossy());
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
         AppEnv {
             identity: AppIdentity::development("notes", "notes"),
             paths: Paths::resolve(&map).unwrap(),
@@ -812,13 +814,22 @@ mod tests {
         assert_eq!(app.editor_for(&path).unwrap().title(), "héllo");
 
         let (width, height) = config::window_size(&app.config);
-        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), width - 2.0, height - 2.0));
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), width - 2.0, height - 2.0),
+        );
         let caret = app.editor_for(&path).unwrap().buffer().cursor();
         assert!(caret > 0, "caret stayed at start");
 
-        let long = (0..60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let long = (0..60)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         app.type_note_text(&path, &long, 1);
-        app.window_event(&path, &pointer_event(PointerKind::Axis { dx: 0.0, dy: 96.0 }, 50.0, 50.0));
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Axis { dx: 0.0, dy: 96.0 }, 50.0, 50.0),
+        );
         assert!(app.editor_for(&path).unwrap().scroll_offset() > 0.0);
         let _ = std::fs::remove_dir_all(dir);
     }
