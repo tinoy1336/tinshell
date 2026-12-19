@@ -18,6 +18,7 @@ use tinshell_window::WindowAppId;
 
 use crate::commands;
 use crate::config;
+use crate::dialogs::{ColourAction, ColourDialog, SaveAsAction, SaveAsDialog};
 use crate::editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 use crate::effects::{SideEffects, SystemEffects};
 use crate::hypr::{
@@ -42,7 +43,10 @@ pub struct AnnotateApp {
     pub effects: Box<dyn SideEffects>,
     pub hypr_source: Option<Box<dyn HyprSource>>,
     pub editors: Vec<EditorWindow>,
+    pub save_dialogs: Vec<SaveAsDialog>,
+    pub colour_dialogs: Vec<ColourDialog>,
     pending: VecDeque<PendingPlacement>,
+    now_ms: u64,
     next_id: u64,
     cascade_slot: usize,
     unload_requested: bool,
@@ -74,7 +78,10 @@ impl AnnotateApp {
             effects: Box::new(SystemEffects),
             hypr_source: None,
             editors: Vec::new(),
+            save_dialogs: Vec::new(),
+            colour_dialogs: Vec::new(),
             pending: VecDeque::new(),
+            now_ms: 0,
             next_id: 1,
             cascade_slot: 0,
             unload_requested: false,
@@ -102,7 +109,8 @@ impl AnnotateApp {
     /// does nothing when no editor waits for a cascade rule.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
         service.set_hooks(
-            ServiceHooks::new().with_tick(|app: &mut Self, _now_ms: u64| {
+            ServiceHooks::new().with_tick(|app: &mut Self, now_ms: u64| {
+                app.now_ms = now_ms;
                 if app.pending_placements() > 0 {
                     let source: Box<dyn HyprSource> = app
                         .hypr_source
@@ -172,6 +180,20 @@ impl AnnotateApp {
                 .hash(&mut hasher);
             editor.flash.hash(&mut hasher);
         }
+        for dialog in &self.save_dialogs {
+            dialog.editor_id.hash(&mut hasher);
+            dialog.directory.hash(&mut hasher);
+            dialog.name.text().hash(&mut hasher);
+            dialog.selected.hash(&mut hasher);
+            dialog.list_focus.hash(&mut hasher);
+            dialog.scroll.hash(&mut hasher);
+            dialog.error.hash(&mut hasher);
+        }
+        for dialog in &self.colour_dialogs {
+            dialog.editor_id.hash(&mut hasher);
+            dialog.input.text().hash(&mut hasher);
+            dialog.error.hash(&mut hasher);
+        }
         hasher.finish()
     }
 
@@ -183,6 +205,12 @@ impl AnnotateApp {
     /// Lazy unmount hook: tear down every open editor and re-arm placement.
     pub fn unmount_lazy(&mut self) {
         self.close_editors();
+        for mut dialog in self.save_dialogs.drain(..) {
+            dialog.close();
+        }
+        for mut dialog in self.colour_dialogs.drain(..) {
+            dialog.close();
+        }
         self.unload_requested = false;
         self.cascade_slot = 0;
         self.pending.clear();
@@ -290,6 +318,62 @@ impl AnnotateApp {
         Some(action)
     }
 
+    /// Open the save-as chooser for one editor with an image loaded.
+    pub fn open_save_as_dialog(&mut self, editor_id: u64) -> bool {
+        let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
+            return false;
+        };
+        let Some(dialog) = SaveAsDialog::new(
+            editor,
+            &self.config,
+            self.env.paths.home.clone(),
+            self.now_ms,
+        ) else {
+            return false;
+        };
+        self.remove_save_dialog(editor_id);
+        self.save_dialogs.push(dialog);
+        true
+    }
+
+    /// Open the custom-colour dialog for one editor.
+    pub fn open_colour_dialog(&mut self, editor_id: u64) -> bool {
+        let Some(editor) = self.editors.iter().find(|editor| editor.id == editor_id) else {
+            return false;
+        };
+        let dialog = ColourDialog::new(editor);
+        self.remove_colour_dialog(editor_id);
+        self.colour_dialogs.push(dialog);
+        true
+    }
+
+    fn remove_save_dialog(&mut self, editor_id: u64) {
+        if let Some(index) = self
+            .save_dialogs
+            .iter()
+            .position(|dialog| dialog.editor_id == editor_id)
+        {
+            let mut dialog = self.save_dialogs.remove(index);
+            dialog.close();
+        }
+    }
+
+    fn remove_colour_dialog(&mut self, editor_id: u64) {
+        if let Some(index) = self
+            .colour_dialogs
+            .iter()
+            .position(|dialog| dialog.editor_id == editor_id)
+        {
+            let mut dialog = self.colour_dialogs.remove(index);
+            dialog.close();
+        }
+    }
+
+    fn close_dialogs_for(&mut self, editor_id: u64) {
+        self.remove_save_dialog(editor_id);
+        self.remove_colour_dialog(editor_id);
+    }
+
     /// Apply a custom colour picked from the colour dialog.
     pub fn apply_custom_colour(&mut self, editor_id: u64, colour: &str) -> bool {
         let Some(index) = self
@@ -333,21 +417,12 @@ impl AnnotateApp {
                 let _ = self.editors[index].copy_image(&self.env.paths, self.effects.as_ref());
             }
             EditorAction::SaveAs => {
-                let path = self.editors[index].working_path.clone().or_else(|| {
-                    self.editors[index].image.as_ref().map(|image| {
-                        crate::export::export_path(
-                            &image.path,
-                            &crate::config::AnnotateConfig::from_store(&self.config).suffix,
-                        )
-                    })
-                });
-                if let Some(path) = path {
-                    let _ = self.editors[index].save_as(path, &self.config, self.effects.as_ref());
-                }
+                self.open_save_as_dialog(editor_id);
             }
-            EditorAction::PickCustomColour
-            | EditorAction::ColourSelected(_)
-            | EditorAction::None => {}
+            EditorAction::PickCustomColour => {
+                self.open_colour_dialog(editor_id);
+            }
+            EditorAction::ColourSelected(_) | EditorAction::None => {}
         }
     }
 
@@ -356,6 +431,7 @@ impl AnnotateApp {
         let Some(index) = self.editors.iter().position(|editor| editor.id == id) else {
             return self.editors.is_empty();
         };
+        self.close_dialogs_for(id);
         let mut editor = self.editors.remove(index);
         editor.teardown(&mut self.config);
         if self.editors.is_empty() {
@@ -365,6 +441,140 @@ impl AnnotateApp {
             true
         } else {
             false
+        }
+    }
+
+    fn save_dialog_event(&mut self, editor_id: u64, event: &WindowEvent) {
+        let Some(index) = self
+            .save_dialogs
+            .iter()
+            .position(|dialog| dialog.editor_id == editor_id)
+        else {
+            return;
+        };
+        let action = match event {
+            WindowEvent::Configure { width, height, .. } => {
+                self.save_dialogs[index].configure(*width, *height);
+                SaveAsAction::None
+            }
+            WindowEvent::Close(_) => SaveAsAction::Cancel,
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                if !mods.ctrl
+                    && !mods.alt
+                    && !mods.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                {
+                    self.save_dialogs[index].insert_text(text);
+                    SaveAsAction::None
+                } else {
+                    let key = utf8
+                        .as_deref()
+                        .and_then(|text| text.chars().next())
+                        .filter(|ch| !ch.is_control())
+                        .map(Key::Character)
+                        .or_else(|| keysym.and_then(Key::from_keysym));
+                    match key {
+                        Some(key) => self.save_dialogs[index].handle_key(key, mods, self.now_ms),
+                        None => SaveAsAction::None,
+                    }
+                }
+            }
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                self.save_dialogs[index].handle_pointer(*kind, *x, *y, self.now_ms)
+            }
+            _ => SaveAsAction::None,
+        };
+        match action {
+            SaveAsAction::None => {}
+            SaveAsAction::Cancel => self.remove_save_dialog(editor_id),
+            SaveAsAction::Save(path) => {
+                self.remove_save_dialog(editor_id);
+                if let Some(index) = self.editors.iter().position(|e| e.id == editor_id) {
+                    let result =
+                        self.editors[index].save_as(path, &self.config, self.effects.as_ref());
+                    if !result.ok {
+                        self.editors[index].set_flash("save failed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn colour_dialog_event(&mut self, editor_id: u64, event: &WindowEvent) {
+        let Some(index) = self
+            .colour_dialogs
+            .iter()
+            .position(|dialog| dialog.editor_id == editor_id)
+        else {
+            return;
+        };
+        let action = match event {
+            WindowEvent::Configure { width, height, .. } => {
+                self.colour_dialogs[index].configure(*width, *height);
+                ColourAction::None
+            }
+            WindowEvent::Close(_) => ColourAction::Cancel,
+            WindowEvent::Key {
+                keysym,
+                utf8,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                if !mods.ctrl
+                    && !mods.alt
+                    && !mods.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                {
+                    self.colour_dialogs[index].insert_text(text);
+                    ColourAction::None
+                } else {
+                    let key = utf8
+                        .as_deref()
+                        .and_then(|text| text.chars().next())
+                        .filter(|ch| !ch.is_control())
+                        .map(Key::Character)
+                        .or_else(|| keysym.and_then(Key::from_keysym));
+                    match key {
+                        Some(key) => self.colour_dialogs[index].handle_key(key, mods, self.now_ms),
+                        None => ColourAction::None,
+                    }
+                }
+            }
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                self.colour_dialogs[index].handle_pointer(*kind, *x, *y, self.now_ms)
+            }
+            _ => ColourAction::None,
+        };
+        match action {
+            ColourAction::None => {}
+            ColourAction::Cancel => self.remove_colour_dialog(editor_id),
+            ColourAction::Pick(colour) => {
+                self.remove_colour_dialog(editor_id);
+                self.apply_custom_colour(editor_id, &colour);
+            }
         }
     }
 
@@ -422,7 +632,8 @@ impl AnnotateApp {
 impl WindowApplication for AnnotateApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {
         let identity = self.env.identity.window_identity();
-        self.editors
+        let mut bindings: Vec<WindowBinding> = self
+            .editors
             .iter()
             .filter(|editor| !editor.is_torn_down())
             .map(|editor| {
@@ -431,10 +642,41 @@ impl WindowApplication for AnnotateApp {
                     editor.window_spec(identity),
                 )
             })
-            .collect()
+            .collect();
+        for dialog in &self.save_dialogs {
+            bindings.push(WindowBinding::new(
+                dialog.window_key(),
+                dialog.window_spec(identity),
+            ));
+        }
+        for dialog in &self.colour_dialogs {
+            bindings.push(WindowBinding::new(
+                dialog.window_key(),
+                dialog.window_spec(identity),
+            ));
+        }
+        bindings
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if key.starts_with("annotate-save-") {
+            if let Some(id) = key
+                .strip_prefix("annotate-save-")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                self.save_dialog_event(id, event);
+            }
+            return;
+        }
+        if key.starts_with("annotate-colour-") {
+            if let Some(id) = key
+                .strip_prefix("annotate-colour-")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                self.colour_dialog_event(id, event);
+            }
+            return;
+        }
         let Some(id) = key
             .strip_prefix("annotate-")
             .and_then(|value| value.parse::<u64>().ok())
@@ -497,7 +739,9 @@ impl WindowApplication for AnnotateApp {
                         let editor = &mut self.editors[index];
                         let _ = editor.copy_image(&self.env.paths, self.effects.as_ref());
                     }
-                    KeyCommand::SaveAs => {}
+                    KeyCommand::SaveAs => {
+                        self.open_save_as_dialog(id);
+                    }
                 }
             }
             WindowEvent::Pointer { kind, x, y, .. } => {
@@ -577,6 +821,32 @@ impl WindowApplication for AnnotateApp {
         _height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
+        if let Some(editor_id) = key
+            .strip_prefix("annotate-save-")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            let dialog = self
+                .save_dialogs
+                .iter()
+                .find(|dialog| dialog.editor_id == editor_id)
+                .ok_or_else(|| format!("annotate save dialog '{key}' is not open"))?;
+            return dialog
+                .render(scale, &self.config)
+                .map_err(|error| error.to_string());
+        }
+        if let Some(editor_id) = key
+            .strip_prefix("annotate-colour-")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            let dialog = self
+                .colour_dialogs
+                .iter()
+                .find(|dialog| dialog.editor_id == editor_id)
+                .ok_or_else(|| format!("annotate colour dialog '{key}' is not open"))?;
+            return dialog
+                .render(scale, &self.config)
+                .map_err(|error| error.to_string());
+        }
         let id = key
             .strip_prefix("annotate-")
             .and_then(|value| value.parse::<u64>().ok())
@@ -1045,6 +1315,179 @@ mod tests {
         assert_eq!(service.state.pending_placements(), 0);
         assert_eq!(service.state.next_deadline_ms(), None);
         assert_ne!(service.state.render_fingerprint(), first_fingerprint);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn dialog_click(app: &mut AnnotateApp, key: &str, x: f64, y: f64) {
+        app.window_event(key, &pointer(PointerKind::Press(0x110), x, y));
+        app.window_event(key, &pointer(PointerKind::Release(0x110), x, y));
+    }
+
+    fn dialog_text(app: &mut AnnotateApp, key: &str, text: &str) {
+        app.window_event(
+            key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: None,
+                utf8: Some(text.to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+    }
+
+    #[test]
+    fn save_as_dialog_navigates_accepts_and_cancels_without_touching_the_derived_path() {
+        let dir = scratch("save-as-dialog");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
+        let images = dir.join("images");
+        let sub = images.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let image = fixture(&images, "shot.png");
+        let id = app.open_resolved(&image);
+        let empty = app.open_empty();
+        assert!(!app.open_save_as_dialog(empty));
+        assert!(app.save_dialogs.is_empty());
+
+        assert!(app.open_save_as_dialog(id));
+        let key = format!("annotate-save-{id}");
+        assert!(
+            app.window_bindings()
+                .iter()
+                .any(|binding| binding.key == key)
+        );
+        let dialog = &app.save_dialogs[0];
+        assert_eq!(dialog.directory, images);
+        assert_eq!(dialog.name.text(), "shot-annotated.png");
+        let surface = app.render_window(&key, 520, 380, 1.0).unwrap();
+        assert_eq!(surface.width(), 520);
+        assert_eq!(surface.height(), 380);
+
+        let (row_x, row_y) = app.save_dialogs[0].row_point(0).unwrap();
+        dialog_click(&mut app, &key, row_x, row_y);
+        dialog_click(&mut app, &key, row_x, row_y);
+        assert_eq!(app.save_dialogs[0].directory, sub);
+        let (up_x, up_y, _save_x, _save_y, _cancel_x, _cancel_y) =
+            app.save_dialogs[0].button_points();
+        dialog_click(&mut app, &key, up_x, up_y);
+        assert_eq!(app.save_dialogs[0].directory, images);
+
+        let (name_x, name_y) = app.save_dialogs[0].name_point();
+        dialog_click(&mut app, &key, name_x, name_y);
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(u32::from('a')),
+                utf8: Some("a".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers {
+                    ctrl: true,
+                    ..tinshell_app::KeyModifiers::default()
+                },
+            },
+        );
+        dialog_text(&mut app, &key, "out.png");
+        assert_eq!(app.save_dialogs[0].name.text(), "out.png");
+        let (_up_x, _up_y, save_x, save_y, _cancel_x, _cancel_y) =
+            app.save_dialogs[0].button_points();
+        dialog_click(&mut app, &key, save_x, save_y);
+        assert!(app.save_dialogs.is_empty());
+        let target = images.join("out.png");
+        assert!(target.exists());
+        assert!(!images.join("shot-annotated.png").exists());
+        assert_eq!(
+            app.editor(id).unwrap().working_path.as_deref(),
+            Some(target.as_path())
+        );
+        assert_eq!(app.editor(id).unwrap().title(), "out.png");
+        assert_eq!(
+            recorded.lock().unwrap().notified,
+            vec![target.to_string_lossy().into_owned()]
+        );
+
+        assert!(app.open_save_as_dialog(id));
+        let (_up_x, _up_y, _save_x, _save_y, cancel_x, cancel_y) =
+            app.save_dialogs[0].button_points();
+        dialog_click(&mut app, &key, cancel_x, cancel_y);
+        assert!(app.save_dialogs.is_empty());
+        assert_eq!(
+            app.editor(id).unwrap().working_path.as_deref(),
+            Some(target.as_path())
+        );
+
+        assert!(app.open_save_as_dialog(id));
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff1b),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert!(app.save_dialogs.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_dialog_validates_hex_applies_pick_and_cancels() {
+        let dir = scratch("colour-dialog");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let initial = app.editor(id).unwrap().colour.clone();
+        assert!(app.open_colour_dialog(id));
+        let key = format!("annotate-colour-{id}");
+        assert!(
+            app.window_bindings()
+                .iter()
+                .any(|binding| binding.key == key)
+        );
+        let surface = app.render_window(&key, 340, 210, 1.0).unwrap();
+        assert_eq!(surface.width(), 340);
+        assert_eq!(surface.height(), 210);
+
+        app.colour_dialogs[0].input.clear();
+        dialog_text(&mut app, &key, "#12");
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff0d),
+                utf8: Some("\r".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert_eq!(app.colour_dialogs.len(), 1);
+        assert!(app.colour_dialogs[0].error.is_some());
+        assert_eq!(app.editor(id).unwrap().colour, initial);
+
+        app.colour_dialogs[0].input.clear();
+        dialog_text(&mut app, &key, "#12AB34");
+        let (_apply_x, _apply_y, cancel_x, cancel_y, _input_x, _input_y) =
+            app.colour_dialogs[0].button_points();
+        dialog_click(&mut app, &key, cancel_x, cancel_y);
+        assert!(app.colour_dialogs.is_empty());
+        assert_eq!(app.editor(id).unwrap().colour, initial);
+
+        assert!(app.open_colour_dialog(id));
+        app.colour_dialogs[0].input.clear();
+        dialog_text(&mut app, &key, "#12AB34");
+        let (apply_x, apply_y, _cancel_x, _cancel_y, _input_x, _input_y) =
+            app.colour_dialogs[0].button_points();
+        dialog_click(&mut app, &key, apply_x, apply_y);
+        assert!(app.colour_dialogs.is_empty());
+        assert_eq!(app.editor(id).unwrap().colour, "#12ab34");
+        assert!(app.state.stored_colours().iter().any(|c| c == "#12ab34"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
