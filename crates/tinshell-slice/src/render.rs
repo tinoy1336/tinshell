@@ -157,43 +157,43 @@ pub fn render_all(
             render_dock(config, &DockState::sample_brightness(), scale)?,
         )?;
         write(
-            "dock-clock-digital-stacked.png",
+            "slice-clock-digital-stacked.png",
             render_dock(config, &base_state, scale)?,
         )?;
 
         let one_line = dock_with_mode(config.clone(), ClockMode::Digital, ClockLayout::OneLine);
         write(
-            "dock-clock-digital-one-line.png",
+            "slice-clock-digital-one-line.png",
             render_dock(&one_line, &base_state, scale)?,
         )?;
 
         let analogue = dock_with_mode(config.clone(), ClockMode::Analogue, ClockLayout::Stacked);
         write(
-            "dock-clock-analogue-stacked.png",
+            "slice-clock-analogue-stacked.png",
             render_dock(&analogue, &base_state, scale)?,
         )?;
 
         let clean = dock_with_mode(config.clone(), ClockMode::Clean, ClockLayout::Stacked);
         write(
-            "dock-clock-clean-stacked.png",
+            "slice-clock-clean-stacked.png",
             render_dock(&clean, &base_state, scale)?,
         )?;
 
         let mut readout = base_state.clone();
         readout.clock.readout = Some("72".to_string());
         write(
-            "dock-clock-transient-volume.png",
+            "slice-clock-transient-volume.png",
             render_dock(config, &readout, scale)?,
         )?;
 
         let mut hover = base_state.clone();
         hover.clock.hovered = true;
-        write("dock-clock-hover.png", render_dock(config, &hover, scale)?)?;
+        write("slice-clock-hover.png", render_dock(config, &hover, scale)?)?;
 
         let mut active = base_state.clone();
         active.clock.active = true;
         write(
-            "dock-clock-active.png",
+            "slice-clock-active.png",
             render_dock(config, &active, scale)?,
         )?;
     }
@@ -201,12 +201,12 @@ pub fn render_all(
     if matches!(filter, SurfaceFilter::All | SurfaceFilter::Menu) {
         let open = MenuState::sample_wifi(config);
         write(
-            "dock-menu-wifi-open.png",
+            "slice-menu-wifi-open.png",
             render_menu(config, &open, scale)?,
         )?;
         let hover = MenuState::sample_wifi_hover(config);
         write(
-            "dock-menu-wifi-row-hover.png",
+            "slice-menu-wifi-row-hover.png",
             render_menu(config, &hover, scale)?,
         )?;
     }
@@ -298,13 +298,15 @@ mod tests {
         let files_b = render_all(&dir_b, &config, 2.0, SurfaceFilter::All).unwrap();
         let names: Vec<&str> = files_a.iter().map(|file| file.name).collect();
         assert!(names.contains(&"dock-pill-default.png"));
-        assert!(names.contains(&"dock-clock-digital-stacked.png"));
-        assert!(names.contains(&"dock-clock-digital-one-line.png"));
-        assert!(names.contains(&"dock-clock-analogue-stacked.png"));
-        assert!(names.contains(&"dock-clock-clean-stacked.png"));
-        assert!(names.contains(&"dock-clock-transient-volume.png"));
-        assert!(names.contains(&"dock-menu-wifi-open.png"));
+        assert!(names.contains(&"slice-clock-digital-stacked.png"));
+        assert!(names.contains(&"slice-clock-digital-one-line.png"));
+        assert!(names.contains(&"slice-clock-analogue-stacked.png"));
+        assert!(names.contains(&"slice-clock-clean-stacked.png"));
+        assert!(names.contains(&"slice-clock-transient-volume.png"));
+        assert!(names.contains(&"slice-menu-wifi-open.png"));
         assert!(names.contains(&"files-card-default.png"));
+        assert!(!names.iter().any(|name| name.starts_with("dock-clock-")));
+        assert!(!names.iter().any(|name| name.starts_with("dock-menu-")));
         assert_eq!(files_a.len(), files_b.len());
         for (a, b) in files_a.iter().zip(files_b.iter()) {
             assert_eq!(a.name, b.name);
@@ -325,7 +327,65 @@ mod tests {
         let dir = temp_out_dir("filter");
         let menu = render_all(&dir, &config, 2.0, SurfaceFilter::Menu).unwrap();
         assert_eq!(menu.len(), 2);
-        assert!(menu.iter().all(|file| file.name.starts_with("dock-menu-")));
+        assert!(menu.iter().all(|file| file.name.starts_with("slice-menu-")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
+        let surface =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(bytes)).unwrap();
+        let width = surface.width();
+        let height = surface.height();
+        let stride = surface.stride();
+        let mut rgba = Vec::new();
+        surface
+            .with_data(|data| {
+                for y in 0..height {
+                    for x in 0..width {
+                        let offset = (y * stride + x * 4) as usize;
+                        rgba.push(data[offset + 2]);
+                        rgba.push(data[offset + 1]);
+                        rgba.push(data[offset]);
+                        rgba.push(data[offset + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        (width, height, rgba)
+    }
+
+    #[test]
+    fn committed_slice_references_match_zero_diff() {
+        let config = SliceConfig::default();
+        let dir = temp_out_dir("expected");
+        render_all(&dir, &config, 2.0, SurfaceFilter::All).unwrap();
+        for id in [
+            "dock-pill-default",
+            "files-card-default",
+            "slice-clock-digital-stacked",
+            "slice-clock-digital-one-line",
+            "slice-clock-analogue-stacked",
+            "slice-clock-clean-stacked",
+            "slice-clock-transient-volume",
+            "slice-clock-hover",
+            "slice-clock-active",
+        ] {
+            let expected_path = format!(
+                "{}/../../harness/expected/v1/{id}.png",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let expected_bytes = fs::read(&expected_path).unwrap();
+            let (expected_w, expected_h, expected) = decode(&expected_bytes);
+            let actual_bytes = fs::read(dir.join(format!("{id}.png"))).unwrap();
+            let (actual_w, actual_h, actual) = decode(&actual_bytes);
+            assert_eq!((actual_w, actual_h), (expected_w, expected_h), "{id}");
+            let differing = expected
+                .chunks_exact(4)
+                .zip(actual.chunks_exact(4))
+                .filter(|(left, right)| left != right)
+                .count();
+            assert_eq!(differing, 0, "expected zero differing pixels for {id}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

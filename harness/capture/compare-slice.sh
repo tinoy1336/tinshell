@@ -33,16 +33,24 @@ XDG_CONFIG_HOME="$SCRATCH/config" \
   timeout "$BOUND" cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" \
     -p tinshell-slice -- render --out "$SCRATCH/renders" >/dev/null
 
+for stale in "$SCRATCH/renders"/dock-clock-*.png "$SCRATCH/renders"/dock-menu-*.png; do
+  if [ -e "$stale" ]; then
+    echo "compare-slice.sh: slice render emitted a production-named file: $stale" >&2
+    exit 1
+  fi
+done
+
+# Slice menu renders are a preview surface with no committed v1 reference.
 pairs=(
   "dock-pill-default:dock-pill-default.png"
   "files-card-default:files-card-default.png"
-  "slice-clock-digital-stacked:dock-clock-digital-stacked.png"
-  "slice-clock-digital-one-line:dock-clock-digital-one-line.png"
-  "slice-clock-analogue-stacked:dock-clock-analogue-stacked.png"
-  "slice-clock-clean-stacked:dock-clock-clean-stacked.png"
-  "slice-clock-transient-volume:dock-clock-transient-volume.png"
-  "slice-clock-hover:dock-clock-hover.png"
-  "slice-clock-active:dock-clock-active.png"
+  "slice-clock-digital-stacked:slice-clock-digital-stacked.png"
+  "slice-clock-digital-one-line:slice-clock-digital-one-line.png"
+  "slice-clock-analogue-stacked:slice-clock-analogue-stacked.png"
+  "slice-clock-clean-stacked:slice-clock-clean-stacked.png"
+  "slice-clock-transient-volume:slice-clock-transient-volume.png"
+  "slice-clock-hover:slice-clock-hover.png"
+  "slice-clock-active:slice-clock-active.png"
 )
 
 for pair in "${pairs[@]}"; do
