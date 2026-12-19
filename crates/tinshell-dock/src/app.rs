@@ -1,7 +1,10 @@
 //! Dock app state and mount entry.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -157,6 +160,7 @@ pub struct DockApp {
     pub outputs: BTreeMap<OutputId, OutputInfo>,
     pub selected_output: Option<OutputId>,
     pub output_origin: (i32, i32),
+    pub(crate) wl_copy_command: PathBuf,
 }
 
 impl DockApp {
@@ -226,6 +230,7 @@ impl DockApp {
             outputs: BTreeMap::new(),
             selected_output: None,
             output_origin: (0, 0),
+            wl_copy_command: PathBuf::from("wl-copy"),
         };
         for key in ["volume", "brightness"] {
             app.refresh_applet_backend(key, 0);
@@ -1349,7 +1354,7 @@ impl DockApp {
             }
             crate::menu::MenuAction::Capture { mode } => {
                 let video = self.menus.capture_video || self.models.screengrab.recording;
-                let _ = self.run_capture(&mode, video, now);
+                let _ = self.run_capture(&mode, video, now, false);
             }
         }
         self.refresh_open_menu();
@@ -1562,7 +1567,13 @@ impl DockApp {
 
     /// Run one capture request, persist the geometry choice, and return its
     /// outcome. A cancelled selection writes nothing and starts no recorder.
-    pub fn run_capture(&mut self, mode: &str, video: bool, now: f64) -> CaptureOutcome {
+    pub fn run_capture(
+        &mut self,
+        mode: &str,
+        video: bool,
+        now: f64,
+        copy_to_clipboard: bool,
+    ) -> CaptureOutcome {
         let choice = mode.to_string();
         if choice == "cancel" {
             self.close_menu(self.host_now_ms);
@@ -1653,9 +1664,22 @@ impl DockApp {
         );
         self.close_menu(self.host_now_ms);
         if ok {
+            if copy_to_clipboard {
+                self.copy_capture_to_clipboard(&file);
+            }
             CaptureOutcome::Saved { file, video: false }
         } else {
             CaptureOutcome::Failed { file }
+        }
+    }
+
+    fn copy_capture_to_clipboard(&self, file: &str) {
+        let program = self.wl_copy_command.clone();
+        let path = PathBuf::from(file);
+        if let Ok(mut child) = spawn_image_copy(&program, &path) {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
 
@@ -1770,6 +1794,16 @@ fn screengrab_field_text(
         crate::menu::ScreengrabField::FrameRate => format!("{}", sg.framerate.round() as i64),
         crate::menu::ScreengrabField::NameTemplate => sg.name_template.clone(),
     }
+}
+
+pub(crate) fn spawn_image_copy(program: &Path, file: &Path) -> std::io::Result<Child> {
+    let input = File::open(file)?;
+    Command::new(program)
+        .args(["-t", "image/png"])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 fn parse_leading_i64(text: &str) -> Option<i64> {
@@ -1947,6 +1981,136 @@ mod tests {
         let quit = service.handle_request(&Request::new(3, Call::Quit));
         assert!(quit.1);
         assert_eq!(quit.0.reply, Reply::text("ok"));
+    }
+
+    #[test]
+    fn screengrab_command_copies_still_through_wl_copy_stub_only_on_request() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct CopyDomain {
+            name: &'static str,
+            file: String,
+            still_ok: bool,
+        }
+        impl tinshell_applets::domains::Domain for CopyDomain {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn members(&self) -> &'static [&'static str] {
+                if self.name == "screengrab" {
+                    &[
+                        "resolveGeometry",
+                        "takeStill",
+                        "startRecording",
+                        "stopRecording",
+                    ]
+                } else {
+                    &["renderCapturePath"]
+                }
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match (self.name, member) {
+                    ("screengrab", "resolveGeometry") => {
+                        let mode = args.first().and_then(serde_json::Value::as_str);
+                        Ok(if matches!(mode, Some("fullscreen" | "window")) {
+                            serde_json::json!("0,0 10x10")
+                        } else {
+                            serde_json::Value::Null
+                        })
+                    }
+                    ("screengrab", "takeStill") => Ok(serde_json::json!(self.still_ok)),
+                    ("screengrab", "startRecording") | ("screengrab", "stopRecording") => {
+                        Ok(serde_json::Value::Null)
+                    }
+                    ("screengrab-naming", "renderCapturePath") => Ok(serde_json::json!(self.file)),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-dock-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("copy.log");
+        let payload = dir.join("payload.bin");
+        let stub = dir.join("wl-copy-stub");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncat > {}\n",
+                log.display(),
+                payload.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = dir.join("capture.png");
+        let image = b"\x89PNG fixture bytes".to_vec();
+        std::fs::write(&output, &image).unwrap();
+
+        let mut app = app("copy");
+        app.wl_copy_command = stub.clone();
+        let mut backend = Backend::empty();
+        for name in ["screengrab", "screengrab-naming"] {
+            backend.register_domain(Box::new(CopyDomain {
+                name,
+                file: output.display().to_string(),
+                still_ok: true,
+            }));
+        }
+        app.backend = backend;
+
+        assert!(matches!(
+            app.run_capture("fullscreen", false, 0.0, true),
+            CaptureOutcome::Saved { video: false, .. }
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !log.exists() || !payload.exists() {
+            assert!(std::time::Instant::now() < deadline, "wl-copy stub ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let copied_args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(copied_args, "-t\nimage/png\n");
+        let copied_bytes = std::fs::read(&payload).unwrap();
+        assert_eq!(copied_bytes, image);
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_file(&payload);
+
+        assert!(matches!(
+            app.run_capture("fullscreen", false, 0.0, false),
+            CaptureOutcome::Saved { video: false, .. }
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!log.exists());
+
+        assert!(matches!(
+            app.run_capture("fullscreen", true, 0.0, true),
+            CaptureOutcome::Saved { video: true, .. }
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!log.exists());
+
+        let mut backend = Backend::empty();
+        for name in ["screengrab", "screengrab-naming"] {
+            backend.register_domain(Box::new(CopyDomain {
+                name,
+                file: output.display().to_string(),
+                still_ok: false,
+            }));
+        }
+        app.backend = backend;
+        assert!(matches!(
+            app.run_capture("fullscreen", false, 0.0, true),
+            CaptureOutcome::Failed { .. }
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

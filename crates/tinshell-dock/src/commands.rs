@@ -679,7 +679,7 @@ fn command_screengrab_capture(app: &mut DockApp, args: &[String]) -> Reply {
     }
     let video = mode == Some("video");
     let now = app.host_now_ms as f64;
-    match app.run_capture(geometry.unwrap_or("select"), video, now) {
+    match app.run_capture(geometry.unwrap_or("select"), video, now, true) {
         crate::app::CaptureOutcome::Cancelled => Reply::text("cancelled"),
         crate::app::CaptureOutcome::Saved { file, .. } => Reply::text(format!("saved: {file}")),
         crate::app::CaptureOutcome::Failed { file } => {
