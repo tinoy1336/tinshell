@@ -43,7 +43,7 @@ impl KeyBackend for YdotoolBackend {
         let active = run_with_timeout(&daemon_probe_argv(), DAEMON_PROBE_TIMEOUT_MS)
             .is_some_and(|status| status.success());
         if !active {
-            spawn_detached(&daemon_start_argv());
+            let _ = spawn_quiet(&daemon_start_argv());
         }
     }
 
