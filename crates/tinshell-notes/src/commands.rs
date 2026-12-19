@@ -117,9 +117,11 @@ mod tests {
     use crate::state::{ClosedNote, NoteGeometry, OpenNoteEntry};
     use crate::{store, window};
     use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
     use tinshell_app::{AppEnv, AppIdentity, LazyAppSpec, LazyHost, RestoreClaim, Service};
     use tinshell_ipc::{Call, ErrorKind, Reply, Request};
     use tinshell_paths::Paths;
@@ -893,6 +895,107 @@ mod tests {
             .path(),
             "/tmp/a.md"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_runs_the_route_fixture_off_the_service_loop() {
+        struct FixturePrompter {
+            inner: crate::editor::RoutePrompter,
+            saved: Rc<RefCell<Vec<String>>>,
+        }
+        impl NotePrompter for FixturePrompter {
+            fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String> {
+                self.inner.ask_input(prompt)
+            }
+
+            fn notify_saved(&mut self, target: &str) {
+                self.saved.borrow_mut().push(target.to_string());
+            }
+
+            fn ask_input_async(
+                &mut self,
+                prompt: &SaveAsPrompt,
+            ) -> std::sync::mpsc::Receiver<Option<String>> {
+                self.inner.ask_input_async(prompt)
+            }
+        }
+        let dir = scratch("saveas-async");
+        let target = dir.join("export/async note.md");
+        let route_log = dir.join("route.log");
+        let home = dir.join("home");
+        let script = home.join(".local/bin/tinshell-route");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nsleep 0.4\nprintf '%s\\n' '{}'\n",
+                route_log.display(),
+                target.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut app = app_at(&dir, &[]);
+        let (hypr, _) = FakeHypr::new(Vec::new());
+        app.set_hyprland(Box::new(hypr));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        app.set_prompter(Box::new(FixturePrompter {
+            inner: crate::editor::RoutePrompter::new(home),
+            saved: Rc::clone(&saved),
+        }));
+        app.open_note_by_name("asyncnote", 0).unwrap();
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "asynchronous body", 0);
+        let mut service = app.service().unwrap();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let started = Instant::now();
+        assert_eq!(
+            service
+                .state
+                .handle_note_key(&path, Key::Character('S'), ctrl_shift, 0),
+            NoteKeyAction::SaveAs
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(!target.exists());
+        assert!(service.state.editor_for(&path).unwrap().is_saving());
+        assert!(service.state.next_deadline().is_some());
+        assert_eq!(
+            service
+                .state
+                .handle_note_key(&path, Key::Character('S'), ctrl_shift, 0),
+            NoteKeyAction::SaveAs
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !target.exists() && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(target.exists(), "save-as target was never written");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "asynchronous body"
+        );
+        assert!(!service.state.editor_for(&path).unwrap().is_saving());
+        assert_eq!(
+            service.state.editor_for(&path).unwrap().named_path(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            SessionTracker::named_target_for(&service.state.state, &path).as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            saved.borrow().as_slice(),
+            &[target.to_string_lossy().into_owned()]
+        );
+        let log = std::fs::read_to_string(&route_log).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("promptd input "));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,5 +1,7 @@
 //! Notes app state, window registry, restore entry and host hooks.
 
+use std::sync::mpsc::{Receiver, TryRecvError};
+
 use cairo::ImageSurface;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
@@ -38,6 +40,12 @@ pub struct OpenWindow {
     pub frame: CardFrame,
 }
 
+struct SaveAsInflight {
+    path: String,
+    token: u64,
+    receiver: Receiver<Option<String>>,
+}
+
 /// One notes instance: config, session state and open-note registry.
 pub struct NotesApp {
     pub env: AppEnv,
@@ -53,6 +61,7 @@ pub struct NotesApp {
     pub quit_requested: bool,
     unload_requested: bool,
     now: u64,
+    save_as_inflight: Vec<SaveAsInflight>,
 }
 
 impl NotesApp {
@@ -74,6 +83,7 @@ impl NotesApp {
             quit_requested: false,
             unload_requested: false,
             now: 0,
+            save_as_inflight: Vec::new(),
         };
         let action = args.first().map(String::as_str);
         let name = args.get(1).map(String::as_str);
@@ -174,12 +184,17 @@ impl NotesApp {
         {
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
         }
+        if !self.save_as_inflight.is_empty() {
+            let poll = self.now.saturating_add(16);
+            next = Some(next.map_or(poll, |current| current.min(poll)));
+        }
         next
     }
 
     /// Drive timers: cold-start default, auto-saves, polls and reveal failsafe.
     pub fn tick(&mut self, now_ms: u64) {
         self.now = now_ms;
+        self.process_save_as(now_ms);
         if self.cold_start.tick(now_ms) {
             self.open_blank_note(now_ms);
         }
@@ -232,6 +247,7 @@ impl NotesApp {
         }
         self.windows.clear();
         self.notes.clear();
+        self.save_as_inflight.clear();
         self.cold_start.reset();
         self.flush_all(self.now);
         self.session.flush(&mut self.state, self.hypr.as_mut());
@@ -538,7 +554,7 @@ impl NotesApp {
         }
         match action {
             NoteKeyAction::SaveAs => {
-                let _ = self.save_as_for(path, now_ms);
+                self.start_save_as(path, now_ms);
             }
             NoteKeyAction::Reopen => {
                 self.reopen_last_closed(now_ms);
@@ -565,7 +581,7 @@ impl NotesApp {
         true
     }
 
-    /// Run the save-as prompt for one open note.
+    /// Run the save-as prompt for one open note synchronously.
     pub fn save_as_for(&mut self, path: &str, now_ms: u64) -> SaveAsOutcome {
         let Some(index) = self.window_index(path) else {
             return SaveAsOutcome::Skipped;
@@ -576,6 +592,58 @@ impl NotesApp {
             self.prompter.as_mut(),
             now_ms,
         )
+    }
+
+    /// Start the save-as prompt off the event loop and apply any ready answer.
+    pub fn start_save_as(&mut self, path: &str, now_ms: u64) -> bool {
+        let Some(index) = self.window_index(path) else {
+            return false;
+        };
+        let Some(token) = self.windows[index].editor.begin_save_as() else {
+            return false;
+        };
+        let prompt = self.windows[index].editor.save_as_prompt(&self.config);
+        let receiver = self.prompter.ask_input_async(&prompt);
+        self.save_as_inflight.push(SaveAsInflight {
+            path: path.to_string(),
+            token,
+            receiver,
+        });
+        self.process_save_as(now_ms);
+        true
+    }
+
+    /// Drain completed save-as prompts and apply their answers.
+    pub fn process_save_as(&mut self, now_ms: u64) {
+        if self.save_as_inflight.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        let mut ready = Vec::new();
+        for entry in self.save_as_inflight.drain(..) {
+            match entry.receiver.try_recv() {
+                Ok(answer) => ready.push((entry.path, entry.token, answer)),
+                Err(TryRecvError::Empty) => pending.push(entry),
+                Err(TryRecvError::Disconnected) => ready.push((entry.path, entry.token, None)),
+            }
+        }
+        self.save_as_inflight = pending;
+        for (path, token, answer) in ready {
+            self.finish_save_as(&path, token, answer, now_ms);
+        }
+    }
+
+    fn finish_save_as(&mut self, path: &str, token: u64, answer: Option<String>, _now_ms: u64) {
+        let Some(index) = self.window_index(path) else {
+            return;
+        };
+        let outcome =
+            self.windows[index]
+                .editor
+                .apply_save_as(&mut self.state, &self.config, token, answer);
+        if let SaveAsOutcome::Saved(target) = outcome {
+            self.prompter.notify_saved(&target);
+        }
     }
 
     /// Flush pending edits and settle history when a note loses focus.
@@ -690,8 +758,17 @@ impl WindowApplication for NotesApp {
                             let style = crate::style::NotesStyle::from_store(&self.config);
                             self.windows[index]
                                 .editor
-                                .click_caret(&style, width, height, *x, *y);
+                                .begin_drag_select(&style, width, height, *x, *y);
                             self.focus_note(path);
+                        }
+                        PointerKind::Motion if self.windows[index].editor.is_dragging_text() => {
+                            let style = crate::style::NotesStyle::from_store(&self.config);
+                            self.windows[index]
+                                .editor
+                                .drag_select_to(&style, width, height, *x, *y);
+                        }
+                        PointerKind::Release(button) if *button == 0x110 => {
+                            self.windows[index].editor.end_drag_select();
                         }
                         PointerKind::Axis { dy, .. } => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
@@ -831,6 +908,70 @@ mod tests {
             &pointer_event(PointerKind::Axis { dx: 0.0, dy: 96.0 }, 50.0, 50.0),
         );
         assert!(app.editor_for(&path).unwrap().scroll_offset() > 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pointer_drag_selects_text_between_anchor_and_pointer() {
+        let dir = scratch("drag");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "first line\nsecond line", 1);
+        let (width, height) = config::window_size(&app.config);
+        let caret_point = |app: &mut NotesApp, index: usize| -> (f64, f64) {
+            let style = crate::style::NotesStyle::from_store(&app.config);
+            let editor = app.editor_for_mut(&path).unwrap();
+            editor.buffer_mut().set_cursor(index);
+            let input = crate::render::NoteRenderInput::from_editor(editor, 1);
+            let geometry = crate::render::note_geometry(&style, &input, width, height);
+            let caret = geometry.caret.expect("caret geometry");
+            (caret.x + caret.width / 2.0, caret.y + caret.height / 2.0)
+        };
+        let (sx, sy) = caret_point(&mut app, 2);
+        let (ex, ey) = caret_point(&mut app, 11);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), sx, sy));
+        assert!(app.editor_for(&path).unwrap().is_dragging_text());
+        app.window_event(&path, &pointer_event(PointerKind::Motion, ex, ey));
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((2, 11))
+        );
+        app.window_event(&path, &pointer_event(PointerKind::Release(0x110), ex, ey));
+        assert!(!app.editor_for(&path).unwrap().is_dragging_text());
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((2, 11))
+        );
+        let (sx, sy) = caret_point(&mut app, 8);
+        let (ex, ey) = caret_point(&mut app, 3);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), sx, sy));
+        app.window_event(&path, &pointer_event(PointerKind::Motion, ex, ey));
+        app.window_event(&path, &pointer_event(PointerKind::Release(0x110), ex, ey));
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((3, 8))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn focus_loss_flushes_pending_note_edits() {
+        let dir = scratch("focus-loss");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "pending body", 5);
+        assert!(app.editor_for(&path).unwrap().save_deadline().is_some());
+        app.window_event(
+            &path,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: false,
+            },
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "pending body");
+        assert!(app.editor_for(&path).unwrap().save_deadline().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,9 @@
 //! Note editor model: buffer, title, history, auto-save, save-as and teardown.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -37,6 +40,14 @@ impl SaveAsPrompt {
 pub trait NotePrompter {
     fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String>;
     fn notify_saved(&mut self, target: &str);
+
+    /// Start one input prompt and deliver its answer later on the channel.
+    fn ask_input_async(&mut self, prompt: &SaveAsPrompt) -> Receiver<Option<String>> {
+        let (sender, receiver) = mpsc::channel();
+        let answer = self.ask_input(prompt);
+        let _ = sender.send(answer);
+        receiver
+    }
 }
 
 /// Default prompter that routes through `tinshell-route` and `notify-send`.
@@ -69,38 +80,61 @@ impl Default for RoutePrompter {
     }
 }
 
-impl NotePrompter for RoutePrompter {
-    fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String> {
-        let encoded = base64_encode(prompt.to_json().as_bytes());
+impl RoutePrompter {
+    fn program(&self) -> String {
         let installed = self.home.join(".local/bin/tinshell-route");
-        let program = if installed.exists() {
+        if installed.exists() {
             installed.to_string_lossy().into_owned()
         } else {
             "tinshell-route".to_string()
-        };
-        let output = run_bounded(
-            &program,
-            &["promptd", "input", &encoded],
-            self.route_timeout,
-        )
-        .ok()?;
-        if output.status != Some(0) {
-            return None;
         }
-        let out = String::from_utf8_lossy(&output.stdout).to_string();
-        let trimmed = out.trim();
-        if trimmed.is_empty() || trimmed.starts_with("error:") {
-            return None;
-        }
-        Some(trimmed.to_string())
+    }
+}
+
+fn run_prompt(program: &str, prompt: &SaveAsPrompt, timeout: Duration) -> Option<String> {
+    let encoded = base64_encode(prompt.to_json().as_bytes());
+    let output = run_bounded(program, &["promptd", "input", &encoded], timeout).ok()?;
+    if output.status != Some(0) {
+        return None;
+    }
+    let out = String::from_utf8_lossy(&output.stdout).to_string();
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed.starts_with("error:") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl NotePrompter for RoutePrompter {
+    fn ask_input(&mut self, prompt: &SaveAsPrompt) -> Option<String> {
+        run_prompt(&self.program(), prompt, self.route_timeout)
     }
 
     fn notify_saved(&mut self, target: &str) {
-        let _ = run_bounded(
-            "notify-send",
-            &["-a", "notes", "-i", "text-x-generic", "note saved", target],
-            Duration::from_secs(2),
-        );
+        let target = target.to_string();
+        let _ = thread::Builder::new()
+            .name("tinshell-notes-notify".to_string())
+            .spawn(move || {
+                let _ = run_bounded(
+                    "notify-send",
+                    &["-a", "notes", "-i", "text-x-generic", "note saved", &target],
+                    Duration::from_secs(2),
+                );
+            });
+    }
+
+    fn ask_input_async(&mut self, prompt: &SaveAsPrompt) -> Receiver<Option<String>> {
+        let (sender, receiver) = mpsc::channel();
+        let program = self.program();
+        let prompt = prompt.clone();
+        let timeout = self.route_timeout;
+        let _ = thread::Builder::new()
+            .name("tinshell-notes-save-as".to_string())
+            .spawn(move || {
+                let answer = run_prompt(&program, &prompt, timeout);
+                let _ = sender.send(answer);
+            });
+        receiver
     }
 }
 
@@ -206,6 +240,8 @@ pub struct NoteEditor {
     debounce_ms: u64,
     named_path: Option<String>,
     scroll_offset: f64,
+    saving_token: Option<u64>,
+    drag_anchor: Option<usize>,
 }
 
 impl NoteEditor {
@@ -254,6 +290,8 @@ impl NoteEditor {
             debounce_ms: config::save_debounce_ms(store),
             named_path,
             scroll_offset: 0.0,
+            saving_token: None,
+            drag_anchor: None,
         }
     }
 
@@ -431,6 +469,90 @@ impl NoteEditor {
         self.last_caret = index;
         self.focus_text();
         true
+    }
+
+    /// Place the caret and open a pointer selection anchor.
+    pub fn begin_drag_select(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(index) = crate::render::caret_index_for_point(
+            style,
+            self.buffer.text(),
+            width,
+            height,
+            self.scroll_offset,
+            x,
+            y,
+        ) else {
+            return false;
+        };
+        self.buffer.set_cursor(index);
+        self.buffer.clear_selection();
+        self.drag_anchor = Some(index);
+        self.last_caret = index;
+        self.focus_text();
+        true
+    }
+
+    /// Extend the pointer selection from its anchor to the current point.
+    pub fn drag_select_to(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(anchor) = self.drag_anchor else {
+            return false;
+        };
+        let Some(index) = crate::render::caret_index_for_point(
+            style,
+            self.buffer.text(),
+            width,
+            height,
+            self.scroll_offset,
+            x,
+            y,
+        ) else {
+            return false;
+        };
+        self.buffer.set_cursor(anchor);
+        self.buffer.clear_selection();
+        if index > anchor {
+            for _ in anchor..index {
+                if !self.buffer.move_right(true) {
+                    break;
+                }
+            }
+        } else {
+            for _ in index..anchor {
+                if !self.buffer.move_left(true) {
+                    break;
+                }
+            }
+        }
+        self.last_caret = self.buffer.cursor();
+        true
+    }
+
+    pub fn end_drag_select(&mut self) -> bool {
+        self.drag_anchor.take().is_some()
+    }
+
+    pub fn is_dragging_text(&self) -> bool {
+        self.drag_anchor.is_some()
     }
 
     /// Handle one key press, applying note chords and buffer editing.
@@ -633,21 +755,32 @@ impl NoteEditor {
         }
     }
 
-    /// Run the save-as prompt, write the target, remember it and notify.
-    pub fn save_as_with(
+    /// Claim the save-as slot for one in-flight prompt.
+    pub fn begin_save_as(&mut self) -> Option<u64> {
+        if self.saving || self.torn {
+            return None;
+        }
+        static SAVE_AS_SEQ: AtomicU64 = AtomicU64::new(0);
+        self.saving = true;
+        let token = SAVE_AS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        self.saving_token = Some(token);
+        Some(token)
+    }
+
+    /// Apply one prompt answer to this editor's save-as slot.
+    pub fn apply_save_as(
         &mut self,
         state: &mut NotesState,
         store: &ConfigStore,
-        prompter: &mut dyn NotePrompter,
-        _now_ms: u64,
+        token: u64,
+        answer: Option<String>,
     ) -> SaveAsOutcome {
-        if self.saving {
+        if self.saving_token != Some(token) {
             return SaveAsOutcome::Skipped;
         }
-        self.saving = true;
-        let prompt = self.save_as_prompt(store);
-        let answer = prompter.ask_input(&prompt);
-        let outcome = (|| {
+        self.saving = false;
+        self.saving_token = None;
+        (|| {
             let answer = answer?;
             let out = answer.trim();
             if out.is_empty() || out.starts_with("error:") {
@@ -669,11 +802,28 @@ impl NoteEditor {
             }
             self.named_path = Some(target.clone());
             let _ = SessionTracker::set_named_target(state, &self.path, &target);
-            prompter.notify_saved(&target);
             Some(SaveAsOutcome::Saved(target))
         })()
-        .unwrap_or(SaveAsOutcome::Cancelled);
-        self.saving = false;
+        .unwrap_or(SaveAsOutcome::Cancelled)
+    }
+
+    /// Run the save-as prompt, write the target, remember it and notify.
+    pub fn save_as_with(
+        &mut self,
+        state: &mut NotesState,
+        store: &ConfigStore,
+        prompter: &mut dyn NotePrompter,
+        _now_ms: u64,
+    ) -> SaveAsOutcome {
+        let Some(token) = self.begin_save_as() else {
+            return SaveAsOutcome::Skipped;
+        };
+        let prompt = self.save_as_prompt(store);
+        let answer = prompter.ask_input(&prompt);
+        let outcome = self.apply_save_as(state, store, token, answer);
+        if let SaveAsOutcome::Saved(target) = &outcome {
+            prompter.notify_saved(target);
+        }
         outcome
     }
 
