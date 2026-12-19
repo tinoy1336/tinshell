@@ -138,7 +138,7 @@ struct BoundWindow {
     configured: bool,
     dirty: bool,
     scale: f64,
-    lock_output: Option<usize>,
+    lock_output: Option<crate::event::OutputId>,
 }
 
 impl BoundWindow {
@@ -199,12 +199,11 @@ pub fn shared_output_scale(outputs: &[OutputInfo]) -> f64 {
         .fold(1.0_f64, f64::max)
 }
 
-fn output_scale_at(outputs: &[OutputInfo], index: usize) -> Option<f64> {
-    if outputs.is_empty() {
-        return None;
-    }
-    let output = &outputs[index.min(outputs.len() - 1)];
-    Some(f64::from(output.scale.max(1)))
+fn output_scale_for(outputs: &[OutputInfo], id: crate::event::OutputId) -> Option<f64> {
+    outputs
+        .iter()
+        .find(|output| output.id == id)
+        .map(|output| f64::from(output.scale.max(1)))
 }
 
 /// Per-app binding between app window keys and host window ids.
@@ -348,8 +347,8 @@ impl WindowBridge {
             .windows
             .iter()
             .filter_map(|(id, bound)| {
-                let index = bound.lock_output?;
-                let scale = output_scale_at(&outputs, index).unwrap_or(self.scale);
+                let output_id = bound.lock_output?;
+                let scale = output_scale_for(&outputs, output_id).unwrap_or(self.scale);
                 Some((*id, scale))
             })
             .collect();
@@ -357,11 +356,11 @@ impl WindowBridge {
             self.apply_window_scale(presenter, id, scale)?;
         }
 
-        let mut lock_count = self
+        let mut bound_lock_outputs: Vec<crate::event::OutputId> = self
             .windows
             .values()
-            .filter(|bound| bound.lock_output.is_some())
-            .count();
+            .filter_map(|bound| bound.lock_output)
+            .collect();
         for (key, binding) in wanted {
             if let Some(id) = self.keys.get(&key).copied() {
                 let window = self
@@ -376,14 +375,20 @@ impl WindowBridge {
                 continue;
             }
             let lock_output = if matches!(binding.spec.kind, WindowKind::SessionLock(_)) {
-                let index = lock_count;
-                lock_count += 1;
-                Some(index)
+                let picked = outputs
+                    .iter()
+                    .map(|output| output.id)
+                    .find(|id| !bound_lock_outputs.contains(id))
+                    .or_else(|| outputs.last().map(|output| output.id));
+                if let Some(id) = picked {
+                    bound_lock_outputs.push(id);
+                }
+                picked
             } else {
                 None
             };
             let scale = lock_output
-                .and_then(|index| output_scale_at(&outputs, index))
+                .and_then(|id| output_scale_for(&outputs, id))
                 .unwrap_or(self.scale);
             let wire_scale = scale.round().max(1.0) as i32;
             let id = presenter.create_window(binding.spec.clone(), wire_scale)?;
@@ -845,6 +850,7 @@ mod tests {
             &mut app,
             &OutputEvent {
                 output: crate::event::OutputInfo::default(),
+                change: Default::default(),
             },
         );
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
@@ -1018,6 +1024,33 @@ mod tests {
             presenter.presented[2..],
             [(WindowId(1), 160, 80), (WindowId(2), 80, 40)]
         );
+    }
+
+    #[test]
+    fn session_lock_scale_follows_output_id_after_output_removal() {
+        let mut presenter = FakePresenter::new();
+        presenter.outputs = vec![output(1, 2), output(2, 1), output(3, 3)];
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = ScaledApp::new(vec![("lock-0", lock_spec()), ("lock-1", lock_spec())]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created_scales, vec![2, 1]);
+        assert_eq!(bridge.window_id("lock-0"), Some(WindowId(1)));
+        assert_eq!(bridge.window_id("lock-1"), Some(WindowId(2)));
+
+        presenter.outputs = vec![output(2, 1), output(3, 3)];
+        app.entries.retain(|(key, _)| key == "lock-1");
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.destroyed, vec![WindowId(1)]);
+        assert!(presenter.buffer_scales.is_empty());
+
+        app.entries.push(("lock-2".to_string(), lock_spec()));
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created_scales.last(), Some(&3));
+        assert_eq!(bridge.window_id("lock-2"), Some(WindowId(3)));
+
+        presenter.outputs = vec![output(2, 1), output(3, 2)];
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.buffer_scales, vec![(WindowId(3), 2)]);
     }
 
     #[test]

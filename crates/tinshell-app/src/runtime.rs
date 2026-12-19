@@ -338,7 +338,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::bridge::{WindowApplication, WindowBinding, WindowBridge};
-    use crate::event::{ServiceEvent, WindowEvent};
+    use crate::event::{OutputChange, OutputId, ServiceEvent, WindowEvent};
     use crate::test_support::ShortTempDir;
     use serde_json::json;
     use tinshell_window::{SessionLockSpec, WindowSpec};
@@ -470,8 +470,11 @@ mod tests {
     #[derive(Default)]
     struct FakeAssertions {
         output_objects: Vec<u32>,
+        bound_output_names: Vec<u32>,
         lock_surfaces: usize,
         lock_output: Option<u32>,
+        lock_outputs: Vec<u32>,
+        released_outputs: Vec<u32>,
         null_buffer_commits: usize,
         commit_before_ack: usize,
         invalid_acks: usize,
@@ -480,8 +483,33 @@ mod tests {
         scale_requests: Vec<i32>,
     }
 
+    #[derive(Clone)]
+    struct FakeOutputSpec {
+        model: String,
+        width: i32,
+        height: i32,
+        scale: i32,
+    }
+
+    impl Default for FakeOutputSpec {
+        fn default() -> Self {
+            Self {
+                model: "Output".into(),
+                width: 80,
+                height: 40,
+                scale: 2,
+            }
+        }
+    }
+
+    enum FakeCommand {
+        AddOutput { name: u32, spec: FakeOutputSpec },
+        RemoveOutput { name: u32 },
+    }
+
     struct FakeServerShared {
         assertions: Mutex<FakeAssertions>,
+        commands: Mutex<Vec<FakeCommand>>,
         stop: AtomicBool,
     }
 
@@ -522,12 +550,22 @@ mod tests {
         surfaces: HashMap<u32, FakeSurface>,
         locks: HashMap<u32, FakeLockSurface>,
         buffers: HashMap<u32, (i32, i32)>,
+        output_specs: HashMap<u32, FakeOutputSpec>,
+        registry: Option<u32>,
     }
 
     impl FakeServer {
         fn start(stream: UnixStream) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
+            Self::start_with_outputs(stream, vec![(6, FakeOutputSpec::default())])
+        }
+
+        fn start_with_outputs(
+            stream: UnixStream,
+            outputs: Vec<(u32, FakeOutputSpec)>,
+        ) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
             let shared = Arc::new(FakeServerShared {
                 assertions: Mutex::new(FakeAssertions::default()),
+                commands: Mutex::new(Vec::new()),
                 stop: AtomicBool::new(false),
             });
             let server_shared = Arc::clone(&shared);
@@ -543,10 +581,36 @@ mod tests {
                     surfaces: HashMap::new(),
                     locks: HashMap::new(),
                     buffers: HashMap::new(),
+                    output_specs: outputs.into_iter().collect(),
+                    registry: None,
                 };
                 server.run();
             });
             (shared, handle)
+        }
+
+        fn process_commands(&mut self) {
+            let commands = std::mem::take(&mut *self.shared.commands.lock().unwrap());
+            for command in commands {
+                match command {
+                    FakeCommand::AddOutput { name, spec } => {
+                        self.output_specs.insert(name, spec);
+                        if let Some(registry) = self.registry {
+                            let mut payload = Vec::new();
+                            payload.extend(name.to_le_bytes());
+                            push_string(&mut payload, "wl_output");
+                            payload.extend(4u32.to_le_bytes());
+                            self.send(registry, 0, &payload);
+                        }
+                    }
+                    FakeCommand::RemoveOutput { name } => {
+                        self.output_specs.remove(&name);
+                        if let Some(registry) = self.registry {
+                            self.send(registry, 1, &name.to_le_bytes());
+                        }
+                    }
+                }
+            }
         }
 
         fn run(&mut self) {
@@ -555,6 +619,7 @@ mod tests {
                 if self.shared.stop.load(Ordering::Acquire) {
                     break;
                 }
+                self.process_commands();
                 match self.stream.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
@@ -598,13 +663,13 @@ mod tests {
         }
 
         fn send_globals(&mut self, registry: u32) {
+            self.registry = Some(registry);
             let globals = [
                 (1u32, "wl_compositor", 4u32),
                 (2, "wl_shm", 1),
                 (3, "zwlr_layer_shell_v1", 3),
                 (4, "xdg_wm_base", 1),
                 (5, "ext_session_lock_manager_v1", 1),
-                (6, "wl_output", 4),
             ];
             for (name, interface, version) in globals {
                 let mut payload = Vec::new();
@@ -613,26 +678,35 @@ mod tests {
                 payload.extend(version.to_le_bytes());
                 self.send(registry, 0, &payload);
             }
+            let mut output_names: Vec<u32> = self.output_specs.keys().copied().collect();
+            output_names.sort();
+            for name in output_names {
+                let mut payload = Vec::new();
+                payload.extend(name.to_le_bytes());
+                push_string(&mut payload, "wl_output");
+                payload.extend(4u32.to_le_bytes());
+                self.send(registry, 0, &payload);
+            }
         }
 
-        fn send_output_events(&mut self, output: u32) {
+        fn send_output_events(&mut self, output: u32, spec: &FakeOutputSpec) {
             let mut geometry = Vec::new();
             for value in [0i32, 0, 0, 0, 0] {
                 geometry.extend(value.to_le_bytes());
             }
             push_string(&mut geometry, "Fake");
-            push_string(&mut geometry, "Output");
+            push_string(&mut geometry, &spec.model);
             geometry.extend(0i32.to_le_bytes());
             self.send(output, 0, &geometry);
 
             let mut mode = Vec::new();
             mode.extend(0u32.to_le_bytes());
-            mode.extend(80i32.to_le_bytes());
-            mode.extend(40i32.to_le_bytes());
+            mode.extend(spec.width.to_le_bytes());
+            mode.extend(spec.height.to_le_bytes());
             mode.extend(60000i32.to_le_bytes());
             self.send(output, 1, &mode);
 
-            self.send(output, 3, &2i32.to_le_bytes());
+            self.send(output, 3, &spec.scale.to_le_bytes());
             self.send(output, 2, &[]);
         }
 
@@ -658,6 +732,7 @@ mod tests {
                 },
                 FakeObject::Registry => match opcode {
                     0 => {
+                        let global_name = payload_u32(payload, 0);
                         let mut offset = 4;
                         let interface = payload_string(payload, &mut offset);
                         offset += 4;
@@ -673,13 +748,17 @@ mod tests {
                         };
                         self.objects.insert(new_id, kind);
                         if kind == FakeObject::Output {
-                            self.shared
-                                .assertions
-                                .lock()
-                                .unwrap()
-                                .output_objects
-                                .push(new_id);
-                            self.send_output_events(new_id);
+                            {
+                                let mut assertions = self.shared.assertions.lock().unwrap();
+                                assertions.output_objects.push(new_id);
+                                assertions.bound_output_names.push(global_name);
+                            }
+                            let spec = self
+                                .output_specs
+                                .get(&global_name)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.send_output_events(new_id, &spec);
                         }
                     }
                     1 => {
@@ -721,6 +800,15 @@ mod tests {
                     self.objects.remove(&object);
                     self.buffers.remove(&object);
                 }
+                FakeObject::Output if opcode == 0 => {
+                    self.objects.remove(&object);
+                    self.shared
+                        .assertions
+                        .lock()
+                        .unwrap()
+                        .released_outputs
+                        .push(object);
+                }
                 FakeObject::SessionLockManager => match opcode {
                     0 => {
                         self.objects.remove(&object);
@@ -753,6 +841,7 @@ mod tests {
                             let mut assertions = self.shared.assertions.lock().unwrap();
                             assertions.lock_surfaces += 1;
                             assertions.lock_output = Some(output);
+                            assertions.lock_outputs.push(output);
                         }
                         let mut configure = Vec::new();
                         configure.extend(1u32.to_le_bytes());
@@ -944,6 +1033,193 @@ mod tests {
 
         shared.stop.store(true, Ordering::Release);
         drop(bridge);
+        drop(runtime);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn output_globals_bind_by_name_and_hotplug_adds_updates_and_removes_outputs() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let outputs = vec![
+            (
+                6,
+                FakeOutputSpec {
+                    model: "First".into(),
+                    width: 80,
+                    height: 40,
+                    scale: 2,
+                },
+            ),
+            (
+                7,
+                FakeOutputSpec {
+                    model: "Second".into(),
+                    width: 100,
+                    height: 50,
+                    scale: 1,
+                },
+            ),
+        ];
+        let (shared, handle) = FakeServer::start_with_outputs(server, outputs);
+        let connection = Connection::from_socket(client).unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        runtime.connect_wayland_with_connection(connection).unwrap();
+
+        let snapshot = runtime.outputs();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, OutputId(1));
+        assert_eq!(snapshot[0].model.as_deref(), Some("First"));
+        assert_eq!((snapshot[0].mode_width, snapshot[0].mode_height), (80, 40));
+        assert_eq!(snapshot[0].scale, 2);
+        assert_eq!(snapshot[1].id, OutputId(2));
+        assert_eq!(snapshot[1].model.as_deref(), Some("Second"));
+        assert_eq!((snapshot[1].mode_width, snapshot[1].mode_height), (100, 50));
+        assert_eq!(snapshot[1].scale, 1);
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            assert_eq!(assertions.bound_output_names, vec![6, 7]);
+            assert_eq!(assertions.output_objects.len(), 2);
+        }
+        let events = runtime.poll(Some(Duration::ZERO)).unwrap();
+        let added: Vec<(OutputId, Option<String>, u32, i32, &'static str)> = events
+            .iter()
+            .filter_map(|event| match event {
+                RuntimeEvent::Output(output) if output.change == OutputChange::Added => Some((
+                    output.output.id,
+                    output.output.model.clone(),
+                    output.output.mode_width,
+                    output.output.scale,
+                    "added",
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            added,
+            vec![
+                (OutputId(1), Some("First".into()), 80, 2, "added"),
+                (OutputId(2), Some("Second".into()), 100, 1, "added"),
+            ]
+        );
+
+        let lock_spec = || WindowSpec::session_lock(SessionLockSpec::new("test.lock", Vec::new()));
+        let first_lock = runtime.create_window(lock_spec(), 2).unwrap();
+        let second_lock = runtime.create_window(lock_spec(), 1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            runtime.flush_wayland().unwrap();
+            let _ = runtime.poll(Some(Duration::from_millis(20))).unwrap();
+            if shared.assertions.lock().unwrap().lock_outputs.len() == 2 {
+                break;
+            }
+        }
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            assert_eq!(assertions.lock_outputs.len(), 2);
+            assert_eq!(assertions.lock_outputs[0], assertions.output_objects[0]);
+            assert_eq!(assertions.lock_outputs[1], assertions.output_objects[1]);
+        }
+
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .push(FakeCommand::AddOutput {
+                name: 8,
+                spec: FakeOutputSpec {
+                    model: "Third".into(),
+                    width: 120,
+                    height: 60,
+                    scale: 3,
+                },
+            });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut third_added = false;
+        while Instant::now() < deadline && !third_added {
+            runtime.flush_wayland().unwrap();
+            let events = runtime.poll(Some(Duration::from_millis(20))).unwrap();
+            for event in events {
+                if let RuntimeEvent::Output(output) = event
+                    && output.change == OutputChange::Added
+                    && output.output.id == OutputId(3)
+                {
+                    assert_eq!(output.output.model.as_deref(), Some("Third"));
+                    assert_eq!(
+                        (output.output.mode_width, output.output.mode_height),
+                        (120, 60)
+                    );
+                    assert_eq!(output.output.scale, 3);
+                    third_added = true;
+                }
+            }
+        }
+        assert!(third_added, "hotplugged output did not emit Added");
+        assert_eq!(runtime.outputs().len(), 3);
+        assert_eq!(runtime.outputs()[2].model.as_deref(), Some("Third"));
+
+        let third_lock = runtime.create_window(lock_spec(), 3).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            runtime.flush_wayland().unwrap();
+            let _ = runtime.poll(Some(Duration::from_millis(20))).unwrap();
+            if shared.assertions.lock().unwrap().lock_outputs.len() == 3 {
+                break;
+            }
+        }
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            assert_eq!(assertions.lock_outputs.len(), 3);
+            assert_eq!(assertions.lock_outputs[2], assertions.output_objects[2]);
+            assert_eq!(assertions.bound_output_names, vec![6, 7, 8]);
+        }
+
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .push(FakeCommand::RemoveOutput { name: 7 });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut removed = None;
+        while Instant::now() < deadline && removed.is_none() {
+            runtime.flush_wayland().unwrap();
+            let events = runtime.poll(Some(Duration::from_millis(20))).unwrap();
+            for event in events {
+                if let RuntimeEvent::Output(output) = event
+                    && output.change == OutputChange::Removed
+                {
+                    removed = Some((output.output.id, output.output.model.clone()));
+                }
+            }
+        }
+        assert_eq!(removed, Some((OutputId(2), Some("Second".into()))));
+        let remaining = runtime.outputs();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, OutputId(1));
+        assert_eq!(remaining[1].id, OutputId(3));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            runtime.flush_wayland().unwrap();
+            let _ = runtime.poll(Some(Duration::from_millis(20))).unwrap();
+            let released = {
+                let assertions = shared.assertions.lock().unwrap();
+                assertions.released_outputs.len()
+            };
+            if released == 1 {
+                break;
+            }
+        }
+        {
+            let assertions = shared.assertions.lock().unwrap();
+            assert_eq!(
+                assertions.released_outputs,
+                vec![assertions.output_objects[1]]
+            );
+        }
+        runtime.destroy_window(second_lock).unwrap();
+        runtime.destroy_window(third_lock).unwrap();
+        runtime.destroy_window(first_lock).unwrap();
+
+        shared.stop.store(true, Ordering::Release);
         drop(runtime);
         handle.join().unwrap();
     }

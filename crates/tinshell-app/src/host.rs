@@ -1,6 +1,6 @@
 //! Layer-shell and XDG window hosting through a Wayland connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::io::AsFd;
@@ -29,8 +29,8 @@ use xkbcommon::xkb::{
 };
 
 use crate::event::{
-    InputSource, KeyModifiers, OutputEvent, OutputId, OutputInfo, OutputTransform, PointerKind,
-    RuntimeEvent, TouchPhase, WindowEvent, WindowId,
+    InputSource, KeyModifiers, OutputChange, OutputEvent, OutputId, OutputInfo, OutputTransform,
+    PointerKind, RuntimeEvent, TouchPhase, WindowEvent, WindowId,
 };
 use crate::runtime::LoopData;
 
@@ -74,6 +74,7 @@ struct HostWindow {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
     lock_surface: Option<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1>,
+    lock_output: Option<OutputId>,
     spec: WindowSpec,
     width: u32,
     height: u32,
@@ -91,6 +92,7 @@ struct HostWindow {
 
 #[derive(Default)]
 pub(crate) struct HostShared {
+    registry: Option<wl_registry::WlRegistry>,
     pub(crate) compositor: Option<wl_compositor::WlCompositor>,
     pub(crate) shm: Option<wl_shm::WlShm>,
     pub(crate) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
@@ -109,6 +111,8 @@ pub(crate) struct HostShared {
     xkb_state: Option<XkbState>,
     modifiers: KeyModifiers,
     outputs: HashMap<OutputId, wl_output::WlOutput>,
+    output_globals: HashMap<u32, OutputId>,
+    pending_outputs: HashSet<OutputId>,
     output_info: HashMap<OutputId, OutputInfo>,
     next_output_id: u32,
     windows: HashMap<WindowId, HostWindow>,
@@ -171,7 +175,9 @@ pub(crate) fn bind_globals(
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
+    let registry = globals.registry().clone();
     let mut shared = HostShared {
+        registry: Some(registry.clone()),
         compositor: Some(compositor),
         shm: Some(shm),
         layer_shell: Some(layer_shell),
@@ -190,6 +196,8 @@ pub(crate) fn bind_globals(
         xkb_state: None,
         modifiers: KeyModifiers::default(),
         outputs: HashMap::new(),
+        output_globals: HashMap::new(),
+        pending_outputs: HashSet::new(),
         output_info: HashMap::new(),
         next_output_id: 0,
         windows: HashMap::new(),
@@ -201,9 +209,10 @@ pub(crate) fn bind_globals(
         }
         let id = OutputId(shared.next_output_id + 1);
         shared.next_output_id += 1;
-        let output = globals
-            .bind::<wl_output::WlOutput, LoopData, OutputId>(&qh, 1..=4, id)
-            .map_err(|error| HostError::Global(format!("wl_output: {error}")))?;
+        let output: wl_output::WlOutput =
+            registry.bind(global.name, global.version.min(4), &qh, id);
+        shared.output_globals.insert(global.name, id);
+        shared.pending_outputs.insert(id);
         shared.outputs.insert(id, output);
         shared.output_info.insert(
             id,
@@ -261,6 +270,7 @@ pub(crate) fn create_window(
         xdg_surface: None,
         xdg_toplevel: None,
         lock_surface: None,
+        lock_output: None,
         width: 0,
         height: 0,
         buffer_scale: scale.max(1),
@@ -324,16 +334,22 @@ pub(crate) fn create_window(
                 .session_lock
                 .clone()
                 .ok_or_else(|| HostError::Protocol("session lock unavailable".to_string()))?;
-            let mut output_ids: Vec<OutputId> = shared.outputs.keys().copied().collect();
-            output_ids.sort();
-            let index = shared
+            let used: HashSet<OutputId> = shared
                 .windows
                 .values()
-                .filter(|window| window.lock_surface.is_some())
-                .count();
-            let output_id = output_ids
-                .get(index.min(output_ids.len().saturating_sub(1)))
+                .filter_map(|window| window.lock_output)
+                .collect();
+            let mut output_ids: Vec<OutputId> = shared
+                .outputs
+                .keys()
                 .copied()
+                .filter(|id| !used.contains(id))
+                .collect();
+            output_ids.sort();
+            let output_id = output_ids
+                .first()
+                .copied()
+                .or_else(|| shared.outputs.keys().copied().min())
                 .ok_or_else(|| HostError::Global("wl_output".to_string()))?;
             let output = shared
                 .outputs
@@ -351,6 +367,7 @@ pub(crate) fn create_window(
             }
             let lock_surface = lock.get_lock_surface(&surface, &output, qh, id);
             window.lock_surface = Some(lock_surface);
+            window.lock_output = Some(output_id);
         }
         WindowKind::InputPanel { .. } => {
             return Err(HostError::UnsupportedRole("input-panel".to_string()));
@@ -704,13 +721,69 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, WindowId> fo
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
     fn event(
-        _state: &mut Self,
-        _registry: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
         _data: &GlobalListContents,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface != "wl_output" {
+                    return;
+                }
+                let mut host = state.host.borrow_mut();
+                if host.output_globals.contains_key(&name) || host.registry.is_none() {
+                    return;
+                }
+                let id = OutputId(host.next_output_id + 1);
+                host.next_output_id += 1;
+                let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, id);
+                host.output_globals.insert(name, id);
+                host.pending_outputs.insert(id);
+                host.outputs.insert(id, output);
+                host.output_info.insert(
+                    id,
+                    OutputInfo {
+                        id,
+                        ..OutputInfo::default()
+                    },
+                );
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                let removed = {
+                    let mut host = state.host.borrow_mut();
+                    let Some(id) = host.output_globals.remove(&name) else {
+                        return;
+                    };
+                    host.pending_outputs.remove(&id);
+                    let output = host.outputs.remove(&id);
+                    let info = host.output_info.remove(&id).unwrap_or(OutputInfo {
+                        id,
+                        ..OutputInfo::default()
+                    });
+                    (output, info)
+                };
+                if let Some(output) = removed.0
+                    && output.version() >= 3
+                {
+                    output.release();
+                }
+                state
+                    .events
+                    .borrow_mut()
+                    .push(RuntimeEvent::Output(OutputEvent {
+                        output: removed.1,
+                        change: OutputChange::Removed,
+                    }));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1310,66 +1383,80 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
         let snapshot = {
             let mut host = state.host.borrow_mut();
             let id = *data;
-            let info = host.output_info.entry(id).or_insert_with(|| OutputInfo {
-                id,
-                ..OutputInfo::default()
-            });
-            match event {
-                wl_output::Event::Geometry {
-                    x,
-                    y,
-                    physical_width,
-                    physical_height,
-                    make,
-                    model,
-                    transform,
-                    ..
-                } => {
-                    info.x = x;
-                    info.y = y;
-                    info.physical_width = physical_width;
-                    info.physical_height = physical_height;
-                    info.make = Some(make);
-                    info.model = Some(model);
-                    info.transform = match transform {
-                        wayland_client::WEnum::Value(transform) => output_transform(transform),
-                        wayland_client::WEnum::Unknown(code) => {
-                            OutputTransform::Unknown(code as i32)
+            {
+                let info = host.output_info.entry(id).or_insert_with(|| OutputInfo {
+                    id,
+                    ..OutputInfo::default()
+                });
+                match event {
+                    wl_output::Event::Geometry {
+                        x,
+                        y,
+                        physical_width,
+                        physical_height,
+                        make,
+                        model,
+                        transform,
+                        ..
+                    } => {
+                        info.x = x;
+                        info.y = y;
+                        info.physical_width = physical_width;
+                        info.physical_height = physical_height;
+                        info.make = Some(make);
+                        info.model = Some(model);
+                        info.transform = match transform {
+                            wayland_client::WEnum::Value(transform) => output_transform(transform),
+                            wayland_client::WEnum::Unknown(code) => {
+                                OutputTransform::Unknown(code as i32)
+                            }
+                        };
+                        if output.version() < 2 {
+                            emit = true;
                         }
-                    };
-                    if output.version() < 2 {
-                        emit = true;
                     }
-                }
-                wl_output::Event::Mode {
-                    width,
-                    height,
-                    refresh,
-                    ..
-                } => {
-                    info.mode_width = width.max(0) as u32;
-                    info.mode_height = height.max(0) as u32;
-                    info.refresh_mhz = refresh;
-                    if output.version() < 2 {
-                        emit = true;
+                    wl_output::Event::Mode {
+                        width,
+                        height,
+                        refresh,
+                        ..
+                    } => {
+                        info.mode_width = width.max(0) as u32;
+                        info.mode_height = height.max(0) as u32;
+                        info.refresh_mhz = refresh;
+                        if output.version() < 2 {
+                            emit = true;
+                        }
                     }
-                }
-                wl_output::Event::Scale { factor } => {
-                    info.scale = factor.max(1);
-                    if output.version() < 2 {
-                        emit = true;
+                    wl_output::Event::Scale { factor } => {
+                        info.scale = factor.max(1);
+                        if output.version() < 2 {
+                            emit = true;
+                        }
                     }
+                    wl_output::Event::Done => emit = true,
+                    _ => {}
                 }
-                wl_output::Event::Done => emit = true,
-                _ => {}
             }
-            emit.then(|| info.clone())
+            if emit {
+                let change = if host.pending_outputs.remove(&id) {
+                    OutputChange::Added
+                } else {
+                    OutputChange::Updated
+                };
+                host.output_info
+                    .get(&id)
+                    .cloned()
+                    .map(|output| (output, change))
+            } else {
+                None
+            }
         };
-        if let Some(output) = snapshot {
+        if let Some((output, change)) = snapshot {
             state
                 .events
                 .borrow_mut()
-                .push(RuntimeEvent::Output(OutputEvent { output }));
+                .push(RuntimeEvent::Output(OutputEvent { output, change }));
         }
     }
 }

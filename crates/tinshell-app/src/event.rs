@@ -104,10 +104,20 @@ impl Default for OutputInfo {
     }
 }
 
-/// Output geometry, mode or scale update.
-#[derive(Debug, Clone, PartialEq)]
+/// Lifecycle change carried by an output event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputChange {
+    Added,
+    #[default]
+    Updated,
+    Removed,
+}
+
+/// Output geometry, mode, scale or lifecycle change.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OutputEvent {
     pub output: OutputInfo,
+    pub change: OutputChange,
 }
 
 /// One service event from a D-Bus subscription, socket, or watcher.

@@ -556,6 +556,7 @@ mod integration_tests {
         let (mut app, _) = fixture.app("layer-size");
         app.show();
         app.output_event(&tinshell_app::OutputEvent {
+            change: Default::default(),
             output: tinshell_app::OutputInfo {
                 mode_width: 2880,
                 mode_height: 1800,

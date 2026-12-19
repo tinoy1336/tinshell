@@ -2056,6 +2056,7 @@ mod tests {
         assert_eq!((surface.width(), surface.height()), (20, 10));
         boxed.output_event(&OutputEvent {
             output: tinshell_app::event::OutputInfo::default(),
+            change: Default::default(),
         });
         assert_eq!(boxed.service.state.outputs, 1);
 

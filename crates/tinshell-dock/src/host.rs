@@ -1732,7 +1732,13 @@ mod tests {
             transform: OutputTransform::Normal,
             ..OutputInfo::default()
         };
-        app.handle_runtime_event(RuntimeEvent::Output(OutputEvent { output: info }), 0);
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: info,
+                change: Default::default(),
+            }),
+            0,
+        );
         assert_eq!(app.screen_size, (1920.0, 1080.0));
         assert_eq!(app.row.screen_size(), (1920.0, 1080.0));
         assert_eq!(app.output_origin(), (1920, 120));
@@ -1748,7 +1754,13 @@ mod tests {
             transform: OutputTransform::Rotate90,
             ..OutputInfo::default()
         };
-        app.handle_runtime_event(RuntimeEvent::Output(OutputEvent { output: rotated }), 0);
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: rotated,
+                change: Default::default(),
+            }),
+            0,
+        );
         assert_eq!(app.screen_size, (900.0, 1440.0));
     }
 

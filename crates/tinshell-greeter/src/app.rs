@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use tinshell_app::event::OutputChange;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, PointerKind, Service, ServiceError,
     ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
@@ -793,9 +794,37 @@ impl GreeterApp {
     }
 }
 
+fn output_name(id: u32) -> String {
+    format!("output-{id:04}")
+}
+
+fn lock_window_key(name: &str, index: usize) -> String {
+    match name
+        .strip_prefix("output-")
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+    {
+        Some(id) => format!("greeter-{}", id.saturating_sub(1)),
+        None => format!("greeter-{index}"),
+    }
+}
+
 impl WindowApplication for GreeterApp {
     fn output_event(&mut self, event: &OutputEvent) {
-        let name = format!("output-{:04}", event.output.id.0);
+        let name = output_name(event.output.id.0);
+        if event.change == OutputChange::Removed {
+            self.outputs.retain(|candidate| candidate != &name);
+            if let Some(key) = name.strip_prefix("output-").and_then(|suffix| {
+                suffix
+                    .parse::<u32>()
+                    .ok()
+                    .map(|id| format!("greeter-{}", id.saturating_sub(1)))
+            }) {
+                self.window_sizes.remove(&key);
+                self.lock_cards.remove(&key);
+                self.lock_surface_plans.remove(&key);
+            }
+            return;
+        }
         if !self.outputs.contains(&name) {
             self.outputs.push(name);
             self.outputs.sort();
@@ -806,7 +835,17 @@ impl WindowApplication for GreeterApp {
         self.window_specs()
             .into_iter()
             .enumerate()
-            .map(|(index, spec)| WindowBinding::new(format!("greeter-{index}"), spec))
+            .map(|(index, spec)| {
+                let key = if self.mode.is_lock() {
+                    self.outputs
+                        .get(index)
+                        .map(|name| lock_window_key(name, index))
+                        .unwrap_or_else(|| format!("greeter-{index}"))
+                } else {
+                    format!("greeter-{index}")
+                };
+                WindowBinding::new(key, spec)
+            })
             .collect()
     }
 
@@ -1167,6 +1206,7 @@ mod tests {
                     id: tinshell_app::OutputId(id),
                     ..Default::default()
                 },
+                change: OutputChange::Added,
             };
             app.output_event(&event);
         }
@@ -1175,6 +1215,73 @@ mod tests {
         assert_eq!((first.width(), first.height()), (800, 600));
         let second = app.render_window("greeter-1", 1024, 768, 1.0).unwrap();
         assert_eq!((second.width(), second.height()), (1024, 768));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_hotplug_removes_and_adds_lock_bindings_with_stable_keys() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            app.output_event(&OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+                change: OutputChange::Added,
+            });
+        }
+        let keys: Vec<String> = app
+            .window_bindings()
+            .into_iter()
+            .map(|binding| binding.key)
+            .collect();
+        assert_eq!(keys, vec!["greeter-0", "greeter-1"]);
+        app.window_event(
+            "greeter-0",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 800,
+                height: 600,
+            },
+        );
+        app.output_event(&OutputEvent {
+            output: tinshell_app::OutputInfo {
+                id: tinshell_app::OutputId(1),
+                ..Default::default()
+            },
+            change: OutputChange::Removed,
+        });
+        let keys: Vec<String> = app
+            .window_bindings()
+            .into_iter()
+            .map(|binding| binding.key)
+            .collect();
+        assert_eq!(keys, vec!["greeter-1"]);
+        assert!(!app.window_sizes.contains_key("greeter-0"));
+        assert_eq!(app.window_specs().len(), 1);
+        app.output_event(&OutputEvent {
+            output: tinshell_app::OutputInfo {
+                id: tinshell_app::OutputId(3),
+                ..Default::default()
+            },
+            change: OutputChange::Added,
+        });
+        let keys: Vec<String> = app
+            .window_bindings()
+            .into_iter()
+            .map(|binding| binding.key)
+            .collect();
+        assert_eq!(keys, vec!["greeter-1", "greeter-2"]);
+        let rendered = app.render_window("greeter-2", 1024, 768, 1.0).unwrap();
+        assert_eq!((rendered.width(), rendered.height()), (1024, 768));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1206,6 +1313,7 @@ mod tests {
                     id: tinshell_app::OutputId(id),
                     ..Default::default()
                 },
+                change: OutputChange::Added,
             });
         }
         app.window_event(
@@ -1253,6 +1361,7 @@ mod tests {
                     id: tinshell_app::OutputId(id),
                     ..Default::default()
                 },
+                change: OutputChange::Added,
             });
         }
         let mut normal = app.render_window("greeter-1", 800, 600, 1.0).unwrap();
@@ -1292,6 +1401,7 @@ mod tests {
                     id: tinshell_app::OutputId(id),
                     ..Default::default()
                 },
+                change: OutputChange::Added,
             });
         }
         app.window_event("greeter-0", &char_key_event('a'));
@@ -1336,6 +1446,7 @@ mod tests {
                     id: tinshell_app::OutputId(id),
                     ..Default::default()
                 },
+                change: OutputChange::Added,
             });
         }
         app.window_event(
