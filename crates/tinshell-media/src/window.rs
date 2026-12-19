@@ -873,6 +873,23 @@ impl MediaWindowState {
         EditOutcome::Load(text)
     }
 
+    /// Earliest timer that changes this window's rendered frame.
+    pub fn next_tick_deadline_ms(&self, now_ms: f64) -> Option<u64> {
+        if let Some(animation) = &self.animation {
+            return Some(now_ms.max(0.0) as u64 + animation.delay_ms().max(1));
+        }
+        if self.controls.visible {
+            if self.controls.opacity < 1.0 || self.fade.is_some() {
+                return Some(now_ms.max(0.0) as u64 + 16);
+            }
+            return self
+                .controls
+                .hide_deadline_ms
+                .map(|deadline| deadline.max(0.0) as u64);
+        }
+        None
+    }
+
     /// Advance the viewer's animation clock.
     pub fn advance_animation(&mut self, elapsed_ms: u64) {
         if let Some(animation) = &mut self.animation {

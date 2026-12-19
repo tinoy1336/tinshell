@@ -541,6 +541,11 @@ impl AnimatedPlayer {
         self.state.frames()
     }
 
+    /// Delay until the next frame paints.
+    pub fn delay_ms(&self) -> u64 {
+        self.pending_delay_ms.max(MIN_DELAY_MS)
+    }
+
     pub fn current(&self) -> &AnimationFrame {
         &self.frames[self.current]
     }

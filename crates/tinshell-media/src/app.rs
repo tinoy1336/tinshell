@@ -3,6 +3,8 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use cairo::ImageSurface;
@@ -69,6 +71,7 @@ pub struct MediaApp {
     pending_mpris_metadata: bool,
     pending_mpris_volume: bool,
     unload_requested: bool,
+    frame_counter: u64,
 }
 
 impl MediaApp {
@@ -107,6 +110,7 @@ impl MediaApp {
             pending_mpris_metadata: false,
             pending_mpris_volume: false,
             unload_requested: false,
+            frame_counter: 0,
         };
         if let Some(action) = args.first() {
             match action.as_str() {
@@ -162,6 +166,59 @@ impl MediaApp {
         let mut service = Service::new(self, registry)?;
         Self::attach_service_hooks(&mut service);
         Ok(service)
+    }
+
+    /// Next animation, control fade or position-poll deadline.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let mut next = Some(self.next_poll_ms.max(0.0) as u64);
+        for window in &self.windows {
+            if let Some(deadline) = window.state.next_tick_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        next
+    }
+
+    /// Hash of rendered window state so frame and transport updates present
+    /// without redrawing an idle window.
+    pub fn render_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.frame_counter.hash(&mut hasher);
+        for window in &self.windows {
+            let state = &window.state;
+            window.id.hash(&mut hasher);
+            let mode = match state.mode {
+                MediaWindowMode::Viewer => 0u8,
+                MediaWindowMode::Transport => 1,
+            };
+            mode.hash(&mut hasher);
+            state.empty.hash(&mut hasher);
+            state.path.hash(&mut hasher);
+            state.ring.len().hash(&mut hasher);
+            state.ring_index.hash(&mut hasher);
+            state.zoom_label().hash(&mut hasher);
+            state.img_w.hash(&mut hasher);
+            state.img_h.hash(&mut hasher);
+            state.vid_w.hash(&mut hasher);
+            state.vid_h.hash(&mut hasher);
+            state.time_pos.map(f64::to_bits).hash(&mut hasher);
+            state.duration.map(f64::to_bits).hash(&mut hasher);
+            state.controls.visible.hash(&mut hasher);
+            state.controls.opacity.to_bits().hash(&mut hasher);
+            state.scrubbing.hash(&mut hasher);
+            state.scrub_fraction.to_bits().hash(&mut hasher);
+            state.editing.hash(&mut hasher);
+            state.edit_text.hash(&mut hasher);
+            state.edit_committed_len.hash(&mut hasher);
+            state.hover_name.hash(&mut hasher);
+            state.hover_zoom.hash(&mut hasher);
+            state.animation_frames().hash(&mut hasher);
+            state.torn.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     pub fn mount_lazy(&mut self) -> Result<(), String> {
@@ -738,9 +795,15 @@ impl MediaApp {
                     MediaEvent::Playlist { .. } | MediaEvent::Ended => {}
                     MediaEvent::Error(_) => {}
                     MediaEvent::VideoFrame(frame) => {
+                        if frame.is_some() {
+                            self.frame_counter = self.frame_counter.wrapping_add(1);
+                        }
                         self.windows[index].state.apply_video_frame(frame);
                     }
                     MediaEvent::Art(frame) => {
+                        if frame.is_some() {
+                            self.frame_counter = self.frame_counter.wrapping_add(1);
+                        }
                         self.windows[index].state.apply_art_frame(frame);
                     }
                 }
@@ -1583,6 +1646,74 @@ mod tests {
                     .hide_deadline_ms
                     .is_none()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_fingerprint_and_deadline_advance_with_controls_fade() {
+        let dir = scratch("fingerprint");
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let mut service = state.service().unwrap();
+        let now = service.runtime.now_ms() as f64;
+        service.state.now_ms = now;
+        service
+            .state
+            .window_state_mut(id)
+            .unwrap()
+            .show_controls(now, 60.0);
+        assert!(service.state.next_deadline_ms().is_some());
+        let first = service.state.render_fingerprint();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut changed = false;
+        let mut clock = std::time::Instant::now();
+        while clock < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(1)))
+                .unwrap();
+            if service.state.render_fingerprint() != first {
+                changed = true;
+                break;
+            }
+            clock = std::time::Instant::now();
+        }
+        assert!(
+            changed,
+            "controls fade did not change the render fingerprint"
+        );
+        assert!(service.state.next_deadline_ms().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn animated_frame_advance_changes_fingerprint_and_deadline() {
+        let dir = scratch("animated-fp");
+        let path = dir.join("loop.gif");
+        std::fs::write(&path, crate::animated::tests::two_frame_gif()).unwrap();
+        let mut state = app(&dir);
+        state.open_path(Some(&path.to_string_lossy())).unwrap();
+        let id = state.active_window_id().unwrap();
+        let first_frames = state.window_state(id).unwrap().animation_frames();
+        assert!(state.next_deadline_ms().is_some());
+        let first = state.render_fingerprint();
+        let mut service = state.service().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut advanced = false;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(1)))
+                .unwrap();
+            let frames = service.state.window_state(id).unwrap().animation_frames();
+            if frames > first_frames && service.state.render_fingerprint() != first {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(advanced, "animation frames did not advance the fingerprint");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

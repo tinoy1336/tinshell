@@ -1,6 +1,8 @@
 //! Annotate app state, editor registry and placement queue.
 
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use cairo::ImageSurface;
@@ -119,6 +121,58 @@ impl AnnotateApp {
         let mut service = Service::new(self, registry)?;
         Self::attach_service_hooks(&mut service);
         Ok(service)
+    }
+
+    /// Pending placement is the only background work that changes a frame.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Hash of editor render state so placement and editor updates present
+    /// without redrawing unchanged frames.
+    pub fn render_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for editor in &self.editors {
+            editor.id.hash(&mut hasher);
+            editor.is_presented().hash(&mut hasher);
+            editor.is_torn_down().hash(&mut hasher);
+            editor.strokes.len().hash(&mut hasher);
+            editor.redo_depth().hash(&mut hasher);
+            editor.colour.hash(&mut hasher);
+            (editor.mode as u8).hash(&mut hasher);
+            editor.dirty.hash(&mut hasher);
+            editor.error.hash(&mut hasher);
+            editor.colour_popover_open.hash(&mut hasher);
+            editor.width_popover_open.hash(&mut hasher);
+            editor.width_live.hash(&mut hasher);
+            editor.recent_chips.hash(&mut hasher);
+            editor.tools_scroll.to_bits().hash(&mut hasher);
+            editor.hovered.map(|id| id.0).hash(&mut hasher);
+            editor.pressed.map(|id| id.0).hash(&mut hasher);
+            editor.focused.map(|id| id.0).hash(&mut hasher);
+            editor
+                .text_popover
+                .as_ref()
+                .map(|popover| popover.input.as_str())
+                .hash(&mut hasher);
+            editor
+                .image
+                .as_ref()
+                .map(|image| {
+                    (
+                        image.path.as_path(),
+                        image.width() as u32,
+                        image.height() as u32,
+                    )
+                })
+                .hash(&mut hasher);
+            editor.flash.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Lazy mount hook for resident hosts.
@@ -970,6 +1024,8 @@ mod tests {
         }));
         let image = fixture(&dir, "shot.png");
         let id = app.open_resolved(&image);
+        let first_fingerprint = app.render_fingerprint();
+        assert_eq!(app.next_deadline_ms(), Some(0));
         let mut service = app.service().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
@@ -987,6 +1043,8 @@ mod tests {
         assert!(service.state.editor(id).unwrap().is_presented());
         assert_eq!(codes.lock().unwrap().len(), 1);
         assert_eq!(service.state.pending_placements(), 0);
+        assert_eq!(service.state.next_deadline_ms(), None);
+        assert_ne!(service.state.render_fingerprint(), first_fingerprint);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,8 @@
 //! Files app state, window registry, lazily started listing results and
 //! promptd completion.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,7 @@ use crate::commands;
 use crate::config;
 use crate::fs::{SortKey, SortPolicy, absolute_path};
 use crate::listing::ListingHub;
-use crate::preview::{PreviewSettings, PreviewStore};
+use crate::preview::{PreviewMode, PreviewSettings, PreviewStore};
 use crate::state::{FilesState, migrate_legacy_view_keys};
 use crate::style::FilesStyle;
 
@@ -474,6 +476,78 @@ impl FilesApp {
         let mut service = Service::new(self, registry)?;
         Self::attach_service_hooks(&mut service);
         Ok(service)
+    }
+
+    /// Next debounce deadline so the host wakes for a pending reload.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.registry
+            .windows()
+            .iter()
+            .filter_map(|window| window.debounce.deadline())
+            .min()
+    }
+
+    /// Hash of everything the browser renderers read. The host compares it
+    /// between polls so background listing and state changes present without
+    /// redrawing an unchanged window.
+    pub fn render_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for window in self.registry.windows() {
+            window.id.hash(&mut hasher);
+            window.width.to_bits().hash(&mut hasher);
+            window.height.to_bits().hash(&mut hasher);
+            window.path.hash(&mut hasher);
+            window.loading.hash(&mut hasher);
+            window.generation.hash(&mut hasher);
+            window.error.hash(&mut hasher);
+            window.rows.len().hash(&mut hasher);
+            window.selection.hash(&mut hasher);
+            window.hover_row.hash(&mut hasher);
+            window
+                .hover_control
+                .map(BrowserControl::id)
+                .hash(&mut hasher);
+            window
+                .pressed_control
+                .map(BrowserControl::id)
+                .hash(&mut hasher);
+            window.show_hidden.hash(&mut hasher);
+            window.order.ascending.hash(&mut hasher);
+            let order_key = match window.order.key {
+                SortKey::Name => 0u8,
+                SortKey::Size => 1,
+                SortKey::Modified => 2,
+            };
+            order_key.hash(&mut hasher);
+            window.policy.dirs_first.hash(&mut hasher);
+            window.policy.show_size.hash(&mut hasher);
+            window.policy.show_modified.hash(&mut hasher);
+            window.scroll.offset.to_bits().hash(&mut hasher);
+            window.preview.enabled.hash(&mut hasher);
+            let preview_mode = match window.preview.mode {
+                PreviewMode::Pane => 0u8,
+                PreviewMode::Full => 1,
+            };
+            preview_mode.hash(&mut hasher);
+            window.preview.width.to_bits().hash(&mut hasher);
+            window
+                .preview
+                .current
+                .as_ref()
+                .map(|entry| &entry.path)
+                .hash(&mut hasher);
+            window.preview.identity.hash(&mut hasher);
+            window.preview.openable.hash(&mut hasher);
+            window.path_bar.is_editing().hash(&mut hasher);
+            window.path_bar.input().text().hash(&mut hasher);
+            window.path_bar.input().cursor().hash(&mut hasher);
+            window.header_state.hovered.map(|id| id.0).hash(&mut hasher);
+            window
+                .free_space
+                .map(|space| (space.free, space.total))
+                .hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     fn control_for_id(window: &BrowserWindow, id: u64) -> Option<BrowserControl> {
@@ -1220,6 +1294,56 @@ mod tests {
             let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
         }
         assert!(!target.exists(), "prompt answer was never applied");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_fingerprint_tracks_listing_completion_and_next_deadline_tracks_debounce() {
+        let dir = scratch("fingerprint");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let env = env_for(&dir);
+        let mut app = FilesApp::mount(env, &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let first = app.render_fingerprint();
+        let mut counts = 0usize;
+        for now in 0..10u64 {
+            app.tick(now * 40);
+        }
+        assert_eq!(app.render_fingerprint(), first);
+        std::fs::write(work.join("later.txt"), b"x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut changed = false;
+        while Instant::now() < deadline {
+            let _ = counts;
+            counts += 1;
+            app.tick(10_000 + counts as u64 * 400);
+            if app.render_fingerprint() != first
+                && app
+                    .registry
+                    .get(id)
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .any(|entry| entry.name == "later.txt")
+            {
+                changed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(changed);
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .rows
+                .iter()
+                .any(|entry| entry.name == "later.txt")
+        );
+        app.registry.get_mut(id).unwrap().debounce.schedule(1234);
+        assert_eq!(app.next_deadline_ms(), Some(1234 + 300));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
