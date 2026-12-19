@@ -75,6 +75,14 @@ pub struct FontsConfig {
     pub degree_size: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FadeEasing {
+    Linear,
+    EaseOut,
+    EaseInOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimingConfig {
@@ -87,11 +95,13 @@ pub struct TimingConfig {
     pub appear_anim: f64,
     pub appear_out_anim: f64,
     pub fade_anim: f64,
+    pub fade_easing: FadeEasing,
     pub tick_anim: f64,
     pub overflow_idle: f64,
     pub move_mode_timeout: f64,
     pub recording_blink: f64,
     pub menu_fade: f64,
+    pub poll: BTreeMap<String, f64>,
     pub move_snap: f64,
     pub tablet_close_ms: f64,
     pub touch_close_ms: f64,
@@ -425,6 +435,9 @@ mod tests {
         assert_eq!(config.appearance.icons.overflow, "\u{f0d8}");
         assert_eq!(config.appearance.step_colours.overflow.len(), 4);
         assert_eq!(config.timing.pill_anim, 300.0);
+        assert_eq!(config.timing.fade_anim, 180.0);
+        assert_eq!(config.timing.fade_easing, FadeEasing::EaseOut);
+        assert_eq!(config.timing.poll.get("volume"), Some(&30000.0));
         assert_eq!(config.timing.touch_close_ms, 5000.0);
         assert!(config.screengrab.show_dock);
         assert_eq!(config.applets.len(), 12);

@@ -26,6 +26,16 @@ impl SpeakerKind {
             SpeakerKind::Speaker => "speaker",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bluetooth" => Some(SpeakerKind::Bluetooth),
+            "usb" => Some(SpeakerKind::Usb),
+            "headset" => Some(SpeakerKind::Headset),
+            "speaker" => Some(SpeakerKind::Speaker),
+            _ => None,
+        }
+    }
 }
 
 /// Current default sink state.
@@ -45,6 +55,27 @@ impl VolumeState {
         object.insert("muted".to_string(), json!(self.muted));
         object.insert("kind".to_string(), json!(self.kind.as_str()));
         Value::Object(object)
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let available = object.get("available")?.as_bool()?;
+        let volume = object.get("volume").and_then(Value::as_f64).unwrap_or(0.0);
+        let muted = object
+            .get("muted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let kind = object
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(SpeakerKind::parse)
+            .unwrap_or(SpeakerKind::Speaker);
+        Some(VolumeState {
+            available,
+            volume,
+            muted,
+            kind,
+        })
     }
 }
 
@@ -290,14 +321,19 @@ mod tests {
             muted: true,
             kind: SpeakerKind::Usb,
         };
+        let encoded = state.to_json();
         assert_eq!(
-            state.to_json(),
+            encoded,
             json!({"available": true, "volume": 76, "muted": true, "kind": "usb"})
         );
+        assert_eq!(VolumeState::from_json(&encoded), Some(state));
         assert_eq!(
             no_sink_state().to_json(),
             json!({"available": false, "volume": 0, "muted": false, "kind": "speaker"})
         );
+        assert_eq!(VolumeState::from_json(&json!({"volume": 50})), None);
+        assert_eq!(SpeakerKind::parse("headset"), Some(SpeakerKind::Headset));
+        assert_eq!(SpeakerKind::parse("unknown"), None);
     }
 
     #[test]

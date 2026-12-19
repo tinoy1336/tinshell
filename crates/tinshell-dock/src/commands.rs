@@ -1,8 +1,11 @@
 //! Dock command surface and applet backend namespace registration.
 
 use serde_json::Value;
-use tinshell_app::CommandRegistry;
 use tinshell_app::commands::ping;
+use tinshell_app::{
+    CommandRegistry, InputSource as RuntimeInputSource, PointerKind, TouchPhase, WindowEvent,
+    WindowId,
+};
 use tinshell_config::{ConfigPair, Tier, set_dotted_path};
 use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ipc::{ErrorKind, Reply};
@@ -29,6 +32,8 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["debug", "toplevels"],
     &["debug", "state"],
     &["debug", "redraw"],
+    &["debug", "live"],
+    &["debug", "pointer"],
     &["debug", "menu"],
     &["debug", "wifi"],
     &["debug", "screengrab"],
@@ -56,6 +61,8 @@ pub fn register(registry: &mut CommandRegistry<DockApp>) {
     registry.register(&["debug", "toplevels"], command_debug_toplevels);
     registry.register(&["debug", "state"], command_debug_state);
     registry.register(&["debug", "redraw"], command_debug_redraw);
+    registry.register(&["debug", "live"], command_debug_live);
+    registry.register(&["debug", "pointer"], command_debug_pointer);
     registry.register(&["debug", "menu"], command_debug_menu);
     registry.register(&["debug", "wifi"], command_debug_applet_only);
     registry.register(&["debug", "screengrab"], command_debug_applet_only);
@@ -82,7 +89,15 @@ pub fn register(registry: &mut CommandRegistry<DockApp>) {
 }
 
 fn handle_applets(app: &mut DockApp, args: &[String]) -> Reply {
-    tinshell_applets::commands::dispatch(&mut app.backend, args)
+    let domain = args.first().cloned();
+    let reply = tinshell_applets::commands::dispatch(&mut app.backend, args);
+    if let Some(domain) = domain
+        && matches!(domain.as_str(), "volume" | "brightness")
+    {
+        let now = app.current_host_now_ms();
+        app.refresh_applet_backend(&domain, now);
+    }
+    reply
 }
 
 fn command_quit(app: &mut DockApp, _args: &[String]) -> Reply {
@@ -211,6 +226,127 @@ fn command_debug_state(app: &mut DockApp, _args: &[String]) -> Reply {
 
 fn command_debug_redraw(_app: &mut DockApp, _args: &[String]) -> Reply {
     Reply::text("queued")
+}
+
+fn command_debug_live(app: &mut DockApp, args: &[String]) -> Reply {
+    match args.first().map(String::as_str) {
+        Some("refresh") => {
+            if let Some(name) = args.get(1).map(String::as_str) {
+                if name != "volume" && name != "brightness" {
+                    return Reply::error(
+                        ErrorKind::Usage,
+                        "usage: debug live refresh <volume|brightness>",
+                    );
+                }
+                let now = app.current_host_now_ms();
+                app.refresh_applet_backend(name, now);
+            } else {
+                let now = app.current_host_now_ms();
+                app.refresh_applet_backend("volume", now);
+                app.refresh_applet_backend("brightness", now);
+            }
+            Reply::text(app.live_snapshot_all())
+        }
+        Some(name) => Reply::text(app.live_snapshot(name)),
+        None => Reply::text(app.live_snapshot_all()),
+    }
+}
+
+fn debug_pointer_point(app: &DockApp, name: &str) -> Option<(f64, f64)> {
+    let entry = app.row.entry(name)?;
+    let icon = app.typed_config.layout.icon_size;
+    let slot = entry.slot - app.router.band_start;
+    let half = icon / 2.0;
+    let geometry = app.row.geometry();
+    Some(match geometry.grow_axis {
+        Axis::Y => (
+            slot + half,
+            if geometry.grow_dir < 0 {
+                app.typed_config.layout.pill_height - half
+            } else {
+                half
+            },
+        ),
+        Axis::X => (
+            if geometry.grow_dir < 0 {
+                app.typed_config.layout.pill_height - half
+            } else {
+                half
+            },
+            slot + half,
+        ),
+    })
+}
+
+fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
+    let Some(name) = args.first().map(String::as_str) else {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: debug pointer <applet> <enter|leave|press|touch|refresh>",
+        );
+    };
+    let Some(action) = args.get(1).map(String::as_str) else {
+        return Reply::error(
+            ErrorKind::Usage,
+            "usage: debug pointer <applet> <enter|leave|press|touch|refresh>",
+        );
+    };
+    if action == "refresh" {
+        let now = app.current_host_now_ms();
+        app.refresh_applet_backend(name, now);
+        return Reply::text(app.live_snapshot(name));
+    }
+    let window = app
+        .windows
+        .iter()
+        .find(|(_, role)| **role == crate::host::DockWindowRole::Pill)
+        .map(|(id, _)| *id)
+        .unwrap_or(WindowId(0));
+    app.windows
+        .entry(window)
+        .or_insert(crate::host::DockWindowRole::Pill);
+    let (x, y) = debug_pointer_point(app, name).unwrap_or((0.0, 0.0));
+    let now_ms = app.current_host_now_ms();
+    let event = match action {
+        "enter" => WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Enter,
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        },
+        "leave" => WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Leave,
+            source: RuntimeInputSource::Pointer,
+            x: 0.0,
+            y: 0.0,
+        },
+        "press" => WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Press(0x110),
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        },
+        "touch" => WindowEvent::Touch {
+            window,
+            phase: TouchPhase::Down,
+            id: 1,
+            x,
+            y,
+        },
+        other => {
+            return Reply::error(
+                ErrorKind::Usage,
+                format!(
+                    "unknown pointer action '{other}'; usage: debug pointer <applet> <enter|leave|press|touch|refresh>"
+                ),
+            );
+        }
+    };
+    app.handle_window_event(&event, now_ms);
+    Reply::text(format!("ok {action} {name}"))
 }
 
 fn command_debug_menu(app: &mut DockApp, _args: &[String]) -> Reply {

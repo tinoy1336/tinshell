@@ -42,6 +42,12 @@ pub fn discover_devices_in(root: &str) -> Vec<BrightnessDevice> {
     devices
 }
 
+/// Screen level carried by a `brightnessState` reply.
+pub fn brightness_screen_from_json(value: &Value) -> Option<f64> {
+    let screen = value.get("screen")?.as_f64()?;
+    screen.is_finite().then(|| screen.clamp(0.0, 100.0))
+}
+
 /// Screen level from one brightness value and device maximum.
 pub fn level_from_raw(raw: &str, max_brightness: u32) -> Option<f64> {
     let value = raw.parse::<f64>().ok()?;
@@ -199,6 +205,15 @@ mod tests {
         let mut domain = BrightnessDomain;
         let state = domain.call("brightnessState", &[]).unwrap();
         assert!(state.get("screen").and_then(Value::as_f64).is_some());
+        assert_eq!(
+            brightness_screen_from_json(&json!({"screen": 64})),
+            Some(64.0)
+        );
+        assert_eq!(
+            brightness_screen_from_json(&json!({"screen": 140})),
+            Some(100.0)
+        );
+        assert_eq!(brightness_screen_from_json(&json!({})), None);
         assert_eq!(
             domain.call("setScreenBrightness", &[]).unwrap_err().kind,
             AppletErrorKind::BadArg

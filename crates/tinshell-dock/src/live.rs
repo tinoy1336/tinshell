@@ -1,0 +1,1101 @@
+//! Live applet value state, hover panel timelines and cross-fades.
+
+use std::collections::BTreeMap;
+
+use tinshell_applets::applets::brightness::{clamp_brightness, format_brightness_readout};
+use tinshell_applets::applets::volume::{
+    clamp_volume, format_volume_readout, volume_glyph, volume_ring_colour,
+};
+use tinshell_applets::domains::volume::{SpeakerKind, VolumeState};
+use tinshell_draw::Paint;
+
+use crate::config::{DockConfig, FadeEasing};
+use crate::input::PanelOrigin;
+use crate::layout::DockGeometry;
+use crate::panels::value_to_icon_centre_y;
+
+/// Fraction of the remaining distance one closed ring frame closes.
+pub const EASE_FACTOR: f64 = 0.3;
+/// Distance under which an eased value snaps to its reading.
+pub const EASE_EPSILON: f64 = 0.3;
+/// Closed ring samples that advance at the configured framerate.
+const MAX_EASED_FRAMES_PER_TICK: usize = 512;
+
+pub fn ease_cubic_in(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t
+}
+
+pub fn ease_quad_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        -1.0 + (4.0 - 2.0 * t) * t
+    }
+}
+
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub fn ease_cubic_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+pub fn fade_ease(easing: FadeEasing, t: f64) -> f64 {
+    match easing {
+        FadeEasing::Linear => t.clamp(0.0, 1.0),
+        FadeEasing::EaseOut => ease_out_cubic(t),
+        FadeEasing::EaseInOut => ease_cubic_in_out(t),
+    }
+}
+
+/// Frame interval in milliseconds for a configured framerate.
+pub fn frame_interval_ms(framerate: f64) -> Option<f64> {
+    if framerate.is_finite() && framerate > 0.0 {
+        Some(1000.0 / framerate)
+    } else {
+        None
+    }
+}
+
+/// Next animation frame deadline, clamped to the animation end.
+pub fn frame_deadline_ms(start_ms: f64, dur_ms: f64, now_ms: f64, framerate: f64) -> Option<f64> {
+    if !start_ms.is_finite() || !dur_ms.is_finite() || dur_ms <= 0.0 {
+        return None;
+    }
+    let end = start_ms + dur_ms;
+    if now_ms >= end {
+        return None;
+    }
+    let Some(interval) = frame_interval_ms(framerate) else {
+        return Some(end);
+    };
+    let elapsed = (now_ms - start_ms).max(0.0);
+    let steps = (elapsed / interval).floor() + 1.0;
+    let next = (start_ms + steps * interval).min(end);
+    Some(if next <= now_ms { end } else { next })
+}
+
+/// Closed-state ring value smoother: 30% of the remaining distance per frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EasedValue {
+    value: f64,
+    seeded: bool,
+    moving: bool,
+}
+
+impl EasedValue {
+    pub fn new() -> Self {
+        Self {
+            value: 0.0,
+            seeded: false,
+            moving: false,
+        }
+    }
+
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+
+    pub fn seeded(&self) -> bool {
+        self.seeded
+    }
+
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    pub fn behind(&self, reading: f64) -> bool {
+        self.seeded && reading.is_finite() && (reading - self.value).abs() >= EASE_EPSILON
+    }
+
+    /// Advance one frame toward `reading`. False once settled on it.
+    pub fn advance(&mut self, reading: f64) -> bool {
+        if !reading.is_finite() {
+            self.moving = false;
+            return false;
+        }
+        if !self.seeded {
+            self.seeded = true;
+            self.value = reading;
+            self.moving = false;
+            return false;
+        }
+        let diff = reading - self.value;
+        if diff.abs() < EASE_EPSILON {
+            self.value = reading;
+            self.moving = false;
+            return false;
+        }
+        self.value += diff * EASE_FACTOR;
+        self.moving = true;
+        true
+    }
+
+    pub fn adopt(&mut self, reading: f64) {
+        if reading.is_finite() {
+            self.seeded = true;
+            self.value = reading;
+        }
+        self.moving = false;
+    }
+}
+
+impl Default for EasedValue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cross-fade of one element's outgoing and incoming inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementFade<T: Clone + PartialEq> {
+    incoming: Option<T>,
+    outgoing: Option<T>,
+    progress: f64,
+    start_ms: f64,
+    dur_ms: f64,
+    easing: FadeEasing,
+    animating: bool,
+}
+
+impl<T: Clone + PartialEq> ElementFade<T> {
+    pub fn new() -> Self {
+        Self {
+            incoming: None,
+            outgoing: None,
+            progress: 1.0,
+            start_ms: 0.0,
+            dur_ms: 0.0,
+            easing: FadeEasing::Linear,
+            animating: false,
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    pub fn progress(&self) -> f64 {
+        self.progress
+    }
+
+    pub fn incoming(&self) -> Option<&T> {
+        self.incoming.as_ref()
+    }
+
+    /// Feed the current state. A changed state starts a fresh transition.
+    pub fn set_state(&mut self, state: T, now_ms: f64, dur_ms: f64, easing: FadeEasing) {
+        match &self.incoming {
+            None => {
+                self.incoming = Some(state.clone());
+                self.outgoing = Some(state);
+                self.progress = 1.0;
+                self.animating = false;
+            }
+            Some(current) if *current == state => {}
+            Some(current) => {
+                self.outgoing = Some(current.clone());
+                self.incoming = Some(state);
+                self.start_ms = now_ms;
+                self.dur_ms = dur_ms.max(0.0);
+                self.easing = easing;
+                self.progress = 0.0;
+                if !self.start_ms.is_finite() || self.dur_ms <= 0.0 || !dur_ms.is_finite() {
+                    self.progress = 1.0;
+                    self.outgoing = self.incoming.clone();
+                    self.animating = false;
+                } else {
+                    self.animating = true;
+                }
+            }
+        }
+    }
+
+    /// Update the eased progress for `now_ms`, settling at the end.
+    pub fn advance(&mut self, now_ms: f64) {
+        if !self.animating {
+            return;
+        }
+        let t = if self.dur_ms <= 0.0 {
+            1.0
+        } else {
+            ((now_ms - self.start_ms) / self.dur_ms).clamp(0.0, 1.0)
+        };
+        self.progress = fade_ease(self.easing, t);
+        if t >= 1.0 {
+            self.progress = 1.0;
+            self.outgoing = self.incoming.clone();
+            self.animating = false;
+        }
+    }
+
+    /// Painted layers: outgoing then incoming while fading, else one layer.
+    pub fn layers(&self) -> Vec<(T, f64)> {
+        let Some(incoming) = &self.incoming else {
+            return Vec::new();
+        };
+        if self.animating && self.progress < 1.0 {
+            let outgoing = self.outgoing.as_ref().unwrap_or(incoming);
+            vec![
+                (outgoing.clone(), 1.0 - self.progress),
+                (incoming.clone(), self.progress),
+            ]
+        } else {
+            vec![(incoming.clone(), 1.0)]
+        }
+    }
+
+    pub fn next_frame_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        if !self.animating {
+            return None;
+        }
+        frame_deadline_ms(self.start_ms, self.dur_ms, now_ms, framerate)
+    }
+}
+
+impl<T: Clone + PartialEq> Default for ElementFade<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One continuous applet's live state and fades.
+#[derive(Debug, Clone)]
+pub struct LiveApplet {
+    pub key: String,
+    pub reading: f64,
+    pub muted: bool,
+    pub available: bool,
+    pub kind: String,
+    pub eased: EasedValue,
+    eased_next_ms: Option<f64>,
+    pub display: f64,
+    pub target: f64,
+    external: Option<ExternalGlide>,
+    pub ring_fade: ElementFade<Paint>,
+    pub glyph_fade: ElementFade<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExternalGlide {
+    from: f64,
+    start_ms: f64,
+    dur_ms: f64,
+}
+
+/// Draw inputs for one live applet sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveSample {
+    pub value: f64,
+    pub ring_fill: f64,
+    pub growth: f64,
+    pub available: bool,
+    pub muted: bool,
+    pub ring_layers: Vec<(Paint, f64)>,
+    pub glyph_layers: Vec<(String, f64)>,
+}
+
+fn snap_value(key: &str, value: f64) -> f64 {
+    let clamped = if key == "volume" {
+        clamp_volume(value)
+    } else {
+        clamp_brightness(value)
+    };
+    clamped.round().clamp(0.0, 100.0)
+}
+
+impl LiveApplet {
+    pub fn new(
+        key: &str,
+        reading: f64,
+        muted: bool,
+        available: bool,
+        kind: &str,
+        now_ms: f64,
+        config: &DockConfig,
+    ) -> Self {
+        let reading = if key == "volume" {
+            clamp_volume(reading)
+        } else {
+            clamp_brightness(reading)
+        };
+        let mut eased = EasedValue::new();
+        eased.adopt(reading);
+        let target = snap_value(key, reading);
+        let mut applet = Self {
+            key: key.to_string(),
+            reading,
+            muted,
+            available,
+            kind: kind.to_string(),
+            eased,
+            eased_next_ms: None,
+            display: target,
+            target,
+            external: None,
+            ring_fade: ElementFade::new(),
+            glyph_fade: ElementFade::new(),
+        };
+        applet.advance(now_ms, config, false, false);
+        applet
+    }
+
+    pub fn from_volume(state: &VolumeState, now_ms: f64, config: &DockConfig) -> Self {
+        Self::new(
+            "volume",
+            state.volume,
+            state.muted,
+            state.available,
+            state.kind.as_str(),
+            now_ms,
+            config,
+        )
+    }
+
+    pub fn from_brightness(screen: f64, now_ms: f64, config: &DockConfig) -> Self {
+        Self::new("brightness", screen, false, true, "", now_ms, config)
+    }
+
+    pub fn current_value(&self, panel_open: bool) -> f64 {
+        if panel_open {
+            self.display
+        } else {
+            self.eased.value()
+        }
+    }
+
+    fn ring_colour_state(&self, config: &DockConfig) -> Paint {
+        if self.key == "volume" {
+            let colours = &config.appearance.ring_colours;
+            let by_type: BTreeMap<String, Paint> = colours
+                .volume_by_type
+                .iter()
+                .map(|(name, colour)| (name.clone(), colour.paint()))
+                .collect();
+            let kind = SpeakerKind::parse(&self.kind).unwrap_or(SpeakerKind::Speaker);
+            volume_ring_colour(kind, colours.volume.paint(), &by_type)
+        } else {
+            config.appearance.ring_colours.brightness.paint()
+        }
+    }
+
+    fn glyph_state(&self, value: f64, config: &DockConfig) -> String {
+        if self.key == "volume" {
+            volume_glyph(value, self.muted, config.appearance.thresholds.volume_high).to_string()
+        } else {
+            config.appearance.icons.brightness.clone()
+        }
+    }
+
+    fn advance_external(&mut self, now_ms: f64) -> bool {
+        let Some(glide) = self.external else {
+            return false;
+        };
+        let t = if glide.dur_ms <= 0.0 {
+            1.0
+        } else {
+            ((now_ms - glide.start_ms) / glide.dur_ms).clamp(0.0, 1.0)
+        };
+        self.display = glide.from + (self.target - glide.from) * ease_quad_in_out(t);
+        if t >= 1.0 {
+            self.display = self.target;
+            self.external = None;
+        }
+        true
+    }
+
+    fn advance_eased(&mut self, now_ms: f64, config: &DockConfig) {
+        let Some(mut due) = self.eased_next_ms else {
+            return;
+        };
+        let interval = frame_interval_ms(config.timing.framerate);
+        let mut steps = 0;
+        while steps < MAX_EASED_FRAMES_PER_TICK {
+            if now_ms + 1e-6 < due {
+                break;
+            }
+            let moving = self.eased.advance(self.reading);
+            if !moving {
+                self.eased_next_ms = None;
+                return;
+            }
+            let Some(interval) = interval else {
+                self.eased.adopt(self.reading);
+                self.eased_next_ms = None;
+                return;
+            };
+            due += interval;
+            self.eased_next_ms = Some(due);
+            steps += 1;
+        }
+    }
+
+    /// Advance one tick and refresh the element fades.
+    pub fn advance(
+        &mut self,
+        now_ms: f64,
+        config: &DockConfig,
+        panel_open: bool,
+        panel_closing: bool,
+    ) {
+        if panel_closing {
+            self.external = None;
+        }
+        self.advance_external(now_ms);
+        self.advance_eased(now_ms, config);
+        let value = self.current_value(panel_open);
+        let ring = self.ring_colour_state(config);
+        let glyph = self.glyph_state(value, config);
+        self.ring_fade.set_state(
+            ring,
+            now_ms,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.glyph_fade.set_state(
+            glyph,
+            now_ms,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.ring_fade.advance(now_ms);
+        self.glyph_fade.advance(now_ms);
+    }
+
+    /// Apply a fresh reading from the backend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_reading(
+        &mut self,
+        reading: f64,
+        muted: bool,
+        available: bool,
+        kind: &str,
+        now_ms: f64,
+        config: &DockConfig,
+        panel_open: bool,
+        panel_closing: bool,
+    ) {
+        let reading = if self.key == "volume" {
+            clamp_volume(reading)
+        } else {
+            clamp_brightness(reading)
+        };
+        self.advance_external(now_ms);
+        let old_target = self.target;
+        self.reading = reading;
+        self.muted = muted;
+        self.available = available;
+        self.kind = kind.to_string();
+        let new_target = snap_value(&self.key, reading);
+        self.target = new_target;
+        if panel_open && !panel_closing && new_target != old_target {
+            self.start_external(now_ms, config.timing.external_change.max(0.0));
+        }
+        if !self.eased.seeded() {
+            self.eased.adopt(reading);
+        } else if self.eased.behind(reading) {
+            if self.eased_next_ms.is_none() {
+                let interval = frame_interval_ms(config.timing.framerate).unwrap_or(0.0);
+                self.eased_next_ms = Some(now_ms + interval);
+            }
+        } else {
+            self.eased.advance(reading);
+            self.eased_next_ms = None;
+        }
+        self.advance(now_ms, config, panel_open, panel_closing);
+    }
+
+    fn start_external(&mut self, now_ms: f64, dur_ms: f64) {
+        if dur_ms <= 0.0 || !dur_ms.is_finite() || self.display == self.target {
+            self.display = self.target;
+            self.external = None;
+            return;
+        }
+        self.external = Some(ExternalGlide {
+            from: self.display,
+            start_ms: now_ms,
+            dur_ms,
+        });
+    }
+
+    /// Opening a settled panel starts the icon at its value target.
+    pub fn begin_open(&mut self, now_ms: f64, config: &DockConfig) {
+        self.external = None;
+        self.target = snap_value(&self.key, self.reading);
+        self.display = self.target;
+        self.advance(now_ms, config, true, false);
+    }
+
+    /// Closing finished; drop the panel-driven display state.
+    pub fn on_panel_closed(&mut self, now_ms: f64, config: &DockConfig) {
+        self.external = None;
+        self.display = self.target;
+        self.advance(now_ms, config, false, false);
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        let framerate = config.timing.framerate;
+        let external = self
+            .external
+            .and_then(|glide| frame_deadline_ms(glide.start_ms, glide.dur_ms, now_ms, framerate));
+        let fade_ring = self.ring_fade.next_frame_ms(now_ms, framerate);
+        let fade_glyph = self.glyph_fade.next_frame_ms(now_ms, framerate);
+        [external, self.eased_next_ms, fade_ring, fade_glyph]
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .min_by(|a, b| a.total_cmp(b))
+    }
+
+    pub fn sample(
+        &self,
+        panel_open: bool,
+        growth: f64,
+        oh: f64,
+        config: &DockConfig,
+        geometry: &DockGeometry,
+    ) -> LiveSample {
+        let value = self.current_value(panel_open);
+        let ring_fill = if panel_open {
+            ring_fill_for(config, geometry, oh, value)
+        } else {
+            1.0
+        };
+        LiveSample {
+            value,
+            ring_fill,
+            growth: if panel_open { growth } else { 0.0 },
+            available: self.available,
+            muted: self.muted,
+            ring_layers: self.ring_fade.layers(),
+            glyph_layers: self.glyph_fade.layers(),
+        }
+    }
+}
+
+/// Grown pill extent for one growth fraction, rounded like the renderer.
+pub fn growth_oh(config: &DockConfig, growth: f64) -> f64 {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    (icon_size + growth.clamp(0.0, 1.0) * (pill_height - icon_size)).round()
+}
+
+/// Travel ring fill: retracts from 1 to 0 as the icon rises to its target.
+pub fn ring_fill_for(config: &DockConfig, geometry: &DockGeometry, oh: f64, value: f64) -> f64 {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let centre = value_to_icon_centre_y(config, geometry, value, 0.0, 100.0);
+    let target_iy = (centre - icon_size / 2.0).round();
+    let dock_icon_top = if geometry.grow_dir < 0 {
+        pill_height - icon_size
+    } else {
+        0.0
+    };
+    let travel = (dock_icon_top - target_iy).abs();
+    let risen = if travel > 0.001 {
+        ((oh - icon_size) / travel).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (1.0 - risen).max(0.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GrowthPhase {
+    Open,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GrowthAnim {
+    from: f64,
+    start_ms: f64,
+    dur_ms: f64,
+    phase: GrowthPhase,
+}
+
+/// Open/close pill timeline for the single open panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelAnimation {
+    pub name: Option<String>,
+    pub growth: f64,
+    anim: Option<GrowthAnim>,
+    pub closing: bool,
+    pub origin: PanelOrigin,
+    pub leave_deadline_ms: Option<f64>,
+}
+
+impl Default for PanelAnimation {
+    fn default() -> Self {
+        Self {
+            name: None,
+            growth: 0.0,
+            anim: None,
+            closing: false,
+            origin: PanelOrigin::Pointer,
+            leave_deadline_ms: None,
+        }
+    }
+}
+
+impl PanelAnimation {
+    fn new(name: &str, origin: PanelOrigin, now_ms: f64, pill_anim: f64) -> Self {
+        let mut animation = Self {
+            name: Some(name.to_string()),
+            growth: 0.0,
+            anim: None,
+            closing: false,
+            origin,
+            leave_deadline_ms: None,
+        };
+        animation.start_open(now_ms, pill_anim);
+        animation
+    }
+
+    pub fn start_open(&mut self, now_ms: f64, pill_anim: f64) {
+        self.leave_deadline_ms = None;
+        self.closing = false;
+        if self.growth >= 1.0 {
+            self.growth = 1.0;
+            self.anim = None;
+            return;
+        }
+        let dur_ms = (pill_anim.max(0.0)) * (1.0 - self.growth.clamp(0.0, 1.0));
+        if dur_ms <= 0.0 || !now_ms.is_finite() {
+            self.growth = 1.0;
+            self.anim = None;
+            return;
+        }
+        self.anim = Some(GrowthAnim {
+            from: self.growth,
+            start_ms: now_ms,
+            dur_ms,
+            phase: GrowthPhase::Open,
+        });
+    }
+
+    pub fn reopen(&mut self, now_ms: f64, pill_anim: f64) {
+        self.start_open(now_ms, pill_anim);
+    }
+
+    pub fn start_close(&mut self, now_ms: f64, pill_anim: f64) {
+        self.leave_deadline_ms = None;
+        self.closing = true;
+        let dur_ms = pill_anim.max(0.0);
+        if dur_ms <= 0.0 || !now_ms.is_finite() {
+            self.growth = 0.0;
+            self.anim = None;
+            return;
+        }
+        self.anim = Some(GrowthAnim {
+            from: self.growth,
+            start_ms: now_ms,
+            dur_ms,
+            phase: GrowthPhase::Close,
+        });
+    }
+
+    pub fn schedule_leave(&mut self, now_ms: f64, grace_ms: f64) {
+        if self.closing || self.name.is_none() {
+            return;
+        }
+        self.leave_deadline_ms = Some(now_ms + grace_ms.max(0.0));
+    }
+
+    pub fn cancel_leave(&mut self) {
+        self.leave_deadline_ms = None;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.anim.is_some()
+    }
+
+    /// Advance growth for `now_ms`. True when a close animation finished.
+    pub fn advance(&mut self, now_ms: f64) -> bool {
+        let Some(anim) = self.anim else {
+            return false;
+        };
+        let t = if anim.dur_ms <= 0.0 {
+            1.0
+        } else {
+            ((now_ms - anim.start_ms) / anim.dur_ms).clamp(0.0, 1.0)
+        };
+        match anim.phase {
+            GrowthPhase::Open => {
+                self.growth = anim.from + t * (1.0 - anim.from);
+                if t >= 1.0 {
+                    self.growth = 1.0;
+                    self.anim = None;
+                }
+                false
+            }
+            GrowthPhase::Close => {
+                self.growth = anim.from * (1.0 - ease_cubic_in(t));
+                if t >= 1.0 {
+                    self.growth = 0.0;
+                    self.anim = None;
+                    return self.closing;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        let growth = self
+            .anim
+            .and_then(|anim| frame_deadline_ms(anim.start_ms, anim.dur_ms, now_ms, framerate));
+        [growth, self.leave_deadline_ms]
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .min_by(|a, b| a.total_cmp(b))
+    }
+}
+
+/// Result of a panel open request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelOpenOutcome {
+    Opened,
+    Reopened,
+    AlreadyOpen,
+}
+
+/// Outcome of one live timeline tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTick {
+    pub close_finished: Option<String>,
+}
+
+/// Live applet state and the active panel animation.
+#[derive(Debug, Default)]
+pub struct LiveState {
+    pub applets: BTreeMap<String, LiveApplet>,
+    pub panel: PanelAnimation,
+}
+
+impl LiveState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_applet(&self, key: &str) -> bool {
+        self.applets.contains_key(key)
+    }
+
+    pub fn applet(&self, key: &str) -> Option<&LiveApplet> {
+        self.applets.get(key)
+    }
+
+    pub fn applet_mut(&mut self, key: &str) -> Option<&mut LiveApplet> {
+        self.applets.get_mut(key)
+    }
+
+    pub fn open_panel(
+        &mut self,
+        name: &str,
+        origin: PanelOrigin,
+        now_ms: f64,
+        config: &DockConfig,
+    ) -> PanelOpenOutcome {
+        let now = now_ms;
+        if self.panel.name.as_deref() == Some(name) {
+            if origin == PanelOrigin::Touch {
+                self.panel.origin = PanelOrigin::Touch;
+            }
+            if self.panel.closing {
+                self.panel.reopen(now, config.timing.pill_anim.max(0.0));
+                if let Some(applet) = self.applets.get_mut(name) {
+                    applet.begin_open(now, config);
+                }
+                return PanelOpenOutcome::Reopened;
+            }
+            self.panel.cancel_leave();
+            return PanelOpenOutcome::AlreadyOpen;
+        }
+        self.panel = PanelAnimation::new(name, origin, now, config.timing.pill_anim.max(0.0));
+        if let Some(applet) = self.applets.get_mut(name) {
+            applet.begin_open(now, config);
+        }
+        PanelOpenOutcome::Opened
+    }
+
+    pub fn clear_panel(&mut self, name: &str, now_ms: f64, config: &DockConfig) {
+        if self.panel.name.as_deref() != Some(name) {
+            return;
+        }
+        self.panel = PanelAnimation::default();
+        if let Some(applet) = self.applets.get_mut(name) {
+            applet.on_panel_closed(now_ms, config);
+        }
+    }
+
+    pub fn schedule_leave(&mut self, name: &str, now_ms: f64, grace_ms: f64) {
+        if self.panel.name.as_deref() == Some(name) && self.panel.origin == PanelOrigin::Pointer {
+            self.panel.schedule_leave(now_ms, grace_ms);
+        }
+    }
+
+    pub fn cancel_leave(&mut self, name: &str) {
+        if self.panel.name.as_deref() == Some(name) {
+            self.panel.cancel_leave();
+        }
+    }
+
+    pub fn is_closing(&self, name: &str) -> bool {
+        self.panel.name.as_deref() == Some(name) && self.panel.closing
+    }
+
+    pub fn panel_open(&self, name: &str) -> bool {
+        self.panel.name.as_deref() == Some(name)
+    }
+
+    pub fn close_finished(&mut self) -> Option<String> {
+        if self.panel.closing && self.panel.anim.is_none() && self.panel.growth <= 0.0 {
+            return self.panel.name.take();
+        }
+        None
+    }
+
+    pub fn tick(&mut self, now_ms: f64, config: &DockConfig) -> LiveTick {
+        let now = now_ms;
+        let mut close_finished = None;
+        if self.panel.name.is_some() {
+            if self
+                .panel
+                .leave_deadline_ms
+                .is_some_and(|deadline| now >= deadline)
+                && !self.panel.closing
+            {
+                self.panel
+                    .start_close(now, config.timing.pill_anim.max(0.0));
+            }
+            let finished = self.panel.advance(now);
+            if (finished || !self.panel.is_animating()) && self.panel.closing {
+                let finished_name = self.panel.name.clone();
+                self.panel = PanelAnimation::default();
+                if let Some(key) = finished_name.as_deref()
+                    && let Some(applet) = self.applets.get_mut(key)
+                {
+                    applet.on_panel_closed(now, config);
+                }
+                close_finished = finished_name;
+            }
+        }
+        let panel_name = self.panel.name.clone();
+        let panel_closing = self.panel.closing;
+        for (name, applet) in &mut self.applets {
+            let open = panel_name.as_deref() == Some(name.as_str());
+            applet.advance(now, config, open, open && panel_closing);
+        }
+        LiveTick { close_finished }
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        let framerate = config.timing.framerate;
+        let panel = self.panel.next_deadline_ms(now_ms, framerate);
+        let applets: Vec<f64> = self
+            .applets
+            .values()
+            .filter_map(|applet| applet.next_deadline_ms(now_ms, config))
+            .collect();
+        panel
+            .into_iter()
+            .chain(applets)
+            .filter(|value| value.is_finite())
+            .min_by(|a, b| a.total_cmp(b))
+    }
+}
+
+/// Debug snapshot of one applet's live state.
+pub fn live_debug_line(
+    name: &str,
+    applet: &LiveApplet,
+    panel: &PanelAnimation,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+) -> String {
+    let panel_open = panel.name.as_deref() == Some(name);
+    let growth = if panel_open { panel.growth } else { 0.0 };
+    let oh = {
+        let icon_size = config.layout.icon_size;
+        let pill_height = config.layout.pill_height;
+        (icon_size + growth * (pill_height - icon_size)).round()
+    };
+    let sample = applet.sample(panel_open, growth, oh, config, geometry);
+    let readout = if name == "volume" {
+        format_volume_readout(sample.value)
+    } else {
+        format_brightness_readout(sample.value)
+    };
+    format!(
+        "{name} reading={:.1} value={:.1} readout={readout} available={} muted={} kind={} panelOpen={} phase={} growth={:.3} oh={:.0} ringFill={:.3} display={:.1} target={:.1} eased={:.1} ringFade={:.3} glyphFade={:.3} leaveDeadline={}",
+        applet.reading,
+        sample.value,
+        applet.available,
+        applet.muted,
+        applet.kind,
+        panel_open,
+        if panel_open {
+            if panel.closing {
+                "close"
+            } else if panel.is_animating() {
+                "open"
+            } else {
+                "open-settled"
+            }
+        } else {
+            "closed"
+        },
+        growth,
+        oh,
+        sample.ring_fill,
+        applet.display,
+        applet.target,
+        applet.eased.value(),
+        if applet.ring_fade.is_animating() {
+            applet.ring_fade.progress()
+        } else {
+            1.0
+        },
+        if applet.glyph_fade.is_animating() {
+            applet.glyph_fade.progress()
+        } else {
+            1.0
+        },
+        panel
+            .leave_deadline_ms
+            .map(|deadline| format!("{deadline:.0}"))
+            .unwrap_or_else(|| "none".to_string())
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easings_match_shipped_curves() {
+        assert!((ease_cubic_in(0.5) - 0.125).abs() < 1e-12);
+        assert!((ease_quad_in_out(0.25) - 0.125).abs() < 1e-12);
+        assert!((ease_quad_in_out(0.5) - 0.5).abs() < 1e-12);
+        assert!((ease_quad_in_out(0.75) - 0.875).abs() < 1e-12);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-12);
+        assert!((fade_ease(FadeEasing::EaseInOut, 0.5) - 0.5).abs() < 1e-12);
+        assert_eq!(fade_ease(FadeEasing::Linear, 0.25), 0.25);
+    }
+
+    #[test]
+    fn eased_value_moves_thirty_percent_and_snaps_within_epsilon() {
+        let mut eased = EasedValue::new();
+        assert!(!eased.seeded());
+        assert!(!eased.advance(100.0));
+        assert!(eased.seeded());
+        assert_eq!(eased.value(), 100.0);
+        assert!(eased.behind(40.0));
+        assert!(eased.advance(40.0));
+        assert!((eased.value() - 82.0).abs() < 1e-9);
+        assert!(eased.advance(40.0));
+        assert!((eased.value() - 69.4).abs() < 1e-9);
+        let mut settled = false;
+        for _ in 0..40 {
+            if !eased.advance(40.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(eased.value(), 40.0);
+        assert!(!eased.behind(40.0));
+        assert!(!eased.advance(f64::NAN));
+    }
+
+    #[test]
+    fn element_fade_cross_fades_with_eased_progress_and_settles() {
+        let mut fade = ElementFade::new();
+        fade.set_state("a", 0.0, 180.0, FadeEasing::EaseOut);
+        assert_eq!(fade.layers(), vec![("a", 1.0)]);
+        assert!(!fade.is_animating());
+        fade.set_state("b", 1000.0, 180.0, FadeEasing::EaseOut);
+        assert!(fade.is_animating());
+        assert_eq!(fade.progress(), 0.0);
+        assert_eq!(fade.layers(), vec![("a", 1.0), ("b", 0.0)]);
+        fade.advance(1090.0);
+        let progress = fade.progress();
+        assert!((progress - 0.875).abs() < 1e-12);
+        let layers = fade.layers();
+        assert_eq!(layers[0].0, "a");
+        assert!((layers[0].1 - 0.125).abs() < 1e-12);
+        assert_eq!(layers[1].0, "b");
+        assert!((layers[1].1 - 0.875).abs() < 1e-12);
+        fade.advance(1180.0);
+        assert!(!fade.is_animating());
+        assert_eq!(fade.layers(), vec![("b", 1.0)]);
+    }
+
+    #[test]
+    fn zero_fade_duration_settles_immediately() {
+        let mut fade = ElementFade::new();
+        fade.set_state(1, 0.0, 0.0, FadeEasing::EaseOut);
+        fade.set_state(2, 10.0, 0.0, FadeEasing::EaseOut);
+        assert!(!fade.is_animating());
+        assert_eq!(fade.layers(), vec![(2, 1.0)]);
+    }
+
+    #[test]
+    fn frame_deadline_follows_framerate_and_clamps_to_end() {
+        assert_eq!(
+            frame_deadline_ms(0.0, 300.0, 0.0, 60.0),
+            Some(1000.0 / 60.0)
+        );
+        let next = frame_deadline_ms(0.0, 300.0, 20.0, 60.0).unwrap();
+        assert!((next - 2000.0 / 60.0).abs() < 1e-9);
+        assert_eq!(frame_deadline_ms(0.0, 300.0, 299.0, 60.0), Some(300.0));
+        assert_eq!(frame_deadline_ms(0.0, 300.0, 300.0, 60.0), None);
+        assert_eq!(frame_deadline_ms(0.0, 100.0, 0.0, 0.0), Some(100.0));
+    }
+
+    #[test]
+    fn panel_animation_opens_linearly_and_closes_with_cubic_ease_in() {
+        let mut panel = PanelAnimation::new("volume", PanelOrigin::Pointer, 0.0, 300.0);
+        assert_eq!(panel.growth, 0.0);
+        assert!(!panel.advance(150.0));
+        assert!((panel.growth - 0.5).abs() < 1e-12);
+        assert!(!panel.advance(300.0));
+        assert_eq!(panel.growth, 1.0);
+        assert!(!panel.is_animating());
+        panel.start_close(2000.0, 300.0);
+        assert!(panel.closing);
+        assert!(!panel.advance(2150.0));
+        assert!((panel.growth - (1.0 - 0.125)).abs() < 1e-12);
+        assert!(panel.advance(2300.0));
+        assert_eq!(panel.growth, 0.0);
+        assert!(!panel.is_animating());
+    }
+
+    #[test]
+    fn panel_reopen_reverses_from_current_growth() {
+        let mut panel = PanelAnimation::new("volume", PanelOrigin::Pointer, 0.0, 300.0);
+        panel.advance(300.0);
+        panel.start_close(1000.0, 300.0);
+        panel.advance(1150.0);
+        let mid = panel.growth;
+        assert!((mid - 0.875).abs() < 1e-12);
+        panel.reopen(1150.0, 300.0);
+        assert!(!panel.closing);
+        let dur = 300.0 * (1.0 - mid);
+        assert!(!panel.advance(1150.0 + dur / 2.0));
+        assert!((panel.growth - (mid + 0.5 * (1.0 - mid))).abs() < 1e-12);
+        panel.advance(1150.0 + dur);
+        assert_eq!(panel.growth, 1.0);
+    }
+}

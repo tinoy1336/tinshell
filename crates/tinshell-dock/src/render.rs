@@ -3,12 +3,15 @@
 use std::collections::BTreeMap;
 
 use cairo::{FillRule, ImageSurface};
+use tinshell_applets::applets::brightness::format_brightness_readout;
+use tinshell_applets::applets::volume::format_volume_readout;
 use tinshell_draw::{Canvas, CornerRadii, LineCapStyle, Paint, Rect, RingSpec, TextStyleWeight};
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::clock::{ClockState, draw_clock_applet};
 use crate::config::DockConfig;
 use crate::layout::{Axis, DockGeometry};
+use crate::live::LiveSample;
 use crate::panels::panel_pill_geometry;
 use crate::row::DockRow;
 
@@ -17,6 +20,7 @@ use crate::row::DockRow;
 pub struct AppletSample {
     pub percent: Option<f64>,
     pub label: Option<String>,
+    pub live: Option<LiveSample>,
 }
 
 impl AppletSample {
@@ -24,6 +28,7 @@ impl AppletSample {
         Self {
             percent: Some(value),
             label: None,
+            live: None,
         }
     }
 
@@ -31,6 +36,15 @@ impl AppletSample {
         Self {
             percent: None,
             label: Some(value.into()),
+            live: None,
+        }
+    }
+
+    pub fn live(sample: LiveSample) -> Self {
+        Self {
+            percent: Some(sample.value),
+            label: None,
+            live: Some(sample),
         }
     }
 }
@@ -291,12 +305,277 @@ fn icon_xy(scene: &DockScene<'_>, slot: f64) -> (f64, f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_live_glyph(
+    canvas: &Canvas,
+    config: &DockConfig,
+    cx: f64,
+    cy: f64,
+    text: &str,
+    font_size: f64,
+    colour: Paint,
+    shadow_alpha: f64,
+) {
+    let shadow = config.appearance.text_shadow;
+    let shadow_paint = (shadow_alpha > 0.001).then(|| (shadow.paint(shadow_alpha), shadow.offset));
+    let _ = canvas.draw_glyph(
+        cx,
+        cy,
+        text,
+        &config.fonts.family,
+        font_size,
+        colour,
+        TextStyleWeight::Normal,
+        shadow_paint,
+    );
+}
+
+fn paint_continuous_pill_local(canvas: &Canvas, config: &DockConfig, oh: f64, icon_centre: f64) {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let cr = canvas.context();
+    let cx = icon_size / 2.0;
+    let semi = icon_size / 2.0;
+    let cap_bottom = oh - semi;
+    let disc_top = icon_centre - semi;
+    let _ = cr.save();
+    if oh < pill_height {
+        cr.rectangle(0.0, 0.0, icon_size, oh);
+        cr.clip();
+    }
+    if disc_top > 0.5 {
+        cr.new_path();
+        cr.move_to(cx - semi, semi);
+        cr.arc(
+            cx,
+            semi,
+            semi,
+            std::f64::consts::PI,
+            2.0 * std::f64::consts::PI,
+        );
+        cr.line_to(cx + semi, icon_centre);
+        cr.arc_negative(cx, icon_centre, semi, 0.0, std::f64::consts::PI);
+        cr.close_path();
+        let track = config.backdrop_lift();
+        cr.set_source_rgba(track.r, track.g, track.b, track.a);
+        let _ = cr.fill();
+    }
+    cr.new_path();
+    cr.move_to(cx - semi, icon_centre);
+    cr.arc(
+        cx,
+        icon_centre,
+        semi,
+        std::f64::consts::PI,
+        2.0 * std::f64::consts::PI,
+    );
+    cr.line_to(cx + semi, cap_bottom);
+    cr.arc(cx, cap_bottom, semi, 0.0, std::f64::consts::PI);
+    cr.close_path();
+    let disc = config.disc_paint();
+    cr.set_source_rgba(disc.r, disc.g, disc.b, disc.a);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+fn draw_continuous_pill(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    live: &LiveSample,
+) {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let growth = live.growth.clamp(0.0, 1.0);
+    let oh = (icon_size + growth * (pill_height - icon_size)).round();
+    if oh <= 0.0 {
+        return;
+    }
+    let top = if geometry.grow_dir < 0 {
+        pill_height - oh
+    } else {
+        0.0
+    };
+    let pill = panel_pill_geometry(config, geometry, growth, live.value, 0.0, 100.0);
+    let icon_centre_global = pill.icon_centre_y;
+    let icon_in_pill = icon_centre_global - top;
+    let centre_local = if geometry.grow_dir < 0 {
+        icon_in_pill
+    } else {
+        oh - icon_in_pill
+    };
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&recording).unwrap();
+        let local = Canvas::new(&cr);
+        paint_continuous_pill_local(&local, config, oh, centre_local);
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    match geometry.grow_axis {
+        Axis::Y => {
+            cr.translate(slot, top);
+            if geometry.grow_dir > 0 {
+                cr.translate(0.0, oh);
+                cr.scale(1.0, -1.0);
+            }
+        }
+        Axis::X => {
+            if geometry.grow_dir < 0 {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
+            } else {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
+            }
+        }
+    }
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
+fn draw_live_entry(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    live: &LiveSample,
+    skip_disc: bool,
+) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    let radius = size / 2.0;
+    let (x, y) = icon_xy_for(scene, entry);
+    let (cx, cy) = (x + radius, y + radius);
+    if entry.name == "volume" && !live.available {
+        let dd = config.appearance.disabled_disc;
+        let alpha = (dd.alpha - config.appearance.backdrop.alpha).clamp(0.0, 1.0);
+        canvas.fill_circle(
+            cx,
+            cy,
+            radius,
+            Paint::new(dd.rgb[0], dd.rgb[1], dd.rgb[2], alpha),
+        );
+        let dg = config.appearance.disabled_glyph;
+        let shadow_alpha = 0.31;
+        let shadow = config.appearance.text_shadow;
+        let _ = canvas.draw_glyph(
+            cx,
+            cy,
+            &config.appearance.icons.volume_silent,
+            &config.fonts.family,
+            config.fonts.icon_size,
+            Paint::new(dg.rgb[0], dg.rgb[1], dg.rgb[2], dg.alpha),
+            TextStyleWeight::Normal,
+            Some((shadow.paint(shadow_alpha), shadow.offset)),
+        );
+        return;
+    }
+    if !skip_disc {
+        canvas.fill_circle(cx, cy, radius, config.disc_paint());
+    }
+    let thickness = config.appearance.ring_thickness;
+    let ring_radius = (size - thickness) / 2.0;
+    if live.value > 0.0 && !live.muted {
+        for (paint, alpha) in &live.ring_layers {
+            if *alpha <= 0.001 {
+                continue;
+            }
+            let ring = RingSpec {
+                start: 0.0,
+                end: live.value.clamp(0.0, 100.0),
+                colour: Paint::new(paint.r, paint.g, paint.b, paint.a * alpha),
+            };
+            canvas.draw_rings(
+                cx,
+                cy,
+                ring_radius,
+                thickness,
+                &[ring],
+                live.ring_fill,
+                LineCapStyle::Round,
+            );
+        }
+    }
+    let rf = live.ring_fill.clamp(0.0, 1.0);
+    if rf > 0.001 {
+        for (glyph, alpha) in &live.glyph_layers {
+            let weight = rf * alpha;
+            if weight <= 0.001 {
+                continue;
+            }
+            draw_live_glyph(
+                canvas,
+                config,
+                cx,
+                cy,
+                glyph,
+                config.fonts.icon_size,
+                Paint::new(0.9, 0.9, 0.9, weight),
+                config.appearance.text_shadow.alpha * weight,
+            );
+        }
+    }
+    if 1.0 - rf > 0.001 {
+        let text = if entry.name == "volume" {
+            format_volume_readout(live.value)
+        } else {
+            format_brightness_readout(live.value)
+        };
+        let pt = config.appearance.pct_text_colour;
+        draw_live_glyph(
+            canvas,
+            config,
+            cx,
+            cy,
+            &text,
+            config.fonts.label_size,
+            Paint::new(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * (1.0 - rf)),
+            0.0,
+        );
+    }
+}
+
+fn icon_xy_for(scene: &DockScene<'_>, entry: &SceneEntry) -> (f64, f64) {
+    if !entry.panel_open {
+        return icon_xy(scene, entry.slot);
+    }
+    let sample = scene.samples.get(&entry.name);
+    let Some(live) = sample.and_then(|sample| sample.live.as_ref()) else {
+        return icon_xy(scene, entry.slot);
+    };
+    let size = scene.config.layout.icon_size;
+    let radius = size / 2.0;
+    let pill = panel_pill_geometry(
+        scene.config,
+        scene.geometry,
+        live.growth,
+        live.value,
+        0.0,
+        100.0,
+    );
+    match scene.geometry.grow_axis {
+        Axis::Y => (entry.slot.round(), pill.icon_centre_y - radius),
+        Axis::X => (pill.icon_centre_y - radius, entry.slot.round()),
+    }
+}
+
 fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
     let config = scene.config;
     let size = config.layout.icon_size;
     let radius = size / 2.0;
     let sample = scene.samples.get(&entry.name);
     let panel_open = entry.panel_open;
+    if let Some(live) = sample.and_then(|sample| sample.live.as_ref()) {
+        if panel_open {
+            draw_continuous_pill(canvas, config, scene.geometry, entry.slot, live);
+        }
+        draw_live_entry(canvas, scene, entry, live, panel_open);
+        return;
+    }
     let (cx, cy) = if panel_open {
         let value = sample.and_then(|sample| sample.percent);
         match (scene.geometry.grow_axis, value) {
@@ -703,6 +982,49 @@ mod tests {
         assert_ne!(default_png, move_png);
         let (move_width, move_height, _) = decode(&move_png);
         assert_eq!((move_width, move_height), (68, 280));
+    }
+
+    #[test]
+    fn live_volume_frames_render_growth_and_ring_crossfade() {
+        use tinshell_applets::domains::volume::{SpeakerKind, VolumeState};
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let state = VolumeState {
+            available: true,
+            volume: 72.0,
+            muted: false,
+            kind: SpeakerKind::Speaker,
+        };
+        let applet = crate::live::LiveApplet::from_volume(&state, 0.0, &config);
+        let render = |panel_open: bool, growth: f64, oh: f64| {
+            let sample = applet.sample(panel_open, growth, oh, &config, &geometry);
+            let mut samples = BTreeMap::new();
+            samples.insert("volume".into(), AppletSample::live(sample));
+            let scene = DockScene::manual(
+                &config,
+                &geometry,
+                vec![SceneEntry {
+                    name: "volume".into(),
+                    slot: 0.0,
+                    hidden: false,
+                    suppressed: false,
+                    appear: 1.0,
+                    panel_open,
+                    panel_oh: oh,
+                }],
+                &clock,
+                &samples,
+            );
+            render_scene_png(&scene, 2.0).unwrap()
+        };
+        let resting = render(false, 0.0, 34.0);
+        assert_eq!(resting, render(false, 0.0, 34.0));
+        let opening = render(true, 0.5, 87.0);
+        let settled = render(true, 1.0, 140.0);
+        assert_ne!(resting, opening);
+        assert_ne!(opening, settled);
+        assert_eq!(settled, render(true, 1.0, 140.0));
     }
 
     #[test]

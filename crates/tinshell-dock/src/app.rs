@@ -10,7 +10,10 @@ use tinshell_config::ConfigStore;
 use tinshell_draw::Rect;
 use tinshell_window::LayerSurfaceSpec;
 
-use tinshell_applets::{Applet, Backend};
+use tinshell_applets::domains::brightness::brightness_screen_from_json;
+use tinshell_applets::domains::volume::{VolumeState, no_sink_state};
+use tinshell_applets::{Applet, Backend, BackendUpdate};
+use tinshell_ipc::applets::AppletEnvelope;
 
 use crate::clock::{ClockState, ClockTimeline, DialTime};
 use crate::commands;
@@ -19,6 +22,7 @@ use crate::fade::{FADE_MS, Fade};
 use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
+use crate::live::{LiveApplet, LiveState, growth_oh};
 use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
@@ -108,6 +112,8 @@ pub struct DockApp {
     pub menus: MenuState,
     pub clock: ClockState,
     pub samples: BTreeMap<String, AppletSample>,
+    pub live: LiveState,
+    pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
     pub fade: Fade,
@@ -115,6 +121,8 @@ pub struct DockApp {
     pub clock_timeline: ClockTimeline,
     pub clock_deadline_ms: Option<u64>,
     pub host_now_ms: u64,
+    pub(crate) host_anchor: std::time::Instant,
+    pub(crate) host_anchor_ms: u64,
     pub windows: BTreeMap<WindowId, DockWindowRole>,
     pub configured_windows: BTreeSet<WindowId>,
     pub focused_window: Option<WindowId>,
@@ -157,11 +165,7 @@ impl DockApp {
             .iter()
             .filter_map(|key| tinshell_applets::from_key(key))
             .collect();
-        let mut samples = BTreeMap::new();
-        for key in ["volume", "brightness"] {
-            samples.insert(key.to_string(), AppletSample::percent(100.0));
-        }
-        Ok(Self {
+        let mut app = Self {
             env,
             config,
             state,
@@ -173,7 +177,9 @@ impl DockApp {
             panel_auto_close,
             menus: MenuState::default(),
             clock: ClockState::resting(DialTime::fixed(0, 0, 0)),
-            samples,
+            samples: BTreeMap::new(),
+            live: LiveState::new(),
+            backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
             fade: Fade::fade_in(0.0, 0.0, FADE_MS),
@@ -181,13 +187,22 @@ impl DockApp {
             clock_timeline: ClockTimeline::new(DialTime::fixed(0, 0, 0)),
             clock_deadline_ms: Some(0),
             host_now_ms: 0,
+            host_anchor: std::time::Instant::now(),
+            host_anchor_ms: 0,
             windows: BTreeMap::new(),
             configured_windows: BTreeSet::new(),
             focused_window: None,
             outputs: BTreeMap::new(),
             selected_output: None,
             output_origin: (0, 0),
-        })
+        };
+        for key in ["volume", "brightness"] {
+            app.refresh_applet_backend(key, 0);
+            let interval = poll_interval_ms(&app.typed_config, key).ceil().max(1.0) as u64;
+            app.backend_poll_deadlines.insert(key.to_string(), interval);
+        }
+        app.refresh_live_samples();
+        Ok(app)
     }
 
     /// Wrap the dock state in the shared app service loop with its host hooks.
@@ -258,6 +273,205 @@ impl DockApp {
             .iter()
             .filter_map(|key| tinshell_applets::from_key(key))
             .collect();
+        self.refresh_live_samples();
+    }
+
+    /// Poll domain events and sample volume/brightness on their timers.
+    pub fn poll_backend(&mut self, now_ms: u64) {
+        let updates = self.backend.poll_updates();
+        for update in updates {
+            self.apply_backend_update(&update, now_ms);
+        }
+        for key in ["volume", "brightness"] {
+            if self
+                .backend_poll_deadlines
+                .get(key)
+                .is_some_and(|deadline| now_ms >= *deadline)
+            {
+                self.refresh_applet_backend(key, now_ms);
+                let interval = poll_interval_ms(&self.typed_config, key).ceil().max(1.0) as u64;
+                self.backend_poll_deadlines
+                    .insert(key.to_string(), now_ms.saturating_add(interval));
+            }
+        }
+    }
+
+    /// Read one applet's live reading through the backend domain.
+    pub fn refresh_applet_backend(&mut self, key: &str, now_ms: u64) {
+        let now = now_ms as f64;
+        match key {
+            "volume" => {
+                let state = match self.backend.call("volume", "volumeState", &[]) {
+                    AppletEnvelope::Ok(value) => {
+                        VolumeState::from_json(&value).unwrap_or_else(no_sink_state)
+                    }
+                    AppletEnvelope::Error(_) => no_sink_state(),
+                };
+                self.apply_volume_state(&state, now);
+            }
+            "brightness" => {
+                let screen = match self.backend.call("brightness", "brightnessState", &[]) {
+                    AppletEnvelope::Ok(value) => brightness_screen_from_json(&value),
+                    AppletEnvelope::Error(_) => None,
+                };
+                if let Some(screen) = screen {
+                    self.apply_brightness_screen(screen, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_backend_update(&mut self, update: &BackendUpdate, now_ms: u64) {
+        let now = now_ms as f64;
+        if update.domain == "volume"
+            && update.member == "volumeState"
+            && let Some(state) = VolumeState::from_json(&update.value)
+        {
+            self.apply_volume_state(&state, now);
+            return;
+        }
+        if update.domain == "brightness"
+            && update.member == "brightnessState"
+            && let Some(screen) = brightness_screen_from_json(&update.value)
+        {
+            self.apply_brightness_screen(screen, now);
+            return;
+        }
+        for applet in &mut self.mounted_applets {
+            applet.on_backend_update(update);
+        }
+    }
+
+    /// Apply a volume reading to the live volume applet state.
+    pub fn apply_volume_state(&mut self, state: &VolumeState, now_ms: f64) {
+        let config = self.typed_config.clone();
+        let panel_open = self.live.panel_open("volume");
+        let panel_closing = self.live.is_closing("volume");
+        match self.live.applet_mut("volume") {
+            Some(applet) => applet.apply_reading(
+                state.volume,
+                state.muted,
+                state.available,
+                state.kind.as_str(),
+                now_ms,
+                &config,
+                panel_open,
+                panel_closing,
+            ),
+            None => {
+                let mut applet = LiveApplet::from_volume(state, now_ms, &config);
+                if panel_open {
+                    applet.apply_reading(
+                        state.volume,
+                        state.muted,
+                        state.available,
+                        state.kind.as_str(),
+                        now_ms,
+                        &config,
+                        panel_open,
+                        panel_closing,
+                    );
+                }
+                self.live.applets.insert("volume".to_string(), applet);
+            }
+        }
+        self.refresh_live_samples();
+    }
+
+    /// Apply a brightness reading to the live brightness applet state.
+    pub fn apply_brightness_screen(&mut self, screen: f64, now_ms: f64) {
+        let config = self.typed_config.clone();
+        let panel_open = self.live.panel_open("brightness");
+        let panel_closing = self.live.is_closing("brightness");
+        match self.live.applet_mut("brightness") {
+            Some(applet) => applet.apply_reading(
+                screen,
+                false,
+                true,
+                "",
+                now_ms,
+                &config,
+                panel_open,
+                panel_closing,
+            ),
+            None => {
+                let applet = LiveApplet::from_brightness(screen, now_ms, &config);
+                self.live.applets.insert("brightness".to_string(), applet);
+            }
+        }
+        self.refresh_live_samples();
+    }
+
+    /// Rebuild render samples for the live applets from their current frame.
+    pub fn refresh_live_samples(&mut self) {
+        let config = self.typed_config.clone();
+        let geometry = self.row.geometry().clone();
+        let panel_name = self.live.panel.name.clone();
+        let growth = self.live.panel.growth;
+        let oh = growth_oh(&config, growth);
+        let mut fresh = Vec::new();
+        for (key, applet) in &self.live.applets {
+            let panel_open = panel_name.as_deref() == Some(key.as_str())
+                && self.row.entry(key).is_some_and(|entry| entry.panel_open);
+            let sample = applet.sample(panel_open, growth, oh, &config, &geometry);
+            fresh.push((key.clone(), AppletSample::live(sample)));
+        }
+        for (key, sample) in fresh {
+            self.samples.insert(key, sample);
+        }
+    }
+
+    /// Estimate the host clock between ticks so pointer events carry current time.
+    pub fn current_host_now_ms(&self) -> u64 {
+        self.host_anchor_ms
+            .saturating_add(self.host_anchor.elapsed().as_millis() as u64)
+    }
+
+    pub fn live_snapshot(&self, name: &str) -> String {
+        match self.live.applet(name) {
+            Some(applet) => crate::live::live_debug_line(
+                name,
+                applet,
+                &self.live.panel,
+                &self.typed_config,
+                self.row.geometry(),
+            ),
+            None => format!("{name} live=false"),
+        }
+    }
+
+    pub fn live_snapshot_all(&self) -> String {
+        let mut lines: Vec<String> = self
+            .live
+            .applets
+            .keys()
+            .map(|key| self.live_snapshot(key))
+            .collect();
+        if let Some(name) = &self.live.panel.name {
+            let growth = self.live.panel.growth;
+            let oh = growth_oh(&self.typed_config, growth);
+            lines.push(format!(
+                "panel name={name} growth={growth:.3} oh={oh:.0} closing={} origin={:?} leaveDeadline={}",
+                self.live.panel.closing,
+                self.live.panel.origin,
+                self.live
+                    .panel
+                    .leave_deadline_ms
+                    .map(|deadline| format!("{deadline:.0}"))
+                    .unwrap_or_else(|| "none".to_string())
+            ));
+        } else {
+            lines.push("panel none".to_string());
+        }
+        lines.join("\n")
+    }
+
+    pub fn apply_panel_growth(&mut self, name: &str) {
+        if self.live.panel.name.as_deref() == Some(name) {
+            let oh = growth_oh(&self.typed_config, self.live.panel.growth);
+            self.row.set_panel_oh(name, oh);
+        }
     }
 
     /// Rebuild the row model at the persisted placement and overflow mode.
@@ -325,6 +539,16 @@ impl DockApp {
             self.rebuild_row();
         }
     }
+}
+
+fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {
+    config
+        .timing
+        .poll
+        .get(key)
+        .copied()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(30_000.0)
 }
 
 impl ConfigApp for DockApp {
