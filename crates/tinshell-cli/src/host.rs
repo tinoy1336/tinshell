@@ -1124,6 +1124,20 @@ impl HostState {
             .any(|service| service.has_route(namespace, path))
     }
 
+    /// Service that serves `namespace`. A namespace may differ from the app
+    /// key, as `applets` is served by the dock service.
+    fn service_for_namespace(&mut self, namespace: &str) -> Option<&mut Box<dyn HostService>> {
+        if self.services.contains_key(namespace) {
+            return self.services.get_mut(namespace);
+        }
+        let key = self
+            .services
+            .iter()
+            .find(|(_, service)| service.namespaces().iter().any(|name| name == namespace))
+            .map(|(key, _)| key.clone())?;
+        self.services.get_mut(&key)
+    }
+
     fn shutdown_all(&mut self, lazy: &mut LazyHost<HostState>) {
         lazy.unload_all(self);
         for service in self.services.values_mut() {
@@ -1662,7 +1676,7 @@ fn handle_invoke(
             let _ = lazy.cancel_unload(namespace);
         }
     }
-    if let Some(service) = state.services.get_mut(namespace) {
+    if let Some(service) = state.service_for_namespace(namespace) {
         service.serve(request, responder);
         return;
     }

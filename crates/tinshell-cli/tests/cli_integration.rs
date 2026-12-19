@@ -806,3 +806,55 @@ fn boot_unhealthy_shell_engages_fleet_and_exits_zero() {
     assert!(stdout.contains("fallback fleet"));
     assert!(stdout.contains("boot exit 0"));
 }
+
+#[test]
+fn applets_namespace_invokes_through_the_dock_service_over_ipc() {
+    let scratch = Scratch::new("applets-route");
+    let mut command = scratch.command(HOST);
+    command
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .args(["internal-serve", "--set", "dock", "--name", "dock"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = command.spawn().unwrap();
+    let socket = scratch.socket("dock");
+    wait_live(&socket);
+    let mut host = HostGuard { child, socket };
+
+    let namespaces = namespace_list(&host.socket);
+    assert!(namespaces.contains(&"applets".to_string()), "{namespaces:?}");
+
+    let direct = invoke(&host.socket, &["applets", "volume", "volumeState"]);
+    match direct {
+        Reply::Json { value } => assert_eq!(value["ok"], true, "{value}"),
+        other => panic!("expected applets envelope, got {other:?}"),
+    }
+
+    let map = scratch.path("map.conf");
+    fs::write(&map, "dock=shell,dock\n").unwrap();
+    let map_arg = map.to_string_lossy().into_owned();
+    let routed = scratch.run(
+        ROUTE,
+        &[
+            "--map",
+            &map_arg,
+            "--no-start",
+            "applets",
+            "volume",
+            "volumeState",
+        ],
+    );
+    assert_eq!(
+        routed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&routed.stdout),
+        String::from_utf8_lossy(&routed.stderr)
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&routed.stdout).expect("routed reply is a json envelope");
+    assert_eq!(body["ok"], true, "{body}");
+    host.stop();
+}
