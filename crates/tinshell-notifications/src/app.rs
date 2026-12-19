@@ -686,6 +686,16 @@ impl WindowApplication for NotificationsApp {
             bindings.push(WindowBinding::new("centre", spec));
         }
         if self.popups.visible {
+            let style = self.style();
+            let entries: Vec<NotificationEntry> =
+                self.store.popup_entries().into_iter().cloned().collect();
+            let now = now_ms().max(0) as u64;
+            let frame = self
+                .popups
+                .frame(&entries, &style, now, self.popup_surface_width);
+            let height =
+                self.popups
+                    .layer_surface_height(&entries, &style, now, self.popup_surface_width);
             let spec = WindowSpec::layer(
                 LayerSurfaceSpec::new(
                     self.env
@@ -696,16 +706,7 @@ impl WindowApplication for NotificationsApp {
                 .anchors(Anchors::TOP.union(Anchors::LEFT).union(Anchors::RIGHT))
                 .keyboard(KeyboardInteractivity::None)
                 .exclusive_zone(-1)
-                .size(SurfaceDimension::Auto, SurfaceDimension::Auto),
-            );
-            let style = self.style();
-            let entries: Vec<NotificationEntry> =
-                self.store.popup_entries().into_iter().cloned().collect();
-            let frame = self.popups.frame(
-                &entries,
-                &style,
-                now_ms().max(0) as u64,
-                self.popup_surface_width,
+                .size(SurfaceDimension::Auto, SurfaceDimension::Px(height)),
             );
             let binding = WindowBinding::new("popups", spec);
             if let Some(rect) = frame.input_region {
@@ -1582,6 +1583,53 @@ mod tests {
             },
         );
         assert!(app.centre.selected_id.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn popup_layer_uses_top_strip_anchors_with_positive_content_height() {
+        let (env, dir) = test_env("popup-layer");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        app.accept_notification(NotificationInput::new("chat", "one", "body"), 1_000);
+        let bindings = app.window_bindings();
+        let popup = bindings.iter().find(|b| b.key == "popups").unwrap();
+        let tinshell_window::WindowKind::Layer(layer) = &popup.spec.kind else {
+            panic!("expected layer window");
+        };
+        assert_eq!(layer.layer, Layer::Overlay);
+        assert_eq!(
+            layer.anchors,
+            Anchors::TOP.union(Anchors::LEFT).union(Anchors::RIGHT)
+        );
+        assert!(!layer.anchors.contains(Anchors::BOTTOM));
+        assert_eq!(layer.keyboard, KeyboardInteractivity::None);
+        assert_eq!(layer.exclusive_zone, -1);
+        assert_eq!(layer.width, SurfaceDimension::Auto);
+        let SurfaceDimension::Px(height) = layer.height else {
+            panic!("popup layer height must be explicit");
+        };
+        let style = app.style();
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let now = now_ms().max(0) as u64;
+        let frame = app
+            .popups
+            .frame(&entries, &style, now, app.popup_surface_width);
+        let expected =
+            app.popups
+                .layer_surface_height(&entries, &style, now, app.popup_surface_width);
+        assert_eq!(height, expected);
+        assert!(
+            f64::from(height)
+                >= crate::popups::POPUP_MARGIN_TOP + frame.cards[0].layout.card.height
+        );
+        let region = popup.input_region.as_ref().unwrap();
+        let rect = region.rects()[0];
+        assert_eq!(f64::from(rect.width), style.popup_width);
+        assert!(rect.y >= 0);
+        assert!(rect.y + rect.height <= height as i32);
         let _ = std::fs::remove_dir_all(dir);
     }
 

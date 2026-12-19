@@ -406,6 +406,26 @@ impl PopupSurfaceState {
         frame
     }
 
+    /// Stable layer-shell height for the popup stack: top margin, active cards
+    /// and full collapsing slots until they are dropped.
+    pub fn layer_surface_height(
+        &self,
+        entries: &[NotificationEntry],
+        style: &NotificationStyle,
+        now_ms: u64,
+        surface_width: f64,
+    ) -> u32 {
+        let frame = self.frame(entries, style, now_ms, surface_width);
+        let mut height = POPUP_MARGIN_TOP;
+        for card in &frame.cards {
+            height += card.layout.card.height + style.popup_spacing;
+        }
+        for card in &self.exiting {
+            height += card.slot_height;
+        }
+        height.ceil().max(1.0) as u32
+    }
+
     /// Map one pointer position to a popup target.
     pub fn hit_test(
         &self,
