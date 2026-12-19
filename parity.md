@@ -53,19 +53,19 @@ Per-family evidence:
 
 | Family | Captured rows | Total rows | Pixel path and production proof | Programmatic feature coverage | Pixel result |
 | --- | --- | --- | --- | --- | --- |
-| dock, applets, menus and clocks | 232 production + 7 slice clocks | 304 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; `fixture::tests::production_dock_fixtures_match_v1_pixels` compares all 232. `tinshell-slice render` owns the 7 `slice-clock-*` previews. | Dock live models, panels, menus, overflow, pointer, touch, move, clock easing, applet domains and socket tests; isolated real Hyprland dev instance samples, hover, touch, overflow and menu debug checks. | 232/232 zero diff production path; 7/7 zero diff slice preview. |
+| dock, applets, menus and clocks | 232 production + 7 slice clocks | 304 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; `fixture::tests::production_dock_fixtures_match_v1_pixels` compares all 232. `tinshell-slice render` owns the 7 `slice-clock-*` previews. | Dock live models, panels, menus, overflow, pointer, touch, move, clock easing, applet domains and socket tests; live Hyprland dev host verified band geometry, explicit input regions, focus debug and 2x output buffers; isolated samples, hover, touch, overflow and menu debug checks. | 232/232 zero diff production path; 7/7 zero diff slice preview. |
 | launcher | 13 | 30 | `launcher-render` renders through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; `v1_render::tests::production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. | Query sources and bangs, copy and insertion fallback, selection viewport, row debounce, emoji recency, launcher app and host tests. | 13/13 zero diff production test and oracle. |
-| notifications and centre | 26 | 37 | `notifications-render` renders through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; `v1_render::tests::production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. | Popup pointer, touch, swipe, thumbnail, daemon signal, persistence GVariant and real `gsettings` keyfile tests; centre hit regions, touch and debug geometry; isolated host centre check. | 26/26 zero diff production test and oracle. |
+| notifications and centre | 26 | 37 | `notifications-render` renders through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; `v1_render::tests::production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. | Popup pointer, touch, swipe, thumbnail, daemon signal, persistence GVariant and real `gsettings` keyfile tests; partial D-Bus read and private-bus `gdbus` tests; centre hit regions, touch and debug geometry; live dev host answered D-Bus calls and mapped the popup layer at 1440x86. | 26/26 zero diff production test and oracle. |
 | portal | 11 | 12 | `portal-render` enters through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers and renders through `render_chooser_surface`. | Portal D-Bus reply, option unwrap, collision, pointer, touch, filter popup and preview open tests; `captured_portal_scenarios_match_committed_references`. | 11/11 zero diff production path. |
-| annotate | 11 | 14 | `annotate-render` calls production `EditorWindow::render_png` with fixture editor state. | Stroke, tool, pointer, save, copy, dialogs, save-as and colour history tests; `captured_annotate_scenarios_match_v1_reference_pixels`. | 11/11 zero diff production draw. |
-| clipboard | 9 | 17 | `clipboard-render` calls production `render_picker_surface` with fixture history. | Capture, duplicate promotion, echo filter, history and reveal contract, GIF timing and selection tests; `captured_clipboard` coverage through the render binary. | 9/9 zero diff production draw. |
+| annotate | 11 | 14 | `annotate-render` calls production `EditorWindow::render_png` with fixture editor state. | Stroke, tool, pointer, save, copy, save-as and custom colour dialog navigation, validation and cancel tests; colour history tests; `captured_annotate_scenarios_match_v1_reference_pixels`. | 11/11 zero diff production draw. |
+| clipboard | 9 | 17 | `clipboard-render` calls production `render_picker_surface` with fixture history. | Capture, duplicate promotion, echo filter, history and reveal contract, GIF timing and selection tests; development capture and write isolation verified live and by fake-tool tests; nested compositor passed `wl-copy`/`wl-paste` round trips. | 9/9 zero diff production draw. |
 | files | 10 + `files-card-default` slice | 12 | `files-render` calls production `render_browser_png` for 10 ids. `files-card-default` is rendered by `tinshell-slice` and has no production files comparison. | Listing, sort, hidden filter, navigation, pointer, queued prompt task, fingerprint and deadline tests; `captured_files_window_scenarios_match_v1_reference_pixels`. | 10/10 zero diff production draw; `files-card-default` zero diff slice-only. |
-| greeter | 6 | 14 | `greeter-render` calls production `render_screen_png`; `production_screen_scene_matches_captured_greeter_references` compares all six through the live app path. Fixture-backed `production_preview_and_strip_fixtures_match_expected_images` covers preview and strip. | Login, lock, preview, strip domains, PAM wording, per-output lock cards, minimal fallback, greetd Unix-socket flow and deploy tests. | 6/6 zero diff production test and oracle; preview and strip fixtures zero diff. |
+| greeter | 6 | 14 | `greeter-render` calls production `render_screen_png`; `production_screen_scene_matches_captured_greeter_references` compares all six through the live app path. Fixture-backed `production_preview_and_strip_fixtures_match_expected_images` covers preview and strip. | Login, lock, preview, strip domains, PAM wording, per-output lock cards, minimal fallback, greetd Unix-socket flow and deploy tests; nested `ext-session-lock-v1` runs mapped one and two output cards without null commits and added a card on hotplug; preview mapped live. | 6/6 zero diff production test and oracle; preview and strip fixtures zero diff. |
 | keyboard | 7 | 24 | `keyboard-render` calls production `render_png`; `captured_keyboard_scenarios_match_v1_reference_pixels_through_the_live_app` builds and renders through `KeyboardApp`. | Layout, config migration, startup gate, key repeat, injection argv, tablet helper cleanup, pointer and window tests; isolated host keyboard command checks. | 7/7 zero diff production test and oracle. |
 | media | 4 | 11 | `media-render` calls production `render_media_png` with fixture window state. | Mode and predicate, transport, animated frames, zoom, pointer, filename, preload, touch and portal picker tests; `captured_media_scenarios_match_v1_reference_pixels`. | 4/4 zero diff production draw. |
-| notes | 5 | 9 | `notes-render` calls production `render_note_png`; `captured_notes_scenarios_match_v1_reference_pixels_through_live_editors` builds state through live `NoteEditor`. | Save, debounce, save-as off loop, history, restore, pointer selection and scroll tests. | 5/5 zero diff production test. |
-| promptd | 24 | 36 | `promptd-render` calls production `render_dialog_png`. | Dialog kinds, async validation and cache probes, password file mode, error and cancel rules; `captured_promptd_and_polkit_scenarios_match_v1_reference_pixels`. | 24/24 zero diff production draw. |
-| polkit | 3 | 5 | `promptd-render` and `reference_tests::polkit_production_payloads_match_v1_reference_pixels` build state from the production polkit payload, decode it and render through production promptd. | Subject resolution, held `BeginAuthentication` reply, private-bus helper conversation, stale timeout and instance fallback tests. | 3/3 zero diff production payload draw. |
+| notes | 5 | 9 | `notes-render` calls production `render_note_png`; `captured_notes_scenarios_match_v1_reference_pixels_through_live_editors` builds state through live `NoteEditor`. | Save, debounce, save-as off loop, history, restore, pointer drag selection, focus-loss flush and scroll tests; route fixture off event loop and stale-response token tests. | 5/5 zero diff production test. |
+| promptd | 24 | 36 | `promptd-render` calls production `render_dialog_png`. | Dialog kinds, async validation and cache probes off the service loop, late-result discard, password file mode, error and cancel rules; `captured_promptd_and_polkit_scenarios_match_v1_reference_pixels`. | 24/24 zero diff production draw. |
+| polkit | 3 | 5 | `promptd-render` and `reference_tests::polkit_production_payloads_match_v1_reference_pixels` build state from the production polkit payload, decode it and render through production promptd. | Subject resolution, held `BeginAuthentication` reply, private-bus helper conversation, stale timeout, promptd-less instance fallback and no password logging tests; live system-bus authentication not exercised. | 3/3 zero diff production payload draw. |
 
 Every captured scenario passes the committed oracle. Production-path renderers
 and tests cover 361 captured scenarios; the 8 slice-crate previews are 7 slice
@@ -79,20 +79,20 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1558 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1603 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
   family captures zero-diff, mutated-image exit 1 and dimension-mismatch exit 2
   checks passed, oracle passed, `SMOKE PASS`.
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
-- `bash scripts/tests/run.sh`: exit 0, all shell checks and 17 Python tests
+- `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 628 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 639 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`dcb6010e4a863b30ff47ba23458a32d83b012d9fed717174f9e070e11cbc0136`, 443
+  (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`, 454
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -100,6 +100,8 @@ Verification run results:
   2575377.
 - `bash scripts/check-emoji.sh`: exit 2 without `--source`; the Unicode
   emoji-test and CLDR inputs are external and absent on this host.
+- `bash scripts/check-emoji.sh`: exit 2 because the external Unicode emoji
+  source inputs are absent on this host.
 - `bash scripts/check-boot-splash.sh`: exit 1 because
   `/efi/grub/bgrt-splash.bmp` is missing on this host; a prepared
   `TINSHELL_SYSROOT` staging root passes the script checks. The host has
@@ -115,19 +117,76 @@ Live validation and rehearsal evidence:
   pill, menu and corner layers mapped; real volume and brightness state, applet
   backend samples, workspace events, hover and leave grace, touch origin,
   overflow reveal and collapse, clock easing, menu open and close, move drag
-  and commit debug paths answered; idle CPU measured about 1.25 to 1.6 percent
-  of one core.
+  and commit debug paths answered.
 - An isolated fake Wayland compositor and private `dbus-daemon` test mapped
   dock, notifications, promptd and portal windows, delivered fake key and
   pointer events, and answered notification, promptd input and portal OpenFile
   flows. That test also fixed a blocking zero read timeout on the session bus.
 - Isolated staging rehearsal passed `install-user.sh --skip-xdg`,
-  `install-root.sh --no-boot`, `switchover.sh apply --user-only` and
-  `switchover.sh rollback` with scratch HOME, sysroot and fake tool wrappers.
-  No host unit, package, compositor, audio, input or installed config path was
-  modified.
+  `install-root.sh --no-boot`, `install-greeter.sh`, `install-boot-splash.sh`,
+  `setup.sh --dry-run`, `switchover.sh apply` and `switchover.sh rollback` with
+  scratch HOME, sysroot and fake tool wrappers. No host unit, package,
+  compositor, audio, input or installed config path was modified.
 
-Intentional divergences verified from reports and tests:
+Final live verification fixes and evidence:
+
+Defects D1-D6 and R1-R2 are fixed and covered: D1 session-lock null-buffer
+commit, D2 notification D-Bus hang,
+D3 dock pill layer geometry, D4 dock closed-layer input regions, D5 clipboard
+logical selection in development, D6 dock debug focus state, R1 output hotplug
+and session-lock cards, and R2 notification popup layer height.
+
+- Output scale: host windows derive buffer scale from the Wayland outputs after
+  an initial queue roundtrip. On a real 2x output the dev host sent
+  `wl_surface.set_buffer_scale(2)` for dock corner, menu and pill surfaces and
+  committed pixel-doubled buffers (corner 320x320, menu 1120x592, pill
+  228x280) with no scale-1 request. Bridge tests cover pre-presentation scale
+  selection, live scale changes updating existing windows and per-window lock
+  scale.
+- Dock geometry, input regions and focus: live dev hosts matched layer geometry
+  to `dock debug region` in auto and overflow-show modes with the right edge at
+  monitor margin minus 8 (1432 on a 1440-wide output and 696 on a nested
+  704-wide output). Closed menu and corner layers sent explicit empty input
+  regions over the wire; the pill sent its rounded hit region. `dock debug
+  focus` reported live mapped state and menu keymode `ON_DEMAND` while open and
+  `NONE` closed.
+- Notifications D-Bus and popup mapping: live dev hosts answered
+  `GetCapabilities`, `Notify` and `CloseNotification` promptly over the session
+  bus, recorded history and popped the popup layer at 1440x86 on real Hyprland
+  with zero protocol errors. The popup layer uses `Overlay` with
+  `TOP|LEFT|RIGHT` anchors and explicit content height. Private-bus tests cover
+  `gdbus` calls, unknown-method errors and `NotificationClosed` signals.
+- Session lock and output hotplug: nested Hyprland runs mapped
+  `ext-session-lock-v1` surfaces without null-buffer commits for one output and
+  for two outputs at startup, with distinct output binds and one card per
+  output. A headless output created after lock start produced a second lock
+  surface and card. Output removal and scale changes after removal are covered
+  by the private fake-Wayland tests. The nested compositor reported both
+  outputs with the same `WAYLAND-1` name, mode and scale, so distinct-resolution
+  cards were not proven live.
+- Clipboard development isolation and tools: live dev hosts logged
+  `capture disabled (development-isolation)` and `live selection writes
+  disabled (development-isolation)`, reported `captureEnabled:false`,
+  `captureIsolated:true` and started no `wl-paste` or `wl-copy` process. A
+  private nested compositor passed `wl-copy`/`wl-paste` text and image round
+  trips, `grim` still capture, bounded `wf-recorder` video, a private session
+  `gdbus monitor` and read-only system-bus monitors for NetworkManager, BlueZ
+  and UPower.
+- Greeter preview: nested preview login mapped the preview XDG client at
+  704x878 and answered status with `preview:true`.
+- Install and switchover script fixes: `install-root.sh` preflights the greeter
+  binary and build stamp (exit 3) and `/etc/pam.d/astal-auth` (exit 1) before any
+  root write; dry-run reports missing prerequisites without writing and
+  `switchover.sh apply` runs the root preflight before snapshot or user writes.
+  Snapshot manifest version 2 records `created_dirs` and file and symlink
+  `mtime_ns`; restore restores mode, mtime, content and symlink target and
+  removes empty created directories deepest-first while keeping pre-existing
+  directories, non-empty created directories and unrelated files. Staging
+  rehearsal verified zero writes on missing or mismatched stamp and missing PAM,
+  a 69-entry v2 manifest with 31 created directories, and full metadata and
+  directory rollback.
+
+Intentional divergences kept by the contract:
 
 - Polkit masked ask dialogs suppress the placeholder hint to match the
   captured v1 reference with an empty masked field, even though the production
@@ -149,7 +208,7 @@ Intentional divergences verified from reports and tests:
   rendering without live sysfs, proc or session socket readings; captured
   greeter login and lock screens have no applet strip.
 
-Remaining scaffold rows and deferred live checks:
+Remaining scaffold rows and live gaps:
 
 - The 156 scaffold scenarios are grouped in `harness/README.md` into rows with
   no v1 state, transparent input-only surfaces, separate or live-hardware
@@ -158,14 +217,15 @@ Remaining scaffold rows and deferred live checks:
   preview fixtures, dock live panels, menus, overflow and clock transitions,
   annotate dialogs, notification entrance and input states, clipboard GIF
   playback and simulated media transport states.
-- Live checks deferred while the user is at the machine: real `wl-copy`,
-  `wl-paste`, `grim` and `wf-recorder` execution and clipboard round trips;
-  live `gdbus` monitors for NetworkManager, BlueZ and UPower; Hyprland socket2
-  watcher streams; real compositor layer-shell configure, keyboard
-  interactivity, XDG popup and parent behaviour and libinput/tablet/touch
-  delivery; real session-lock and multi-output lock cards; real PAM login and
-  system-bus polkit authentication; full host installation, compositor reload
-  and switchover.
+- Remaining live gaps: real PAM password authentication for greeter login and
+  lock, system-bus polkit registration and authentication, live synthetic
+  pointer and keyboard delivery on the user session (including notification
+  popup click dismissal and dock pointer or touch delivery through libinput),
+  real production session lock or shell restart, full host service
+  installation, compositor reload and host switchover, and distinct-resolution
+  lock cards in the nested compositor's indistinguishable multi-output
+  metadata. Output removal and live scale updates after removal are covered by
+  fake-Wayland tests.
 
 ## Surfaces, apps and modes
 
@@ -175,10 +235,10 @@ Remaining scaffold rows and deferred live checks:
 | Launcher window | Layer window with query entry, result list, preview row, emoji grid, centred vertical placement, scroll handover, insertion path and clipboard restore. | done |
 | Notification popup overlay | Full-screen overlay whose input region is the card column; newest-first stack, urgency tiers, default popup timeouts of 15 s normal and 8 s low, critical visibility, DnD and inhibitor suppression, card actions, swipe and close, artwork and body markup. | done |
 | Notification centre | Width 500 with content height between 220 and 600 following content; history list, grouping, clear, inhibitors control, scroll cap at `centre.maxHeight`, keymode exclusive while open, blur and close behaviour. | done |
-| Notification daemon | Own `org.freedesktop.Notifications`, ignore client timeout, resolve and forget entries, history memory, action handlers, persistence of unresolved entries in gsettings. | in-progress |
+| Notification daemon | Own `org.freedesktop.Notifications`, ignore client timeout, resolve and forget entries, history memory, action handlers, persistence of unresolved entries in gsettings. | done |
 | Keyboard window | `keyboard-main` layer window, standard and thumbs layouts, key scale, repeat, modifiers, shift and caps state, show modes, touch and tablet behaviour, key injection through ydotool. | done |
 | Keyboard gate | `keyboard.enabled` read at startup; default is false in tinshell v2 as an approved divergence from the tinshell v1 effective default of true; disabled mode registers only the stub reply and imports no keyboard code. | done |
-| Clipboard capture loop | Resident capture gated on `clipboard.capture`, `wl-paste` probes with timeout, flavour selection order, GIF before PNG, own-echo 500 ms filter, content hash duplicate promotion, image and thumbnail storage. | in-progress |
+| Clipboard capture loop | Resident capture gated on `clipboard.capture`, `wl-paste` probes with timeout, flavour selection order, GIF before PNG, own-echo 500 ms filter, content hash duplicate promotion, image and thumbnail storage. | done |
 | Clipboard picker | Searchable history, pinned rows, pin and delete controls, preview route, persist-images toggle, Escape and outside-click dismissal, keyboard bindings in capture phase. | done |
 | Promptd dialog | Single reused centred layer window; ask, approve, input, confirm, choice and form kinds; focus on map; Return and Escape; path autofill; scrolling lists; spinner and lock during validation; cancel and error handling, including visible approve payload `error` text. | done |
 | Promptd sudo approval | `cacheValid` handling, local `sudo -n -v` fallback, password validation through libpam using the `astal-auth` service, cache re-check lock, red mask and error message, three attempts then `auth-failed`, 0600 password file with newline. | in-progress |
@@ -1359,7 +1419,7 @@ switchover apply and rollback passed in an isolated staging rehearsal.
 | Hyprland rules and binds | `scripts/hypr-rules.json`, `scripts/gen-hypr-rules.py`, `scripts/gen-hypr-rules.sh`, `scripts/check-hypr-rules.sh` | Fixed three-digit fragment names, duplicate normalized key rejection, placeholder, local config size reader with defaults fallback, atomic writes and stale check. Tests: `scripts/tests/test_rules.py`. | in-progress |
 | Palette and emoji gates | `scripts/palette/**`, `scripts/check-palette.sh`, `scripts/check-emoji.sh`, `scripts/lib/palette_pin_check.py` | Pin validation, exit codes 0, 1 and 2, input checks, wrapper argument forwarding. Rust `tinshell-palette` and `tinshell-emoji` generators and committed carriers exist; palette is current at revision 2575377. Emoji source data is external and absent on this host, so `check-emoji.sh` exits 2 without `--source`. Tests: `test_scripts.sh` gate checks and `test_tools.py` pin checks. | in-progress |
 | Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
-| Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install and greeter deploy; setup dry-run writes nothing. | in-progress |
-| Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Snapshot and restore of files, symlinks and absent paths; digest check; dry-run writes nothing; isolated XDG and names. Tests: `test_tools.py` snapshot checks and `test_scripts.sh` dev-env and switchover plan checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 628 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp. | in-progress |
-| Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; portal crate tests `app::tests::pointer_filter_dropdown_opens_and_selects_option_through_bridge` and `app::tests::pointer_preview_open_button_accepts_selected_file_through_bridge`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Isolated dev instances on real Hyprland mapped dock layers and served live applet, hover, touch, menu, overflow and clock debug paths. Gaps: real compositor configure, keyboard interactivity, popup/parent behaviour and libinput/tablet/touch delivery remain unverified; the host now presents only dirty windows and skips unchanged buffers. | in-progress |
+| Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; root preflight for greeter binary, stamp (exit 3) and PAM (exit 1) before any root write; dry-run reports missing prerequisites without writing; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install, greeter deploy and zero-write preflight refusals; setup dry-run writes nothing. | in-progress |
+| Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Root preflight before snapshot; snapshot and restore of files, symlinks, absent paths, created parent directories and file and symlink mtimes; digest check; dry-run writes nothing; clipboard development capture and write isolation; isolated XDG and names. Tests: `test_tools.py` snapshot v1 and v2 checks and `test_scripts.sh` dev-env, switchover plan, preflight and staging rollback checks. | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 639 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp (`4bfe45b0...`, 454 source files). | in-progress |
+| Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; portal crate tests `app::tests::pointer_filter_dropdown_opens_and_selects_option_through_bridge` and `app::tests::pointer_preview_open_button_accepts_selected_file_through_bridge`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Isolated dev instances on real Hyprland mapped dock layers and served live applet, hover, touch, menu, overflow and clock debug paths. Live verification also covered output scale buffers, dynamic output hotplug and per-output lock cards, notification D-Bus calls and popup mapping, dock geometry, input regions and focus state, clipboard development isolation, nested tool round trips and greeter preview. Gaps: live synthetic pointer and keyboard delivery, real PAM and system-bus polkit authentication, production host install and switchover, and distinct-resolution lock cards in indistinguishable nested multi-output metadata. The host presents only dirty windows and skips unchanged buffers. | in-progress |

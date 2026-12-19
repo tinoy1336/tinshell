@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1558 tests across 81 suites, with 3 harness crate tests.
+passes 1603 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
@@ -54,25 +54,41 @@ Known gaps:
 - Isolated development instances with `TINSHELL_DEV=1`, isolated XDG and
   runtime directories, distinct `tinshell-v2-dev-*` namespaces and a private
   instance ran against the live Hyprland compositor without touching the
-  installed shell. The dock pill, menu and corner layers mapped; live volume,
-  brightness, backend applet samples, hover, touch, overflow and menu debug
-  paths answered; idle CPU measured about 1.25 to 1.6 percent of one core.
-  Isolated dev hosts also mapped notifications, promptd and portal windows and
-  delivered key and pointer events through a private fake Wayland compositor.
-  Real session-lock surfaces, multi-output lock cards, real PAM login and
-  system-bus polkit authentication have not run live.
-- Live checks that need the desktop are deferred while the user is at the
-  machine: real `wl-copy` and `wl-paste` round trips, `grim` and `wf-recorder`
-  capture, live `gdbus` monitors for NetworkManager, BlueZ and UPower, and real
-  compositor pointer, keyboard and touch delivery through libinput. The host
-  presents only dirty bridged windows, skips unchanged buffers and blocks its
-  idle poll instead of redrawing every window each loop.
-- User install, root install and switchover apply and rollback passed in an
-  isolated staging rehearsal with scratch HOME, sysroot and fake tool wrappers.
-  Host service installation, compositor reload and host switchover have not
-  run. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM
-  file supplied for the root install check.
-- Release artifacts and their source stamp are current over 443 source files;
+  installed shell. The dock pill, menu and corner layers mapped with settled
+  band geometry, explicit empty input regions on closed menu and corner layers
+  and live focus state; live volume, brightness, backend applet samples, hover,
+  touch, overflow and menu debug paths answered. On a 2x output the host
+  requested `wl_surface.set_buffer_scale(2)` and committed pixel-doubled
+  buffers. Live notification D-Bus calls answered `GetCapabilities`, `Notify`
+  and `CloseNotification`, and the popup layer mapped without a protocol error.
+  A private nested compositor passed `wl-copy` and `wl-paste` text and image
+  round trips, `grim` still capture, bounded `wf-recorder` video, a private
+  session `gdbus monitor` and read-only system-bus monitors for
+  NetworkManager, BlueZ and UPower. The lock screen mapped an
+  `ext-session-lock-v1` surface for one output and for two outputs without a
+  null-buffer commit, and added a second card when a headless output was
+  hotplugged. The nested multi-output run reported both outputs with the same
+  `WAYLAND-1` metadata, so distinct-resolution lock cards were not proven live;
+  output removal is covered by the private fake-Wayland tests.
+- Live checks not exercised: real PAM password authentication for greeter login
+  and lock, system-bus polkit registration and authentication, live synthetic
+  pointer and keyboard delivery on the user session (including notification
+  popup click dismissal and dock pointer or touch delivery through libinput),
+  and real production session lock or shell restart.
+- Isolated staging rehearsal passed user install, root install, greeter deploy,
+  boot splash install, setup dry run and switchover apply and rollback with
+  scratch HOME, sysroot and fake tool wrappers. Root install preflights the
+  greeter binary and build stamp (exit 3) and `/etc/pam.d/astal-auth` (exit 1)
+  before any root write; dry-run reports missing prerequisites without writing,
+  and switchover preflights root install before taking a snapshot. Snapshot
+  manifests record created parent directories and file and symlink mtimes;
+  rollback removes empty created directories and restores file and symlink
+  metadata while keeping pre-existing directories and unrelated files. Host
+  service installation, compositor reload and host switchover have not run.
+  The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
+  supplied for the root install check.
+- Release artifacts and their source stamp are current over 454 source files
+  (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -130,6 +146,11 @@ paths, names or machine state.
   test overrides.
 - Internal runtime files (lazy loaded sets, restore claims, build stamps,
   caches and IPC runtime files) use `v2-` development names while developing.
+- Development deployments disable clipboard live capture and selection writes.
+  `TINSHELL_DEV=1` or a development identity logs `development-isolation`,
+  spawns no `wl-paste` watcher and runs no `wl-copy` write. `clipboard debug`
+  reports `captureEnabled`, `captureConfigured`, `captureIsolated` and
+  `captureDisabledReason`.
 
 ## Workspace crates
 
@@ -178,19 +199,28 @@ paths, names or machine state.
   deterministic timer model with the uint32 millisecond clamp.
 - `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
   `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base` and
-  `ext_session_lock_manager_v1`, and hosts layer, XDG and session-lock windows
-  from `WindowSpec`. `create_window`, `present`, `set_input_region`,
-  `set_keyboard_mode`, `set_visible` and `destroy_window` cover map, input
-  region, keyboard mode and teardown. `WindowEvent` reports configure and close
-  events.
+  `ext_session_lock_manager_v1`, and binds each advertised `wl_output` global
+  by name. It tracks `Global` and `GlobalRemove`, emits `OutputEvent` with
+  `Added`, `Updated` or `Removed` metadata, releases removed outputs and
+  performs an initial queue roundtrip so output scales exist before the first
+  presentation. It hosts layer, XDG and session-lock windows from `WindowSpec`.
+  `create_window`, `present`, `set_input_region`, `set_keyboard_mode`,
+  `set_visible`, `set_buffer_scale` and `destroy_window` cover map, input
+  region, keyboard mode, buffer scale and teardown. A session-lock surface
+  skips the null-buffer commit and waits for `ack_configure` before attaching a
+  buffer. `WindowEvent` reports configure and close events.
 - `bridge` owns `WindowBinding`, the `WindowApplication` trait, the
   `WindowPresenter` trait and `WindowBridge`. The bridge creates host windows
   from an app's bindings, applies input regions, routes window events by stable
-  key, presents dirty rendered frames and forwards output updates. `Runtime`
-  implements `WindowPresenter`. Notes, files, annotate, media, dock, keyboard,
-  launcher, notifications, clipboard, promptd, polkit, portal and greeter
-  implement `WindowApplication`. Notes, files, annotate and media expose
-  last-window unload signals.
+  key, tracks per-window output scale from the presenter's outputs, updates
+  existing windows and rerenders them on live scale changes, binds session-lock
+  windows to stable output ids with one card per output, presents only dirty
+  rendered frames and forwards output updates. The host skips unchanged
+  buffers and blocks its idle poll instead of redrawing every window each loop.
+  `Runtime` implements `WindowPresenter`. Notes, files, annotate, media, dock,
+  keyboard, launcher, notifications, clipboard, promptd, polkit, portal and
+  greeter implement `WindowApplication`. Notes, files, annotate and media
+  expose last-window unload signals.
 - `CommandRegistry<S>` registers longest-prefix command routes with a function
   pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
@@ -376,6 +406,11 @@ State rules:
   world-readable, written through scoped sudo tee rules.
 - `/var/lib/tinshell/plugged-since`: JSON `{version: 1, pluggedSince}` epoch
   seconds, world-readable, written by the session user through sudo tee.
+- `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>/`: switchover backup with
+  `manifest.json` and blobs. Version 2 manifests hold entries, `created_dirs`
+  and `mtime_ns`; rollback restores file and symlink metadata and removes empty
+  created directories while keeping pre-existing directories and unrelated
+  files.
 
 User data:
 
@@ -448,6 +483,11 @@ Instance rules:
   `TINSHELL_HOST_SET`, `TINSHELL_HOST_INSTANCE`, `TINSHELL_SHELL` when the set
   has an eager member, `TINSHELL_HOME` and `TINSHELL_CRASH_LOG`. Extra argv after
   the set is forwarded to the entry's `main()`.
+- Host surfaces derive their buffer scale from the Wayland outputs: a 2x
+  output receives `wl_surface.set_buffer_scale(2)` and pixel-doubled shm
+  buffers, and a live scale change updates existing windows and rerenders them.
+  Each output gets a session-lock card at its own scale; dynamic output hotplug
+  adds and removes outputs and lock cards by stable output ids.
 - The duplicate host guard refuses any app a live instance already serves with
   exit 2. `--if-absent` turns that refusal into a no-op success. A single-app
   shim is retired when an incoming set is larger.
@@ -469,7 +509,10 @@ Instance rules:
 Service names:
 
 - Notifications: `org.freedesktop.Notifications`, claimed once in the host that
-  mounts notifications, on first use rather than at import.
+  mounts notifications, on first use rather than at import. The popup layer
+  uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit computed content
+  height, so the compositor accepts the top-anchored layer without a bottom
+  anchor.
 - Portal: `org.freedesktop.impl.portal.desktop.tinshell-portal`, claimed before
   window toolkit init; no session-bus activation file is installed for the impl
   name.
@@ -524,8 +567,8 @@ Script layout:
 | `scripts/clients/` | Promptd client library and the six installed wrappers. Requests use separate tokens `promptd <command> <base64>`. |
 | `scripts/hypr-rules.json`, `gen-hypr-rules.py`, `gen-hypr-rules.sh`, `check-hypr-rules.sh` | Hyprland rule and bind data, renderer and stale check. |
 | `scripts/lib/deploy-config.sh`, `lib/common.sh`, `lib/install.sh`, `lib/tinshell-bin.sh`, `lib/palette_pin_check.py` | Template rendering, binary lookup, install helpers and deploy rules. |
-| `scripts/install-user.sh`, `install-root.sh`, `install-greeter.sh`, `install-boot-splash.sh`, `install-packages.sh` | Idempotent install steps invoked in order by `setup.sh`. |
-| `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` snapshots then installs, `rollback` restores the manifest. |
+| `scripts/install-user.sh`, `install-root.sh`, `install-greeter.sh`, `install-boot-splash.sh`, `install-packages.sh` | Idempotent install steps invoked in order by `setup.sh`; root and greeter install preflight stamps, PAM and boot prerequisites before writing. |
+| `scripts/switchover.sh`, `snapshot.py` | Reversible installed-file switchover. `plan` lists targets, `apply` preflights root install then snapshots and installs, `rollback` restores files, symlinks, modes, mtimes and created-directory state from the manifest. |
 | `scripts/dev-env.sh` | Runs a command with `TINSHELL_DEV=1`, isolated XDG directories, distinct instance name, isolated crash and debug logs, and the tree route map. |
 | `scripts/build-all.sh`, `build_stamp.py`, `check-builds.sh`, `check-scripts.sh`, `check-paths.py` | Build, source stamp, binary and path gates. |
 | `scripts/palette/pin.json`, `check-palette.sh`, `check-emoji.sh`, `check-boot-splash.sh` | Pinned palette inputs and external-data gates. |
@@ -607,16 +650,29 @@ Install, deploy and switchover rules:
   `tinshell-greeter/config.json`, mirrors the live dock config, replaces
   `config.toml`, `greeter.lua`, `greeter-handoff.sh`, `tinshell-lock.sh` and
   `/etc/pam.d/greetd`. `/etc/pam.d/greetd` keeps its stack including
-  `pam_gnome_keyring`.
+  `pam_gnome_keyring`. `--preflight` runs the same checks and exits before any
+  write; `--dry-run` reports missing prerequisites without writing.
+- `install-root.sh` preflights before any root write: the greeter binary and
+  workspace stamp must match (exit 3) and `/etc/pam.d/astal-auth` must exist
+  (exit 1); boot splash prerequisites are checked when boot is enabled.
+  `--dry-run` reports a missing prerequisite and exits 0 without writing.
 - `setup.sh` runs package checks, `scripts/build-all.sh`, `install-user.sh`,
   `loginctl enable-linger`, `sudo env TINSHELL_SESSION_USER=...
   TINSHELL_SESSION_HOME=... scripts/install-root.sh`, and starts
   `tinshell-shell.service`. `--dry-run` prints each operation and writes
   nothing.
-- `switchover.sh` snapshots installed user paths, and root paths when
-  `--user-only` is absent, before installing. Backups live under
-  `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>` with `manifest.json` and
-  file blobs; restore verifies every blob digest. `--dry-run` writes nothing.
+- `switchover.sh` preflights root install after the optional build and before
+  creating a snapshot or writing user files, so a refusal exits non-zero with
+  no backup, home or sysroot writes. It snapshots installed user paths, and
+  root paths when `--user-only` is absent, before installing. Backups live
+  under `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>` with `manifest.json`
+  and file blobs. Version 2 manifests record entries, `created_dirs` (parent
+  directories absent at snapshot time) and `mtime_ns` for files and symlinks;
+  version 1 manifests remain accepted. Restore verifies every blob digest,
+  restores file content, mode and mtime and symlink target and mtime, and
+  removes empty created directories deepest-first while keeping pre-existing
+  directories, non-empty created directories and unrelated files. `--dry-run`
+  writes nothing.
 - `TINSHELL_SYSROOT` prefixes machine paths in root install checks; it is for
   staging only.
 
@@ -662,7 +718,9 @@ Clipboard:
   Exact content hash match promotes the existing row and drops the new blob
   without trimming or normalization. A capture within 500 ms of the previous
   selection is dropped. Capture probes `wl-paste` with timeout, chooses flavour
-  order GIF before PNG, and stores images and 96 px thumbnails.
+  order GIF before PNG, and stores images and 96 px thumbnails. Development
+  deployments disable live capture and selection writes before any tool
+  spawn.
 
 Notifications:
 
@@ -671,6 +729,9 @@ Notifications:
   popups. Client timeouts are ignored. Notification action handlers run in
   process. Adding a notification updates only the new row and keeps other cards
   and textures stable. Unresolved entries persist and re-seed at shell start.
+- The popup layer uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit
+  computed content height. Non-blocking session-bus reads buffer partial
+  messages across polls, and method replies set the destination header.
 
 Promptd:
 
@@ -741,8 +802,11 @@ Greeter:
   expired password, locked account, stack failure, session start failure and
   caps lock map to their documented messages; retry is a new submit. The lock
   screen authenticates through system libpam against the unchanged
-  `/etc/pam.d/greetd` stack. Preview mode is a development mode accepting `1`,
-  `login` and `lock`; there is no greetd, PAM or session lock in preview.
+  `/etc/pam.d/greetd` stack. The lock surface maps through
+  `ext-session-lock-v1` per output at that output's scale after `ack_configure`,
+  with independent card state; hotplug adds and removes cards. Preview mode is a
+  development mode accepting `1`, `login` and `lock`; there is no greetd, PAM
+  or session lock in preview.
 - Volume and power-supply events bind locally in the greeter strip. Volume
   reports no sink before login; session domains read the applets socket; logind
   power actions call directly. Deploy seeds an absent greeter config and
@@ -758,7 +822,11 @@ Dock and applets:
   opens a panel with touch origin; hover enter waits 60 ms and a press cancels
   it; a touch sample never updates cursor position; an emulated leave is
   ignored. Press inside and release outside closes the panel; release never
-  opens; touch auto-close restarts on touch and selection.
+  opens; touch auto-close restarts on touch and selection. The pill layer
+  geometry follows the settled visible band so its configured size and
+  committed buffer agree. Closed menu and corner layers carry explicit empty
+  input regions. `dock debug focus` reports live mapped, focus and keymode
+  state.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires

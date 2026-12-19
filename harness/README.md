@@ -352,6 +352,25 @@ renderers, matching their production reference tests. The slice crate writes
 overwrite or claim the production `dock-*` reference names. The slice menu has
 no committed v1 reference.
 
+Current verification: workspace tests pass 1603 tests across 81 suites,
+harness crate tests pass 3, and `pixel-oracle.sh` reports
+`ORACLE PASS captured=369 passed=369 failed=0` with 232 dock production ids,
+13 launcher, 26 notifications, 11 portal, 79 draw-path and 7 slice-clock ids
+plus `files-card-default`. `smoke.sh` reports `SMOKE PASS` with 23 zero-diff
+family captures and both failure paths. Release binaries and source stamp are
+current over 454 source files
+(`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`). The
+production dock, launcher and notifications renderers now cover the earlier
+fixture-only families; the remaining 156 scaffold rows stay classified below.
+Live and staging verification resolved session-lock mapping, output hotplug,
+notification D-Bus calls and popup mapping, output scale buffers, dock layer
+geometry and input regions, clipboard development isolation, root install
+preflight and snapshot rollback. Remaining live gaps are real PAM and
+system-bus polkit authentication, live synthetic pointer and keyboard delivery,
+production host install and switchover, and distinct-resolution lock cards in
+nested multi-output metadata; external emoji and boot splash frame assets stay
+absent.
+
 ## Smoke test
 
 ```bash

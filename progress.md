@@ -315,7 +315,7 @@ test suite.
   `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
   `check` verifies records, output hashes and rendered content. Added committed
   carriers generated from the shipped token values.
-- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 628 tracked text files.
+- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 639 tracked text files.
 - Added tests for bridge sync, event routing, close/teardown, input regions,
   output updates, host service window callbacks, palette write/check round trip,
   and last-window unload signals in files, annotate and media.
@@ -328,18 +328,21 @@ test suite.
 
 - Closed in milestone 5: every app attaches through a `WindowApplication`
   implementation and portal uses the shared media-preview store.
-- Host service installation, compositor reload and host switchover stay
-  deferred while the installed production shell must not be touched. Staging
+- Host service installation, compositor reload and host switchover have not
+  run. Staging
   rehearsal of user install, root install and switchover apply and rollback
-  passed in isolated scratch HOME and sysroot with fake tool wrappers.
+  passed in isolated scratch HOME and sysroot with fake tool wrappers. Root
+  install now preflights the greeter binary, build stamp (exit 3) and
+  `/etc/pam.d/astal-auth` (exit 1) before any root write; snapshot manifest
+  version 2 records created directories and file and symlink mtimes, and
+  switchover preflights root install before snapshot.
 - Release binaries and the source stamp are current after `scripts/build-all.sh`.
 
 ### Blocked
 
 - No user blockers.
-- Host machine rehearsal stays deferred while the installed production shell
-  must stay untouched. The host has `/etc/pam.d/astal-auth`; a staging sysroot
-  needs that PAM file supplied for the root install check.
+- Host machine rehearsal has not run. The host has `/etc/pam.d/astal-auth`; a
+  staging sysroot needs that PAM file supplied for the root install check.
 
 ## Milestone 5: parity audit
 
@@ -387,19 +390,19 @@ test suite.
   `cargo clippy --offline --all-targets -- -D warnings` exit 0;
   `cargo check --offline --workspace --all-targets` exit 0;
   `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution exit 0, 81 suites, 1558 tests passed, 0 failed;
+  execution exit 0, 81 suites, 1603 tests passed, 0 failed;
   `cargo test --offline --manifest-path harness/Cargo.toml` exit 0, 3 passed;
   `harness/tests/pixel-oracle.sh` exit 0 with 369 passed and 0 failed;
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` exit 0 with 23
   family captures zero-diff, both failure-path checks and `SMOKE PASS`;
   `bash scripts/check-scripts.sh` exit 0 with 60 scripts checked;
-  `bash scripts/tests/run.sh` exit 0 with all shell checks and 17 Python tests
-  passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 628 tracked
+  `bash scripts/tests/run.sh` exit 0 with all shell checks and 19 Python tests
+  passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 639 tracked
   text files; `bash scripts/check-hypr-rules.sh --target
   /tmp/tinshell-rules-check` exit 0 with 14 fragments;
   `bash scripts/check-builds.sh` exit 0 with binaries present and source stamp
-  current (`dcb6010e4a863b30ff47ba23458a32d83b012d9fed717174f9e070e11cbc0136`,
-  443 source files); `bash scripts/build-all.sh --dry-run` exit 0;
+  current (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`,
+  454 source files); `bash scripts/build-all.sh --dry-run` exit 0;
   `bash scripts/check-builds.sh --dry-run` exit 0;
   `bash scripts/check-palette.sh` exit 0 with carriers current at revision
   2575377; `bash scripts/check-emoji.sh` exit 2 without `--source`;
@@ -409,16 +412,37 @@ test suite.
   `TINSHELL_DEV=1`, isolated XDG and runtime directories, distinct
   `tinshell-v2-dev-*` namespaces, symlinked Wayland and Hyprland sockets and
   exact-pid cleanup. The production shell stayed active. Dock pill, menu and
-  corner layers mapped; live volume and brightness samples, backend applet
-  values, workspace state, hover and leave grace, touch origin, overflow
-  reveal and collapse, clock easing, menu open and close, move drag and commit
-  debug paths answered. Idle CPU measured about 1.25 to 1.6 percent of one core.
+  corner layers mapped with settled band geometry, explicit empty input regions
+  on closed menu and corner layers and live focus state; live volume and
+  brightness samples, backend applet values, workspace state, hover and leave
+  grace, touch origin, overflow reveal and collapse, clock easing, menu open and
+  close, move drag and commit debug paths answered. A 2x output received
+  `wl_surface.set_buffer_scale(2)` and pixel-doubled buffers; live D-Bus calls
+  and notification popup mapping succeeded; development clipboard capture and
+  writes were disabled and logged development isolation.
+- Nested compositor checks passed `wl-copy`/`wl-paste` text and image round
+  trips, `grim` still capture, bounded `wf-recorder` video, a private session
+  `gdbus monitor`, read-only system-bus monitors for NetworkManager, BlueZ and
+  UPower, `ext-session-lock-v1` single and two-output surfaces without null
+  commits, hotplug adding a second lock card, and greeter preview mapping. The
+  nested multi-output run reported both outputs with the same `WAYLAND-1`
+  metadata, so distinct-resolution cards were not proven live.
+- Fixes landed for the live and staging defects: session-lock null-buffer
+  commit, notification D-Bus partial-read hang and destination header, dock
+  pill layer geometry and input regions, dock focus debug, clipboard
+  development capture and selection writes, output hotplug and per-output lock
+  cards, notification popup layer content height, root install preflight, PAM
+  refusal and snapshot v2 metadata rollback.
 - Isolated fake Wayland compositor and private D-Bus validation mapped dock,
   notifications, promptd and portal windows, delivered key and pointer events,
   and answered notification, promptd input and portal `OpenFile` flows.
 - Isolated staging rehearsal passed `install-user.sh --skip-xdg`,
-  `install-root.sh --no-boot`, `switchover.sh apply --user-only` and
-  `switchover.sh rollback` with scratch HOME, sysroot and fake tool wrappers.
+  `install-root.sh --no-boot`, `install-greeter.sh`, `install-boot-splash.sh`,
+  `setup.sh --dry-run`, `switchover.sh apply` and `switchover.sh rollback` with
+  scratch HOME, sysroot and fake tool wrappers. Missing or mismatched stamp and
+  missing PAM left sysroot untouched with exit 3 and exit 1; dry-run reported
+  missing prerequisites without writing; a 69-entry snapshot v2 manifest
+  restored metadata and removed created directories on rollback.
   No host unit, package, compositor, audio, input or installed config path was
   modified. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that
   file supplied for the root install check.
@@ -435,14 +459,14 @@ test suite.
   production coverage exists for several scaffold states without a v1 reference,
   including greeter strip and preview, dock live panels, menus, overflow and
   clock transitions, annotate dialogs and simulated media transport.
-- Live checks deferred while the user is at the machine: real `wl-copy`,
-  `wl-paste`, `grim` and `wf-recorder` execution and clipboard round trips;
-  live `gdbus` monitors for NetworkManager, BlueZ and UPower; Hyprland socket2
-  watcher streams; real compositor layer-shell configure, keyboard
-  interactivity, XDG popup and parent behaviour and libinput/tablet/touch
-  delivery; real session-lock and multi-output lock cards; real PAM login and
-  system-bus polkit authentication; full host installation, compositor reload
-  and host switchover.
+- Remaining live gaps: real PAM password authentication for greeter login and
+  lock, system-bus polkit registration and authentication, live synthetic
+  pointer and keyboard delivery on the user session (including notification
+  popup click dismissal and dock pointer or touch delivery through libinput),
+  real production session lock or shell restart, full host installation,
+  compositor reload and host switchover, and distinct-resolution lock cards in
+  the nested compositor's indistinguishable multi-output metadata. Output
+  removal and live scale updates after removal have fake-Wayland coverage.
 
 ### Blocked
 
@@ -450,8 +474,8 @@ test suite.
 - External inputs remain absent on this host: the Unicode emoji source and
   CLDR annotations for `scripts/check-emoji.sh` (exit 2), and
   `/efi/grub/bgrt-splash.bmp` for `scripts/check-boot-splash.sh` (exit 1).
-- Host service installation, compositor reload and host switchover wait for an
-  approved window that leaves the installed production shell untouched.
+- Host service installation, compositor reload and host switchover have not
+  run.
 
 ## Milestone plan
 
@@ -473,11 +497,12 @@ test suite.
 
 ## Next work
 
-Run the deferred live checks when the desktop is available: real clipboard,
-capture and gdbus streams, real compositor input delivery, session-lock and PAM
-login, and an approved host install and switchover rehearsal on a scratch
-sysroot with `/etc/pam.d/astal-auth`. Provide the external emoji source and the
-boot splash frame asset before running those gates on the host. Rerun
-`scripts/build-all.sh` after any crate source change so the release stamp stays
-current. Keep the 156 scaffold rows classified by their reference or capture
-limit and add production tests where a scaffold state has no v1 reference.
+Complete the remaining live checks when desktop access is available: real PAM
+password login and lock, system-bus polkit
+authentication, live synthetic pointer and keyboard delivery, a real
+production session lock, and full host installation, compositor reload and
+host switchover. Provide the external emoji source and the boot splash frame
+asset before running those gates on the host. Rerun `scripts/build-all.sh`
+after any crate source change so the release stamp stays current. Keep the 156
+scaffold rows classified by their reference or capture limit and add
+production tests where a scaffold state has no v1 reference.

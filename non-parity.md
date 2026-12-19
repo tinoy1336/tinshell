@@ -46,7 +46,7 @@ All replacements above are present in the workspace: the Rust CLI binaries
 under `crates/tinshell-cli/src/bin/`, the launcher scripts under `scripts/`,
 the install and switchover scripts, the C boot splash sources under
 `scripts/boot-splash/`, and the deterministic pixel harness under `harness/`.
-The workspace test suite passes 1558 tests across 81 suites, with 3 harness
+The workspace test suite passes 1603 tests across 81 suites, with 3 harness
 crate tests. The 369 captured harness scenarios pass zero-diff pixel
 comparison through `harness/tests/pixel-oracle.sh`: 361 through production-path
 renderers and tests (dock, applets, menus and clocks 232 through production
@@ -60,13 +60,33 @@ development slice crate (7 slice clocks and `files-card-default`). The other
 capture limit in `harness/README.md`. The generator scripts and the Rust
 `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
 Palette carriers are current and `scripts/check-palette.sh` exits 0. Release
-binaries and their source stamp are current over 443 source files, so
+binaries and their source stamp are current over 454 source files
+(`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`), so
 `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`, which must
 rerun after any crate source change. `scripts/check-emoji.sh` exits 2 without
 an external Unicode emoji source and `scripts/check-boot-splash.sh` exits 1
 without the external frame asset or a prepared staging sysroot. Every app,
 including portal, uses the shared media preview store, attaches through
 `WindowApplication` and routes pointer and touch input through the bridge.
+
+Final live and staging verification fixed the host surface scale, dynamic
+output hotplug and per-output session-lock cards, notification D-Bus partial
+reads and popup layer content height, dock layer geometry, explicit input
+regions and focus state, clipboard development capture and write isolation,
+root install preflight and snapshot v2 metadata rollback. Remaining gaps are
+real PAM password authentication, system-bus polkit authentication, live
+synthetic pointer and keyboard delivery, production host install and
+switchover, distinct-resolution lock cards in nested multi-output metadata,
+and the external emoji and boot splash frame assets.
+
+Approved divergences kept in the contract: `keyboard.enabled` defaults to false
+while the tinshell v1 effective default was true; promptd renders approve
+payload error text and blocks Escape during the final cache re-check; masked
+polkit ask dialogs suppress the placeholder hint to match the captured
+reference while masked approvals keep it; annotate save-as and custom colour
+dialogs are custom Cairo windows with no v1 pixel references; notes window
+movement stays with the compositor move binding; greeter strip and preview
+fixtures are generated without live sysfs, proc or session socket reads.
 
 ## Not replaced
 

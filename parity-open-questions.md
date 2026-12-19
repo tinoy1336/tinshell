@@ -11,33 +11,48 @@ The audit found no new conflict between tinshell v1 documentation and code.
 All 369 captured reference scenarios compare with zero differing pixels against
 `harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
 production-path oracle renderers and pixel tests and 8 are slice-crate
-previews. The workspace test suite passes 1558 tests across 81 suites, with 3
+previews. The workspace test suite passes 1603 tests across 81 suites, with 3
 harness crate tests. The 156 manifest rows that remain `scaffold` have no
 reference image and are classified by their reference or capture limit in
 `harness/README.md`. Release binaries and their source stamp are current over
-443 source files, and palette carriers
-are current at revision 2575377. The rulings below stay as recorded.
+454 source files (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`),
+and palette carriers are current at revision 2575377. The rulings below stay
+as recorded.
 
 Resolved status and remaining open items:
 
 - Resolved: Q1 to Q20 below, including the approved `keyboard.enabled` default
   of false, promptd `astal-auth` PAM validation, approve payload error text and
   cache re-check lock, greeter config seeding, and the emoji, palette and boot
-  splash input contracts.
+  splash input contracts. The intentional polkit masked-ask placeholder
+  divergence and other approved divergences remain recorded in `parity.md` and
+  `non-parity.md`.
 - Verified live in isolation: development instances on the real Hyprland
-  compositor mapped dock layers and served live applet, hover, touch, overflow,
-  menu and clock debug paths while the production shell stayed active; a fake
-  Wayland compositor and private D-Bus covered notification, promptd input and
-  portal `OpenFile` flows; isolated staging rehearsal passed user install, root
-  install and switchover apply and rollback.
-- Open gap: real `wl-copy` and `wl-paste`, `grim` and `wf-recorder`, live
-  `gdbus` monitors and Hyprland socket2 streams, real compositor input and
-  session-lock delivery, multi-output lock cards, real PAM login and
-  system-bus polkit authentication are deferred while the user is at the
-  machine.
+  compositor mapped dock layers with settled geometry, explicit input regions
+  and live focus state, served live applet, hover, touch, overflow, menu and
+  clock debug paths while the production shell stayed active, sent 2x buffer
+  scale requests and doubled buffers, answered notification D-Bus calls and
+  mapped the popup layer, and enforced clipboard development isolation. A
+  private nested compositor passed `wl-copy`/`wl-paste` text and image round
+  trips, `grim` still capture, bounded `wf-recorder` video, private session
+  `gdbus monitor`, read-only system-bus monitors for NetworkManager, BlueZ and
+  UPower, `ext-session-lock-v1` single and two-output surfaces without null
+  commits, hotplug adding a second lock card, and greeter preview mapping. A
+  fake Wayland compositor and private D-Bus covered notification, promptd
+  input and portal `OpenFile` flows; isolated staging rehearsal passed user
+  install, greeter deploy, boot splash install, setup dry-run, root install
+  preflight and switchover apply and rollback.
+- Open gap: real PAM password authentication for greeter login and lock,
+  system-bus polkit registration and authentication, live synthetic pointer
+  and keyboard delivery on the user session, and real production session lock
+  or shell restart have not run.
 - Open gap: full host service installation, compositor reload and host
   switchover have not run. The host has `/etc/pam.d/astal-auth`; a staging
   sysroot needs that file supplied for the root install check.
+- Open gap: distinct-resolution lock cards were not proven in the nested
+  compositor because it reported both outputs with the same `WAYLAND-1`
+  metadata; output removal and live scale updates after removal have
+  fake-Wayland coverage.
 - Blocked external inputs: the Unicode emoji source and CLDR annotations make
   `scripts/check-emoji.sh` exit 2, and the missing `/efi/grub/bgrt-splash.bmp`
   makes `scripts/check-boot-splash.sh` exit 1 on this host.
