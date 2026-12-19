@@ -8,6 +8,46 @@ pub const LOCK_PAM_SERVICE: &str = "astal-auth";
 /// greetd's PAM service name for the login screen.
 pub const GREETER_LOGIN_SERVICE: &str = "greetd";
 
+/// Process owner's account name from the password database.
+///
+/// The lock screen authenticates the process owner rather than trusting the
+/// mutable `USER` environment variable.
+#[allow(unsafe_code)]
+pub fn current_user_name() -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut size: usize = 1024;
+    for _ in 0..5 {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buffer = vec![0 as libc::c_char; size];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let code = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if code == libc::ERANGE {
+            size *= 2;
+            continue;
+        }
+        if code != 0 || result.is_null() {
+            return None;
+        }
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
+            .to_str()
+            .ok()?;
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    None
+}
+
 /// Password authentication backend used by the lock screen and tests.
 pub trait Authenticator {
     fn authenticate(&mut self, username: &str, password: &str) -> PamReport;
@@ -68,6 +108,12 @@ mod tests {
         assert_eq!(LOCK_PAM_SERVICE, "astal-auth");
         assert_eq!(GREETER_LOGIN_SERVICE, "greetd");
         assert_eq!(PamAuthenticator::lock().service, "astal-auth");
+    }
+
+    #[test]
+    fn current_user_name_is_nonempty() {
+        let name = current_user_name().expect("process owner resolves");
+        assert!(!name.trim().is_empty());
     }
 
     #[test]

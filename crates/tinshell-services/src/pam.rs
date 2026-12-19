@@ -187,6 +187,7 @@ pub fn authenticate_detailed(service: &str, credentials: &PamCredentials) -> Pam
     let mut appdata = ConversationData {
         username: credentials.username.clone(),
         password: credentials.password.clone(),
+        messages: Vec::new(),
     };
     let conversation = PamConversation {
         conv: Some(conversation_callback),
@@ -221,18 +222,28 @@ pub fn authenticate_detailed(service: &str, credentials: &PamCredentials) -> Pam
         auth_code
     };
     unsafe {
-        pam_end(handle, auth_code);
+        pam_end(handle, final_code);
     }
+    let message = if appdata.messages.is_empty() {
+        strerror(final_code)
+    } else {
+        appdata.messages.join(" ")
+    };
     PamReport {
         outcome: PamOutcome::from_code(final_code),
         code: final_code,
-        message: strerror(final_code),
+        message,
     }
 }
 
 struct ConversationData {
     username: String,
     password: String,
+    messages: Vec<String>,
+}
+
+fn prompt_text(style: PromptStyle) -> bool {
+    matches!(style, PromptStyle::ErrorMsg | PromptStyle::TextInfo)
 }
 
 unsafe extern "C" fn conversation_callback(
@@ -244,7 +255,7 @@ unsafe extern "C" fn conversation_callback(
     if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
         return PAM_CONV_ERR;
     }
-    let data = unsafe { &*(appdata_ptr as *const ConversationData) };
+    let data = unsafe { &mut *(appdata_ptr as *mut ConversationData) };
     let count = num_msg as usize;
     let array =
         unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
@@ -258,6 +269,16 @@ unsafe extern "C" fn conversation_callback(
             return PAM_CONV_ERR;
         }
         let style = PromptStyle::from_code(unsafe { (*message_ptr).msg_style });
+        if prompt_text(style) {
+            let raw = unsafe { (*message_ptr).msg };
+            if !raw.is_null() {
+                let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    data.messages.push(trimmed.to_string());
+                }
+            }
+        }
         let answer = match style {
             PromptStyle::EchoOff => Some(data.password.as_str()),
             PromptStyle::EchoOn => Some(data.username.as_str()),
@@ -363,6 +384,54 @@ mod tests {
         };
         let outcome = authenticate("tinshell-missing-service", &credentials);
         assert!(!outcome.is_success());
+    }
+
+    #[test]
+    fn conversation_records_error_messages_and_answers_echo_off() {
+        let prompt = CString::new("Account locked").unwrap();
+        let password_prompt = CString::new("Password:").unwrap();
+        let messages = [
+            PamMessage {
+                msg_style: PAM_ERROR_MSG,
+                msg: prompt.as_ptr(),
+            },
+            PamMessage {
+                msg_style: PAM_PROMPT_ECHO_OFF,
+                msg: password_prompt.as_ptr(),
+            },
+        ];
+        let pointers: Vec<*const PamMessage> = messages.iter().map(|m| m as *const _).collect();
+        let mut data = ConversationData {
+            username: "alice".into(),
+            password: "secret".into(),
+            messages: Vec::new(),
+        };
+        let mut responses: *mut PamResponse = ptr::null_mut();
+        let rc = unsafe {
+            conversation_callback(
+                pointers.len() as c_int,
+                pointers.as_ptr(),
+                &mut responses,
+                (&mut data as *mut ConversationData).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, PAM_SUCCESS);
+        assert_eq!(data.messages, vec!["Account locked".to_string()]);
+        assert!(!responses.is_null());
+        unsafe {
+            let second = &*responses.add(1);
+            assert!(!second.resp.is_null());
+            assert_eq!(CStr::from_ptr(second.resp).to_str().unwrap(), "secret");
+            let mut count = 0;
+            while count < 2 {
+                let response = &mut *responses.add(count);
+                if !response.resp.is_null() {
+                    libc::free(response.resp.cast::<c_void>());
+                }
+                count += 1;
+            }
+            libc::free(responses.cast::<c_void>());
+        }
     }
 
     #[test]
