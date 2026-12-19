@@ -1810,9 +1810,7 @@ fn parse_leading_i64(text: &str) -> Option<i64> {
     let trimmed = text.trim_start();
     let mut digits = String::new();
     for (index, ch) in trimmed.chars().enumerate() {
-        if index == 0 && matches!(ch, '+' | '-') {
-            digits.push(ch);
-        } else if ch.is_ascii_digit() {
+        if (index == 0 && matches!(ch, '+' | '-')) || ch.is_ascii_digit() {
             digits.push(ch);
         } else {
             break;
