@@ -790,17 +790,41 @@ mod tests {
 
         compare(
             "notifications-popup-normal",
-            &popup_png(std::slice::from_ref(&normal), &style, 200, NOW_MS, 360.0, 155.0, None),
+            &popup_png(
+                std::slice::from_ref(&normal),
+                &style,
+                200,
+                NOW_MS,
+                360.0,
+                155.0,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-popup-low",
-            &popup_png(std::slice::from_ref(&low), &style, 200, NOW_MS, 377.0, 87.0, None),
+            &popup_png(
+                std::slice::from_ref(&low),
+                &style,
+                200,
+                NOW_MS,
+                377.0,
+                87.0,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-popup-critical",
-            &popup_png(std::slice::from_ref(&critical), &style, 200, NOW_MS, 360.0, 116.0, None),
+            &popup_png(
+                std::slice::from_ref(&critical),
+                &style,
+                200,
+                NOW_MS,
+                360.0,
+                116.0,
+                None,
+            ),
             &mut failures,
         );
         compare(
@@ -870,7 +894,15 @@ mod tests {
         ] {
             compare(
                 name,
-                &popup_png(std::slice::from_ref(&normal), &style, phase, NOW_MS, 360.0, 155.0, None),
+                &popup_png(
+                    std::slice::from_ref(&normal),
+                    &style,
+                    phase,
+                    NOW_MS,
+                    360.0,
+                    155.0,
+                    None,
+                ),
                 &mut failures,
             );
         }
@@ -907,12 +939,26 @@ mod tests {
         );
         compare(
             "notifications-centre-action-row",
-            &centre_png(std::slice::from_ref(&normal), &style, now_sec, true, false, None),
+            &centre_png(
+                std::slice::from_ref(&normal),
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-centre-dnd-off",
-            &centre_png(std::slice::from_ref(&normal), &style, now_sec, true, false, None),
+            &centre_png(
+                std::slice::from_ref(&normal),
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         compare(
@@ -955,7 +1001,14 @@ mod tests {
         );
         compare(
             "notifications-centre-image-card",
-            &centre_png(std::slice::from_ref(&normal_img), &style, now_sec, true, false, None),
+            &centre_png(
+                std::slice::from_ref(&normal_img),
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         let mut normal_restored = normal.clone();
