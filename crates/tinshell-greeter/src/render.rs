@@ -993,6 +993,65 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
     let _ = cr.restore();
 }
 
+/// Draw the minimal locked surface used when a lock card fails to render.
+pub fn draw_lock_fallback(
+    canvas: &Canvas,
+    width: f64,
+    height: f64,
+    palette: &GreeterPalette,
+) {
+    let glass = palette.glass;
+    canvas.fill_rect(
+        Rect::new(0.0, 0.0, width, height),
+        Paint::new(glass.r, glass.g, glass.b, 1.0),
+    );
+    let title_style = style_for(palette, 28.0, palette.text, TextStyleWeight::Bold);
+    let hint_style = style_for(palette, 14.0, palette.muted_text, TextStyleWeight::Normal);
+    let text_width = (width - 40.0).max(1.0);
+    let (_, title_height) = measure_text(crate::lock::LOCK_MINIMAL_TITLE, &title_style, Some(text_width));
+    let (_, hint_height) = measure_text(crate::lock::LOCK_MINIMAL_HINT, &hint_style, Some(text_width));
+    let total = title_height + 10.0 + hint_height;
+    let top = ((height - total) / 2.0).max(0.0);
+    draw_text_at(
+        canvas,
+        Rect::new(20.0, top, text_width, title_height),
+        crate::lock::LOCK_MINIMAL_TITLE,
+        &title_style,
+        true,
+    );
+    draw_text_at(
+        canvas,
+        Rect::new(20.0, top + title_height + 10.0, text_width, hint_height),
+        crate::lock::LOCK_MINIMAL_HINT,
+        &hint_style,
+        true,
+    );
+}
+
+/// Render the minimal locked surface into a Cairo surface at `scale`.
+pub fn render_lock_fallback_surface(
+    width: f64,
+    height: f64,
+    scale: f64,
+    palette: &GreeterPalette,
+) -> Result<ImageSurface, UiError> {
+    HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
+        draw_lock_fallback(canvas, width, height, palette);
+    })
+}
+
+/// Render the minimal locked surface to PNG bytes at `scale`.
+pub fn render_lock_fallback_png(
+    width: f64,
+    height: f64,
+    scale: f64,
+    palette: &GreeterPalette,
+) -> Result<Vec<u8>, UiError> {
+    HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
+        draw_lock_fallback(canvas, width, height, palette);
+    })
+}
+
 /// Render one full screen into a Cairo surface at `scale`.
 pub fn render_screen_surface(scene: &ScreenScene<'_>, scale: f64) -> Result<ImageSurface, UiError> {
     let layout = layout_for_screen(&scene.card, scene.width, scene.height);

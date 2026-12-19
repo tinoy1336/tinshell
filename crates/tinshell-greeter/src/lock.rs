@@ -57,6 +57,25 @@ pub enum LockAuthOutcome {
     Failed(AuthFailureMessage),
 }
 
+/// Build and submit the lock card through the supplied PAM backend.
+pub fn submit_lock_card<A: Authenticator + ?Sized>(
+    card: &mut LoginCardState,
+    auth: &mut A,
+) -> Option<LockAuthOutcome> {
+    let submission = card.submit()?;
+    let username = if submission.user.trim().is_empty() {
+        crate::login::owner_user_name()
+    } else {
+        submission.user
+    };
+    Some(authenticate_lock(
+        auth,
+        card,
+        &username,
+        &submission.password,
+    ))
+}
+
 /// Authenticate the process owner for the lock screen through the supplied
 /// PAM backend and update the card on failure.
 pub fn authenticate_lock<A: Authenticator + ?Sized>(

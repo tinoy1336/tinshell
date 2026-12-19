@@ -21,7 +21,9 @@ use crate::auth::{LoginFlow, LoginOutcome};
 use crate::clock::clock_strings;
 use crate::commands;
 use crate::config::{self, GreeterSettings};
-use crate::lock::{LockAuthOutcome, LockController, LockEffect, authenticate_lock};
+use crate::lock::{
+    LockAuthOutcome, LockController, LockEffect, LockSurfacePlan, submit_lock_card,
+};
 use crate::login::{CardAction, CardFocus, LoginCardState};
 use crate::mode::RunMode;
 use crate::render::{
@@ -44,6 +46,10 @@ pub struct GreeterApp {
     pub palette: GreeterPalette,
     pub dock_config: Option<ConfigStore>,
     pub card: LoginCardState,
+    pub lock_cards: BTreeMap<String, LoginCardState>,
+    pub lock_surface_plans: BTreeMap<String, LockSurfacePlan>,
+    #[cfg(test)]
+    pub(crate) lock_render_failures: BTreeMap<String, String>,
     pub strip: StripHost,
     pub backend: tinshell_applets::Backend,
     pub session_socket: crate::strip::SessionSocketClient,
@@ -125,6 +131,10 @@ impl GreeterApp {
             palette,
             dock_config,
             card,
+            lock_cards: BTreeMap::new(),
+            lock_surface_plans: BTreeMap::new(),
+            #[cfg(test)]
+            lock_render_failures: BTreeMap::new(),
             strip,
             backend,
             session_socket,
@@ -267,6 +277,15 @@ impl GreeterApp {
     }
 
     fn screen_scene_for(&self, width: f64, height: f64) -> ScreenScene<'_> {
+        self.screen_scene_with(&self.card, width, height)
+    }
+
+    fn screen_scene_with<'a>(
+        &'a self,
+        card: &'a LoginCardState,
+        width: f64,
+        height: f64,
+    ) -> ScreenScene<'a> {
         let dock_config = self
             .dock_config
             .as_ref()
@@ -283,14 +302,14 @@ impl GreeterApp {
         };
         ScreenScene {
             card: CardScene {
-                state: &self.card,
+                state: card,
                 settings: &self.settings,
                 palette: &self.palette,
                 clock_time: self.clock_time.clone(),
                 clock_date: self.clock_date.clone(),
-                focus: self.card.focus,
-                hovered: self.card.hovered,
-                password_visible: self.card.password_visible(),
+                focus: card.focus,
+                hovered: card.hovered,
+                password_visible: card.password_visible(),
                 unlocking: 0.0,
             },
             width,
@@ -299,6 +318,57 @@ impl GreeterApp {
             wallpaper_path: self.wallpaper_path.as_deref(),
             strip,
         }
+    }
+
+    fn ensure_card(&mut self, key: &str) {
+        if self.mode == RunMode::Lock && !self.lock_cards.contains_key(key) {
+            let template = self.card.clone();
+            self.lock_cards.insert(key.to_string(), template);
+        }
+    }
+
+    fn card_mut_for_key(&mut self, key: &str) -> &mut LoginCardState {
+        if self.mode == RunMode::Lock {
+            self.ensure_card(key);
+            self.lock_cards
+                .get_mut(key)
+                .expect("lock card exists after ensure")
+        } else {
+            &mut self.card
+        }
+    }
+
+    pub fn card_for_window(&self, key: &str) -> &LoginCardState {
+        if self.mode == RunMode::Lock {
+            self.lock_cards.get(key).unwrap_or(&self.card)
+        } else {
+            &self.card
+        }
+    }
+
+    pub fn status_card(&self) -> &LoginCardState {
+        if self.mode == RunMode::Lock {
+            self.lock_cards
+                .get("greeter-0")
+                .or_else(|| self.lock_cards.values().next())
+                .unwrap_or(&self.card)
+        } else {
+            &self.card
+        }
+    }
+
+    fn window_size_for(&self, key: &str) -> (f64, f64) {
+        self.window_sizes
+            .get(key)
+            .copied()
+            .unwrap_or(self.screen_size)
+    }
+
+    pub fn card_layout_for_key(&self, key: &str) -> crate::render::CardLayout {
+        let card = self.card_for_window(key);
+        let scene = self.screen_scene_with(card, 0.0, 0.0);
+        let (width, height) = self.window_size_for(key);
+        layout_for_screen(&scene.card, width, height)
     }
 
     pub fn card_layout(&self) -> crate::render::CardLayout {
@@ -313,10 +383,27 @@ impl GreeterApp {
             .handle_key(key, modifiers, caps_lock, &self.settings)
     }
 
+    pub fn route_key_for(
+        &mut self,
+        window: &str,
+        key: Key,
+        modifiers: &Modifiers,
+        caps_lock: bool,
+    ) -> CardAction {
+        let settings = self.settings.clone();
+        self.card_mut_for_key(window)
+            .handle_key(key, modifiers, caps_lock, &settings)
+    }
+
     /// Route one pointer click through the current layout.
     pub fn route_click(&mut self, point: Point) -> CardAction {
         let layout = self.card_layout();
         self.card.click(point, &layout)
+    }
+
+    pub fn route_click_for(&mut self, window: &str, point: Point) -> CardAction {
+        let layout = self.card_layout_for_key(window);
+        self.card_mut_for_key(window).click(point, &layout)
     }
 
     /// Route pointer motion for hover state.
@@ -325,8 +412,17 @@ impl GreeterApp {
         self.card.pointer_move(point, &layout);
     }
 
+    pub fn route_pointer_move_for(&mut self, window: &str, point: Point) {
+        let layout = self.card_layout_for_key(window);
+        self.card_mut_for_key(window).pointer_move(point, &layout);
+    }
+
     pub fn route_pointer_leave(&mut self) {
         self.card.pointer_leave();
+    }
+
+    pub fn route_pointer_leave_for(&mut self, window: &str) {
+        self.card_mut_for_key(window).pointer_leave();
     }
 
     /// Handle a key event end to end, submitting when the card requests it.
@@ -343,11 +439,33 @@ impl GreeterApp {
         action
     }
 
+    pub fn handle_key_event_for(
+        &mut self,
+        window: &str,
+        key: Key,
+        modifiers: &Modifiers,
+        caps_lock: bool,
+    ) -> CardAction {
+        let action = self.route_key_for(window, key, modifiers, caps_lock);
+        if action == CardAction::Submit {
+            self.submit_current_for(window);
+        }
+        action
+    }
+
     /// Handle a click end to end, submitting when the card requests it.
     pub fn handle_click_event(&mut self, point: Point) -> CardAction {
         let action = self.route_click(point);
         if action == CardAction::Submit {
             self.submit_current();
+        }
+        action
+    }
+
+    pub fn handle_click_event_for(&mut self, window: &str, point: Point) -> CardAction {
+        let action = self.route_click_for(window, point);
+        if action == CardAction::Submit {
+            self.submit_current_for(window);
         }
         action
     }
@@ -378,6 +496,20 @@ impl GreeterApp {
                     });
                 }
             },
+        }
+    }
+
+    /// Submit the card for one window using the active mode's backend.
+    pub fn submit_current_for(&mut self, window: &str) {
+        match self.mode {
+            RunMode::PreviewLogin | RunMode::PreviewLock => {
+                let _ = self.submit_preview();
+            }
+            RunMode::Lock => {
+                let mut auth = PamAuthenticator::lock();
+                let _ = self.submit_lock_for(window, &mut auth);
+            }
+            RunMode::Login => self.submit_current(),
         }
     }
 
@@ -419,13 +551,28 @@ impl GreeterApp {
 
     /// Submit a lock attempt through the supplied PAM authenticator.
     pub fn submit_lock_with(&mut self, auth: &mut dyn Authenticator) -> Option<LockAuthOutcome> {
-        let submission = self.card.submit()?;
-        let username = if submission.user.trim().is_empty() {
-            crate::login::owner_user_name()
-        } else {
-            submission.user
+        let outcome = submit_lock_card(&mut self.card, auth)?;
+        if outcome == LockAuthOutcome::Unlocked {
+            let _ = self.lock.on_unlocked();
+        }
+        self.last_lock_outcome = Some(outcome.clone());
+        Some(outcome)
+    }
+
+    /// Submit the lock card belonging to one output window.
+    pub fn submit_lock_for(
+        &mut self,
+        window: &str,
+        auth: &mut dyn Authenticator,
+    ) -> Option<LockAuthOutcome> {
+        self.ensure_card(window);
+        let outcome = {
+            let card = self
+                .lock_cards
+                .get_mut(window)
+                .expect("lock card exists after ensure");
+            submit_lock_card(card, auth)?
         };
-        let outcome = authenticate_lock(auth, &mut self.card, &username, &submission.password);
         if outcome == LockAuthOutcome::Unlocked {
             let _ = self.lock.on_unlocked();
         }
@@ -690,10 +837,12 @@ impl WindowApplication for GreeterApp {
             WindowEvent::Pointer { kind, x, y, .. } => {
                 let point = Point::new(*x, *y);
                 match kind {
-                    PointerKind::Motion | PointerKind::Enter => self.route_pointer_move(point),
-                    PointerKind::Leave => self.route_pointer_leave(),
+                    PointerKind::Motion | PointerKind::Enter => {
+                        self.route_pointer_move_for(key, point)
+                    }
+                    PointerKind::Leave => self.route_pointer_leave_for(key),
                     PointerKind::Release(button) if *button == 0x110 => {
-                        let _ = self.handle_click_event(point);
+                        let _ = self.handle_click_event_for(key, point);
                     }
                     PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {}
                 }
@@ -701,11 +850,13 @@ impl WindowApplication for GreeterApp {
             WindowEvent::Touch { phase, x, y, .. } => {
                 let point = Point::new(*x, *y);
                 match phase {
-                    TouchPhase::Down | TouchPhase::Motion => self.route_pointer_move(point),
-                    TouchPhase::Up => {
-                        let _ = self.handle_click_event(point);
+                    TouchPhase::Down | TouchPhase::Motion => {
+                        self.route_pointer_move_for(key, point)
                     }
-                    TouchPhase::Cancel => self.route_pointer_leave(),
+                    TouchPhase::Up => {
+                        let _ = self.handle_click_event_for(key, point);
+                    }
+                    TouchPhase::Cancel => self.route_pointer_leave_for(key),
                 }
             }
             WindowEvent::Key {
@@ -715,13 +866,13 @@ impl WindowApplication for GreeterApp {
                 modifiers,
                 ..
             } => {
-                let key = utf8
+                let mapped_key = utf8
                     .as_deref()
                     .and_then(|text| text.chars().next())
                     .filter(|ch| !ch.is_control())
                     .map(Key::Character)
                     .or_else(|| keysym.and_then(Key::from_keysym));
-                let Some(key) = key else {
+                let Some(mapped_key) = mapped_key else {
                     return;
                 };
                 let mods = Modifiers {
@@ -730,7 +881,7 @@ impl WindowApplication for GreeterApp {
                     alt: modifiers.alt,
                     super_key: modifiers.super_key,
                 };
-                let _ = self.handle_key_event(key, &mods, modifiers.caps_lock);
+                let _ = self.handle_key_event_for(key, mapped_key, &mods, modifiers.caps_lock);
             }
             WindowEvent::Key { .. } => {}
         }
@@ -752,8 +903,48 @@ impl WindowApplication for GreeterApp {
                 .copied()
                 .unwrap_or((default_width, default_height))
         };
-        let scene = self.screen_scene_for(width, height);
-        crate::render::render_screen_surface(&scene, scale).map_err(|error| error.to_string())
+        self.ensure_card(key);
+        #[cfg(test)]
+        if let Some(reason) = self.lock_render_failures.get(key).cloned() {
+            return self.render_lock_fallback(key, width, height, scale, &reason);
+        }
+        let rendered = {
+            let card = self.card_for_window(key);
+            let scene = self.screen_scene_with(card, width, height);
+            crate::render::render_screen_surface(&scene, scale).map_err(|error| error.to_string())
+        };
+        match rendered {
+            Ok(surface) => {
+                self.lock_surface_plans.remove(key);
+                Ok(surface)
+            }
+            Err(error) if self.mode == RunMode::Lock => {
+                self.render_lock_fallback(key, width, height, scale, &error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl GreeterApp {
+    fn render_lock_fallback(
+        &mut self,
+        key: &str,
+        width: f64,
+        height: f64,
+        scale: f64,
+        reason: &str,
+    ) -> Result<ImageSurface, String> {
+        eprintln!("[greeter] lock card render failed on {key}: {reason}");
+        self.lock_surface_plans.insert(
+            key.to_string(),
+            LockSurfacePlan::Minimal {
+                reason: reason.to_string(),
+            },
+        );
+        let palette = self.palette;
+        crate::render::render_lock_fallback_surface(width, height, scale, &palette)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -857,6 +1048,12 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
+        let stamp_path = environment
+            .paths
+            .cache_home
+            .join("tinshell-v2/build-stamp.json");
+        std::fs::create_dir_all(stamp_path.parent().unwrap()).unwrap();
+        std::fs::write(&stamp_path, r#"{"fingerprint": "abc123"}"#).unwrap();
         let mut app = GreeterApp::mount(environment, RunMode::PreviewLogin, &[]).unwrap();
         let registry = app.register_commands();
         assert!(registry.has_route("greeter", &["ping"]));
@@ -867,13 +1064,17 @@ mod tests {
             registry.invoke(&mut app, &["greeter".into(), "ping".into()]),
             Reply::text("pong")
         );
-        assert_eq!(
-            registry.invoke(
-                &mut app,
-                &["greeter".into(), "debug".into(), "build".into()]
-            ),
-            Reply::text("product: preview")
+        let build = registry.invoke(
+            &mut app,
+            &["greeter".into(), "debug".into(), "build".into()],
         );
+        let Reply::Text { text } = build else {
+            panic!("expected build text reply");
+        };
+        assert!(text.starts_with("product: preview\n"));
+        assert!(text.contains("\nartifact: "));
+        assert!(text.contains("\nstamp: abc123\n"));
+        assert!(text.contains(&format!("\nstampPath: {}", stamp_path.display())));
         let status = registry.invoke(&mut app, &["greeter".into(), "status".into()]);
         match status {
             Reply::Json { value } => {
@@ -976,6 +1177,103 @@ mod tests {
         assert_eq!((first.width(), first.height()), (800, 600));
         let second = app.render_window("greeter-1", 1024, 768, 1.0).unwrap();
         assert_eq!((second.width(), second.height()), (1024, 768));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn char_key_event(ch: char) -> WindowEvent {
+        WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym: Some(ch as u32),
+            utf8: Some(ch.to_string()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        }
+    }
+
+    #[test]
+    fn lock_cards_keep_independent_password_and_focus_state_per_output() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            app.output_event(&OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+            });
+        }
+        app.window_event(
+            "greeter-0",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 800,
+                height: 600,
+            },
+        );
+        app.window_event(
+            "greeter-1",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(2),
+                width: 1024,
+                height: 768,
+            },
+        );
+        app.window_event("greeter-0", &char_key_event('a'));
+        app.window_event("greeter-1", &char_key_event('b'));
+        app.window_event("greeter-1", &char_key_event('c'));
+        assert_eq!(app.card_for_window("greeter-0").password.text(), "a");
+        assert_eq!(app.card_for_window("greeter-1").password.text(), "bc");
+        assert_ne!(
+            app.card_for_window("greeter-0").password.text(),
+            app.card_for_window("greeter-1").password.text()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_lock_card_render_paints_the_minimal_fallback_surface() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            app.output_event(&OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+            });
+        }
+        let mut normal = app.render_window("greeter-1", 800, 600, 1.0).unwrap();
+        let normal_pixels = normal.data().unwrap().to_vec();
+        app.lock_render_failures
+            .insert("greeter-1".to_string(), "card broken".to_string());
+        let mut fallback = app.render_window("greeter-1", 800, 600, 1.0).unwrap();
+        assert_eq!((fallback.width(), fallback.height()), (800, 600));
+        let fallback_pixels = fallback.data().unwrap().to_vec();
+        assert_ne!(normal_pixels, fallback_pixels);
+        let mut again = app.render_window("greeter-1", 800, 600, 1.0).unwrap();
+        assert_eq!(fallback_pixels, again.data().unwrap().to_vec());
+        let plan = app.lock_surface_plans.get("greeter-1").unwrap();
+        assert!(plan.is_minimal());
+        assert_eq!(plan.error(), Some("card broken"));
+        app.lock_render_failures.remove("greeter-1");
+        let mut recovered = app.render_window("greeter-1", 800, 600, 1.0).unwrap();
+        assert_eq!(normal_pixels, recovered.data().unwrap().to_vec());
+        assert!(!app.lock_surface_plans.contains_key("greeter-1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
