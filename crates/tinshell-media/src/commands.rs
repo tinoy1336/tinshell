@@ -1,7 +1,8 @@
 //! Media command surface.
 
-use tinshell_app::CommandRegistry;
 use tinshell_app::commands::ping;
+use tinshell_app::{CommandRegistry, register_config_commands};
+use tinshell_config::Tier;
 use tinshell_ipc::{ErrorKind, Reply};
 
 use crate::app::MediaApp;
@@ -575,6 +576,41 @@ fn parse_volume_delta(spec: &str) -> Option<f64> {
     }
     let value = rest.parse::<f64>().ok()?;
     Some(if sign == "+" { value } else { -value })
+}
+
+fn shared_config_invoke(app: &mut MediaApp, argv: Vec<String>) -> Reply {
+    let mut shared: CommandRegistry<MediaApp> = CommandRegistry::new("media");
+    register_config_commands(&mut shared, true);
+    shared.invoke(app, &argv)
+}
+
+/// Apply one config set and refresh open surfaces on live-tier writes.
+pub fn config_set_with_refresh(app: &mut MediaApp, args: &[String]) -> Reply {
+    let mut argv = vec!["media".to_string(), "config".to_string(), "set".to_string()];
+    argv.extend(args.iter().cloned());
+    let reply = shared_config_invoke(app, argv);
+    if matches!(&reply, Reply::Text { text } if text == "ok")
+        && let Some(path) = args.first()
+        && app.config.tier_of(path) == Tier::Live
+    {
+        app.refresh_view();
+    }
+    reply
+}
+
+/// Reload the config and refresh open surfaces when it changed.
+pub fn config_reload_with_refresh(app: &mut MediaApp, args: &[String]) -> Reply {
+    let mut argv = vec![
+        "media".to_string(),
+        "config".to_string(),
+        "reload".to_string(),
+    ];
+    argv.extend(args.iter().cloned());
+    let reply = shared_config_invoke(app, argv);
+    if matches!(&reply, Reply::Text { text } if text == "reloaded") {
+        app.refresh_view();
+    }
+    reply
 }
 
 #[cfg(test)]

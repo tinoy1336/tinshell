@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use cairo::ImageSurface;
 use tinshell_app::{
@@ -21,6 +24,7 @@ use crate::commands;
 use crate::config;
 use crate::gstreamer::default_backend;
 use crate::mpris::{MprisCommand, MprisServer};
+use crate::picker;
 use crate::pipeline::{MediaEvent, Pipeline, PipelineConfig, PlaybackBackend};
 use crate::types::{MediaStatus, MediaTransport};
 use crate::window::{
@@ -48,6 +52,12 @@ pub struct MediaWindow {
     events: Rc<RefCell<Vec<MediaEvent>>>,
 }
 
+struct PickerTask {
+    window_id: usize,
+    receiver: Receiver<Option<String>>,
+    cancel: Arc<AtomicBool>,
+}
+
 /// One media instance: config, windows, active transport and MPRIS.
 pub struct MediaApp {
     pub env: AppEnv,
@@ -64,7 +74,9 @@ pub struct MediaApp {
     next_id: usize,
     pub now_ms: f64,
     last_tick_ms: f64,
-    preloads: VecDeque<(String, f64)>,
+    preloads: VecDeque<(usize, String, f64)>,
+    pickers: Vec<PickerTask>,
+    picker_bus_address: Option<String>,
     poll_interval_ms: f64,
     next_poll_ms: f64,
     pending_mpris_state: bool,
@@ -104,6 +116,8 @@ impl MediaApp {
             now_ms: 0.0,
             last_tick_ms: 0.0,
             preloads: VecDeque::new(),
+            pickers: Vec::new(),
+            picker_bus_address: None,
             poll_interval_ms: poll,
             next_poll_ms: poll,
             pending_mpris_state: false,
@@ -141,7 +155,14 @@ impl MediaApp {
         let mut registry = CommandRegistry::new("media");
         commands::register(&mut registry);
         register_config_commands(&mut registry, true);
+        registry.register(&["config", "set"], commands::config_set_with_refresh);
+        registry.register(&["config", "reload"], commands::config_reload_with_refresh);
         registry
+    }
+
+    /// Override the portal bus address for tests.
+    pub fn set_picker_bus_address(&mut self, address: Option<String>) {
+        self.picker_bus_address = address;
     }
 
     pub fn set_backend_factory(&mut self, factory: BackendFactory) {
@@ -229,6 +250,10 @@ impl MediaApp {
         self.destroy_windows();
         self.unload_requested = false;
         self.stop_mpris();
+        for task in self.pickers.drain(..) {
+            task.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.windows.clear();
         self.active = ActiveMedia::new();
         self.preloads.clear();
@@ -409,7 +434,7 @@ impl MediaApp {
             }
             state.show_controls(self.now_ms, self.auto_hide_ms());
         } else {
-            state.prompted = true;
+            state.prompted = false;
         }
         self.windows.push(MediaWindow {
             id,
@@ -418,6 +443,7 @@ impl MediaApp {
             events,
         });
         self.focus_id(id);
+        self.refresh_preload_schedule(id);
         self.pump();
         id
     }
@@ -453,6 +479,7 @@ impl MediaApp {
                 window.state.show_controls(now, auto_hide);
             }
         }
+        self.refresh_preload_schedule(id);
         self.refresh_active();
         self.pump();
     }
@@ -479,6 +506,9 @@ impl MediaApp {
             let ok = self
                 .window_mut(id)
                 .is_some_and(|window| window.state.load_ring(target, Some(load)));
+            if ok {
+                self.refresh_preload_schedule(id);
+            }
             self.pump();
             return ok;
         }
@@ -524,6 +554,8 @@ impl MediaApp {
             self.last_transport = None;
         }
         self.active.clear(id);
+        self.cancel_preload(id);
+        self.cancel_picker(id);
         self.refresh_active();
         if self.windows.is_empty() {
             self.unload_requested = true;
@@ -589,8 +621,12 @@ impl MediaApp {
         }
     }
 
+    /// Refresh config-derived footer and seek state on every open window.
     pub fn refresh_view(&mut self) {
-        self.now_ms = self.now_ms.max(0.0);
+        self.poll_interval_ms = PipelineConfig::from_store(&self.config).poll_interval_ms;
+        self.next_poll_ms = self.now_ms + self.poll_interval_ms;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.refresh_active();
     }
 
     fn layout_for(&self, id: usize) -> Option<MediaLayout> {
@@ -842,12 +878,13 @@ impl MediaApp {
         let elapsed = (now_ms - self.last_tick_ms).max(0.0);
         self.last_tick_ms = now_ms;
         self.now_ms = now_ms;
+        self.drain_pickers();
         for window in &mut self.windows {
             window.state.tick_controls(now_ms);
             window.state.advance_animation(elapsed.round() as u64);
         }
-        if let Some(target) = self.take_preload_due(now_ms) {
-            let _ = target;
+        while let Some((_, target)) = self.take_preload_due(now_ms) {
+            let _ = self.cached_still(&target);
         }
         if now_ms >= self.next_poll_ms {
             self.next_poll_ms = now_ms + self.poll_interval_ms;
@@ -858,13 +895,107 @@ impl MediaApp {
         self.poll_mpris();
     }
 
-    fn take_preload_due(&mut self, now_ms: f64) -> Option<String> {
-        if let Some((_, due)) = self.preloads.front()
+    fn take_preload_due(&mut self, now_ms: f64) -> Option<(usize, String)> {
+        if let Some((_, _, due)) = self.preloads.front()
             && *due <= now_ms
         {
-            return self.preloads.pop_front().map(|(target, _)| target);
+            return self
+                .preloads
+                .pop_front()
+                .map(|(id, target, _)| (id, target));
         }
         None
+    }
+
+    fn maybe_prompt_for_file(&mut self, id: usize) {
+        let Some(window) = self.window_mut(id) else {
+            return;
+        };
+        if window.state.torn || window.state.prompted || !window.state.empty {
+            return;
+        }
+        window.state.prompted = true;
+        if self.pickers.iter().any(|task| task.window_id == id) {
+            return;
+        }
+        let (receiver, cancel) = picker::spawn_picker(self.picker_bus_address.clone());
+        self.pickers.push(PickerTask {
+            window_id: id,
+            receiver,
+            cancel,
+        });
+    }
+
+    fn cancel_picker(&mut self, id: usize) {
+        if let Some(index) = self.pickers.iter().position(|task| task.window_id == id) {
+            let task = self.pickers.remove(index);
+            task.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn drain_pickers(&mut self) {
+        if self.pickers.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut picked = Vec::new();
+        for task in self.pickers.drain(..) {
+            match task.receiver.try_recv() {
+                Ok(Some(path)) => picked.push((task.window_id, path)),
+                Ok(None) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => remaining.push(task),
+            }
+        }
+        self.pickers = remaining;
+        for (id, path) in picked {
+            if self.window(id).is_some_and(|window| !window.state.torn) {
+                self.load_into(id, &path);
+            }
+        }
+    }
+
+    fn refresh_preload_schedule(&mut self, id: usize) {
+        let target = self
+            .window(id)
+            .filter(|window| {
+                !window.state.torn
+                    && window.state.mode == MediaWindowMode::Viewer
+                    && !window.state.empty
+            })
+            .and_then(|window| window.state.preload_target());
+        match target {
+            Some(target) => self.schedule_preload(id, target),
+            None => self.cancel_preload(id),
+        }
+    }
+
+    fn cancel_preload(&mut self, id: usize) {
+        self.preloads.retain(|(window_id, _, _)| *window_id != id);
+    }
+
+    fn handle_media_touch(&mut self, id: usize, phase: TouchPhase, x: f64, y: f64) -> bool {
+        match phase {
+            TouchPhase::Down => self.handle_media_pointer(id, PointerKind::Press(0x110), x, y),
+            TouchPhase::Motion => self.handle_media_pointer(id, PointerKind::Motion, x, y),
+            TouchPhase::Up => self.handle_media_pointer(id, PointerKind::Release(0x110), x, y),
+            TouchPhase::Cancel => {
+                let mut rate = None;
+                if let Some(window) = self.window_mut(id) {
+                    window.state.hover_name = false;
+                    window.state.hover_zoom = false;
+                    if window.state.scrubbing {
+                        rate = window.state.end_scrub();
+                    }
+                }
+                if let Some(rate) = rate
+                    && let Some(window) = self.window_mut(id)
+                {
+                    window.pipeline.set_speed(rate);
+                }
+                true
+            }
+        }
     }
 
     fn poll_mpris(&mut self) {
@@ -1004,7 +1135,9 @@ impl MediaApp {
 
     pub fn step_active_viewer(&mut self, delta: isize) {
         if let Some(index) = self.active_viewer_index() {
+            let id = self.windows[index].id;
             self.windows[index].state.step(delta);
+            self.refresh_preload_schedule(id);
             self.refresh_active();
         }
     }
@@ -1090,9 +1223,9 @@ impl MediaApp {
     }
 
     pub fn schedule_preload(&mut self, id: usize, target: String) {
+        self.preloads.retain(|(window_id, _, _)| *window_id != id);
         let due = self.now_ms + crate::window::PRELOAD_DELAY_MS as f64;
-        let _ = id;
-        self.preloads.push_back((target, due));
+        self.preloads.push_back((id, target, due));
     }
 
     /// Return `path`'s decoded still, decoding and caching it on first use.
@@ -1148,6 +1281,7 @@ impl WindowApplication for MediaApp {
                         .state
                         .configure(f64::from(*width), f64::from(*height), scale);
                 }
+                self.maybe_prompt_for_file(id);
             }
             WindowEvent::Close(_) => {
                 self.close_window(id);
@@ -1242,15 +1376,7 @@ impl WindowApplication for MediaApp {
                 self.handle_media_pointer(id, *kind, *x, *y);
             }
             WindowEvent::Touch { phase, x, y, .. } => {
-                let mapped = match phase {
-                    TouchPhase::Down => Some(PointerKind::Press(0x110)),
-                    TouchPhase::Motion => Some(PointerKind::Motion),
-                    TouchPhase::Up => Some(PointerKind::Release(0x110)),
-                    TouchPhase::Cancel => Some(PointerKind::Leave),
-                };
-                if let Some(kind) = mapped {
-                    self.handle_media_pointer(id, kind, *x, *y);
-                }
+                self.handle_media_touch(id, *phase, *x, *y);
             }
             WindowEvent::Key { .. } => {}
         }
@@ -1286,6 +1412,7 @@ mod tests {
     use super::*;
     use crate::pipeline::SimulatedBackend;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
     use tinshell_app::AppIdentity;
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_ui::{Key, Modifiers};
@@ -1714,6 +1841,252 @@ mod tests {
             }
         }
         assert!(advanced, "animation frames did not advance the fingerprint");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn neighbour_preload_schedules_after_delay_and_follows_ring_steps() {
+        let dir = scratch("preload");
+        let mut paths = Vec::new();
+        for name in ["a.png", "b.png", "c.png"] {
+            let path = dir.join(name);
+            std::fs::write(&path, png_bytes()).unwrap();
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let mut state = app(&dir);
+        assert!(state.ring_path(&paths[0]));
+        let id = state.active_window_id().unwrap();
+        state.now_ms = 0.0;
+        state.tick(100.0);
+        assert!(state.still_cache.get(&paths[1]).is_none());
+        state.tick(160.0);
+        assert!(state.still_cache.get(&paths[1]).is_some());
+        state.step_active_viewer(1);
+        assert_eq!(state.window_state(id).unwrap().path, paths[1]);
+        state.tick(320.0);
+        assert!(state.still_cache.get(&paths[2]).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touch_scrub_updates_position_and_cancel_restores_rate() {
+        let dir = scratch("touch");
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        state.window_state_mut(id).unwrap().duration = Some(60.0);
+        state.window_state_mut(id).unwrap().controls.visible = true;
+        state.windows[0].pipeline.set_speed(1.5);
+        let layout = state.layout_for(id).unwrap();
+        let seek = layout.seek.unwrap();
+        let touch = |phase: TouchPhase, x: f64, y: f64| WindowEvent::Touch {
+            window: tinshell_app::WindowId(1),
+            phase,
+            id: 1,
+            x,
+            y,
+        };
+        let y = seek.y + seek.height / 2.0;
+        state.window_event(
+            &key,
+            &touch(TouchPhase::Down, seek.x + seek.width * 0.25, y),
+        );
+        assert!(state.window_state(id).unwrap().scrubbing);
+        state.window_event(
+            &key,
+            &touch(
+                TouchPhase::Motion,
+                seek.x + seek.width * 0.75,
+                seek.y - 40.0,
+            ),
+        );
+        assert!(state.windows[0].pipeline.status().speed < 1.5);
+        state.window_event(
+            &key,
+            &touch(
+                TouchPhase::Cancel,
+                seek.x + seek.width * 0.75,
+                seek.y - 40.0,
+            ),
+        );
+        assert!(!state.window_state(id).unwrap().scrubbing);
+        assert!((state.windows[0].pipeline.status().speed - 1.5).abs() < 1e-6);
+        assert!(!state.window_state(id).unwrap().hover_name);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refresh_view_marks_the_render_fingerprint_current() {
+        let dir = scratch("refresh-view");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let before = state.render_fingerprint();
+        state.refresh_view();
+        assert_ne!(state.render_fingerprint(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn start_dbus_fixture(name: &str) -> (std::process::Child, std::path::PathBuf, String) {
+        use std::process::{Command, Stdio};
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-media-dbus-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("bus.sock");
+        let address = format!("unix:path={}", sock.display());
+        let stderr = std::fs::File::create(dir.join("dbus.stderr")).unwrap();
+        let mut child = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--print-address=1",
+                "--nopidfile",
+                &format!("--address={address}"),
+            ])
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("private dbus-daemon starts");
+        let stdout = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = sender.send(line.trim().to_string());
+        });
+        let printed = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_default();
+        assert!(printed.starts_with("unix:path="), "dbus-daemon address");
+        (child, dir, printed)
+    }
+
+    fn start_fake_portal(address: String, uri: String) -> mpsc::Receiver<String> {
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_DESTINATION, HEADER_MEMBER, HEADER_SENDER, Message, SessionBus,
+            TYPE_METHOD_CALL,
+        };
+        let (ready, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bus = SessionBus::connect_address(&address).unwrap();
+            bus.request_name(crate::picker::PORTAL_BUS).unwrap();
+            let _ = ready.send(crate::picker::request_path(bus.unique_name(), "ready"));
+            loop {
+                let message = match bus.read_message() {
+                    Ok(Some(message)) => message,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if message.msg_type != TYPE_METHOD_CALL
+                    || message.header_string(HEADER_MEMBER) != Some("OpenFile")
+                {
+                    continue;
+                }
+                let sender = message
+                    .header_string(HEADER_SENDER)
+                    .unwrap_or_default()
+                    .to_string();
+                let values = message.body_values().unwrap();
+                let token = match values.first() {
+                    Some(DbusValue::Struct(fields)) => match fields.get(2) {
+                        Some(DbusValue::Dict(entries)) => {
+                            entries.iter().find_map(|(key, value)| match (key, value) {
+                                (DbusValue::String(key), DbusValue::Variant(_, inner))
+                                    if key == "handle_token" =>
+                                {
+                                    match inner.as_ref() {
+                                        DbusValue::String(token) => Some(token.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .unwrap_or_default();
+                let request = crate::picker::request_path(&sender, &token);
+                let serial = bus.allocate_serial();
+                let reply = Message::method_return(
+                    serial,
+                    message.serial,
+                    "o",
+                    &[DbusValue::ObjectPath(request.clone())],
+                )
+                .unwrap()
+                .set_header(HEADER_DESTINATION, DbusValue::String(sender));
+                bus.write_message(&reply).unwrap();
+                let results = DbusValue::Dict(vec![(
+                    DbusValue::String("uris".to_string()),
+                    DbusValue::Variant(
+                        "as".to_string(),
+                        Box::new(DbusValue::Array(vec![DbusValue::String(uri.clone())])),
+                    ),
+                )]);
+                let signal = Message::signal_message(
+                    bus.allocate_serial(),
+                    &request,
+                    crate::picker::REQUEST_IFACE,
+                    "Response",
+                    "ua{sv}",
+                    &[DbusValue::UInt32(0), results],
+                )
+                .unwrap();
+                bus.write_message(&signal).unwrap();
+                break;
+            }
+        });
+        ready_rx
+    }
+
+    #[test]
+    fn empty_window_raises_portal_prompt_and_loads_the_picked_file() {
+        let dir = scratch("portal-pick");
+        let image = photo(&dir);
+        let (mut daemon, dbus_dir, address) = start_dbus_fixture("picker");
+        let ready = start_fake_portal(address.clone(), format!("file://{image}"));
+        let _ = ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut state = app(&dir);
+        state.set_picker_bus_address(Some(address));
+        state.open_path(None).unwrap();
+        let id = state.active_window_id().unwrap();
+        assert!(state.window_state(id).unwrap().empty);
+        assert!(!state.window_state(id).unwrap().prompted);
+        let key = format!("media-{id}");
+        let configure = WindowEvent::Configure {
+            window: tinshell_app::WindowId(1),
+            width: 670,
+            height: 380,
+        };
+        state.window_event(&key, &configure);
+        assert!(state.window_state(id).unwrap().prompted);
+        state.window_event(&key, &configure);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.window_state(id).unwrap().empty && std::time::Instant::now() < deadline {
+            state.tick(state.now_ms + 20.0);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !state.window_state(id).unwrap().empty,
+            "picked file never loaded"
+        );
+        assert_eq!(state.window_state(id).unwrap().path, image);
+        assert_eq!(
+            state.window_state(id).unwrap().mode,
+            MediaWindowMode::Viewer
+        );
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        let _ = std::fs::remove_dir_all(dbus_dir);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

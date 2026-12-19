@@ -11,6 +11,7 @@ pub mod config;
 pub mod gstreamer;
 pub mod mpris;
 pub mod path;
+pub mod picker;
 pub mod pipeline;
 pub mod render;
 pub mod style;
