@@ -2,7 +2,7 @@
 
 use cairo::{FontSlant, FontWeight};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle};
-use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, TextBuffer, UiError};
 
 use crate::config::{ConfigColour, DockConfig};
 
@@ -133,8 +133,11 @@ pub(crate) enum RowKind {
         label: String,
         label_is_emoji: bool,
         value: String,
+        placeholder: Option<String>,
         hovered: bool,
         focused: bool,
+        cursor: Option<usize>,
+        selection: Option<(usize, usize)>,
     },
     PasswordEntry {
         placeholder: String,
@@ -450,8 +453,11 @@ fn draw_inline_entry_row(
     label: &str,
     label_is_emoji: bool,
     value: &str,
+    placeholder: Option<&str>,
     hovered: bool,
     focused: bool,
+    cursor: Option<usize>,
+    selection: Option<(usize, usize)>,
 ) {
     let menu = &config.appearance.menu;
     let content_left = row_rect.x + ROW_L;
@@ -478,7 +484,13 @@ fn draw_inline_entry_row(
         .with_wrap_width((content_right - (label_x + label_w + 12.0)).max(0.0));
     let mut value_style = value_style;
     value_style.family = config.fonts.family.clone();
-    let value_layout = canvas.pango_layout_logical(value, &value_style);
+    let empty = value.is_empty();
+    let shown = if empty {
+        placeholder.unwrap_or("")
+    } else {
+        value
+    };
+    let value_layout = canvas.pango_layout_logical(shown, &value_style);
     let metrics = canvas.layout_metrics(&value_layout);
     let (_, pixel_h) = canvas.layout_pixel_size(&value_layout);
     let value_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
@@ -488,11 +500,43 @@ fn draw_inline_entry_row(
     canvas.draw_layout(value_x, value_y, &value_layout);
     if focused {
         let sel_h = (metrics.logical_height - 0.2).ceil();
-        canvas.fill_rect(
-            Rect::new(value_x, value_y, metrics.logical_width.round(), sel_h),
-            Paint::new(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0),
-        );
-        canvas.draw_layout(value_x, value_y, &value_layout);
+        let band = Paint::new(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0);
+        if !empty && let Some((start, end)) = selection {
+            if start == 0 && end == value.chars().count() {
+                canvas.fill_rect(
+                    Rect::new(value_x, value_y, metrics.logical_width.round(), sel_h),
+                    band,
+                );
+                canvas.draw_layout(value_x, value_y, &value_layout);
+            } else {
+                let prefix_width = |count: usize| {
+                    let prefix: String = value.chars().take(count).collect();
+                    let prefix_layout = canvas.pango_layout_logical(&prefix, &value_style);
+                    canvas.layout_metrics(&prefix_layout).logical_width
+                };
+                let x0 = value_x + prefix_width(start);
+                let x1 = value_x + prefix_width(end);
+                let width = (x1 - x0).max(0.0);
+                canvas.fill_rect(Rect::new(x0, value_y, width, sel_h), band);
+                canvas.draw_layout_clipped(
+                    value_x,
+                    value_y,
+                    x0,
+                    value_y,
+                    width,
+                    sel_h,
+                    &value_layout,
+                );
+            }
+        } else if !empty && let Some(index) = cursor {
+            let prefix: String = value.chars().take(index).collect();
+            let prefix_layout = canvas.pango_layout_logical(&prefix, &value_style);
+            let caret_x = value_x + canvas.layout_metrics(&prefix_layout).logical_width;
+            canvas.fill_rect(
+                Rect::new(caret_x, value_y, 1.0, metrics.logical_height),
+                paint(menu.text, menu.text.alpha.min(1.0)),
+            );
+        }
     }
 }
 
@@ -663,8 +707,12 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
             label,
             label_is_emoji,
             value,
+            placeholder,
             hovered,
             focused,
+            cursor,
+            selection,
+            ..
         } => {
             draw_inline_entry_row(
                 canvas,
@@ -673,8 +721,11 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
                 label,
                 *label_is_emoji,
                 value,
+                placeholder.as_deref(),
                 row.hovered || *hovered,
                 *focused,
+                *cursor,
+                *selection,
             );
         }
         RowKind::PasswordEntry {
@@ -956,7 +1007,32 @@ pub struct BluetoothMenuView {
     pub error: Option<String>,
 }
 
-/// Action bound to a menu row body or its trailing button.
+/// Editable fields of the screengrab settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreengrabField {
+    Dir,
+    JpegQuality,
+    FrameRate,
+    NameTemplate,
+}
+
+/// Active inline edit in the screengrab settings menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuEdit {
+    pub field: ScreengrabField,
+    pub buffer: TextBuffer,
+}
+
+impl MenuEdit {
+    pub fn new(field: ScreengrabField, text: &str) -> Self {
+        Self {
+            field,
+            buffer: TextBuffer::with_text(text),
+        }
+    }
+}
+
+/// Action bound to a menu row body or its trailing button./// Action bound to a menu row body or its trailing button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     WifiClick {
@@ -987,6 +1063,9 @@ pub enum MenuAction {
         key: String,
     },
     SgReset,
+    SgEdit {
+        field: ScreengrabField,
+    },
     Capture {
         mode: String,
     },
@@ -1325,6 +1404,7 @@ fn screengrab_quality_label(quality: &str) -> String {
 pub(crate) fn screengrab_settings_model(
     config: &DockConfig,
     hovered_row: Option<usize>,
+    edit: Option<&MenuEdit>,
 ) -> MenuModel {
     let icons = &config.appearance.icons;
     let sg = &config.screengrab;
@@ -1333,19 +1413,50 @@ pub(crate) fn screengrab_settings_model(
         bindings: Vec::new(),
     };
     let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
+    let entry_row = |label: &str,
+                     label_is_emoji: bool,
+                     field: ScreengrabField,
+                     value: String,
+                     placeholder: &str|
+     -> (RowKind, Option<MenuAction>) {
+        let (value, focused, cursor, selection) = match edit.filter(|edit| edit.field == field) {
+            Some(edit) => (
+                edit.buffer.text().to_string(),
+                true,
+                Some(edit.buffer.cursor()),
+                edit.buffer.selection(),
+            ),
+            None => (value, false, None, None),
+        };
+        (
+            RowKind::Entry {
+                label: label.to_string(),
+                label_is_emoji,
+                value,
+                placeholder: Some(placeholder.to_string()),
+                hovered: false,
+                focused,
+                cursor,
+                selection,
+            },
+            Some(MenuAction::SgEdit { field }),
+        )
+    };
+    let index = model.rows.len();
+    let (kind, action) = entry_row(
+        &icons.screengrab_storage,
+        true,
+        ScreengrabField::Dir,
+        sg.dir.clone(),
+        "~/Pictures/ScreenCaptures",
+    );
     push_menu_row(
         &mut model,
         Row {
-            kind: RowKind::Entry {
-                label: icons.screengrab_storage.clone(),
-                label_is_emoji: true,
-                value: sg.dir.clone(),
-                hovered: hovered_row == Some(0),
-                focused: true,
-            },
-            hovered: hovered_row == Some(0),
+            kind,
+            hovered: hovered_row == Some(index),
         },
-        None,
+        action,
         None,
     );
     push_menu_row(
@@ -1366,19 +1477,21 @@ pub(crate) fn screengrab_settings_model(
         None,
     );
     if sg.format.eq_ignore_ascii_case("jpg") || sg.format.eq_ignore_ascii_case("jpeg") {
+        let index = model.rows.len();
+        let (kind, action) = entry_row(
+            "JPEG quality",
+            false,
+            ScreengrabField::JpegQuality,
+            format!("{}", sg.jpeg_quality.round() as i64),
+            "1-100",
+        );
         push_menu_row(
             &mut model,
             Row {
-                kind: RowKind::Entry {
-                    label: "JPEG quality".into(),
-                    label_is_emoji: false,
-                    value: format!("{}", sg.jpeg_quality.round() as i64),
-                    hovered: false,
-                    focused: false,
-                },
-                hovered: false,
+                kind,
+                hovered: hovered_row == Some(index),
             },
-            None,
+            action,
             None,
         );
     }
@@ -1399,21 +1512,21 @@ pub(crate) fn screengrab_settings_model(
         }),
         None,
     );
+    let index = model.rows.len();
+    let (kind, action) = entry_row(
+        "Frame rate",
+        false,
+        ScreengrabField::FrameRate,
+        format!("{}", sg.framerate.round() as i64),
+        "fps",
+    );
     push_menu_row(
         &mut model,
-        row_menu(
-            None,
-            "Frame rate",
-            Status::Label(format!("{}", sg.framerate.round() as i64)),
-            false,
-            false,
-            None,
-            Role::Muted,
-            false,
-        ),
-        Some(MenuAction::SgCycle {
-            key: "framerate".into(),
-        }),
+        Row {
+            kind,
+            hovered: hovered_row == Some(index),
+        },
+        action,
         None,
     );
     push_menu_row(
@@ -1480,19 +1593,21 @@ pub(crate) fn screengrab_settings_model(
         None,
         None,
     );
+    let index = model.rows.len();
+    let (kind, action) = entry_row(
+        "Filename",
+        false,
+        ScreengrabField::NameTemplate,
+        sg.name_template.clone(),
+        "capture-%Y%m%d-%H%M%S",
+    );
     push_menu_row(
         &mut model,
         Row {
-            kind: RowKind::Entry {
-                label: "Filename".into(),
-                label_is_emoji: false,
-                value: sg.name_template.clone(),
-                hovered: false,
-                focused: false,
-            },
-            hovered: false,
+            kind,
+            hovered: hovered_row == Some(index),
         },
-        None,
+        action,
         None,
     );
     push_menu_row(

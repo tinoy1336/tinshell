@@ -2602,6 +2602,61 @@ mod tests {
         )
     }
 
+    fn scroll_menu_to_row(app: &mut DockApp, row: usize) {
+        let model = app.live_menu_model().expect("menu model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
+        let content = model.rows.len() as f64 * crate::menu::ROW_HEIGHT;
+        let max_scroll = (content - inner_h).max(0.0);
+        let target = row as f64 * crate::menu::ROW_HEIGHT;
+        app.menus.scroll = target.min(max_scroll);
+        app.menus.panel_rect = Some(panel);
+        let _ = clip_top;
+    }
+
+    fn menu_press(app: &mut DockApp, x: f64, y: f64, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            now_ms,
+        );
+    }
+
+    fn settings_row(app: &DockApp, label: &str) -> usize {
+        app.live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.kind,
+                    crate::menu::RowKind::Entry { label: row_label, .. }
+                        if row_label == label
+                )
+            })
+            .unwrap_or_else(|| panic!("settings row {label}"))
+    }
+
+    fn menu_row(app: &DockApp, text: &str) -> usize {
+        app.live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.kind,
+                    crate::menu::RowKind::Menu { text: row_text, .. } if row_text == text
+                )
+            })
+            .unwrap_or_else(|| panic!("menu row {text}"))
+    }
+
     #[test]
     fn wifi_menu_row_click_opens_password_entry_and_submit_connects() {
         let mut app = app("wifi-menu-flow");
@@ -2778,6 +2833,129 @@ mod tests {
                 .iter()
                 .any(|call| { call["domain"] == "screengrab" && call["member"] == "takeStill" })
         );
+    }
+
+    #[test]
+    fn screengrab_settings_inline_entries_edit_commit_cancel_and_keep_controls() {
+        let mut app = app("settings-edit");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+
+        let storage_label = app.typed_config.appearance.icons.screengrab_storage.clone();
+        let row = settings_row(&app, &storage_label);
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 50);
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        for ch in "/tmp/shots".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        assert!(app.menu_key(0xff0d));
+        assert_eq!(app.typed_config.screengrab.dir, "/tmp/shots");
+        assert_eq!(
+            app.config.get("screengrab.dir"),
+            Some(&serde_json::json!("/tmp/shots"))
+        );
+
+        let row = settings_row(&app, "Filename");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 100);
+        assert!(matches!(
+            app.menus.edit.as_ref().map(|edit| edit.field),
+            Some(crate::menu::ScreengrabField::NameTemplate)
+        ));
+        for ch in "abc".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        assert!(app.menu_key(0xff08));
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "");
+        for ch in "shot".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        assert!(app.menu_key(0xff08));
+        assert!(app.menu_key('t' as u32));
+        assert!(app.menu_key(0xff0d));
+        assert_eq!(app.typed_config.screengrab.name_template, "shot");
+        assert_eq!(
+            app.config.get("screengrab.nameTemplate"),
+            Some(&serde_json::json!("shot"))
+        );
+        assert!(app.menus.edit.is_none());
+
+        let row = settings_row(&app, "Filename");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 200);
+        assert!(app.menu_key('-' as u32));
+        assert!(app.menu_key('x' as u32));
+        assert!(app.menu_key(0xff1b));
+        assert_eq!(app.typed_config.screengrab.name_template, "shot");
+        assert!(app.menus.edit.is_none());
+
+        app.config
+            .set("screengrab.format", serde_json::json!("jpg"))
+            .unwrap();
+        app.sync_config();
+        app.sync_open_menu_panel();
+        let row = settings_row(&app, "JPEG quality");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 300);
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        for ch in "999".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        assert!(app.menu_key(0xff0d));
+        assert_eq!(app.typed_config.screengrab.jpeg_quality, 100.0);
+
+        let row = settings_row(&app, "Frame rate");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 400);
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        for ch in "300".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        assert!(app.menu_key(0xff0d));
+        assert_eq!(app.typed_config.screengrab.framerate, 240.0);
+
+        let row = menu_row(&app, "Still format");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 500);
+        assert_eq!(app.typed_config.screengrab.format, "png");
+
+        let row = menu_row(&app, "Record audio");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        let before_audio = app.typed_config.screengrab.audio;
+        menu_press(&mut app, x, y, 600);
+        assert_ne!(app.typed_config.screengrab.audio, before_audio);
+
+        app.apply_menu_action(crate::menu::MenuAction::SgReset, 700);
+        let defaults = crate::config::DockConfig::default();
+        assert_eq!(
+            app.typed_config.screengrab.name_template,
+            defaults.screengrab.name_template
+        );
+        assert_eq!(
+            app.typed_config.screengrab.jpeg_quality,
+            defaults.screengrab.jpeg_quality
+        );
+        assert_eq!(
+            app.typed_config.screengrab.framerate,
+            defaults.screengrab.framerate
+        );
+        assert_eq!(app.typed_config.screengrab.audio, defaults.screengrab.audio);
     }
 
     #[test]

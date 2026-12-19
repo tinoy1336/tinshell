@@ -63,6 +63,7 @@ pub struct MenuState {
     pub hovered_row: Option<usize>,
     pub scroll: f64,
     pub capture_video: bool,
+    pub edit: Option<crate::menu::MenuEdit>,
 }
 
 impl MenuState {
@@ -82,6 +83,7 @@ impl MenuState {
         self.hovered_row = None;
         self.scroll = 0.0;
         self.capture_video = false;
+        self.edit = None;
         true
     }
 
@@ -91,6 +93,7 @@ impl MenuState {
         self.hovered_row = None;
         self.scroll = 0.0;
         self.capture_video = false;
+        self.edit = None;
     }
 
     pub fn debug_info(&self, config: &DockConfig) -> String {
@@ -1082,6 +1085,7 @@ impl DockApp {
             MenuKind::ScreengrabSettings => Some(crate::menu::screengrab_settings_model(
                 &self.typed_config,
                 self.menus.hovered_row,
+                self.menus.edit.as_ref(),
             )),
             MenuKind::ScreengrabCapture => None,
         }
@@ -1160,6 +1164,9 @@ impl DockApp {
     /// Run one menu row action against the backend or config.
     pub fn apply_menu_action(&mut self, action: crate::menu::MenuAction, now_ms: u64) {
         let now = now_ms as f64;
+        if !matches!(action, crate::menu::MenuAction::SgEdit { .. }) {
+            self.menus.edit = None;
+        }
         match action {
             crate::menu::MenuAction::WifiClick { ssid, security } => {
                 if self.models.wifi.connecting.is_some() {
@@ -1329,6 +1336,17 @@ impl DockApp {
             crate::menu::MenuAction::SgCycle { key } => self.cycle_screengrab_setting(&key),
             crate::menu::MenuAction::SgToggle { key } => self.toggle_screengrab_setting(&key),
             crate::menu::MenuAction::SgReset => self.reset_screengrab_settings(),
+            crate::menu::MenuAction::SgEdit { field } => {
+                if !self
+                    .menus
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.field == field)
+                {
+                    let text = screengrab_field_text(field, &self.typed_config.screengrab);
+                    self.menus.edit = Some(crate::menu::MenuEdit::new(field, &text));
+                }
+            }
             crate::menu::MenuAction::Capture { mode } => {
                 let video = self.menus.capture_video || self.models.screengrab.recording;
                 let _ = self.run_capture(&mode, video, now);
@@ -1353,7 +1371,75 @@ impl DockApp {
         if self.menus.open == Some(MenuKind::Wifi) && self.models.wifi.password_for.is_some() {
             return self.wifi_password_key(keysym, modifiers, utf8);
         }
+        if self.menus.open == Some(MenuKind::ScreengrabSettings) && self.menus.edit.is_some() {
+            return self.settings_edit_key(keysym, modifiers, utf8);
+        }
         false
+    }
+
+    fn settings_edit_key(
+        &mut self,
+        keysym: u32,
+        modifiers: KeyModifiers,
+        utf8: Option<&str>,
+    ) -> bool {
+        if matches!(keysym, 0xff0d | 0xff8d) {
+            self.commit_menu_edit();
+            self.sync_open_menu_panel();
+            self.refresh_live_samples();
+            return true;
+        }
+        if keysym == 0xff1b {
+            self.menus.edit = None;
+            self.sync_open_menu_panel();
+            self.refresh_live_samples();
+            return true;
+        }
+        if let Some(key) = menu_key_from_event(keysym, modifiers, utf8)
+            && let Some(edit) = self.menus.edit.as_mut()
+        {
+            let changed = edit.buffer.handle_key(&key, &ui_modifiers(modifiers));
+            if changed {
+                self.refresh_live_samples();
+            }
+        }
+        true
+    }
+
+    fn commit_menu_edit(&mut self) {
+        let Some(edit) = self.menus.edit.clone() else {
+            return;
+        };
+        let text = edit.buffer.text().trim().to_string();
+        let (path, value) = match edit.field {
+            crate::menu::ScreengrabField::Dir => {
+                if text.is_empty() {
+                    return;
+                }
+                ("screengrab.dir", Value::String(text))
+            }
+            crate::menu::ScreengrabField::NameTemplate => {
+                if text.is_empty() {
+                    return;
+                }
+                ("screengrab.nameTemplate", Value::String(text))
+            }
+            crate::menu::ScreengrabField::JpegQuality => {
+                let Some(number) = parse_leading_i64(&text) else {
+                    return;
+                };
+                ("screengrab.jpegQuality", Value::from(number.clamp(1, 100)))
+            }
+            crate::menu::ScreengrabField::FrameRate => {
+                let Some(number) = parse_leading_i64(&text) else {
+                    return;
+                };
+                ("screengrab.framerate", Value::from(number.clamp(1, 240)))
+            }
+        };
+        let _ = self.config.set(path, value);
+        self.menus.edit = None;
+        self.sync_config();
     }
 
     fn wifi_password_key(
@@ -1670,6 +1756,38 @@ fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
         "tablet" => 1000.0,
         other => poll_interval_ms(config, other),
     }
+}
+
+fn screengrab_field_text(
+    field: crate::menu::ScreengrabField,
+    sg: &crate::config::ScreengrabConfig,
+) -> String {
+    match field {
+        crate::menu::ScreengrabField::Dir => sg.dir.clone(),
+        crate::menu::ScreengrabField::JpegQuality => {
+            format!("{}", sg.jpeg_quality.round() as i64)
+        }
+        crate::menu::ScreengrabField::FrameRate => format!("{}", sg.framerate.round() as i64),
+        crate::menu::ScreengrabField::NameTemplate => sg.name_template.clone(),
+    }
+}
+
+fn parse_leading_i64(text: &str) -> Option<i64> {
+    let trimmed = text.trim_start();
+    let mut digits = String::new();
+    for (index, ch) in trimmed.chars().enumerate() {
+        if index == 0 && matches!(ch, '+' | '-') {
+            digits.push(ch);
+        } else if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() || digits == "+" || digits == "-" {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn ui_modifiers(modifiers: KeyModifiers) -> UiModifiers {

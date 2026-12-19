@@ -12,8 +12,9 @@ use crate::config::{ClockLayout, ClockMode, DockConfig};
 use crate::layout::{Axis, DockGeometry, RowAlign, dock_geometry};
 use crate::live::{LiveApplet, StepIcon};
 use crate::menu::{
-    BluetoothMenuView, BtDevice, WifiMenuView, WifiNet, bluetooth_menu_model,
-    render_capture_overlay_png, render_menu_png, screengrab_settings_model, wifi_menu_model,
+    BluetoothMenuView, BtDevice, MenuEdit, ScreengrabField, WifiMenuView, WifiNet,
+    bluetooth_menu_model, render_capture_overlay_png, render_menu_png, screengrab_settings_model,
+    wifi_menu_model,
 };
 use crate::panels::value_to_icon_centre_y;
 use crate::render::{
@@ -1400,13 +1401,13 @@ fn render_menu_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
         "dock-menu-fade-f11-t180ms" => Some(render_menu_fade(&config, 180.0)),
         "dock-menu-screengrab-settings-open" => Some(render_menu_png(
             &config,
-            &screengrab_settings_model(&config, None).rows,
+            &screengrab_settings_model(&config, None, Some(&focused_dir_edit(&config))).rows,
             0.0,
             None,
         )),
         "dock-menu-screengrab-settings-row-hover" => Some(render_menu_png(
             &config,
-            &screengrab_settings_model(&config, Some(0)).rows,
+            &screengrab_settings_model(&config, Some(0), Some(&focused_dir_edit(&config))).rows,
             0.0,
             None,
         )),
@@ -1430,6 +1431,12 @@ fn render_menu_fade(config: &DockConfig, phase_ms: f64) -> Result<Vec<u8>, UiErr
     let view = fixture_wifi_view("dock-menu-wifi-open");
     let model = wifi_menu_model(config, &view, None);
     render_menu_png(config, &model.rows, 0.0, Some(phase_ms))
+}
+
+fn focused_dir_edit(config: &DockConfig) -> MenuEdit {
+    let mut edit = MenuEdit::new(ScreengrabField::Dir, &config.screengrab.dir);
+    edit.buffer.select_all();
+    edit
 }
 
 fn fixture_wifi_view(id: &str) -> WifiMenuView {
