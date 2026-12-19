@@ -2,8 +2,7 @@
 //!
 //! BlueZ does not remember adapter power across reboots, so the user's choice
 //! is persisted in the `bluetooth` state store and re-applied when the applet
-//! starts. Device enumeration and ordering follow the old domain so the menu
-//! lists the same rows in the same order.
+//! starts. Device enumeration lists the same rows in the same menu order.
 
 use std::path::PathBuf;
 

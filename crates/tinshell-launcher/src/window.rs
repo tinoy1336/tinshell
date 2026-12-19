@@ -1656,7 +1656,7 @@ impl LauncherWindow {
         .to_string()
     }
 
-    /// Am I over the card at this point?
+    /// True when the point lies over the card.
     pub fn point_in_card(
         &self,
         point: tinshell_draw::Point,

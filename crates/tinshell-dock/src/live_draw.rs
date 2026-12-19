@@ -1,6 +1,6 @@
 //! Live Cairo/Pango drawing for applet panels and icons.
 //!
-//! Formulas mirror the captured parity renderer but read the live config sizes
+//! Formulas mirror the captured reference renderer but read the live config sizes
 //! and the backend samples each frame.
 
 use cairo::{FillRule, FontSlant, FontWeight};

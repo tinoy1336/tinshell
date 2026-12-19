@@ -1,7 +1,7 @@
 //! Shared app runtime, command dispatch and Wayland window hosting for
 //! tinshell v2 apps.
 //!
-//! Every app exposes a [`CommandRegistry`] over the new IPC protocol, receives
+//! Every app exposes a [`CommandRegistry`] over the IPC protocol, receives
 //! timers, service events, window events and IPC requests through [`Runtime`],
 //! and resolves paths and names through [`AppIdentity`]. Headless tests drive
 //! [`TimerQueue`] and command dispatch without a compositor connection.

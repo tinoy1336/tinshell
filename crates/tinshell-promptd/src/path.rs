@@ -318,7 +318,7 @@ impl PathAutofill {
         self.hidden = 0;
     }
 
-    /// Observe a user edit; our own fills do not invalidate the cycle.
+    /// Observe a user edit; the editor's own fills do not invalidate the cycle.
     pub fn on_input(&mut self, text: &str) {
         if self.last_applied.as_deref() == Some(text) || text.is_empty() {
             return;

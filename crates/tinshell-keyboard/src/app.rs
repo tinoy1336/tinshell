@@ -1084,7 +1084,7 @@ impl KeyboardApp {
         }
     }
 
-    /// Test helper for pressing a labeled key in the active frame.
+    /// Test helper for pressing a labelled key in the active frame.
     pub fn press_label(&mut self, label: &str, width: f64) -> bool {
         let Some(frame) = self.frame(width) else {
             return false;

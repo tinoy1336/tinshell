@@ -1,7 +1,7 @@
 //! Command, framing and routing protocol for tinshell v2.
 //!
-//! The command bus replaces the AGS request transport. Every request and reply
-//! is one length-prefixed JSON frame on a Unix socket. Requests carry a
+//! Every request and reply is one length-prefixed JSON frame on a Unix socket.
+//! Requests carry a
 //! version, a correlation id and a call; replies carry the same id and one of
 //! text, JSON or a structured error.
 //!

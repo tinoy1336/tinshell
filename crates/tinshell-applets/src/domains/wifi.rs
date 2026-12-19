@@ -1,8 +1,7 @@
 //! Wifi applet backend domain.
 //!
 //! Status comes from NetworkManager D-Bus properties when available; menu
-//! operations drive `nmcli`. Parsers and error wording follow the old domain so
-//! menus, probes and scripts observe the same values.
+//! operations drive `nmcli`. Parsers and error wording keep menus, probes and scripts on the same values.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

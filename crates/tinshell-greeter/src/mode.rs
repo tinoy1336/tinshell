@@ -53,7 +53,7 @@ impl RunMode {
     }
 }
 
-/// Parse a preview value as the old `preview.sh` did.
+/// Parse a preview value: `1` or `login` for the login preview, `lock` for the lock preview.
 pub fn preview_mode_arg(value: &str) -> Option<RunMode> {
     match value {
         "login" | "1" => Some(RunMode::PreviewLogin),

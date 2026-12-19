@@ -1665,7 +1665,7 @@ pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
     None
 }
 
-/// Draw a sample using a production step position helper for fixture parity.
+/// Draw a sample using a production step position helper for a captured fixture render.
 pub fn step_position(
     config: &DockConfig,
     geometry: &DockGeometry,
