@@ -799,7 +799,7 @@ impl NotificationsApp {
                     self.apply_centre_action(action);
                 }
                 PointerKind::Axis { dy, .. } if *dy != 0.0 => {
-                    let _ = self.centre.scroll_by(*dy);
+                    let _ = self.centre.scroll_frame_by(*dy);
                 }
                 PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
             },
@@ -821,7 +821,7 @@ impl NotificationsApp {
                         touch.dragging = true;
                     }
                     if touch.dragging && dy != 0.0 {
-                        let _ = self.centre.scroll_by(dy);
+                        let _ = self.centre.scroll_frame_by(dy);
                     }
                 }
                 tinshell_app::TouchPhase::Up => {
@@ -1517,13 +1517,7 @@ mod tests {
         }
         app.show_centre();
         let window = tinshell_app::WindowId(1);
-        let title = app.centre.title_rect;
-        let clear_x = title.right() - crate::centre::WIDGET_PAD - crate::centre::CONTROL_BOX;
-        let dnd_x = clear_x - crate::centre::CONTROL_BOX / 2.0;
-        let dnd_y = title.y
-            + crate::centre::WIDGET_MARGIN_Y
-            + crate::centre::WIDGET_PAD
-            + crate::centre::CONTROL_BOX / 2.0;
+        let (dnd_x, dnd_y) = app.centre.scene_point(434.0, 34.0);
         app.window_event(
             "centre",
             &WindowEvent::Touch {
@@ -1582,6 +1576,70 @@ mod tests {
         );
         assert!(app.centre.scroll.offset > before);
         assert!(app.centre_visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn centre_pointer_events_use_the_v1_scene_hit_map() {
+        let (env, dir) = test_env("centre-pointer");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let mut first = NotificationInput::new("chat", "one", "body");
+        first.actions.push(NotificationAction {
+            id: "open".into(),
+            label: "Open".into(),
+        });
+        app.accept_notification(first, 1_000);
+        app.accept_notification(NotificationInput::new("chat", "two", "body"), 2_000);
+        app.show_centre();
+        let bindings = app.window_bindings();
+        let centre = bindings.iter().find(|b| b.key == "centre").unwrap();
+        let tinshell_window::WindowKind::Layer(layer) = &centre.spec.kind else {
+            panic!("expected layer window");
+        };
+        assert_eq!(
+            (layer.width, layer.height),
+            (
+                tinshell_window::SurfaceDimension::Px(484),
+                tinshell_window::SurfaceDimension::Px(app.centre.panel.height as u32)
+            )
+        );
+        let window = tinshell_app::WindowId(1);
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window,
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        };
+        let (dnd_x, dnd_y) = app.centre.scene_point(434.0, 34.0);
+        app.window_event("centre", &pointer(PointerKind::Motion, dnd_x, dnd_y));
+        assert_eq!(
+            app.centre.hovered_hit,
+            Some(crate::centre::CentreHit::DndToggle)
+        );
+        app.window_event("centre", &pointer(PointerKind::Press(0x110), dnd_x, dnd_y));
+        assert!(app.dnd());
+        let (hx, hy) = app.centre.scene_point(100.0, 80.0);
+        app.window_event("centre", &pointer(PointerKind::Press(0x110), hx, hy));
+        assert!(app.centre.expanded_key.is_none());
+        app.window_event("centre", &pointer(PointerKind::Press(0x110), hx, hy));
+        assert_eq!(app.centre.expanded_key.as_deref(), Some("chat"));
+        let (action_x, action_y) = app.centre.scene_point(80.0, 200.0);
+        app.window_event("centre", &pointer(PointerKind::Motion, action_x, action_y));
+        assert!(matches!(
+            app.centre.hovered_hit,
+            Some(crate::centre::CentreHit::Action { index: 0, .. })
+                | Some(crate::centre::CentreHit::Card { .. })
+        ));
+        let before = app.store.history().len();
+        let (close_x, close_y) = app.centre.scene_point(467.0, 118.0);
+        app.window_event(
+            "centre",
+            &pointer(PointerKind::Press(0x110), close_x, close_y),
+        );
+        assert_eq!(app.store.history().len(), before - 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

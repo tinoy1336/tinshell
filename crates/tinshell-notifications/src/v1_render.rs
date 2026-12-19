@@ -18,7 +18,22 @@ use crate::popups::{PopupSurfaceState, PopupTarget};
 use crate::style::NotificationStyle;
 
 const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
-const CENTRE_SCENE_WIDTH: f64 = 500.0;
+pub(crate) const CENTRE_SCENE_WIDTH: f64 = 500.0;
+pub(crate) const CENTRE_TARGET_WIDTH: f64 = 484.0;
+
+/// Surface dimensions for one centre scene height.
+pub(crate) fn centre_target_size(scene_height: f64) -> (f64, f64) {
+    (CENTRE_TARGET_WIDTH, (scene_height - 16.0).max(1.0))
+}
+
+/// Scene-to-surface scale for one centre scene height.
+pub(crate) fn centre_scale(scene_height: f64) -> (f64, f64) {
+    let (_, target_height) = centre_target_size(scene_height);
+    (
+        f64::from((CENTRE_TARGET_WIDTH / CENTRE_SCENE_WIDTH) as f32),
+        f64::from((target_height / scene_height) as f32),
+    )
+}
 
 fn popup_width(entry: &NotificationEntry, style: &NotificationStyle, has_image: bool) -> f64 {
     if has_image {
@@ -203,19 +218,19 @@ pub fn render_popups_png(
     })
 }
 
-struct CentreCardItem {
-    entry: NotificationEntry,
-    y: f64,
-    height: f64,
-    action: bool,
-    image: Option<String>,
-    body_clip: BodyClip,
+pub(crate) struct CentreCardItem {
+    pub entry: NotificationEntry,
+    pub y: f64,
+    pub height: f64,
+    pub action: bool,
+    pub image: Option<String>,
+    pub body_clip: BodyClip,
 }
 
-struct CentreLayout {
-    cards: Vec<CentreCardItem>,
-    header: Option<(String, String)>,
-    scene_height: f64,
+pub(crate) struct CentreLayout {
+    pub cards: Vec<CentreCardItem>,
+    pub header: Option<(String, String)>,
+    pub scene_height: f64,
 }
 
 fn centre_card_height(
@@ -235,7 +250,7 @@ fn centre_card_height(
     }
 }
 
-fn centre_layout(
+pub(crate) fn centre_layout(
     state: &CentreState,
     history: &[NotificationEntry],
     style: &NotificationStyle,
@@ -336,13 +351,10 @@ fn paint_centre_with(
     history: &[NotificationEntry],
     style: &NotificationStyle,
     now_sec: i64,
-    target_width: f64,
     layout: &CentreLayout,
 ) {
     let scene_height = layout.scene_height;
-    let target_height = scene_height - 16.0;
-    let sx = f64::from((target_width / CENTRE_SCENE_WIDTH) as f32);
-    let sy = f64::from((target_height / scene_height) as f32);
+    let (sx, sy) = centre_scale(scene_height);
     canvas.mark_backdrop_filter();
     let cr = canvas.context();
     let _ = cr.save();
@@ -517,7 +529,7 @@ pub fn centre_render_size(
     style: &NotificationStyle,
 ) -> (f64, f64) {
     let layout = centre_layout(state, history, style);
-    (484.0, (layout.scene_height - 16.0).max(1.0))
+    centre_target_size(layout.scene_height)
 }
 
 pub fn render_centre_surface(
@@ -528,19 +540,10 @@ pub fn render_centre_surface(
     scale: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let layout = centre_layout(state, history, style);
-    let target_width = 484.0;
-    let target_height = (layout.scene_height - 16.0).max(1.0);
+    let (target_width, target_height) = centre_target_size(layout.scene_height);
     let target = RenderTarget::new(target_width, target_height, scale);
     HeadlessSurface::render(target, |canvas| {
-        paint_centre_with(
-            canvas,
-            state,
-            history,
-            style,
-            now_sec,
-            target_width,
-            &layout,
-        );
+        paint_centre_with(canvas, state, history, style, now_sec, &layout);
     })
 }
 
@@ -552,19 +555,10 @@ pub fn render_centre_png(
     scale: f64,
 ) -> Result<Vec<u8>, UiError> {
     let layout = centre_layout(state, history, style);
-    let target_width = 484.0;
-    let target_height = (layout.scene_height - 16.0).max(1.0);
+    let (target_width, target_height) = centre_target_size(layout.scene_height);
     let target = RenderTarget::new(target_width, target_height, scale);
     HeadlessSurface::render_png(target, |canvas| {
-        paint_centre_with(
-            canvas,
-            state,
-            history,
-            style,
-            now_sec,
-            target_width,
-            &layout,
-        );
+        paint_centre_with(canvas, state, history, style, now_sec, &layout);
     })
 }
 

@@ -3,14 +3,9 @@
 #[allow(unused_imports)]
 use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, ScrollState, UiError};
 
-use crate::card::{
-    CardImageOptions, CardVariant, CardVisualState, GROUP_HEADER_HEIGHT, layout_card,
-};
 use crate::notifd::NotificationEntry;
-#[allow(unused_imports)]
-use crate::paint::{PaintAlign, Rect2};
-#[allow(unused_imports)]
-use crate::style::{CONTROL_GLOW_ALPHA, NotificationStyle};
+use crate::paint::Rect2;
+use crate::style::NotificationStyle;
 
 /// Centre horizontal/vertical padding from CSS.
 pub const CENTRE_PAD: f64 = 8.0;
@@ -124,15 +119,7 @@ struct HitRegion {
     hit: CentreHit,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct GroupLayout {
-    key: String,
-    header: Rect2,
-    card_entries: Vec<(u32, f64, f64)>,
-    expanded: bool,
-}
-
-/// Centre panel state and geometry.
+/// Centre panel state and geometry in the rendered v1 scene and surface.
 #[derive(Debug, Clone)]
 pub struct CentreState {
     pub visible: bool,
@@ -154,9 +141,15 @@ pub struct CentreState {
     pub inhibitors_count: usize,
     pub dnd: bool,
     pub list_alloc: f64,
+    scene_height: f64,
+    surface_height: f64,
+    scale_x: f64,
+    scale_y: f64,
+    header_present: bool,
+    list_clip_bottom: f64,
     fixed_hits: Vec<HitRegion>,
     content_hits: Vec<HitRegion>,
-    group_layouts: Vec<GroupLayout>,
+    card_layouts: Vec<(u32, f64, f64)>,
     last_group_sizes: Vec<(String, usize)>,
 }
 
@@ -493,9 +486,15 @@ impl CentreState {
             inhibitors_count: 0,
             dnd: false,
             list_alloc: 0.0,
+            scene_height: 220.0,
+            surface_height: 204.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            header_present: false,
+            list_clip_bottom: 212.0,
             fixed_hits: Vec::new(),
             content_hits: Vec::new(),
-            group_layouts: Vec::new(),
+            card_layouts: Vec::new(),
             last_group_sizes: Vec::new(),
         }
     }
@@ -513,7 +512,7 @@ impl CentreState {
         &mut self,
         history: &[NotificationEntry],
         style: &NotificationStyle,
-        now_sec: i64,
+        _now_sec: i64,
         inhibitors_count: usize,
         dnd: bool,
     ) {
@@ -546,195 +545,125 @@ impl CentreState {
             self.selected_id = None;
         }
 
-        let width = style.centre_width.round();
-        let min_height = style.centre_min_height.round();
-        let max_height = style.centre_max_height.round();
-        let content_width = (width - CENTRE_PAD * 2.0).max(1.0);
-        let list_width = (content_width - LIST_MARGIN_X * 2.0).max(1.0);
-        let card_width = list_width;
-
-        let mut y = CENTRE_PAD;
-        self.inhibitors_height = if inhibitors_count > 0 {
-            let height = WIDGET_MARGIN_Y * 2.0 + WIDGET_PAD * 2.0 + CONTROL_BOX;
-            let rect = Rect2::new(
-                CENTRE_PAD + WIDGET_MARGIN_X,
-                y,
-                (width - CENTRE_PAD * 2.0 - WIDGET_MARGIN_X * 2.0).max(1.0),
-                height,
-            );
-            self.inhibitors_rect = Some(rect);
-            y += height;
-            height
+        let layout = crate::v1_render::centre_layout(self, history, style);
+        let (target_width, target_height) =
+            crate::v1_render::centre_target_size(layout.scene_height);
+        let (sx, sy) = crate::v1_render::centre_scale(layout.scene_height);
+        self.scene_height = layout.scene_height;
+        self.surface_height = target_height;
+        self.scale_x = sx;
+        self.scale_y = sy;
+        self.header_present = layout.header.is_some();
+        self.inhibitors_height = 0.0;
+        self.inhibitors_rect = None;
+        self.applied_height = target_height.round();
+        self.panel = Rect2::new(0.0, 0.0, target_width, target_height);
+        self.title_rect = Rect2::new(16.0 * sx, 20.0 * sy, 468.0 * sx, 28.0 * sy);
+        self.list_top = 60.0 * sy;
+        self.list_clip_bottom = if self.header_present {
+            (layout.scene_height - 8.0).max(60.0)
         } else {
-            self.inhibitors_rect = None;
+            layout.scene_height.min(460.0)
+        };
+        let list_clip_height = (self.list_clip_bottom - 60.0).max(0.0);
+        self.viewport = Rect2::new(8.0 * sx, 60.0 * sy, 484.0 * sx, list_clip_height * sy);
+        let card_heights: Vec<f64> = layout.cards.iter().map(|card| card.height).collect();
+        let total_cards: f64 = card_heights.iter().sum();
+        let scene_content = if layout.cards.is_empty() {
             0.0
-        };
-        let title_height = WIDGET_MARGIN_Y * 2.0 + WIDGET_PAD * 2.0 + CONTROL_BOX;
-        self.title_rect = Rect2::new(
-            CENTRE_PAD + WIDGET_MARGIN_X,
-            y,
-            (width - CENTRE_PAD * 2.0 - WIDGET_MARGIN_X * 2.0).max(1.0),
-            title_height,
-        );
-        y += title_height;
-        let list_top_content = y;
-
-        let mut content_y = 0.0;
-        let mut group_layouts = Vec::new();
-        let mut content_hits = Vec::new();
-        for group in &self.groups {
-            if group.items.len() == 1 {
-                let entry = &group.items[0];
-                let layout = layout_card(
-                    entry,
-                    entry.live,
-                    CardVariant::Centre,
-                    style,
-                    now_sec,
-                    card_width,
-                    CENTRE_PAD + LIST_MARGIN_X,
-                    list_top_content + content_y,
-                    CardImageOptions {
-                        popup_image_size: None,
-                        sender_image_present: entry.image.is_some(),
-                    },
-                );
-                let card_h = layout.card.height;
-                push_card_hits(&layout, card_h, &mut content_hits);
-                group_layouts.push(GroupLayout {
-                    key: group.key.clone(),
-                    header: layout.card,
-                    card_entries: vec![(entry.id, content_y, card_h)],
-                    expanded: true,
-                });
-                content_y += card_h + 8.0;
-            } else {
-                let expanded = self.expanded_key.as_deref() == Some(group.key.as_str());
-                let header = Rect2::new(
-                    CENTRE_PAD + LIST_MARGIN_X,
-                    list_top_content + content_y,
-                    card_width,
-                    GROUP_HEADER_HEIGHT,
-                );
-                content_hits.push(HitRegion {
-                    rect: header,
-                    hit: CentreHit::GroupHeader(group.key.clone()),
-                });
-                content_hits.push(HitRegion {
-                    rect: Rect2::new(
-                        header.right() - 12.0 - CONTROL_BOX,
-                        header.y,
-                        12.0 + CONTROL_BOX,
-                        header.height,
-                    ),
-                    hit: CentreHit::GroupClear(group.key.clone()),
-                });
-                let mut card_entries = Vec::new();
-                let mut used = GROUP_HEADER_HEIGHT;
-                if expanded {
-                    for entry in &group.items {
-                        let layout = layout_card(
-                            entry,
-                            entry.live,
-                            CardVariant::Centre,
-                            style,
-                            now_sec,
-                            card_width,
-                            CENTRE_PAD + LIST_MARGIN_X,
-                            list_top_content + content_y + used,
-                            CardImageOptions {
-                                popup_image_size: None,
-                                sender_image_present: entry.image.is_some(),
-                            },
-                        );
-                        let card_h = layout.card.height;
-                        push_card_hits(&layout, card_h, &mut content_hits);
-                        card_entries.push((entry.id, content_y + used, card_h));
-                        used += card_h + 4.0;
-                    }
-                    used += 4.0;
-                }
-                group_layouts.push(GroupLayout {
-                    key: group.key.clone(),
-                    header,
-                    card_entries,
-                    expanded,
-                });
-                content_y += used + 8.0;
-            }
-        }
-        let empty_height = 65.0;
-        self.list_natural = if self.groups.is_empty() {
-            empty_height + 8.0
         } else {
-            content_y + 8.0
+            let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
+            total_cards + gaps + 70.0
         };
-        self.scroller_cap = (max_height - LIST_BOTTOM_PAD).max(120.0);
-        self.list_top = list_top_content;
-        let scroller_height = self.list_natural.min(self.scroller_cap);
-        let natural_height =
-            CENTRE_PAD * 2.0 + self.inhibitors_height + title_height + scroller_height;
-        let upper = min_height.max(max_height);
-        self.applied_height = natural_height
-            .clamp(min_height.min(upper), max_height)
-            .round();
-        self.panel = Rect2::new(0.0, 0.0, width, self.applied_height);
-        let viewport_height =
-            (self.applied_height - CENTRE_PAD * 2.0 - self.inhibitors_height - title_height)
-                .max(0.0);
-        self.viewport = Rect2::new(
-            CENTRE_PAD + LIST_MARGIN_X,
-            list_top_content,
-            card_width,
-            viewport_height,
-        );
-        self.scroll.resize(self.list_natural, viewport_height);
-        self.list_alloc = viewport_height;
-        self.group_layouts = group_layouts;
-        self.content_hits = content_hits;
-        self.fixed_hits.clear();
-        if let Some(rect) = self.inhibitors_rect {
-            let inner_y = rect.y + WIDGET_MARGIN_Y + WIDGET_PAD;
-            let clear = Rect2::new(
-                rect.right() - WIDGET_PAD - CONTROL_BOX,
-                inner_y,
-                CONTROL_BOX,
-                CONTROL_BOX,
-            );
-            self.fixed_hits.push(HitRegion {
-                rect: clear,
-                hit: CentreHit::ClearInhibitors,
+        let scene_page = (layout.scene_height - 68.0).max(1.0);
+        self.list_natural = scene_content;
+        self.list_alloc = list_clip_height * sy;
+        self.scroller_cap = crate::v1_render::centre_target_size(600.0).1;
+        self.scroll.resize(scene_content, scene_page);
+        self.card_layouts = layout
+            .cards
+            .iter()
+            .map(|card| (card.entry.id, card.y, card.height))
+            .collect();
+        let mut content_hits = Vec::new();
+        if layout.header.is_some() {
+            let key = self
+                .groups
+                .first()
+                .map(|group| group.key.clone())
+                .unwrap_or_default();
+            content_hits.push(HitRegion {
+                rect: Rect2::new(16.0, 60.0, 428.0, 42.0),
+                hit: CentreHit::GroupHeader(key.clone()),
+            });
+            content_hits.push(HitRegion {
+                rect: Rect2::new(444.0, 66.0, 28.0, 36.0),
+                hit: CentreHit::GroupClear(key),
             });
         }
-        let inner_y = self.title_rect.y + WIDGET_MARGIN_Y + WIDGET_PAD;
-        let clear_all = Rect2::new(
-            self.title_rect.right() - WIDGET_PAD - CONTROL_BOX,
-            inner_y,
-            CONTROL_BOX,
-            CONTROL_BOX,
-        );
-        let dnd = Rect2::new(clear_all.x - CONTROL_BOX, inner_y, CONTROL_BOX, CONTROL_BOX);
-        self.fixed_hits.push(HitRegion {
-            rect: clear_all,
-            hit: CentreHit::ClearAll,
-        });
-        self.fixed_hits.push(HitRegion {
-            rect: dnd,
-            hit: CentreHit::DndToggle,
-        });
+        for card in &layout.cards {
+            let id = card.entry.id;
+            let card_rect = Rect2::new(16.0, card.y, 468.0, card.height);
+            content_hits.push(HitRegion {
+                rect: card_rect,
+                hit: CentreHit::Row(id),
+            });
+            content_hits.push(HitRegion {
+                rect: card_rect,
+                hit: CentreHit::Card { id },
+            });
+            if card.action {
+                let shift = if card.image.is_some() { 32.0 } else { 0.0 };
+                content_hits.push(HitRegion {
+                    rect: Rect2::new(36.0, card.y + 75.0 + shift, 114.0, 39.0),
+                    hit: CentreHit::Action { id, index: 0 },
+                });
+            }
+            content_hits.push(HitRegion {
+                rect: Rect2::new(456.0, card.y + 6.0, 22.0, 31.0),
+                hit: CentreHit::Close(id),
+            });
+        }
+        self.content_hits = content_hits;
+        self.fixed_hits = vec![
+            HitRegion {
+                rect: Rect2::new(420.0, 20.0, 28.0, 28.0),
+                hit: CentreHit::DndToggle,
+            },
+            HitRegion {
+                rect: Rect2::new(448.0, 20.0, 28.0, 28.0),
+                hit: CentreHit::ClearAll,
+            },
+        ];
     }
 
-    /// Topmost hit at frame coordinates.
+    /// Map one v1 scene point into surface coordinates.
+    #[cfg(test)]
+    pub(crate) fn scene_point(&self, x: f64, y: f64) -> (f64, f64) {
+        (x * self.scale_x, y * self.scale_y)
+    }
+
+    /// Topmost hit at surface coordinates, mapped through the v1 scene scale.
     pub fn hit_test(&self, x: f64, y: f64) -> Option<CentreHit> {
+        if self.scale_x <= 0.0 || self.scale_y <= 0.0 {
+            return None;
+        }
+        let scene_x = x / self.scale_x;
+        let scene_y = y / self.scale_y;
         for region in self.fixed_hits.iter().rev() {
-            if region.rect.contains(x, y) {
+            if region.rect.contains(scene_x, scene_y) {
                 return Some(region.hit.clone());
             }
         }
         if self.viewport.contains(x, y) {
-            let content_y = y + self.scroll.offset;
+            let content_y = scene_y
+                + if self.header_present {
+                    self.scroll.offset
+                } else {
+                    0.0
+                };
             for region in self.content_hits.iter().rev() {
-                if region.rect.contains(x, content_y) {
+                if region.rect.contains(scene_x, content_y) {
                     return Some(region.hit.clone());
                 }
             }
@@ -825,30 +754,38 @@ impl CentreState {
 
     fn scroll_to(&mut self, id: u32) {
         let Some((_, top, height)) = self
-            .group_layouts
+            .card_layouts
             .iter()
-            .flat_map(|layout| layout.card_entries.iter())
             .find(|(entry_id, _, _)| *entry_id == id)
-            .cloned()
+            .copied()
         else {
             return;
         };
-        let page = self.scroll.viewport;
-        if page <= 0.0 {
+        let visible_top = 60.0;
+        let visible_bottom = self.list_clip_bottom;
+        if visible_bottom <= visible_top {
             return;
         }
         let bottom = top + height;
         let mut value = self.scroll.offset;
-        if top < value {
-            value = top;
-        } else if bottom > value + page {
-            value += bottom - (value + page);
+        if top < value + visible_top {
+            value = top - visible_top;
+        } else if bottom > value + visible_bottom {
+            value += bottom - (value + visible_bottom);
         }
         self.scroll.offset = value.clamp(0.0, self.scroll.max_offset());
     }
 
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         self.scroll.scroll_by(dy)
+    }
+
+    /// Scroll from a surface-space wheel or drag delta.
+    pub fn scroll_frame_by(&mut self, dy: f64) -> bool {
+        if self.scale_y <= 0.0 {
+            return false;
+        }
+        self.scroll_by(dy / self.scale_y)
     }
 
     /// Map a key press to a centre action.
@@ -942,27 +879,34 @@ impl CentreState {
         };
         let live = history.iter().filter(|entry| entry.live).count();
         let child_heights = self
-            .group_layouts
+            .card_layouts
             .iter()
             .take(4)
-            .map(|layout| layout.header.height.round() as i64)
+            .map(|(_, _, height)| height.round() as i64)
             .map(|height| height.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        let (target_width, target_height) = crate::v1_render::centre_target_size(self.scene_height);
+        let (min_width, min_height) = crate::v1_render::centre_target_size(style.centre_min_height);
+        let (_, max_height) = crate::v1_render::centre_target_size(style.centre_max_height);
+        let scene_page = (self.scene_height - 68.0).max(1.0);
         let scroller_height = self.list_natural.min(self.scroller_cap);
+        let _ = min_width;
         format!(
-            "centre visible={} size={:.0}x{:.0}\npanel min={} max={} applied={:.0}\nlist value={:.0} page={:.0} upper={:.0} maxContent={:.0}\nlist alloc={:.0} natural={:.0} childH={}\nselected={} visibleIds={}\nentries={} live={} visible={} groups={} grouping={} dnd={}",
+            "centre visible={} size={:.0}x{:.0} scene={:.0}x{:.0}\npanel min={:.0} max={:.0} applied={:.0}\nlist value={:.0} page={:.0} upper={:.0} maxContent={:.0}\nlist alloc={:.0} natural={:.0} childH={}\nselected={} visibleIds={}\nentries={} live={} visible={} groups={} grouping={} dnd={}",
             self.visible,
-            self.panel.width,
-            self.panel.height,
-            style.centre_min_height.round(),
-            style.centre_max_height.round(),
+            target_width,
+            target_height,
+            crate::v1_render::CENTRE_SCENE_WIDTH,
+            self.scene_height,
+            min_height,
+            max_height,
             self.applied_height,
             self.scroll.offset,
-            self.scroll.viewport,
+            scene_page,
             scroller_height,
             self.scroller_cap,
-            self.list_alloc,
+            self.viewport.height,
             self.list_natural,
             child_heights,
             selected,
@@ -997,55 +941,6 @@ impl CentreState {
     ) -> Result<Vec<u8>, UiError> {
         crate::v1_render::render_centre_png(self, history, style, now_sec, scale)
     }
-
-    #[allow(dead_code)]
-    fn card_visual(&self, id: u32) -> CardVisualState {
-        let mut visual = CardVisualState {
-            selected: self.selected_id == Some(id),
-            row_hovered: matches!(
-                &self.hovered_hit,
-                Some(CentreHit::Row(hit)) | Some(CentreHit::Card { id: hit }) if *hit == id
-            ),
-            ..CardVisualState::default()
-        };
-        if let Some(CentreHit::Close(hit)) = &self.hovered_hit
-            && *hit == id
-        {
-            visual.close_hovered = true;
-        }
-        if let Some(CentreHit::Action { id: hit, index }) = &self.hovered_hit
-            && *hit == id
-        {
-            visual.hovered_action = Some(*index);
-        }
-        visual
-    }
-}
-
-fn push_card_hits(layout: &crate::card::CardLayout, card_height: f64, hits: &mut Vec<HitRegion>) {
-    hits.push(HitRegion {
-        rect: Rect2::new(layout.card.x, layout.card.y, layout.card.width, card_height),
-        hit: CentreHit::Row(layout.entry_id),
-    });
-    hits.push(HitRegion {
-        rect: Rect2::new(layout.card.x, layout.card.y, layout.card.width, card_height),
-        hit: CentreHit::Card {
-            id: layout.entry_id,
-        },
-    });
-    for (index, action) in layout.actions.iter().enumerate() {
-        hits.push(HitRegion {
-            rect: action.rect,
-            hit: CentreHit::Action {
-                id: layout.entry_id,
-                index,
-            },
-        });
-    }
-    hits.push(HitRegion {
-        rect: layout.close,
-        hit: CentreHit::Close(layout.entry_id),
-    });
 }
 
 #[cfg(test)]
@@ -1113,22 +1008,25 @@ mod tests {
     }
 
     #[test]
-    fn centre_geometry_respects_min_max_and_centre_width() {
+    fn centre_geometry_follows_the_v1_scene_and_surface_bounds() {
         let style = style();
         let mut centre = CentreState::new(true);
         let empty: Vec<NotificationEntry> = vec![];
         centre.sync(&empty, &style, 4_000, 0, false);
-        assert_eq!(centre.panel.width, 500.0);
-        assert_eq!(centre.panel.height, 220.0);
+        assert_eq!(centre.panel.width, 484.0);
+        assert_eq!(centre.panel.height, 204.0);
+        assert_eq!(centre.scene_height, 220.0);
         assert!(centre.groups.is_empty());
+        assert_eq!(centre.hit_test(242.0, 100.0), None);
         let one = vec![entry(1, "Chat", 1_000)];
         centre.sync(&one, &style, 4_000, 0, false);
-        assert!((220.0..=600.0).contains(&centre.panel.height));
+        assert!((204.0..=584.0).contains(&centre.panel.height));
         let many: Vec<NotificationEntry> = (1..=20)
             .map(|id| entry(id, "Chat", 1_000 + i64::from(id)))
             .collect();
         centre.sync(&many, &style, 4_000, 0, false);
-        assert_eq!(centre.panel.height, 600.0);
+        assert_eq!(centre.panel.height, 584.0);
+        assert_eq!(centre.scene_height, 600.0);
         assert!(centre.list_natural > centre.viewport.height);
         assert!(centre.scroll.max_offset() > 0.0);
     }
@@ -1233,6 +1131,14 @@ mod tests {
         );
     }
 
+    fn click_scene(
+        centre: &mut CentreState,
+        map: impl Fn(&CentreState) -> (f64, f64),
+    ) -> CentreAction {
+        let (x, y) = map(centre);
+        centre.click(x, y)
+    }
+
     #[test]
     fn clicks_hit_controls_groups_and_cards() {
         let style = style();
@@ -1243,40 +1149,100 @@ mod tests {
             entry(3, "Mail", 1_500),
         ];
         centre.sync(&history, &style, 3_000, 2, false);
-        let title = centre.title_rect;
-        let clear_x = title.right() - WIDGET_PAD - CONTROL_BOX / 2.0;
-        let dnd_x = clear_x - CONTROL_BOX;
-        let y = title.y + WIDGET_MARGIN_Y + WIDGET_PAD + CONTROL_BOX / 2.0;
-        assert_eq!(centre.click(dnd_x, y), CentreAction::ToggleDnd);
-        assert_eq!(centre.click(clear_x, y), CentreAction::ClearAll);
-        let inhibitors = centre.inhibitors_rect.unwrap();
-        let clear_inhibitors_x = inhibitors.right() - WIDGET_PAD - CONTROL_BOX / 2.0;
-        let inhibitors_y = inhibitors.y + WIDGET_MARGIN_Y + WIDGET_PAD + CONTROL_BOX / 2.0;
         assert_eq!(
-            centre.click(clear_inhibitors_x, inhibitors_y),
-            CentreAction::ClearInhibitors
+            click_scene(&mut centre, |c| c.scene_point(434.0, 34.0)),
+            CentreAction::ToggleDnd
         );
-        let chat_header = centre
-            .group_layouts
-            .iter()
-            .find(|layout| layout.key == "chat")
-            .unwrap()
-            .header;
-        let header_y = chat_header.y - centre.scroll.offset + 5.0;
         assert_eq!(
-            centre.click(centre.viewport.x + 20.0, header_y),
+            click_scene(&mut centre, |c| c.scene_point(462.0, 34.0)),
+            CentreAction::ClearAll
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(100.0, 80.0)),
             CentreAction::ToggleGroup("chat".into())
         );
         assert_eq!(
-            centre.click(centre.viewport.right() - 20.0, header_y),
+            click_scene(&mut centre, |c| c.scene_point(458.0, 80.0)),
             CentreAction::ClearGroup("chat".into())
         );
-        centre.hover_at(dnd_x, y);
+        // Header is at scene y 60, cards start at 108; card 2 is the first.
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(100.0, 150.0)),
+            CentreAction::InvokeDefault(2)
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(80.0, 200.0)),
+            CentreAction::Action { id: 2, index: 0 }
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(467.0, 124.0)),
+            CentreAction::Forget(2)
+        );
+        let (x, y) = centre.scene_point(434.0, 34.0);
+        centre.hover_at(x, y);
         assert_eq!(centre.hovered_hit, Some(CentreHit::DndToggle));
+        let (x, y) = centre.scene_point(100.0, 150.0);
+        centre.hover_at(x, y);
+        assert_eq!(centre.hovered_hit, Some(CentreHit::Card { id: 2 }));
     }
 
     #[test]
-    fn debug_summary_has_documented_lines() {
+    fn hit_regions_match_painted_geometry_for_image_empty_and_scrolled_states() {
+        let style = style();
+        let mut centre = CentreState::new(false);
+        let mut with_image = entry(1, "Chat", 1_000);
+        with_image.image = Some("/tmp/fixture.png".into());
+        centre.sync(&[with_image.clone()], &style, 2_000, 0, false);
+        // Image cards are 160 tall at y 60; action sits below the image.
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(80.0, 185.0)),
+            CentreAction::Action { id: 1, index: 0 }
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(467.0, 72.0)),
+            CentreAction::Forget(1)
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(100.0, 70.0)),
+            CentreAction::InvokeDefault(1)
+        );
+        // Empty state has controls only.
+        let mut empty = CentreState::new(true);
+        empty.sync(&[], &style, 2_000, 0, false);
+        assert_eq!(
+            empty.click(
+                empty.scene_point(434.0, 34.0).0,
+                empty.scene_point(434.0, 34.0).1
+            ),
+            CentreAction::ToggleDnd
+        );
+        assert_eq!(empty.click(200.0, 100.0), CentreAction::None);
+        // Scrolled group: painted content is shifted by the scroll offset.
+        let history: Vec<NotificationEntry> = (1..=12)
+            .map(|id| entry(id, "Chat", 1_000 + i64::from(id)))
+            .collect();
+        let mut scrolled = CentreState::new(true);
+        scrolled.sync(&history, &style, 4_000, 0, false);
+        scrolled.scroll.offset = 160.0;
+        let (_, card_y, _) = scrolled
+            .card_layouts
+            .iter()
+            .find(|(id, _, _)| *id == 2)
+            .copied()
+            .unwrap();
+        assert!(card_y > 160.0);
+        let (x, y) = scrolled.scene_point(100.0, card_y - 160.0 + 20.0);
+        assert_eq!(scrolled.click(x, y), CentreAction::InvokeDefault(2));
+        // The header is scrolled off the top and no longer clickable.
+        let (hx, hy) = scrolled.scene_point(100.0, 80.0);
+        assert_ne!(
+            scrolled.click(hx, hy),
+            CentreAction::ToggleGroup("chat".into())
+        );
+    }
+
+    #[test]
+    fn debug_summary_reports_the_v1_surface_and_list_geometry() {
         let style = style();
         let mut centre = CentreState::new(true);
         let history = vec![entry(1, "Chat", 1_000)];
@@ -1284,8 +1250,9 @@ mod tests {
         let text = centre.debug(&history, &style, true);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 6);
-        assert!(lines[0].starts_with("centre visible=false size=500x"));
-        assert!(lines[1].starts_with("panel min=220 max=600 applied="));
+        assert!(lines[0].starts_with("centre visible=false size=484x"));
+        assert!(lines[0].contains("scene=500x"));
+        assert!(lines[1].starts_with("panel min=204 max=584 applied="));
         assert!(lines[2].contains("maxContent=584"));
         assert!(lines[3].contains("natural="));
         assert!(lines[4].contains("selected=none visibleIds=1"));
