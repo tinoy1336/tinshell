@@ -1021,6 +1021,26 @@ mod tests {
     }
 
     #[test]
+    fn reappear_fade_frames_render_hidden_mid_and_visible_states() {
+        let config = DockConfig::default();
+        let time = DialTime::fixed(12, 0, 0);
+        let mut hidden = ClockState::resting(time.clone());
+        hidden.fade = 0.0;
+        let mut mid = ClockState::resting(time.clone());
+        mid.fade = 0.5;
+        let visible = ClockState::resting(time);
+        let (_, hidden_bytes) = render_clock(&config, &hidden, false);
+        let (_, mid_bytes) = render_clock(&config, &mid, false);
+        let (_, visible_bytes) = render_clock(&config, &visible, false);
+        assert_eq!(hidden_bytes, render_clock(&config, &hidden, false).1);
+        assert_eq!(mid_bytes, render_clock(&config, &mid, false).1);
+        assert_eq!(visible_bytes, render_clock(&config, &visible, false).1);
+        assert!(differing_pixels(&hidden_bytes, &mid_bytes) > 0);
+        assert!(differing_pixels(&mid_bytes, &visible_bytes) > 0);
+        assert!(differing_pixels(&hidden_bytes, &visible_bytes) > 0);
+    }
+
+    #[test]
     fn hover_and_active_hide_clock_and_draw_caret() {
         let config = DockConfig::default();
         let time = DialTime::fixed(12, 0, 0);

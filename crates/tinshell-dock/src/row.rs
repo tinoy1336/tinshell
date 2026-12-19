@@ -1612,6 +1612,48 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_parks_dial_applets_at_every_position_and_show_mode_never_reveals() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["battery", "volume", "brightness", "wifi"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for position in crate::layout::POSITIONS {
+            let mut auto = DockRow::with_applets(
+                config.clone(),
+                applets.clone(),
+                position,
+                OverflowMode::Auto,
+                1440.0,
+                900.0,
+            );
+            auto.initial_layout();
+            for name in ["battery", "volume", "brightness"] {
+                assert!(auto.effective_hidden(name), "{position} auto hides {name}");
+            }
+            assert!(!auto.effective_hidden("wifi"), "{position} auto keeps wifi");
+            assert!(auto.begin_reveal(0.0), "{position} auto reveals");
+
+            let mut show = DockRow::with_applets(
+                config.clone(),
+                applets.clone(),
+                position,
+                OverflowMode::Show,
+                1440.0,
+                900.0,
+            );
+            show.initial_layout();
+            assert!(
+                show.hidden_names().is_empty(),
+                "{position} show parks nothing"
+            );
+            assert!(show.entries().iter().all(|entry| !entry.hidden));
+            assert!(!show.begin_reveal(0.0), "{position} show has no reveal");
+            assert!(!show.is_revealed());
+        }
+    }
+
+    #[test]
     fn mode_switches_override_rules_and_save_handled_by_host() {
         let mut row = fixture_row();
         row.set_mode(OverflowMode::Show, 0.0);
