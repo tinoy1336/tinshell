@@ -96,6 +96,11 @@ mod svg_ffi {
     }
 }
 
+/// Serializes all Gtk and Gsk calls because GTK keeps process-global,
+/// non-thread-safe state. Render threads from one process must not enter it
+/// concurrently.
+static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[allow(unsafe_code)]
 fn gtk_ready() -> bool {
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -149,7 +154,9 @@ pub fn draw_svg_file(canvas: &Canvas, rect: Rect, path: &Path) {
     let Ok(data) = fs::read(path) else {
         return;
     };
+    let guard = GTK_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !gtk_ready() {
+        drop(guard);
         draw_rsvg_file(canvas, rect, path);
         return;
     }
@@ -157,7 +164,8 @@ pub fn draw_svg_file(canvas: &Canvas, rect: Rect, path: &Path) {
     let _ = cr.save();
     cr.translate(rect.x, rect.y);
     // SAFETY: the bytes stay alive for the GBytes, GtkSvg refs it during the
-    // call, and each created object is released before returning.
+    // call, and each created object is released before returning. GTK_LOCK is
+    // held across every GTK call so only one thread enters GTK state.
     unsafe {
         let bytes = svg_ffi::g_bytes_new(data.as_ptr().cast(), data.len());
         let svg = svg_ffi::gtk_svg_new_from_bytes(bytes);
@@ -174,6 +182,7 @@ pub fn draw_svg_file(canvas: &Canvas, rect: Rect, path: &Path) {
         }
     }
     let _ = cr.restore();
+    drop(guard);
 }
 
 /// Find an icon file in the process icon roots.
