@@ -125,7 +125,7 @@ pub struct LauncherWindow {
     pub pending_records: Vec<String>,
     pub last_activation: Option<Activation>,
     pub pending_history: Vec<String>,
-    pub click_count: u32,
+    last_click: Option<(usize, std::time::Instant)>,
     card_width_override: Option<f64>,
 }
 
@@ -164,7 +164,7 @@ impl LauncherWindow {
             pending_records: Vec::new(),
             last_activation: None,
             pending_history: Vec::new(),
-            click_count: 0,
+            last_click: None,
             card_width_override: None,
         }
     }
@@ -194,11 +194,13 @@ impl LauncherWindow {
         }
         let batch = self.combiner.query_did_change("", ctx);
         self.apply_batch(batch, ctx.config);
+        self.last_click = None;
         self.visible = true;
     }
 
     pub fn hide(&mut self) {
         self.visible = false;
+        self.last_click = None;
         self.shift_held = false;
         self.ctrl_held = false;
         self.combiner.cancel();
@@ -642,7 +644,9 @@ impl LauncherWindow {
         let thumb = Paint::from_rgb8(255, 255, 255, 0.22);
         if layout.list_content_height > layout.list.height + 0.5 {
             let ratio = layout.list.height / layout.list_content_height;
-            let thumb_h = (layout.list.height * ratio).max(24.0).min(layout.list.height);
+            let thumb_h = (layout.list.height * ratio)
+                .max(24.0)
+                .min(layout.list.height);
             let range = (layout.list_content_height - layout.list.height).max(1.0);
             let progress = (self.scroll_offset * layout.row_pitch / range).clamp(0.0, 1.0);
             let y = layout.list.y + progress * (layout.list.height - thumb_h);
@@ -1453,10 +1457,15 @@ impl LauncherWindow {
                 return Some(self.activate_selected_with(true, ctx));
             }
             if point_in(slot.rect, point) {
-                self.click_count += 1;
-                if self.click_count > 1 {
+                let now = std::time::Instant::now();
+                if let Some((index, at)) = self.last_click
+                    && index == slot.index
+                    && now.duration_since(at) < CLICK_DEBOUNCE
+                {
+                    self.last_click = Some((index, now));
                     return None;
                 }
+                self.last_click = Some((slot.index, now));
                 self.selected = slot.index;
                 return self.activate_index(slot.index, ctx);
             }
@@ -1465,7 +1474,7 @@ impl LauncherWindow {
     }
 
     pub fn reset_click_count(&mut self) {
-        self.click_count = 0;
+        self.last_click = None;
     }
 
     pub fn handle_scroll(
@@ -1722,6 +1731,9 @@ fn preview_desc_style(style: &UiStyle, selected: bool, width: f64) -> TextStyle 
     text
 }
 
+/// Window within which a repeat press on the same row counts as a double-click.
+const CLICK_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Cubic ease-in-out for the card height animation.
 pub fn ease_cubic_in_out(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
@@ -1959,6 +1971,25 @@ mod tests {
         assert_eq!(activation.selected, 1);
         assert_eq!(activation.action, RowAction::Spawn(vec!["app".into()]));
         assert!(!window.visible);
+    }
+
+    #[test]
+    fn repeated_row_click_ignores_double_press_and_expires() {
+        let fixture = Fixture::new("window-click-debounce");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results =
+            vec![LauncherRow::new("refuse", "Refuse", RowCategory::App).action(RowAction::Refuse)];
+        let layout = window.layout(620.0, 420.0, &fixture.config);
+        let point = Point::new(layout.rows[0].rect.x + 5.0, layout.rows[0].rect.y + 5.0);
+        assert!(window.click(point, false, 620.0, 420.0, &ctx).is_some());
+        assert!(window.click(point, false, 620.0, 420.0, &ctx).is_none());
+        window.last_click = Some((
+            0,
+            std::time::Instant::now() - std::time::Duration::from_millis(500),
+        ));
+        assert!(window.click(point, false, 620.0, 420.0, &ctx).is_some());
     }
 
     #[test]

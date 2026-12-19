@@ -451,14 +451,20 @@ mod integration_tests {
         assert_eq!(app.window.scroll_offset, 0.0);
         let mut before = app
             .window
-            .render_surface(tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0), &app.config)
+            .render_surface(
+                tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0),
+                &app.config,
+            )
             .unwrap();
         app.handle_window_event(&key_event(0xff54, "", true));
         assert_eq!(app.window.selected, 2);
         assert_eq!(app.window.scroll_offset, 1.0);
         let mut after = app
             .window
-            .render_surface(tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0), &app.config)
+            .render_surface(
+                tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0),
+                &app.config,
+            )
             .unwrap();
         assert_ne!(
             before.data().unwrap().to_vec(),
