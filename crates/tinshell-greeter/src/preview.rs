@@ -8,16 +8,14 @@ pub const PREVIEW_WIDTH: f64 = 960.0;
 /// Default preview window height.
 pub const PREVIEW_HEIGHT: f64 = 640.0;
 /// Preview window title shown by the windowed prototype.
-pub const PREVIEW_WINDOW_TITLE: &str = "TINSHELL greeter (preview)";
+pub const PREVIEW_WINDOW_TITLE: &str = crate::window::PREVIEW_TITLE;
 
 /// Status line a preview submission reports instead of starting a session.
 pub fn preview_submit_message(submission: &LoginSubmission) -> String {
     match &submission.session {
         Some(session) => format!(
-            "Preview: would start {} ({}) as {}",
-            session.name,
-            session.session_type.as_str(),
-            submission.user
+            "Preview: would start {} as {}",
+            session.name, submission.user
         ),
         None => "Preview: unlock (PAM not invoked)".to_string(),
     }
@@ -48,14 +46,14 @@ mod tests {
         };
         assert_eq!(
             preview_submit_message(&submission),
-            "Preview: would start Hyprland (wayland) as alice"
+            "Preview: would start Hyprland as alice"
         );
         let mut card = LoginCardState::new(false, "", "", Vec::new(), None);
         apply_preview_submission(&mut card, &submission);
         assert!(!card.busy);
         assert_eq!(
             card.status.as_ref().unwrap().text,
-            "Preview: would start Hyprland (wayland) as alice"
+            "Preview: would start Hyprland as alice"
         );
         let lock = LoginSubmission {
             user: "owner".into(),

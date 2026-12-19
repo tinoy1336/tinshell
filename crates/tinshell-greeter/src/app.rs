@@ -3,9 +3,12 @@
 
 use cairo::ImageSurface;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
-    TouchPhase, WindowApplication, WindowBinding, WindowEvent,
+    AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, PointerKind, Service, ServiceError,
+    ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
 };
 use tinshell_config::ConfigStore;
 use tinshell_dock::DockConfig;
@@ -28,9 +31,7 @@ use crate::sessions::{SessionEntry, load_sessions};
 use crate::state::{read_last_user, write_last_user};
 use crate::strip::{StripHost, StripIconSample, local_backend};
 use crate::theme::GreeterPalette;
-use crate::window::{
-    greeter_app_id, lock_window_spec, lock_window_specs, login_window_spec, preview_window_spec,
-};
+use crate::window::{greeter_app_id, lock_window_spec, login_window_spec, preview_window_spec};
 use tinshell_applets::backend::BackendUpdate;
 
 /// One greeter process: config, run mode, card state, strip backend and lock
@@ -56,6 +57,7 @@ pub struct GreeterApp {
     pub clock_date: String,
     pub screen_size: (f64, f64),
     pub outputs: Vec<String>,
+    pub window_sizes: BTreeMap<String, (f64, f64)>,
     pub wallpaper_path: Option<std::path::PathBuf>,
     pub last_local_poll_ms: Option<u64>,
 }
@@ -136,6 +138,7 @@ impl GreeterApp {
             clock_date,
             screen_size,
             outputs: Vec::new(),
+            window_sizes: BTreeMap::new(),
             wallpaper_path: None,
             last_local_poll_ms: None,
         })
@@ -149,6 +152,9 @@ impl GreeterApp {
 
     /// Wrap the app in the shared service loop with its poll hooks.
     pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        if self.mode == RunMode::Lock {
+            let _ = self.prepare_lock_wallpaper();
+        }
         let registry = self.register_commands();
         let mut service = Service::new(self, registry)?;
         service.set_hooks(Self::host_hooks());
@@ -186,6 +192,35 @@ impl GreeterApp {
         self.wallpaper_path = path;
     }
 
+    /// Query awww before locking, paint that image behind the card and sync it
+    /// in place as the next login screen's wallpaper.
+    pub fn prepare_lock_wallpaper(&mut self) -> Option<PathBuf> {
+        let source = crate::lock::query_awww_wallpaper();
+        self.apply_lock_wallpaper(source)
+    }
+
+    /// Apply a queried wallpaper path through an injected runner for tests.
+    pub fn prepare_lock_wallpaper_with(
+        &mut self,
+        runner: &mut dyn FnMut(&[&str]) -> Option<String>,
+    ) -> Option<PathBuf> {
+        let source = crate::lock::query_awww_wallpaper_with(runner);
+        self.apply_lock_wallpaper(source)
+    }
+
+    fn apply_lock_wallpaper(&mut self, source: Option<String>) -> Option<PathBuf> {
+        if self.mode != RunMode::Lock {
+            return None;
+        }
+        let source = source.map(PathBuf::from)?;
+        self.wallpaper_path = Some(source.clone());
+        let destination = crate::window::greeter_wallpaper_path(&self.env.paths);
+        if source != destination {
+            let _ = crate::lock::sync_wallpaper_in_place(&source, &destination);
+        }
+        Some(source)
+    }
+
     pub fn sync_clock(&mut self) {
         let (time, date) = clock_strings(
             crate::clock::now_epoch(),
@@ -202,12 +237,10 @@ impl GreeterApp {
         match self.mode {
             RunMode::Login => vec![login_window_spec(identity)],
             RunMode::Lock => {
-                let specs = lock_window_specs(identity, &self.outputs);
-                if specs.is_empty() {
-                    vec![lock_window_spec(identity, Vec::new())]
-                } else {
-                    specs
-                }
+                let count = self.outputs.len().max(1);
+                (0..count)
+                    .map(|_| lock_window_spec(identity, Vec::new()))
+                    .collect()
             }
             RunMode::PreviewLogin | RunMode::PreviewLock => vec![preview_window_spec(
                 identity,
@@ -230,6 +263,10 @@ impl GreeterApp {
     }
 
     fn screen_scene(&self) -> ScreenScene<'_> {
+        self.screen_scene_for(self.screen_size.0, self.screen_size.1)
+    }
+
+    fn screen_scene_for(&self, width: f64, height: f64) -> ScreenScene<'_> {
         let dock_config = self
             .dock_config
             .as_ref()
@@ -256,8 +293,8 @@ impl GreeterApp {
                 password_visible: self.card.password_visible(),
                 unlocking: 0.0,
             },
-            width: self.screen_size.0,
-            height: self.screen_size.1,
+            width,
+            height,
             lock_background: self.mode == RunMode::Lock,
             wallpaper_path: self.wallpaper_path.as_deref(),
             strip,
@@ -384,15 +421,13 @@ impl GreeterApp {
     pub fn submit_lock_with(&mut self, auth: &mut dyn Authenticator) -> Option<LockAuthOutcome> {
         let submission = self.card.submit()?;
         let username = if submission.user.trim().is_empty() {
-            std::env::var("USER").unwrap_or_default()
+            crate::login::owner_user_name()
         } else {
             submission.user
         };
         let outcome = authenticate_lock(auth, &mut self.card, &username, &submission.password);
         if outcome == LockAuthOutcome::Unlocked {
             let _ = self.lock.on_unlocked();
-            self.card
-                .set_status("Unlocking...", crate::login::StatusKind::Info);
         }
         self.last_lock_outcome = Some(outcome.clone());
         Some(outcome)
@@ -444,15 +479,27 @@ impl GreeterApp {
             return false;
         }
         self.last_local_poll_ms = Some(now_ms);
+        let battery_ready = crate::strip::battery_capacity_readable(Path::new(
+            "/sys/class/power_supply/BAT0/capacity",
+        ));
+        let brightness_ready =
+            crate::strip::brightness_level_readable(Path::new("/sys/class/backlight"));
+        let performance_ready = crate::strip::performance_counters_readable(
+            Path::new("/proc/stat"),
+            Path::new("/proc/meminfo"),
+        );
         let calls = [
-            ("battery", "batteryState"),
-            ("brightness", "brightnessState"),
-            ("volume", "volumeState"),
-            ("cpu", "cpuUtilization"),
-            ("cpu", "ramUtilization"),
+            ("battery", "batteryState", battery_ready),
+            ("brightness", "brightnessState", brightness_ready),
+            ("volume", "volumeState", true),
+            ("cpu", "cpuUtilization", performance_ready),
+            ("cpu", "ramUtilization", performance_ready),
         ];
         let mut results = Vec::with_capacity(calls.len());
-        for (domain, member) in calls {
+        for (domain, member, ready) in calls {
+            if !ready {
+                continue;
+            }
             let envelope = self.backend.call(domain, member, &[]);
             results.push((domain, member, envelope));
         }
@@ -602,6 +649,14 @@ impl GreeterApp {
 }
 
 impl WindowApplication for GreeterApp {
+    fn output_event(&mut self, event: &OutputEvent) {
+        let name = format!("output-{:04}", event.output.id.0);
+        if !self.outputs.contains(&name) {
+            self.outputs.push(name);
+            self.outputs.sort();
+        }
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         self.window_specs()
             .into_iter()
@@ -610,15 +665,26 @@ impl WindowApplication for GreeterApp {
             .collect()
     }
 
-    fn window_event(&mut self, _key: &str, event: &WindowEvent) {
+    fn window_event(&mut self, key: &str, event: &WindowEvent) {
+        if !matches!(event, WindowEvent::Configure { .. })
+            && let Some(size) = self.window_sizes.get(key)
+        {
+            self.screen_size = *size;
+        }
         match event {
             WindowEvent::Configure { width, height, .. } => {
-                self.set_screen_size(f64::from(*width), f64::from(*height));
+                let width = f64::from(*width);
+                let height = f64::from(*height);
+                if width > 0.0 && height > 0.0 {
+                    self.window_sizes.insert(key.to_string(), (width, height));
+                    self.screen_size = (width, height);
+                }
             }
             WindowEvent::Close(_) => {
-                if self.mode.is_preview() {
-                    self.quit_requested = true;
+                if self.mode.is_lock() {
+                    let _ = self.lock.on_lock_failed("session lock finished");
                 }
+                self.quit_requested = true;
             }
             WindowEvent::Focus { .. } => {}
             WindowEvent::Pointer { kind, x, y, .. } => {
@@ -672,13 +738,22 @@ impl WindowApplication for GreeterApp {
 
     fn render_window(
         &mut self,
-        _key: &str,
-        _width: u32,
-        _height: u32,
+        key: &str,
+        width: u32,
+        height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
-        self.render_surface(scale)
-            .map_err(|error| error.to_string())
+        let (default_width, default_height) = self.screen_size;
+        let (width, height) = if width > 0 && height > 0 {
+            (f64::from(width), f64::from(height))
+        } else {
+            self.window_sizes
+                .get(key)
+                .copied()
+                .unwrap_or((default_width, default_height))
+        };
+        let scene = self.screen_scene_for(width, height);
+        crate::render::render_screen_surface(&scene, scale).map_err(|error| error.to_string())
     }
 }
 
@@ -869,10 +944,88 @@ mod tests {
         .unwrap();
         app.card.user.set_text("alice");
         let message = app.submit_preview().unwrap();
-        assert_eq!(message, "Preview: would start Hyprland (wayland) as alice");
+        assert_eq!(message, "Preview: would start Hyprland as alice");
         assert!(!app.card.busy);
         assert!(!greeter_dir.join("last-user").exists());
         assert!(!app.take_handoff_request());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_events_add_lock_surfaces_and_each_window_renders_its_size() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            let event = OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+            };
+            app.output_event(&event);
+        }
+        assert_eq!(app.window_specs().len(), 2);
+        let first = app.render_window("greeter-0", 800, 600, 1.0).unwrap();
+        assert_eq!((first.width(), first.height()), (800, 600));
+        let second = app.render_window("greeter-1", 1024, 768, 1.0).unwrap();
+        assert_eq!((second.width(), second.height()), (1024, 768));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_close_event_marks_the_lock_failed_and_quits() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        app.window_event("greeter-0", &WindowEvent::Close(tinshell_app::WindowId(1)));
+        assert!(app.quit_requested);
+        assert!(app.lock.is_failed());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_wallpaper_queries_syncs_in_place_and_paints_the_backdrop() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = environment.paths.clone();
+        std::fs::create_dir_all(&paths.greeter_dir).unwrap();
+        let source = dir.join("current.png");
+        std::fs::write(&source, b"new-wallpaper").unwrap();
+        let destination = crate::window::greeter_wallpaper_path(&paths);
+        std::fs::write(&destination, b"old-longer-wallpaper-bytes").unwrap();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        let source_text = source.to_string_lossy().to_string();
+        let queried = app.prepare_lock_wallpaper_with(&mut |argv| {
+            assert_eq!(argv, ["awww", "query"]);
+            Some(format!("currently displaying: image: {source_text}\n"))
+        });
+        assert_eq!(queried.as_deref(), Some(source.as_path()));
+        assert_eq!(app.wallpaper_path.as_deref(), Some(source.as_path()));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new-wallpaper");
+        let none = app.prepare_lock_wallpaper_with(&mut |_| None);
+        assert!(none.is_none());
+        let preview =
+            GreeterApp::mount_with_sessions(env(), RunMode::PreviewLock, &[], vec![]).unwrap();
+        assert!(preview.wallpaper_path.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -592,4 +592,70 @@ mod tests {
         assert!(!failed_card.busy);
         let _ = PamOutcome::Success;
     }
+
+    #[test]
+    fn real_greetd_socket_flow_starts_the_selected_session() {
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        use tinshell_services::greetd::{GreetdClient, read_request, write_response};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-greeter-greetd-flow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("greetd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for response in [
+                Response::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "Password:".into(),
+                },
+                Response::Success,
+                Response::Success,
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream).unwrap();
+                seen.push(request);
+                write_response(&mut stream, &response).unwrap();
+            }
+            seen
+        });
+        let submission = LoginSubmission {
+            user: "alice".into(),
+            password: "secret".into(),
+            session: Some(sessions()[0].clone()),
+        };
+        let mut card = card();
+        let mut client = GreetdClient::new(&socket).with_timeout(Duration::from_secs(2));
+        let mut flow = LoginFlow::new();
+        let outcome = flow.submit(&mut card, &submission, &mut client);
+        assert!(matches!(outcome, LoginOutcome::SessionStarted { .. }));
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                Request::CreateSession {
+                    username: "alice".into()
+                },
+                Request::PostAuthMessageResponse {
+                    response: Some("secret".into())
+                },
+                Request::StartSession {
+                    cmd: vec!["Hyprland".into()],
+                    env: vec![
+                        "XDG_SESSION_TYPE=wayland".into(),
+                        "XDG_SESSION_DESKTOP=Hyprland".into(),
+                        "XDG_CURRENT_DESKTOP=Hyprland".into(),
+                    ],
+                },
+            ]
+        );
+        assert!(card.busy);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -10,7 +10,7 @@ use tinshell_window::{
 /// Production greeter app id.
 pub const GREETER_APP_ID: &str = "io.Astal.greeter";
 /// Preview window title.
-pub const PREVIEW_TITLE: &str = "tinshell-greeter-preview";
+pub const PREVIEW_TITLE: &str = "TINSHELL greeter (preview)";
 /// Deployed greeter wallpaper file name.
 pub const WALLPAPER_FILE_NAME: &str = "wallpaper.png";
 

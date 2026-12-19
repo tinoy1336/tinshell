@@ -328,6 +328,36 @@ pub fn volume_available(is_lock: bool) -> bool {
     is_lock
 }
 
+/// True when the battery capacity source has a numeric reading.
+pub fn battery_capacity_readable(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|raw| raw.trim().parse::<i32>().is_ok())
+}
+
+/// True when any backlight device exposes a brightness level.
+pub fn brightness_level_readable(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        std::fs::read_to_string(entry.path().join("brightness"))
+            .map(|raw| !raw.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// True when the CPU and memory counter sources are readable.
+pub fn performance_counters_readable(stat: &Path, meminfo: &Path) -> bool {
+    let stat_ok = std::fs::read_to_string(stat)
+        .map(|text| text.contains("cpu "))
+        .unwrap_or(false);
+    let mem_ok = std::fs::read_to_string(meminfo)
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false);
+    stat_ok && mem_ok
+}
+
 struct GreeterFsDomain {
     inner: FsDomain,
 }
@@ -587,6 +617,29 @@ mod tests {
             true
         }));
         assert!(!called);
+    }
+
+    #[test]
+    fn local_sample_sources_gate_unavailable_hardware() {
+        let dir = scratch_dir();
+        let capacity = dir.join("capacity");
+        assert!(!battery_capacity_readable(&capacity));
+        std::fs::write(&capacity, "72\n").unwrap();
+        assert!(battery_capacity_readable(&capacity));
+        std::fs::write(&capacity, "").unwrap();
+        assert!(!battery_capacity_readable(&capacity));
+        let backlight = dir.join("backlight");
+        assert!(!brightness_level_readable(&backlight));
+        std::fs::create_dir_all(backlight.join("intel_backlight")).unwrap();
+        std::fs::write(backlight.join("intel_backlight/brightness"), "50\n").unwrap();
+        assert!(brightness_level_readable(&backlight));
+        let stat = dir.join("stat");
+        let meminfo = dir.join("meminfo");
+        assert!(!performance_counters_readable(&stat, &meminfo));
+        std::fs::write(&stat, "cpu  1 2 3\n").unwrap();
+        std::fs::write(&meminfo, "MemTotal: 1 kB\n").unwrap();
+        assert!(performance_counters_readable(&stat, &meminfo));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

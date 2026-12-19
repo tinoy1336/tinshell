@@ -80,6 +80,13 @@ pub struct LoginCardState {
     pub hovered: Option<WidgetId>,
 }
 
+/// Account name for the lock screen, resolved from the password database.
+pub(crate) fn owner_user_name() -> String {
+    tinshell_services::auth::current_user_name()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_default()
+}
+
 impl LoginCardState {
     pub fn new(
         lock_mode: bool,
@@ -89,7 +96,7 @@ impl LoginCardState {
         selected_session: Option<usize>,
     ) -> Self {
         let prefill = if lock_mode {
-            std::env::var("USER").unwrap_or_default()
+            owner_user_name()
         } else if !last_user.is_empty() {
             last_user.to_string()
         } else {
@@ -198,6 +205,7 @@ impl LoginCardState {
     pub fn reset_password(&mut self) {
         self.password.clear();
         self.password_edited();
+        self.focus = CardFocus::Password;
     }
 
     /// Clear status and password, as the Escape key does on the screen.
@@ -252,7 +260,7 @@ impl LoginCardState {
             return CardAction::None;
         };
         match id.0 {
-            ID_USER if !self.busy => {
+            ID_USER if !self.busy && !self.lock_mode => {
                 self.focus = CardFocus::User;
                 CardAction::FocusChanged(self.focus)
             }
@@ -340,10 +348,7 @@ impl LoginCardState {
         let target = self.focus;
         match target {
             CardFocus::User if user_visible => {
-                let changed = self.user.handle_key(&key, modifiers);
-                if changed {
-                    self.password_edited();
-                }
+                let _ = self.user.handle_key(&key, modifiers);
                 CardAction::None
             }
             CardFocus::Password | CardFocus::User | CardFocus::Submit => {
@@ -596,6 +601,30 @@ mod tests {
             card.submit().unwrap()
         };
         assert!(submission.session.is_none());
+    }
+
+    #[test]
+    fn lock_card_prefills_the_owner_and_ignores_user_field_clicks() {
+        let settings = settings();
+        let mut card = LoginCardState::new(true, "", "", Vec::new(), None);
+        assert_eq!(card.user.text(), owner_user_name());
+        assert!(!card.user.text().is_empty());
+        card.password.set_text("wrong");
+        card.auth_failed("Wrong password. Try again.", None);
+        let layout = layout_for(&card, &settings);
+        let user_point = widget_centre(&layout, WidgetId(ID_USER)).unwrap();
+        assert_eq!(card.click(user_point, &layout), CardAction::None);
+        assert_eq!(card.focus, CardFocus::Password);
+        let mods = Modifiers::default();
+        card.handle_key(Key::Character('x'), &mods, false, &settings);
+        assert_eq!(card.password.text(), "wrongx");
+        assert!(!card.error_state);
+        card.auth_failed("Wrong password. Try again.", None);
+        card.focus = CardFocus::User;
+        card.reset_password();
+        assert_eq!(card.focus, CardFocus::Password);
+        assert_eq!(card.password.text(), "");
+        assert!(!card.user.text().is_empty());
     }
 
     #[test]

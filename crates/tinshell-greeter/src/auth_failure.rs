@@ -69,6 +69,7 @@ fn looks_credential_text(text: &str) -> bool {
 pub fn describe_pam_report(report: &PamReport, lock: bool) -> AuthFailureMessage {
     let retry = if lock { RETRY_LOCK } else { RETRY_LOGIN };
     let detail = single_line(&report.message);
+    let by_text = describe_auth_failure(&report.message, lock);
     match report.outcome {
         PamOutcome::Success => AuthFailureMessage {
             kind: AuthFailureKind::Credentials,
@@ -78,10 +79,13 @@ pub fn describe_pam_report(report: &PamReport, lock: bool) -> AuthFailureMessage
         PamOutcome::AuthFailed
         | PamOutcome::CredInsufficient
         | PamOutcome::UserUnknown
-        | PamOutcome::MaxTries => AuthFailureMessage {
-            kind: AuthFailureKind::Credentials,
-            text: retry.to_string(),
-            detail: None,
+        | PamOutcome::MaxTries => match by_text.kind {
+            AuthFailureKind::Locked | AuthFailureKind::Expired => by_text,
+            _ => AuthFailureMessage {
+                kind: AuthFailureKind::Credentials,
+                text: retry.to_string(),
+                detail: None,
+            },
         },
         PamOutcome::NewAuthTokenRequired
         | PamOutcome::AccountExpired
@@ -92,12 +96,12 @@ pub fn describe_pam_report(report: &PamReport, lock: bool) -> AuthFailureMessage
         },
         PamOutcome::AuthInfoUnavailable
         | PamOutcome::ConversationError
-        | PamOutcome::SystemError
-        | PamOutcome::Other(_) => AuthFailureMessage {
+        | PamOutcome::SystemError => AuthFailureMessage {
             kind: AuthFailureKind::Service,
             text: SERVICE.to_string(),
             detail: (!detail.is_empty()).then_some(detail),
         },
+        PamOutcome::Other(_) => by_text,
     }
 }
 
@@ -363,5 +367,22 @@ mod tests {
         assert_eq!(failure.kind, AuthFailureKind::Service);
         assert_eq!(failure.text, "The login service is unavailable.");
         assert_eq!(failure.detail.as_deref(), Some("System error"));
+        let locked = PamReport {
+            outcome: PamOutcome::AuthFailed,
+            code: 7,
+            message: "The account is locked due to 9 failed logins.".into(),
+        };
+        let failure = describe_pam_report(&locked, true);
+        assert_eq!(failure.kind, AuthFailureKind::Locked);
+        assert_eq!(
+            failure.text,
+            "The account is locked due to 9 failed logins."
+        );
+        let unknown = PamReport {
+            outcome: PamOutcome::Other(3),
+            code: 3,
+            message: "connection reset".into(),
+        };
+        assert_eq!(describe_pam_report(&unknown, true).text, "connection reset");
     }
 }
