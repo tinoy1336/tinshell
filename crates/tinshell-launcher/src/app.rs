@@ -332,6 +332,7 @@ pub struct LauncherApp {
     pub history: HistoryStore,
     pub window_id: Option<WindowId>,
     pub surface_size: (f64, f64),
+    pub monitor_width: f64,
     pub pressed_pointer: Option<(f64, f64)>,
     pub modifiers: tinshell_ui::input::Modifiers,
     pub host_now_ms: u64,
@@ -366,6 +367,7 @@ impl LauncherApp {
             history,
             window_id: None,
             surface_size: (1280.0, 900.0),
+            monitor_width: 1280.0,
             pressed_pointer: None,
             modifiers: tinshell_ui::input::Modifiers::default(),
             host_now_ms: 0,
@@ -399,6 +401,7 @@ impl LauncherApp {
             history,
             window_id: None,
             surface_size: (1280.0, 900.0),
+            monitor_width: 1280.0,
             pressed_pointer: None,
             modifiers: tinshell_ui::input::Modifiers::default(),
             host_now_ms: 0,
@@ -852,10 +855,32 @@ impl LauncherApp {
 }
 
 impl WindowApplication for LauncherApp {
+    fn output_event(&mut self, event: &tinshell_app::OutputEvent) {
+        let info = &event.output;
+        let width = if info.mode_width > 0 {
+            f64::from(info.mode_width)
+        } else if info.physical_width > 0 {
+            f64::from(info.physical_width)
+        } else {
+            return;
+        };
+        let scale = if info.scale > 0 {
+            f64::from(info.scale)
+        } else {
+            1.0
+        };
+        let logical = (width / scale).max(1.0);
+        if logical.is_finite() {
+            self.monitor_width = logical;
+        }
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         if !self.window.visible {
             return Vec::new();
         }
+        let (width, height) =
+            crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
         let spec = WindowSpec::layer(
             LayerSurfaceSpec::new(
                 self.env.identity.layer_namespace(LayerNamespace::Launcher),
@@ -863,7 +888,7 @@ impl WindowApplication for LauncherApp {
             )
             .anchors(Anchors::NONE)
             .keyboard(KeyboardInteractivity::Exclusive)
-            .size(SurfaceDimension::Auto, SurfaceDimension::Auto),
+            .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
         );
         vec![WindowBinding::new("launcher", spec)]
     }
@@ -885,7 +910,14 @@ impl WindowApplication for LauncherApp {
         if key != "launcher" {
             return Err(format!("unknown launcher window '{key}'"));
         }
-        let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
+        let (width, height) = if width > 0 && height > 0 {
+            (f64::from(width), f64::from(height))
+        } else {
+            let (fallback_width, fallback_height) =
+                crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
+            (f64::from(fallback_width), f64::from(fallback_height))
+        };
+        let target = RenderTarget::new(width.max(1.0), height.max(1.0), scale);
         self.window
             .render_surface(target, &self.config)
             .map_err(|error| error.to_string())

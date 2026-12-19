@@ -5,7 +5,7 @@ use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight
 use tinshell_ui::geometry::Size;
 
 use crate::config;
-use crate::types::EmojiEntry;
+use crate::types::{EmojiEntry, LauncherRow};
 use crate::window::{LauncherLayout, LauncherWindow, RowSlot};
 
 const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
@@ -27,6 +27,42 @@ const EMOJI_CELL_W: f64 = 144.0;
 const EMOJI_CELL_H: f64 = 136.0;
 const EMOJI_PITCH_X: f64 = 148.0;
 const EMOJI_PITCH_Y: f64 = 140.0;
+const EMOJI_SECTION_CHROME: f64 = 36.0;
+const EMOJI_ROW_UNIT: f64 = 46.0;
+
+/// Natural height of one result row in the v1 card.
+fn row_natural_height(row: &LauncherRow, store: &ConfigStore) -> f64 {
+    if !row.emoji_entries.is_empty() {
+        let columns = config::emoji_columns(store).max(1);
+        let rows = row.emoji_entries.len().div_ceil(columns);
+        let visible = config::emoji_visible_rows(store).max(1);
+        let grid = (rows as f64 * EMOJI_CELL_H).min(visible as f64 * EMOJI_ROW_UNIT);
+        EMOJI_SECTION_CHROME + grid
+    } else if row.preview {
+        PREVIEW_H
+    } else {
+        ROW_H
+    }
+}
+
+/// Target layer surface for the launcher card: configured width and content height.
+/// The production renderer treats the configured surface as the full card.
+pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
+    let width = config::card_width(store, monitor_width).round().max(1.0);
+    let height = if window.results.is_empty() {
+        ENTRY_H
+    } else {
+        let first = GAP + row_natural_height(&window.results[0], store);
+        let natural: f64 = window
+            .results
+            .iter()
+            .map(|row| GAP + row_natural_height(row, store))
+            .sum();
+        let cap = config::list_height(store) as f64 * first;
+        ENTRY_H + natural.min(cap)
+    };
+    (width as u32, height.round().max(1.0) as u32)
+}
 
 struct Scene {
     sx: f64,
@@ -763,6 +799,58 @@ mod tests {
             add("launcher-scroll-results", 456.0, 276.0, w);
         }
         out
+    }
+
+    #[test]
+    fn target_size_matches_the_captured_v1_sizes() {
+        let config = store();
+        let scenarios = scenarios();
+        let find = |name: &str| {
+            scenarios
+                .iter()
+                .find(|scenario| scenario.name == name)
+                .unwrap()
+        };
+        assert_eq!(
+            target_size(&find("launcher-empty").window, &config, 984.0),
+            (295, 36)
+        );
+        assert_eq!(
+            target_size(&find("launcher-units").window, &config, 984.0),
+            (295, 84)
+        );
+        assert_eq!(
+            target_size(&find("launcher-calculator").window, &config, 984.0),
+            (295, 84)
+        );
+        assert_eq!(
+            target_size(&find("launcher-bang-preview").window, &config, 984.0),
+            (295, 97)
+        );
+        assert_eq!(
+            target_size(&find("launcher-results-apps").window, &config, 1520.0),
+            (456, 262)
+        );
+        assert_eq!(
+            target_size(&find("launcher-emoji-recents").window, &config, 1027.0),
+            (308, 214)
+        );
+        assert_eq!(
+            target_size(&find("launcher-emoji-grid").window, &config, 3987.0),
+            (800, 262)
+        );
+        assert_eq!(
+            target_size(
+                &find("launcher-keyboard-navigation").window,
+                &config,
+                1520.0
+            ),
+            (456, 276)
+        );
+        assert_eq!(
+            target_size(&find("launcher-scroll-results").window, &config, 1520.0),
+            (456, 276)
+        );
     }
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {

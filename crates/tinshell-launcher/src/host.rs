@@ -548,6 +548,65 @@ mod integration_tests {
     }
 
     #[test]
+    fn layer_spec_requests_the_configured_card_surface_and_renders_it() {
+        use tinshell_app::WindowApplication;
+        use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};
+
+        let fixture = Fixture::new("layer-size");
+        let (mut app, _) = fixture.app("layer-size");
+        app.show();
+        app.output_event(&tinshell_app::OutputEvent {
+            output: tinshell_app::OutputInfo {
+                mode_width: 2880,
+                mode_height: 1800,
+                scale: 2,
+                ..Default::default()
+            },
+        });
+        assert_eq!(app.monitor_width, 1440.0);
+        let bindings = app.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        let WindowKind::Layer(LayerSurfaceSpec { width, height, .. }) = &bindings[0].spec.kind
+        else {
+            panic!("expected layer window");
+        };
+        // 1440 logical width * 0.3 = 432; empty card height is the 36 entry.
+        assert_eq!(
+            (*width, *height),
+            (SurfaceDimension::Px(432), SurfaceDimension::Px(36))
+        );
+        assert!(bindings[0].input_region.is_none());
+        let surface = app.render_window("launcher", 432, 36, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (432, 36));
+        app.window.results = vec![
+            LauncherRow::new("one", "One", RowCategory::App).action(RowAction::Copy("one".into())),
+        ];
+        app.render_window("launcher", 432, 84, 1.0).unwrap();
+        let (_, height) =
+            crate::v1_render::target_size(&app.window, &app.config, app.monitor_width);
+        assert_eq!(height, 84);
+        let layout = app.window.layout(432.0, 84.0, &app.config);
+        let row = layout.rows[0].rect;
+        app.show();
+        app.window.results = vec![
+            LauncherRow::new("one", "One", RowCategory::App).action(RowAction::Copy("one".into())),
+        ];
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 432,
+            height: 84,
+        });
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Motion,
+            source: InputSource::Pointer,
+            x: row.x + 10.0,
+            y: row.y + 10.0,
+        });
+        assert_eq!(app.window.hovered_row, Some(0));
+    }
+
+    #[test]
     fn window_events_route_keys_pointer_scroll_and_focus() {
         let fixture = Fixture::new("events");
         let (mut app, calls) = fixture.app("events");
