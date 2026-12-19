@@ -15,8 +15,8 @@ BOUND="${TINSHELL_HARNESS_TIMEOUT:-120}"
 V1_ROOT="${TINSHELL_V1_ROOT:-}"
 OUT_DIR=""
 SCENARIOS=()
-PORTAL_MOUNTPOINT="/tmp/tinshell-harness-portal"
-FILES_MOUNTPOINT="/tmp/tinshell-harness-files"
+PORTAL_MOUNTPOINT=""
+FILES_MOUNTPOINT=""
 
 M2_SCENARIOS="
 promptd-askpass-default promptd-askpass-typed promptd-input-default
@@ -142,6 +142,8 @@ command -v gtk4-broadwayd >/dev/null 2>&1 || { echo "capture-v1.sh: gtk4-broadwa
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/tinshell-harness.XXXXXX")"
+PORTAL_MOUNTPOINT="$SCRATCH/portal-mount"
+FILES_MOUNTPOINT="$SCRATCH/files-mount"
 BROADWAY_PID=""
 cleanup() {
   if [ -n "$BROADWAY_PID" ]; then
@@ -309,19 +311,25 @@ snapshot_portal() {
     unshare -rm bash -c '
       set -euo pipefail
       mount -t tmpfs -o size=64M tmpfs "$PORTAL_MOUNTPOINT"
-      mkdir -p "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/empty" "$PORTAL_MOUNTPOINT/home"
-      export HOME="$PORTAL_MOUNTPOINT/home"
-      # The scrolled chooser needs a listing taller than its viewport.
+      mount --rbind "$SCRATCH" /mnt
+      mount -t tmpfs -o size=16M tmpfs /tmp
+      mkdir -p "$SCRATCH"
+      mount --rbind /mnt "$SCRATCH"
+      PORTAL=/tmp/tinshell-harness-portal
+      mkdir -p "$PORTAL"
+      mount --bind /mnt/portal-mount "$PORTAL"
+      mkdir -p "$PORTAL/fixture" "$PORTAL/empty" "$PORTAL/home"
+      export HOME="$PORTAL/home"
       if [ "$SCENARIO" = "portal-scrolled" ]; then
-        cp -r "$HARNESS/fixtures/portal/listing-large/." "$PORTAL_MOUNTPOINT/fixture/"
+        cp -r "$HARNESS/fixtures/portal/listing-large/." "$PORTAL/fixture/"
       else
-        cp -r "$HARNESS/fixtures/portal/listing/." "$PORTAL_MOUNTPOINT/fixture/"
+        cp -r "$HARNESS/fixtures/portal/listing/." "$PORTAL/fixture/"
       fi
-      chmod -R u+rwX,go+rX "$PORTAL_MOUNTPOINT/fixture"
-      find "$PORTAL_MOUNTPOINT/fixture" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
-      touch -d "2026-01-01T12:00:00Z" "$PORTAL_MOUNTPOINT" "$PORTAL_MOUNTPOINT/fixture" "$PORTAL_MOUNTPOINT/fixture/subdir" "$PORTAL_MOUNTPOINT/empty"
-      export TINSHELL_HARNESS_PORTAL_DIR="$PORTAL_MOUNTPOINT/fixture"
-      export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL_MOUNTPOINT/empty"
+      chmod -R u+rwX,go+rX "$PORTAL/fixture"
+      find "$PORTAL/fixture" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
+      touch -d "2026-01-01T12:00:00Z" "$PORTAL" "$PORTAL/fixture" "$PORTAL/fixture/subdir" "$PORTAL/empty"
+      export TINSHELL_HARNESS_PORTAL_DIR="$PORTAL/fixture"
+      export TINSHELL_HARNESS_PORTAL_EMPTY="$PORTAL/empty"
       export TINSHELL_HARNESS_SCENARIO="$SCENARIO"
       export TINSHELL_HARNESS_RAW_OUT="$RAW"
       export TINSHELL_HARNESS_META_OUT="$META"
@@ -372,14 +380,21 @@ snapshot_files() {
     unshare -rm bash -c '
       set -euo pipefail
       mount -t tmpfs -o size=64M tmpfs "$FILES_MOUNTPOINT"
-      mkdir -p "$FILES_MOUNTPOINT/listing" "$FILES_MOUNTPOINT/empty"
-      cp -r "$HARNESS/fixtures/files/listing/." "$FILES_MOUNTPOINT/listing/"
-      chmod -R u+rwX,go+rX "$FILES_MOUNTPOINT/listing"
-      find "$FILES_MOUNTPOINT/listing" "$FILES_MOUNTPOINT/empty" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
-      touch -d "2026-01-01T12:00:00Z" "$FILES_MOUNTPOINT"
-      export TINSHELL_HARNESS_FILES_DIR="$FILES_MOUNTPOINT/listing"
-      export TINSHELL_HARNESS_FILES_EMPTY="$FILES_MOUNTPOINT/empty"
-      export TINSHELL_HARNESS_FILES_ERROR="$FILES_MOUNTPOINT/missing"
+      mount --rbind "$SCRATCH" /mnt
+      mount -t tmpfs -o size=16M tmpfs /tmp
+      mkdir -p "$SCRATCH"
+      mount --rbind /mnt "$SCRATCH"
+      FILES=/tmp/tinshell-harness-files
+      mkdir -p "$FILES"
+      mount --bind /mnt/files-mount "$FILES"
+      mkdir -p "$FILES/listing" "$FILES/empty"
+      cp -r "$HARNESS/fixtures/files/listing/." "$FILES/listing/"
+      chmod -R u+rwX,go+rX "$FILES/listing"
+      find "$FILES/listing" "$FILES/empty" -exec touch -h -d "2026-01-01T12:00:00Z" {} +
+      touch -d "2026-01-01T12:00:00Z" "$FILES"
+      export TINSHELL_HARNESS_FILES_DIR="$FILES/listing"
+      export TINSHELL_HARNESS_FILES_EMPTY="$FILES/empty"
+      export TINSHELL_HARNESS_FILES_ERROR="$FILES/missing"
       export TINSHELL_HARNESS_SCENARIO="$SCENARIO"
       export TINSHELL_HARNESS_RAW_OUT="$RAW"
       export TINSHELL_HARNESS_META_OUT="$META"
