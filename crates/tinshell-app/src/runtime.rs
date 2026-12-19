@@ -63,6 +63,7 @@ pub struct Runtime {
     sender: Sender<RuntimeEvent>,
     events: Rc<RefCell<Vec<RuntimeEvent>>>,
     host: Rc<RefCell<HostShared>>,
+    loop_data: LoopData,
     queue_handle: Option<QueueHandle<LoopData>>,
     connection: Option<Connection>,
     shm_dir: PathBuf,
@@ -93,6 +94,11 @@ impl Runtime {
             })
             .map_err(|error| RuntimeError::Source(error.to_string()))?;
         let shm_dir = std::env::temp_dir().join(format!("v2-shm-{}", std::process::id()));
+        let loop_data = LoopData {
+            events: Rc::clone(&events),
+            host: Rc::clone(&host),
+            sender: sender.clone(),
+        };
         Ok(Self {
             event_loop,
             loop_handle,
@@ -100,6 +106,7 @@ impl Runtime {
             sender,
             events,
             host,
+            loop_data,
             queue_handle: None,
             connection: None,
             shm_dir,
@@ -170,13 +177,8 @@ impl Runtime {
 
     /// Drain pending events after waiting up to `timeout` for a source.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        let mut data = LoopData {
-            events: Rc::clone(&self.events),
-            host: Rc::clone(&self.host),
-            sender: self.sender.clone(),
-        };
         self.event_loop
-            .dispatch(timeout, &mut data)
+            .dispatch(timeout, &mut self.loop_data)
             .map_err(|error| RuntimeError::Loop(error.to_string()))?;
         let drained: Vec<RuntimeEvent> = self.events.borrow_mut().drain(..).collect();
         Ok(drained)
@@ -344,6 +346,23 @@ mod tests {
             }
         }
         assert!(fired);
+    }
+
+    #[test]
+    fn runtime_poll_without_work_waits_for_timeout() {
+        let mut runtime = Runtime::new().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-runtime-idle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        runtime.attach_ipc(&dir.join("ipc.sock")).unwrap();
+        let _ = runtime.poll(Some(Duration::ZERO)).unwrap();
+        let started = Instant::now();
+        let events = runtime.poll(Some(Duration::from_millis(30))).unwrap();
+        assert!(events.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
