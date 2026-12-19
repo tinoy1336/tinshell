@@ -472,11 +472,18 @@ fn parse_hints(value: &GValue) -> BTreeMap<String, HintValue> {
             GValue::Bool(flag) => HintValue::Bool(flag),
             GValue::String(text) => HintValue::String(text),
             GValue::Bytes(bytes) => HintValue::Bytes(bytes),
-            GValue::Array(items) if items.iter().all(|item| matches!(item, GValue::Byte(_))) => {
+            GValue::Array(items)
+                if items.iter().all(|item| match item {
+                    GValue::Byte(_) => true,
+                    GValue::Int(value) => (0..=255).contains(value),
+                    _ => false,
+                }) =>
+            {
                 let bytes: Vec<u8> = items
                     .iter()
                     .filter_map(|item| match item {
                         GValue::Byte(byte) => Some(*byte),
+                        GValue::Int(value) => u8::try_from(*value).ok(),
                         _ => None,
                     })
                     .collect();
@@ -580,7 +587,7 @@ impl<'a> Parser<'a> {
         if rest.starts_with('(') {
             return self.parse_tuple();
         }
-        if rest.starts_with('\'') {
+        if rest.starts_with('\'') || rest.starts_with('"') {
             return Ok(GValue::String(self.parse_string()?));
         }
         if rest.starts_with("b'") {
@@ -744,7 +751,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, ()> {
-        if !self.rest().starts_with('\'') {
+        let quote = self.rest().chars().next().ok_or(())?;
+        if quote != '\'' && quote != '"' {
             return Err(());
         }
         self.pos += 1;
@@ -752,12 +760,13 @@ impl<'a> Parser<'a> {
         while let Some(ch) = self.rest().chars().next() {
             self.pos += ch.len_utf8();
             match ch {
-                '\'' => return Ok(out),
+                c if c == quote => return Ok(out),
                 '\\' => {
                     let escaped = self.rest().chars().next().ok_or(())?;
                     self.pos += escaped.len_utf8();
                     match escaped {
                         '\'' => out.push('\''),
+                        '"' => out.push('"'),
                         '\\' => out.push('\\'),
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
@@ -913,6 +922,64 @@ mod tests {
         assert!(backend.load().is_empty());
         assert!(backend.save(&[sample()]));
         assert_eq!(backend.load().len(), 1);
+    }
+
+    #[test]
+    fn gsettings_backend_round_trips_real_keyfile_backend() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notifications-keyfile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let backend = GsettingsPersistence {
+            program: "gsettings".into(),
+            env: vec![
+                ("GSETTINGS_BACKEND".to_string(), "keyfile".to_string()),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    dir.join("config").to_string_lossy().to_string(),
+                ),
+                ("HOME".to_string(), dir.to_string_lossy().to_string()),
+            ],
+            ..GsettingsPersistence::default()
+        };
+        let entry = sample();
+        assert!(backend.save(std::slice::from_ref(&entry)));
+        let raw_get = |dir: &std::path::Path| {
+            let get = std::process::Command::new("gsettings")
+                .args(["get", "io.astal.notifd", "notifications"])
+                .env("GSETTINGS_BACKEND", "keyfile")
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("HOME", dir)
+                .output()
+                .unwrap();
+            assert!(get.status.success(), "gsettings get failed: {get:?}");
+            String::from_utf8_lossy(&get.stdout).to_string()
+        };
+        let raw = raw_get(&dir);
+        assert_eq!(parse_av(&raw).len(), 1, "raw gsettings value: {raw}");
+        let loaded = backend.load();
+        assert_eq!(loaded.len(), 1, "raw gsettings value: {raw}");
+        assert_eq!(loaded[0].id, entry.id);
+        assert_eq!(loaded[0].summary, entry.summary);
+        assert_eq!(loaded[0].body, entry.body);
+        assert_eq!(loaded[0].urgency, entry.urgency);
+        assert_eq!(loaded[0].actions, entry.actions);
+        assert_eq!(loaded[0].desktop_entry, entry.desktop_entry);
+        assert_eq!(loaded[0].image, entry.image);
+        assert_eq!(loaded[0].category, entry.category);
+        assert_eq!(loaded[0].sound_name, entry.sound_name);
+        assert_eq!((loaded[0].x, loaded[0].y), (entry.x, entry.y));
+        for (key, value) in &entry.hints {
+            assert_eq!(loaded[0].hints.get(key), Some(value), "lost hint {key}");
+        }
+        let parsed = parse_av(&raw);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].summary, entry.summary);
+        assert_eq!(parsed[0].actions, entry.actions);
+        assert_eq!(parsed[0].image, entry.image);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
