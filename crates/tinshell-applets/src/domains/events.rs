@@ -194,6 +194,9 @@ mod tests {
     fn watchers_stay_off_in_test_processes() {
         assert!(!watchers_enabled());
         assert!(spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus").is_none());
+        assert!(
+            spawn_dbus_watch("org.freedesktop.UPower.PowerProfiles", "onProfileChanged").is_none()
+        );
         assert!(spawn_workspace_watch().is_none());
     }
 }

@@ -1479,14 +1479,14 @@ impl LiveModels {
             )
             .unwrap_or_else(|| "none".to_string());
         }
-        if let Some(profile) = call_str(backend, "power_profile", "readProfile", &[])
+        if let Some(profile) = call_str(backend, "power-profile", "readProfile", &[])
             && profile != "unknown"
         {
             self.performance.profile = profile;
         }
         if let Some(auto) = call_bool(
             backend,
-            "power_profile",
+            "power-profile",
             "profileStore.get",
             &[Value::String("autoProfile".to_string())],
         ) {
@@ -1512,7 +1512,7 @@ impl LiveModels {
                 let target = if on_ac { "balanced" } else { "power-saver" };
                 if target != self.performance.profile {
                     let _ = backend.call(
-                        "power_profile",
+                        "power-profile",
                         "writeProfile",
                         &[Value::String(target.to_string())],
                     );
@@ -1531,7 +1531,7 @@ impl LiveModels {
             self.performance.profile_restored = true;
             if let Some(stored) = call_str(
                 backend,
-                "power_profile",
+                "power-profile",
                 "profileStore.get",
                 &[Value::String("profile".to_string())],
             ) && matches!(stored.as_str(), "performance" | "balanced" | "power-saver")
@@ -1539,7 +1539,7 @@ impl LiveModels {
                 && stored != self.performance.profile
             {
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "writeProfile",
                     &[Value::String(stored.clone())],
                 );
@@ -2064,7 +2064,7 @@ pub fn execute_step_action(
         "performance" => match step {
             0 => {
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "profileStore.set",
                     &[Value::String("autoProfile".to_string()), Value::Bool(true)],
                 );
@@ -2078,7 +2078,7 @@ pub fn execute_step_action(
                 );
                 let target = if on_ac { "balanced" } else { "power-saver" };
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "writeProfile",
                     &[Value::String(target.to_string())],
                 );
@@ -2093,12 +2093,12 @@ pub fn execute_step_action(
                     _ => "performance",
                 };
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "profileStore.set",
                     &[Value::String("autoProfile".to_string()), Value::Bool(false)],
                 );
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "profileStore.set",
                     &[
                         Value::String("profile".to_string()),
@@ -2106,7 +2106,7 @@ pub fn execute_step_action(
                     ],
                 );
                 let _ = backend.call(
-                    "power_profile",
+                    "power-profile",
                     "writeProfile",
                     &[Value::String(profile.to_string())],
                 );

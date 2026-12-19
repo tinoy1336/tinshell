@@ -1966,7 +1966,7 @@ mod tests {
                     "stopDiscovery",
                 ],
                 "mpris" => &["mprisState", "playPause", "next", "previous"],
-                "power_profile" => &[
+                "power-profile" => &[
                     "readProfile",
                     "profileStore.get",
                     "profileStore.set",
@@ -2035,10 +2035,10 @@ mod tests {
                     "artist": "artist",
                     "sampledAtUs": 1000
                 }]})),
-                ("power_profile", "readProfile") => Ok(json!("balanced")),
-                ("power_profile", "profileStore.get") => Ok(json!(false)),
-                ("power_profile", "profileStore.set") => Ok(json!(true)),
-                ("power_profile", "writeProfile") => Ok(json!(true)),
+                ("power-profile", "readProfile") => Ok(json!("balanced")),
+                ("power-profile", "profileStore.get") => Ok(json!(false)),
+                ("power-profile", "profileStore.set") => Ok(json!(true)),
+                ("power-profile", "writeProfile") => Ok(json!(true)),
                 ("system", "systemTick") => Ok(json!({"gpuStatus": "unknown"})),
                 ("system", "gpuColour") => Ok(json!("none")),
                 ("system", "systemUptime") => Ok(json!(3600)),
@@ -2068,7 +2068,7 @@ mod tests {
             "network",
             "bluetooth",
             "mpris",
-            "power_profile",
+            "power-profile",
             "system",
             "cpu",
             "tablet",
@@ -3006,7 +3006,7 @@ mod tests {
         }
         impl tinshell_applets::domains::Domain for ProfileFake {
             fn name(&self) -> &'static str {
-                "power_profile"
+                "power-profile"
             }
             fn members(&self) -> &'static [&'static str] {
                 &[

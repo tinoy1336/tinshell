@@ -2114,6 +2114,56 @@ mod tests {
     }
 
     #[test]
+    fn backend_profile_event_refreshes_the_performance_model() {
+        struct ProfileEventDomain {
+            events: Vec<tinshell_applets::domains::DomainEvent>,
+        }
+        impl tinshell_applets::domains::Domain for ProfileEventDomain {
+            fn name(&self) -> &'static str {
+                "power-profile"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["readProfile", "profileStore.get"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "readProfile" => Ok(serde_json::json!("performance")),
+                    "profileStore.get" => {
+                        let key = args.first().and_then(serde_json::Value::as_str);
+                        Ok(if key == Some("autoProfile") {
+                            serde_json::json!(false)
+                        } else {
+                            serde_json::Value::Null
+                        })
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+            fn take_events(&mut self) -> Vec<tinshell_applets::domains::DomainEvent> {
+                std::mem::take(&mut self.events)
+            }
+        }
+        let mut app = app("profile-event");
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(ProfileEventDomain {
+            events: vec![tinshell_applets::domains::DomainEvent::new(
+                "onProfileChanged",
+                serde_json::json!({"event": [true]}),
+            )],
+        }));
+        app.backend = backend;
+        app.models.performance.auto_mode = false;
+        app.models.performance.profile_restored = true;
+        app.models.performance.profile = "balanced".to_string();
+        app.poll_backend(1_000);
+        assert_eq!(app.models.performance.profile, "performance");
+    }
+
+    #[test]
     fn backend_push_updates_refresh_workspace_wifi_and_tablet_models() {
         struct EventDomain {
             name: &'static str,

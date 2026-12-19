@@ -159,7 +159,10 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
-pub struct PowerProfileDomain;
+#[derive(Default)]
+pub struct PowerProfileDomain {
+    events: Option<super::events::DbusWatch>,
+}
 
 impl Domain for PowerProfileDomain {
     fn name(&self) -> &'static str {
@@ -178,6 +181,16 @@ impl Domain for PowerProfileDomain {
             "writeProfile",
             "onProfileChanged",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<super::DomainEvent> {
+        if self.events.is_none() {
+            self.events = super::events::spawn_dbus_watch(SERVICE, "onProfileChanged");
+        }
+        self.events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -300,8 +313,9 @@ mod tests {
 
     #[test]
     fn domain_reports_store_path_and_stream_marker() {
-        let mut domain = PowerProfileDomain;
+        let mut domain = PowerProfileDomain::default();
         assert!(domain.call("profileStore.path", &[]).unwrap().is_string());
+        assert!(domain.take_events().is_empty());
         assert_eq!(
             domain.call("onProfileChanged", &[]).unwrap_err().kind,
             AppletErrorKind::NoSample

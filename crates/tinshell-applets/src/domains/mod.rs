@@ -179,7 +179,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(network::NetworkDomain),
         Box::new(notifications::NotificationsDomain),
         Box::new(power::PowerDomain),
-        Box::new(power_profile::PowerProfileDomain),
+        Box::new(power_profile::PowerProfileDomain::default()),
         Box::new(power_supply_events::PowerSupplyEventsDomain),
         Box::new(screengrab::ScreengrabDomain),
         Box::new(screengrab_naming::ScreengrabNamingDomain),
