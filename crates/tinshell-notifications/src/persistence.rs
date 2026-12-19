@@ -125,58 +125,93 @@ fn g_quote(text: &str) -> String {
 fn format_record(entry: &NotificationEntry) -> String {
     let mut fields: Vec<String> = Vec::new();
     fields.push(format!("'id': <uint32 {}>", entry.id));
-    fields.push(format!("'app_name': <{}>", g_quote(&entry.app_name)));
-    fields.push(format!("'app_icon': <{}>", g_quote(&entry.app_icon)));
-    fields.push(format!(
-        "'desktop_entry': <{}>",
-        g_quote(entry.desktop_entry.as_deref().unwrap_or(""))
-    ));
+    if !entry.app_icon.is_empty() {
+        fields.push(format!("'app-icon': <{}>", g_quote(&entry.app_icon)));
+    }
+    if !entry.app_name.is_empty() {
+        fields.push(format!("'app-name': <{}>", g_quote(&entry.app_name)));
+    }
     fields.push(format!("'summary': <{}>", g_quote(&entry.summary)));
     fields.push(format!("'body': <{}>", g_quote(&entry.body)));
-    fields.push(format!("'urgency': <byte {}>", entry.urgency.hint_byte()));
     let actions: Vec<String> = entry
         .actions
         .iter()
-        .flat_map(|action| [g_quote(&action.id), g_quote(&action.label)])
+        .map(|action| format!("{}: {}", g_quote(&action.id), g_quote(&action.label)))
         .collect();
-    fields.push(format!("'actions': <[{}]>", actions.join(", ")));
-    fields.push(format!("'hints': <{}>", format_hints(&entry.hints)));
-    fields.push(format!(
-        "'image': <{}>",
-        g_quote(entry.image.as_deref().unwrap_or(""))
-    ));
-    fields.push(format!("'resident': <{}>", entry.resident));
-    fields.push(format!("'transient': <{}>", entry.transient));
-    fields.push(format!(
-        "'expire_timeout': <int32 {}>",
-        entry.expire_timeout
-    ));
+    if actions.is_empty() {
+        fields.push("'actions': <@a{ss} {}>".to_string());
+    } else {
+        fields.push(format!("'actions': <{{{}}}>", actions.join(", ")));
+    }
     fields.push(format!("'time': <int64 {}>", entry.time));
     fields.push(format!(
-        "'category': <{}>",
-        g_quote(entry.category.as_deref().unwrap_or(""))
+        "'expire-timeout': <int32 {}>",
+        entry.expire_timeout
     ));
-    fields.push(format!(
-        "'sound_name': <{}>",
-        g_quote(entry.sound_name.as_deref().unwrap_or(""))
-    ));
-    fields.push(format!(
-        "'sound_file': <{}>",
-        g_quote(entry.sound_file.as_deref().unwrap_or(""))
-    ));
-    fields.push(format!("'suppress_sound': <{}>", entry.suppress_sound));
-    fields.push(format!("'x': <int32 {}>", entry.x));
-    fields.push(format!("'y': <int32 {}>", entry.y));
+    fields.push(format!("'hints': <{}>", format_entry_hints(entry)));
     format!("{{{}}}", fields.join(", "))
 }
 
-fn format_hint_value(value: &HintValue) -> String {
+fn format_entry_hints(entry: &NotificationEntry) -> String {
+    let mut hints = entry.hints.clone();
+    if let Some(value) = entry.desktop_entry.as_deref() {
+        hints.insert(
+            "desktop-entry".to_string(),
+            HintValue::String(value.to_string()),
+        );
+    }
+    if let Some(value) = entry.category.as_deref() {
+        hints.insert("category".to_string(), HintValue::String(value.to_string()));
+    }
+    hints.insert(
+        "urgency".to_string(),
+        HintValue::Byte(entry.urgency.hint_byte()),
+    );
+    hints.insert(
+        "resident".to_string(),
+        HintValue::Bool(entry.resident),
+    );
+    hints.insert(
+        "transient".to_string(),
+        HintValue::Bool(entry.transient),
+    );
+    hints.insert(
+        "suppress-sound".to_string(),
+        HintValue::Bool(entry.suppress_sound),
+    );
+    hints.insert("x".to_string(), HintValue::Int(i64::from(entry.x)));
+    hints.insert("y".to_string(), HintValue::Int(i64::from(entry.y)));
+    if let Some(value) = entry.image.as_deref() {
+        hints.insert(
+            "image-path".to_string(),
+            HintValue::String(value.to_string()),
+        );
+    }
+    if let Some(value) = entry.sound_name.as_deref() {
+        hints.insert(
+            "sound-name".to_string(),
+            HintValue::String(value.to_string()),
+        );
+    }
+    if let Some(value) = entry.sound_file.as_deref() {
+        hints.insert(
+            "sound-file".to_string(),
+            HintValue::String(value.to_string()),
+        );
+    }
+    format_hints(&hints)
+}
+
+fn format_hint_value(key: &str, value: &HintValue) -> String {
     match value {
-        HintValue::Byte(value) => format!("<byte {}>", value),
-        HintValue::Int(value) => format!("<int64 {}>", value),
-        HintValue::UInt(value) => format!("<uint64 {}>", value),
+        HintValue::Byte(value) => format!("<byte {value}>"),
+        HintValue::Int(value) if matches!(key, "x" | "y") && i32::try_from(*value).is_ok() => {
+            format!("<int32 {value}>")
+        }
+        HintValue::Int(value) => format!("<int64 {value}>"),
+        HintValue::UInt(value) => format!("<uint64 {value}>"),
         HintValue::Double(value) => format!("<{}>", format_f64(*value)),
-        HintValue::Bool(value) => format!("<{}>", value),
+        HintValue::Bool(value) => format!("<{value}>"),
         HintValue::String(value) => format!("<{}>", g_quote(value)),
         HintValue::Bytes(bytes) => {
             let items: Vec<String> = bytes.iter().map(|b| format!("byte {b}")).collect();
@@ -199,7 +234,7 @@ fn format_hints(hints: &BTreeMap<String, HintValue>) -> String {
     }
     let fields: Vec<String> = hints
         .iter()
-        .map(|(key, value)| format!("{}: {}", g_quote(key), format_hint_value(value)))
+        .map(|(key, value)| format!("{}: {}", g_quote(key), format_hint_value(key, value)))
         .collect();
     format!("{{{}}}", fields.join(", "))
 }
@@ -265,24 +300,89 @@ fn record_from_value(value: &GValue) -> Option<NotificationEntry> {
     if id <= 0 || id > i64::from(u32::MAX) {
         return None;
     }
-    let urgency = match as_i64("urgency").unwrap_or(1) {
-        0 => Urgency::Low,
-        2 => Urgency::Critical,
-        _ => Urgency::Normal,
-    };
     let actions = lookup("actions")
         .map(|value| parse_actions(&unwrap_variant(value.clone())))
         .unwrap_or_default();
     let hints = lookup("hints")
         .map(|value| parse_hints(&unwrap_variant(value.clone())))
         .unwrap_or_default();
-    let image = as_string("image")
-        .or_else(|| as_string("image_path"))
-        .filter(|s| !s.is_empty());
-    let desktop_entry = as_string("desktop_entry").filter(|s| !s.is_empty());
-    let category = as_string("category").filter(|s| !s.is_empty());
-    let sound_name = as_string("sound_name").filter(|s| !s.is_empty());
-    let sound_file = as_string("sound_file").filter(|s| !s.is_empty());
+    let (
+        urgency,
+        image,
+        desktop_entry,
+        category,
+        sound_name,
+        sound_file,
+        resident,
+        transient,
+        suppress_sound,
+        x,
+        y,
+    ) = {
+        let hint_string = |name: &str| {
+            hints
+                .get(name)
+                .and_then(HintValue::as_str)
+                .map(str::to_string)
+        };
+        let hint_int = |name: &str| hints.get(name).and_then(HintValue::as_i64);
+        let hint_bool = |name: &str| hints.get(name).and_then(HintValue::as_bool);
+        let urgency = as_i64("urgency")
+            .or_else(|| hint_int("urgency"))
+            .or_else(|| {
+                hints.get("urgency").and_then(|value| match value.as_str()? {
+                    "low" => Some(0),
+                    "critical" => Some(2),
+                    _ => Some(1),
+                })
+            })
+            .map(|value| match value {
+                0 => Urgency::Low,
+                2 => Urgency::Critical,
+                _ => Urgency::Normal,
+            })
+            .unwrap_or(Urgency::Normal);
+        let image = as_string("image")
+            .or_else(|| as_string("image_path"))
+            .or_else(|| hint_string("image-path"))
+            .filter(|s| !s.is_empty());
+        let desktop_entry = as_string("desktop_entry")
+            .or_else(|| hint_string("desktop-entry"))
+            .filter(|s| !s.is_empty());
+        let category = as_string("category")
+            .or_else(|| hint_string("category"))
+            .filter(|s| !s.is_empty());
+        let sound_name = as_string("sound_name")
+            .or_else(|| hint_string("sound-name"))
+            .filter(|s| !s.is_empty());
+        let sound_file = as_string("sound_file")
+            .or_else(|| hint_string("sound-file"))
+            .filter(|s| !s.is_empty());
+        let resident = as_bool("resident")
+            .or_else(|| hint_bool("resident"))
+            .unwrap_or(false);
+        let transient = as_bool("transient")
+            .or_else(|| hint_bool("transient"))
+            .unwrap_or(false);
+        let suppress_sound = as_bool("suppress_sound")
+            .or_else(|| hint_bool("suppress-sound"))
+            .unwrap_or(false);
+        let x = as_i64("x").or_else(|| hint_int("x")).unwrap_or(0) as i32;
+        let y = as_i64("y").or_else(|| hint_int("y")).unwrap_or(0) as i32;
+        (
+            urgency,
+            image,
+            desktop_entry,
+            category,
+            sound_name,
+            sound_file,
+            resident,
+            transient,
+            suppress_sound,
+            x,
+            y,
+        )
+    };
     Some(NotificationEntry {
         id: id as u32,
         app_name: as_string("app_name").unwrap_or_default(),
@@ -296,20 +396,34 @@ fn record_from_value(value: &GValue) -> Option<NotificationEntry> {
         actions,
         hints,
         image,
-        resident: as_bool("resident").unwrap_or(false),
-        transient: as_bool("transient").unwrap_or(false),
-        expire_timeout: as_i64("expire_timeout").unwrap_or(-1) as i32,
+        resident,
+        transient,
+        expire_timeout: as_i64("expire_timeout")
+            .or_else(|| as_i64("expire-timeout"))
+            .unwrap_or(-1) as i32,
         sender: None,
         category,
         sound_name,
         sound_file,
-        suppress_sound: as_bool("suppress_sound").unwrap_or(false),
-        x: as_i64("x").unwrap_or(0) as i32,
-        y: as_i64("y").unwrap_or(0) as i32,
+        suppress_sound,
+        x,
+        y,
     })
 }
 
 fn parse_actions(value: &GValue) -> Vec<NotificationAction> {
+    if let GValue::Dict(fields) = value {
+        return fields
+            .iter()
+            .filter_map(|(id, label)| match unwrap_variant(label.clone()) {
+                GValue::String(label) => Some(NotificationAction {
+                    id: id.clone(),
+                    label,
+                }),
+                _ => None,
+            })
+            .collect();
+    }
     let GValue::Array(items) = value else {
         return Vec::new();
     };
@@ -392,6 +506,27 @@ enum GValue {
     Dict(Vec<(String, GValue)>),
     Tuple(Vec<GValue>),
     Variant(Box<GValue>),
+}
+
+fn parse_unsigned(token: &str) -> Result<u64, ()> {
+    if let Some(hex) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|_| ())
+    } else {
+        token.parse::<u64>().map_err(|_| ())
+    }
+}
+
+fn parse_signed(token: &str) -> Result<i64, ()> {
+    if let Some(rest) = token.strip_prefix('-') {
+        parse_unsigned(rest).and_then(|value| i64::try_from(value).map(|v| -v).map_err(|_| ()))
+    } else if token.starts_with("0x") || token.starts_with("0X") {
+        parse_unsigned(token).and_then(|value| i64::try_from(value).map_err(|_| ()))
+    } else {
+        token.parse::<i64>().map_err(|_| ())
+    }
 }
 
 struct Parser<'a> {
@@ -483,15 +618,15 @@ impl<'a> Parser<'a> {
         }
         match kind {
             Some("byte") => {
-                let value: u8 = literal.parse().map_err(|_| ())?;
+                let value: u8 = parse_unsigned(literal).and_then(|value| value.try_into().map_err(|_| ()))?;
                 Ok(GValue::Byte(value))
             }
             Some("uint16" | "uint32" | "uint64" | "size") => {
-                let value: u64 = literal.parse().map_err(|_| ())?;
+                let value: u64 = parse_unsigned(literal)?;
                 Ok(GValue::UInt(value))
             }
             Some("int16" | "int32" | "int64") => {
-                let value: i64 = literal.parse().map_err(|_| ())?;
+                let value: i64 = parse_signed(literal)?;
                 Ok(GValue::Int(value))
             }
             Some("double") => {
@@ -505,10 +640,10 @@ impl<'a> Parser<'a> {
                 Ok(GValue::Double(value))
             }
             None => {
-                if let Ok(value) = literal.parse::<i64>() {
+                if let Ok(value) = parse_signed(literal) {
                     Ok(GValue::Int(value))
                 } else {
-                    let value: u64 = literal.parse().map_err(|_| ())?;
+                    let value: u64 = parse_unsigned(literal)?;
                     Ok(GValue::UInt(value))
                 }
             }
@@ -695,6 +830,14 @@ mod tests {
         let entry = sample();
         let text = format_av(std::slice::from_ref(&entry));
         assert!(text.starts_with("[<{'id': <uint32 7>"));
+        assert!(text.contains("'app-name': <'Chat'>"));
+        assert!(text.contains("'app-icon': <'chat'>"));
+        assert!(text.contains("'expire-timeout': <int32 -1>"));
+        assert!(text.contains("'actions': <{'open': 'Open'}>"));
+        assert!(text.contains("'desktop-entry': <'chat.desktop'>"));
+        assert!(text.contains("'image-path': <'/tmp/pic.png'>"));
+        assert!(text.contains("'urgency': <byte 2>"));
+        assert!(text.contains("'x': <int32 3>"));
         let parsed = parse_av(&text);
         assert_eq!(parsed.len(), 1);
         let parsed = &parsed[0];
@@ -705,14 +848,58 @@ mod tests {
         assert_eq!(parsed.urgency, Urgency::Critical);
         assert_eq!(parsed.desktop_entry, entry.desktop_entry);
         assert_eq!(parsed.actions, entry.actions);
-        assert_eq!(parsed.hints, entry.hints);
+        for (key, value) in &entry.hints {
+            assert_eq!(parsed.hints.get(key), Some(value), "lost hint {key}");
+        }
         assert_eq!(parsed.image, entry.image);
         assert_eq!(parsed.resident, entry.resident);
+        assert_eq!(parsed.transient, entry.transient);
+        assert_eq!(parsed.suppress_sound, entry.suppress_sound);
         assert_eq!(parsed.expire_timeout, entry.expire_timeout);
         assert_eq!(parsed.time, entry.time);
         assert_eq!(parsed.category, entry.category);
         assert_eq!(parsed.sound_name, entry.sound_name);
+        assert_eq!(parsed.sound_file, entry.sound_file);
         assert_eq!((parsed.x, parsed.y), (3, 4));
+        assert_eq!(format_av(std::slice::from_ref(parsed)), text);
+    }
+
+    #[test]
+    fn parses_astal_notifd_serialize_layout_with_hyphen_fields_and_action_dict() {
+        let text = "[<{'id': <uint32 7>, 'app-icon': <'icon'>, 'summary': <'sum'>, 'actions': <{'act': 'Label'}>, 'time': <int64 1700000000>, 'expire-timeout': <-1>, 'body': <'body'>, 'app-name': <'app'>, 'hints': <{'desktop-entry': <'entry'>, 'category': <'cat'>, 'urgency': <byte 0x02>, 'suppress-sound': <true>, 'y': <4>, 'image-path': <'img.png'>, 'resident': <true>, 'sound-name': <'sn'>, 'transient': <true>, 'sound-file': <'sf'>, 'custom': <'v'>, 'x': <3>}>}>]";
+        let parsed = parse_av(text);
+        assert_eq!(parsed.len(), 1);
+        let entry = &parsed[0];
+        assert_eq!(entry.id, 7);
+        assert_eq!(entry.app_name, "app");
+        assert_eq!(entry.app_icon, "icon");
+        assert_eq!(entry.summary, "sum");
+        assert_eq!(entry.body, "body");
+        assert_eq!(entry.urgency, Urgency::Critical);
+        assert_eq!(entry.desktop_entry.as_deref(), Some("entry"));
+        assert_eq!(entry.category.as_deref(), Some("cat"));
+        assert_eq!(entry.image.as_deref(), Some("img.png"));
+        assert_eq!(entry.sound_name.as_deref(), Some("sn"));
+        assert_eq!(entry.sound_file.as_deref(), Some("sf"));
+        assert_eq!(
+            entry.actions,
+            vec![NotificationAction {
+                id: "act".into(),
+                label: "Label".into(),
+            }]
+        );
+        assert!(entry.resident);
+        assert!(entry.transient);
+        assert!(entry.suppress_sound);
+        assert_eq!((entry.x, entry.y), (3, 4));
+        assert_eq!(entry.expire_timeout, -1);
+        assert_eq!(entry.time, 1_700_000_000);
+        assert_eq!(
+            entry.hints.get("custom"),
+            Some(&HintValue::String("v".into()))
+        );
+        let rewritten = format_av(std::slice::from_ref(entry));
+        assert_eq!(parse_av(&rewritten), parsed);
     }
 
     #[test]
@@ -761,7 +948,13 @@ mod tests {
         let loaded = backend.load();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, 7);
-        assert_eq!(loaded[0].hints, entry.hints);
+        for (key, value) in &entry.hints {
+            assert_eq!(loaded[0].hints.get(key), Some(value), "lost hint {key}");
+        }
+        assert_eq!(loaded[0].desktop_entry, entry.desktop_entry);
+        assert_eq!(loaded[0].image, entry.image);
+        assert_eq!(loaded[0].category, entry.category);
+        assert_eq!((loaded[0].x, loaded[0].y), (entry.x, entry.y));
         entry.id = 8;
         assert!(backend.save(&[loaded[0].clone(), entry.clone()]));
         assert_eq!(backend.load().len(), 2);

@@ -33,6 +33,15 @@ use crate::style::NotificationStyle;
 
 /// Horizontal travel before a popup press becomes a card drag.
 const POPUP_DRAG_START_PX: f64 = 8.0;
+/// Vertical travel before a centre touch becomes a list drag.
+const CENTRE_TOUCH_DRAG_PX: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy)]
+struct CentreTouch {
+    start_y: f64,
+    last_y: f64,
+    dragging: bool,
+}
 
 /// One in-process action registered with an internal notification.
 pub struct NotifyAction {
@@ -70,6 +79,7 @@ pub struct NotificationsApp {
     pub popup_surface_width: f64,
     pub popup_surface_height: f64,
     popup_press: Option<(u32, f64)>,
+    centre_touch: Option<CentreTouch>,
     daemon_bus: Option<SessionBus>,
 }
 
@@ -167,6 +177,7 @@ impl NotificationsApp {
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
             popup_press: None,
+            centre_touch: None,
             daemon_bus: None,
         })
     }
@@ -191,6 +202,7 @@ impl NotificationsApp {
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
             popup_press: None,
+            centre_touch: None,
             daemon_bus: None,
         }
     }
@@ -402,6 +414,7 @@ impl NotificationsApp {
     pub fn show_centre(&mut self) {
         self.centre_visible = true;
         self.centre.visible = true;
+        self.centre_touch = None;
         self.sync_centre(now_ms());
         self.sync_popups(now_ms());
     }
@@ -409,6 +422,7 @@ impl NotificationsApp {
     pub fn hide_centre(&mut self) {
         self.centre_visible = false;
         self.centre.visible = false;
+        self.centre_touch = None;
     }
 
     /// Refresh centre groups, geometry and scroll bounds from the history.
@@ -791,7 +805,40 @@ impl NotificationsApp {
                 }
                 PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
             },
-            WindowEvent::Touch { .. } => {}
+            WindowEvent::Touch { phase, x, y, .. } => match phase {
+                tinshell_app::TouchPhase::Down => {
+                    self.centre_touch = Some(CentreTouch {
+                        start_y: *y,
+                        last_y: *y,
+                        dragging: false,
+                    });
+                }
+                tinshell_app::TouchPhase::Motion => {
+                    let Some(touch) = self.centre_touch.as_mut() else {
+                        return;
+                    };
+                    let dy = touch.last_y - *y;
+                    touch.last_y = *y;
+                    if (touch.last_y - touch.start_y).abs() >= CENTRE_TOUCH_DRAG_PX {
+                        touch.dragging = true;
+                    }
+                    if touch.dragging && dy != 0.0 {
+                        let _ = self.centre.scroll_by(dy);
+                    }
+                }
+                tinshell_app::TouchPhase::Up => {
+                    let Some(touch) = self.centre_touch.take() else {
+                        return;
+                    };
+                    if !touch.dragging {
+                        let action = self.centre.click(*x, *y);
+                        self.apply_centre_action(action);
+                    }
+                }
+                tinshell_app::TouchPhase::Cancel => {
+                    self.centre_touch = None;
+                }
+            },
         }
     }
 
@@ -1455,6 +1502,88 @@ mod tests {
             },
         );
         assert!(app.centre.selected_id.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn centre_touch_taps_controls_and_drags_the_history_list() {
+        let (env, dir) = test_env("centre-touch");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        for index in 0..14 {
+            app.accept_notification(
+                NotificationInput::new("chat", format!("row {index}"), "body"),
+                1_000 + i64::from(index) * 100,
+            );
+        }
+        app.show_centre();
+        let window = tinshell_app::WindowId(1);
+        let title = app.centre.title_rect;
+        let clear_x = title.right() - crate::centre::WIDGET_PAD - crate::centre::CONTROL_BOX;
+        let dnd_x = clear_x - crate::centre::CONTROL_BOX / 2.0;
+        let dnd_y = title.y
+            + crate::centre::WIDGET_MARGIN_Y
+            + crate::centre::WIDGET_PAD
+            + crate::centre::CONTROL_BOX / 2.0;
+        app.window_event(
+            "centre",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Down,
+                id: 1,
+                x: dnd_x,
+                y: dnd_y,
+            },
+        );
+        app.window_event(
+            "centre",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Up,
+                id: 1,
+                x: dnd_x,
+                y: dnd_y,
+            },
+        );
+        assert!(app.dnd());
+        assert!(app.centre.scroll.max_offset() > 0.0);
+        let before = app.centre.scroll.offset;
+        let vp = app.centre.viewport;
+        let x = vp.x + vp.width / 2.0;
+        let y = vp.y + vp.height - 20.0;
+        app.window_event(
+            "centre",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Down,
+                id: 2,
+                x,
+                y,
+            },
+        );
+        app.window_event(
+            "centre",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Motion,
+                id: 2,
+                x,
+                y: y - 120.0,
+            },
+        );
+        app.window_event(
+            "centre",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Up,
+                id: 2,
+                x,
+                y: y - 120.0,
+            },
+        );
+        assert!(app.centre.scroll.offset > before);
+        assert!(app.centre_visible);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
