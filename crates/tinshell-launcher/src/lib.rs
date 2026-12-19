@@ -22,6 +22,7 @@ pub mod time;
 pub mod time_util;
 pub mod types;
 pub mod units;
+pub mod v1_render;
 pub mod window;
 pub mod zones;
 

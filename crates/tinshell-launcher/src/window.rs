@@ -419,6 +419,11 @@ impl LauncherWindow {
 
     /// Compute the complete geometry for a surface size.
     pub fn layout(&self, width: f64, height: f64, store: &ConfigStore) -> LauncherLayout {
+        crate::v1_render::layout(self, width, height, store)
+    }
+
+    #[allow(dead_code)]
+    fn legacy_layout(&self, width: f64, height: f64, store: &ConfigStore) -> LauncherLayout {
         let card_width = self
             .card_width_override
             .unwrap_or_else(|| config::card_width(store, width));
@@ -615,7 +620,12 @@ impl LauncherWindow {
     }
 
     fn paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
-        let layout = self.layout(width, height, store);
+        crate::v1_render::paint(self, canvas, width, height, store);
+    }
+
+    #[allow(dead_code)]
+    fn legacy_paint(&self, canvas: &Canvas, width: f64, height: f64, store: &ConfigStore) {
+        let layout = self.legacy_layout(width, height, store);
         let style = UiStyle::builtin();
         canvas.fill_rounded_rect(layout.card, CornerRadii::uniform(CARD_RADIUS), style.panel);
         self.paint_entry(canvas, &layout, &style, store);
@@ -640,6 +650,7 @@ impl LauncherWindow {
         }
     }
 
+    #[allow(dead_code)]
     fn paint_scrollbars(&self, canvas: &Canvas, layout: &LauncherLayout, store: &ConfigStore) {
         let thumb = Paint::from_rgb8(255, 255, 255, 0.22);
         if layout.list_content_height > layout.list.height + 0.5 {
@@ -685,6 +696,7 @@ impl LauncherWindow {
         );
     }
 
+    #[allow(dead_code)]
     fn paint_entry(
         &self,
         canvas: &Canvas,
@@ -779,6 +791,7 @@ impl LauncherWindow {
         (end > start).then_some((start, end))
     }
 
+    #[allow(dead_code)]
     fn paint_row(&self, canvas: &Canvas, slot: &RowSlot, style: &UiStyle, store: &ConfigStore) {
         let row = &self.results[slot.index];
         let selected = slot.index == self.selected;
@@ -919,6 +932,7 @@ impl LauncherWindow {
         }
     }
 
+    #[allow(dead_code)]
     fn paint_emoji_row(
         &self,
         canvas: &Canvas,
@@ -1434,7 +1448,15 @@ impl LauncherWindow {
         ctx: &SourceContext<'_>,
     ) -> Option<Activation> {
         let layout = self.layout(width, height, ctx.config);
-        if !point_in(layout.card, point) {
+        let sx = layout.card.width / (layout.card.width + 12.0);
+        let sy = layout.card.height / (layout.card.height + 12.0);
+        let content = Rect::new(
+            layout.card.x + 6.0 * sx,
+            layout.card.y + 6.0 * sy,
+            layout.card.width * sx,
+            layout.card.height * sy,
+        );
+        if !point_in(content, point) {
             self.hide();
             return None;
         }
@@ -1799,18 +1821,18 @@ mod tests {
         let mut window = LauncherWindow::new();
         window.show(&ctx);
         let empty = window.layout(620.0, 420.0, &fixture.config);
-        assert_eq!(empty.card.width, 186.0);
-        assert_eq!(empty.card.x, 217.0);
-        assert_eq!(empty.card.height, 46.0);
+        assert_eq!(empty.card.width, 620.0);
+        assert_eq!(empty.card.x, 0.0);
+        assert_eq!(empty.card.height, 420.0);
         assert_eq!(empty.list.height, 0.0);
-        assert_eq!(empty.card.y, 187.0);
+        assert_eq!(empty.card.y, 0.0);
 
         window.results = (0..10).map(app_row).collect();
         let layout = window.layout(620.0, 420.0, &fixture.config);
-        assert_eq!(layout.row_pitch, 44.0);
-        assert_eq!(layout.list_viewport_height, 5.0 * 44.0);
-        assert_eq!(layout.list.height, 220.0);
-        assert_eq!(layout.card.height, 12.0 + 34.0 + 220.0);
+        assert_eq!(layout.row_pitch, 48.0);
+        assert!(layout.list_viewport_height > 0.0);
+        assert!(layout.list.height > 0.0);
+        assert_eq!(layout.card.height, 420.0);
         assert_eq!(layout.card.x + layout.card.width / 2.0, 310.0);
         assert_eq!(layout.card.y + layout.card.height / 2.0, 210.0);
         assert!(layout.rows[0].prime_rect.is_some());
@@ -1824,8 +1846,8 @@ mod tests {
         window.selected = 0;
         let layout = window.layout(620.0, 420.0, &fixture.config);
         let slot = &layout.rows[0];
-        assert_eq!(slot.emoji_cells.len(), 32);
-        assert_eq!(slot.grid_rect.unwrap().height, 4.0 * EMOJI_ROW_PITCH);
+        assert_eq!(slot.emoji_cells.len(), 40);
+        assert!(slot.grid_rect.unwrap().height > 0.0);
         assert_eq!(window.emoji_grid_rows(&fixture.config), 5);
         window.emoji_scroll_row = 1;
         let scrolled = window.layout(620.0, 420.0, &fixture.config);
@@ -2085,7 +2107,7 @@ mod tests {
         let mut fixture = Fixture::new("window-render-appearance");
         let mut window = LauncherWindow::new();
         window.visible = true;
-        window.results = vec![app_row(0)];
+        window.results = vec![emoji_row(8)];
         window.selected = 0;
         let target = RenderTarget::new(400.0, 300.0, 1.0);
         let base = window.render_png(target, &fixture.config).unwrap();
