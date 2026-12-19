@@ -436,8 +436,12 @@ mod integration_tests {
         app.show();
         app.window.results = (0..6)
             .map(|index| {
-                LauncherRow::new(format!("row:{index}"), format!("Row {index}"), RowCategory::App)
-                    .action(RowAction::Spawn(vec!["app".into()]))
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Spawn(vec!["app".into()]))
             })
             .collect();
         app.window.selected = 0;
@@ -445,9 +449,21 @@ mod integration_tests {
         app.handle_window_event(&key_event(0xff54, "", true));
         assert_eq!(app.window.selected, 1);
         assert_eq!(app.window.scroll_offset, 0.0);
+        let mut before = app
+            .window
+            .render_surface(tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0), &app.config)
+            .unwrap();
         app.handle_window_event(&key_event(0xff54, "", true));
         assert_eq!(app.window.selected, 2);
         assert_eq!(app.window.scroll_offset, 1.0);
+        let mut after = app
+            .window
+            .render_surface(tinshell_ui::RenderTarget::new(456.0, 276.0, 1.0), &app.config)
+            .unwrap();
+        assert_ne!(
+            before.data().unwrap().to_vec(),
+            after.data().unwrap().to_vec()
+        );
     }
 
     #[test]
@@ -455,8 +471,8 @@ mod integration_tests {
         let fixture = Fixture::new("glyph-records");
         let (mut app, _) = fixture.app("glyph-records");
         app.show();
-        let mut row = LauncherRow::new("emoji-section", "Emoji", RowCategory::Emoji)
-            .action(RowAction::Emoji);
+        let mut row =
+            LauncherRow::new("emoji-section", "Emoji", RowCategory::Emoji).action(RowAction::Emoji);
         row.emoji_entries = vec![crate::types::EmojiEntry {
             glyph: "😀".into(),
             name: "grinning face".into(),
@@ -501,8 +517,12 @@ mod integration_tests {
         app.show();
         app.window.results = (0..3)
             .map(|index| {
-                LauncherRow::new(format!("row:{index}"), format!("Row {index}"), RowCategory::App)
-                    .action(RowAction::Spawn(vec!["app".into()]))
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Spawn(vec!["app".into()]))
             })
             .collect();
         app.window.selected = 0;

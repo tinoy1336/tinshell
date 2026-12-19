@@ -634,7 +634,51 @@ impl LauncherWindow {
                 self.paint_row(canvas, slot, &style, store);
             }
             let _ = cr.restore();
+            self.paint_scrollbars(canvas, &layout, store);
         }
+    }
+
+    fn paint_scrollbars(&self, canvas: &Canvas, layout: &LauncherLayout, store: &ConfigStore) {
+        let thumb = Paint::from_rgb8(255, 255, 255, 0.22);
+        if layout.list_content_height > layout.list.height + 0.5 {
+            let ratio = layout.list.height / layout.list_content_height;
+            let thumb_h = (layout.list.height * ratio).max(24.0).min(layout.list.height);
+            let range = (layout.list_content_height - layout.list.height).max(1.0);
+            let progress = (self.scroll_offset * layout.row_pitch / range).clamp(0.0, 1.0);
+            let y = layout.list.y + progress * (layout.list.height - thumb_h);
+            canvas.fill_rounded_rect(
+                Rect::new(layout.list.right() - 2.0, y, 2.0, thumb_h),
+                CornerRadii::uniform(1.0),
+                thumb,
+            );
+        }
+        let Some(index) = self.emoji_row_index() else {
+            return;
+        };
+        let Some(slot) = layout.rows.iter().find(|slot| slot.index == index) else {
+            return;
+        };
+        let Some(grid) = slot.grid_viewport else {
+            return;
+        };
+        let total = self.results[index].emoji_entries.len();
+        let columns = config::emoji_columns(store).max(1);
+        let total_rows = total.div_ceil(columns);
+        let visible = config::emoji_visible_rows(store);
+        if total_rows <= visible {
+            return;
+        }
+        let thumb_h = (grid.height * visible as f64 / total_rows as f64)
+            .max(24.0)
+            .min(grid.height);
+        let range = (total_rows - visible) as f64;
+        let progress = (self.emoji_scroll_row as f64 / range).clamp(0.0, 1.0);
+        let y = grid.y + progress * (grid.height - thumb_h);
+        canvas.fill_rounded_rect(
+            Rect::new(grid.right() - 2.0, y, 2.0, thumb_h),
+            CornerRadii::uniform(1.0),
+            thumb,
+        );
     }
 
     fn paint_entry(
@@ -784,7 +828,7 @@ impl LauncherWindow {
                 (text_rect.width - offset).max(0.0),
                 text_rect.height,
             );
-            let green = selected && self.ctrl_held;
+            let green = (selected && self.ctrl_held) || self.hovered_prime == Some(slot.index);
             let colour = if green {
                 Paint::from_rgb8(118, 185, 0, 1.0)
             } else {
