@@ -164,6 +164,9 @@ pub struct PowerProfileDomain {
     events: Option<super::events::DbusWatch>,
 }
 
+#[allow(non_upper_case_globals)]
+pub const PowerProfileDomain: PowerProfileDomain = PowerProfileDomain { events: None };
+
 impl Domain for PowerProfileDomain {
     fn name(&self) -> &'static str {
         "power-profile"
