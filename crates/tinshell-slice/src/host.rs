@@ -54,6 +54,7 @@ struct HostState {
     windows: Vec<WindowSlot>,
     shm_files: Vec<File>,
     shm_paths: Vec<PathBuf>,
+    buffer_generation: u64,
 }
 
 impl HostState {
@@ -63,6 +64,7 @@ impl HostState {
             windows: Vec::new(),
             shm_files: Vec::new(),
             shm_paths: Vec::new(),
+            buffer_generation: 0,
         }
     }
 
@@ -195,6 +197,28 @@ fn surface_bytes(surface: &ImageSurface) -> Result<(Vec<u8>, i32), HostError> {
     Ok((bytes, stride))
 }
 
+/// wl_shm pools need a read-write descriptor so the compositor can map them.
+fn create_shm_file(path: &Path, bytes: &[u8]) -> Result<File, HostError> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(file)
+}
+
+fn next_shm_path(state: &mut HostState, runtime_dir: &Path, name: &str) -> PathBuf {
+    state.buffer_generation += 1;
+    runtime_dir.join(format!(
+        "slice-shm-{name}-{}-{}.buf",
+        std::process::id(),
+        state.buffer_generation
+    ))
+}
+
 fn create_shm_buffer(
     state: &mut HostState,
     shm: &wl_shm::WlShm,
@@ -205,10 +229,8 @@ fn create_shm_buffer(
 ) -> Result<wl_buffer::WlBuffer, HostError> {
     let (bytes, stride) = surface_bytes(surface)?;
     fs::create_dir_all(runtime_dir)?;
-    let path = runtime_dir.join(format!("slice-shm-{name}-{}.buf", std::process::id()));
-    let mut file = File::create(&path)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
+    let path = next_shm_path(state, runtime_dir, name);
+    let file = create_shm_file(&path, &bytes)?;
     let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
@@ -391,6 +413,28 @@ mod tests {
     use super::*;
     use crate::entry::EntryRequest;
     use tinshell_draw::{Canvas, Paint};
+
+    #[test]
+    fn shm_files_open_read_write_and_use_unique_generations() {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-slice-shm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = HostState::new();
+        let first = next_shm_path(&mut state, &dir, "dock");
+        let second = next_shm_path(&mut state, &dir, "dock");
+        assert_ne!(first, second);
+        let bytes = vec![0x5au8; 16 * 4];
+        let mut file = create_shm_file(&first, &bytes).unwrap();
+        file.flush().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut readback = Vec::new();
+        file.read_to_end(&mut readback).unwrap();
+        assert_eq!(readback, bytes);
+        let _ = fs::remove_file(first);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shm_encoding_is_argb32_sized_and_premultiplied() {
