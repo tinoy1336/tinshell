@@ -1738,8 +1738,7 @@ impl DockApp {
     pub fn apply_overflow_mode(&mut self, mode: crate::state::OverflowMode) {
         self.row.set_mode(mode, 0.0);
         self.state.set_overflow_mode_value(mode);
-        self.router
-            .recompute_band(&self.row, &self.typed_config, 0.0);
+        let _ = self.router.settle_band(&self.row, &self.typed_config, 0.0);
     }
 
     /// Persist and apply a placement change.
@@ -1941,7 +1940,108 @@ mod tests {
         assert_eq!(specs[0].namespace, "tinshell-v2-dev-dock-dock-pill");
         assert_eq!(specs[1].namespace, "tinshell-v2-dev-dock-dock-menu");
         assert_eq!(specs[2].namespace, "tinshell-v2-dev-dock-dock-corner");
-        assert_eq!(specs[0].wire_size(), (394, 140));
+        let visible = app
+            .row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden)
+            .count() as f64;
+        let icon_size = app.typed_config.layout.icon_size;
+        let spacing = app.typed_config.layout.spacing;
+        let expected_len = (visible * icon_size + (visible - 1.0) * spacing).round() as u32;
+        assert_eq!(specs[0].wire_size(), (expected_len, 140));
+        assert_eq!(specs[0].margins.right, 8);
+        assert_eq!(
+            f64::from(expected_len) + app.router.band_start,
+            app.screen_size.0 - 8.0
+        );
+    }
+
+    #[test]
+    fn dock_pill_layer_geometry_matches_rendered_buffer_for_all_positions_and_modes() {
+        use crate::layout::{Axis, POSITIONS, row_end_anchored};
+        use tinshell_app::WindowApplication;
+
+        let mut app = app("geometry-matrix");
+        app.set_screen_size(1440.0, 900.0);
+        let icon = app.typed_config.layout.icon_size;
+        for position in POSITIONS {
+            app.commit_position(position);
+            for mode in [OverflowMode::Auto, OverflowMode::Show, OverflowMode::Hide] {
+                app.apply_overflow_mode(mode);
+                app.sync_model_visibility();
+                let specs = app.layer_specs();
+                let pill = &specs[0];
+                let geometry = app.row.geometry();
+                let (screen_row, margin_end) = match geometry.row_axis {
+                    Axis::X => (app.screen_size.0, geometry.margin.right),
+                    Axis::Y => (app.screen_size.1, geometry.margin.bottom),
+                };
+                let row_len = app.router.band_len.max(icon).round() as u32;
+                let (width, height) = match geometry.grow_axis {
+                    Axis::Y => (row_len, 140),
+                    Axis::X => (140, row_len),
+                };
+                assert_eq!(pill.wire_size(), (width, height), "{position} {mode:?}");
+                if row_end_anchored(geometry) {
+                    assert_eq!(
+                        app.router.band_start + f64::from(row_len),
+                        screen_row - margin_end,
+                        "{position} {mode:?} right edge"
+                    );
+                } else {
+                    let margin_start = match geometry.row_axis {
+                        Axis::X => pill.margins.left,
+                        Axis::Y => pill.margins.top,
+                    };
+                    assert_eq!(
+                        f64::from(margin_start),
+                        app.router.band_start.round(),
+                        "{position} {mode:?} row start"
+                    );
+                    assert!(app.router.band_start >= 0.0);
+                    assert!(app.router.band_start + f64::from(row_len) <= screen_row);
+                }
+                let rendered = app.render_window("pill", width, height, 1.0).unwrap();
+                assert_eq!(
+                    (rendered.width() as u32, rendered.height() as u32),
+                    (width, height),
+                    "{position} {mode:?} buffer"
+                );
+                for entry in app.row.entries().iter().filter(|entry| !entry.hidden) {
+                    let local = entry.slot - app.router.band_start;
+                    assert!(
+                        local >= -0.5,
+                        "{position} {mode:?} {} clipped start",
+                        entry.name
+                    );
+                    assert!(
+                        local + icon <= f64::from(row_len) + 0.5,
+                        "{position} {mode:?} {} clipped end",
+                        entry.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_visibility_transitions_resize_pill_band_to_visible_entries() {
+        let mut app = app("band-transitions");
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("top-right");
+        let auto = app.layer_specs()[0].wire_size();
+        app.apply_overflow_mode(OverflowMode::Show);
+        let show = app.layer_specs()[0].wire_size();
+        assert!(show.0 > auto.0);
+        assert_eq!(app.router.band_start + f64::from(show.0), 1432.0);
+        app.apply_overflow_mode(OverflowMode::Hide);
+        let hide = app.layer_specs()[0].wire_size();
+        assert_eq!(hide.0, app.typed_config.layout.icon_size as u32);
+        assert_eq!(app.router.band_start + f64::from(hide.0), 1432.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        assert_eq!(app.layer_specs()[0].wire_size(), auto);
+        assert_eq!(app.router.band_start + f64::from(auto.0), 1432.0);
     }
 
     #[test]

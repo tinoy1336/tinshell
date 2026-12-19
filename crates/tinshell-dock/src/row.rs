@@ -253,6 +253,22 @@ impl DockRow {
         self.revealing
     }
 
+    /// Row span the visible entries will occupy once the active reveal settles.
+    pub fn revealed_band(&self, icon_size: f64) -> Option<(f64, f64)> {
+        let offsets = self.compute_offsets_for(&self.geometry, true);
+        let mut start = f64::INFINITY;
+        let mut end = f64::NEG_INFINITY;
+        for entry in &self.entries {
+            if entry.hidden {
+                continue;
+            }
+            let slot = offsets.get(&entry.name).copied().unwrap_or(entry.slot);
+            start = start.min(slot);
+            end = end.max(slot + icon_size);
+        }
+        (end > start).then_some((start, end))
+    }
+
     pub fn is_overflow_panel_open(&self) -> bool {
         self.overflow_panel_open
     }
@@ -975,6 +991,11 @@ impl DockRow {
                 self.overflow_rot = self.caret_angles.0;
             }
             let offsets = self.compute_offsets_for(&self.geometry, self.revealed);
+            for entry in &mut self.entries {
+                if let Some(slot) = offsets.get(&entry.name) {
+                    entry.slot = *slot;
+                }
+            }
             for name in &hide_now {
                 if let Some(entry) = self.entry_mut(name) {
                     entry.suppressed = true;

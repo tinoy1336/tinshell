@@ -11,7 +11,7 @@ use tinshell_app::{
 };
 use tinshell_ui::InputSource;
 use tinshell_ui::{HeadlessSurface, RenderTarget};
-use tinshell_window::WindowSpec;
+use tinshell_window::{InputRegion, WindowSpec};
 
 use crate::app::DockApp;
 use crate::applet_live::StepAction;
@@ -21,6 +21,10 @@ use crate::live::PanelOpenOutcome;
 use crate::row::RowAction;
 
 const PRIMARY_POINTER_BUTTON: u32 = 0x110;
+
+fn full_input_region(width: f64, height: f64) -> InputRegion {
+    crate::panels::menu_input_region(tinshell_draw::Rect::new(0.0, 0.0, width, height))
+}
 
 /// Role of a hosted layer window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,27 +87,46 @@ impl WindowApplication for DockApp {
                 1 => "menu",
                 _ => "corner",
             };
-            let binding = WindowBinding::new(key, WindowSpec::layer(spec));
-            if index == 0 {
-                bindings.push(binding.input_region(crate::surface::surface_input_region(
+            let region = match index {
+                0 => crate::surface::surface_input_region(
                     &self.router,
                     &self.row,
                     &self.typed_config,
-                )));
-            } else if index == 1
-                && self.menus.open.is_some()
-                && self.menus.open != Some(crate::app::MenuKind::ScreengrabCapture)
-            {
-                let rect = self.menus.panel_rect.unwrap_or(tinshell_draw::Rect::new(
-                    0.0,
-                    0.0,
-                    self.typed_config.appearance.menu.width,
-                    self.typed_config.appearance.menu.max_width,
-                ));
-                bindings.push(binding.input_region(crate::panels::menu_input_region(rect)));
-            } else {
-                bindings.push(binding);
-            }
+                ),
+                1 => match self.menus.open {
+                    Some(crate::app::MenuKind::ScreengrabCapture) => {
+                        let overlay = crate::panels::screengrab_overlay_geometry(
+                            &self.typed_config,
+                            self.screen_size.0,
+                            self.screen_size.1,
+                            4,
+                        );
+                        full_input_region(overlay.width, overlay.height)
+                    }
+                    Some(_) => {
+                        let rect = self.menus.panel_rect.unwrap_or_else(|| {
+                            let shell =
+                                crate::panels::MenuShellGeometry::for_config(&self.typed_config);
+                            tinshell_draw::Rect::new(
+                                0.0,
+                                0.0,
+                                shell.shell_width,
+                                shell.shell_height,
+                            )
+                        });
+                        crate::panels::menu_input_region(rect)
+                    }
+                    None => InputRegion::new(),
+                },
+                _ => {
+                    if self.row.panel_open_set().is_empty() {
+                        InputRegion::new()
+                    } else {
+                        full_input_region(crate::panels::CORNER_SIZE, crate::panels::CORNER_SIZE)
+                    }
+                }
+            };
+            bindings.push(WindowBinding::new(key, WindowSpec::layer(spec)).input_region(region));
         }
         bindings
     }
@@ -129,12 +152,16 @@ impl WindowApplication for DockApp {
     ) -> Result<ImageSurface, String> {
         if _key == "pill" {
             self.refresh_live_samples();
-            let mut scene = crate::render::DockScene::from_row(
+            let mut scene = crate::render::DockScene::from_row_in_band(
                 &self.typed_config,
                 &self.row,
                 &self.clock,
                 &self.samples,
+                self.router.band_start,
+                self.router.band_len,
             );
+            scene.width = f64::from(width.max(1));
+            scene.height = f64::from(height.max(1));
             scene.opacity = self.opacity(self.current_host_now_ms() as f64);
             return crate::render::render_scene_surface(&scene, scale)
                 .map_err(|error| error.to_string());
@@ -545,7 +572,12 @@ impl DockApp {
             let config = self.typed_config.clone();
             self.live.open_panel("overflow", origin, now_ms, &config);
             self.apply_panel_growth("overflow");
-            self.row.begin_reveal(now_ms);
+            if self.row.begin_reveal(now_ms)
+                && let Some((start, end)) =
+                    self.row.revealed_band(self.typed_config.layout.icon_size)
+            {
+                self.router.provision_band(start, end, now_ms);
+            }
             self.router
                 .recompute_band(&self.row, &self.typed_config, now_ms);
             self.refresh_live_samples();
@@ -630,8 +662,12 @@ impl DockApp {
         self.row
             .set_applet_attention("screengrab", models.screengrab.attention);
         let now = self.host_now_ms as f64;
-        self.router
-            .recompute_band(&self.row, &self.typed_config, now);
+        if self.row.is_revealing() {
+            self.router
+                .recompute_band(&self.row, &self.typed_config, now);
+        } else {
+            let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+        }
     }
 
     /// Run one selected step's action and apply its panel close rule.
@@ -1448,6 +1484,145 @@ mod tests {
             icon / 2.0
         };
         (x, y)
+    }
+
+    #[test]
+    fn dock_window_bindings_set_explicit_input_regions_for_hidden_and_open_layers() {
+        let mut app = app("bindings");
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].key, "pill");
+        assert_eq!(bindings[1].key, "menu");
+        assert_eq!(bindings[2].key, "corner");
+        assert!(
+            bindings[0]
+                .input_region
+                .as_ref()
+                .is_some_and(|region| !region.is_empty())
+        );
+        assert!(
+            bindings[1]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty),
+            "closed menu needs an explicit empty input region"
+        );
+        assert!(
+            bindings[2]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty),
+            "idle corner needs an explicit empty input region"
+        );
+
+        app.menus.open = Some(MenuKind::Wifi);
+        app.sync_open_menu_panel();
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        let menu = bindings[1].input_region.as_ref().unwrap();
+        let panel = app.menus.panel_rect.unwrap();
+        assert!(menu.contains(
+            (panel.x + panel.width / 2.0).round() as i32,
+            (panel.y + panel.height / 2.0).round() as i32
+        ));
+        assert!(!menu.contains(0, 0));
+
+        app.menus.open = Some(MenuKind::ScreengrabCapture);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        let overlay = bindings[1].input_region.as_ref().unwrap();
+        assert!(overlay.contains(0, 0));
+        assert!(overlay.contains(141, 39));
+        assert!(!overlay.contains(142, 40));
+
+        app.menus.close();
+        app.row.set_panel_open("volume", true);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        let corner = bindings[2].input_region.as_ref().unwrap();
+        assert!(corner.contains(0, 0));
+        assert!(corner.contains(159, 159));
+        assert!(!corner.contains(160, 160));
+
+        app.row.set_panel_open("volume", false);
+        app.row.set_dock_visible(false, 0.0);
+        app.router.set_ghosted(true, 0.0);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert!(
+            bindings[0]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty),
+            "ghosted pill must not intercept pointer input"
+        );
+    }
+
+    #[test]
+    fn pill_render_fills_configured_band_and_positions_visible_entries_at_their_slots() {
+        let mut app = app("pill-band");
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.tick(500);
+        let old_start = app.router.band_start;
+        let old_len = app.router.band_len;
+        app.router.band_start = 1038.0;
+        app.router.band_len = 394.0;
+        app.router.band_applied_start = 1038.0;
+        app.router.band_applied_len = 394.0;
+        let mut surface = app.render_window("pill", 394, 140, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (394, 140));
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let alpha_at = |data: &[u8], x: usize, y: usize| -> u8 { data[y * stride + x * 4 + 3] };
+        let mut painted_right = 0u64;
+        for y in 0..34 {
+            for x in 300..394 {
+                painted_right += u64::from(alpha_at(&data, x, y));
+            }
+        }
+        assert!(painted_right > 0, "visible entries missing from band");
+        let mut painted_left = 0u64;
+        for y in 0..140 {
+            for x in 0..200 {
+                painted_left += u64::from(alpha_at(&data, x, y));
+            }
+        }
+        assert_eq!(painted_left, 0, "hidden band area must stay transparent");
+        app.router.band_start = old_start;
+        app.router.band_len = old_len;
+    }
+
+    #[test]
+    fn overflow_reveal_provisions_full_target_band_before_animation() {
+        let mut app = app("reveal-band");
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position("top-right");
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        let resting_start = app.router.band_start;
+        let resting_len = app.router.band_len;
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        let (x, y) = applet_point(&app, "overflow");
+        let routed = app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            0,
+        );
+        assert!(routed.iter().any(
+            |event| matches!(event, RouteEvent::PressOpen { name, .. } if name == "overflow")
+        ));
+        assert!(app.row.is_revealing());
+        assert!(app.router.band_len > resting_len);
+        assert!(app.router.band_start < resting_start);
+        assert_eq!(app.router.band_start + app.router.band_len, 1432.0);
+        let spec = app.layer_specs()[0].wire_size();
+        let rendered = app.render_window("pill", spec.0, spec.1, 1.0).unwrap();
+        assert_eq!((rendered.width() as u32, rendered.height() as u32), spec);
     }
 
     #[test]

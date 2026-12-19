@@ -442,7 +442,7 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
         "reveal" => {
             app.row.begin_reveal(0.0);
             app.row.complete_session(0.0);
-            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            let _ = app.router.settle_band(&app.row, &app.typed_config, 0.0);
             Reply::text("ok")
         }
         "mode" => {
@@ -478,7 +478,7 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
             } else {
                 app.row.end_reveal(0.0);
             }
-            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            let _ = app.router.settle_band(&app.row, &app.typed_config, 0.0);
             Reply::text("ok")
         }
         "move-commit" => {
@@ -535,7 +535,11 @@ fn command_debug_overflow(app: &mut DockApp, args: &[String]) -> Reply {
                 return Reply::error(ErrorKind::Usage, "usage: debug overflow auto <name> <0|1>");
             }
             app.row.set_applet_hidden(name, value == "1");
-            app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            if app.row.is_revealing() {
+                app.router.recompute_band(&app.row, &app.typed_config, 0.0);
+            } else {
+                let _ = app.router.settle_band(&app.row, &app.typed_config, 0.0);
+            }
             Reply::text("ok")
         }
         "route" => {
@@ -596,8 +600,25 @@ fn command_debug_region(app: &mut DockApp, args: &[String]) -> Reply {
 
 fn command_debug_focus(app: &mut DockApp, _args: &[String]) -> Reply {
     let identity = &app.env.identity;
-    let pill = identity.layer_namespace(LayerNamespace::DockPill);
-    let menu = identity.layer_namespace(LayerNamespace::DockMenu);
+    let role_line = |role: crate::host::DockWindowRole, keymode: &str| {
+        let namespace = match role {
+            crate::host::DockWindowRole::Pill => identity.layer_namespace(LayerNamespace::DockPill),
+            crate::host::DockWindowRole::Menu => identity.layer_namespace(LayerNamespace::DockMenu),
+            crate::host::DockWindowRole::Corner => {
+                identity.layer_namespace(LayerNamespace::DockCorner)
+            }
+        };
+        let window = app
+            .windows
+            .iter()
+            .find(|(_, candidate)| **candidate == role)
+            .map(|(id, _)| *id);
+        let mapped = window.is_some_and(|id| app.configured_windows.contains(&id));
+        let focused = window.is_some_and(|id| app.focused_window == Some(id));
+        format!(
+            "{namespace} keymode={keymode} focused={focused} isActive={focused} mapped={mapped}"
+        )
+    };
     let pill_key = if app.row.panel_open_set().is_empty() {
         "NONE"
     } else {
@@ -609,7 +630,10 @@ fn command_debug_focus(app: &mut DockApp, _args: &[String]) -> Reply {
         "NONE"
     };
     Reply::text(format!(
-        "{pill} keymode={pill_key} focused=false isActive=false mapped=false\n{menu} keymode={menu_key} focused=false isActive=false mapped=false"
+        "{}\n{}\n{}",
+        role_line(crate::host::DockWindowRole::Pill, pill_key),
+        role_line(crate::host::DockWindowRole::Menu, menu_key),
+        role_line(crate::host::DockWindowRole::Corner, "NONE"),
     ))
 }
 
@@ -885,6 +909,80 @@ mod tests {
         );
         assert_eq!(baked, Reply::text("ok"));
         assert_eq!(app.typed_config.layout.pill_height, 150.0);
+    }
+
+    #[test]
+    fn debug_focus_reports_real_mapped_keymode_and_focus_state() {
+        let mut app = app();
+        let pill = WindowId(1);
+        let menu = WindowId(2);
+        let corner = WindowId(3);
+        app.register_window(pill, crate::host::DockWindowRole::Pill);
+        app.register_window(menu, crate::host::DockWindowRole::Menu);
+        app.register_window(corner, crate::host::DockWindowRole::Corner);
+        for window in [pill, menu, corner] {
+            app.handle_window_event(
+                &WindowEvent::Configure {
+                    window,
+                    width: 114,
+                    height: 140,
+                },
+                0,
+            );
+        }
+        app.handle_window_event(
+            &WindowEvent::Focus {
+                window: pill,
+                focused: true,
+            },
+            0,
+        );
+        let Reply::Text { text } = invoke(&mut app, &["dock", "debug", "focus"]) else {
+            panic!("expected focus text");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].ends_with("keymode=NONE focused=true isActive=true mapped=true"),
+            "{text}"
+        );
+        assert!(
+            lines[1].ends_with("keymode=NONE focused=false isActive=false mapped=true"),
+            "{text}"
+        );
+        assert!(
+            lines[2].ends_with("keymode=NONE focused=false isActive=false mapped=true"),
+            "{text}"
+        );
+
+        app.menus.open = Some(MenuKind::Wifi);
+        app.row.set_panel_open("volume", true);
+        app.handle_window_event(
+            &WindowEvent::Focus {
+                window: pill,
+                focused: false,
+            },
+            1,
+        );
+        app.handle_window_event(
+            &WindowEvent::Focus {
+                window: menu,
+                focused: true,
+            },
+            1,
+        );
+        let Reply::Text { text } = invoke(&mut app, &["dock", "debug", "focus"]) else {
+            panic!("expected focus text");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].ends_with("keymode=ON_DEMAND focused=false isActive=false mapped=true"),
+            "{text}"
+        );
+        assert!(
+            lines[1].ends_with("keymode=ON_DEMAND focused=true isActive=true mapped=true"),
+            "{text}"
+        );
     }
 
     #[test]

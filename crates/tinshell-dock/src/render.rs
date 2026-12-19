@@ -166,6 +166,18 @@ impl<'a> DockScene<'a> {
         } else {
             (0.0, icon_size)
         };
+        Self::from_row_in_band(config, row, clock, samples, band_start, band_len)
+    }
+
+    /// Build a frame from a row state against an explicit surface band.
+    pub fn from_row_in_band(
+        config: &'a DockConfig,
+        row: &'a DockRow,
+        clock: &'a ClockState,
+        samples: &'a BTreeMap<String, AppletSample>,
+        band_start: f64,
+        band_len: f64,
+    ) -> Self {
         let entries: Vec<SceneEntry> = row
             .entries()
             .iter()
@@ -179,6 +191,7 @@ impl<'a> DockScene<'a> {
                 panel_oh: entry.panel_oh,
             })
             .collect();
+        let band_len = band_len.max(config.layout.icon_size);
         let pill_height = config.layout.pill_height;
         let (width, height) = match row.geometry().grow_axis {
             Axis::Y => (band_len, pill_height),
@@ -1109,6 +1122,25 @@ fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) 
     });
 }
 
+fn live_strip_span(scene: &DockScene<'_>) -> (f64, f64) {
+    let icon_size = scene.config.layout.icon_size;
+    let mut start = f64::INFINITY;
+    let mut end = f64::NEG_INFINITY;
+    for entry in &scene.entries {
+        if entry.hidden {
+            continue;
+        }
+        start = start.min(entry.slot);
+        end = end.max(entry.slot + icon_size);
+    }
+    if !start.is_finite() {
+        return (0.0, scene.band_len);
+    }
+    let a = start.clamp(0.0, scene.band_len);
+    let b = end.clamp(a, scene.band_len);
+    (a, b)
+}
+
 /// Draw one complete dock frame into `canvas`.
 pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
     let displayed: Vec<&SceneEntry> = scene
@@ -1138,7 +1170,7 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
                 scene.config,
                 local,
                 scene.geometry,
-                (0.0, scene.band_len),
+                live_strip_span(scene),
                 &panels,
                 &disc_slots,
             );
@@ -1148,7 +1180,7 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
             scene.config,
             canvas,
             scene.geometry,
-            (0.0, scene.band_len),
+            live_strip_span(scene),
             &panels,
             &disc_slots,
         );

@@ -441,6 +441,17 @@ impl SurfaceRouter {
         self.last_geometry_commit_ms = now_ms;
     }
 
+    /// Extend the applied band to a reveal target before animation starts.
+    pub fn provision_band(&mut self, start: f64, end: f64, now_ms: f64) {
+        if end <= start {
+            return;
+        }
+        if start < self.band_applied_start || end > self.band_applied_start + self.band_applied_len
+        {
+            self.apply_band(start, end - start, now_ms);
+        }
+    }
+
     /// Eagerly extend the band to cover displayed entries; pure shrinks wait
     /// for `settle_band`.
     pub fn recompute_band(&mut self, row: &DockRow, config: &DockConfig, now_ms: f64) {
