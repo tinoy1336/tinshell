@@ -481,7 +481,12 @@ pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
     let _ = cr.restore();
 }
 
-pub(crate) fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
+pub(crate) fn draw_icon_clipped(
+    canvas: &Canvas,
+    rect: Rect,
+    icon: &crate::svg_icon::SvgIcon,
+    radius: f64,
+) {
     let cr = canvas.context();
     let _ = cr.save();
     canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
@@ -834,7 +839,13 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
     }
 }
 
-pub(crate) fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
+pub(crate) fn draw_centre_glyph(
+    canvas: &Canvas,
+    rect: Rect,
+    glyph: &str,
+    colour: Paint,
+    size: f64,
+) {
     let _ = canvas.draw_glyph_boxed(rect, glyph, FAMILY, size, colour, TextStyleWeight::Normal);
 }
 
@@ -847,7 +858,12 @@ pub(crate) fn clip_list_top(canvas: &Canvas, draw: impl FnOnce()) {
     let _ = cr.restore();
 }
 
-pub(crate) fn centre_group_header(canvas: &Canvas, style: &NotificationStyle, name: &str, count: &str) {
+pub(crate) fn centre_group_header(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    name: &str,
+    count: &str,
+) {
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));

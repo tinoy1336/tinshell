@@ -268,11 +268,7 @@ impl ClipboardApp {
     }
 
     /// Render the picker frame at an explicit animation clock.
-    pub fn render_picker_frame_at(
-        &mut self,
-        scale: f64,
-        now: i64,
-    ) -> Result<ImageSurface, String> {
+    pub fn render_picker_frame_at(&mut self, scale: f64, now: i64) -> Result<ImageSurface, String> {
         self.refresh_gifs(now);
         let style = ClipboardStyle::from_config(&self.config);
         let entries = self.store.all();
@@ -320,8 +316,7 @@ impl ClipboardApp {
             }
             WindowEvent::Focus { .. } => false,
             WindowEvent::Pointer { kind, x, y, .. } => {
-                let changed =
-                    self.handle_picker_pointer(*kind, *x, *y, writer, preview, now_ms);
+                let changed = self.handle_picker_pointer(*kind, *x, *y, writer, preview, now_ms);
                 self.refresh_gifs(now_ms);
                 changed
             }
@@ -938,11 +933,10 @@ mod tests {
     fn selected_gif_animates_through_the_production_picker_render_path() {
         let dir = scratch("gif-picker");
         let mut app = app_at(&dir);
-        assert!(app.store.save_image(
-            "gif1",
-            crate::gif::FIXTURE_GIF,
-            ImageExt::Gif
-        ));
+        assert!(
+            app.store
+                .save_image("gif1", crate::gif::FIXTURE_GIF, ImageExt::Gif)
+        );
         assert!(
             app.store
                 .append(ClipboardEntry::image("gif1", 1, ImageExt::Gif, None), 10)

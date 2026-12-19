@@ -167,14 +167,8 @@ fn format_entry_hints(entry: &NotificationEntry) -> String {
         "urgency".to_string(),
         HintValue::Byte(entry.urgency.hint_byte()),
     );
-    hints.insert(
-        "resident".to_string(),
-        HintValue::Bool(entry.resident),
-    );
-    hints.insert(
-        "transient".to_string(),
-        HintValue::Bool(entry.transient),
-    );
+    hints.insert("resident".to_string(), HintValue::Bool(entry.resident));
+    hints.insert("transient".to_string(), HintValue::Bool(entry.transient));
     hints.insert(
         "suppress-sound".to_string(),
         HintValue::Bool(entry.suppress_sound),
@@ -330,11 +324,13 @@ fn record_from_value(value: &GValue) -> Option<NotificationEntry> {
         let urgency = as_i64("urgency")
             .or_else(|| hint_int("urgency"))
             .or_else(|| {
-                hints.get("urgency").and_then(|value| match value.as_str()? {
-                    "low" => Some(0),
-                    "critical" => Some(2),
-                    _ => Some(1),
-                })
+                hints
+                    .get("urgency")
+                    .and_then(|value| match value.as_str()? {
+                        "low" => Some(0),
+                        "critical" => Some(2),
+                        _ => Some(1),
+                    })
             })
             .map(|value| match value {
                 0 => Urgency::Low,
@@ -618,7 +614,8 @@ impl<'a> Parser<'a> {
         }
         match kind {
             Some("byte") => {
-                let value: u8 = parse_unsigned(literal).and_then(|value| value.try_into().map_err(|_| ()))?;
+                let value: u8 =
+                    parse_unsigned(literal).and_then(|value| value.try_into().map_err(|_| ()))?;
                 Ok(GValue::Byte(value))
             }
             Some("uint16" | "uint32" | "uint64" | "size") => {

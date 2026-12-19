@@ -994,12 +994,7 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
 }
 
 /// Draw the minimal locked surface used when a lock card fails to render.
-pub fn draw_lock_fallback(
-    canvas: &Canvas,
-    width: f64,
-    height: f64,
-    palette: &GreeterPalette,
-) {
+pub fn draw_lock_fallback(canvas: &Canvas, width: f64, height: f64, palette: &GreeterPalette) {
     let glass = palette.glass;
     canvas.fill_rect(
         Rect::new(0.0, 0.0, width, height),
@@ -1008,8 +1003,16 @@ pub fn draw_lock_fallback(
     let title_style = style_for(palette, 28.0, palette.text, TextStyleWeight::Bold);
     let hint_style = style_for(palette, 14.0, palette.muted_text, TextStyleWeight::Normal);
     let text_width = (width - 40.0).max(1.0);
-    let (_, title_height) = measure_text(crate::lock::LOCK_MINIMAL_TITLE, &title_style, Some(text_width));
-    let (_, hint_height) = measure_text(crate::lock::LOCK_MINIMAL_HINT, &hint_style, Some(text_width));
+    let (_, title_height) = measure_text(
+        crate::lock::LOCK_MINIMAL_TITLE,
+        &title_style,
+        Some(text_width),
+    );
+    let (_, hint_height) = measure_text(
+        crate::lock::LOCK_MINIMAL_HINT,
+        &hint_style,
+        Some(text_width),
+    );
     let total = title_height + 10.0 + hint_height;
     let top = ((height - total) / 2.0).max(0.0);
     draw_text_at(

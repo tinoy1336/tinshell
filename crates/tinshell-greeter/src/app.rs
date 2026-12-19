@@ -21,9 +21,7 @@ use crate::auth::{LoginFlow, LoginOutcome};
 use crate::clock::clock_strings;
 use crate::commands;
 use crate::config::{self, GreeterSettings};
-use crate::lock::{
-    LockAuthOutcome, LockController, LockEffect, LockSurfacePlan, submit_lock_card,
-};
+use crate::lock::{LockAuthOutcome, LockController, LockEffect, LockSurfacePlan, submit_lock_card};
 use crate::login::{CardAction, CardFocus, LoginCardState};
 use crate::mode::RunMode;
 use crate::render::{
@@ -1692,11 +1690,7 @@ mod tests {
                 .unwrap()
                 .to_path_buf();
             let sessions = reference_sessions();
-            let mode = if lock {
-                RunMode::Lock
-            } else {
-                RunMode::Login
-            };
+            let mode = if lock { RunMode::Lock } else { RunMode::Login };
             let mut app =
                 GreeterApp::mount_with_sessions(environment, mode, &[], sessions).unwrap();
             app.card.user.set_text(user);
@@ -1704,8 +1698,10 @@ mod tests {
             if name == "greeter-login-typing" {
                 app.card.user.move_home();
             }
-            if matches!(name, "greeter-lock-typing" | "greeter-lock-error" | "greeter-login-error")
-            {
+            if matches!(
+                name,
+                "greeter-lock-typing" | "greeter-lock-error" | "greeter-login-error"
+            ) {
                 app.card.password.move_home();
             }
             app.card.focus = if lock {
@@ -1757,7 +1753,6 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-
     #[test]
     fn production_preview_and_strip_fixtures_match_expected_images() {
         for (name, mode) in [
@@ -1771,13 +1766,9 @@ mod tests {
                 .parent()
                 .unwrap()
                 .to_path_buf();
-            let mut app = GreeterApp::mount_with_sessions(
-                environment,
-                mode,
-                &[],
-                reference_sessions(),
-            )
-            .unwrap();
+            let mut app =
+                GreeterApp::mount_with_sessions(environment, mode, &[], reference_sessions())
+                    .unwrap();
             app.clock_time = "12:00".into();
             app.clock_date = "Thu, Jan 1".into();
             let actual = app.render_png(1.0).unwrap();
@@ -1847,5 +1838,4 @@ mod tests {
             .count();
         assert_eq!(differing, 0, "strip-samples: differing pixels");
     }
-
 }

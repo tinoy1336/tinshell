@@ -161,8 +161,7 @@ mod ffi {
                 } else {
                     (source[offset], source[offset + 1], source[offset + 2], 255)
                 };
-                let premultiply =
-                    |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
+                let premultiply = |value: u8| ((u32::from(value) * u32::from(a) + 127) / 255) as u8;
                 let out = y * stride as usize + x * 4;
                 if cfg!(target_endian = "little") {
                     data[out] = premultiply(b);
@@ -365,8 +364,6 @@ impl GifPlayers {
         for player in self.players.values_mut() {
             if player.advance(now_ms) {
                 changed = true;
-            } else if player.next_due_ms().is_some_and(|due| now_ms >= due) {
-                changed = true;
             }
         }
         changed
@@ -415,6 +412,11 @@ impl GifPlayers {
     }
 
     #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
+    #[cfg(test)]
     pub fn running_count(&self) -> usize {
         self.players.values().filter(|p| p.is_running()).count()
     }
@@ -425,8 +427,8 @@ pub(crate) const FIXTURE_GIF: &[u8] = &[
     71, 73, 70, 56, 57, 97, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33, 255,
     11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 4, 10, 0, 0, 0, 44,
     0, 0, 0, 0, 4, 0, 4, 0, 0, 8, 9, 0, 1, 8, 28, 72, 176, 32, 128, 128, 0, 33, 249, 4, 4, 15, 0,
-    0, 0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 0, 1, 8,
-    28, 72, 176, 32, 128, 128, 0, 59,
+    0, 0, 44, 0, 0, 0, 0, 4, 0, 4, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 0, 1, 8, 28,
+    72, 176, 32, 128, 128, 0, 59,
 ];
 
 #[cfg(test)]
@@ -496,10 +498,8 @@ mod tests {
 
     #[test]
     fn corrupt_gif_reports_failure_once_and_prune_clears_it() {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-clipboard-gif-{}-bad",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-clipboard-gif-{}-bad", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.gif");

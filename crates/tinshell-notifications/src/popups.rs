@@ -5,9 +5,7 @@ use std::path::Path;
 
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
-use crate::card::{
-    CardImageOptions, CardLayout, CardVariant, CardVisualState, layout_card,
-};
+use crate::card::{CardImageOptions, CardLayout, CardVariant, CardVisualState, layout_card};
 use crate::notifd::NotificationEntry;
 use crate::paint::Rect2;
 use crate::style::NotificationStyle;
@@ -124,7 +122,10 @@ impl PopupSurfaceState {
     }
 
     pub(crate) fn active_cards(&self) -> Vec<(u32, u64)> {
-        self.cards.iter().map(|card| (card.id, card.created_ms)).collect()
+        self.cards
+            .iter()
+            .map(|card| (card.id, card.created_ms))
+            .collect()
     }
 
     pub fn exiting_ids(&self) -> Vec<u32> {

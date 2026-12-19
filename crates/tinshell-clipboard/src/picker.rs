@@ -470,7 +470,6 @@ impl PickerState {
             "id": self.selected_id,
         })
     }
-
 }
 
 fn line_height(size: f64) -> f64 {

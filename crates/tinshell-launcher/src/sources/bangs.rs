@@ -1064,7 +1064,11 @@ mod tests {
         let grab_argv = spawn_argv(grab);
         assert_eq!(
             grab_argv,
-            vec![root.join("scripts/ensure-screengrab.sh").to_string_lossy().into_owned()]
+            vec![
+                root.join("scripts/ensure-screengrab.sh")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
         );
         assert!(Path::new(&grab_argv[0]).is_file());
 
@@ -1073,7 +1077,9 @@ mod tests {
         assert_eq!(
             note_argv,
             vec![
-                root.join("scripts/ensure-notes-new.sh").to_string_lossy().into_owned(),
+                root.join("scripts/ensure-notes-new.sh")
+                    .to_string_lossy()
+                    .into_owned(),
                 "open".into(),
                 "ideas".into(),
             ]
@@ -1085,7 +1091,9 @@ mod tests {
         assert_eq!(
             play_argv,
             vec![
-                root.join("scripts/ensure-media-open.sh").to_string_lossy().into_owned(),
+                root.join("scripts/ensure-media-open.sh")
+                    .to_string_lossy()
+                    .into_owned(),
                 media.to_string_lossy().into_owned(),
             ]
         );
@@ -1096,7 +1104,9 @@ mod tests {
         assert_eq!(
             annotate_argv,
             vec![
-                root.join("scripts/ensure-annotate-open.sh").to_string_lossy().into_owned(),
+                root.join("scripts/ensure-annotate-open.sh")
+                    .to_string_lossy()
+                    .into_owned(),
                 image.to_string_lossy().into_owned(),
             ]
         );
@@ -1144,7 +1154,10 @@ mod tests {
             assert!(output.status.success(), "script failed: {output:?}");
             String::from_utf8_lossy(&output.stdout).trim().to_string()
         };
-        assert_eq!(run("!grab"), "route:--no-start dock screengrab capture still select");
+        assert_eq!(
+            run("!grab"),
+            "route:--no-start dock screengrab capture still select"
+        );
         assert_eq!(run("!n ideas"), "route:notes open ideas");
         assert_eq!(
             run(&format!("!p {}", media.display())),

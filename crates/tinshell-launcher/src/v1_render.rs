@@ -66,7 +66,12 @@ struct NaturalRow {
     cells: Vec<(usize, Rect)>,
 }
 
-fn natural_layout(window: &LauncherWindow, width: f64, height: f64, store: &ConfigStore) -> Natural {
+fn natural_layout(
+    window: &LauncherWindow,
+    width: f64,
+    height: f64,
+    store: &ConfigStore,
+) -> Natural {
     let scene = Scene::new(width, height);
     let entry = Rect::new(0.0, 0.0, width, ENTRY_H);
     let mut rows = Vec::new();
@@ -95,10 +100,7 @@ fn natural_layout(window: &LauncherWindow, width: f64, height: f64, store: &Conf
                     }
                     let x = scroller.x + col as f64 * EMOJI_PITCH_X;
                     let y = scroller.y + (row_index - glyph_rows) as f64 * EMOJI_PITCH_Y;
-                    cells.push((
-                        entry_index,
-                        Rect::new(x, y, EMOJI_CELL_W, EMOJI_CELL_H),
-                    ));
+                    cells.push((entry_index, Rect::new(x, y, EMOJI_CELL_W, EMOJI_CELL_H)));
                 }
             }
             rows.push(NaturalRow {
@@ -130,7 +132,12 @@ fn natural_layout(window: &LauncherWindow, width: f64, height: f64, store: &Conf
     }
 }
 
-pub fn layout(window: &LauncherWindow, width: f64, height: f64, store: &ConfigStore) -> LauncherLayout {
+pub fn layout(
+    window: &LauncherWindow,
+    width: f64,
+    height: f64,
+    store: &ConfigStore,
+) -> LauncherLayout {
     let natural = natural_layout(window, width, height, store);
     let scene = &natural.scene;
     let entry_row = scene.point(natural.entry);
@@ -672,7 +679,8 @@ mod tests {
         }
         {
             let mut w = window("!w tinshell");
-            w.results = vec![row(
+            w.results =
+                vec![row(
                 "Wikipedia: tinshell",
                 "Tinshell is a fixture desktop shell used for deterministic harness captures.",
                 "help-browser",
@@ -683,7 +691,10 @@ mod tests {
         }
         {
             let mut w = window("term");
-            let title = format!("Emoji: term - {} matches", search_entries("term", usize::MAX).len());
+            let title = format!(
+                "Emoji: term - {} matches",
+                search_entries("term", usize::MAX).len()
+            );
             w.results = vec![
                 app_row("Harness Terminal", "Fixture terminal application"),
                 emoji_row(&title, "term"),
@@ -693,14 +704,18 @@ mod tests {
         }
         {
             let mut w = window(":face");
-            let title = format!("Emoji: face - {} matches", search_entries(":face", usize::MAX).len());
+            let title = format!(
+                "Emoji: face - {} matches",
+                search_entries(":face", usize::MAX).len()
+            );
             w.results = vec![emoji_row(&title, ":face")];
             w.selected = 0;
             add("launcher-emoji-grid", 1196.0, 262.0, w);
         }
         {
             let mut w = window("");
-            let mut recent = LauncherRow::new("Emoji - 2 recents", "Emoji - 2 recents", RowCategory::Emoji);
+            let mut recent =
+                LauncherRow::new("Emoji - 2 recents", "Emoji - 2 recents", RowCategory::Emoji);
             recent.emoji_entries = vec![
                 EmojiEntry {
                     glyph: "🐱".into(),
@@ -719,7 +734,10 @@ mod tests {
         }
         let nav_rows = |selected: usize| {
             let mut w = window("term");
-            let title = format!("Emoji: term - {} matches", search_entries("term", usize::MAX).len());
+            let title = format!(
+                "Emoji: term - {} matches",
+                search_entries("term", usize::MAX).len()
+            );
             w.results = vec![
                 app_row("Harness Term 01", "Fixture term application 01"),
                 app_row("Harness Term 02", "Fixture term application 02"),

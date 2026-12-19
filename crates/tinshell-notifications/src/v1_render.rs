@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use tinshell_ui::{Canvas, CornerRadii, HeadlessSurface, Paint, Rect, RenderTarget, TextStyleWeight, UiError};
+use tinshell_ui::{
+    Canvas, CornerRadii, HeadlessSurface, Paint, Rect, RenderTarget, TextStyleWeight, UiError,
+};
 
 use crate::card::{card_action_buttons, plain_body, relative_time};
 use crate::centre::{CentreHit, CentreState, compute_groups};
@@ -18,11 +20,7 @@ use crate::style::NotificationStyle;
 const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
 const CENTRE_SCENE_WIDTH: f64 = 500.0;
 
-fn popup_width(
-    entry: &NotificationEntry,
-    style: &NotificationStyle,
-    has_image: bool,
-) -> f64 {
+fn popup_width(entry: &NotificationEntry, style: &NotificationStyle, has_image: bool) -> f64 {
     if has_image {
         if entry.is_critical() { 420.0 } else { 445.0 }
     } else if entry.urgency == tinshell_services::Urgency::Low
@@ -34,11 +32,7 @@ fn popup_width(
     }
 }
 
-fn popup_height(
-    entry: &NotificationEntry,
-    style: &NotificationStyle,
-    has_image: bool,
-) -> f64 {
+fn popup_height(entry: &NotificationEntry, style: &NotificationStyle, has_image: bool) -> f64 {
     let _ = has_image;
     if !card_action_buttons(entry, true, style).is_empty() {
         147.0
@@ -75,8 +69,7 @@ pub(crate) fn paint_popups_with(
         .iter()
         .filter_map(|(id, _)| entries.iter().find(|entry| entry.id == *id))
         .map(|entry| {
-            let has_image =
-                entry.image.is_some() && state.image_sizes.contains_key(&entry.id);
+            let has_image = entry.image.is_some() && state.image_sizes.contains_key(&entry.id);
             popup_width(entry, style, has_image)
         })
         .collect();
@@ -138,8 +131,15 @@ pub(crate) fn paint_popups_with(
             time_rect: Rect::new(column_width - 122.0, y + 6.0, 85.0, 31.0),
             close_rect: Rect::new(column_width - 28.0, y + 6.0, 22.0, 31.0),
             body: entry.body.as_str(),
-            body_rect: Rect::new(24.0 + shift, y + 47.0, body_width, body_height(body, body_width)),
-            action: buttons.first().map(|button| (action_rect, button.label.as_str())),
+            body_rect: Rect::new(
+                24.0 + shift,
+                y + 47.0,
+                body_width,
+                body_height(body, body_width),
+            ),
+            action: buttons
+                .first()
+                .map(|button| (action_rect, button.label.as_str())),
             action_hover,
             app_label: entry.app_label(),
             time_label: time_text.as_str(),
@@ -151,11 +151,19 @@ pub(crate) fn paint_popups_with(
         }
         if alpha < 0.999 {
             canvas.paint_group(alpha, |group| {
-                let image_path = has_image.then(|| entry.image.as_deref()).flatten().map(Path::new);
+                let image_path = if has_image {
+                    entry.image.as_deref().map(Path::new)
+                } else {
+                    None
+                };
                 draw_card_layer(group, style, &spec, image_path);
             });
         } else {
-            let image_path = has_image.then(|| entry.image.as_deref()).flatten().map(Path::new);
+            let image_path = if has_image {
+                entry.image.as_deref().map(Path::new)
+            } else {
+                None
+            };
             draw_card_layer(canvas, style, &spec, image_path);
         }
         y += height + style.popup_spacing;
@@ -255,8 +263,7 @@ fn centre_layout(
             .unwrap_or_else(|| "0".to_string());
         header = Some((name, count));
         let expanded = first.is_some_and(|group| {
-            group.items.len() <= 1
-                || state.expanded_key.as_deref() == Some(group.key.as_str())
+            group.items.len() <= 1 || state.expanded_key.as_deref() == Some(group.key.as_str())
         });
         if !expanded {
             return CentreLayout {
@@ -275,9 +282,9 @@ fn centre_layout(
         list.extend(history.iter());
     }
     let same_summary = list.len() > 1
-        && list
-            .iter()
-            .all(|entry| entry.app_label() == list[0].app_label() && entry.summary == list[0].summary);
+        && list.iter().all(|entry| {
+            entry.app_label() == list[0].app_label() && entry.summary == list[0].summary
+        });
     for entry in list {
         let height = centre_card_height(entry, style, total);
         let has_action = !card_action_buttons(entry, true, style).is_empty();
@@ -313,7 +320,7 @@ fn centre_layout(
             } else {
                 28.0
             };
-            (bottom + pad).max(220.0).min(600.0)
+            (bottom + pad).clamp(220.0, 600.0)
         }
     };
     CentreLayout {
@@ -359,12 +366,12 @@ fn paint_centre_with(
         TextStyleWeight::Normal,
         0.0,
     );
-    let dnd_glyph = if state.dnd {
-        "\u{f009b}"
+    let dnd_glyph = if state.dnd { "\u{f009b}" } else { "\u{f009c}" };
+    let dnd_colour = if state.dnd {
+        paint(style, style.accent)
     } else {
-        "\u{f009c}"
+        muted
     };
-    let dnd_colour = if state.dnd { paint(style, style.accent) } else { muted };
     draw_centre_glyph(
         canvas,
         Rect::new(420.0, 20.0, 28.0, 28.0),
@@ -477,11 +484,7 @@ fn paint_centre_with(
         BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
         if scrolling {
             let page = scene_height - 68.0;
-            let total_cards_height: f64 = layout
-                .cards
-                .iter()
-                .map(|card| card.height)
-                .sum();
+            let total_cards_height: f64 = layout.cards.iter().map(|card| card.height).sum();
             let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
             let content = total_cards_height + gaps + 70.0;
             if content > page {
@@ -529,7 +532,15 @@ pub fn render_centre_surface(
     let target_height = (layout.scene_height - 16.0).max(1.0);
     let target = RenderTarget::new(target_width, target_height, scale);
     HeadlessSurface::render(target, |canvas| {
-        paint_centre_with(canvas, state, history, style, now_sec, target_width, &layout);
+        paint_centre_with(
+            canvas,
+            state,
+            history,
+            style,
+            now_sec,
+            target_width,
+            &layout,
+        );
     })
 }
 
@@ -545,11 +556,17 @@ pub fn render_centre_png(
     let target_height = (layout.scene_height - 16.0).max(1.0);
     let target = RenderTarget::new(target_width, target_height, scale);
     HeadlessSurface::render_png(target, |canvas| {
-        paint_centre_with(canvas, state, history, style, now_sec, target_width, &layout);
+        paint_centre_with(
+            canvas,
+            state,
+            history,
+            style,
+            now_sec,
+            target_width,
+            &layout,
+        );
     })
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -773,23 +790,23 @@ mod tests {
 
         compare(
             "notifications-popup-normal",
-            &popup_png(&[normal.clone()], &style, 200, NOW_MS, 360.0, 155.0, None),
+            &popup_png(std::slice::from_ref(&normal), &style, 200, NOW_MS, 360.0, 155.0, None),
             &mut failures,
         );
         compare(
             "notifications-popup-low",
-            &popup_png(&[low.clone()], &style, 200, NOW_MS, 377.0, 87.0, None),
+            &popup_png(std::slice::from_ref(&low), &style, 200, NOW_MS, 377.0, 87.0, None),
             &mut failures,
         );
         compare(
             "notifications-popup-critical",
-            &popup_png(&[critical.clone()], &style, 200, NOW_MS, 360.0, 116.0, None),
+            &popup_png(std::slice::from_ref(&critical), &style, 200, NOW_MS, 360.0, 116.0, None),
             &mut failures,
         );
         compare(
             "notifications-popup-actions-hover",
             &popup_png(
-                &[normal.clone()],
+                std::slice::from_ref(&normal),
                 &style,
                 200,
                 NOW_MS,
@@ -804,17 +821,41 @@ mod tests {
         );
         compare(
             "notifications-popup-image-normal",
-            &popup_png(&[normal_img.clone()], &style, 200, NOW_MS, 445.0, 155.0, None),
+            &popup_png(
+                std::slice::from_ref(&normal_img),
+                &style,
+                200,
+                NOW_MS,
+                445.0,
+                155.0,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-popup-image-critical",
-            &popup_png(&[critical_img.clone()], &style, 200, NOW_MS, 420.0, 116.0, None),
+            &popup_png(
+                std::slice::from_ref(&critical_img),
+                &style,
+                200,
+                NOW_MS,
+                420.0,
+                116.0,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-popup-stacked-two",
-            &popup_png(&[normal.clone(), low.clone()], &style, 200, NOW_MS, 377.0, 242.0, None),
+            &popup_png(
+                &[normal.clone(), low.clone()],
+                &style,
+                200,
+                NOW_MS,
+                377.0,
+                242.0,
+                None,
+            ),
             &mut failures,
         );
         for (name, phase) in [
@@ -829,7 +870,7 @@ mod tests {
         ] {
             compare(
                 name,
-                &popup_png(&[normal.clone()], &style, phase, NOW_MS, 360.0, 155.0, None),
+                &popup_png(std::slice::from_ref(&normal), &style, phase, NOW_MS, 360.0, 155.0, None),
                 &mut failures,
             );
         }
@@ -842,51 +883,93 @@ mod tests {
         );
         compare(
             "notifications-centre-populated",
-            &centre_png(&[normal.clone(), low.clone(), critical.clone()], &style, now_sec, true, false, None),
+            &centre_png(
+                &[normal.clone(), low.clone(), critical.clone()],
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-centre-dnd-on",
-            &centre_png(&[normal.clone(), low.clone(), critical.clone()], &style, now_sec, true, true, None),
+            &centre_png(
+                &[normal.clone(), low.clone(), critical.clone()],
+                &style,
+                now_sec,
+                true,
+                true,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-centre-action-row",
-            &centre_png(&[normal.clone()], &style, now_sec, true, false, None),
+            &centre_png(std::slice::from_ref(&normal), &style, now_sec, true, false, None),
             &mut failures,
         );
         compare(
             "notifications-centre-dnd-off",
-            &centre_png(&[normal.clone()], &style, now_sec, true, false, None),
+            &centre_png(std::slice::from_ref(&normal), &style, now_sec, true, false, None),
             &mut failures,
         );
         compare(
             "notifications-centre-row-hover",
-            &centre_png(&[normal.clone(), low.clone(), critical.clone()], &style, now_sec, true, false, None),
+            &centre_png(
+                &[normal.clone(), low.clone(), critical.clone()],
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-centre-row-selected",
-            &centre_png(&[normal.clone(), low.clone(), critical.clone()], &style, now_sec, true, false, None),
+            &centre_png(
+                &[normal.clone(), low.clone(), critical.clone()],
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         let mut normal_b = normal.clone();
         normal_b.id = 2;
         compare(
             "notifications-centre-grouped-app",
-            &centre_png(&[normal.clone(), normal_b], &style, now_sec, true, false, None),
+            &centre_png(
+                &[normal.clone(), normal_b],
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         compare(
             "notifications-centre-image-card",
-            &centre_png(&[normal_img.clone()], &style, now_sec, true, false, None),
+            &centre_png(std::slice::from_ref(&normal_img), &style, now_sec, true, false, None),
             &mut failures,
         );
         let mut normal_restored = normal.clone();
         normal_restored.actions.clear();
         compare(
             "notifications-centre-persisted-restored",
-            &centre_png(&[normal_restored, critical.clone()], &style, now_sec, true, false, None),
+            &centre_png(
+                &[normal_restored, critical.clone()],
+                &style,
+                now_sec,
+                true,
+                false,
+                None,
+            ),
             &mut failures,
         );
         let mut scrolled = Vec::new();
