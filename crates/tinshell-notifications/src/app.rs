@@ -31,6 +31,9 @@ use crate::popups::{PopupSurfaceState, PopupTarget};
 use crate::state::NotificationsState;
 use crate::style::NotificationStyle;
 
+/// Horizontal travel before a popup press becomes a card drag.
+const POPUP_DRAG_START_PX: f64 = 8.0;
+
 /// One in-process action registered with an internal notification.
 pub struct NotifyAction {
     pub id: String,
@@ -66,6 +69,7 @@ pub struct NotificationsApp {
     pub popups: PopupSurfaceState,
     pub popup_surface_width: f64,
     pub popup_surface_height: f64,
+    popup_press: Option<(u32, f64)>,
     daemon_bus: Option<SessionBus>,
 }
 
@@ -100,20 +104,31 @@ impl NotificationsApp {
         self.daemon_bus.is_some()
     }
 
-    /// Serve at most one pending D-Bus call from the mounted session bus.
+    /// Serve at most one pending D-Bus call and emit queued signals.
     pub fn poll_daemon(&mut self, timeout_ms: u64) -> Result<bool, DbusError> {
         let Some(mut bus) = self.daemon_bus.take() else {
             return Ok(false);
         };
-        let result = (|| {
-            let Some(call) = bus.next_call(std::time::Duration::from_millis(timeout_ms))? else {
-                return Ok(false);
-            };
-            crate::daemon::handle_call(&mut bus, self, &call, now_ms())?;
-            Ok(true)
-        })();
+        let result = self.poll_daemon_with(&mut bus, timeout_ms);
         self.daemon_bus = Some(bus);
         result
+    }
+
+    pub(crate) fn poll_daemon_with<B: BusTransport>(
+        &mut self,
+        bus: &mut B,
+        timeout_ms: u64,
+    ) -> Result<bool, DbusError> {
+        let handled = match bus.next_call(std::time::Duration::from_millis(timeout_ms)) {
+            Ok(Some(call)) => match crate::daemon::handle_call(bus, self, &call, now_ms()) {
+                Ok(()) => Ok(true),
+                Err(error) => Err(error),
+            },
+            Ok(None) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let signals = crate::daemon::emit_signals(bus, self);
+        handled.and_then(|handled| signals.map(|_| handled))
     }
 
     /// Mount with an explicit persistence backend and clock for tests.
@@ -151,6 +166,7 @@ impl NotificationsApp {
             popups: PopupSurfaceState::new(),
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
+            popup_press: None,
             daemon_bus: None,
         })
     }
@@ -174,6 +190,7 @@ impl NotificationsApp {
             popups: PopupSurfaceState::new(),
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
+            popup_press: None,
             daemon_bus: None,
         }
     }
@@ -346,7 +363,11 @@ impl NotificationsApp {
             });
         }
         let input = NotificationInput {
-            app_name: options.app_name,
+            app_name: if options.app_name.is_empty() {
+                "ScreenGrab".to_string()
+            } else {
+                options.app_name
+            },
             summary: options.summary,
             body: options.body,
             actions,
@@ -409,6 +430,7 @@ impl NotificationsApp {
         let style = self.style();
         let entries: Vec<NotificationEntry> =
             self.store.popup_entries().into_iter().cloned().collect();
+        self.popups.resolve_images(&entries, &style);
         self.popups
             .reconcile(&entries, &style, now_ms.max(0) as u64);
     }
@@ -561,6 +583,12 @@ fn monotonic_to_wall(now_ms: u64, wall_offset_ms: i64) -> i64 {
 }
 
 fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    if matches!(keysym, Some(0xfe20)) {
+        return Some(Key::Tab);
+    }
+    if matches!(keysym, Some(0xffe5)) {
+        return Some(Key::Escape);
+    }
     match keysym.and_then(Key::from_keysym) {
         Some(Key::Character(keysym_char)) => {
             if let Some(text) = utf8
@@ -622,6 +650,7 @@ impl WindowApplication for NotificationsApp {
                 )
                 .anchors(Anchors::TOP)
                 .keyboard(KeyboardInteractivity::Exclusive)
+                .exclusive_zone(-1)
                 .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
             );
             bindings.push(WindowBinding::new("centre", spec));
@@ -636,6 +665,7 @@ impl WindowApplication for NotificationsApp {
                 )
                 .anchors(Anchors::TOP.union(Anchors::LEFT).union(Anchors::RIGHT))
                 .keyboard(KeyboardInteractivity::None)
+                .exclusive_zone(-1)
                 .size(SurfaceDimension::Auto, SurfaceDimension::Auto),
             );
             let style = self.style();
@@ -766,63 +796,109 @@ impl NotificationsApp {
     }
 
     fn handle_popups_window_event(&mut self, event: &WindowEvent) {
-        let style = self.style();
         match event {
             WindowEvent::Configure { width, height, .. } => {
                 self.popup_surface_width = f64::from((*width).max(1));
                 self.popup_surface_height = f64::from((*height).max(1));
             }
-            WindowEvent::Pointer { kind, x, y, .. } => {
-                let now = now_ms().max(0) as u64;
-                let entries: Vec<NotificationEntry> =
-                    self.store.popup_entries().into_iter().cloned().collect();
-                match kind {
-                    PointerKind::Enter | PointerKind::Motion => {
-                        self.popups.hovered = self.popups.hit_test(
-                            &entries,
-                            &style,
-                            now,
-                            self.popup_surface_width,
-                            *x,
-                            *y,
-                        );
-                    }
-                    PointerKind::Leave => self.popups.hovered = None,
-                    PointerKind::Press(button) if *button == 0x110 => {
-                        let Some(hit) = self.popups.hit_test(
-                            &entries,
-                            &style,
-                            now,
-                            self.popup_surface_width,
-                            *x,
-                            *y,
-                        ) else {
-                            return;
-                        };
-                        match hit.target {
-                            PopupTarget::Close => {
-                                self.dismiss(hit.card_id);
-                            }
-                            PopupTarget::Action(index) => {
-                                let action_id = self
-                                    .store
-                                    .live_entry(hit.card_id)
-                                    .and_then(|entry| entry.actions.get(index))
-                                    .map(|action| action.id.clone());
-                                if let Some(action_id) = action_id {
-                                    self.invoke(hit.card_id, Some(&action_id));
-                                }
-                            }
-                            PopupTarget::Card => {
-                                self.invoke(hit.card_id, None);
-                            }
-                        }
-                    }
-                    PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
+            WindowEvent::Pointer { kind, x, y, .. } => match kind {
+                PointerKind::Enter | PointerKind::Motion => self.popup_pointer_move(*x, *y),
+                PointerKind::Leave => self.popups.hovered = None,
+                PointerKind::Press(button) => self.popup_pointer_press(*button, *x, *y),
+                PointerKind::Release(button) if *button == 0x110 => {
+                    self.popup_pointer_release(*x, *y);
+                }
+                PointerKind::Release(_) | PointerKind::Axis { .. } => {}
+            },
+            WindowEvent::Touch { phase, x, y, .. } => match phase {
+                tinshell_app::TouchPhase::Down => self.popup_pointer_press(0x110, *x, *y),
+                tinshell_app::TouchPhase::Motion => self.popup_pointer_move(*x, *y),
+                tinshell_app::TouchPhase::Up => self.popup_pointer_release(*x, *y),
+                tinshell_app::TouchPhase::Cancel => {
+                    self.popup_press = None;
+                    self.popups.swipe = None;
+                }
+            },
+            WindowEvent::Close(_) | WindowEvent::Focus { .. } | WindowEvent::Key { .. } => {}
+        }
+    }
+
+    fn popup_pointer_move(&mut self, x: f64, y: f64) {
+        let style = self.style();
+        let now = now_ms().max(0) as u64;
+        let entries: Vec<NotificationEntry> =
+            self.store.popup_entries().into_iter().cloned().collect();
+        self.popups.hovered =
+            self.popups
+                .hit_test(&entries, &style, now, self.popup_surface_width, x, y);
+        if let Some((card_id, origin_x)) = self.popup_press {
+            let dx = x - origin_x;
+            if dx.abs() >= POPUP_DRAG_START_PX {
+                self.popups.set_swipe(card_id, dx, &style);
+            }
+        }
+    }
+
+    fn popup_pointer_press(&mut self, button: u32, x: f64, y: f64) {
+        let style = self.style();
+        let now = now_ms().max(0) as u64;
+        let entries: Vec<NotificationEntry> =
+            self.store.popup_entries().into_iter().cloned().collect();
+        let Some(hit) = self
+            .popups
+            .hit_test(&entries, &style, now, self.popup_surface_width, x, y)
+        else {
+            return;
+        };
+        if button != 0x110 {
+            self.dismiss(hit.card_id);
+            return;
+        }
+        match hit.target {
+            PopupTarget::Close => {
+                self.dismiss(hit.card_id);
+            }
+            PopupTarget::Action(index) => {
+                let action_id = self
+                    .store
+                    .live_entry(hit.card_id)
+                    .and_then(|entry| entry.actions.get(index))
+                    .map(|action| action.id.clone());
+                if let Some(action_id) = action_id {
+                    self.invoke(hit.card_id, Some(&action_id));
                 }
             }
-            WindowEvent::Close(_) | WindowEvent::Focus { .. } | WindowEvent::Key { .. } => {}
-            WindowEvent::Touch { .. } => {}
+            PopupTarget::Card => {
+                self.popup_press = Some((hit.card_id, x));
+                self.popups.swipe = None;
+            }
+        }
+    }
+
+    fn popup_pointer_release(&mut self, x: f64, y: f64) {
+        let style = self.style();
+        let Some((card_id, origin_x)) = self.popup_press.take() else {
+            return;
+        };
+        let swipe = self.popups.swipe.take();
+        if let Some((swipe_id, dx)) = swipe {
+            if swipe_id == card_id && PopupSurfaceState::swipe_passes(dx, &style) {
+                self.dismiss(card_id);
+            }
+            return;
+        }
+        if (x - origin_x).abs() < POPUP_DRAG_START_PX {
+            let now = now_ms().max(0) as u64;
+            let entries: Vec<NotificationEntry> =
+                self.store.popup_entries().into_iter().cloned().collect();
+            if let Some(hit) =
+                self.popups
+                    .hit_test(&entries, &style, now, self.popup_surface_width, x, y)
+                && hit.card_id == card_id
+                && hit.target == PopupTarget::Card
+            {
+                self.invoke(card_id, None);
+            }
         }
     }
 }
@@ -1156,6 +1232,233 @@ mod tests {
         assert!(app.store.history().is_empty());
         app.handle_centre_key(Key::Escape, Modifiers::default());
         assert!(!app.centre_visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn popup_card_rect(app: &mut NotificationsApp) -> (f64, f64, f64, f64) {
+        let style = app.style();
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let frame = app.popups.frame(
+            &entries,
+            &style,
+            now_ms().max(0) as u64,
+            app.popup_surface_width,
+        );
+        let card = frame.cards[0].layout.card;
+        (card.x, card.y, card.width, card.height)
+    }
+
+    #[test]
+    fn popup_pointer_click_swipe_and_secondary_dismiss() {
+        let (env, dir) = test_env("popup-pointer");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let window = tinshell_app::WindowId(1);
+        let first = app.accept_notification(NotificationInput::new("chat", "one", "body"), 1_000);
+        let (x, y, w, h) = popup_card_rect(&mut app);
+        let cx = x + w / 2.0;
+        let cy = y + h / 2.0;
+        app.window_event(
+            "popups",
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: cx,
+                y: cy,
+            },
+        );
+        assert!(app.store.live_entry(first.id).is_some());
+        app.window_event(
+            "popups",
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Release(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: cx,
+                y: cy,
+            },
+        );
+        assert!(app.store.live_entry(first.id).is_none());
+        assert_eq!(app.store.history().len(), 1);
+
+        let second = app.accept_notification(NotificationInput::new("chat", "two", "body"), 2_000);
+        let (x, y, w, h) = popup_card_rect(&mut app);
+        let cx = x + w / 2.0;
+        let cy = y + h / 2.0;
+        app.window_event(
+            "popups",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Down,
+                id: 1,
+                x: cx,
+                y: cy,
+            },
+        );
+        app.window_event(
+            "popups",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Motion,
+                id: 1,
+                x: cx + 150.0,
+                y: cy,
+            },
+        );
+        assert!(app.popups.swipe.is_some());
+        app.window_event(
+            "popups",
+            &WindowEvent::Touch {
+                window,
+                phase: tinshell_app::TouchPhase::Up,
+                id: 1,
+                x: cx + 150.0,
+                y: cy,
+            },
+        );
+        assert!(app.store.live_entry(second.id).is_none());
+
+        let third = app.accept_notification(NotificationInput::new("chat", "three", "body"), 3_000);
+        let (x, y, w, h) = popup_card_rect(&mut app);
+        app.window_event(
+            "popups",
+            &WindowEvent::Pointer {
+                window,
+                kind: PointerKind::Press(0x111),
+                source: tinshell_app::InputSource::Pointer,
+                x: x + w / 2.0,
+                y: y + h / 2.0,
+            },
+        );
+        assert!(app.store.live_entry(third.id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn popup_image_thumbnail_uses_decoded_dimensions_in_live_render() {
+        let (env, dir) = test_env("popup-image");
+        let fixture = dir.join("artwork.png");
+        let bytes = tinshell_ui::HeadlessSurface::render_png(
+            tinshell_ui::RenderTarget::new(320.0, 160.0, 1.0),
+            |canvas| {
+                canvas.fill_rect(
+                    tinshell_ui::Rect::new(0.0, 0.0, 320.0, 160.0),
+                    tinshell_ui::Paint::new(0.2, 0.7, 0.3, 1.0),
+                );
+            },
+        )
+        .unwrap();
+        std::fs::write(&fixture, bytes).unwrap();
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let mut input = NotificationInput::new("chat", "with image", "body");
+        input.hints.insert(
+            "image-path".to_string(),
+            HintValue::String(fixture.to_string_lossy().to_string()),
+        );
+        let accepted = app.accept_notification(input, 1_000);
+        let style = app.style();
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        app.popups.resolve_images(&entries, &style);
+        app.popups
+            .reconcile(&entries, &style, now_ms().max(0) as u64);
+        assert_eq!(app.popups.image_sizes.get(&accepted.id), Some(&(160, 80)));
+        let frame = app.popups.frame(
+            &entries,
+            &style,
+            now_ms().max(0) as u64,
+            app.popup_surface_width,
+        );
+        let image = frame.cards[0].layout.body_image.expect("thumbnail box");
+        let (expected_w, expected_h) =
+            crate::card::thumbnail_box(160, 80, style.thumbnail_size);
+        assert_eq!((image.width, image.height), (expected_w, expected_h));
+        let mut with_image = app.render_window("popups", 500, 400, 1.0).unwrap();
+        app.popups.image_sizes.clear();
+        let mut without_image = app.render_window("popups", 500, 400, 1.0).unwrap();
+        assert_ne!(
+            with_image.data().unwrap().to_vec(),
+            without_image.data().unwrap().to_vec()
+        );
+        let mut missing = NotificationInput::new("chat", "missing", "body");
+        missing.hints.insert(
+            "image-path".to_string(),
+            HintValue::String(dir.join("missing.png").to_string_lossy().to_string()),
+        );
+        let missing_accepted = app.accept_notification(missing, 5_000);
+        app.sync_popups(5_000);
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let frame = app.popups.frame(
+            &entries,
+            &app.style(),
+            5_000,
+            app.popup_surface_width,
+        );
+        assert!(
+            frame
+                .cards
+                .iter()
+                .find(|card| card.id == missing_accepted.id)
+                .unwrap()
+                .layout
+                .body_image
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn notification_windows_ignore_other_exclusive_zones_and_map_keys() {
+        let (env, dir) = test_env("window-specs");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        app.accept_notification(NotificationInput::new("chat", "one", "body"), 1_000);
+        app.show_centre();
+        let bindings = app.window_bindings();
+        let centre = bindings.iter().find(|b| b.key == "centre").unwrap();
+        let popups = bindings.iter().find(|b| b.key == "popups").unwrap();
+        for binding in [centre, popups] {
+            let tinshell_window::WindowKind::Layer(layer) = &binding.spec.kind else {
+                panic!("expected layer window");
+            };
+            assert_eq!(layer.exclusive_zone, -1);
+        }
+        let window = tinshell_app::WindowId(1);
+        app.window_event(
+            "centre",
+            &WindowEvent::Key {
+                window,
+                keycode: 0,
+                keysym: Some(0xffe5),
+                utf8: None,
+                pressed: true,
+                modifiers: KeyModifiers::default(),
+            },
+        );
+        assert!(!app.centre_visible);
+        app.show_centre();
+        app.window_event(
+            "centre",
+            &WindowEvent::Key {
+                window,
+                keycode: 0,
+                keysym: Some(0xfe20),
+                utf8: None,
+                pressed: true,
+                modifiers: KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::default()
+                },
+            },
+        );
+        assert!(app.centre.selected_id.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -312,7 +312,7 @@ fn notification_record(entry: &crate::notifd::NotificationEntry) -> DbusValue {
     ])
 }
 
-fn emit_signals<B: BusTransport>(
+pub(crate) fn emit_signals<B: BusTransport>(
     transport: &mut B,
     app: &mut NotificationsApp,
 ) -> Result<(), DbusError> {
@@ -761,6 +761,24 @@ mod tests {
         let error =
             serve_daemon(&mut BusyBus, NOTIFICATIONS_BUS, &mut app, || 1_000, Some(1)).unwrap_err();
         assert!(matches!(error, DbusError::NameNotOwned(_)));
+    }
+
+    #[test]
+    fn idle_poll_emits_signals_for_state_changes_outside_dbus_calls() {
+        let mut app = test_app("idle-signals");
+        let accepted = app.accept_notification(
+            crate::notifd::NotificationInput::new("chat", "one", "body"),
+            1_000,
+        );
+        app.dismiss(accepted.id);
+        let mut bus = FakeBus::default();
+        assert!(!app.poll_daemon_with(&mut bus, 0).unwrap());
+        assert!(bus.signals.iter().any(|(member, _, values)| {
+            member == "NotificationClosed"
+                && values == &vec![DbusValue::UInt32(accepted.id), DbusValue::UInt32(2)]
+        }));
+        assert!(app.poll_daemon_with(&mut bus, 0).unwrap() == false);
+        assert_eq!(bus.signals.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Popup overlay stack, exit transitions, input region and rendering.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
@@ -71,6 +72,7 @@ pub struct PopupSurfaceState {
     pub hovered: Option<PopupHover>,
     pub swipe: Option<(u32, f64)>,
     pub image_sizes: BTreeMap<u32, (u32, u32)>,
+    image_sources: BTreeMap<u32, String>,
     known: BTreeMap<u32, NotificationEntry>,
 }
 
@@ -127,6 +129,41 @@ impl PopupSurfaceState {
 
     pub fn set_image_size(&mut self, id: u32, width: u32, height: u32) {
         self.image_sizes.insert(id, (width, height));
+    }
+
+    /// Decode the dimensions of each active card's image so the popup
+    /// thumbnail keeps its aspect. Missing or undecodable files leave no box.
+    pub fn resolve_images(&mut self, entries: &[NotificationEntry], style: &NotificationStyle) {
+        let ids: BTreeSet<u32> = entries.iter().map(|entry| entry.id).collect();
+        self.image_sizes.retain(|id, _| ids.contains(id));
+        self.image_sources.retain(|id, _| ids.contains(id));
+        let cap = (style.thumbnail_size * 2.0).max(1.0) as i32;
+        for entry in entries {
+            let Some(path) = entry.image.as_deref().filter(|path| !path.is_empty()) else {
+                self.image_sizes.remove(&entry.id);
+                self.image_sources.remove(&entry.id);
+                continue;
+            };
+            if self.image_sources.get(&entry.id).map(String::as_str) == Some(path) {
+                continue;
+            }
+            match tinshell_ui::image::load_still_capped(Path::new(path), cap, cap) {
+                Ok(surface) => {
+                    self.image_sources.insert(entry.id, path.to_string());
+                    self.image_sizes.insert(
+                        entry.id,
+                        (
+                            u32::try_from(surface.width()).unwrap_or(0).max(1),
+                            u32::try_from(surface.height()).unwrap_or(0).max(1),
+                        ),
+                    );
+                }
+                Err(_) => {
+                    self.image_sources.remove(&entry.id);
+                    self.image_sizes.remove(&entry.id);
+                }
+            }
+        }
     }
 
     fn image_options(&self, entry: &NotificationEntry) -> CardImageOptions {
