@@ -162,6 +162,7 @@ pub struct KeyboardApp {
     pub now_ms: u64,
     pub repeat: RepeatState,
     pub tablet: TabletWatchdog,
+    started: bool,
     input: KeyboardInput,
     backend: Box<dyn KeyBackend>,
     probe: Box<dyn WindowProbe>,
@@ -225,6 +226,7 @@ impl KeyboardApp {
             now_ms: 0,
             repeat: RepeatState::new(),
             tablet: TabletWatchdog::new(TabletFallback::NeverEnter),
+            started: false,
             input: KeyboardInput::new(),
             backend,
             probe,
@@ -251,12 +253,24 @@ impl KeyboardApp {
     /// Mount sequence for an enabled app: start the input daemon, read the
     /// monitor width and apply the initial tablet state.
     pub fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
         if !self.enabled {
             return;
         }
         self.backend.ensure_daemon();
         self.refresh_monitor_width();
         self.drain_tablet_edges();
+    }
+
+    /// Run the startup sequence once, so a hosted service reads the monitor
+    /// and ensures its input daemon without a separate caller.
+    pub fn ensure_started(&mut self) {
+        if self.enabled && !self.started {
+            self.start();
+        }
     }
 
     /// Start the long-lived poll helper that feeds tablet readings.
@@ -687,6 +701,7 @@ impl KeyboardApp {
         let deadline_state = Rc::clone(&next_poll_ms);
         ServiceHooks::new()
             .with_poll(|app: &mut KeyboardApp| {
+                app.ensure_started();
                 app.ensure_tablet_stream();
                 app.poll_tablet_stream();
             })
@@ -1377,6 +1392,26 @@ mod tests {
         h.app.start();
         assert!(!*h.daemon.borrow());
         assert_eq!(h.probe.borrow().monitor_calls, 0);
+    }
+
+    #[test]
+    fn ensure_started_runs_the_startup_probe_and_daemon_once() {
+        let mut h = harness(
+            "ensure-started",
+            Some(r#"{"enabled":true}"#),
+            vec![MonitorInfo {
+                width: 2880.0,
+                height: 1800.0,
+                transform: 0,
+                scale: 2.0,
+            }],
+        );
+        h.app.ensure_started();
+        assert!(*h.daemon.borrow());
+        assert_eq!(h.probe.borrow().monitor_calls, 1);
+        assert_eq!(h.app.monitor_width, 1440.0);
+        h.app.ensure_started();
+        assert_eq!(h.probe.borrow().monitor_calls, 1);
     }
 
     #[test]

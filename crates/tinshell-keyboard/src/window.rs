@@ -27,10 +27,11 @@ pub fn keyboard_window_spec(identity: &AppIdentity, width: f64, height: f64) -> 
     } else {
         SurfaceDimension::Auto
     };
+    let exclusive_zone = height.round().max(0.0) as i32;
     let spec = LayerSurfaceSpec::new(namespace, Layer::Top)
         .anchors(Anchors::LEFT.union(Anchors::RIGHT).union(Anchors::BOTTOM))
         .keyboard(KeyboardInteractivity::None)
-        .exclusive_zone(-1)
+        .exclusive_zone(exclusive_zone)
         .margins(Margins::default())
         .size(width_dim, height_dim);
     WindowSpec::layer(spec)
@@ -92,7 +93,7 @@ mod tests {
         );
         assert!(!layer.anchors.contains(Anchors::TOP));
         assert_eq!(layer.keyboard, KeyboardInteractivity::None);
-        assert_eq!(layer.exclusive_zone, -1);
+        assert_eq!(layer.exclusive_zone, 246);
         assert_eq!(layer.width, SurfaceDimension::Px(1440));
         assert_eq!(layer.height, SurfaceDimension::Px(246));
         assert_eq!(layer.wire_size(), (1440, 246));
