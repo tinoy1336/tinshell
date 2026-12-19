@@ -373,6 +373,7 @@ impl AgentLoop {
     }
 
     fn handle_prompt_done(&mut self, cookie: String, outcome: PromptOutcome) {
+        let active = self.engine.active_cookie() == Some(cookie.as_str());
         match &outcome {
             PromptOutcome::Password(_) => {
                 self.shared
@@ -388,10 +389,12 @@ impl AgentLoop {
                 self.shared.log.log(&format!(
                     "prompt timed out for cookie {cookie} - failing auth"
                 ));
-                if let Some(control) = self.controls.get(&cookie) {
-                    control.kill_prompt();
+                if active {
+                    if let Some(control) = self.controls.get(&cookie) {
+                        control.kill_prompt();
+                    }
+                    self.backends.prompt.close();
                 }
-                self.backends.prompt.close();
             }
         }
         match self.engine.prompt_finished(&cookie, &outcome) {
@@ -986,6 +989,43 @@ mod tests {
         agent.handle_event(event);
     }
 
+    struct CountingPrompt {
+        closes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PromptClient for CountingPrompt {
+        fn open_input(
+            &self,
+            _request: &PromptRequest,
+        ) -> Result<Arc<dyn PromptHandle>, crate::prompt::PromptError> {
+            Err(crate::prompt::PromptError::Unavailable("none".to_string()))
+        }
+
+        fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn stale_prompt_timeout_does_not_close_the_newer_prompt() {
+        let dir = temp_dir("stale-timeout");
+        let (mut agent, _events, _shared) = loop_with(&dir, PathBuf::from("/tmp/unused"));
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        agent.backends.prompt = Arc::new(CountingPrompt {
+            closes: closes.clone(),
+        });
+        let old = RecordingInvocation::new();
+        agent.engine.begin("old", Some(1000), old.clone());
+        let new = RecordingInvocation::new();
+        agent.engine.begin("new", Some(1000), new.clone());
+        assert_eq!(old.outcomes(), vec![AuthOutcome::Cancelled]);
+        agent.handle_prompt_done("old".to_string(), PromptOutcome::TimedOut);
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert_eq!(agent.engine.active_cookie(), Some("new"));
+        assert!(new.outcomes().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn agent_loop_runs_helper_and_logs_outcome_without_password() {
         let dir = temp_dir("success");
@@ -1212,5 +1252,270 @@ mod tests {
             .unwrap();
         authority.unregister(&subject, &expected_path).unwrap();
         server.join().unwrap();
+    }
+
+    const FIXTURE_PASSWORD: &str = "fixture-password-not-a-credential";
+
+    struct ImmediatePrompt {
+        requests: StdMutex<Vec<PromptRequest>>,
+    }
+
+    struct ImmediateHandle;
+
+    impl PromptHandle for ImmediateHandle {
+        fn wait(&self, _timeout: Duration) -> PromptOutcome {
+            PromptOutcome::Password(FIXTURE_PASSWORD.to_string())
+        }
+
+        fn kill(&self) {}
+    }
+
+    impl PromptClient for ImmediatePrompt {
+        fn open_input(
+            &self,
+            request: &PromptRequest,
+        ) -> Result<Arc<dyn PromptHandle>, crate::prompt::PromptError> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request.clone());
+            Ok(Arc::new(ImmediateHandle))
+        }
+
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn private_bus_holds_begin_reply_for_prompt_and_helper_outcomes() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use tinshell_services::dbus::{
+            DbusValue as SharedValue, HEADER_DESTINATION, HEADER_ERROR_NAME, HEADER_INTERFACE,
+            HEADER_MEMBER, HEADER_REPLY_SERIAL, HEADER_SENDER, Message as SharedMessage, NameOwner,
+            SessionBus, TYPE_ERROR, TYPE_METHOD_RETURN,
+        };
+
+        let bus = PrivateBus::start("held-e2e");
+        let address = bus.address.clone();
+        let names = names();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (begin_tx, begin_rx) = mpsc::channel::<(String, u32)>();
+        let (reply_tx, reply_rx) = mpsc::channel::<(u32, SharedMessage)>();
+        let authority_names = names.clone();
+        let authority = thread::spawn(move || {
+            let mut session = SessionBus::connect_address(&address).unwrap();
+            assert!(matches!(
+                session
+                    .request_name(&authority_names.polkit_authority_bus)
+                    .unwrap(),
+                NameOwner::PrimaryOwner | NameOwner::AlreadyOwner
+            ));
+            ready_tx.send(()).unwrap();
+            session.set_read_timeout(Duration::from_millis(100));
+            let register = loop {
+                match session.read_message().unwrap() {
+                    Some(message) => break message,
+                    None => continue,
+                }
+            };
+            assert_eq!(
+                register.header_string(HEADER_MEMBER),
+                Some("RegisterAuthenticationAgent")
+            );
+            assert_eq!(
+                register.header_string(HEADER_INTERFACE),
+                Some(authority_names.polkit_authority_interface.as_str())
+            );
+            let sender = register.header_string(HEADER_SENDER).unwrap().to_string();
+            let values = register.body_values().unwrap();
+            let SharedValue::Struct(parts) = &values[0] else {
+                panic!("subject struct");
+            };
+            assert_eq!(parts[0], SharedValue::String("unix-session".into()));
+            let mut serial = 1000u32;
+            let mut reply = SharedMessage::method_return(serial, register.serial, "", &[]).unwrap();
+            reply = reply.set_header(HEADER_DESTINATION, SharedValue::String(sender.clone()));
+            session.write_message(&reply).unwrap();
+            loop {
+                let (cookie, uid) = loop {
+                    match begin_rx.try_recv() {
+                        Ok(command) => break command,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    }
+                };
+                serial += 1;
+                let body = vec![
+                    SharedValue::String("org.example.action".into()),
+                    SharedValue::String("Fixture message".into()),
+                    SharedValue::String(String::new()),
+                    SharedValue::Dict(Vec::new()),
+                    SharedValue::String(cookie),
+                    SharedValue::Array(vec![SharedValue::Struct(vec![
+                        SharedValue::String("unix-user".into()),
+                        SharedValue::Dict(vec![(
+                            SharedValue::String("uid".into()),
+                            SharedValue::Variant("u".into(), Box::new(SharedValue::UInt32(uid))),
+                        )]),
+                    ])]),
+                ];
+                let begin = SharedMessage::method_call(
+                    serial,
+                    &sender,
+                    &authority_names.polkit_agent_path,
+                    &authority_names.polkit_agent_interface,
+                    "BeginAuthentication",
+                    "sssa{ss}sa(sa{sv})",
+                    &body,
+                )
+                .unwrap();
+                let begin_serial = begin.serial;
+                session.write_message(&begin).unwrap();
+                let response = loop {
+                    session.set_read_timeout(Duration::from_millis(100));
+                    match session.read_message().unwrap() {
+                        Some(message)
+                            if matches!(message.msg_type, TYPE_METHOD_RETURN | TYPE_ERROR)
+                                && message.header_u32(HEADER_REPLY_SERIAL)
+                                    == Some(begin_serial) =>
+                        {
+                            break message;
+                        }
+                        _ => continue,
+                    }
+                };
+                reply_tx.send((begin_serial, response)).unwrap();
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let dir = temp_dir("held-e2e-loop");
+        let helper_path = dir.join("helper.socket");
+        let helper_listener = std::os::unix::net::UnixListener::bind(&helper_path).unwrap();
+        let (helper_tx, helper_rx) = mpsc::channel::<String>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let helper = thread::spawn(move || {
+            for (cookie, success) in [("cookie-bus", true), ("cookie-bus-fail", false)] {
+                let (mut stream, _) = helper_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut user = String::new();
+                let mut got_cookie = String::new();
+                reader.read_line(&mut user).unwrap();
+                reader.read_line(&mut got_cookie).unwrap();
+                assert_eq!(user.trim_end(), "alice");
+                assert_eq!(got_cookie.trim_end(), cookie);
+                stream
+                    .write_all(b"PAM_PROMPT_ECHO_OFF Password: \n")
+                    .unwrap();
+                let mut password = String::new();
+                reader.read_line(&mut password).unwrap();
+                assert_eq!(password.trim_end(), FIXTURE_PASSWORD);
+                helper_tx.send(format!("password:{cookie}")).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                let verdict = if success { b"SUCCESS\n" } else { b"FAILURE\n" };
+                stream.write_all(verdict).unwrap();
+                helper_tx.send(format!("done:{cookie}")).unwrap();
+                let mut remaining = Vec::new();
+                let _ = reader.read_to_end(&mut remaining);
+            }
+        });
+
+        let log_path = dir.join("polkit.log");
+        let shared = Arc::new(AgentShared::with_log(AgentLog::file(log_path.clone())));
+        shared.state.lock().unwrap().prepare("7", "en_CA.UTF-8");
+        let (connection, incoming) = BusConnection::connect_address(&bus.address).unwrap();
+        let connection = Arc::new(connection);
+        *shared.authority.lock().unwrap() = Some(Arc::new(DbusAuthority::new(
+            connection.clone(),
+            names.clone(),
+        )));
+        assert_eq!(
+            register_with_retry(&shared, &names, &AgentLog::disabled()).unwrap(),
+            "7"
+        );
+        let prompt = Arc::new(ImmediatePrompt {
+            requests: StdMutex::new(Vec::new()),
+        });
+        let backends = AgentBackends {
+            session: Arc::new(FixedSession),
+            usernames: Arc::new(FixedUser("alice".to_string())),
+            prompt: prompt.clone(),
+            helper_socket: helper_path,
+            prompt_timeout: Duration::from_secs(2),
+            helper_timeout: Duration::from_secs(2),
+            locale: "en_CA.UTF-8".to_string(),
+        };
+        let mut runtime = AgentRuntime::start(
+            shared.clone(),
+            backends,
+            names.clone(),
+            connection.clone(),
+            incoming,
+        )
+        .unwrap();
+
+        begin_tx.send(("cookie-bus".to_string(), 1000)).unwrap();
+        assert_eq!(
+            helper_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "password:cookie-bus"
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "BeginAuthentication replied before PAM outcome"
+        );
+        let requests = prompt.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].mode, "masked");
+        assert_eq!(requests[0].title, "Authentication required");
+        assert_eq!(requests[0].body, "Fixture message");
+        assert_eq!(requests[0].placeholder, "Password");
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            helper_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "done:cookie-bus"
+        );
+        let (serial, response) = reply_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(response.msg_type, TYPE_METHOD_RETURN);
+        assert_eq!(response.header_u32(HEADER_REPLY_SERIAL), Some(serial));
+        assert_eq!(response.header_string(HEADER_ERROR_NAME), None);
+
+        begin_tx
+            .send(("cookie-bus-fail".to_string(), 1000))
+            .unwrap();
+        assert_eq!(
+            helper_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "password:cookie-bus-fail"
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "BeginAuthentication replied before PAM failure"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            helper_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "done:cookie-bus-fail"
+        );
+        let (serial, response) = reply_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(response.msg_type, TYPE_ERROR);
+        assert_eq!(response.header_u32(HEADER_REPLY_SERIAL), Some(serial));
+        assert_eq!(
+            response.header_string(HEADER_ERROR_NAME),
+            Some("org.freedesktop.PolicyKit1.Error.Failed")
+        );
+
+        runtime.shutdown();
+        drop(begin_tx);
+        drop(connection);
+        authority.join().unwrap();
+        helper.join().unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("cookie-bus"));
+        assert!(log.contains("SUCCESS"));
+        assert!(log.contains("FAILURE"));
+        assert!(!log.contains(FIXTURE_PASSWORD));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
