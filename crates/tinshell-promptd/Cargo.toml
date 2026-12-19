@@ -19,5 +19,8 @@ tinshell-ui = { path = "../tinshell-ui" }
 cairo-rs = { workspace = true }
 tinshell-window = { path = "../tinshell-window" }
 
+[dev-dependencies]
+tinshell-polkit = { path = "../tinshell-polkit" }
+
 [lints]
 workspace = true

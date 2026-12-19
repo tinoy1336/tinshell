@@ -324,6 +324,49 @@ fn scenarios() -> Vec<(String, DialogState)> {
     states
 }
 
+fn polkit_production_payload_state() -> DialogState {
+    let payload = tinshell_polkit::prompt::PromptRequest::for_password(
+        "org.freedesktop.policykit.exec",
+        "A program wants to change system settings. Authenticate to continue.",
+        "",
+    );
+    let token = payload.payload_base64();
+    let decoded = crate::base64::decode_text(&token).expect("polkit payload decodes");
+    let value: serde_json::Value = serde_json::from_str(&decoded).expect("payload is JSON");
+    let parsed = crate::dialog::parse_input(&value).expect("payload parses as input");
+    let mut state = new_state();
+    state
+        .open_ask(parsed, FIXED_NOW_MS)
+        .expect("polkit dialog opens");
+    state
+}
+
+#[test]
+fn polkit_production_payloads_match_v1_reference_pixels() {
+    let pending = polkit_production_payload_state();
+    compare_expected(
+        "polkit-approval-pending",
+        &render_dialog_png(&pending, 2.0).unwrap(),
+    );
+    let mut masked = polkit_production_payload_state();
+    masked.entry.set_text("fixture-password");
+    compare_expected(
+        "polkit-password-masked",
+        &render_dialog_png(&masked, 2.0).unwrap(),
+    );
+    let mut error = polkit_production_payload_state();
+    error.entry.set_text("wrong-password");
+    error.entry_red_error = true;
+    error.note = Some(NoteLine {
+        text: "Authentication failed — try again".into(),
+        warn: true,
+    });
+    compare_expected(
+        "polkit-approval-error",
+        &render_dialog_png(&error, 2.0).unwrap(),
+    );
+}
+
 #[test]
 fn captured_promptd_and_polkit_scenarios_match_v1_reference_pixels() {
     let states = scenarios();

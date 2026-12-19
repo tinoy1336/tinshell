@@ -1143,11 +1143,18 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         } else {
             ink_paint()
         };
+        // Masked ask dialogs match the captured v1 prompt: the password field
+        // paints no placeholder hint. Masked approvals still show theirs.
+        let placeholder = if state.entry_masked && state.kind == Some(DialogKind::Ask) {
+            ""
+        } else {
+            &state.placeholder
+        };
         draw_entry_text(
             canvas,
             rect,
             &display,
-            &state.placeholder,
+            placeholder,
             ENTRY_SIZE,
             colour,
             state.selection,

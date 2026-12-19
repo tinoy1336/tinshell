@@ -1164,6 +1164,7 @@ dependencies = [
  "tinshell-draw",
  "tinshell-ipc",
  "tinshell-paths",
+ "tinshell-polkit",
  "tinshell-services",
  "tinshell-state",
  "tinshell-ui",
