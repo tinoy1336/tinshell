@@ -1,0 +1,1031 @@
+//! Live Cairo/Pango drawing for applet panels and icons.
+//!
+//! Formulas mirror the captured parity renderer but read the live config sizes
+//! and the backend samples each frame.
+
+use cairo::{FillRule, FontSlant, FontWeight};
+use tinshell_draw::OverlapRing;
+use tinshell_draw::{Canvas, LineCapStyle, Paint, Rect};
+
+use crate::clock::{ClockState, draw_caret_glyph, draw_clock_face};
+use crate::config::{ConfigColour, DockConfig};
+use crate::layout::{Axis, DockGeometry};
+use crate::panels::panel_pill_geometry;
+
+/// Colour resolved from a battery band.
+pub type Rgba = [f64; 4];
+
+pub fn paint_of(colour: ConfigColour) -> Paint {
+    colour.paint()
+}
+
+pub fn rgba(colour: ConfigColour) -> Rgba {
+    [colour.rgb[0], colour.rgb[1], colour.rgb[2], colour.alpha]
+}
+
+pub fn rgba_paint(colour: Rgba) -> Paint {
+    Paint::new(colour[0], colour[1], colour[2], colour[3])
+}
+
+fn disc(canvas: &Canvas, config: &DockConfig, cx: f64, cy: f64, size: f64) {
+    canvas.fill_circle(cx, cy, size / 2.0, config.disc_paint());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glyph_centered(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    text: &str,
+    font_size: f64,
+    colour: Rgba,
+    shadow_alpha: f64,
+    bold: bool,
+) {
+    let cr = canvas.context();
+    cr.select_font_face(
+        &config.fonts.family,
+        FontSlant::Normal,
+        if bold {
+            FontWeight::Bold
+        } else {
+            FontWeight::Normal
+        },
+    );
+    cr.set_font_size(font_size);
+    let Ok(ext) = cr.text_extents(text) else {
+        return;
+    };
+    let tx = cx - ext.width() / 2.0 - ext.x_bearing();
+    let ty = cy - ext.height() / 2.0 - ext.y_bearing();
+    if shadow_alpha > 0.0 {
+        let sh = config.appearance.text_shadow;
+        cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], shadow_alpha);
+        cr.move_to(tx + sh.offset, ty + sh.offset);
+        let _ = cr.show_text(text);
+    }
+    cr.set_source_rgba(colour[0], colour[1], colour[2], colour[3]);
+    cr.move_to(tx, ty);
+    let _ = cr.show_text(text);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rings_at(
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    thickness: f64,
+    rings: &[(f64, f64, Paint)],
+    ring_fill: f64,
+) {
+    let rf = ring_fill.clamp(0.0, 1.0);
+    if rf < 0.001 {
+        return;
+    }
+    for (start, end, colour) in rings {
+        let s = start.clamp(0.0, 100.0);
+        let e = end.clamp(s, 100.0);
+        if e <= s {
+            continue;
+        }
+        canvas.draw_rings(
+            cx,
+            cy,
+            radius,
+            thickness,
+            &[tinshell_draw::RingSpec {
+                start: s,
+                end: e,
+                colour: *colour,
+            }],
+            rf,
+            LineCapStyle::Round,
+        );
+    }
+}
+
+pub fn battery_level_colour(config: &DockConfig, percentage: f64, status: &str) -> ConfigColour {
+    let colours = &config.appearance.ring_colours.battery;
+    if status == "Charging" {
+        return colours.get("charging").copied().unwrap_or(ConfigColour {
+            rgb: [0.3, 0.6, 0.95],
+            alpha: 0.9,
+        });
+    }
+    let pct = percentage.clamp(0.0, 100.0);
+    let level = if pct <= config.appearance.thresholds.battery_low {
+        colours.get("low")
+    } else if pct <= config.appearance.thresholds.battery_warn {
+        colours.get("warn")
+    } else {
+        colours.get("ok")
+    }
+    .copied()
+    .unwrap_or(ConfigColour {
+        rgb: [0.2, 0.8, 0.2],
+        alpha: 0.9,
+    });
+    if matches!(status, "Full" | "Not charging") {
+        colours.get("plugged").copied().unwrap_or(level)
+    } else {
+        level
+    }
+}
+
+/// Battery ring bands split at the machine charge limit.
+pub fn battery_bands(
+    config: &DockConfig,
+    percentage: f64,
+    status: &str,
+    cap: Option<f64>,
+) -> Vec<(f64, f64, ConfigColour)> {
+    let pct = percentage.clamp(0.0, 100.0);
+    let level_band = |end: f64| (0.0, end, battery_level_colour(config, end, status));
+    let Some(cap) = cap else {
+        return vec![level_band(pct)];
+    };
+    let cap_pct = cap.clamp(0.0, 100.0);
+    if cap_pct > pct {
+        let mut bands = vec![level_band(pct)];
+        if let Some(cap_colour) = config.appearance.ring_colours.battery.get("cap").copied() {
+            bands.push((pct, cap_pct, cap_colour));
+        }
+        return bands;
+    }
+    if pct > cap_pct {
+        let charging = config
+            .appearance
+            .ring_colours
+            .battery
+            .get("charging")
+            .copied()
+            .unwrap_or(ConfigColour {
+                rgb: [0.3, 0.6, 0.95],
+                alpha: 0.9,
+            });
+        return vec![level_band(cap_pct), (cap_pct, pct, charging)];
+    }
+    vec![level_band(pct)]
+}
+
+pub fn wifi_glyph(config: &DockConfig, icon: &str) -> String {
+    let icons = &config.appearance.icons;
+    match icon {
+        "wifiDisabled" => icons.wifi_disabled.clone(),
+        "wifiScanningWeak" => icons.wifi_scanning_weak.clone(),
+        "wifiScanningFair" => icons.wifi_scanning_fair.clone(),
+        "wifiScanningGood" => icons.wifi_scanning_good.clone(),
+        "wifiScanningStrong" => icons.wifi_scanning_strong.clone(),
+        "wifiConnectedWeak" => icons.wifi_connected_weak.clone(),
+        "wifiConnectedFair" => icons.wifi_connected_fair.clone(),
+        "wifiConnectedGood" => icons.wifi_connected_good.clone(),
+        "wifiConnectedStrong" => icons.wifi_connected_strong.clone(),
+        "wifiNoInternetWeak" => icons.wifi_no_internet_weak.clone(),
+        "wifiNoInternetFair" => icons.wifi_no_internet_fair.clone(),
+        "wifiNoInternetGood" => icons.wifi_no_internet_good.clone(),
+        other => {
+            if other.is_empty() {
+                icons.wifi_connected_strong.clone()
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+pub fn bluetooth_glyph(config: &DockConfig, icon: &str) -> String {
+    let icons = &config.appearance.icons;
+    match icon {
+        "bluetoothDisabled" => icons.bluetooth_disabled.clone(),
+        "bluetoothConnected" => icons.bluetooth_connected.clone(),
+        "bluetoothIdle" => icons.bluetooth_idle.clone(),
+        other => {
+            if other.is_empty() {
+                icons.bluetooth_idle.clone()
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+/// Paint the disc and applet content for one icon-sized square.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_step_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    key: &str,
+    icon: &crate::live::StepIcon,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    ring_fill: f64,
+    skip_disc: bool,
+) {
+    let rf = ring_fill.clamp(0.0, 1.0);
+    let thickness = config.appearance.ring_thickness;
+    let radius = (size - thickness) / 2.0;
+    if !skip_disc {
+        disc(canvas, config, cx, cy, size);
+    }
+    match icon {
+        crate::live::StepIcon::Performance {
+            cpu,
+            ram,
+            temp,
+            gpu_colour,
+        } => {
+            if rf > 0.001 {
+                let ring = &config.appearance.ring_colours.cpu;
+                let cpu_colour = if *cpu > config.appearance.thresholds.cpu_high {
+                    ring.get("high")
+                } else if *cpu > config.appearance.thresholds.cpu_mid {
+                    ring.get("mid")
+                } else {
+                    ring.get("low")
+                }
+                .copied()
+                .unwrap_or(ConfigColour {
+                    rgb: [0.3, 0.8, 0.95],
+                    alpha: 1.0,
+                });
+                let ram_colour = config.appearance.ring_colours.ram;
+                let rings = [
+                    OverlapRing {
+                        value: *cpu,
+                        colour: paint_of(cpu_colour),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                    OverlapRing {
+                        value: *ram,
+                        colour: paint_of(ram_colour),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ];
+                canvas.draw_overlap_rings(
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &rings,
+                    rf,
+                    -std::f64::consts::FRAC_PI_2,
+                );
+            }
+            draw_performance_temp(canvas, config, *temp, gpu_colour, cx, cy, rf);
+        }
+        crate::live::StepIcon::Media {
+            progress,
+            player,
+            playing,
+        } => {
+            if rf > 0.001 && *progress > 0.001 {
+                let mc = config
+                    .appearance
+                    .ring_colours
+                    .media_by_player
+                    .get(player)
+                    .copied()
+                    .unwrap_or(config.appearance.ring_colours.media);
+                draw_rings_at(
+                    canvas,
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &[(0.0, progress * 100.0, paint_of(mc))],
+                    rf,
+                );
+            }
+            let glyph = if *playing {
+                &config.appearance.icons.media_paused
+            } else {
+                &config.appearance.icons.media_playing
+            };
+            draw_glyph_centered(
+                config,
+                canvas,
+                cx,
+                cy,
+                glyph,
+                config.fonts.icon_size,
+                [0.9, 0.9, 0.9, rf],
+                config.appearance.text_shadow.alpha * rf,
+                false,
+            );
+        }
+        crate::live::StepIcon::Wifi {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
+            if rf > 0.001 {
+                let down = config
+                    .appearance
+                    .ring_colours
+                    .wifi_rate
+                    .get("down")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.5, 0.5, 0.5],
+                        alpha: 1.0,
+                    });
+                let up = config
+                    .appearance
+                    .ring_colours
+                    .wifi_rate
+                    .get("up")
+                    .copied()
+                    .unwrap_or(ConfigColour {
+                        rgb: [0.5, 0.5, 0.5],
+                        alpha: 1.0,
+                    });
+                let rings = [
+                    OverlapRing {
+                        value: *down_ring,
+                        colour: paint_of(down),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                    OverlapRing {
+                        value: *up_ring,
+                        colour: paint_of(up),
+                        radius_offset: 0.0,
+                        thickness: None,
+                    },
+                ];
+                canvas.draw_overlap_rings(
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &rings,
+                    rf,
+                    -std::f64::consts::FRAC_PI_2,
+                );
+            }
+            let gc = config.appearance.glyph_colour;
+            draw_glyph_centered(
+                config,
+                canvas,
+                cx,
+                cy,
+                &wifi_glyph(config, glyph),
+                config.fonts.icon_size,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
+                config.appearance.text_shadow.alpha * rf,
+                false,
+            );
+        }
+        crate::live::StepIcon::Bluetooth { glyph } => {
+            let gc = config.appearance.glyph_colour;
+            draw_glyph_centered(
+                config,
+                canvas,
+                cx,
+                cy,
+                &bluetooth_glyph(config, glyph),
+                config.fonts.icon_size,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
+                config.appearance.text_shadow.alpha * rf,
+                false,
+            );
+        }
+        crate::live::StepIcon::Screengrab {
+            recording,
+            blink_ms,
+            elapsed,
+        } => {
+            if *recording {
+                let rc = config.appearance.recording_colour;
+                let attention = 0.5
+                    + 0.5
+                        * (std::f64::consts::TAU * blink_ms
+                            / config.timing.recording_blink.max(1.0))
+                        .sin();
+                let gc = config.appearance.glyph_colour;
+                let pulse = gc.alpha * rf * (0.3 + 0.7 * attention);
+                draw_glyph_centered(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    &config.appearance.icons.screengrab_recording,
+                    config.fonts.icon_size,
+                    [rc.rgb[0], rc.rgb[1], rc.rgb[2], pulse],
+                    config.appearance.text_shadow.alpha * rf,
+                    false,
+                );
+                let pt = config.appearance.pct_text_colour;
+                let cr = canvas.context();
+                cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
+                cr.set_font_size(config.fonts.label_size);
+                if let Ok(ext) = cr.text_extents(elapsed) {
+                    cr.set_source_rgba(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * rf);
+                    cr.move_to(
+                        cx - ext.width() / 2.0 - ext.x_bearing(),
+                        cy + size / 2.0 - 5.0 - ext.height() / 2.0 - ext.y_bearing(),
+                    );
+                    let _ = cr.show_text(elapsed);
+                }
+            } else {
+                let gc = config.appearance.glyph_colour;
+                draw_glyph_centered(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    &config.appearance.icons.screengrab_idle,
+                    config.fonts.icon_size,
+                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
+                    config.appearance.text_shadow.alpha * rf,
+                    false,
+                );
+            }
+        }
+        crate::live::StepIcon::Keyboard => {
+            let gc = config.appearance.glyph_colour;
+            draw_glyph_centered(
+                config,
+                canvas,
+                cx,
+                cy,
+                &config.appearance.icons.keyboard_show,
+                config.fonts.icon_size,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
+                config.appearance.text_shadow.alpha * rf,
+                false,
+            );
+        }
+        crate::live::StepIcon::LockSession { inhibit } => {
+            let glyph = if *inhibit {
+                &config.appearance.icons.sleep_blocked
+            } else {
+                &config.appearance.icons.sleep_allowed
+            };
+            draw_glyph_centered(
+                config,
+                canvas,
+                cx,
+                cy,
+                glyph,
+                config.fonts.icon_size,
+                [0.9, 0.9, 0.9, rf],
+                config.appearance.text_shadow.alpha * rf,
+                false,
+            );
+        }
+        crate::live::StepIcon::Power { uptime } => {
+            let sh = config.appearance.text_shadow;
+            if let Some(text) = uptime {
+                let ut = config.appearance.uptime_text_colour;
+                draw_glyph_centered(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    text,
+                    config.fonts.label_size,
+                    [ut.rgb[0], ut.rgb[1], ut.rgb[2], ut.alpha * rf],
+                    sh.alpha * rf,
+                    false,
+                );
+            } else {
+                let gc = config.appearance.glyph_colour;
+                draw_glyph_centered(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    &config.appearance.icons.shutdown,
+                    config.fonts.icon_size,
+                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
+                    sh.alpha * rf,
+                    false,
+                );
+            }
+        }
+        crate::live::StepIcon::Overflow {
+            clock_fade,
+            caret_angle,
+            clock,
+        } => {
+            draw_overflow_icon(
+                canvas,
+                config,
+                cx,
+                cy,
+                size,
+                rf,
+                *clock_fade,
+                *caret_angle,
+                clock,
+            );
+        }
+        crate::live::StepIcon::None => {
+            let _ = key;
+        }
+    }
+}
+
+fn draw_performance_temp(
+    canvas: &Canvas,
+    config: &DockConfig,
+    temp: Option<f64>,
+    gpu_colour: &str,
+    cx: f64,
+    cy: f64,
+    alpha: f64,
+) {
+    if alpha < 0.001 {
+        return;
+    }
+    let cr = canvas.context();
+    let sh = config.appearance.text_shadow;
+    let colour = config
+        .appearance
+        .performance_temp_colours
+        .get(gpu_colour)
+        .copied()
+        .map(paint_of)
+        .unwrap_or(Paint::new(0.95, 0.95, 0.95, 0.9));
+    let a = colour.a * alpha;
+    let num = match temp {
+        Some(value) => format!("{}", value.round()),
+        None => "--".to_string(),
+    };
+    let deg = "°";
+    cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(config.fonts.label_size);
+    let Ok(num_ext) = cr.text_extents(&num) else {
+        return;
+    };
+    let num_x = cx - num_ext.width() / 2.0 - num_ext.x_bearing() - 1.0;
+    let num_y = cy - num_ext.height() / 2.0 - num_ext.y_bearing();
+    cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], a * sh.alpha);
+    cr.move_to(num_x + sh.offset, num_y + sh.offset);
+    let _ = cr.show_text(&num);
+    cr.set_source_rgba(colour.r, colour.g, colour.b, a);
+    cr.move_to(num_x, num_y);
+    let _ = cr.show_text(&num);
+    cr.set_font_size(config.fonts.degree_size);
+    cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], a * sh.alpha);
+    cr.move_to(num_x + num_ext.width() + 1.0, num_y - 1.0);
+    let _ = cr.show_text(deg);
+    cr.set_source_rgba(colour.r, colour.g, colour.b, a);
+    cr.move_to(num_x + num_ext.width(), num_y - 2.0);
+    let _ = cr.show_text(deg);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_overflow_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    ring_fill: f64,
+    clock_fade: f64,
+    caret_angle: f64,
+    clock: &ClockState,
+) {
+    let rf = ring_fill.clamp(0.0, 1.0);
+    let clock_on = config.appearance.clock.enabled && clock_fade > 0.001 && rf > 0.001;
+    let caret_fade = if clock_on { 1.0 - clock_fade } else { 1.0 };
+    draw_caret_glyph(config, canvas, cx, cy, caret_angle, rf * caret_fade);
+    if clock_on {
+        let mut state = clock.clone();
+        state.fade = clock_fade * rf * clock.fade;
+        draw_clock_face(config, canvas, cx, cy, size / 2.0, &state);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_continuous_panel(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    value: f64,
+    growth: f64,
+    mut draw_icon: impl FnMut(&Canvas, f64, f64, f64, f64, bool),
+) {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let growth = growth.clamp(0.0, 1.0);
+    let oh = (icon_size + growth * (pill_height - icon_size)).round();
+    let pill = panel_pill_geometry(config, geometry, growth, value, 0.0, 100.0);
+    let top = if geometry.grow_dir < 0 {
+        pill_height - oh
+    } else {
+        0.0
+    };
+    let radius = icon_size / 2.0;
+    let cx = icon_size / 2.0;
+    let icon_in_pill = pill.icon_centre_y - top;
+    let centre_local = if geometry.grow_dir < 0 {
+        icon_in_pill
+    } else {
+        oh - icon_in_pill
+    };
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&recording).unwrap();
+        let local = Canvas::new(&cr);
+        let cr = local.context();
+        let semi = radius;
+        let cap_bottom = oh - semi;
+        let disc_top = centre_local - semi;
+        let _ = cr.save();
+        if oh < pill_height {
+            cr.rectangle(0.0, 0.0, icon_size, oh);
+            cr.clip();
+        }
+        if disc_top > 0.5 {
+            cr.new_path();
+            cr.move_to(cx - semi, semi);
+            cr.arc(
+                cx,
+                semi,
+                semi,
+                std::f64::consts::PI,
+                2.0 * std::f64::consts::PI,
+            );
+            cr.line_to(cx + semi, centre_local);
+            cr.arc_negative(cx, centre_local, semi, 0.0, std::f64::consts::PI);
+            cr.close_path();
+            let track = config.backdrop_lift();
+            cr.set_source_rgba(track.r, track.g, track.b, track.a);
+            let _ = cr.fill();
+        }
+        cr.new_path();
+        cr.move_to(cx - semi, centre_local);
+        cr.arc(
+            cx,
+            centre_local,
+            semi,
+            std::f64::consts::PI,
+            2.0 * std::f64::consts::PI,
+        );
+        cr.line_to(cx + semi, cap_bottom);
+        cr.arc(cx, cap_bottom, semi, 0.0, std::f64::consts::PI);
+        cr.close_path();
+        let disc_paint = config.disc_paint();
+        cr.set_source_rgba(disc_paint.r, disc_paint.g, disc_paint.b, disc_paint.a);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    match geometry.grow_axis {
+        Axis::Y => {
+            cr.translate(slot, top);
+            if geometry.grow_dir > 0 {
+                cr.translate(0.0, oh);
+                cr.scale(1.0, -1.0);
+            }
+        }
+        Axis::X => {
+            if geometry.grow_dir < 0 {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
+            } else {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
+            }
+        }
+    }
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    let (ix, iy) = match geometry.grow_axis {
+        Axis::Y => (slot, pill.icon_top_y),
+        Axis::X => (pill.icon_top_y, slot),
+    };
+    let icon_cx = ix + icon_size / 2.0;
+    let icon_cy = iy + icon_size / 2.0;
+    let rf = crate::live::ring_fill_for(config, geometry, pill.oh, value);
+    draw_icon(canvas, icon_cx, icon_cy, icon_size, rf, true);
+}
+
+pub fn step_option_positions(
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    count: usize,
+) -> Vec<f64> {
+    let n = count.saturating_sub(1).max(1) as f64;
+    (0..count)
+        .map(|index| crate::panels::value_to_icon_centre_y(config, geometry, index as f64, 0.0, n))
+        .collect()
+}
+
+fn step_pill_track(canvas: &Canvas, config: &DockConfig, top_y: f64, oh: f64, icon_centre: f64) {
+    let icon_size = config.layout.icon_size;
+    let cx = icon_size / 2.0;
+    let semi = icon_size / 2.0;
+    let cap_bottom = top_y + oh - semi;
+    let track = config.backdrop_lift();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.new_path();
+    cr.rectangle(0.0, top_y, icon_size, oh);
+    cr.set_fill_rule(FillRule::EvenOdd);
+    cr.new_sub_path();
+    cr.arc(cx, icon_centre, semi, 0.0, std::f64::consts::TAU);
+    cr.clip();
+    cr.set_fill_rule(FillRule::Winding);
+    cr.new_path();
+    cr.rectangle(
+        cx - semi,
+        top_y + semi,
+        2.0 * semi,
+        icon_centre - top_y - semi,
+    );
+    cr.new_sub_path();
+    cr.arc(cx, top_y + semi, semi, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgba(track.r, track.g, track.b, track.a);
+    let _ = cr.fill();
+    cr.new_path();
+    cr.rectangle(cx - semi, icon_centre, 2.0 * semi, cap_bottom - icon_centre);
+    cr.new_sub_path();
+    cr.arc(cx, cap_bottom, semi, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_step_emojis(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    options: &[(String, ConfigColour)],
+    skip_step0: bool,
+    fade: f64,
+    clip: Option<(f64, f64)>,
+    spin_index: Option<usize>,
+    spin_angle: f64,
+) {
+    let horizontal = geometry.grow_axis == Axis::X;
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let (w, h) = if horizontal {
+        (pill_height, icon_size)
+    } else {
+        (icon_size, pill_height)
+    };
+    let fade = fade.clamp(0.0, 1.0);
+    if fade <= 0.001 {
+        return;
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    if let Some((clip_top, clip_h)) = clip {
+        cr.rectangle(0.0, clip_top, w, clip_h);
+        cr.clip();
+    }
+    let positions = step_option_positions(config, geometry, options.len());
+    cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(config.fonts.icon_size);
+    let sh = config.appearance.text_shadow;
+    for (index, (emoji, colour)) in options.iter().enumerate() {
+        if skip_step0 && index == 0 {
+            continue;
+        }
+        let pos = positions.get(index).copied().unwrap_or(0.0);
+        let Ok(ext) = cr.text_extents(emoji) else {
+            continue;
+        };
+        let tx = if horizontal {
+            pos - ext.width() / 2.0 - ext.x_bearing()
+        } else {
+            w / 2.0 - ext.width() / 2.0 - ext.x_bearing()
+        };
+        let ty = if horizontal {
+            h / 2.0 - ext.height() / 2.0 - ext.y_bearing()
+        } else {
+            pos - ext.height() / 2.0 - ext.y_bearing()
+        };
+        let rotating = spin_index == Some(index) && spin_angle.abs() > 0.001;
+        let _ = cr.save();
+        if rotating {
+            let rcx = tx + ext.x_bearing() + ext.width() / 2.0;
+            let rcy = ty + ext.y_bearing() + ext.height() / 2.0;
+            cr.translate(rcx, rcy);
+            cr.rotate(-spin_angle);
+            cr.translate(-rcx, -rcy);
+        }
+        cr.set_source_rgba(sh.rgb[0], sh.rgb[1], sh.rgb[2], 0.4 * fade);
+        cr.move_to(tx + sh.offset, ty + sh.offset);
+        let _ = cr.show_text(emoji);
+        cr.set_source_rgba(
+            colour.rgb[0],
+            colour.rgb[1],
+            colour.rgb[2],
+            colour.alpha.max(0.9) * fade,
+        );
+        cr.move_to(tx, ty);
+        let _ = cr.show_text(emoji);
+        let _ = cr.restore();
+    }
+    let _ = cr.restore();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_step_panel(
+    canvas: &Canvas,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    slot: f64,
+    display: f64,
+    count: usize,
+    growth: f64,
+    options: &[(String, ConfigColour)],
+    skip_step0: bool,
+    icon: &crate::live::StepIcon,
+    key: &str,
+    spin_index: Option<usize>,
+    spin_angle: f64,
+) {
+    let icon_size = config.layout.icon_size;
+    let pill_height = config.layout.pill_height;
+    let growth = growth.clamp(0.0, 1.0);
+    let oh = (icon_size + growth * (pill_height - icon_size)).round();
+    let top = if geometry.grow_dir < 0 {
+        pill_height - oh
+    } else {
+        0.0
+    };
+    let n = count.saturating_sub(1).max(1) as f64;
+    let centre = crate::panels::value_to_icon_centre_y(config, geometry, display, 0.0, n);
+    let target_iy = (centre - icon_size / 2.0).round();
+    let dock_icon_top = if geometry.grow_dir < 0 {
+        pill_height - icon_size
+    } else {
+        0.0
+    };
+    let lead = if geometry.grow_dir < 0 {
+        top
+    } else {
+        top + oh - icon_size
+    };
+    let iy140 = if geometry.grow_dir < 0 {
+        target_iy.max(lead)
+    } else {
+        target_iy.min(lead)
+    };
+    let icon_top = top
+        + if geometry.grow_dir < 0 {
+            (iy140 - lead).round()
+        } else {
+            iy140.round()
+        };
+    let icon_local = icon_top - top;
+    let centre_local = if geometry.grow_dir < 0 {
+        icon_local + icon_size / 2.0
+    } else {
+        oh - (icon_local + icon_size / 2.0)
+    };
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, icon_size, oh)),
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&recording).unwrap();
+        let local = Canvas::new(&cr);
+        step_pill_track(&local, config, 0.0, oh, centre_local);
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    match geometry.grow_axis {
+        Axis::Y => {
+            cr.translate(slot, top);
+            if geometry.grow_dir > 0 {
+                cr.translate(0.0, oh);
+                cr.scale(1.0, -1.0);
+            }
+        }
+        Axis::X => {
+            if geometry.grow_dir < 0 {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, 1.0, 0.0, top, slot));
+            } else {
+                cr.transform(cairo::Matrix::new(0.0, 1.0, -1.0, 0.0, top + oh, slot));
+            }
+        }
+    }
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+
+    let same_as_step0 = matches!(key, "media" | "lockSession");
+    let ring_fill = if same_as_step0 && display.round() <= 0.0 {
+        1.0
+    } else {
+        1.0 - growth
+    };
+    let skip0 =
+        same_as_step0 && display.round() <= 0.0 && geometry.grow_axis == Axis::Y && skip_step0;
+    let (ix, iy) = match geometry.grow_axis {
+        Axis::Y => (slot, icon_top),
+        Axis::X => (icon_top, slot),
+    };
+    let icon_cx = ix + icon_size / 2.0;
+    let icon_cy = iy + icon_size / 2.0;
+    draw_step_icon(
+        canvas, config, key, icon, icon_cx, icon_cy, icon_size, ring_fill, false,
+    );
+    let (pill_x, pill_y, pill_w, pill_h) = match geometry.grow_axis {
+        Axis::Y => (slot, 0.0, icon_size, pill_height),
+        Axis::X => (0.0, slot, pill_height, icon_size),
+    };
+    let _ = (pill_x, pill_y, pill_w, pill_h);
+    draw_step_emojis(
+        canvas,
+        config,
+        geometry,
+        options,
+        skip0,
+        growth,
+        if oh < pill_height {
+            Some((top, oh))
+        } else {
+            None
+        },
+        spin_index,
+        spin_angle,
+    );
+    let _ = (dock_icon_top, iy140);
+}
+
+/// Draw one closed icon for a step applet.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_closed_step_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    key: &str,
+    icon: &crate::live::StepIcon,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    ring_fill: f64,
+) {
+    draw_step_icon(canvas, config, key, icon, cx, cy, size, ring_fill, false);
+}
+
+/// Stub used by tests for the capture overlay geometry.
+pub fn overlay_rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect::new(x, y, width, height)
+}
+
+/// Draw a rounded rectangle with the given radius.
+pub fn rounded_rect(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+    canvas.rounded_rect_path(rect, tinshell_draw::CornerRadii::uniform(radius));
+    let cr = canvas.context();
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    let _ = cr.fill();
+}
+
+/// Draw a border ring with a given line width.
+pub fn stroke_rounded_rect(canvas: &Canvas, rect: Rect, radius: f64, width: f64, colour: Paint) {
+    let cr = canvas.context();
+    let r = radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    cr.new_path();
+    cr.arc(
+        rect.x + r,
+        rect.y + r,
+        r,
+        std::f64::consts::PI,
+        1.5 * std::f64::consts::PI,
+    );
+    cr.arc(
+        rect.x + rect.width - r,
+        rect.y + r,
+        r,
+        1.5 * std::f64::consts::PI,
+        2.0 * std::f64::consts::PI,
+    );
+    cr.arc(
+        rect.x + rect.width - r,
+        rect.y + rect.height - r,
+        r,
+        0.0,
+        0.5 * std::f64::consts::PI,
+    );
+    cr.arc(
+        rect.x + r,
+        rect.y + rect.height - r,
+        r,
+        0.5 * std::f64::consts::PI,
+        std::f64::consts::PI,
+    );
+    cr.close_path();
+    cr.set_line_width(width);
+    cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
+    let _ = cr.stroke();
+}

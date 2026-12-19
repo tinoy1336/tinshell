@@ -1,0 +1,2123 @@
+//! Live applet state fed by the applets backend.
+
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tinshell_applets::Backend;
+use tinshell_applets::domains::battery::battery_ac_state;
+use tinshell_ipc::applets::AppletEnvelope;
+
+use crate::config::{ConfigColour, DockConfig};
+use crate::input::PanelOrigin;
+use crate::layout::{Axis, DockGeometry};
+use crate::live::{
+    EasedValue, ElementFade, StepIcon, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
+};
+use crate::panels::{icon_centre_y_to_value, value_to_icon_centre_y};
+
+fn value_of<F>(envelope: AppletEnvelope, read: F) -> Option<Value>
+where
+    F: FnOnce(&Value) -> Option<Value>,
+{
+    match envelope {
+        AppletEnvelope::Ok(value) => read(&value).or(Some(value)),
+        AppletEnvelope::Error(_) => None,
+    }
+}
+
+fn event_values(value: &Value) -> Vec<Value> {
+    value
+        .get("event")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![value.clone()])
+}
+
+fn call_ok(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) -> Option<Value> {
+    value_of(backend.call(domain, member, args), |value| {
+        Some(value.clone())
+    })
+}
+
+fn call_str(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) -> Option<String> {
+    match backend.call(domain, member, args) {
+        AppletEnvelope::Ok(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+fn call_bool(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) -> Option<bool> {
+    match backend.call(domain, member, args) {
+        AppletEnvelope::Ok(Value::Bool(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// Fire a router command in the background; applet actions that target a
+/// sibling app (keyboard, notifications) go through the installed router.
+pub fn spawn_route(tokens: &[&str]) {
+    let tokens: Vec<String> = tokens.iter().map(|token| (*token).to_string()).collect();
+    std::thread::spawn(move || {
+        let Ok(route) = which_route() else {
+            return;
+        };
+        let mut command = Command::new(route);
+        command
+            .args(&tokens)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = command.status();
+    });
+}
+
+fn which_route() -> Result<std::path::PathBuf, ()> {
+    if let Ok(dir) = std::env::var("TINSHELL_BIN_DIR") {
+        let candidate = std::path::PathBuf::from(dir).join("tinshell-route");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Ok(root) = std::env::var("TINSHELL_HOME") {
+        let candidate = std::path::PathBuf::from(&root).join("target/release/tinshell-route");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        let candidate = std::path::PathBuf::from(&root).join("target/debug/tinshell-route");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    if let Ok(root) = std::env::var("HOME") {
+        let candidate = std::path::PathBuf::from(root).join(".local/bin/tinshell-route");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(())
+}
+
+/// Close animation for one step applet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StepAnim {
+    from: f64,
+    to: f64,
+    start_ms: f64,
+    dur_ms: f64,
+    commit: bool,
+}
+
+/// Live step selector animation state shared by step applets.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StepLive {
+    pub display: f64,
+    pub target: f64,
+    anim: Option<StepAnim>,
+    pub spin_index: Option<usize>,
+    pub spin_angle: f64,
+    spin_active: bool,
+    spin_ease_from: f64,
+    spin_ease_to: f64,
+    spin_ease_start_ms: f64,
+    spin_last_ms: f64,
+    spinning: bool,
+}
+
+impl StepLive {
+    pub fn new(step: usize) -> Self {
+        Self {
+            display: step as f64,
+            target: step as f64,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.anim.is_some() || self.spinning
+    }
+
+    pub fn start_external(&mut self, step: usize, now_ms: f64, dur_ms: f64) {
+        let to = step as f64;
+        if (self.target - to).abs() < 0.001 {
+            return;
+        }
+        // A pending snap keeps its commit; external changes wait for it.
+        if self.anim.is_some_and(|anim| anim.commit) {
+            self.target = to;
+            return;
+        }
+        self.target = to;
+        if dur_ms <= 0.0 {
+            self.display = to;
+            self.anim = None;
+            return;
+        }
+        self.anim = Some(StepAnim {
+            from: self.display,
+            to,
+            start_ms: now_ms,
+            dur_ms,
+            commit: false,
+        });
+    }
+
+    pub fn start_snap(&mut self, step: usize, now_ms: f64, dur_ms: f64) {
+        let to = step as f64;
+        self.target = to;
+        if dur_ms <= 0.0 || !now_ms.is_finite() {
+            self.display = to;
+            self.anim = None;
+            return;
+        }
+        self.anim = Some(StepAnim {
+            from: self.display,
+            to,
+            start_ms: now_ms,
+            dur_ms,
+            commit: true,
+        });
+    }
+
+    pub fn set_direct(&mut self, step: usize) {
+        self.display = step as f64;
+        self.target = step as f64;
+        self.anim = None;
+    }
+
+    pub fn set_spin(&mut self, index: usize, active: bool, now_ms: f64) {
+        if active {
+            self.spin_index = Some(index);
+            self.spin_active = true;
+            self.spinning = true;
+            if self.spin_last_ms <= 0.0 {
+                self.spin_last_ms = now_ms;
+            }
+            return;
+        }
+        self.spin_active = false;
+        if self.spin_angle.abs() <= 0.001 {
+            self.spin_index = None;
+            self.spin_angle = 0.0;
+            self.spinning = false;
+            return;
+        }
+        self.spinning = true;
+        self.spin_ease_from = self.spin_angle;
+        self.spin_ease_to =
+            (self.spin_angle / (2.0 * std::f64::consts::PI)).round() * 2.0 * std::f64::consts::PI;
+        self.spin_ease_start_ms = now_ms;
+    }
+
+    /// Advance animations for `now_ms`. Returns the selected step once a snap
+    /// animation commits.
+    pub fn tick(&mut self, now_ms: f64, config: &DockConfig) -> Option<usize> {
+        let mut commit = None;
+        if let Some(anim) = self.anim {
+            let t = if anim.dur_ms <= 0.0 {
+                1.0
+            } else {
+                ((now_ms - anim.start_ms) / anim.dur_ms).clamp(0.0, 1.0)
+            };
+            self.display = anim.from + (anim.to - anim.from) * ease_quad_in_out(t);
+            if t >= 1.0 {
+                self.display = anim.to;
+                self.anim = None;
+                if anim.commit {
+                    commit = Some(anim.to.round().max(0.0) as usize);
+                }
+            }
+        }
+        if self.spinning {
+            if self.spin_active {
+                let dt = ((now_ms - self.spin_last_ms) / 1000.0).max(0.0);
+                self.spin_angle += std::f64::consts::TAU * dt;
+                self.spin_last_ms = now_ms;
+            } else {
+                let t = ((now_ms - self.spin_ease_start_ms) / 250.0).clamp(0.0, 1.0);
+                self.spin_angle = self.spin_ease_from
+                    + (self.spin_ease_to - self.spin_ease_from) * ease_quad_in_out(t);
+                if t >= 1.0 {
+                    self.spin_angle = 0.0;
+                    self.spin_index = None;
+                    self.spinning = false;
+                }
+            }
+        }
+        let _ = config;
+        commit
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        let anim = self.anim.and_then(|anim| {
+            frame_deadline_ms(anim.start_ms, anim.dur_ms, now_ms, config.timing.framerate)
+        });
+        let spin = if self.spinning {
+            if self.spin_active {
+                frame_interval_ms(config.timing.framerate).map(|interval| now_ms + interval)
+            } else {
+                frame_deadline_ms(
+                    self.spin_ease_start_ms,
+                    250.0,
+                    now_ms,
+                    config.timing.framerate,
+                )
+            }
+        } else {
+            None
+        };
+        [anim, spin]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.total_cmp(b))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExternalGlide {
+    from: f64,
+    start_ms: f64,
+    dur_ms: f64,
+}
+
+/// Continuous slider state shared by battery and workspaces.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContinuousLive {
+    pub reading: f64,
+    pub display: f64,
+    pub target: f64,
+    pub eased: EasedValue,
+    eased_next_ms: Option<f64>,
+    external: Option<ExternalGlide>,
+    pub step: f64,
+}
+
+impl ContinuousLive {
+    pub fn new(reading: f64, step: f64) -> Self {
+        let mut eased = EasedValue::new();
+        eased.adopt(reading);
+        let target = (reading / step).round() * step;
+        Self {
+            reading,
+            display: target,
+            target,
+            eased,
+            eased_next_ms: None,
+            external: None,
+            step,
+        }
+    }
+
+    pub fn text_value(&self, value: f64, min: f64, max: f64) -> f64 {
+        let quantized = (value / self.step).round() * self.step;
+        quantized.clamp(min, max)
+    }
+
+    pub fn apply(
+        &mut self,
+        reading: f64,
+        now_ms: f64,
+        config: &DockConfig,
+        panel_open: bool,
+        panel_closing: bool,
+    ) {
+        self.advance_external(now_ms);
+        let old = self.target;
+        self.reading = reading;
+        let target = (reading / self.step).round() * self.step;
+        self.target = target;
+        if panel_open && !panel_closing && target != old {
+            let dur = config.timing.external_change.max(0.0);
+            if dur <= 0.0 || self.display == target {
+                self.display = target;
+                self.external = None;
+            } else {
+                self.external = Some(ExternalGlide {
+                    from: self.display,
+                    start_ms: now_ms,
+                    dur_ms: dur,
+                });
+            }
+        }
+        if !self.eased.seeded() {
+            self.eased.adopt(reading);
+        } else if self.eased.behind(reading) {
+            if self.eased_next_ms.is_none() {
+                let interval = frame_interval_ms(config.timing.framerate).unwrap_or(0.0);
+                self.eased_next_ms = Some(now_ms + interval);
+            }
+        } else {
+            self.eased.advance(reading);
+            self.eased_next_ms = None;
+        }
+    }
+
+    fn advance_external(&mut self, now_ms: f64) {
+        let Some(glide) = self.external else {
+            return;
+        };
+        let t = if glide.dur_ms <= 0.0 {
+            1.0
+        } else {
+            ((now_ms - glide.start_ms) / glide.dur_ms).clamp(0.0, 1.0)
+        };
+        self.display = glide.from + (self.target - glide.from) * ease_quad_in_out(t);
+        if t >= 1.0 {
+            self.display = self.target;
+            self.external = None;
+        }
+    }
+
+    pub fn begin_open(&mut self) {
+        self.external = None;
+        self.target = (self.reading / self.step).round() * self.step;
+        self.display = self.target;
+    }
+
+    pub fn on_panel_closed(&mut self) {
+        self.external = None;
+        self.display = self.target;
+    }
+
+    pub fn tick(&mut self, now_ms: f64, config: &DockConfig) {
+        self.advance_external(now_ms);
+        let Some(mut due) = self.eased_next_ms else {
+            return;
+        };
+        let interval = frame_interval_ms(config.timing.framerate);
+        let mut steps = 0;
+        while steps < 512 {
+            if now_ms + 1e-6 < due {
+                break;
+            }
+            if !self.eased.advance(self.reading) {
+                self.eased_next_ms = None;
+                return;
+            }
+            let Some(interval) = interval else {
+                self.eased.adopt(self.reading);
+                self.eased_next_ms = None;
+                return;
+            };
+            due += interval;
+            self.eased_next_ms = Some(due);
+            steps += 1;
+        }
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        let framerate = config.timing.framerate;
+        let external = self
+            .external
+            .and_then(|glide| frame_deadline_ms(glide.start_ms, glide.dur_ms, now_ms, framerate));
+        let eased = self.eased_next_ms;
+        [external, eased]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.total_cmp(b))
+    }
+
+    pub fn current(&self, panel_open: bool) -> f64 {
+        if panel_open {
+            self.display
+        } else {
+            self.eased.value()
+        }
+    }
+
+    /// Slider drag update. Returns the quantized target value.
+    pub fn drag_to(&mut self, display: f64) {
+        self.display = display.clamp(0.0, 100.0);
+        self.target = (self.display / self.step).round() * self.step;
+    }
+
+    pub fn click_value(&mut self, value: f64) {
+        let snapped = (value.clamp(0.0, 100.0) / self.step).round() * self.step;
+        self.display = snapped;
+        self.target = snapped;
+        self.external = None;
+    }
+
+    pub fn settle(&mut self) {
+        self.display = self.target;
+        self.external = None;
+    }
+}
+
+/// Battery applet live state.
+#[derive(Debug, Clone)]
+pub struct BatteryLive {
+    pub percentage: f64,
+    pub wattage: Option<f64>,
+    pub status: String,
+    pub cap: Option<f64>,
+    pub cap_verified: bool,
+    pub counter: Option<String>,
+    pub watt_colour: String,
+    pub slider: ContinuousLive,
+    pub level_fade: ElementFade<ConfigColour>,
+    pub plugged_since: Option<f64>,
+    pub plugged_idle: bool,
+}
+
+impl Default for BatteryLive {
+    fn default() -> Self {
+        Self {
+            percentage: 100.0,
+            wattage: None,
+            status: "Unknown".to_string(),
+            cap: None,
+            cap_verified: false,
+            counter: None,
+            watt_colour: "none".to_string(),
+            slider: ContinuousLive::new(100.0, 5.0),
+            level_fade: ElementFade::new(),
+            plugged_since: None,
+            plugged_idle: false,
+        }
+    }
+}
+
+/// Workspaces applet live state.
+#[derive(Debug, Clone)]
+pub struct WorkspacesLive {
+    pub active: i64,
+    pub slider: ContinuousLive,
+}
+
+impl Default for WorkspacesLive {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            slider: ContinuousLive::new(0.0, 10.0),
+        }
+    }
+}
+
+/// Performance applet live state.
+#[derive(Debug, Clone)]
+pub struct PerformanceLive {
+    pub cpu: f64,
+    pub ram: f64,
+    pub temp: Option<f64>,
+    pub gpu_colour: String,
+    pub profile: String,
+    pub auto_mode: bool,
+    pub cpu_eased: EasedValue,
+    pub ram_eased: EasedValue,
+    pub temp_eased: EasedValue,
+    pub cpu_next_ms: Option<f64>,
+    pub ram_next_ms: Option<f64>,
+    pub temp_next_ms: Option<f64>,
+    pub step: StepLive,
+    pub tlp_colour: String,
+}
+
+impl Default for PerformanceLive {
+    fn default() -> Self {
+        let mut cpu_eased = EasedValue::new();
+        let mut ram_eased = EasedValue::new();
+        let mut temp_eased = EasedValue::new();
+        cpu_eased.adopt(0.0);
+        ram_eased.adopt(0.0);
+        temp_eased.adopt(0.0);
+        Self {
+            cpu: 0.0,
+            ram: 0.0,
+            temp: None,
+            gpu_colour: "none".to_string(),
+            profile: "balanced".to_string(),
+            auto_mode: false,
+            cpu_eased,
+            ram_eased,
+            temp_eased,
+            cpu_next_ms: None,
+            ram_next_ms: None,
+            temp_next_ms: None,
+            step: StepLive::new(2),
+            tlp_colour: "none".to_string(),
+        }
+    }
+}
+
+/// Media applet live state.
+#[derive(Debug, Clone)]
+pub struct MediaLive {
+    pub playing: bool,
+    pub no_player: bool,
+    pub player: String,
+    pub title: String,
+    pub artist: String,
+    pub position_us: i64,
+    pub length_us: i64,
+    pub sampled_at_ms: f64,
+    pub last_active_ms: Option<f64>,
+    pub idle_overflowed: bool,
+    pub despawned: bool,
+    pub hidden: bool,
+    pub goto_origin: Option<(Option<String>, i64)>,
+    pub step: StepLive,
+    pub progress_next_ms: Option<f64>,
+}
+
+impl Default for MediaLive {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            no_player: true,
+            player: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            position_us: 0,
+            length_us: 0,
+            sampled_at_ms: 0.0,
+            last_active_ms: None,
+            idle_overflowed: false,
+            despawned: true,
+            hidden: true,
+            goto_origin: None,
+            step: StepLive::new(0),
+            progress_next_ms: None,
+        }
+    }
+}
+
+impl MediaLive {
+    pub fn progress(&self, now_ms: f64) -> f64 {
+        if self.length_us <= 0 {
+            return 0.0;
+        }
+        let elapsed_us = if self.playing {
+            ((now_ms - self.sampled_at_ms).max(0.0) * 1000.0) as i64
+        } else {
+            0
+        };
+        let pos = self.position_us.saturating_add(elapsed_us);
+        (pos as f64 / self.length_us as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Wi-Fi applet live state.
+#[derive(Debug, Clone)]
+pub struct WifiLive {
+    pub enabled: bool,
+    pub connected: bool,
+    pub signal: i64,
+    pub connectivity: String,
+    pub down_ring: f64,
+    pub up_ring: f64,
+    pub glyph_fade: ElementFade<String>,
+    pub step: StepLive,
+    pub scanning: bool,
+    pub scan_deadline_ms: Option<f64>,
+    pub hidden: bool,
+    pub menu_scan: bool,
+    pub down_next_ms: Option<f64>,
+    pub up_next_ms: Option<f64>,
+}
+
+impl Default for WifiLive {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            connected: false,
+            signal: 0,
+            connectivity: "none".to_string(),
+            down_ring: 0.0,
+            up_ring: 0.0,
+            glyph_fade: ElementFade::new(),
+            step: StepLive::new(0),
+            scanning: false,
+            scan_deadline_ms: None,
+            hidden: true,
+            menu_scan: false,
+            down_next_ms: None,
+            up_next_ms: None,
+        }
+    }
+}
+
+impl WifiLive {
+    pub fn glyph_name(&self) -> &'static str {
+        if !self.enabled {
+            return "wifiDisabled";
+        }
+        if !self.connected {
+            return match self.signal {
+                ..=25 => "wifiScanningWeak",
+                26..=50 => "wifiScanningFair",
+                51..=75 => "wifiScanningGood",
+                _ => "wifiScanningStrong",
+            };
+        }
+        let no_internet = self.connectivity != "full" && self.connectivity != "unknown";
+        if no_internet {
+            return match self.signal {
+                ..=25 => "wifiNoInternetWeak",
+                26..=50 => "wifiNoInternetFair",
+                51..=75 => "wifiNoInternetGood",
+                _ => "wifiNoInternetStrong",
+            };
+        }
+        match self.signal {
+            ..=25 => "wifiConnectedWeak",
+            26..=50 => "wifiConnectedFair",
+            51..=75 => "wifiConnectedGood",
+            _ => "wifiConnectedStrong",
+        }
+    }
+}
+
+/// Bluetooth applet live state.
+#[derive(Debug, Clone)]
+pub struct BluetoothLive {
+    pub enabled: bool,
+    pub connected: bool,
+    pub discovering: bool,
+    pub glyph_fade: ElementFade<String>,
+    pub step: StepLive,
+    pub hidden: bool,
+    pub restore_settled: bool,
+}
+
+impl Default for BluetoothLive {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            connected: false,
+            discovering: false,
+            glyph_fade: ElementFade::new(),
+            step: StepLive::new(0),
+            hidden: true,
+            restore_settled: false,
+        }
+    }
+}
+
+impl BluetoothLive {
+    pub fn glyph_name(&self) -> &'static str {
+        if !self.enabled {
+            "bluetoothDisabled"
+        } else if self.connected {
+            "bluetoothConnected"
+        } else {
+            "bluetoothIdle"
+        }
+    }
+}
+
+/// Screengrab applet live state.
+#[derive(Debug, Clone)]
+pub struct ScreengrabLive {
+    pub recording: bool,
+    pub start_ms: Option<f64>,
+    pub blink_ms: f64,
+    pub hidden: bool,
+    pub attention: bool,
+    pub step: StepLive,
+}
+
+impl Default for ScreengrabLive {
+    fn default() -> Self {
+        Self {
+            recording: false,
+            start_ms: None,
+            blink_ms: 0.0,
+            hidden: true,
+            attention: false,
+            step: StepLive::new(0),
+        }
+    }
+}
+
+/// Power applet live state.
+#[derive(Debug, Clone)]
+pub struct PowerLive {
+    pub uptime: Option<f64>,
+    pub text: Option<String>,
+    pub step: StepLive,
+}
+
+impl Default for PowerLive {
+    fn default() -> Self {
+        Self {
+            uptime: None,
+            text: None,
+            step: StepLive::new(0),
+        }
+    }
+}
+
+/// Keyboard applet live state.
+#[derive(Debug, Clone)]
+pub struct KeyboardLive {
+    pub show_mode: String,
+    pub tablet_active: bool,
+    pub enabled: bool,
+    pub step: StepLive,
+}
+
+impl Default for KeyboardLive {
+    fn default() -> Self {
+        Self {
+            show_mode: "auto".to_string(),
+            tablet_active: false,
+            enabled: false,
+            step: StepLive::new(2),
+        }
+    }
+}
+
+/// LockSession applet live state.
+#[derive(Debug, Clone)]
+pub struct LockSessionLive {
+    pub inhibit: bool,
+    pub step: StepLive,
+}
+
+impl Default for LockSessionLive {
+    fn default() -> Self {
+        Self {
+            inhibit: false,
+            step: StepLive::new(0),
+        }
+    }
+}
+
+/// All live applet state beyond volume and brightness.
+#[derive(Debug, Default)]
+pub struct LiveModels {
+    pub battery: BatteryLive,
+    pub workspaces: WorkspacesLive,
+    pub performance: PerformanceLive,
+    pub media: MediaLive,
+    pub wifi: WifiLive,
+    pub bluetooth: BluetoothLive,
+    pub screengrab: ScreengrabLive,
+    pub power: PowerLive,
+    pub keyboard: KeyboardLive,
+    pub lock_session: LockSessionLive,
+    pub overflow: StepLive,
+    pub tablet: bool,
+    pub tablet_seeded: bool,
+    pub now_ms: f64,
+    pub pointer_drag: Option<PanelPointer>,
+}
+
+/// Active pointer or touch interaction on an open applet panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelPointer {
+    pub name: String,
+    pub press_coord: f64,
+    pub anchor_value: f64,
+    pub anchor_centre: f64,
+    pub start_display: f64,
+    pub dragging: bool,
+    pub from_touch: bool,
+    pub origin: PanelOrigin,
+}
+
+/// One transient dial readout (volume or brightness adjustment).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockTransient {
+    pub value: f64,
+    pub colour: ConfigColour,
+    pub until_ms: f64,
+}
+
+/// Clock dial readout lanes comparing readings against their last values.
+#[derive(Debug, Clone, Default)]
+pub struct ClockLaneState {
+    pub volume_baseline: Option<f64>,
+    pub volume_device: Option<String>,
+    pub volume_seen: bool,
+    pub brightness_baseline: Option<f64>,
+    pub last_ac: Option<String>,
+    pub transient: Option<ClockTransient>,
+}
+
+/// Action requested by a step selection, applied by the dock host.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepAction {
+    Select { key: String, step: usize },
+}
+
+impl LiveModels {
+    pub fn new() -> Self {
+        Self {
+            overflow: StepLive::new(2),
+            ..Self::default()
+        }
+    }
+
+    pub fn battery_sample(
+        &self,
+        config: &DockConfig,
+        geometry: &DockGeometry,
+        panel_open: bool,
+    ) -> crate::render::BatterySample {
+        let value = self.battery.slider.current(panel_open);
+        let text_value = self.battery.slider.text_value(value, 0.0, 100.0);
+        let growth = if panel_open { 1.0 } else { 0.0 };
+        let _ = geometry;
+        let level = self.battery.level_fade.layers();
+        crate::render::BatterySample {
+            value,
+            text_value,
+            percentage: self.battery.percentage,
+            status: self.battery.status.clone(),
+            wattage: self.battery.wattage,
+            cap: if self.battery.cap_verified {
+                self.battery.cap
+            } else {
+                None
+            },
+            counter: self.battery.counter.clone(),
+            watt_colour: self.battery.watt_colour.clone(),
+            growth,
+            ring_fill: if panel_open {
+                crate::live::ring_fill_for(
+                    config,
+                    geometry,
+                    crate::live::growth_oh(config, 1.0),
+                    value,
+                )
+            } else {
+                1.0
+            },
+            level_fade: level,
+        }
+    }
+
+    pub fn workspaces_sample(&self, panel_open: bool) -> crate::render::WorkspacesSample {
+        let value = self.workspaces.slider.current(panel_open);
+        let text_value = self.workspaces.slider.text_value(value, 0.0, 100.0);
+        let workspace = if panel_open {
+            (1.0 + (value / 10.0).round()).clamp(1.0, 11.0) as i64
+        } else {
+            self.workspaces.active.max(1)
+        };
+        crate::render::WorkspacesSample {
+            value,
+            text_value,
+            workspace,
+            growth: if panel_open { 1.0 } else { 0.0 },
+            ring_fill: 1.0,
+        }
+    }
+
+    /// Step emoji list for one applet key, using live config and state.
+    pub fn step_emojis(&self, key: &str, config: &DockConfig) -> Vec<String> {
+        let icons = &config.appearance.icons;
+        match key {
+            "performance" => vec![
+                icons.auto_profile.clone(),
+                icons.power_saver.clone(),
+                icons.balanced.clone(),
+                icons.performance_profile.clone(),
+            ],
+            "media" => {
+                let swap = false;
+                let play = if self.media.playing {
+                    icons.media_pause.clone()
+                } else {
+                    icons.media_playing.clone()
+                };
+                let goto = if self.media.goto_origin.is_some() {
+                    icons.media_return.clone()
+                } else {
+                    icons.media_open.clone()
+                };
+                if swap {
+                    vec![
+                        play,
+                        goto,
+                        icons.media_next.clone(),
+                        icons.media_prev.clone(),
+                    ]
+                } else {
+                    vec![
+                        play,
+                        goto,
+                        icons.media_prev.clone(),
+                        icons.media_next.clone(),
+                    ]
+                }
+            }
+            "wifi" => vec![
+                icons.wifi_off.clone(),
+                icons.wifi_on.clone(),
+                icons.wifi_reconnect.clone(),
+                icons.wifi_open.clone(),
+            ],
+            "bluetooth" => vec![
+                icons.bluetooth_off.clone(),
+                icons.bluetooth_on.clone(),
+                icons.bluetooth_reconnect.clone(),
+                icons.bluetooth_open.clone(),
+            ],
+            "keyboard" => vec![
+                icons.keyboard_hide.clone(),
+                icons.keyboard_show.clone(),
+                icons.keyboard_show.clone(),
+                icons.keyboard_cycle.clone(),
+            ],
+            "lockSession" => vec![
+                if self.lock_session.inhibit {
+                    icons.sleep_blocked.clone()
+                } else {
+                    icons.sleep_allowed.clone()
+                },
+                icons.notifications.clone(),
+                icons.lock.clone(),
+                icons.logout.clone(),
+            ],
+            "power" => vec![
+                icons.sleep.clone(),
+                icons.hibernate.clone(),
+                icons.restart.clone(),
+                icons.shutdown.clone(),
+            ],
+            "screengrab" => vec![
+                icons.screengrab_still.clone(),
+                if self.screengrab.recording {
+                    icons.screengrab_recording.clone()
+                } else {
+                    icons.screengrab_video.clone()
+                },
+                icons.screengrab_files.clone(),
+                icons.screengrab_settings.clone(),
+            ],
+            "overflow" => vec![
+                icons.overflow_hide_all.clone(),
+                icons.overflow_show_all.clone(),
+                icons.overflow_auto.clone(),
+                icons.overflow_move.clone(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn step_live(&self, key: &str) -> Option<&StepLive> {
+        match key {
+            "performance" => Some(&self.performance.step),
+            "media" => Some(&self.media.step),
+            "wifi" => Some(&self.wifi.step),
+            "bluetooth" => Some(&self.bluetooth.step),
+            "screengrab" => Some(&self.screengrab.step),
+            "power" => Some(&self.power.step),
+            "keyboard" => Some(&self.keyboard.step),
+            "lockSession" => Some(&self.lock_session.step),
+            "overflow" => Some(&self.overflow),
+            _ => None,
+        }
+    }
+
+    pub fn step_live_mut(&mut self, key: &str) -> Option<&mut StepLive> {
+        match key {
+            "performance" => Some(&mut self.performance.step),
+            "media" => Some(&mut self.media.step),
+            "wifi" => Some(&mut self.wifi.step),
+            "bluetooth" => Some(&mut self.bluetooth.step),
+            "screengrab" => Some(&mut self.screengrab.step),
+            "power" => Some(&mut self.power.step),
+            "keyboard" => Some(&mut self.keyboard.step),
+            "lockSession" => Some(&mut self.lock_session.step),
+            "overflow" => Some(&mut self.overflow),
+            _ => None,
+        }
+    }
+
+    fn step_icon(&self, key: &str, _config: &DockConfig, now_ms: f64) -> StepIcon {
+        match key {
+            "performance" => StepIcon::Performance {
+                cpu: self.performance.cpu_eased.value(),
+                ram: self.performance.ram_eased.value(),
+                temp: self.performance.temp,
+                gpu_colour: self.performance.gpu_colour.clone(),
+            },
+            "media" => StepIcon::Media {
+                progress: self.media.progress(now_ms),
+                player: self.media.player.clone(),
+                playing: self.media.playing,
+            },
+            "wifi" => StepIcon::Wifi {
+                glyph: self.wifi.glyph_name().to_string(),
+                down_ring: self.wifi.down_ring,
+                up_ring: self.wifi.up_ring,
+            },
+            "bluetooth" => StepIcon::Bluetooth {
+                glyph: self.bluetooth.glyph_name().to_string(),
+            },
+            "screengrab" => {
+                let start = self.screengrab.start_ms.unwrap_or(now_ms);
+                let secs = ((now_ms - start).max(0.0) / 1000.0).floor() as i64;
+                StepIcon::Screengrab {
+                    recording: self.screengrab.recording,
+                    blink_ms: (now_ms - start).max(0.0),
+                    elapsed: format!("{}:{:02}", secs / 60, secs % 60),
+                }
+            }
+            "keyboard" => StepIcon::Keyboard,
+            "lockSession" => StepIcon::LockSession {
+                inhibit: self.lock_session.inhibit,
+            },
+            "power" => StepIcon::Power {
+                uptime: self.power.text.clone(),
+            },
+            _ => StepIcon::None,
+        }
+    }
+
+    pub fn step_sample(
+        &self,
+        key: &str,
+        config: &DockConfig,
+        now_ms: f64,
+        growth: f64,
+        ring_fill: Option<f64>,
+    ) -> crate::render::StepSample {
+        let step = self.step_live(key).cloned().unwrap_or_default();
+        let steps = self.step_emojis(key, config);
+        let same_as_step0 = matches!(key, "media" | "lockSession");
+        let rf = ring_fill.unwrap_or_else(|| {
+            if same_as_step0 && step.display.round() <= 0.0 {
+                1.0
+            } else {
+                1.0 - growth
+            }
+        });
+        crate::render::StepSample {
+            key: key.to_string(),
+            steps,
+            display: step.display,
+            growth,
+            ring_fill: rf,
+            skip_step0: same_as_step0,
+            spin_index: step.spin_index,
+            spin_angle: step.spin_angle,
+            icon: self.step_icon(key, config, now_ms),
+        }
+    }
+
+    /// Refresh one polling group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_group(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        group: &str,
+        now_ms: u64,
+        panel_open: Option<&str>,
+        panel_closing: Option<&str>,
+    ) {
+        let now = now_ms as f64;
+        self.now_ms = now;
+        match group {
+            "performance" => self.refresh_performance(backend, config, now),
+            "battery" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
+            "battery.cap" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
+            "workspaces" => self.refresh_workspaces(backend, now),
+            "media" => self.refresh_media(backend, config, now),
+            "wifi" => self.refresh_wifi(backend, config, now),
+            "bluetooth" => self.refresh_bluetooth(backend, config, now),
+            "screengrab" => self.refresh_screengrab(backend, config, now),
+            "power" => self.refresh_power(backend, now),
+            "keyboard" => self.refresh_keyboard(backend, config, now),
+            "lockSession" => self.refresh_lock_session(backend, now),
+            "tablet" => self.refresh_tablet(backend, config, now),
+            _ => {}
+        }
+    }
+
+    /// One-line debug snapshot for an applet backed by the live models.
+    pub fn debug_line(&self, name: &str) -> Option<String> {
+        match name {
+            "battery" => Some(format!(
+                "battery percentage={:.1} status={} wattage={:?} cap={:?} verified={} counter={:?} value={:.1} display={:.1} target={:.1} usable={} pluggedIdle={}",
+                self.battery.percentage,
+                self.battery.status,
+                self.battery.wattage,
+                self.battery.cap,
+                self.battery.cap_verified,
+                self.battery.counter,
+                self.battery.slider.current(false),
+                self.battery.slider.display,
+                self.battery.slider.target,
+                self.battery.slider.reading,
+                self.battery.plugged_idle
+            )),
+            "workspaces" => Some(format!(
+                "workspaces active={} value={:.1} display={:.1} target={:.1}",
+                self.workspaces.active,
+                self.workspaces.slider.current(false),
+                self.workspaces.slider.display,
+                self.workspaces.slider.target
+            )),
+            "performance" => Some(format!(
+                "performance cpu={:.1} ram={:.1} temp={:?} gpu={} profile={} auto={} step={:.1} spin={:?}",
+                self.performance.cpu,
+                self.performance.ram,
+                self.performance.temp,
+                self.performance.gpu_colour,
+                self.performance.profile,
+                self.performance.auto_mode,
+                self.performance.step.display,
+                self.performance.step.spin_index
+            )),
+            "media" => Some(format!(
+                "media playing={} noPlayer={} player={} lengthUs={} progress={:.3} hidden={} step={:.1}",
+                self.media.playing,
+                self.media.no_player,
+                self.media.player,
+                self.media.length_us,
+                self.media.progress(self.now_ms),
+                self.media.hidden,
+                self.media.step.display
+            )),
+            "wifi" => Some(format!(
+                "wifi enabled={} connected={} signal={} connectivity={} glyph={} scanning={} hidden={} step={:.1} downRing={:.1} upRing={:.1}",
+                self.wifi.enabled,
+                self.wifi.connected,
+                self.wifi.signal,
+                self.wifi.connectivity,
+                self.wifi.glyph_name(),
+                self.wifi.scanning,
+                self.wifi.hidden,
+                self.wifi.step.display,
+                self.wifi.down_ring,
+                self.wifi.up_ring
+            )),
+            "bluetooth" => Some(format!(
+                "bluetooth enabled={} connected={} discovering={} glyph={} hidden={} step={:.1}",
+                self.bluetooth.enabled,
+                self.bluetooth.connected,
+                self.bluetooth.discovering,
+                self.bluetooth.glyph_name(),
+                self.bluetooth.hidden,
+                self.bluetooth.step.display
+            )),
+            "screengrab" => Some(format!(
+                "screengrab recording={} blinkMs={:.0} hidden={} attention={} step={:.1}",
+                self.screengrab.recording,
+                self.screengrab.blink_ms,
+                self.screengrab.hidden,
+                self.screengrab.attention,
+                self.screengrab.step.display
+            )),
+            "power" => Some(format!(
+                "power uptime={:?} text={:?} step={:.1}",
+                self.power.uptime, self.power.text, self.power.step.display
+            )),
+            "keyboard" => Some(format!(
+                "keyboard showMode={} tabletActive={} enabled={} step={:.1}",
+                self.keyboard.show_mode,
+                self.keyboard.tablet_active,
+                self.keyboard.enabled,
+                self.keyboard.step.display
+            )),
+            "lockSession" => Some(format!(
+                "lockSession inhibit={} step={:.1}",
+                self.lock_session.inhibit, self.lock_session.step.display
+            )),
+            "overflow" => Some(format!(
+                "overflowStep value={:.1} target={:.1} spin={:?} tablet={} seeded={}",
+                self.overflow.display,
+                self.overflow.target,
+                self.overflow.spin_index,
+                self.tablet,
+                self.tablet_seeded
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_all(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now_ms: u64,
+        panel_open: Option<&str>,
+        panel_closing: Option<&str>,
+    ) {
+        let now = now_ms as f64;
+        self.now_ms = now;
+        self.refresh_performance(backend, config, now);
+        self.refresh_battery(backend, config, now, panel_open, panel_closing);
+        self.refresh_workspaces(backend, now);
+        self.refresh_media(backend, config, now);
+        self.refresh_wifi(backend, config, now);
+        self.refresh_bluetooth(backend, config, now);
+        self.refresh_screengrab(backend, config, now);
+        self.refresh_power(backend, now);
+        self.refresh_keyboard(backend, config, now);
+        self.refresh_lock_session(backend, now);
+        self.refresh_tablet(backend, config, now);
+    }
+
+    pub fn tick(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now_ms: u64,
+    ) -> Vec<StepAction> {
+        let now = now_ms as f64;
+        self.now_ms = now;
+        let mut actions = Vec::new();
+
+        // Performance eased values and readouts.
+        for (eased, reading, next, target_field) in [
+            (
+                &mut self.performance.cpu_eased,
+                self.performance.cpu,
+                &mut self.performance.cpu_next_ms,
+                true,
+            ),
+            (
+                &mut self.performance.ram_eased,
+                self.performance.ram,
+                &mut self.performance.ram_next_ms,
+                false,
+            ),
+            (
+                &mut self.performance.temp_eased,
+                self.performance.temp.unwrap_or(0.0),
+                &mut self.performance.temp_next_ms,
+                false,
+            ),
+        ] {
+            let threshold = if target_field { 2.0 } else { 0.0 };
+            if (reading - eased.value()).abs() <= threshold {
+                next.take();
+            } else if next.is_none() {
+                *next = frame_interval_ms(config.timing.framerate).map(|interval| now + interval);
+            } else if next.is_some_and(|deadline| now >= deadline) {
+                if eased.advance(reading) {
+                    if let Some(interval) = frame_interval_ms(config.timing.framerate) {
+                        *next = Some(now + interval);
+                    }
+                } else {
+                    next.take();
+                }
+            }
+        }
+        if let Some(temp) = self.performance.temp
+            && !self.performance.temp_eased.seeded()
+        {
+            self.performance.temp_eased.adopt(temp);
+        }
+        if let Some(value) = self.performance.profile_step() {
+            self.performance
+                .step
+                .start_external(value, now, config.timing.external_change);
+        }
+
+        for (key, live) in [
+            ("performance", &mut self.performance.step),
+            ("media", &mut self.media.step),
+            ("wifi", &mut self.wifi.step),
+            ("bluetooth", &mut self.bluetooth.step),
+            ("screengrab", &mut self.screengrab.step),
+            ("power", &mut self.power.step),
+            ("keyboard", &mut self.keyboard.step),
+            ("lockSession", &mut self.lock_session.step),
+            ("overflow", &mut self.overflow),
+        ] {
+            if let Some(step) = live.tick(now, config) {
+                actions.push(StepAction::Select {
+                    key: key.to_string(),
+                    step,
+                });
+            }
+        }
+
+        // Continuous sliders.
+        self.battery.slider.tick(now, config);
+        self.battery.level_fade.advance(now);
+        self.workspaces.slider.tick(now, config);
+
+        // Battery charge counter and recording blink.
+        if self.battery.plugged_idle {
+            let secs = self.battery.plugged_since.unwrap_or(now / 1000.0);
+            let elapsed = (now / 1000.0 - secs).max(0.0) as i64;
+            self.battery.counter = Some(format_elapsed(elapsed));
+        } else {
+            self.battery.counter = None;
+        }
+        if self.screengrab.recording {
+            self.screengrab.blink_ms = (now - self.screengrab.start_ms.unwrap_or(now)).max(0.0);
+        }
+
+        // Media progress tick while playing.
+        if self.media.playing && self.media.length_us > 0 {
+            if self.media.progress_next_ms.is_none()
+                || self
+                    .media
+                    .progress_next_ms
+                    .is_some_and(|deadline| now >= deadline)
+            {
+                self.media.progress_next_ms = Some(now + 50.0);
+            }
+        } else {
+            self.media.progress_next_ms = None;
+        }
+
+        // Wifi scan window and menu scan re-arm.
+        if let Some(deadline) = self.wifi.scan_deadline_ms
+            && now >= deadline
+        {
+            if self.wifi.menu_scan {
+                self.wifi.scan_deadline_ms = Some(now + 2800.0);
+            } else {
+                self.wifi.scan_deadline_ms = None;
+                self.wifi.scanning = false;
+                self.wifi.step.set_spin(2, false, now);
+            }
+        }
+
+        // Media idle overflow.
+        if !self.media.playing
+            && !self.media.no_player
+            && !self.media.idle_overflowed
+            && let Some(last) = self.media.last_active_ms
+            && now - last >= config.timing.media_idle_ms.max(0.0)
+        {
+            self.media.idle_overflowed = true;
+            self.media.hidden = true;
+        }
+        let _ = backend;
+        actions
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
+        let now = now_ms;
+        let mut deadlines = vec![
+            self.battery.slider.next_deadline_ms(now, config),
+            self.workspaces.slider.next_deadline_ms(now, config),
+            self.battery
+                .level_fade
+                .next_frame_ms(now, config.timing.framerate),
+            self.wifi
+                .glyph_fade
+                .next_frame_ms(now, config.timing.framerate),
+            self.bluetooth
+                .glyph_fade
+                .next_frame_ms(now, config.timing.framerate),
+            self.wifi.scan_deadline_ms,
+            self.media.progress_next_ms,
+            self.performance.cpu_next_ms,
+            self.performance.ram_next_ms,
+            self.performance.temp_next_ms,
+        ];
+        for key in [
+            "performance",
+            "media",
+            "wifi",
+            "bluetooth",
+            "screengrab",
+            "power",
+            "keyboard",
+            "lockSession",
+            "overflow",
+        ] {
+            if let Some(step) = self.step_live(key) {
+                deadlines.push(step.next_deadline_ms(now, config));
+            }
+        }
+        if self.battery.plugged_idle {
+            deadlines.push(Some(now + 1000.0));
+        }
+        if self.screengrab.recording {
+            deadlines.push(Some(now + 1000.0 / config.timing.framerate.max(1.0)));
+        }
+        deadlines
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .min_by(|a, b| a.total_cmp(b))
+    }
+
+    fn refresh_performance(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let AppletEnvelope::Ok(value) = backend.call("cpu", "cpuUtilization", &[])
+            && let Some(cpu) = value.as_f64()
+        {
+            self.performance.cpu = cpu;
+        }
+        if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
+            && let Some(ram) = value.as_f64()
+        {
+            self.performance.ram = ram;
+        }
+        self.performance.temp = match backend.call("cpu", "cpuTemperature", &[]) {
+            AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
+            _ => self.performance.temp,
+        };
+        if let AppletEnvelope::Ok(value) = backend.call("system", "systemTick", &[])
+            && let Some(status) = value.get("gpuStatus").and_then(Value::as_str)
+        {
+            self.performance.gpu_colour = call_str(
+                backend,
+                "system",
+                "gpuColour",
+                &[Value::String(status.to_string())],
+            )
+            .unwrap_or_else(|| "none".to_string());
+        }
+        if let Some(profile) = call_str(backend, "power_profile", "readProfile", &[])
+            && profile != "unknown"
+        {
+            self.performance.profile = profile;
+        }
+        if let Some(auto) = call_bool(
+            backend,
+            "power_profile",
+            "profileStore.get",
+            &[Value::String("autoProfile".to_string())],
+        ) {
+            self.performance.auto_mode = auto;
+        }
+        if let Some(tlp) = call_str(backend, "tlp", "tlpProfile", &[]) {
+            self.performance.tlp_colour =
+                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
+                    .unwrap_or_else(|| "none".to_string());
+        }
+        if let Some(reading) = self.performance.temp
+            && !self.performance.temp_eased.seeded()
+        {
+            self.performance.temp_eased.adopt(reading);
+        }
+        let _ = (config, now);
+    }
+
+    fn refresh_battery(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now: f64,
+        panel_open: Option<&str>,
+        panel_closing: Option<&str>,
+    ) {
+        if let AppletEnvelope::Ok(value) = backend.call("battery", "batteryState", &[]) {
+            if let Some(pct) = value.get("percentage").and_then(Value::as_f64) {
+                self.battery.percentage = pct.clamp(0.0, 100.0);
+            }
+            self.battery.wattage = value.get("wattage").and_then(Value::as_f64);
+            if let Some(status) = value.get("status").and_then(Value::as_str) {
+                self.battery.status = status.to_string();
+            }
+        }
+        let stored = match backend.call(
+            "battery",
+            "chargeThresholdStore.get",
+            &[Value::String("chargeThreshold".to_string())],
+        ) {
+            AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
+            _ => None,
+        };
+        let sysfs = match backend.call(
+            "fs",
+            "readFileAsync",
+            &[Value::String(
+                "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
+            )],
+        ) {
+            AppletEnvelope::Ok(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        if let Some(sysfs) = sysfs {
+            if let Some(stored) = stored
+                && (sysfs - stored).abs() > 0.5
+            {
+                let _ = backend.call(
+                    "fs",
+                    "writeFileAsync",
+                    &[
+                        Value::String(
+                            "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
+                        ),
+                        Value::String(format!("{}", stored.round())),
+                    ],
+                );
+            }
+            self.battery.cap = Some(stored.unwrap_or(sysfs).clamp(0.0, 100.0));
+            self.battery.cap_verified = true;
+        } else if let Some(stored) = stored {
+            self.battery.cap = Some(stored.clamp(0.0, 100.0));
+            self.battery.cap_verified = true;
+        }
+        let open = panel_open == Some("battery");
+        let closing = panel_closing == Some("battery");
+        let cap_value = self.battery.cap.unwrap_or(100.0);
+        self.battery
+            .slider
+            .apply(cap_value, now, config, open, closing);
+        let ac = battery_ac_state(&self.battery.status);
+        let idle = ac == Some("plugged");
+        if idle && !self.battery.plugged_idle {
+            let stored_since = match backend.call(
+                "battery",
+                "pluggedSinceStore.get",
+                &[Value::String("pluggedSince".to_string())],
+            ) {
+                AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
+                _ => None,
+            };
+            let since = stored_since.unwrap_or(now / 1000.0);
+            if stored_since.is_none() {
+                let _ = backend.call(
+                    "battery",
+                    "pluggedSinceStore.set",
+                    &[
+                        Value::String("pluggedSince".to_string()),
+                        Value::from(since.round() as i64),
+                    ],
+                );
+            }
+            self.battery.plugged_since = Some(since);
+        }
+        if !idle {
+            self.battery.plugged_since = None;
+        }
+        self.battery.plugged_idle = idle;
+        let level = crate::live_draw::battery_level_colour(
+            config,
+            self.battery.percentage,
+            &self.battery.status,
+        );
+        self.battery.level_fade.set_state(
+            level,
+            now,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.battery.level_fade.advance(now);
+        let tlp = call_str(backend, "tlp", "tlpProfile", &[]).unwrap_or_default();
+        if !tlp.is_empty() {
+            self.battery.watt_colour =
+                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
+                    .unwrap_or_else(|| "none".to_string());
+        }
+        let _ = ac;
+    }
+
+    fn refresh_workspaces(&mut self, backend: &mut Backend, now: f64) {
+        if let AppletEnvelope::Ok(value) = backend.call("workspaces", "fetchWorkspaceState", &[]) {
+            for event in event_values(&value) {
+                if let Some(active) = event.get("active").and_then(Value::as_f64) {
+                    self.workspaces.active = active.round() as i64;
+                    let reading = ((self.workspaces.active.max(1) - 1) * 10).min(100) as f64;
+                    self.workspaces.slider.apply(
+                        reading,
+                        now,
+                        &DockConfig::default(),
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn refresh_media(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        let Some(value) = call_ok(backend, "mpris", "mprisState", &[]) else {
+            return;
+        };
+        let Some(state) = value
+            .get("event")
+            .and_then(Value::as_array)
+            .and_then(|events| events.first().cloned())
+            .or_else(|| value.get("event").is_none().then_some(value.clone()))
+        else {
+            return;
+        };
+        let no_player = state
+            .get("noPlayer")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let playing = state
+            .get("playing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if no_player {
+            self.media.no_player = true;
+            self.media.playing = false;
+            self.media.despawned = true;
+            self.media.hidden = true;
+            self.media.last_active_ms = None;
+            self.media.idle_overflowed = false;
+            self.media.position_us = 0;
+            self.media.length_us = 0;
+            self.media.progress_next_ms = None;
+            return;
+        }
+        let was_playing = self.media.playing;
+        self.media.no_player = false;
+        self.media.despawned = false;
+        self.media.playing = playing;
+        self.media.player = state
+            .get("player")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.media.title = state
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.media.artist = state
+            .get("artist")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        self.media.position_us = state.get("positionUs").and_then(Value::as_i64).unwrap_or(0);
+        self.media.length_us = state.get("lengthUs").and_then(Value::as_i64).unwrap_or(0);
+        self.media.sampled_at_ms = now;
+        if playing {
+            self.media.last_active_ms = Some(now);
+            self.media.idle_overflowed = false;
+            self.media.hidden = false;
+        } else {
+            if was_playing || self.media.last_active_ms.is_none() {
+                self.media.last_active_ms = Some(now);
+            }
+            if !self.media.idle_overflowed {
+                self.media.hidden = false;
+            }
+        }
+        let _ = config;
+    }
+
+    fn refresh_wifi(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[]) {
+            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                self.wifi.enabled = enabled;
+            }
+            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+                self.wifi.connected = connected;
+            }
+            if let Some(signal) = value.get("signal").and_then(Value::as_i64) {
+                self.wifi.signal = signal;
+            }
+            if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
+                self.wifi.connectivity = connectivity.to_string();
+            }
+        }
+        self.wifi.hidden = !self.wifi.enabled;
+        self.wifi.step.start_external(
+            if self.wifi.enabled { 1 } else { 0 },
+            now,
+            config.timing.external_change,
+        );
+        let glyph = self.wifi.glyph_name().to_string();
+        self.wifi.glyph_fade.set_state(
+            glyph,
+            now,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.wifi.glyph_fade.advance(now);
+        if let AppletEnvelope::Ok(value) = backend.call(
+            "network",
+            "netState",
+            &[serde_json::json!({
+                "floor": config.appearance.ring_colours.wifi_rate.get("floor").map(|c| c.alpha).unwrap_or(100000.0),
+                "windowSeconds": 30.0
+            })],
+        ) {
+            if let Some(down) = value.get("downRing").and_then(Value::as_f64) {
+                self.wifi.down_ring = down;
+            }
+            if let Some(up) = value.get("upRing").and_then(Value::as_f64) {
+                self.wifi.up_ring = up;
+            }
+        }
+        self.wifi
+            .step
+            .set_spin(2, self.wifi.scanning || self.wifi.menu_scan, now);
+    }
+
+    fn refresh_bluetooth(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let AppletEnvelope::Ok(value) = backend.call("bluetooth", "bluetoothStatus", &[]) {
+            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                self.bluetooth.enabled = enabled;
+            }
+            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+                self.bluetooth.connected = connected;
+            }
+        }
+        if let Some(discovering) = call_bool(backend, "bluetooth", "adapterDiscovering", &[]) {
+            self.bluetooth.discovering = discovering;
+        }
+        if !self.bluetooth.restore_settled {
+            if let Some(enabled) = call_bool(
+                backend,
+                "bluetooth",
+                "bluetoothEnabledStore.get",
+                &[Value::String("bluetoothEnabled".to_string())],
+            ) && call_bool(backend, "bluetooth", "adapterExists", &[]).unwrap_or(false)
+            {
+                if enabled != self.bluetooth.enabled {
+                    let _ =
+                        backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enabled)]);
+                }
+                self.bluetooth.restore_settled = true;
+            } else if call_bool(backend, "bluetooth", "adapterExists", &[]) == Some(false) {
+                self.bluetooth.restore_settled = true;
+            }
+        }
+        self.bluetooth.hidden = !self.bluetooth.enabled;
+        self.bluetooth.step.start_external(
+            if self.bluetooth.enabled { 1 } else { 0 },
+            now,
+            config.timing.external_change,
+        );
+        let glyph = self.bluetooth.glyph_name().to_string();
+        self.bluetooth.glyph_fade.set_state(
+            glyph,
+            now,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.bluetooth.glyph_fade.advance(now);
+        self.bluetooth
+            .step
+            .set_spin(2, self.bluetooth.discovering, now);
+    }
+
+    fn refresh_screengrab(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        let recording = call_bool(backend, "screengrab", "isRecording", &[]).unwrap_or(false);
+        if recording && !self.screengrab.recording {
+            self.screengrab.start_ms = Some(now);
+        }
+        if !recording {
+            self.screengrab.start_ms = None;
+        }
+        self.screengrab.recording = recording;
+        self.screengrab.hidden = !recording;
+        self.screengrab.attention = recording;
+        let _ = config;
+    }
+
+    fn refresh_power(&mut self, backend: &mut Backend, now: f64) {
+        self.power.uptime = match backend.call("system", "systemUptime", &[]) {
+            AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
+            _ => None,
+        };
+        self.power.text = self
+            .power
+            .uptime
+            .map(|seconds| format_elapsed(seconds as i64));
+        let _ = now;
+    }
+
+    fn refresh_keyboard(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let Some(mode) = call_str(backend, "keyboard", "showMode", &[]) {
+            self.keyboard.show_mode = mode;
+        }
+        if let Some(enabled) = call_bool(backend, "keyboard", "enabled", &[]) {
+            self.keyboard.enabled = enabled;
+        }
+        let step = match self.keyboard.show_mode.as_str() {
+            "hide" => 0,
+            "show" => 1,
+            _ => 2,
+        };
+        self.keyboard
+            .step
+            .start_external(step, now, config.timing.external_change);
+    }
+
+    fn refresh_lock_session(&mut self, backend: &mut Backend, _now: f64) {
+        self.lock_session.inhibit =
+            call_bool(backend, "power", "isInhibitActive", &[]).unwrap_or(false);
+    }
+
+    fn refresh_tablet(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let Some(info) = call_str(backend, "tablet", "tabletInfo", &[]) {
+            let tablet = info
+                .split_whitespace()
+                .any(|token| token == "tablet=yes" || token == "tablet=true");
+            self.tablet = tablet;
+            self.tablet_seeded = true;
+            self.keyboard.tablet_active = tablet;
+            if tablet && self.keyboard.show_mode.is_empty() {
+                self.keyboard.show_mode = "auto".to_string();
+            }
+        }
+        let _ = (config, now);
+    }
+}
+
+/// Action requested by a selected step.
+pub fn execute_step_action(
+    backend: &mut Backend,
+    models: &mut LiveModels,
+    config: &DockConfig,
+    key: &str,
+    step: usize,
+    now_ms: u64,
+) {
+    let now = now_ms as f64;
+    match key {
+        "performance" => match step {
+            0 => {
+                let _ = backend.call(
+                    "power_profile",
+                    "profileStore.set",
+                    &[Value::String("autoProfile".to_string()), Value::Bool(true)],
+                );
+                let on_ac = matches!(
+                    backend.call(
+                        "fs",
+                        "readFileAsync",
+                        &[Value::String("/sys/class/power_supply/AC0/online".to_string())],
+                    ),
+                    AppletEnvelope::Ok(Value::String(ref text)) if text.trim() == "1"
+                );
+                let target = if on_ac { "balanced" } else { "power-saver" };
+                let _ = backend.call(
+                    "power_profile",
+                    "writeProfile",
+                    &[Value::String(target.to_string())],
+                );
+                models.performance.auto_mode = true;
+                models.performance.profile = target.to_string();
+            }
+            other => {
+                let profile = match other {
+                    1 => "power-saver",
+                    2 => "balanced",
+                    _ => "performance",
+                };
+                let _ = backend.call(
+                    "power_profile",
+                    "profileStore.set",
+                    &[Value::String("autoProfile".to_string()), Value::Bool(false)],
+                );
+                let _ = backend.call(
+                    "power_profile",
+                    "profileStore.set",
+                    &[
+                        Value::String("profile".to_string()),
+                        Value::String(profile.to_string()),
+                    ],
+                );
+                let _ = backend.call(
+                    "power_profile",
+                    "writeProfile",
+                    &[Value::String(profile.to_string())],
+                );
+                models.performance.auto_mode = false;
+                models.performance.profile = profile.to_string();
+            }
+        },
+        "media" => match step {
+            0 => {
+                let _ = backend.call("mpris", "playPause", &[]);
+            }
+            1 => {}
+            2 => {
+                let _ = backend.call("mpris", "previous", &[]);
+            }
+            3 => {
+                let _ = backend.call("mpris", "next", &[]);
+            }
+            _ => {}
+        },
+        "wifi" => match step {
+            0 => {
+                let _ = backend.call("wifi", "setWifiEnabled", &[Value::Bool(false)]);
+            }
+            1 => {
+                let _ = backend.call("wifi", "setWifiEnabled", &[Value::Bool(true)]);
+            }
+            2 => {
+                if models.wifi.enabled {
+                    if models.wifi.scanning {
+                        models.wifi.scanning = false;
+                        models.wifi.menu_scan = false;
+                        models.wifi.scan_deadline_ms = None;
+                        models.wifi.step.set_spin(2, false, now);
+                    } else {
+                        models.wifi.scanning = true;
+                        let _ = backend.call("wifi", "rescanWifi", &[]);
+                        models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                        models.wifi.step.set_spin(2, true, now);
+                    }
+                }
+                models
+                    .wifi
+                    .step
+                    .set_direct(if models.wifi.enabled { 1 } else { 0 });
+                models.wifi.step.target = if models.wifi.enabled { 1.0 } else { 0.0 };
+            }
+            3 => {}
+            _ => {}
+        },
+        "bluetooth" => match step {
+            0 | 1 => {
+                let enable = step == 1;
+                let _ = backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enable)]);
+                let _ = backend.call(
+                    "bluetooth",
+                    "bluetoothEnabledStore.set",
+                    &[
+                        Value::String("bluetoothEnabled".to_string()),
+                        Value::Bool(enable),
+                    ],
+                );
+            }
+            2 => {
+                if models.bluetooth.enabled {
+                    let discovering =
+                        call_bool(backend, "bluetooth", "adapterDiscovering", &[]).unwrap_or(false);
+                    if discovering {
+                        let _ = backend.call("bluetooth", "stopDiscovery", &[]);
+                    } else {
+                        let _ = backend.call("bluetooth", "startDiscovery", &[]);
+                    }
+                }
+                models
+                    .bluetooth
+                    .step
+                    .set_direct(if models.bluetooth.enabled { 1 } else { 0 });
+                models.bluetooth.step.target = if models.bluetooth.enabled { 1.0 } else { 0.0 };
+            }
+            3 => {}
+            _ => {}
+        },
+        "lockSession" => match step {
+            0 => {
+                let _ = backend.call(
+                    "power",
+                    "executePowerAction",
+                    &[Value::String("inhibit".to_string()), Value::Bool(true)],
+                );
+                models.lock_session.inhibit =
+                    call_bool(backend, "power", "isInhibitActive", &[]).unwrap_or(false);
+            }
+            1 => spawn_route(&["notifications", "toggle-centre"]),
+            2 => {
+                let _ = backend.call(
+                    "power",
+                    "executePowerAction",
+                    &[Value::String("lock".to_string()), Value::Bool(true)],
+                );
+            }
+            3 => {
+                let _ = backend.call(
+                    "power",
+                    "executePowerAction",
+                    &[Value::String("logout".to_string()), Value::Bool(true)],
+                );
+            }
+            _ => {}
+        },
+        "power" => {
+            let action = match step {
+                0 => "sleep",
+                1 => "hibernate",
+                2 => "reboot",
+                _ => "shutdown",
+            };
+            let _ = backend.call(
+                "power",
+                "executePowerAction",
+                &[Value::String(action.to_string()), Value::Bool(true)],
+            );
+        }
+        "keyboard" => match step {
+            0 => spawn_route(&["keyboard", "show-mode", "set", "hide"]),
+            1 => spawn_route(&["keyboard", "show-mode", "set", "show"]),
+            2 => spawn_route(&["keyboard", "show-mode", "set", "auto"]),
+            3 => spawn_route(&["keyboard", "layout", "next"]),
+            _ => {}
+        },
+        "screengrab" => match step {
+            0 | 1 | 3 => {}
+            2 => {
+                let dir = config.screengrab.dir.clone();
+                std::thread::spawn(move || {
+                    let expanded = if let Some(rest) = dir.strip_prefix("~/") {
+                        std::env::var("HOME")
+                            .map(|home| format!("{home}/{rest}"))
+                            .unwrap_or_else(|_| dir.clone())
+                    } else {
+                        dir
+                    };
+                    let _ = Command::new("xdg-open")
+                        .arg(expanded)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                });
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+pub fn format_elapsed(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d")
+    } else if hours > 0 {
+        format!("{hours}h")
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+impl PerformanceLive {
+    pub fn profile_step(&self) -> Option<usize> {
+        if self.auto_mode {
+            return Some(0);
+        }
+        Some(match self.profile.as_str() {
+            "power-saver" => 1,
+            "performance" => 3,
+            _ => 2,
+        })
+    }
+}
+
+/// Pointer helpers for panel drags shared with the renderer.
+pub fn panel_grow_coord(geometry: &DockGeometry, x: f64, y: f64) -> f64 {
+    match geometry.row_axis {
+        Axis::Y => x,
+        Axis::X => y,
+    }
+}
+
+pub fn panel_value_coord(geometry: &DockGeometry, x: f64, y: f64) -> f64 {
+    match geometry.grow_axis {
+        Axis::Y => y,
+        Axis::X => x,
+    }
+}
+
+pub fn step_value_from_coord(
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    coord: f64,
+    count: usize,
+) -> f64 {
+    let max = count.saturating_sub(1).max(1) as f64;
+    icon_centre_y_to_value(config, geometry, coord, 0.0, max)
+}
+
+pub fn step_coord_for_value(
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    value: f64,
+    count: usize,
+) -> f64 {
+    let max = count.saturating_sub(1).max(1) as f64;
+    value_to_icon_centre_y(config, geometry, value, 0.0, max)
+}

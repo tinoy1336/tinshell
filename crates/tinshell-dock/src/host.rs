@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairo::ImageSurface;
+use serde_json::Value;
 use tinshell_app::{
     InputSource as RuntimeInputSource, OutputEvent, OutputId, OutputInfo, OutputTransform,
     PointerKind, RuntimeEvent, ServiceHooks, TouchPhase, WindowApplication, WindowBinding,
@@ -13,6 +14,7 @@ use tinshell_ui::{HeadlessSurface, RenderTarget};
 use tinshell_window::WindowSpec;
 
 use crate::app::DockApp;
+use crate::applet_live::StepAction;
 use crate::clock::DialTime;
 use crate::input::{PanelOrigin, RouteEvent};
 use crate::live::PanelOpenOutcome;
@@ -88,6 +90,17 @@ impl WindowApplication for DockApp {
                     &self.row,
                     &self.typed_config,
                 )));
+            } else if index == 1
+                && self.menus.open.is_some()
+                && self.menus.open != Some(crate::app::MenuKind::ScreengrabCapture)
+            {
+                let rect = self.menus.panel_rect.unwrap_or(tinshell_draw::Rect::new(
+                    0.0,
+                    0.0,
+                    self.typed_config.appearance.menu.width,
+                    self.typed_config.appearance.menu.max_width,
+                ));
+                bindings.push(binding.input_region(crate::panels::menu_input_region(rect)));
             } else {
                 bindings.push(binding);
             }
@@ -125,6 +138,17 @@ impl WindowApplication for DockApp {
             scene.opacity = self.opacity(self.current_host_now_ms() as f64);
             return crate::render::render_scene_surface(&scene, scale)
                 .map_err(|error| error.to_string());
+        }
+        if _key == "menu" {
+            if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
+                return crate::menu::render_capture_overlay_surface(&self.typed_config, scale)
+                    .map_err(|error| error.to_string());
+            }
+            let rows = self.live_menu_rows();
+            if self.menus.open.is_some() && !rows.is_empty() {
+                return crate::menu::render_live_menu_surface(&self.typed_config, &rows, scale)
+                    .map_err(|error| error.to_string());
+            }
         }
         HeadlessSurface::render(
             RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale),
@@ -269,7 +293,16 @@ impl DockApp {
                     }
                     return Vec::new();
                 }
+                if role == Some(DockWindowRole::Menu) {
+                    if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
+                        self.menus.close();
+                    }
+                    return Vec::new();
+                }
                 if role != Some(DockWindowRole::Pill) {
+                    return Vec::new();
+                }
+                if self.handle_panel_pointer(kind, *x, *y, source, now) {
                     return Vec::new();
                 }
                 let events = match kind {
@@ -309,6 +342,9 @@ impl DockApp {
                     return Vec::new();
                 }
                 if role != Some(DockWindowRole::Pill) {
+                    return Vec::new();
+                }
+                if self.handle_panel_touch(phase, *x, *y, now) {
                     return Vec::new();
                 }
                 let events = match phase {
@@ -442,16 +478,30 @@ impl DockApp {
             if self.row.is_overflow_panel_open() {
                 if toggle {
                     self.close_overflow_panel(now_ms);
+                } else {
+                    self.live.cancel_leave("overflow");
                 }
                 return;
             }
-            self.row.set_overflow_panel_open(true, now_ms);
-            self.clock.panel_toggled = true;
-            if self.row.begin_reveal(now_ms) {
-                self.row.complete_session(now_ms);
+            if self.panel_hub.is_open() {
+                self.close_open_panel(now_ms);
             }
+            let mode_step = match self.row.mode() {
+                crate::state::OverflowMode::Hide => 0,
+                crate::state::OverflowMode::Show => 1,
+                crate::state::OverflowMode::Auto => 2,
+            };
+            self.models.overflow.set_direct(mode_step);
+            self.row.set_overflow_panel_open(true, now_ms);
+            self.row.set_panel_open("overflow", true);
+            self.clock.panel_toggled = true;
+            let config = self.typed_config.clone();
+            self.live.open_panel("overflow", origin, now_ms, &config);
+            self.apply_panel_growth("overflow");
+            self.row.begin_reveal(now_ms);
             self.router
                 .recompute_band(&self.row, &self.typed_config, now_ms);
+            self.refresh_live_samples();
             return;
         }
         if self.panel_hub.current() == Some(name) {
@@ -476,6 +526,7 @@ impl DockApp {
         self.row.set_panel_open(name, true);
         let config = self.typed_config.clone();
         self.live.open_panel(name, origin, now_ms, &config);
+        self.begin_model_panel(name);
         self.apply_panel_growth(name);
         self.panel_auto_close.set_panel_state(true, origin, now_ms);
         self.router
@@ -483,27 +534,535 @@ impl DockApp {
         self.refresh_live_samples();
     }
 
+    /// Panel opened: seed continuous model panels at their target value.
+    pub fn begin_model_panel(&mut self, name: &str) {
+        match name {
+            "battery" => self.models.battery.slider.begin_open(),
+            "workspaces" => self.models.workspaces.slider.begin_open(),
+            _ => {}
+        }
+    }
+
     /// Close the current applet panel and refresh the row band.
     pub fn close_open_panel(&mut self, now_ms: f64) -> Option<String> {
         let name = self.panel_hub.close_open_panel()?;
         let config = self.typed_config.clone();
         self.live.clear_panel(&name, now_ms, &config);
+        match name.as_str() {
+            "battery" => self.models.battery.slider.on_panel_closed(),
+            "workspaces" => self.models.workspaces.slider.on_panel_closed(),
+            _ => {}
+        }
         self.row.set_panel_open(&name, false);
         self.row.detach_panel(&name);
         self.panel_auto_close
             .set_panel_state(false, PanelOrigin::Pointer, now_ms);
         self.router
             .settle_band(&self.row, &self.typed_config, now_ms);
+        self.models.pointer_drag = None;
         self.refresh_live_samples();
         Some(name)
     }
 
+    /// Apply live hide/deactivate/attention rules from the applet models.
+    pub fn sync_model_visibility(&mut self) {
+        let models = &self.models;
+        if models.tablet_seeded {
+            let deactivated = !models.tablet;
+            self.row.set_applet_deactivated("workspaces", deactivated);
+            self.row.set_applet_deactivated("keyboard", deactivated);
+        }
+        self.row.set_applet_hidden("lockSession", true);
+        self.row.set_applet_hidden("power", true);
+        self.row.set_applet_hidden("wifi", models.wifi.hidden);
+        self.row
+            .set_applet_hidden("bluetooth", models.bluetooth.hidden);
+        self.row
+            .set_applet_hidden("screengrab", models.screengrab.hidden);
+        self.row.set_applet_hidden("media", models.media.hidden);
+        self.row
+            .set_applet_attention("screengrab", models.screengrab.attention);
+        let now = self.host_now_ms as f64;
+        self.router
+            .recompute_band(&self.row, &self.typed_config, now);
+    }
+
+    /// Run one selected step's action and apply its panel close rule.
+    pub fn run_step_action(&mut self, key: &str, step: usize, now_ms: u64) {
+        let config = self.typed_config.clone();
+        crate::applet_live::execute_step_action(
+            &mut self.backend,
+            &mut self.models,
+            &config,
+            key,
+            step,
+            now_ms,
+        );
+        let now = now_ms as f64;
+        let panel_open = self.panel_hub.current() == Some(key);
+        match key {
+            "wifi" => {
+                if step == 3 && panel_open {
+                    if self.menus.open == Some(crate::app::MenuKind::Wifi) {
+                        self.menus.close();
+                        self.close_open_panel(now);
+                    } else {
+                        self.menus.toggle(
+                            crate::app::MenuKind::Wifi,
+                            &config,
+                            1,
+                            config.appearance.menu.width,
+                        );
+                        self.models.wifi.menu_scan = true;
+                        self.models.wifi.scanning = true;
+                        let _ = self.backend.call("wifi", "rescanWifi", &[]);
+                        self.models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                    }
+                } else if panel_open
+                    && self.menus.open != Some(crate::app::MenuKind::Wifi)
+                    && (0..=2).contains(&step)
+                {
+                    self.close_open_panel(now);
+                }
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "wifi",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+            }
+            "bluetooth" => {
+                if step == 3 && panel_open {
+                    if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
+                        self.menus.close();
+                        self.close_open_panel(now);
+                    } else {
+                        self.menus.toggle(
+                            crate::app::MenuKind::Bluetooth,
+                            &config,
+                            1,
+                            config.appearance.menu.width,
+                        );
+                    }
+                } else if panel_open {
+                    if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
+                        self.menus.close();
+                    }
+                    if (0..=2).contains(&step) {
+                        self.close_open_panel(now);
+                    }
+                }
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "bluetooth",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+            }
+            "screengrab" => match step {
+                0 => {
+                    self.menus
+                        .toggle(crate::app::MenuKind::ScreengrabCapture, &config, 1, 142.0);
+                }
+                1 => {
+                    if self.models.screengrab.recording {
+                        let _ = self.backend.call("screengrab", "stopRecording", &[]);
+                        self.models.screengrab.recording = false;
+                        self.models.screengrab.start_ms = None;
+                        self.models.screengrab.hidden = true;
+                    } else {
+                        self.menus.toggle(
+                            crate::app::MenuKind::ScreengrabCapture,
+                            &config,
+                            1,
+                            142.0,
+                        );
+                    }
+                }
+                2 => {
+                    self.close_open_panel(now);
+                }
+                3 => {
+                    self.menus
+                        .toggle(crate::app::MenuKind::ScreengrabSettings, &config, 1, 320.0);
+                }
+                _ => {}
+            },
+            "lockSession" if matches!(step, 2 | 3) && panel_open => {
+                self.close_open_panel(now);
+            }
+            "overflow" => match step {
+                0 => {
+                    self.apply_overflow_mode(crate::state::OverflowMode::Hide);
+                    self.models.overflow.set_direct(0);
+                    self.finalize_overflow_close(now);
+                }
+                1 => {
+                    self.apply_overflow_mode(crate::state::OverflowMode::Show);
+                    self.models.overflow.set_direct(1);
+                    self.finalize_overflow_close(now);
+                }
+                2 => {
+                    self.apply_overflow_mode(crate::state::OverflowMode::Auto);
+                    self.models.overflow.set_direct(2);
+                    self.finalize_overflow_close(now);
+                }
+                3 => {
+                    let config = self.typed_config.clone();
+                    self.live.clear_panel("overflow", now, &config);
+                    self.finalize_overflow_close(now);
+                    self.row.enter_move_mode(now_ms as f64);
+                    self.router
+                        .collapse_to_slot(&self.row, &self.typed_config, "overflow", now);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.sync_model_visibility();
+        self.refresh_live_samples();
+    }
+
     fn close_overflow_panel(&mut self, now_ms: f64) {
+        let config = self.typed_config.clone();
+        if self.live.panel_open("overflow") {
+            if !self.live.is_closing("overflow") {
+                self.live
+                    .panel
+                    .start_close(now_ms, config.timing.pill_anim.max(0.0));
+            }
+            return;
+        }
+        self.finalize_overflow_close(now_ms);
+    }
+
+    fn finalize_overflow_close(&mut self, now_ms: f64) {
+        self.row.set_panel_open("overflow", false);
+        self.row.detach_panel("overflow");
         self.row.set_overflow_panel_open(false, now_ms);
         self.clock.panel_toggled = false;
         self.row.end_reveal(now_ms);
         self.router
             .recompute_band(&self.row, &self.typed_config, now_ms);
+    }
+
+    fn panel_open_at(&self, x: f64, y: f64) -> Option<String> {
+        let current = self.panel_hub.current()?.to_string();
+        let (captured, hit) = self.router.capture_at(&self.row, &self.typed_config, x, y);
+        (captured && hit.as_deref() == Some(current.as_str())).then_some(current)
+    }
+
+    /// Handle pointer events that belong to the open applet panel.
+    fn handle_panel_pointer(
+        &mut self,
+        kind: &PointerKind,
+        x: f64,
+        y: f64,
+        source: InputSource,
+        now: f64,
+    ) -> bool {
+        match kind {
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                if let Some(name) = self.panel_open_at(x, y) {
+                    self.begin_panel_drag(&name, x, y, source, now);
+                    return true;
+                }
+                false
+            }
+            PointerKind::Motion => {
+                if self.models.pointer_drag.is_some() {
+                    self.update_panel_drag(x, y, now);
+                    return true;
+                }
+                false
+            }
+            PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                if self.models.pointer_drag.is_some() {
+                    self.finish_panel_drag(x, y, now);
+                    return true;
+                }
+                false
+            }
+            PointerKind::Leave => self.models.pointer_drag.is_some(),
+            _ => false,
+        }
+    }
+
+    fn handle_panel_touch(&mut self, phase: &TouchPhase, x: f64, y: f64, now: f64) -> bool {
+        match phase {
+            TouchPhase::Down => {
+                if let Some(name) = self.panel_open_at(x, y) {
+                    self.panel_hub.set_origin(PanelOrigin::Touch);
+                    self.panel_auto_close
+                        .set_panel_state(true, PanelOrigin::Touch, now);
+                    self.begin_panel_drag(&name, x, y, InputSource::Touch, now);
+                    return true;
+                }
+                false
+            }
+            TouchPhase::Motion => {
+                if self.models.pointer_drag.is_some() {
+                    self.update_panel_drag(x, y, now);
+                    return true;
+                }
+                false
+            }
+            TouchPhase::Up => {
+                if self.models.pointer_drag.is_some() {
+                    self.finish_panel_drag(x, y, now);
+                    self.panel_auto_close.note_touch_interaction(now);
+                    return true;
+                }
+                false
+            }
+            TouchPhase::Cancel => {
+                if self.models.pointer_drag.take().is_some() {
+                    self.cancel_panel_drag();
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    fn begin_panel_drag(&mut self, name: &str, x: f64, y: f64, source: InputSource, _now: f64) {
+        let geometry = self.row.geometry().clone();
+        let config = self.typed_config.clone();
+        let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
+        let from_touch = source == InputSource::Touch;
+        let origin = self.panel_hub.origin().unwrap_or(PanelOrigin::Pointer);
+        let (anchor_value, anchor_centre, start_display) = match name {
+            "battery" => {
+                let slider = &self.models.battery.slider;
+                (
+                    slider.target,
+                    crate::panels::value_to_icon_centre_y(
+                        &config,
+                        &geometry,
+                        slider.target,
+                        0.0,
+                        100.0,
+                    ),
+                    slider.display,
+                )
+            }
+            "workspaces" => {
+                let slider = &self.models.workspaces.slider;
+                (
+                    slider.target,
+                    crate::panels::value_to_icon_centre_y(
+                        &config,
+                        &geometry,
+                        slider.target,
+                        0.0,
+                        100.0,
+                    ),
+                    slider.display,
+                )
+            }
+            other => {
+                let count = self.models.step_emojis(other, &config).len().max(2);
+                let display = self
+                    .models
+                    .step_live(other)
+                    .map(|step| step.display)
+                    .unwrap_or(0.0);
+                (
+                    display,
+                    crate::applet_live::step_coord_for_value(&config, &geometry, display, count),
+                    display,
+                )
+            }
+        };
+        self.models.pointer_drag = Some(crate::applet_live::PanelPointer {
+            name: name.to_string(),
+            press_coord: coord,
+            anchor_value,
+            anchor_centre,
+            start_display,
+            dragging: false,
+            from_touch,
+            origin,
+        });
+    }
+
+    fn update_panel_drag(&mut self, x: f64, y: f64, _now: f64) {
+        let geometry = self.row.geometry().clone();
+        let config = self.typed_config.clone();
+        let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
+        let Some(drag) = self.models.pointer_drag.clone() else {
+            return;
+        };
+        let off = coord - drag.press_coord;
+        if !drag.dragging && off.abs() <= config.appearance.thresholds.drag_dead_zone.max(0.0) {
+            return;
+        }
+        if let Some(pointer) = self.models.pointer_drag.as_mut() {
+            pointer.dragging = true;
+        }
+        match drag.name.as_str() {
+            "battery" => {
+                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
+                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
+                self.models.battery.slider.drag_to(raw);
+            }
+            "workspaces" => {
+                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
+                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
+                self.models.workspaces.slider.drag_to(raw);
+            }
+            other => {
+                let count = self.models.step_emojis(other, &config).len().max(2);
+                let display = crate::applet_live::step_value_from_coord(
+                    &config,
+                    &geometry,
+                    drag.anchor_centre + off,
+                    count,
+                );
+                if let Some(step) = self.models.step_live_mut(other) {
+                    step.display = display.clamp(0.0, (count - 1) as f64);
+                    step.target = step.display;
+                }
+            }
+        }
+        self.refresh_live_samples();
+    }
+
+    fn finish_panel_drag(&mut self, x: f64, y: f64, now: f64) {
+        let geometry = self.row.geometry().clone();
+        let config = self.typed_config.clone();
+        let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
+        let Some(drag) = self.models.pointer_drag.take() else {
+            return;
+        };
+        match drag.name.as_str() {
+            "battery" => {
+                let slider = &mut self.models.battery.slider;
+                if drag.dragging {
+                    slider.settle();
+                } else {
+                    let value = crate::panels::icon_centre_y_to_value(
+                        &config, &geometry, coord, 0.0, 100.0,
+                    );
+                    slider.click_value(value);
+                }
+                let value = slider.target;
+                self.commit_continuous_value("battery", value, now);
+            }
+            "workspaces" => {
+                let slider = &mut self.models.workspaces.slider;
+                if drag.dragging {
+                    slider.settle();
+                } else {
+                    let value = crate::panels::icon_centre_y_to_value(
+                        &config, &geometry, coord, 0.0, 100.0,
+                    );
+                    slider.click_value(value);
+                }
+                let value = slider.target;
+                self.commit_continuous_value("workspaces", value, now);
+            }
+            other => {
+                let count = self.models.step_emojis(other, &config).len().max(2);
+                let target = if drag.dragging {
+                    self.models
+                        .step_live(other)
+                        .map(|step| step.display)
+                        .unwrap_or(0.0)
+                } else {
+                    crate::applet_live::step_value_from_coord(&config, &geometry, coord, count)
+                }
+                .round()
+                .clamp(0.0, (count - 1) as f64) as usize;
+                if let Some(step) = self.models.step_live_mut(other) {
+                    step.target = target as f64;
+                    step.start_snap(target, now, config.timing.step_snap.max(0.0));
+                }
+            }
+        }
+        if drag.from_touch || drag.origin == PanelOrigin::Touch {
+            self.panel_auto_close.note_touch_interaction(now);
+        }
+        self.refresh_live_samples();
+    }
+
+    fn cancel_panel_drag(&mut self) {
+        // Restore the value the drag started from.
+        let Some(drag) = self.models.pointer_drag.take() else {
+            return;
+        };
+        match drag.name.as_str() {
+            "battery" => {
+                let slider = &mut self.models.battery.slider;
+                slider.display = drag.start_display;
+                slider.target = (drag.start_display / slider.step).round() * slider.step;
+            }
+            "workspaces" => {
+                let slider = &mut self.models.workspaces.slider;
+                slider.display = drag.start_display;
+                slider.target = (drag.start_display / slider.step).round() * slider.step;
+            }
+            other => {
+                if let Some(step) = self.models.step_live_mut(other) {
+                    step.display = drag.start_display;
+                    step.target = drag.start_display;
+                }
+            }
+        }
+    }
+
+    fn commit_continuous_value(&mut self, key: &str, value: f64, now_ms: f64) {
+        let config = self.typed_config.clone();
+        match key {
+            "battery" => {
+                let cap = (value.round() as i64).clamp(0, 100);
+                let _ = self.backend.call(
+                    "fs",
+                    "writeFileAsync",
+                    &[
+                        Value::String(
+                            "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
+                        ),
+                        Value::String(cap.to_string()),
+                    ],
+                );
+                let _ = self.backend.call(
+                    "battery",
+                    "chargeThresholdStore.set",
+                    &[
+                        Value::String("chargeThreshold".to_string()),
+                        Value::from(cap),
+                    ],
+                );
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "battery",
+                    now_ms as u64,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+            }
+            "workspaces" => {
+                let ws = (1.0 + (value / 10.0).round()).clamp(1.0, 11.0) as i64;
+                let _ = self
+                    .backend
+                    .call("workspaces", "jumpToWorkspace", &[Value::from(ws)]);
+                self.models.workspaces.active = ws;
+                self.models.workspaces.slider.apply(
+                    ((ws - 1) * 10) as f64,
+                    now_ms,
+                    &config,
+                    false,
+                    false,
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Earliest timer deadline for the shared loop wait.
@@ -528,6 +1087,8 @@ impl DockApp {
             self.panel_auto_close.deadline_ms(),
             self.row.next_deadline_ms(),
             self.live.next_deadline_ms(now, &self.typed_config),
+            self.models
+                .next_deadline_ms(self.host_now_ms as f64, &self.typed_config),
         ]
         .into_iter()
         .flatten()
@@ -535,6 +1096,9 @@ impl DockApp {
             if deadline.is_finite() {
                 deadlines.push(deadline.ceil().max(0.0) as u64);
             }
+        }
+        if let Some(transient) = &self.clock_lanes.transient {
+            deadlines.push(transient.until_ms.ceil().max(0.0) as u64);
         }
         if let Some(deadline) = self.backend_poll_deadlines.values().copied().min() {
             deadlines.push(deadline);
@@ -585,19 +1149,31 @@ impl DockApp {
             let config = &self.typed_config;
             self.live.tick(now, config)
         };
-        if let Some(name) = live_tick.close_finished
-            && self.panel_hub.current() == Some(name.as_str())
-        {
-            self.close_open_panel(now);
+        if let Some(name) = live_tick.close_finished {
+            if name == "overflow" {
+                let config = self.typed_config.clone();
+                self.live.clear_panel("overflow", now, &config);
+                self.finalize_overflow_close(now);
+            } else if self.panel_hub.current() == Some(name.as_str()) {
+                self.close_open_panel(now);
+            }
         }
         if let Some(name) = self.live.panel.name.clone() {
             self.apply_panel_growth(&name);
+        }
+        let config = self.typed_config.clone();
+        let actions = self.models.tick(&mut self.backend, &config, now_ms);
+        for action in actions {
+            let StepAction::Select { key, step } = action;
+            self.run_step_action(&key, step, now_ms);
         }
         if self.panel_auto_close.tick(now) && self.panel_hub.is_open() {
             self.close_open_panel(now);
         }
         let action = self.row.tick(now);
         self.apply_row_action(action, now);
+        self.update_clock_readouts(now_ms);
+        self.sync_model_visibility();
         self.refresh_live_samples();
     }
 
@@ -847,7 +1423,8 @@ mod tests {
         assert_eq!(app.clock.time.second, 11);
 
         app.fade_out(1000.0);
-        assert_eq!(app.next_deadline_ms(), Some(1200));
+        let deadline = app.next_deadline_ms().expect("fade deadline");
+        assert!(deadline <= 1200 && deadline > 1000, "unexpected {deadline}");
         app.tick_with_clock(1200, Some(DialTime::fixed(8, 9, 11)));
         assert_eq!(app.opacity(1200.0), 0.0);
     }
@@ -1184,6 +1761,271 @@ mod tests {
         }
         let sample = app.samples.get("brightness").unwrap().live.clone().unwrap();
         assert!((sample.value - 44.0).abs() < 1e-9);
+    }
+
+    struct LiveFakeDomain {
+        name: &'static str,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for LiveFakeDomain {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            match self.name {
+                "workspaces" => &["fetchWorkspaceState", "jumpToWorkspace"],
+                "battery" => &[
+                    "batteryState",
+                    "chargeThresholdStore.get",
+                    "chargeThresholdStore.set",
+                    "pluggedSinceStore.get",
+                    "pluggedSinceStore.set",
+                ],
+                "fs" => &["readFileAsync", "writeFileAsync"],
+                "tlp" => &["tlpProfile", "tlpProfileColour"],
+                "wifi" => &["wifiStatus", "setWifiEnabled", "rescanWifi"],
+                "network" => &["netState"],
+                "bluetooth" => &[
+                    "bluetoothStatus",
+                    "adapterDiscovering",
+                    "adapterExists",
+                    "setBluetoothEnabled",
+                    "bluetoothEnabledStore.get",
+                    "bluetoothEnabledStore.set",
+                    "startDiscovery",
+                    "stopDiscovery",
+                ],
+                "mpris" => &["mprisState", "playPause", "next", "previous"],
+                "power_profile" => &[
+                    "readProfile",
+                    "profileStore.get",
+                    "profileStore.set",
+                    "writeProfile",
+                ],
+                "system" => &["systemTick", "gpuColour", "systemUptime"],
+                "cpu" => &["cpuUtilization", "ramUtilization", "cpuTemperature"],
+                "tablet" => &["tabletInfo"],
+                "power" => &["isInhibitActive"],
+                "screengrab" => &["isRecording"],
+                _ => &[],
+            }
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            use serde_json::json;
+            let arg = args.first().cloned().unwrap_or(serde_json::Value::Null);
+            self.calls.lock().unwrap().push((
+                self.name.to_string(),
+                member.to_string(),
+                arg.clone(),
+            ));
+            match (self.name, member) {
+                ("workspaces", "fetchWorkspaceState") => Ok(json!({"event":[{"active":3}]})),
+                ("workspaces", "jumpToWorkspace") => Ok(serde_json::Value::Null),
+                ("battery", "batteryState") => Ok(json!({
+                    "percentage": 55,
+                    "wattage": 12.5,
+                    "status": "Discharging"
+                })),
+                ("battery", "chargeThresholdStore.get") => Ok(serde_json::Value::Null),
+                ("battery", "chargeThresholdStore.set") => Ok(json!(true)),
+                ("battery", "pluggedSinceStore.get") => Ok(json!(0)),
+                ("battery", "pluggedSinceStore.set") => Ok(json!(true)),
+                ("fs", "readFileAsync") => Ok(json!("80")),
+                ("fs", "writeFileAsync") => Ok(json!(true)),
+                ("tlp", "tlpProfile") => Ok(json!("balanced")),
+                ("tlp", "tlpProfileColour") => Ok(json!("none")),
+                ("wifi", "wifiStatus") => Ok(json!({
+                    "enabled": true,
+                    "connected": true,
+                    "signal": 80,
+                    "connectivity": "full"
+                })),
+                ("wifi", "setWifiEnabled") => Ok(json!({"ok": true})),
+                ("wifi", "rescanWifi") => Ok(json!({"ok": true})),
+                ("network", "netState") => Ok(json!({
+                    "down": 10, "up": 5, "downRing": 60, "upRing": 10
+                })),
+                ("bluetooth", "bluetoothStatus") => Ok(json!({
+                    "enabled": true, "connected": false
+                })),
+                ("bluetooth", "adapterDiscovering") => Ok(json!(false)),
+                ("bluetooth", "adapterExists") => Ok(json!(false)),
+                ("mpris", "mprisState") => Ok(json!({"event":[{
+                    "playing": true,
+                    "noPlayer": false,
+                    "positionUs": 1000000,
+                    "lengthUs": 4000000,
+                    "player": "spotify",
+                    "title": "track",
+                    "artist": "artist",
+                    "sampledAtUs": 1000
+                }]})),
+                ("power_profile", "readProfile") => Ok(json!("balanced")),
+                ("power_profile", "profileStore.get") => Ok(json!(false)),
+                ("power_profile", "profileStore.set") => Ok(json!(true)),
+                ("power_profile", "writeProfile") => Ok(json!(true)),
+                ("system", "systemTick") => Ok(json!({"gpuStatus": "unknown"})),
+                ("system", "gpuColour") => Ok(json!("none")),
+                ("system", "systemUptime") => Ok(json!(3600)),
+                ("cpu", "cpuUtilization") => Ok(json!(35.0)),
+                ("cpu", "ramUtilization") => Ok(json!(60.0)),
+                ("cpu", "cpuTemperature") => Ok(json!(52.0)),
+                ("tablet", "tabletInfo") => Ok(json!("override=auto switch=1 tablet=yes")),
+                ("power", "isInhibitActive") => Ok(json!(false)),
+                ("screengrab", "isRecording") => Ok(json!(false)),
+                _ => Ok(serde_json::Value::Null),
+            }
+        }
+    }
+
+    #[test]
+    fn live_dock_models_follow_backend_samples_and_panel_selection() {
+        use tinshell_applets::{Backend, domains::Domain};
+        let mut app = app("live-models");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = Backend::empty();
+        for name in [
+            "workspaces",
+            "battery",
+            "fs",
+            "tlp",
+            "wifi",
+            "network",
+            "bluetooth",
+            "mpris",
+            "power_profile",
+            "system",
+            "cpu",
+            "tablet",
+            "power",
+            "screengrab",
+        ] {
+            backend.register_domain(Box::new(LiveFakeDomain {
+                name,
+                calls: calls.clone(),
+            }));
+        }
+        app.backend = backend;
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.refresh_all_models(1_000);
+        app.sync_model_visibility();
+        app.refresh_live_samples();
+
+        assert_eq!(app.models.battery.percentage, 55.0);
+        assert_eq!(app.models.battery.cap, Some(80.0));
+        assert!(app.models.battery.cap_verified);
+        assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
+        assert!(!app.models.wifi.hidden);
+        assert_eq!(app.models.bluetooth.glyph_name(), "bluetoothIdle");
+        assert!(!app.models.bluetooth.hidden);
+        assert!(app.models.media.playing);
+        assert!((app.models.media.progress(1_000.0) - 0.25).abs() < 0.001);
+        assert_eq!(app.models.workspaces.active, 3);
+        assert!(app.models.tablet);
+
+        for key in [
+            "battery",
+            "workspaces",
+            "performance",
+            "media",
+            "wifi",
+            "bluetooth",
+            "screengrab",
+            "power",
+            "keyboard",
+            "lockSession",
+            "overflow",
+        ] {
+            let sample = app
+                .samples
+                .get(key)
+                .unwrap_or_else(|| panic!("live sample missing for {key}"));
+            assert!(sample.visual.is_some(), "{key} needs live visual");
+        }
+
+        // Workspaces panel: click selects a workspace and commits on release.
+        let ws_point = applet_point(&app, "workspaces");
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Enter,
+                source: RuntimeInputSource::Pointer,
+                x: ws_point.0,
+                y: ws_point.1,
+            },
+            2_000,
+        );
+        app.tick_with_clock(2_300, Some(DialTime::fixed(8, 0, 0)));
+        let geometry = app.row.geometry().clone();
+        let config = app.typed_config.clone();
+        let slot = app.row.entry("workspaces").unwrap().slot - app.router.band_start;
+        let ws7_y = crate::panels::value_to_icon_centre_y(&config, &geometry, 60.0, 0.0, 100.0);
+        let ws7_x = slot + config.layout.icon_size / 2.0;
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x: ws7_x,
+                y: ws7_y,
+            },
+            2_400,
+        );
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x: ws7_x,
+                y: ws7_y,
+            },
+            2_450,
+        );
+        let workspace_calls: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(domain, member, _)| domain == "workspaces" && member == "jumpToWorkspace")
+            .cloned()
+            .collect();
+        assert_eq!(workspace_calls.len(), 1);
+        assert_eq!(workspace_calls[0].2, serde_json::json!(7));
+        assert_eq!(app.models.workspaces.active, 7);
+    }
+
+    fn applet_point(app: &DockApp, name: &str) -> (f64, f64) {
+        let entry = app.row.entry(name).expect("applet entry");
+        let icon = app.typed_config.layout.icon_size;
+        let slot = entry.slot - app.router.band_start;
+        let half = icon / 2.0;
+        let geometry = app.row.geometry();
+        match geometry.grow_axis {
+            crate::layout::Axis::Y => (
+                slot + half,
+                if geometry.grow_dir < 0 {
+                    app.typed_config.layout.pill_height - half
+                } else {
+                    half
+                },
+            ),
+            crate::layout::Axis::X => (
+                if geometry.grow_dir < 0 {
+                    app.typed_config.layout.pill_height - half
+                } else {
+                    half
+                },
+                slot + half,
+            ),
+        }
     }
 
     #[test]

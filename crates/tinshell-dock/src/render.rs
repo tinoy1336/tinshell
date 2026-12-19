@@ -15,12 +15,61 @@ use crate::live::LiveSample;
 use crate::panels::panel_pill_geometry;
 use crate::row::DockRow;
 
+/// Battery icon and panel inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatterySample {
+    pub value: f64,
+    pub text_value: f64,
+    pub percentage: f64,
+    pub status: String,
+    pub wattage: Option<f64>,
+    pub cap: Option<f64>,
+    pub counter: Option<String>,
+    pub watt_colour: String,
+    pub growth: f64,
+    pub ring_fill: f64,
+    pub level_fade: Vec<(crate::config::ConfigColour, f64)>,
+}
+
+/// Workspaces icon and panel inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspacesSample {
+    pub value: f64,
+    pub text_value: f64,
+    pub workspace: i64,
+    pub growth: f64,
+    pub ring_fill: f64,
+}
+
+/// Step applet icon and panel inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepSample {
+    pub key: String,
+    pub steps: Vec<String>,
+    pub display: f64,
+    pub growth: f64,
+    pub ring_fill: f64,
+    pub skip_step0: bool,
+    pub spin_index: Option<usize>,
+    pub spin_angle: f64,
+    pub icon: crate::live::StepIcon,
+}
+
+/// Live visual data for one applet entry.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveVisual {
+    Battery(BatterySample),
+    Workspaces(WorkspacesSample),
+    Step(StepSample),
+}
+
 /// Fixture value fed into one applet draw for renders and previews.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AppletSample {
     pub percent: Option<f64>,
     pub label: Option<String>,
     pub live: Option<LiveSample>,
+    pub visual: Option<LiveVisual>,
 }
 
 impl AppletSample {
@@ -29,6 +78,7 @@ impl AppletSample {
             percent: Some(value),
             label: None,
             live: None,
+            visual: None,
         }
     }
 
@@ -37,6 +87,7 @@ impl AppletSample {
             percent: None,
             label: Some(value.into()),
             live: None,
+            visual: None,
         }
     }
 
@@ -45,6 +96,21 @@ impl AppletSample {
             percent: Some(sample.value),
             label: None,
             live: Some(sample),
+            visual: None,
+        }
+    }
+
+    pub fn visual(visual: LiveVisual) -> Self {
+        let percent = match &visual {
+            LiveVisual::Battery(sample) => Some(sample.value),
+            LiveVisual::Workspaces(sample) => Some(sample.value),
+            LiveVisual::Step(_) => None,
+        };
+        Self {
+            percent,
+            label: None,
+            live: None,
+            visual: Some(visual),
         }
     }
 }
@@ -539,11 +605,292 @@ fn draw_live_entry(
     }
 }
 
+fn step_colour_list<'a>(config: &'a DockConfig, key: &str) -> &'a [crate::config::ConfigColour] {
+    let colours = &config.appearance.step_colours;
+    match key {
+        "performance" => &colours.performance,
+        "media" => &colours.media,
+        "wifi" => &colours.wifi,
+        "bluetooth" => &colours.bluetooth,
+        "keyboard" => &colours.keyboard,
+        "lockSession" => &colours.lock_session,
+        "power" => &colours.power,
+        "screengrab" => &colours.screengrab,
+        "overflow" => &colours.overflow,
+        _ => &[],
+    }
+}
+
+fn visual_centre(sample: &AppletSample) -> Option<(f64, f64, f64)> {
+    match sample.visual.as_ref()? {
+        LiveVisual::Battery(s) => Some((s.value, s.growth, s.ring_fill)),
+        LiveVisual::Workspaces(s) => Some((s.value, s.growth, s.ring_fill)),
+        LiveVisual::Step(s) => Some((s.display, s.growth, s.ring_fill)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_battery_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    sample: &BatterySample,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    ring_fill: f64,
+    skip_disc: bool,
+) {
+    let thickness = config.appearance.ring_thickness;
+    let radius = (size - thickness) / 2.0;
+    let rf = ring_fill.clamp(0.0, 1.0);
+    if !skip_disc {
+        canvas.fill_circle(cx, cy, size / 2.0, config.disc_paint());
+    }
+    if rf > 0.001 {
+        let cap = sample.cap.map(|cap| cap.clamp(0.0, 100.0));
+        let bands = crate::live_draw::battery_bands(config, sample.percentage, &sample.status, cap);
+        let reserved: Vec<(f64, f64, tinshell_draw::Paint)> = bands
+            .get(1..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|band| (band.0, band.1, band.2.paint()))
+            .collect();
+        crate::live_draw::draw_rings_at(canvas, cx, cy, radius, thickness, &reserved, rf);
+        let level = bands
+            .first()
+            .copied()
+            .unwrap_or((0.0, 0.0, config.appearance.unfilled));
+        if sample.level_fade.is_empty() {
+            crate::live_draw::draw_rings_at(
+                canvas,
+                cx,
+                cy,
+                radius,
+                thickness,
+                &[(level.0, level.1, level.2.paint())],
+                rf,
+            );
+        } else {
+            for (colour, alpha) in &sample.level_fade {
+                if *alpha <= 0.001 {
+                    continue;
+                }
+                let mut paint = colour.paint();
+                paint.a *= *alpha;
+                crate::live_draw::draw_rings_at(
+                    canvas,
+                    cx,
+                    cy,
+                    radius,
+                    thickness,
+                    &[(level.0, level.1, paint)],
+                    rf,
+                );
+            }
+        }
+        let colour = config
+            .appearance
+            .battery_watt_colours
+            .get(&sample.watt_colour)
+            .or_else(|| config.appearance.battery_watt_colours.get("none"))
+            .copied()
+            .unwrap_or(crate::config::ConfigColour {
+                rgb: [0.95, 0.95, 0.95],
+                alpha: 1.0,
+            });
+        let glyph_colour = [colour.rgb[0], colour.rgb[1], colour.rgb[2], 0.9 * rf];
+        let shadow_alpha = config.appearance.text_shadow.alpha * rf;
+        let (glyph, font_size) = if let Some(counter) = sample.counter.as_deref() {
+            (counter.to_string(), config.fonts.label_size)
+        } else {
+            match sample.wattage {
+                Some(0.0) => (
+                    config.appearance.icons.battery_idle.clone(),
+                    config.fonts.icon_size,
+                ),
+                Some(watts) => (format!("{}W", watts.round()), config.fonts.label_size),
+                None => ("--W".to_string(), config.fonts.label_size),
+            }
+        };
+        crate::live_draw::draw_glyph_centered(
+            config,
+            canvas,
+            cx,
+            cy,
+            &glyph,
+            font_size,
+            glyph_colour,
+            shadow_alpha,
+            false,
+        );
+    }
+    let pct_alpha = 1.0 - rf;
+    if pct_alpha > 0.001 {
+        let pt = config.appearance.pct_text_colour;
+        let text = format!("{}", sample.text_value.round());
+        crate::live_draw::draw_glyph_centered(
+            config,
+            canvas,
+            cx,
+            cy,
+            &text,
+            config.fonts.label_size,
+            [pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * 0.95 * pct_alpha],
+            0.0,
+            false,
+        );
+    }
+}
+
+fn draw_workspaces_icon(
+    canvas: &Canvas,
+    config: &DockConfig,
+    workspace: i64,
+    cx: f64,
+    cy: f64,
+    size: f64,
+    skip_disc: bool,
+) {
+    if !skip_disc {
+        canvas.fill_circle(cx, cy, size / 2.0, config.disc_paint());
+    }
+    let text = workspace.clamp(1, 11).to_string();
+    let gc = config.appearance.glyph_colour;
+    crate::live_draw::draw_glyph_centered(
+        config,
+        canvas,
+        cx,
+        cy,
+        &text,
+        config.fonts.label_size,
+        [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha],
+        config.appearance.text_shadow.alpha,
+        false,
+    );
+}
+
+fn draw_visual_entry(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    visual: &LiveVisual,
+) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    match visual {
+        LiveVisual::Battery(sample) => {
+            if entry.panel_open {
+                crate::live_draw::draw_continuous_panel(
+                    canvas,
+                    config,
+                    scene.geometry,
+                    entry.slot,
+                    sample.value,
+                    sample.growth,
+                    |local, cx, cy, sz, rf, skip| {
+                        draw_battery_icon(local, config, sample, cx, cy, sz, rf, skip)
+                    },
+                );
+            } else {
+                let (x, y) = icon_xy(scene, entry.slot);
+                draw_battery_icon(
+                    canvas,
+                    config,
+                    sample,
+                    x + size / 2.0,
+                    y + size / 2.0,
+                    size,
+                    sample.ring_fill,
+                    false,
+                );
+            }
+        }
+        LiveVisual::Workspaces(sample) => {
+            if entry.panel_open {
+                crate::live_draw::draw_continuous_panel(
+                    canvas,
+                    config,
+                    scene.geometry,
+                    entry.slot,
+                    sample.value,
+                    sample.growth,
+                    |local, cx, cy, sz, _rf, skip| {
+                        draw_workspaces_icon(local, config, sample.workspace, cx, cy, sz, skip)
+                    },
+                );
+            } else {
+                let (x, y) = icon_xy(scene, entry.slot);
+                draw_workspaces_icon(
+                    canvas,
+                    config,
+                    sample.workspace,
+                    x + size / 2.0,
+                    y + size / 2.0,
+                    size,
+                    false,
+                );
+            }
+        }
+        LiveVisual::Step(sample) => {
+            let colours = step_colour_list(config, &sample.key);
+            let options: Vec<(String, crate::config::ConfigColour)> = sample
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(index, emoji)| {
+                    let colour = colours
+                        .get(index)
+                        .copied()
+                        .unwrap_or(config.appearance.glyph_colour);
+                    (emoji.clone(), colour)
+                })
+                .collect();
+            if entry.panel_open {
+                crate::live_draw::draw_step_panel(
+                    canvas,
+                    config,
+                    scene.geometry,
+                    entry.slot,
+                    sample.display,
+                    sample.steps.len(),
+                    sample.growth,
+                    &options,
+                    sample.skip_step0,
+                    &sample.icon,
+                    &sample.key,
+                    sample.spin_index,
+                    sample.spin_angle,
+                );
+            } else {
+                let (x, y) = icon_xy(scene, entry.slot);
+                crate::live_draw::draw_closed_step_icon(
+                    canvas,
+                    config,
+                    &sample.key,
+                    &sample.icon,
+                    x + size / 2.0,
+                    y + size / 2.0,
+                    size,
+                    sample.ring_fill,
+                );
+            }
+        }
+    }
+}
+
 fn icon_xy_for(scene: &DockScene<'_>, entry: &SceneEntry) -> (f64, f64) {
     if !entry.panel_open {
         return icon_xy(scene, entry.slot);
     }
     let sample = scene.samples.get(&entry.name);
+    if let Some((value, growth, _)) = sample.and_then(visual_centre) {
+        let size = scene.config.layout.icon_size;
+        let pill = panel_pill_geometry(scene.config, scene.geometry, growth, value, 0.0, 100.0);
+        return match scene.geometry.grow_axis {
+            Axis::Y => (entry.slot.round(), pill.icon_centre_y - size / 2.0),
+            Axis::X => (pill.icon_centre_y - size / 2.0, entry.slot.round()),
+        };
+    }
     let Some(live) = sample.and_then(|sample| sample.live.as_ref()) else {
         return icon_xy(scene, entry.slot);
     };
@@ -569,6 +916,10 @@ fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) 
     let radius = size / 2.0;
     let sample = scene.samples.get(&entry.name);
     let panel_open = entry.panel_open;
+    if let Some(visual) = sample.and_then(|sample| sample.visual.as_ref()) {
+        draw_visual_entry(canvas, scene, entry, visual);
+        return;
+    }
     if let Some(live) = sample.and_then(|sample| sample.live.as_ref()) {
         if panel_open {
             draw_continuous_pill(canvas, config, scene.geometry, entry.slot, live);
@@ -674,16 +1025,16 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
     let displayed: Vec<&SceneEntry> = scene
         .entries
         .iter()
-        .filter(|entry| !entry.hidden && !entry.suppressed)
+        .filter(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001))
         .collect();
     let panels: Vec<(f64, f64)> = displayed
         .iter()
-        .filter(|entry| entry.panel_open)
+        .filter(|entry| entry.panel_open && !entry.suppressed)
         .map(|entry| (entry.slot, entry.panel_oh))
         .collect();
     let disc_slots: Vec<f64> = displayed
         .iter()
-        .filter(|entry| !entry.panel_open)
+        .filter(|entry| !entry.panel_open && !entry.suppressed)
         .map(|entry| entry.slot)
         .collect();
     draw_pill_backdrop(

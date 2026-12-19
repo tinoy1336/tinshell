@@ -12,6 +12,24 @@ use crate::state::OverflowMode;
 /// Applets the overflow dial reads in auto and hide modes.
 pub const DIAL_APPLETS: [&str; 3] = ["battery", "volume", "brightness"];
 
+const EASE_OUT_CUBIC: u8 = 1;
+const EASE_CUBIC_IN: u8 = 2;
+
+fn ease_by(kind: u8, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        EASE_OUT_CUBIC => 1.0 - (1.0 - t).powi(3),
+        EASE_CUBIC_IN => t * t * t,
+        _ => {
+            if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            }
+        }
+    }
+}
+
 /// One displayed row entry including the dock-local overflow control.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowEntry {
@@ -32,6 +50,28 @@ pub enum RowAction {
     Collapse,
     RebuildDock,
     ExitMoveMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EntryAnim {
+    from_slot: f64,
+    to_slot: f64,
+    from_appear: f64,
+    to_appear: f64,
+    start_ms: f64,
+    slot_dur_ms: f64,
+    appear_dur_ms: f64,
+    slot_ease: u8,
+    appear_ease: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaretAnim {
+    from: f64,
+    to: f64,
+    start_ms: f64,
+    dur_ms: f64,
+    reverse: bool,
 }
 
 /// Per-monitor dock row state.
@@ -74,6 +114,8 @@ pub struct DockRow {
     caret_angles: (f64, f64),
     overflow_rot: f64,
     attention: BTreeMap<String, bool>,
+    entry_anims: BTreeMap<String, EntryAnim>,
+    caret_anim: Option<CaretAnim>,
 }
 
 impl DockRow {
@@ -166,6 +208,8 @@ impl DockRow {
             caret_angles,
             overflow_rot: caret_angles.0,
             attention: BTreeMap::new(),
+            entry_anims: BTreeMap::new(),
+            caret_anim: None,
         }
     }
 
@@ -659,24 +703,72 @@ impl DockRow {
         self.revealing = true;
         self.collapse_deadline_ms = None;
         let offsets = self.compute_offsets_for(&self.geometry, true);
+        let slot_dur = self.config.timing.pill_anim.max(0.0);
+        let appear_dur = self.config.timing.appear_anim.max(0.0);
         for name in &hidden {
+            let Some(current) = self.entry(name).cloned() else {
+                continue;
+            };
+            let target = offsets.get(name).copied().unwrap_or(current.slot);
             if let Some(entry) = self.entry_mut(name) {
                 entry.hidden = false;
                 entry.suppressed = false;
-                entry.appear = 1.0;
-                if let Some(slot) = offsets.get(name) {
-                    entry.slot = *slot;
-                }
+                entry.appear = 0.0;
+                entry.slot = current.slot;
+            }
+            self.entry_anims.insert(
+                name.clone(),
+                EntryAnim {
+                    from_slot: current.slot,
+                    to_slot: target,
+                    from_appear: 0.0,
+                    to_appear: 1.0,
+                    start_ms: now_ms,
+                    slot_dur_ms: slot_dur,
+                    appear_dur_ms: appear_dur,
+                    slot_ease: EASE_OUT_CUBIC,
+                    appear_ease: EASE_CUBIC_IN,
+                },
+            );
+        }
+        self.start_caret_anim(self.caret_angles.1, now_ms, false);
+        if self.entry_anims.is_empty() && self.caret_anim.is_none() {
+            self.revealing = false;
+            self.refresh_session(now_ms);
+        }
+        true
+    }
+
+    fn finish_animations(&mut self) {
+        let anims: Vec<(String, EntryAnim)> =
+            std::mem::take(&mut self.entry_anims).into_iter().collect();
+        for (name, anim) in anims {
+            if let Some(entry) = self.entry_mut(&name) {
+                entry.slot = anim.to_slot;
+                entry.appear = anim.to_appear;
             }
         }
-        self.overflow_rot = self.caret_angles.1;
-        let _ = now_ms;
-        true
+        if let Some(anim) = self.caret_anim.take() {
+            self.overflow_rot = anim.to;
+        }
     }
 
     /// Complete a running reveal or collapse animation and arm the idle timer.
     pub fn complete_session(&mut self, now_ms: f64) {
+        self.finish_animations();
         if !self.revealing {
+            if !self.revealed {
+                let hidden = self.hidden_names();
+                for name in hidden {
+                    if let Some(entry) = self.entry_mut(&name) {
+                        entry.hidden = true;
+                        entry.suppressed = false;
+                        entry.appear = 0.0;
+                    }
+                }
+                self.overflow_rot = self.caret_angles.0;
+                self.apply_pending_visible();
+            }
             return;
         }
         self.revealing = false;
@@ -708,21 +800,124 @@ impl DockRow {
         self.collapse_deadline_ms = None;
         let offsets = self.compute_offsets_for(&self.geometry, false);
         let hidden = self.hidden_names();
-        for entry in &mut self.entries {
-            if entry.name == "overflow" {
+        let slide_dur = self
+            .config
+            .timing
+            .appear_out_anim
+            .max(self.config.timing.pill_anim)
+            .max(0.0);
+        let fade_dur = self.config.timing.appear_out_anim.max(0.0);
+        for name in hidden {
+            let Some(current) = self.entry(&name).cloned() else {
+                continue;
+            };
+            if current.hidden {
                 continue;
             }
-            if hidden.contains(&entry.name) {
+            let target = offsets.get(&name).copied().unwrap_or(current.slot);
+            if let Some(entry) = self.entry_mut(&name) {
                 entry.suppressed = true;
-                entry.appear = 0.0;
-                if let Some(slot) = offsets.get(&entry.name) {
-                    entry.slot = *slot;
-                }
+                entry.slot = current.slot;
+                entry.appear = current.appear;
+            }
+            self.entry_anims.insert(
+                name,
+                EntryAnim {
+                    from_slot: current.slot,
+                    to_slot: target,
+                    from_appear: current.appear,
+                    to_appear: 0.0,
+                    start_ms: now_ms,
+                    slot_dur_ms: slide_dur,
+                    appear_dur_ms: fade_dur,
+                    slot_ease: EASE_OUT_CUBIC,
+                    appear_ease: EASE_OUT_CUBIC,
+                },
+            );
+        }
+        self.start_caret_anim(self.caret_angles.0, now_ms, true);
+        if self.entry_anims.is_empty() && self.caret_anim.is_none() {
+            self.revealing = false;
+            return false;
+        }
+        true
+    }
+
+    fn start_caret_anim(&mut self, to: f64, now_ms: f64, reverse: bool) {
+        let dur = self.config.timing.appear_anim.max(0.0);
+        if (to - self.overflow_rot).abs() < 0.001 || dur <= 0.0 {
+            self.overflow_rot = to;
+            self.caret_anim = None;
+            return;
+        }
+        self.caret_anim = Some(CaretAnim {
+            from: self.overflow_rot,
+            to,
+            start_ms: now_ms,
+            dur_ms: dur,
+            reverse,
+        });
+    }
+
+    fn advance_animations(&mut self, now_ms: f64) {
+        let mut done = Vec::new();
+        let anims: Vec<(String, EntryAnim)> = self
+            .entry_anims
+            .iter()
+            .map(|(name, anim)| (name.clone(), *anim))
+            .collect();
+        for (name, anim) in &anims {
+            let slot_t = if anim.slot_dur_ms <= 0.0 {
+                1.0
+            } else {
+                ((now_ms - anim.start_ms) / anim.slot_dur_ms).clamp(0.0, 1.0)
+            };
+            let appear_t = if anim.appear_dur_ms <= 0.0 {
+                1.0
+            } else {
+                ((now_ms - anim.start_ms) / anim.appear_dur_ms).clamp(0.0, 1.0)
+            };
+            let slot =
+                anim.from_slot + (anim.to_slot - anim.from_slot) * ease_by(anim.slot_ease, slot_t);
+            let appear = anim.from_appear
+                + (anim.to_appear - anim.from_appear) * ease_by(anim.appear_ease, appear_t);
+            if let Some(entry) = self.entry_mut(name) {
+                entry.slot = slot;
+                entry.appear = appear.clamp(0.0, 1.0);
+            }
+            if slot_t >= 1.0 && appear_t >= 1.0 {
+                done.push(name.clone());
             }
         }
-        self.overflow_rot = self.caret_angles.0;
-        let _ = now_ms;
-        true
+        for name in done {
+            if let Some(anim) = self.entry_anims.remove(&name)
+                && let Some(entry) = self.entry_mut(&name)
+            {
+                entry.slot = anim.to_slot;
+                entry.appear = anim.to_appear;
+            }
+        }
+        if let Some(anim) = self.caret_anim {
+            let t = if anim.dur_ms <= 0.0 {
+                1.0
+            } else {
+                ((now_ms - anim.start_ms) / anim.dur_ms).clamp(0.0, 1.0)
+            };
+            self.overflow_rot = anim.from
+                + (anim.to - anim.from)
+                    * ease_by(
+                        if anim.reverse {
+                            EASE_CUBIC_IN
+                        } else {
+                            EASE_OUT_CUBIC
+                        },
+                        t,
+                    );
+            if t >= 1.0 {
+                self.overflow_rot = anim.to;
+                self.caret_anim = None;
+            }
+        }
     }
 
     pub fn set_mode(&mut self, mode: OverflowMode, now_ms: f64) {
@@ -1122,6 +1317,7 @@ impl DockRow {
     /// Advance timed row behaviour for one timestamp.
     pub fn tick(&mut self, now_ms: f64) -> RowAction {
         self.advance_fly(now_ms);
+        self.advance_animations(now_ms);
         if let Some(deadline) = self.move_exit_deadline_ms
             && now_ms >= deadline
             && self.move_mode
@@ -1146,9 +1342,15 @@ impl DockRow {
             self.collapse_deadline_ms = None;
             if self.move_mode || !self.revealed || self.has_keeper() {
                 self.refresh_session(now_ms);
-                return RowAction::None;
+            } else {
+                self.collapse(now_ms);
             }
-            if self.collapse(now_ms) {
+        }
+        if self.revealing && self.entry_anims.is_empty() && self.caret_anim.is_none() {
+            self.revealing = false;
+            if self.revealed {
+                self.refresh_session(now_ms);
+            } else {
                 return RowAction::Collapse;
             }
         }
@@ -1235,10 +1437,18 @@ impl DockRow {
     /// Earliest pending row timer, in milliseconds.
     pub fn next_deadline_ms(&self) -> Option<f64> {
         let fly_end = self.fly_to.map(|_| self.fly_start_ms + self.fly_dur_ms);
+        let anim_end = self
+            .entry_anims
+            .values()
+            .map(|anim| anim.start_ms + anim.slot_dur_ms.max(anim.appear_dur_ms))
+            .min_by(|a, b| a.total_cmp(b));
+        let caret_end = self.caret_anim.map(|anim| anim.start_ms + anim.dur_ms);
         [
             self.collapse_deadline_ms,
             self.move_exit_deadline_ms,
             fly_end,
+            anim_end,
+            caret_end,
         ]
         .into_iter()
         .flatten()
@@ -1349,8 +1559,9 @@ mod tests {
         assert!(row.is_revealed());
         assert!(row.is_revealing());
         assert!(!row.entry("volume").unwrap().hidden);
+        row.tick(300.0);
         assert!(row.entry("volume").unwrap().slot > row.entry("overflow").unwrap().slot);
-        row.complete_session(0.0);
+        row.complete_session(300.0);
         assert!(!row.is_revealing());
         assert!(row.has_collapse_deadline());
     }
@@ -1367,10 +1578,11 @@ mod tests {
         assert_eq!(row.tick(idle + 50.0), RowAction::None);
         row.cursor_leave("volume", idle + 60.0);
         let deadline = row.collapse_deadline_ms.unwrap();
-        assert_eq!(row.tick(deadline), RowAction::Collapse);
+        assert_eq!(row.tick(deadline), RowAction::None);
         assert!(!row.is_revealed());
         assert!(row.is_revealing());
-        row.complete_session(deadline);
+        assert_eq!(row.tick(deadline + 600.0), RowAction::Collapse);
+        row.complete_session(deadline + 600.0);
         assert!(row.entry("volume").unwrap().hidden);
         assert_eq!(
             row.entry("volume").unwrap().slot,

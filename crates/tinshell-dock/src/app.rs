@@ -11,11 +11,12 @@ use tinshell_draw::Rect;
 use tinshell_window::LayerSurfaceSpec;
 
 use tinshell_applets::domains::brightness::brightness_screen_from_json;
-use tinshell_applets::domains::volume::{VolumeState, no_sink_state};
+use tinshell_applets::domains::volume::{SpeakerKind, VolumeState, no_sink_state};
 use tinshell_applets::{Applet, Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
 
-use crate::clock::{ClockState, ClockTimeline, DialTime};
+use crate::applet_live::{ClockLaneState, ClockTransient, LiveModels};
+use crate::clock::{ClockState, ClockTimeline, DialTime, NotchBand, ReadoutSource};
 use crate::commands;
 use crate::config::{self, DockConfig};
 use crate::fade::{FADE_MS, Fade};
@@ -27,7 +28,7 @@ use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
 use crate::row::DockRow;
-use crate::state::DockState;
+use crate::state::{DockState, OverflowMode};
 use crate::surface::{corner_layer_spec, dock_layer_spec, menu_layer_spec};
 
 /// Open menu identity for the centred dock menu shell.
@@ -113,6 +114,8 @@ pub struct DockApp {
     pub clock: ClockState,
     pub samples: BTreeMap<String, AppletSample>,
     pub live: LiveState,
+    pub models: LiveModels,
+    pub clock_lanes: ClockLaneState,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -179,6 +182,8 @@ impl DockApp {
             clock: ClockState::resting(DialTime::fixed(0, 0, 0)),
             samples: BTreeMap::new(),
             live: LiveState::new(),
+            models: LiveModels::new(),
+            clock_lanes: ClockLaneState::default(),
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -201,6 +206,11 @@ impl DockApp {
             let interval = poll_interval_ms(&app.typed_config, key).ceil().max(1.0) as u64;
             app.backend_poll_deadlines.insert(key.to_string(), interval);
         }
+        app.refresh_all_models(0);
+        app.schedule_all_polls(0);
+        app.seed_clock_lanes();
+        app.sync_model_visibility();
+        app.update_clock_dial(0.0);
         app.refresh_live_samples();
         Ok(app)
     }
@@ -227,11 +237,22 @@ impl DockApp {
                 self.router.band_len,
                 panel_open,
             ),
-            menu_layer_spec(
-                &self.env.identity,
-                &self.typed_config,
-                self.menus.open.is_some(),
-            ),
+            match self.menus.open {
+                Some(MenuKind::ScreengrabCapture) => {
+                    let overlay = crate::panels::screengrab_overlay_geometry(
+                        &self.typed_config,
+                        self.screen_size.0,
+                        self.screen_size.1,
+                        4,
+                    );
+                    crate::surface::capture_overlay_spec(&self.env.identity, overlay)
+                }
+                _ => menu_layer_spec(
+                    &self.env.identity,
+                    &self.typed_config,
+                    self.menus.open.is_some(),
+                ),
+            },
             corner_layer_spec(&self.env.identity),
         ]
     }
@@ -273,26 +294,91 @@ impl DockApp {
             .iter()
             .filter_map(|key| tinshell_applets::from_key(key))
             .collect();
+        self.refresh_all_models(self.host_now_ms);
+        self.sync_model_visibility();
         self.refresh_live_samples();
     }
 
-    /// Poll domain events and sample volume/brightness on their timers.
+    /// Poll domain events and sample applets on their timers.
     pub fn poll_backend(&mut self, now_ms: u64) {
         let updates = self.backend.poll_updates();
         for update in updates {
             self.apply_backend_update(&update, now_ms);
         }
-        for key in ["volume", "brightness"] {
-            if self
-                .backend_poll_deadlines
-                .get(key)
-                .is_some_and(|deadline| now_ms >= *deadline)
-            {
-                self.refresh_applet_backend(key, now_ms);
-                let interval = poll_interval_ms(&self.typed_config, key).ceil().max(1.0) as u64;
-                self.backend_poll_deadlines
-                    .insert(key.to_string(), now_ms.saturating_add(interval));
+        let due: Vec<String> = self
+            .backend_poll_deadlines
+            .iter()
+            .filter(|(_, deadline)| now_ms >= **deadline)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            match key.as_str() {
+                "volume" | "brightness" => self.refresh_applet_backend(&key, now_ms),
+                group => {
+                    let config = self.typed_config.clone();
+                    let panel_open = self.live.panel.name.clone();
+                    let panel_closing = panel_open
+                        .as_deref()
+                        .filter(|name| self.live.is_closing(name))
+                        .map(str::to_string);
+                    self.models.refresh_group(
+                        &mut self.backend,
+                        &config,
+                        group,
+                        now_ms,
+                        panel_open.as_deref(),
+                        panel_closing.as_deref(),
+                    );
+                }
             }
+            let interval = poll_job_interval_ms(&self.typed_config, &key)
+                .ceil()
+                .max(1.0) as u64;
+            self.backend_poll_deadlines
+                .insert(key, now_ms.saturating_add(interval));
+        }
+    }
+
+    pub fn refresh_all_models(&mut self, now_ms: u64) {
+        let config = self.typed_config.clone();
+        let panel_open = self.live.panel.name.clone();
+        let panel_closing = panel_open
+            .as_deref()
+            .filter(|name| self.live.is_closing(name))
+            .map(str::to_string);
+        self.models.refresh_all(
+            &mut self.backend,
+            &config,
+            now_ms,
+            panel_open.as_deref(),
+            panel_closing.as_deref(),
+        );
+    }
+
+    pub fn schedule_all_polls(&mut self, now_ms: u64) {
+        for key in [
+            "volume",
+            "brightness",
+            "performance",
+            "performance.profile",
+            "battery",
+            "battery.cap",
+            "workspaces",
+            "media",
+            "wifi",
+            "wifi.net",
+            "bluetooth",
+            "screengrab",
+            "power",
+            "keyboard",
+            "lockSession",
+            "tablet",
+        ] {
+            let interval = poll_job_interval_ms(&self.typed_config, key)
+                .ceil()
+                .max(1.0) as u64;
+            self.backend_poll_deadlines
+                .insert(key.to_string(), now_ms.saturating_add(interval));
         }
     }
 
@@ -403,13 +489,14 @@ impl DockApp {
         self.refresh_live_samples();
     }
 
-    /// Rebuild render samples for the live applets from their current frame.
+    /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
         let config = self.typed_config.clone();
         let geometry = self.row.geometry().clone();
         let panel_name = self.live.panel.name.clone();
         let growth = self.live.panel.growth;
         let oh = growth_oh(&config, growth);
+        let now = self.current_host_now_ms();
         let mut fresh = Vec::new();
         for (key, applet) in &self.live.applets {
             let panel_open = panel_name.as_deref() == Some(key.as_str())
@@ -417,9 +504,267 @@ impl DockApp {
             let sample = applet.sample(panel_open, growth, oh, &config, &geometry);
             fresh.push((key.clone(), AppletSample::live(sample)));
         }
+        for key in self.row.applets() {
+            let panel_open = panel_name.as_deref() == Some(key.as_str())
+                && self.row.entry(key).is_some_and(|entry| entry.panel_open);
+            let panel_growth = if panel_open { growth } else { 0.0 };
+            let sample = match key.as_str() {
+                "volume" | "brightness" => None,
+                "battery" => {
+                    let mut sample = self.models.battery_sample(&config, &geometry, panel_open);
+                    if panel_open {
+                        sample.growth = panel_growth;
+                        sample.ring_fill = crate::live::ring_fill_for(
+                            &config,
+                            &geometry,
+                            growth_oh(&config, panel_growth),
+                            sample.value,
+                        );
+                    }
+                    Some(AppletSample::visual(crate::render::LiveVisual::Battery(
+                        sample,
+                    )))
+                }
+                "workspaces" => {
+                    let mut sample = self.models.workspaces_sample(panel_open);
+                    if panel_open {
+                        sample.growth = panel_growth;
+                    }
+                    Some(AppletSample::visual(crate::render::LiveVisual::Workspaces(
+                        sample,
+                    )))
+                }
+                other => {
+                    if self.models.step_live(other).is_none() {
+                        None
+                    } else {
+                        Some(AppletSample::visual(crate::render::LiveVisual::Step(
+                            self.models
+                                .step_sample(other, &config, now as f64, panel_growth, None),
+                        )))
+                    }
+                }
+            };
+            if let Some(sample) = sample {
+                fresh.push((key.clone(), sample));
+            }
+        }
+        let overflow_open = panel_name.as_deref() == Some("overflow")
+            && self
+                .row
+                .entry("overflow")
+                .is_some_and(|entry| entry.panel_open);
+        fresh.push((
+            "overflow".to_string(),
+            AppletSample::visual(crate::render::LiveVisual::Step(
+                self.overflow_sample(if overflow_open { growth } else { 0.0 }, overflow_open),
+            )),
+        ));
         for (key, sample) in fresh {
             self.samples.insert(key, sample);
         }
+    }
+
+    fn overflow_sample(&self, growth: f64, panel_open: bool) -> crate::render::StepSample {
+        let config = &self.typed_config;
+        let icons = &config.appearance.icons;
+        let steps = vec![
+            icons.overflow_hide_all.clone(),
+            icons.overflow_show_all.clone(),
+            icons.overflow_auto.clone(),
+            icons.overflow_move.clone(),
+        ];
+        let row_active = self.row.is_move_mode() || self.row.is_revealed();
+        let clock_fade = if config.appearance.clock.enabled && !row_active {
+            self.clock.fade
+        } else {
+            0.0
+        };
+        let caret_angle = self.row.overflow_caret_rot();
+        let icon = crate::live::StepIcon::Overflow {
+            clock_fade,
+            caret_angle,
+            clock: self.clock.clone(),
+        };
+        crate::render::StepSample {
+            key: "overflow".to_string(),
+            steps,
+            display: self.models.overflow.display,
+            growth,
+            ring_fill: if panel_open { 1.0 - growth } else { 1.0 },
+            skip_step0: false,
+            spin_index: None,
+            spin_angle: 0.0,
+            icon,
+        }
+    }
+
+    /// Seed the clock readout lanes from the current readings.
+    pub fn seed_clock_lanes(&mut self) {
+        self.clock_lanes.volume_baseline = None;
+        self.clock_lanes.volume_device = None;
+        self.clock_lanes.volume_seen = false;
+        if let Some(applet) = self.live.applet("volume")
+            && applet.available
+        {
+            self.clock_lanes.volume_baseline = Some(applet.reading);
+            self.clock_lanes.volume_device = Some(applet.kind.clone());
+            self.clock_lanes.volume_seen = true;
+        }
+        self.clock_lanes.brightness_baseline = None;
+        self.clock_lanes.last_ac = Some(self.models.battery.status.clone());
+    }
+
+    /// Compare readings against the dial lanes and arm transient readouts.
+    pub fn update_clock_readouts(&mut self, now_ms: u64) {
+        let now = now_ms as f64;
+        let config = self.typed_config.clone();
+        let readout_mode = self.row.mode() != OverflowMode::Show;
+        let mut changed = false;
+        if readout_mode {
+            if let Some(applet) = self.live.applet("volume").cloned() {
+                let device = applet.available.then(|| applet.kind.clone());
+                let swapped =
+                    self.clock_lanes.volume_seen && device != self.clock_lanes.volume_device;
+                self.clock_lanes.volume_device = device;
+                if applet.available {
+                    self.clock_lanes.volume_seen = true;
+                    let colour = {
+                        let kind = SpeakerKind::parse(&applet.kind).unwrap_or(SpeakerKind::Speaker);
+                        let by_type: BTreeMap<String, crate::config::ConfigColour> =
+                            config.appearance.ring_colours.volume_by_type.clone();
+                        by_type
+                            .get(kind.as_str())
+                            .copied()
+                            .unwrap_or(config.appearance.ring_colours.volume)
+                    };
+                    if swapped {
+                        self.clock_timeline.show_readout(
+                            applet.reading,
+                            ReadoutSource::Volume,
+                            now,
+                            &config,
+                        );
+                        self.clock_lanes.volume_baseline = Some(applet.reading);
+                        self.clock_lanes.transient = Some(ClockTransient {
+                            value: applet.reading,
+                            colour,
+                            until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
+                        });
+                        changed = true;
+                    } else if self.clock_lanes.volume_baseline != Some(applet.reading) {
+                        let first = self.clock_lanes.volume_baseline.is_none();
+                        self.clock_lanes.volume_baseline = Some(applet.reading);
+                        if !first {
+                            self.clock_timeline.show_readout(
+                                applet.reading,
+                                ReadoutSource::Volume,
+                                now,
+                                &config,
+                            );
+                            self.clock_lanes.transient = Some(ClockTransient {
+                                value: applet.reading,
+                                colour,
+                                until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if let Some(applet) = self.live.applet("brightness") {
+                let reading = applet.reading;
+                match self.clock_lanes.brightness_baseline {
+                    None => self.clock_lanes.brightness_baseline = Some(reading),
+                    Some(previous) if (previous - reading).abs() < 0.001 => {}
+                    Some(_) => {
+                        self.clock_lanes.brightness_baseline = Some(reading);
+                        self.clock_timeline.show_readout(
+                            reading,
+                            ReadoutSource::Brightness,
+                            now,
+                            &config,
+                        );
+                        self.clock_lanes.transient = Some(ClockTransient {
+                            value: reading,
+                            colour: config.appearance.ring_colours.brightness,
+                            until_ms: now + config.appearance.clock.transient_hold_ms.max(0.0),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+            let charged =
+                tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status)
+                    .map(str::to_string);
+            if let Some(previous) = self.clock_lanes.last_ac.clone()
+                && let Some(current) = charged.as_deref()
+                && current != previous
+            {
+                self.clock_timeline.show_readout(
+                    self.models.battery.percentage,
+                    ReadoutSource::Battery,
+                    now,
+                    &config,
+                );
+                changed = true;
+            }
+            if let Some(current) = charged {
+                self.clock_lanes.last_ac = Some(current);
+            }
+        }
+        if let Some(transient) = &self.clock_lanes.transient
+            && now >= transient.until_ms
+        {
+            self.clock_lanes.transient = None;
+            changed = true;
+        }
+        if changed {
+            let mut state = self.clock_timeline.sample();
+            state.panel_toggled = self.clock.panel_toggled;
+            state.cursor_in_overflow = self.clock.cursor_in_overflow;
+            state.notch = self.clock.notch.clone();
+            self.clock = state;
+        }
+        self.update_clock_dial(now);
+    }
+
+    /// Publish the dial rim bands for the current mode and transient lane.
+    pub fn update_clock_dial(&mut self, now_ms: f64) {
+        let config = self.typed_config.clone();
+        let readout_mode = self.row.mode() != OverflowMode::Show;
+        if !readout_mode {
+            self.clock.notch = None;
+            return;
+        }
+        let transient = self
+            .clock_lanes
+            .transient
+            .as_ref()
+            .filter(|transient| now_ms <= transient.until_ms);
+        if let Some(transient) = transient {
+            self.clock.notch = Some((
+                transient.value,
+                vec![NotchBand {
+                    start: 0.0,
+                    end: 100.0,
+                    colour: transient.colour,
+                }],
+            ));
+            return;
+        }
+        let percentage = self.models.battery.percentage;
+        let cap = if self.models.battery.cap_verified {
+            self.models.battery.cap
+        } else {
+            None
+        };
+        let bands =
+            crate::live_draw::battery_bands(&config, percentage, &self.models.battery.status, cap)
+                .into_iter()
+                .map(|(start, end, colour)| NotchBand { start, end, colour })
+                .collect();
+        self.clock.notch = Some((percentage, bands));
     }
 
     /// Estimate the host clock between ticks so pointer events carry current time.
@@ -437,17 +782,23 @@ impl DockApp {
                 &self.typed_config,
                 self.row.geometry(),
             ),
-            None => format!("{name} live=false"),
+            None => self
+                .models
+                .debug_line(name)
+                .unwrap_or_else(|| format!("{name} live=false")),
         }
     }
 
     pub fn live_snapshot_all(&self) -> String {
-        let mut lines: Vec<String> = self
-            .live
-            .applets
-            .keys()
-            .map(|key| self.live_snapshot(key))
-            .collect();
+        let mut lines: Vec<String> = Vec::new();
+        for key in self.row.applets() {
+            lines.push(self.live_snapshot(key));
+        }
+        for key in self.live.applets.keys() {
+            if !self.row.applets().iter().any(|name| name == key) {
+                lines.push(self.live_snapshot(key));
+            }
+        }
         if let Some(name) = &self.live.panel.name {
             let growth = self.live.panel.growth;
             let oh = growth_oh(&self.typed_config, growth);
@@ -471,6 +822,149 @@ impl DockApp {
         if self.live.panel.name.as_deref() == Some(name) {
             let oh = growth_oh(&self.typed_config, self.live.panel.growth);
             self.row.set_panel_oh(name, oh);
+        }
+    }
+
+    /// Rows for the centred menu window from live state.
+    pub(crate) fn live_menu_rows(&self) -> Vec<crate::menu::Row> {
+        use crate::menu::{Role, Row, RowKind, Status, row_menu};
+        let config = &self.typed_config;
+        let icons = &config.appearance.icons;
+        match self.menus.open {
+            Some(MenuKind::Wifi) => {
+                if !self.models.wifi.enabled {
+                    vec![Row {
+                        kind: RowKind::Info {
+                            text: "Wi-Fi is off".to_string(),
+                            role: Role::Muted,
+                        },
+                        hovered: false,
+                    }]
+                } else if self.models.wifi.connected {
+                    vec![row_menu(
+                        Some(icons.wifi_connected_good.clone()),
+                        "Connected",
+                        Status::Glyph(icons.menu_check.clone()),
+                        false,
+                        true,
+                        Some(icons.menu_forget.clone()),
+                        Role::Accent,
+                        false,
+                    )]
+                } else {
+                    vec![row_menu(
+                        Some(icons.wifi_scanning_good.clone()),
+                        "Scanning…",
+                        Status::None,
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    )]
+                }
+            }
+            Some(MenuKind::Bluetooth) => {
+                if !self.models.bluetooth.enabled {
+                    vec![Row {
+                        kind: RowKind::Info {
+                            text: "Bluetooth is off".to_string(),
+                            role: Role::Muted,
+                        },
+                        hovered: false,
+                    }]
+                } else if self.models.bluetooth.discovering {
+                    vec![Row {
+                        kind: RowKind::Spinner,
+                        hovered: false,
+                    }]
+                } else {
+                    vec![row_menu(
+                        Some(icons.menu_bluetooth.clone()),
+                        if self.models.bluetooth.connected {
+                            "Connected"
+                        } else {
+                            "No devices"
+                        },
+                        if self.models.bluetooth.connected {
+                            Status::Glyph(icons.menu_check.clone())
+                        } else {
+                            Status::None
+                        },
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    )]
+                }
+            }
+            Some(MenuKind::ScreengrabSettings) => {
+                let sg = &config.screengrab;
+                vec![
+                    Row {
+                        kind: RowKind::Entry {
+                            label: icons.screengrab_storage.clone(),
+                            label_is_emoji: true,
+                            value: sg.dir.clone(),
+                            hovered: false,
+                            focused: true,
+                        },
+                        hovered: false,
+                    },
+                    row_menu(
+                        None,
+                        "Still format",
+                        Status::Label(sg.format.to_uppercase()),
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    ),
+                    row_menu(
+                        None,
+                        "Video codec",
+                        Status::Label(sg.codec.clone()),
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    ),
+                    row_menu(
+                        None,
+                        "Frame rate",
+                        Status::Label(format!("{}", sg.framerate.round())),
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    ),
+                    row_menu(
+                        None,
+                        "Record audio",
+                        Status::Label(if sg.audio { "On" } else { "Off" }.to_string()),
+                        false,
+                        false,
+                        None,
+                        Role::Muted,
+                        false,
+                    ),
+                    row_menu(
+                        None,
+                        "Show dock",
+                        Status::Label(if sg.show_dock { "On" } else { "Off" }.to_string()),
+                        false,
+                        sg.show_dock,
+                        None,
+                        Role::Muted,
+                        false,
+                    ),
+                ]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -549,6 +1043,28 @@ fn poll_interval_ms(config: &DockConfig, key: &str) -> f64 {
         .copied()
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(30_000.0)
+}
+
+/// Poll interval for one applet polling group.
+fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
+    let poll = |name: &str| poll_interval_ms(config, name);
+    match key {
+        "performance" => poll("cpu").min(poll("ram")).min(poll("temp")),
+        "performance.profile" => poll("tlp").min(poll("autoProfile")),
+        "battery" => poll("batteryPower"),
+        "battery.cap" => poll("chargeThreshold"),
+        "workspaces" => config.timing.workspace_poll.max(200.0),
+        "media" => poll("media"),
+        "wifi" => poll("wifi"),
+        "wifi.net" => 1500.0,
+        "bluetooth" => poll("bluetooth"),
+        "screengrab" => 500.0,
+        "power" => poll("uptime"),
+        "keyboard" => 5000.0,
+        "lockSession" => 1000.0,
+        "tablet" => 1000.0,
+        other => poll_interval_ms(config, other),
+    }
 }
 
 impl ConfigApp for DockApp {

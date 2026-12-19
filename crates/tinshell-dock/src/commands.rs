@@ -231,20 +231,28 @@ fn command_debug_redraw(_app: &mut DockApp, _args: &[String]) -> Reply {
 fn command_debug_live(app: &mut DockApp, args: &[String]) -> Reply {
     match args.first().map(String::as_str) {
         Some("refresh") => {
+            let now = app.current_host_now_ms();
             if let Some(name) = args.get(1).map(String::as_str) {
-                if name != "volume" && name != "brightness" {
-                    return Reply::error(
-                        ErrorKind::Usage,
-                        "usage: debug live refresh <volume|brightness>",
+                if name == "volume" || name == "brightness" {
+                    app.refresh_applet_backend(name, now);
+                } else {
+                    let config = app.typed_config.clone();
+                    app.models.refresh_group(
+                        &mut app.backend,
+                        &config,
+                        name,
+                        now,
+                        app.live.panel.name.as_deref(),
+                        None,
                     );
                 }
-                let now = app.current_host_now_ms();
-                app.refresh_applet_backend(name, now);
             } else {
-                let now = app.current_host_now_ms();
                 app.refresh_applet_backend("volume", now);
                 app.refresh_applet_backend("brightness", now);
+                app.refresh_all_models(now);
             }
+            app.sync_model_visibility();
+            app.refresh_live_samples();
             Reply::text(app.live_snapshot_all())
         }
         Some(name) => Reply::text(app.live_snapshot(name)),

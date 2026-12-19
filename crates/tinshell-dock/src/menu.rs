@@ -20,7 +20,7 @@ const ROW_HEIGHT: f64 = 40.0;
 const MENU_PAD: f64 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Text,
     Muted,
     Accent,
@@ -107,14 +107,14 @@ fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
 }
 
 #[derive(Clone)]
-enum Status {
+pub(crate) enum Status {
     None,
     Glyph(String),
     Label(String),
 }
 
 #[derive(Clone)]
-enum RowKind {
+pub(crate) enum RowKind {
     Menu {
         emoji: Option<String>,
         text: String,
@@ -143,9 +143,9 @@ enum RowKind {
 }
 
 #[derive(Clone)]
-struct Row {
-    kind: RowKind,
-    hovered: bool,
+pub(crate) struct Row {
+    pub(crate) kind: RowKind,
+    pub(crate) hovered: bool,
 }
 
 fn label_layout(
@@ -646,7 +646,7 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
     }
 }
 
-fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
+pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
     let measure = |canvas: &Canvas| -> f64 {
         rows.iter()
             .map(|row| natural_row_width(canvas, config, row))
@@ -663,7 +663,7 @@ fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shell_menu_content(
+pub(crate) fn draw_shell_menu_content(
     canvas: &Canvas,
     config: &DockConfig,
     rows: &[Row],
@@ -740,6 +740,57 @@ fn render_shell_menu(
     })
 }
 
+/// Render one live menu panel into a surface at `scale`.
+pub(crate) fn render_live_menu_surface(
+    config: &DockConfig,
+    rows: &[Row],
+    scale: f64,
+) -> Result<cairo::ImageSurface, UiError> {
+    let panel = shell_menu_panel(config, rows)?;
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
+    HeadlessSurface::render(target, |canvas| {
+        draw_shell_menu_content(canvas, config, rows, panel, 0.0, false, (0.0, 0.0), false);
+    })
+}
+
+/// Render the capture-mode overlay pill into a surface at `scale`.
+pub(crate) fn render_capture_overlay_surface(
+    config: &DockConfig,
+    scale: f64,
+) -> Result<cairo::ImageSurface, UiError> {
+    let icons = &config.appearance.icons;
+    let menu = &config.appearance.menu;
+    let glyphs = [
+        icons.screengrab_fullscreen.clone(),
+        icons.screengrab_window.clone(),
+        icons.screengrab_select.clone(),
+        icons.screengrab_cancel.clone(),
+    ];
+    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, scale);
+    HeadlessSurface::render(target, |canvas| {
+        fill_rounded(
+            canvas,
+            Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
+            CAPTURE_HEIGHT / 2.0,
+            paint(menu.bg, menu.bg.alpha),
+        );
+        let rest = config.appearance.glyph_colour;
+        for (index, glyph) in glyphs.iter().enumerate() {
+            let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+            let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
+            draw_glyph_box(
+                canvas,
+                config,
+                rect,
+                glyph,
+                config.fonts.icon_size,
+                rest,
+                rest.alpha,
+            );
+        }
+    })
+}
+
 fn ease_cubic_in_out(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     if t < 0.5 {
@@ -749,7 +800,7 @@ fn ease_cubic_in_out(t: f64) -> f64 {
     }
 }
 
-fn draw_window_csd(canvas: &Canvas, width: f64, height: f64) {
+pub(crate) fn draw_window_csd(canvas: &Canvas, width: f64, height: f64) {
     let outline = Rect::new(0.0, 0.0, width, height);
     let radii = CornerRadii::uniform(12.0);
     let layers = [
@@ -818,7 +869,7 @@ fn wifi_connected_glyph(config: &DockConfig, signal: f64) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn row_menu(
+pub(crate) fn row_menu(
     emoji: Option<String>,
     text: &str,
     status: Status,

@@ -9,6 +9,7 @@ use tinshell_applets::applets::volume::{
 use tinshell_applets::domains::volume::{SpeakerKind, VolumeState};
 use tinshell_draw::Paint;
 
+use crate::clock::ClockState;
 use crate::config::{DockConfig, FadeEasing};
 use crate::input::PanelOrigin;
 use crate::layout::DockGeometry;
@@ -290,6 +291,48 @@ struct ExternalGlide {
     from: f64,
     start_ms: f64,
     dur_ms: f64,
+}
+
+/// Live icon data for one step applet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepIcon {
+    Performance {
+        cpu: f64,
+        ram: f64,
+        temp: Option<f64>,
+        gpu_colour: String,
+    },
+    Media {
+        progress: f64,
+        player: String,
+        playing: bool,
+    },
+    Wifi {
+        glyph: String,
+        down_ring: f64,
+        up_ring: f64,
+    },
+    Bluetooth {
+        glyph: String,
+    },
+    Screengrab {
+        recording: bool,
+        blink_ms: f64,
+        elapsed: String,
+    },
+    Keyboard,
+    LockSession {
+        inhibit: bool,
+    },
+    Power {
+        uptime: Option<String>,
+    },
+    Overflow {
+        clock_fade: f64,
+        caret_angle: f64,
+        clock: ClockState,
+    },
+    None,
 }
 
 /// Draw inputs for one live applet sample.
