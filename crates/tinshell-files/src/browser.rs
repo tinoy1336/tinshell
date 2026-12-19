@@ -429,12 +429,12 @@ impl BrowserWindow {
         self.rerender();
     }
 
-    fn sync_preview_layout(&mut self) {
+    pub(crate) fn sync_preview_layout(&mut self) {
         self.preview
             .sync_layout(self.preview_session, self.preview_settings);
     }
 
-    fn follow_preview(&mut self) {
+    pub(crate) fn follow_preview(&mut self) {
         if !self.preview.enabled {
             self.preview.clear();
             return;

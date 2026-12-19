@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, WindowApplication, WindowBinding, WindowEvent,
-    register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
+    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
+use tinshell_draw::{Point, Rect};
+use tinshell_ui::WidgetId;
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
@@ -22,7 +24,7 @@ use crate::browser::{
 };
 use crate::commands;
 use crate::config;
-use crate::fs::{SortPolicy, absolute_path};
+use crate::fs::{SortKey, SortPolicy, absolute_path};
 use crate::listing::ListingHub;
 use crate::preview::{PreviewSettings, PreviewStore};
 use crate::state::{FilesState, migrate_legacy_view_keys};
@@ -47,7 +49,22 @@ pub struct FilesApp {
     pub runner: Box<dyn ProcessRunner>,
     next_prompt_id: u64,
     unload_requested: bool,
+    pointer_pressed_control: Option<(u64, u64)>,
+    divider_dragging: bool,
+    last_row_press: Option<(u64, usize, Instant)>,
 }
+
+const POINTER_PRIMARY: u32 = 0x110;
+const HIT_PATH_ENTRY: u64 = 9;
+const HIT_LIST: u64 = 10;
+const HIT_SEGMENT_BASE: u64 = 100;
+const HIT_COLUMN_HEADER: u64 = 200;
+const HIT_PREVIEW_OPEN: u64 = 300;
+const HIT_PREVIEW_DIVIDER: u64 = 400;
+const HIT_ROW_BASE: u64 = 1000;
+const DOUBLE_CLICK_MS: u64 = 400;
+const WHEEL_STEP: f64 = 48.0;
+const PANED_STRIP: f64 = 9.0;
 
 impl FilesApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
@@ -66,6 +83,9 @@ impl FilesApp {
             runner: Box::<SystemRunner>::default(),
             next_prompt_id: 1,
             unload_requested: false,
+            pointer_pressed_control: None,
+            divider_dragging: false,
+            last_row_press: None,
         };
         if !args.is_empty() {
             let path = if args[0] == "open" && args.len() > 1 {
@@ -381,6 +401,233 @@ impl FilesApp {
         }
     }
 
+    /// Attach listing delivery and directory-monitor timers to the shared
+    /// service loop. Idle hosts with no browser windows do no timer work.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        service.set_hooks(
+            ServiceHooks::new()
+                .with_poll(|app: &mut Self| app.poll_listings())
+                .with_tick(|app: &mut Self, now_ms: u64| {
+                    if !app.registry.is_empty() {
+                        app.tick(now_ms);
+                    }
+                }),
+        );
+    }
+
+    /// Wrap the app in the shared service loop with listing and monitor
+    /// timers attached.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        Self::attach_service_hooks(&mut service);
+        Ok(service)
+    }
+
+    fn control_for_id(window: &BrowserWindow, id: u64) -> Option<BrowserControl> {
+        let _ = window;
+        BrowserControl::ALL
+            .into_iter()
+            .find(|control| control.id() == id)
+    }
+
+    fn pointer_hit(&self, window_id: u64, x: f64, y: f64) -> Option<WidgetId> {
+        let window = self.registry.get(window_id)?;
+        let layout = crate::render::compute_layout(window);
+        layout.hit_map(window).hit(Point::new(x, y))
+    }
+
+    fn update_divider_drag(&mut self, window_id: u64, x: f64) {
+        let Some(window) = self.registry.get(window_id) else {
+            return;
+        };
+        let body_right = window.width.max(520.0);
+        let asked = (body_right - x - 1.0 - PANED_STRIP).max(0.0);
+        let preview_store = &mut self.preview_store;
+        let Some(window) = self.registry.get_mut(window_id) else {
+            return;
+        };
+        let outcome = crate::preview::divider_drag(asked, &mut window.preview_session, preview_store);
+        window.preview_settings = preview_store.settings();
+        window.sync_preview_layout();
+        window.follow_preview();
+        if outcome.folded {
+            self.divider_dragging = false;
+        }
+    }
+
+    fn handle_pointer(&mut self, window_id: u64, kind: PointerKind, x: f64, y: f64) -> bool {
+        if self.registry.get(window_id).is_none() {
+            return false;
+        }
+        match kind {
+            PointerKind::Motion | PointerKind::Enter => {
+                let hit = self.pointer_hit(window_id, x, y);
+                let control = hit.and_then(|id| {
+                    self.registry
+                        .get(window_id)
+                        .and_then(|window| Self::control_for_id(window, id.0))
+                });
+                let row = hit.and_then(|id| {
+                    (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize)
+                });
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.hover_control = control;
+                    window.hover_row = row;
+                    window.header_state.hovered = control.map(|value| WidgetId(value.id()));
+                }
+                if self.divider_dragging {
+                    self.update_divider_drag(window_id, x);
+                }
+                true
+            }
+            PointerKind::Leave => {
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.hover_control = None;
+                    window.hover_row = None;
+                    window.header_state.hovered = None;
+                }
+                true
+            }
+            PointerKind::Press(button) if button == POINTER_PRIMARY => {
+                let Some(id) = self.pointer_hit(window_id, x, y) else {
+                    return false;
+                };
+                if id.0 == HIT_PREVIEW_DIVIDER {
+                    self.divider_dragging = true;
+                    self.update_divider_drag(window_id, x);
+                    return true;
+                }
+                if let Some(control) = self
+                    .registry
+                    .get(window_id)
+                    .and_then(|window| Self::control_for_id(window, id.0))
+                {
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        window.pressed_control = Some(control);
+                    }
+                    self.pointer_pressed_control = Some((window_id, id.0));
+                    return true;
+                }
+                if id.0 >= HIT_ROW_BASE {
+                    let index = (id.0 - HIT_ROW_BASE) as usize;
+                    let now = Instant::now();
+                    let double = matches!(
+                        self.last_row_press,
+                        Some((last_window, last_index, at))
+                            if last_window == window_id
+                                && last_index == index
+                                && now.duration_since(at).as_millis() <= u128::from(DOUBLE_CLICK_MS)
+                    );
+                    if double {
+                        self.last_row_press = None;
+                        let _ = self.activate_row(window_id, index);
+                    } else {
+                        self.last_row_press = Some((window_id, index, now));
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            window.click_row(index);
+                        }
+                    }
+                    return true;
+                }
+                if id.0 == HIT_COLUMN_HEADER {
+                    let key = self.registry.get(window_id).and_then(|window| {
+                        let columns = crate::render::compute_layout(window).columns?;
+                        let point = Point::new(x, y);
+                        let inside = |rect: Rect| {
+                            point.x >= rect.x
+                                && point.x < rect.right()
+                                && point.y >= rect.y
+                                && point.y < rect.bottom()
+                        };
+                        if inside(columns.name_header) {
+                            Some(SortKey::Name)
+                        } else if columns.size_header.is_some_and(inside) {
+                            Some(SortKey::Size)
+                        } else if columns.modified_header.is_some_and(inside) {
+                            Some(SortKey::Modified)
+                        } else {
+                            None
+                        }
+                    });
+                    if let (Some(key), Some(window)) = (key, self.registry.get_mut(window_id)) {
+                        window.sort_by_column(key);
+                    }
+                    return true;
+                }
+                id.0 == HIT_PATH_ENTRY || id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+            }
+            PointerKind::Release(button) if button == POINTER_PRIMARY => {
+                if self.divider_dragging {
+                    self.update_divider_drag(window_id, x);
+                    self.divider_dragging = false;
+                    return true;
+                }
+                let hit = self.pointer_hit(window_id, x, y);
+                let pressed = self.pointer_pressed_control.take();
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.pressed_control = None;
+                }
+                if let Some((pressed_window, control_id)) = pressed {
+                    if pressed_window == window_id && hit.is_some_and(|id| id.0 == control_id) {
+                        let control = self
+                            .registry
+                            .get(window_id)
+                            .and_then(|window| Self::control_for_id(window, control_id));
+                        if let Some(control) = control {
+                            let _ = self.handle_control(window_id, control);
+                        }
+                    }
+                    return true;
+                }
+                let Some(id) = hit else {
+                    return false;
+                };
+                if id.0 == HIT_PREVIEW_OPEN {
+                    let target = self.registry.get(window_id).and_then(|window| {
+                        window
+                            .preview
+                            .current
+                            .as_ref()
+                            .map(|entry| entry.path.clone())
+                    });
+                    if let Some(path) = target {
+                        let _ = self.activate_preview_open(window_id, &path);
+                    }
+                    return true;
+                }
+                if (HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                    let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+                    let target = self.registry.get(window_id).and_then(|window| {
+                        crate::render::compute_layout(window)
+                            .segments
+                            .get(index)
+                            .map(|segment| segment.target.clone())
+                    });
+                    if let Some(target) = target {
+                        self.click_segment(window_id, &target);
+                    }
+                    return true;
+                }
+                true
+            }
+            PointerKind::Axis { dy, .. } => {
+                let hit = self.pointer_hit(window_id, x, y);
+                if hit.is_some_and(|id| id.0 == HIT_LIST) {
+                    if let Some(window) = self.registry.get_mut(window_id) {
+                        let moved = window.scroll.scroll_by(-dy * WHEEL_STEP);
+                        if moved {
+                            window.hover_row = None;
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            PointerKind::Press(_) | PointerKind::Release(_) => false,
+        }
+    }
+
     /// Launch one resolved action and report a launch failure on the window.
     pub fn launch_action(&mut self, window_id: u64, action: &RowAction) -> Result<(), String> {
         let router = router_path(&self.home_string());
@@ -578,7 +825,10 @@ impl WindowApplication for FilesApp {
                 };
                 let _ = self.handle_key(id, key, mods);
             }
-            WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                self.handle_pointer(id, *kind, *x, *y);
+            }
+            WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
         }
     }
 
@@ -609,5 +859,220 @@ impl ConfigApp for FilesApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use tinshell_app::{AppIdentity, WindowBridge, WindowId, WindowPresenter, HostError};
+    use tinshell_ipc::{Call, Request};
+    use tinshell_paths::{MapEnv, Paths};
+    use tinshell_window::{InputRegion, KeyboardInteractivity, WindowSpec};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-app-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn env_for(dir: &Path) -> AppEnv {
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let map = MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with("TINSHELL_GREETER_DIR", dir.join("greeter").to_string_lossy())
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with("TINSHELL_CRASH_LOG", dir.join("crash.log").to_string_lossy());
+        AppEnv {
+            identity: AppIdentity::development("files", "files"),
+            paths: Paths::resolve(&map).unwrap(),
+        }
+    }
+
+    #[derive(Default)]
+    struct FakePresenter {
+        next: u32,
+    }
+
+    impl WindowPresenter for FakePresenter {
+        fn create_window(&mut self, _spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+            self.next += 1;
+            Ok(WindowId(self.next))
+        }
+        fn present(&mut self, _window: WindowId, _surface: &ImageSurface) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn set_input_region(&mut self, _w: WindowId, _r: &InputRegion) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn set_keyboard_mode(
+            &mut self,
+            _w: WindowId,
+            _m: KeyboardInteractivity,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn set_visible(&mut self, _w: WindowId, _v: bool) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn destroy_window(&mut self, _w: WindowId) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn pointer(window: WindowId, kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window,
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn center(rect: Rect) -> (f64, f64) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    #[test]
+    fn pointer_click_selects_rows_and_drives_controls_and_divider() {
+        let dir = scratch("pointer");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(work.join("beta.txt"), b"b").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let window = app.registry.get(id).unwrap();
+        let layout = crate::render::compute_layout(window);
+        let row = crate::render::row_rect(layout.list.unwrap(), 1, 0.0);
+        let (x, y) = center(row);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y);
+        assert_eq!(app.registry.get(id).unwrap().selection, Some(1));
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y);
+
+        let hidden = app
+            .registry
+            .get(id)
+            .and_then(|window| crate::render::compute_layout(window).control_rect(BrowserControl::Hidden))
+            .unwrap();
+        let (cx, cy) = center(hidden);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), cx, cy);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), cx, cy);
+        assert!(app.show_hidden());
+        let preview = app
+            .registry
+            .get(id)
+            .and_then(|window| crate::render::compute_layout(window).control_rect(BrowserControl::Preview))
+            .unwrap();
+        let (px, py) = center(preview);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), px, py);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), px, py);
+        assert!(app.registry.get(id).unwrap().preview.enabled);
+        let before = app.preview_settings().width;
+        let divider = app
+            .registry
+            .get(id)
+            .and_then(|window| crate::render::compute_layout(window).divider_x)
+            .unwrap();
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
+        app.handle_pointer(id, PointerKind::Motion, divider - 60.0, 150.0);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), divider - 60.0, 150.0);
+        assert_ne!(app.preview_settings().width, before);
+
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let window_id = bridge.window_id(&format!("files-{id}")).unwrap();
+        let column = app
+            .registry
+            .get(id)
+            .and_then(|window| crate::render::compute_layout(window).columns)
+            .map(|columns| columns.name_header)
+            .unwrap();
+        let (hx, hy) = center(column);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer(window_id, PointerKind::Motion, hx, hy),
+            )
+            .unwrap();
+        assert_eq!(app.registry.get(id).unwrap().hover_row, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn double_click_navigates_into_a_directory_and_service_hook_delivers_listing() {
+        let dir = scratch("dbl");
+        let work = dir.join("work");
+        let sub = work.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inside.txt"), b"x").unwrap();
+        let env = env_for(&dir);
+        let mut app = FilesApp::mount(env.clone(), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let window = app.registry.get(id).unwrap();
+        let row_index = window.rows.iter().position(|entry| entry.name == "sub").unwrap();
+        let layout = crate::render::compute_layout(window);
+        let row = crate::render::row_rect(layout.list.unwrap(), row_index, 0.0);
+        let (x, y) = center(row);
+        for _ in 0..2 {
+            app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y);
+            app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(app.registry.get(id).unwrap().path, sub.to_string_lossy());
+
+        let mut service = FilesApp::mount(env, &[]).unwrap().service().unwrap();
+        let request = Request::new(
+            1,
+            Call::Invoke {
+                argv: vec![
+                    "files".to_string(),
+                    "new".to_string(),
+                    work.to_string_lossy().into_owned(),
+                ],
+            },
+        );
+        let (response, _) = service.handle_request(&request);
+        assert_eq!(response.reply, tinshell_ipc::Reply::text("ok"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+            if service
+                .state
+                .registry
+                .windows()
+                .iter()
+                .any(|window| !window.rows.is_empty())
+            {
+                break;
+            }
+        }
+        assert!(
+            service
+                .state
+                .registry
+                .windows()
+                .iter()
+                .any(|window| window.rows.iter().any(|entry| entry.name == "sub"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

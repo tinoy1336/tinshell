@@ -186,6 +186,10 @@ impl BrowserLayout {
                 map.push(HitRegion::new(WidgetId(1000 + index as u64), row));
             }
         }
+        if let Some(divider_x) = self.divider_x {
+            let divider = Rect::new(divider_x - 4.0, self.body.y, 9.0, self.body.height);
+            map.push(HitRegion::new(WidgetId(400), divider));
+        }
         if let Some(preview) = &self.preview
             && let Some(button) = preview.open_button
         {
