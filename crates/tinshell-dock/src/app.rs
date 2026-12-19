@@ -1,6 +1,7 @@
 //! Dock app state and mount entry.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, OutputId, OutputInfo, Service, ServiceError,
@@ -116,6 +117,7 @@ pub struct DockApp {
     pub live: LiveState,
     pub models: LiveModels,
     pub clock_lanes: ClockLaneState,
+    pub scene_fingerprint: u64,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -184,6 +186,7 @@ impl DockApp {
             live: LiveState::new(),
             models: LiveModels::new(),
             clock_lanes: ClockLaneState::default(),
+            scene_fingerprint: 0,
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -563,6 +566,29 @@ impl DockApp {
         for (key, sample) in fresh {
             self.samples.insert(key, sample);
         }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", self.samples).hash(&mut hasher);
+        for entry in self.row.entries() {
+            entry.name.hash(&mut hasher);
+            entry.slot.to_bits().hash(&mut hasher);
+            entry.hidden.hash(&mut hasher);
+            entry.suppressed.hash(&mut hasher);
+            entry.panel_open.hash(&mut hasher);
+            entry.panel_oh.to_bits().hash(&mut hasher);
+            entry.region_oh.to_bits().hash(&mut hasher);
+            entry.appear.to_bits().hash(&mut hasher);
+        }
+        self.menus.open.map(|kind| kind.label()).hash(&mut hasher);
+        self.clock.time.hh.hash(&mut hasher);
+        self.clock.time.mm.hash(&mut hasher);
+        self.clock.fade.to_bits().hash(&mut hasher);
+        self.clock.readout.hash(&mut hasher);
+        self.clock.panel_toggled.hash(&mut hasher);
+        self.clock.cursor_in_overflow.hash(&mut hasher);
+        self.row.overflow_caret_rot().to_bits().hash(&mut hasher);
+        self.live.panel.growth.to_bits().hash(&mut hasher);
+        self.live.panel.closing.hash(&mut hasher);
+        self.scene_fingerprint = hasher.finish();
     }
 
     fn overflow_sample(&self, growth: f64, panel_open: bool) -> crate::render::StepSample {

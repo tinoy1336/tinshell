@@ -1326,7 +1326,7 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.next_deadline_ms())
-                .redraw_at_deadline()
+                .on_fingerprint(|app: &DockApp| app.scene_fingerprint)
                 .on_quit(|app: &mut DockApp| app.quit_requested);
             Ok(boxed.into_host())
         }

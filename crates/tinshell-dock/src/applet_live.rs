@@ -2060,18 +2060,19 @@ pub fn execute_step_action(
 
 pub fn format_elapsed(seconds: i64) -> String {
     let seconds = seconds.max(0);
-    let days = seconds / 86_400;
-    let hours = (seconds % 86_400) / 3_600;
-    let minutes = (seconds % 3_600) / 60;
-    if days > 0 {
-        format!("{days}d")
-    } else if hours > 0 {
-        format!("{hours}h")
-    } else if minutes > 0 {
-        format!("{minutes}m")
-    } else {
-        format!("{seconds}s")
+    if seconds < 60 {
+        return format!("{seconds}s");
     }
+    let minutes = ((seconds as f64) / 60.0).round() as i64;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = ((seconds as f64) / 3600.0).round() as i64;
+    if hours < 100 {
+        return format!("{hours}h");
+    }
+    let days = ((seconds as f64) / 86_400.0).round() as i64;
+    format!("{days}d")
 }
 
 impl PerformanceLive {
