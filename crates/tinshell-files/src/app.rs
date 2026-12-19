@@ -1,6 +1,7 @@
 //! Files app state, window registry, lazily started listing results and
 //! promptd completion.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
@@ -15,8 +16,8 @@ use tinshell_ui::input::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
 use crate::actions::{
-    ProcessRunner, PromptRequest, RowAction, SystemRunner, confirm_accepted, launch_row_action,
-    prompt_input, router_path,
+    ProcessRunner, PromptRequest, RowAction, RunResult, SystemRunner, confirm_accepted,
+    launch_row_action, prompt_input, router_path,
 };
 use crate::browser::{
     BrowserControl, BrowserKeyOutcome, BrowserOptions, BrowserRegistry, BrowserWindow,
@@ -52,7 +53,10 @@ pub struct FilesApp {
     pointer_pressed_control: Option<(u64, u64)>,
     divider_dragging: bool,
     last_row_press: Option<(u64, usize, Instant)>,
+    prompt_inflight: Option<(PendingPrompt, Receiver<Result<RunResult, String>>)>,
 }
+
+const PROMPT_TIMEOUT_MS: u64 = 600_000;
 
 const POINTER_PRIMARY: u32 = 0x110;
 const HIT_PATH_ENTRY: u64 = 9;
@@ -86,6 +90,7 @@ impl FilesApp {
             pointer_pressed_control: None,
             divider_dragging: false,
             last_row_press: None,
+            prompt_inflight: None,
         };
         if !args.is_empty() {
             let path = if args[0] == "open" && args.len() > 1 {
@@ -233,6 +238,7 @@ impl FilesApp {
     pub fn close_all_windows(&mut self) {
         self.registry.close_all();
         self.pending_prompts.clear();
+        self.prompt_inflight = None;
     }
 
     /// Apply config, state and preview settings to every open window.
@@ -302,6 +308,43 @@ impl FilesApp {
         Some(self.queue_prompt(request))
     }
 
+    fn apply_prompt_result(&mut self, request: PromptRequest, result: Result<RunResult, String>) {
+        let window_id = request.window_id();
+        match result {
+            Err(_) => {
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.set_error(Some(request.failure_message()));
+                }
+            }
+            Ok(result) => match request {
+                PromptRequest::ConfirmTrash {
+                    path, use_trash, ..
+                } => {
+                    if confirm_accepted(&result.stdout) {
+                        let hub = &self.hub;
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            let _ = window.remove_entry(&path, use_trash, hub);
+                        }
+                    }
+                }
+                PromptRequest::NewFolder { .. } => {
+                    if let Some(name) = prompt_input(&result.stdout) {
+                        let hub = &self.hub;
+                        let error = match self.registry.get_mut(window_id) {
+                            Some(window) => window.mkdir(&name, hub).err(),
+                            None => None,
+                        };
+                        if let Some(error) = error
+                            && let Some(window) = self.registry.get_mut(window_id)
+                        {
+                            window.set_error(Some(error));
+                        }
+                    }
+                }
+            },
+        }
+    }
+
     /// Run one pending prompt through `runner` and apply its answer.
     pub fn run_prompt(&mut self, id: u64, runner: &mut dyn ProcessRunner) -> Result<(), String> {
         let Some(index) = self
@@ -316,44 +359,50 @@ impl FilesApp {
         let router = router_path(&self.home_string());
         let argv = request.argv(&router);
         let result = runner.run(&argv, None);
-        let Some(window_id) = Some(request.window_id()) else {
-            return Ok(());
-        };
-        match result {
-            Err(_) => {
-                if let Some(window) = self.registry.get_mut(window_id) {
-                    window.set_error(Some(request.failure_message()));
+        self.apply_prompt_result(request, result);
+        Ok(())
+    }
+
+    /// Run queued prompts off the event loop so a dialog in the same host
+    /// does not deadlock the loop that serves it.
+    pub fn process_prompts(&mut self) {
+        if let Some((_, receiver)) = &self.prompt_inflight {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    if let Some((prompt, _)) = self.prompt_inflight.take() {
+                        self.apply_prompt_result(prompt.request, result);
+                    }
                 }
-                Ok(())
+                Err(TryRecvError::Disconnected) => {
+                    if let Some((prompt, _)) = self.prompt_inflight.take() {
+                        self.apply_prompt_result(
+                            prompt.request,
+                            Err("prompt runner stopped".to_string()),
+                        );
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
             }
-            Ok(result) => {
-                match request {
-                    PromptRequest::ConfirmTrash {
-                        path, use_trash, ..
-                    } => {
-                        if confirm_accepted(&result.stdout) {
-                            let hub = &self.hub;
-                            if let Some(window) = self.registry.get_mut(window_id) {
-                                let _ = window.remove_entry(&path, use_trash, hub);
-                            }
-                        }
-                    }
-                    PromptRequest::NewFolder { .. } => {
-                        if let Some(name) = prompt_input(&result.stdout) {
-                            let hub = &self.hub;
-                            let error = match self.registry.get_mut(window_id) {
-                                Some(window) => window.mkdir(&name, hub).err(),
-                                None => None,
-                            };
-                            if let Some(error) = error
-                                && let Some(window) = self.registry.get_mut(window_id)
-                            {
-                                window.set_error(Some(error));
-                            }
-                        }
-                    }
-                }
-                Ok(())
+        }
+        if self.prompt_inflight.is_none() && !self.pending_prompts.is_empty() {
+            let prompt = self.pending_prompts.remove(0);
+            let router = router_path(&self.home_string());
+            let argv = prompt.request.argv(&router);
+            let (sender, receiver) = channel();
+            let spawned = std::thread::Builder::new()
+                .name("tinshell-files-prompt".to_string())
+                .spawn(move || {
+                    let mut runner = SystemRunner;
+                    let result = runner.run(&argv, Some(PROMPT_TIMEOUT_MS));
+                    let _ = sender.send(result);
+                });
+            if spawned.is_ok() {
+                self.prompt_inflight = Some((prompt, receiver));
+            } else {
+                self.apply_prompt_result(
+                    prompt.request,
+                    Err("prompt runner unavailable".to_string()),
+                );
             }
         }
     }
@@ -406,7 +455,10 @@ impl FilesApp {
     pub fn attach_service_hooks(service: &mut Service<Self>) {
         service.set_hooks(
             ServiceHooks::new()
-                .with_poll(|app: &mut Self| app.poll_listings())
+                .with_poll(|app: &mut Self| {
+                    app.poll_listings();
+                    app.process_prompts();
+                })
                 .with_tick(|app: &mut Self, now_ms: u64| {
                     if !app.registry.is_empty() {
                         app.tick(now_ms);
@@ -1073,6 +1125,47 @@ mod tests {
                 .iter()
                 .any(|window| window.rows.iter().any(|entry| entry.name == "sub"))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_prompt_worker_answers_without_blocking_the_loop() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("prompt-worker");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let target = work.join("gone.txt");
+        std::fs::write(&target, b"x").unwrap();
+        let env = env_for(&dir);
+        let bin = env.paths.home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let router = bin.join("tinshell-route");
+        std::fs::write(&router, "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+        let mut perms = std::fs::metadata(&router).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&router, perms).unwrap();
+        let mut app = FilesApp::mount(env, &[]).unwrap();
+        app.config
+            .set("trash.useTrash", serde_json::json!(false))
+            .unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let index = app
+            .registry
+            .get(id)
+            .unwrap()
+            .rows
+            .iter()
+            .position(|entry| entry.name == "gone.txt")
+            .unwrap();
+        app.registry.get_mut(id).unwrap().select(Some(index));
+        app.trash_active().unwrap();
+        let mut service = app.service().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && target.exists() {
+            let _ = service.poll(Some(Duration::from_millis(10))).unwrap();
+        }
+        assert!(!target.exists(), "prompt answer was never applied");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
