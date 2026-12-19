@@ -1276,6 +1276,134 @@ mod tests {
     }
 
     #[test]
+    fn lock_render_failure_stays_isolated_to_one_output() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            app.output_event(&OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+            });
+        }
+        app.window_event("greeter-0", &char_key_event('a'));
+        app.window_event("greeter-1", &char_key_event('b'));
+        let mut normal0 = app.render_window("greeter-0", 800, 600, 1.0).unwrap();
+        let normal0_pixels = normal0.data().unwrap().to_vec();
+        let mut normal1 = app.render_window("greeter-1", 1024, 768, 1.0).unwrap();
+        let normal1_pixels = normal1.data().unwrap().to_vec();
+        app.lock_render_failures
+            .insert("greeter-0".to_string(), "card broken".to_string());
+        let mut fallback0 = app.render_window("greeter-0", 800, 600, 1.0).unwrap();
+        let fallback0_pixels = fallback0.data().unwrap().to_vec();
+        assert_eq!((fallback0.width(), fallback0.height()), (800, 600));
+        assert_ne!(fallback0_pixels, normal0_pixels);
+        assert!(app.lock_surface_plans["greeter-0"].is_minimal());
+        let mut still1 = app.render_window("greeter-1", 1024, 768, 1.0).unwrap();
+        assert_eq!(still1.data().unwrap().to_vec(), normal1_pixels);
+        assert!(!app.lock_surface_plans.contains_key("greeter-1"));
+        assert_eq!(app.card_for_window("greeter-0").password.text(), "a");
+        assert_eq!(app.card_for_window("greeter-1").password.text(), "b");
+        app.lock_render_failures.remove("greeter-0");
+        let mut recovered0 = app.render_window("greeter-0", 800, 600, 1.0).unwrap();
+        assert_eq!(recovered0.data().unwrap().to_vec(), normal0_pixels);
+        assert!(!app.lock_surface_plans.contains_key("greeter-0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_pointer_events_route_to_the_hovered_output_card() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        for id in [1u32, 2] {
+            app.output_event(&OutputEvent {
+                output: tinshell_app::OutputInfo {
+                    id: tinshell_app::OutputId(id),
+                    ..Default::default()
+                },
+            });
+        }
+        app.window_event(
+            "greeter-0",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 800,
+                height: 600,
+            },
+        );
+        app.window_event(
+            "greeter-1",
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(2),
+                width: 1024,
+                height: 768,
+            },
+        );
+        let layout1 = app.card_layout_for_key("greeter-1");
+        let eye = layout1.eye;
+        app.window_event(
+            "greeter-1",
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(2),
+                kind: PointerKind::Motion,
+                source: tinshell_app::InputSource::Pointer,
+                x: eye.x + eye.width / 2.0,
+                y: eye.y + eye.height / 2.0,
+            },
+        );
+        assert!(app.card_for_window("greeter-1").hovered.is_some());
+        assert!(app.card_for_window("greeter-0").hovered.is_none());
+        app.window_event(
+            "greeter-1",
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(2),
+                kind: PointerKind::Release(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: eye.x + eye.width / 2.0,
+                y: eye.y + eye.height / 2.0,
+            },
+        );
+        assert!(app.card_for_window("greeter-1").password_visible());
+        assert!(!app.card_for_window("greeter-0").password_visible());
+        let layout0 = app.card_layout_for_key("greeter-0");
+        let field = layout0.password_field;
+        app.window_event(
+            "greeter-0",
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Release(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: field.x + field.width / 2.0,
+                y: field.y + field.height / 2.0,
+            },
+        );
+        assert_eq!(
+            app.card_for_window("greeter-0").focus,
+            crate::login::CardFocus::Password
+        );
+        assert_eq!(
+            app.card_for_window("greeter-1").focus,
+            crate::login::CardFocus::Password
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn lock_close_event_marks_the_lock_failed_and_quits() {
         let environment = env();
         let dir = environment
