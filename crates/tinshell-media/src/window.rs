@@ -819,6 +819,27 @@ impl MediaWindowState {
         self.autofill.on_input(text);
     }
 
+    pub fn edit_push(&mut self, text: &str) {
+        if !self.editing {
+            return;
+        }
+        self.edit_text.push_str(text);
+        let current = self.edit_text.clone();
+        self.autofill.on_input(&current);
+    }
+
+    pub fn edit_backspace(&mut self) -> bool {
+        if !self.editing {
+            return false;
+        }
+        if self.edit_text.pop().is_none() {
+            return false;
+        }
+        let current = self.edit_text.clone();
+        self.autofill.on_input(&current);
+        true
+    }
+
     pub fn edit_tab(&mut self, shift: bool) -> Option<AutofillResult> {
         if !is_path_shaped(&self.edit_text) {
             return None;

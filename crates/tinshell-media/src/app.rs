@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, WindowApplication, WindowBinding,
-    WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
+    TouchPhase, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
+use tinshell_draw::Point;
 
 use crate::active::ActiveMedia;
 use crate::cache::StillCache;
@@ -27,7 +28,10 @@ use crate::window::{
 use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
 use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
 
-use crate::render::{MediaHover, MediaRenderInput, draw_media_window};
+use crate::render::{
+    NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON, MediaHover, MediaLayout, MediaRenderInput,
+    draw_media_window, media_hit_map, media_layout_for_state,
+};
 use crate::style::MediaStyle;
 
 /// Factory for one window's playback backend. A window owns its backend from
@@ -138,6 +142,24 @@ impl MediaApp {
 
     pub fn set_backend_factory(&mut self, factory: BackendFactory) {
         self.factory = factory;
+    }
+
+    /// Attach transport ticking to the shared service loop. No window means
+    /// no timer work.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        service.set_hooks(ServiceHooks::new().with_tick(|app: &mut Self, now_ms: u64| {
+            if !app.windows.is_empty() {
+                app.tick(now_ms as f64);
+            }
+        }));
+    }
+
+    /// Wrap the app in the shared service loop with transport ticking attached.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        Self::attach_service_hooks(&mut service);
+        Ok(service)
     }
 
     pub fn mount_lazy(&mut self) -> Result<(), String> {
@@ -510,6 +532,144 @@ impl MediaApp {
 
     pub fn refresh_view(&mut self) {
         self.now_ms = self.now_ms.max(0.0);
+    }
+
+    fn layout_for(&self, id: usize) -> Option<MediaLayout> {
+        let window = self.window(id)?;
+        let style = MediaStyle::from_store(&self.config);
+        let ui = UiStyle::builtin();
+        Some(media_layout_for_state(
+            &window.state,
+            &style,
+            &ui,
+            window.state.view_w,
+            window.state.view_h,
+        ))
+    }
+
+    fn finish_edit_window(&mut self, id: usize, commit: bool) -> EditOutcome {
+        let Some(window) = self.window_mut(id) else {
+            return EditOutcome::Unchanged;
+        };
+        let outcome = window.state.end_edit(commit);
+        if let EditOutcome::Load(path) = &outcome {
+            self.load_into(id, path);
+        }
+        outcome
+    }
+
+    fn handle_media_pointer(&mut self, id: usize, kind: PointerKind, x: f64, y: f64) -> bool {
+        let Some(layout) = self.layout_for(id) else {
+            return false;
+        };
+        let hit = media_hit_map(&layout).hit(Point::new(x, y));
+        let auto_hide = self.auto_hide_ms();
+        let now = self.now_ms;
+        let seek = layout.seek;
+        match kind {
+            PointerKind::Motion | PointerKind::Enter => {
+                let mut seek_seconds = None;
+                let mut rate = None;
+                if let Some(window) = self.window_mut(id) {
+                    window.state.hover_name = hit == Some(NAME_BUTTON);
+                    window.state.hover_zoom = hit == Some(ZOOM_BUTTON);
+                    window.state.on_motion(now, auto_hide);
+                    if window.state.scrubbing
+                        && let Some(seek) = seek
+                    {
+                        let update = window.state.update_scrub(
+                            x - seek.x,
+                            y - seek.y,
+                            seek.width,
+                            0.0,
+                            seek.height,
+                        );
+                        seek_seconds = update.seek_seconds;
+                        rate = update.rate;
+                    }
+                }
+                if let Some(window) = self.window_mut(id) {
+                    if let Some(seconds) = seek_seconds {
+                        window.pipeline.seek_seconds(seconds);
+                    }
+                    if let Some(rate) = rate {
+                        window.pipeline.set_speed(rate);
+                    }
+                }
+                true
+            }
+            PointerKind::Leave => {
+                if let Some(window) = self.window_mut(id) {
+                    window.state.hover_name = false;
+                    window.state.hover_zoom = false;
+                }
+                true
+            }
+            PointerKind::Press(button) if button == 0x110 => {
+                if hit == Some(NAME_BUTTON) {
+                    if let Some(window) = self.window_mut(id) {
+                        window.state.begin_edit();
+                    }
+                    return true;
+                }
+                if hit == Some(ZOOM_BUTTON) {
+                    if let Some(window) = self.window_mut(id) {
+                        let action = if matches!(window.state.zoom, crate::zoom::Zoom::Fit) {
+                            crate::zoom::ZoomAction::Actual
+                        } else {
+                            crate::zoom::ZoomAction::Fit
+                        };
+                        window.state.set_zoom(action);
+                    }
+                    return true;
+                }
+                if hit == Some(SEEK_CATCHER)
+                    && let Some(seek) = seek
+                {
+                    let speed = self
+                        .window(id)
+                        .map(|window| window.pipeline.status().speed)
+                        .unwrap_or(1.0);
+                    let mut seek_seconds = None;
+                    if let Some(window) = self.window_mut(id) {
+                        seek_seconds = window
+                            .state
+                            .begin_scrub(x - seek.x, seek.width, speed);
+                    }
+                    if let Some(seconds) = seek_seconds
+                        && let Some(window) = self.window_mut(id)
+                    {
+                        window.pipeline.seek_seconds(seconds);
+                    }
+                    return true;
+                }
+                if let Some(window) = self.window_mut(id) {
+                    window.state.on_motion(now, auto_hide);
+                }
+                true
+            }
+            PointerKind::Release(button) if button == 0x110 => {
+                let mut rate = None;
+                if let Some(window) = self.window_mut(id)
+                    && window.state.scrubbing
+                {
+                    rate = window.state.end_scrub();
+                }
+                if let Some(rate) = rate
+                    && let Some(window) = self.window_mut(id)
+                {
+                    window.pipeline.set_speed(rate);
+                }
+                true
+            }
+            PointerKind::Axis { dy, .. } => {
+                if let Some(window) = self.window_mut(id) {
+                    return window.state.apply_scroll(dy, false);
+                }
+                false
+            }
+            PointerKind::Press(_) | PointerKind::Release(_) => true,
+        }
     }
 
     pub fn set_active_zoom(&mut self, action: crate::zoom::ZoomAction) -> bool {
@@ -955,6 +1115,54 @@ impl WindowApplication for MediaApp {
                     alt: modifiers.alt,
                     super_key: modifiers.super_key,
                 };
+                let editing = self
+                    .window(id)
+                    .is_some_and(|window| window.state.editing);
+                if editing {
+                    let plain_text = !mods.ctrl
+                        && !mods.alt
+                        && !mods.super_key
+                        && utf8
+                            .as_deref()
+                            .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| !ch.is_control()));
+                    let mut commit: Option<bool> = None;
+                    if let Some(window) = self.window_mut(id) {
+                        match key {
+                            Key::Escape => commit = Some(false),
+                            Key::Enter => commit = Some(true),
+                            Key::Tab => {
+                                let _ = window.state.edit_tab(mods.shift);
+                            }
+                            Key::Backspace => {
+                                window.state.edit_backspace();
+                            }
+                            Key::Right => {
+                                if window.state.edit_accept().is_none() {
+                                    let _ = window.state.edit_text.chars().count();
+                                }
+                            }
+                            Key::Character(ch) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                                if let Some(text) = utf8.as_deref().filter(|text| {
+                                    !text.is_empty() && text.chars().all(|ch| !ch.is_control())
+                                }) {
+                                    window.state.edit_push(text);
+                                } else {
+                                    window.state.edit_push(&ch.to_string());
+                                }
+                            }
+                            _ if plain_text => {
+                                if let Some(text) = utf8.as_deref() {
+                                    window.state.edit_push(text);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(commit) = commit {
+                        let _ = self.finish_edit_window(id, commit);
+                    }
+                    return;
+                }
                 let outcome = self
                     .window_mut(id)
                     .map(|window| window.state.handle_key(key, mods));
@@ -972,22 +1180,20 @@ impl WindowApplication for MediaApp {
                 }
             }
             WindowEvent::Pointer { kind, x, y, .. } => {
-                let auto_hide = self.auto_hide_ms();
-                let now = self.now_ms;
-                if let Some(window) = self.window_mut(id) {
-                    match kind {
-                        PointerKind::Motion | PointerKind::Enter => {
-                            let _ = (x, y);
-                            window.state.on_motion(now, auto_hide);
-                        }
-                        PointerKind::Axis { dy, .. } => {
-                            window.state.apply_scroll(*dy, false);
-                        }
-                        PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Leave => {}
-                    }
+                self.handle_media_pointer(id, *kind, *x, *y);
+            }
+            WindowEvent::Touch { phase, x, y, .. } => {
+                let mapped = match phase {
+                    TouchPhase::Down => Some(PointerKind::Press(0x110)),
+                    TouchPhase::Motion => Some(PointerKind::Motion),
+                    TouchPhase::Up => Some(PointerKind::Release(0x110)),
+                    TouchPhase::Cancel => Some(PointerKind::Leave),
+                };
+                if let Some(kind) = mapped {
+                    self.handle_media_pointer(id, kind, *x, *y);
                 }
             }
-            WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+            WindowEvent::Key { .. } => {}
         }
     }
 
@@ -1240,6 +1446,120 @@ mod tests {
         assert!(state.close_active());
         assert!(state.take_unload_request());
         assert!(!state.take_unload_request());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn window_pointer(kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn window_key(utf8: &str, keysym: Option<u32>) -> WindowEvent {
+        WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym,
+            utf8: Some(utf8.to_string()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        }
+    }
+
+    fn center(rect: tinshell_draw::Rect) -> (f64, f64) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    #[test]
+    fn pointer_hover_clicks_zoom_filename_and_scrub_transport() {
+        let dir = scratch("pointer");
+        let image = photo(&dir);
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let viewer_id = state.active_window_id().unwrap();
+        let viewer_key = format!("media-{viewer_id}");
+        let layout = state.layout_for(viewer_id).unwrap();
+        let zoom = layout.zoom.unwrap();
+        let (zx, zy) = center(zoom);
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Motion, zx, zy));
+        assert!(state.window_state(viewer_id).unwrap().hover_zoom);
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Press(0x110), zx, zy));
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Release(0x110), zx, zy));
+        assert_eq!(state.window_state(viewer_id).unwrap().zoom_label(), "100%");
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Leave, 0.0, 0.0));
+        assert!(!state.window_state(viewer_id).unwrap().hover_zoom);
+
+        let name = state.layout_for(viewer_id).unwrap().name.unwrap();
+        let (nx, ny) = center(name);
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Press(0x110), nx, ny));
+        state.window_event(&viewer_key, &window_pointer(PointerKind::Release(0x110), nx, ny));
+        assert!(state.window_state(viewer_id).unwrap().editing);
+        let before = state.window_state(viewer_id).unwrap().edit_text.clone();
+        state.window_event(&viewer_key, &window_key("", Some(0xff08)));
+        assert_eq!(
+            state.window_state(viewer_id).unwrap().edit_text.chars().count(),
+            before.chars().count().saturating_sub(1)
+        );
+        state.window_event(&viewer_key, &window_key("x", Some(u32::from('x'))));
+        assert!(state.window_state(viewer_id).unwrap().edit_text.ends_with('x'));
+        state.window_event(&viewer_key, &window_key("\u{1b}", Some(0xff1b)));
+        assert!(!state.window_state(viewer_id).unwrap().editing);
+
+        state.open_path(Some(&track)).unwrap();
+        let audio_id = state.active_window_id().unwrap();
+        let audio_key = format!("media-{audio_id}");
+        state.window_state_mut(audio_id).unwrap().duration = Some(60.0);
+        state.window_state_mut(audio_id).unwrap().controls.visible = true;
+        let layout = state.layout_for(audio_id).unwrap();
+        let seek = layout.seek.unwrap();
+        let y = seek.y + seek.height / 2.0;
+        let x = seek.x + seek.width * 0.25;
+        state.window_event(&audio_key, &window_pointer(PointerKind::Press(0x110), x, y));
+        assert!(state.window_state(audio_id).unwrap().scrubbing);
+        state.window_event(
+            &audio_key,
+            &window_pointer(PointerKind::Motion, seek.x + seek.width * 0.75, y),
+        );
+        state.window_event(
+            &audio_key,
+            &window_pointer(PointerKind::Release(0x110), seek.x + seek.width * 0.75, y),
+        );
+        assert!(!state.window_state(audio_id).unwrap().scrubbing);
+        let position = state.active_status().unwrap().time_pos.unwrap();
+        assert!((position - 45.0).abs() < 2.0, "position was {position}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_hook_ticks_controls_and_pipeline_only_when_windows_exist() {
+        let dir = scratch("hook");
+        let track = audio(&dir, "a.mp3");
+        let mut state = app(&dir);
+        state.open_path(Some(&track)).unwrap();
+        let id = state.active_window_id().unwrap();
+        state.window_state_mut(id).unwrap().controls.visible = true;
+        state.window_state_mut(id).unwrap().controls.opacity = 1.0;
+        state.window_state_mut(id).unwrap().controls.hide_deadline_ms = Some(0.0);
+        let mut service = state.service().unwrap();
+        assert_eq!(service.state.now_ms, 0.0);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        assert!(service.state.now_ms > 0.0);
+        assert!(
+            service.state.window_state(id).unwrap().controls.opacity < 1.0
+                || service
+                    .state
+                    .window_state(id)
+                    .unwrap()
+                    .controls
+                    .hide_deadline_ms
+                    .is_none()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

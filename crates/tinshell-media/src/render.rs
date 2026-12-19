@@ -5,8 +5,8 @@ use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
-    HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle, WidgetId,
-    draw_text, fit_rect, measure_text, paint_image,
+    HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
+    WidgetId, draw_text, fit_rect, measure_text, paint_image,
 };
 
 use crate::animated::AnimationFrame;
@@ -64,6 +64,30 @@ impl Default for MediaLayout {
             picture: None,
         }
     }
+}
+
+/// Compute the layout for a live window without painting pixels.
+pub fn media_layout_for_state(
+    state: &MediaWindowState,
+    style: &MediaStyle,
+    ui: &UiStyle,
+    width: f64,
+    height: f64,
+) -> MediaLayout {
+    let input = MediaRenderInput {
+        state,
+        style,
+        ui,
+        still: None,
+        hover: MediaHover::default(),
+        width,
+        height,
+    };
+    let mut layout = MediaLayout::default();
+    let _ = HeadlessSurface::render(RenderTarget::new(width.max(1.0), height.max(1.0), 1.0), |canvas| {
+        layout = compute_media_layout(canvas, &input);
+    });
+    layout
 }
 
 /// Build interactive regions for a rendered layout.
