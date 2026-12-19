@@ -396,6 +396,32 @@ fn draw_live_glyph(
     );
 }
 
+pub(crate) fn paint_widget(
+    canvas: &Canvas,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    draw: impl FnOnce(&Canvas),
+) {
+    let recording = cairo::RecordingSurface::create(
+        cairo::Content::ColorAlpha,
+        Some(cairo::Rectangle::new(0.0, 0.0, width, height)),
+    )
+    .unwrap();
+    {
+        let cr = cairo::Context::new(&recording).unwrap();
+        let local = Canvas::new(&cr);
+        draw(&local);
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(x, y);
+    let _ = cr.set_source_surface(&recording, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
 fn paint_continuous_pill_local(canvas: &Canvas, config: &DockConfig, oh: f64, icon_centre: f64) {
     let icon_size = config.layout.icon_size;
     let pill_height = config.layout.pill_height;
@@ -504,19 +530,19 @@ fn draw_continuous_pill(
     let _ = cr.restore();
 }
 
-fn draw_live_entry(
+fn draw_live_entry_local(
     canvas: &Canvas,
-    scene: &DockScene<'_>,
-    entry: &SceneEntry,
+    config: &DockConfig,
+    name: &str,
     live: &LiveSample,
+    cx: f64,
+    cy: f64,
     skip_disc: bool,
 ) {
-    let config = scene.config;
     let size = config.layout.icon_size;
     let radius = size / 2.0;
-    let (x, y) = icon_xy_for(scene, entry);
-    let (cx, cy) = (x + radius, y + radius);
-    if entry.name == "volume" && !live.available {
+
+    if name == "volume" && !live.available {
         let dd = config.appearance.disabled_disc;
         let alpha = (dd.alpha - config.appearance.backdrop.alpha).clamp(0.0, 1.0);
         canvas.fill_circle(
@@ -586,7 +612,7 @@ fn draw_live_entry(
         }
     }
     if 1.0 - rf > 0.001 {
-        let text = if entry.name == "volume" {
+        let text = if name == "volume" {
             format_volume_readout(live.value)
         } else {
             format_brightness_readout(live.value)
@@ -910,43 +936,17 @@ fn icon_xy_for(scene: &DockScene<'_>, entry: &SceneEntry) -> (f64, f64) {
     }
 }
 
-fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
+fn generic_entry_local(
+    canvas: &Canvas,
+    scene: &DockScene<'_>,
+    entry: &SceneEntry,
+    cx: f64,
+    cy: f64,
+) {
     let config = scene.config;
     let size = config.layout.icon_size;
     let radius = size / 2.0;
     let sample = scene.samples.get(&entry.name);
-    let panel_open = entry.panel_open;
-    if let Some(visual) = sample.and_then(|sample| sample.visual.as_ref()) {
-        draw_visual_entry(canvas, scene, entry, visual);
-        return;
-    }
-    if let Some(live) = sample.and_then(|sample| sample.live.as_ref()) {
-        if panel_open {
-            draw_continuous_pill(canvas, config, scene.geometry, entry.slot, live);
-        }
-        draw_live_entry(canvas, scene, entry, live, panel_open);
-        return;
-    }
-    let (cx, cy) = if panel_open {
-        let value = sample.and_then(|sample| sample.percent);
-        match (scene.geometry.grow_axis, value) {
-            (Axis::Y, Some(percent)) => {
-                let pill = panel_pill_geometry(config, scene.geometry, 1.0, percent, 0.0, 100.0);
-                (entry.slot + radius, pill.icon_centre_y)
-            }
-            (Axis::X, Some(percent)) => {
-                let pill = panel_pill_geometry(config, scene.geometry, 1.0, percent, 0.0, 100.0);
-                (pill.icon_centre_y, entry.slot + radius)
-            }
-            _ => {
-                let (x, y) = icon_xy(scene, entry.slot);
-                (x + radius, y + radius)
-            }
-        }
-    } else {
-        let (x, y) = icon_xy(scene, entry.slot);
-        (x + radius, y + radius)
-    };
     canvas.fill_circle(cx, cy, radius, config.disc_paint());
     if entry.name == "overflow" {
         draw_clock_applet(
@@ -1020,6 +1020,95 @@ fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) 
     }
 }
 
+fn draw_closed_entry_local(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    let cx = size / 2.0;
+    let cy = size / 2.0;
+    let sample = scene.samples.get(&entry.name);
+    if let Some(visual) = sample.and_then(|sample| sample.visual.as_ref()) {
+        match visual {
+            LiveVisual::Battery(sample) => draw_battery_icon(
+                canvas,
+                config,
+                sample,
+                cx,
+                cy,
+                size,
+                sample.ring_fill,
+                false,
+            ),
+            LiveVisual::Workspaces(sample) => {
+                draw_workspaces_icon(canvas, config, sample.workspace, cx, cy, size, false)
+            }
+            LiveVisual::Step(sample) => crate::live_draw::draw_closed_step_icon(
+                canvas,
+                config,
+                &sample.key,
+                &sample.icon,
+                cx,
+                cy,
+                size,
+                sample.ring_fill,
+            ),
+        }
+        return;
+    }
+    if let Some(live) = sample.and_then(|sample| sample.live.as_ref()) {
+        draw_live_entry_local(canvas, config, &entry.name, live, cx, cy, false);
+        return;
+    }
+    generic_entry_local(canvas, scene, entry, cx, cy);
+}
+
+fn draw_scene_entry(canvas: &Canvas, scene: &DockScene<'_>, entry: &SceneEntry) {
+    let config = scene.config;
+    let size = config.layout.icon_size;
+    let sample = scene.samples.get(&entry.name);
+    if !entry.panel_open {
+        let (x, y) = icon_xy(scene, entry.slot);
+        let live_entry =
+            sample.is_some_and(|sample| sample.live.is_some() || sample.visual.is_some());
+        if live_entry {
+            paint_widget(canvas, x, y, size, size, |local| {
+                draw_closed_entry_local(local, scene, entry);
+            });
+        } else {
+            generic_entry_local(canvas, scene, entry, x + size / 2.0, y + size / 2.0);
+        }
+        return;
+    }
+    if let Some(visual) = sample.and_then(|sample| sample.visual.as_ref()) {
+        draw_visual_entry(canvas, scene, entry, visual);
+        return;
+    }
+    if let Some(live) = sample.and_then(|sample| sample.live.as_ref()) {
+        draw_continuous_pill(canvas, config, scene.geometry, entry.slot, live);
+        let (x, y) = icon_xy_for(scene, entry);
+        paint_widget(canvas, x, y, size, size, |local| {
+            draw_live_entry_local(
+                local,
+                config,
+                &entry.name,
+                live,
+                size / 2.0,
+                size / 2.0,
+                true,
+            );
+        });
+        return;
+    }
+    let (x, y) = if sample.and_then(|sample| sample.percent).is_some() {
+        let (ix, iy) = icon_xy_for(scene, entry);
+        (ix, iy)
+    } else {
+        icon_xy(scene, entry.slot)
+    };
+    paint_widget(canvas, x, y, size, size, |local| {
+        generic_entry_local(local, scene, entry, size / 2.0, size / 2.0);
+    });
+}
+
 /// Draw one complete dock frame into `canvas`.
 pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
     let displayed: Vec<&SceneEntry> = scene
@@ -1037,14 +1126,33 @@ pub fn draw_scene(canvas: &Canvas, scene: &DockScene<'_>) {
         .filter(|entry| !entry.panel_open && !entry.suppressed)
         .map(|entry| entry.slot)
         .collect();
-    draw_pill_backdrop(
-        scene.config,
-        canvas,
-        scene.geometry,
-        (0.0, scene.band_len),
-        &panels,
-        &disc_slots,
-    );
+    let recorded = scene.entries.iter().any(|entry| {
+        scene
+            .samples
+            .get(&entry.name)
+            .is_some_and(|sample| sample.live.is_some() || sample.visual.is_some())
+    });
+    if recorded {
+        paint_widget(canvas, 0.0, 0.0, scene.width, scene.height, |local| {
+            draw_pill_backdrop(
+                scene.config,
+                local,
+                scene.geometry,
+                (0.0, scene.band_len),
+                &panels,
+                &disc_slots,
+            );
+        });
+    } else {
+        draw_pill_backdrop(
+            scene.config,
+            canvas,
+            scene.geometry,
+            (0.0, scene.band_len),
+            &panels,
+            &disc_slots,
+        );
+    }
     for entry in displayed {
         let appear = entry.appear.clamp(0.0, 1.0);
         if appear <= 0.001 {

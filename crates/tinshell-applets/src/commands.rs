@@ -121,6 +121,7 @@ mod tests {
             "brightness",
             "cpu",
             "fs",
+            "keyboard",
             "media-window",
             "mpris",
             "network",
@@ -138,7 +139,7 @@ mod tests {
         ] {
             assert!(backend.has_domain(name), "missing domain {name}");
         }
-        assert_eq!(backend.names().len(), 19);
+        assert_eq!(backend.names().len(), 20);
         assert_eq!(backend.members("volume").unwrap().len(), 4);
     }
 }

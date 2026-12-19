@@ -616,6 +616,7 @@ fn command_debug_focus(app: &mut DockApp, _args: &[String]) -> Reply {
 fn toggle_menu(app: &mut DockApp, kind: MenuKind, rows: usize, natural: f64) -> Reply {
     let opened = app.menus.toggle(kind, &app.typed_config, rows, natural);
     if opened {
+        app.prepare_menu(kind, app.host_now_ms);
         match kind {
             MenuKind::Wifi => Reply::text("opened wifi menu"),
             MenuKind::Bluetooth => Reply::text("opened bluetooth menu"),
@@ -646,13 +647,13 @@ fn command_menu_bluetooth(app: &mut DockApp, _args: &[String]) -> Reply {
 }
 
 fn command_menu_close(app: &mut DockApp, _args: &[String]) -> Reply {
-    app.menus.close();
+    app.close_menu(app.host_now_ms);
     Reply::text("closed")
 }
 
 fn command_menu_screengrab_capture(app: &mut DockApp, _args: &[String]) -> Reply {
     if app.menus.open == Some(MenuKind::ScreengrabCapture) {
-        app.menus.close();
+        app.close_menu(0);
         return Reply::text("closed");
     }
     if !app.typed_config.screengrab.show_dock {
@@ -926,7 +927,7 @@ mod tests {
         app.sync_config();
         app.config.set_live("screengrab.showDock", json!(false));
         app.sync_config();
-        app.menus.close();
+        app.close_menu(0);
         assert_eq!(
             invoke(&mut app, &["dock", "menu", "screengrab-capture"]),
             Reply::text("hidden: screengrab.showDock is off")

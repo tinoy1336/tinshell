@@ -457,6 +457,8 @@ pub struct BatteryLive {
     pub level_fade: ElementFade<ConfigColour>,
     pub plugged_since: Option<f64>,
     pub plugged_idle: bool,
+    pub warned: bool,
+    pub warned_loaded: bool,
 }
 
 impl Default for BatteryLive {
@@ -473,6 +475,8 @@ impl Default for BatteryLive {
             level_fade: ElementFade::new(),
             plugged_since: None,
             plugged_idle: false,
+            warned: false,
+            warned_loaded: false,
         }
     }
 }
@@ -613,6 +617,13 @@ pub struct WifiLive {
     pub menu_scan: bool,
     pub down_next_ms: Option<f64>,
     pub up_next_ms: Option<f64>,
+    pub networks: Vec<crate::menu::WifiNet>,
+    pub saved: Vec<String>,
+    pub connecting: Option<String>,
+    pub password_for: Option<String>,
+    pub password_text: String,
+    pub menu_error: Option<String>,
+    pub scanned: bool,
 }
 
 impl Default for WifiLive {
@@ -632,11 +643,32 @@ impl Default for WifiLive {
             menu_scan: false,
             down_next_ms: None,
             up_next_ms: None,
+            networks: Vec::new(),
+            saved: Vec::new(),
+            connecting: None,
+            password_for: None,
+            password_text: String::new(),
+            menu_error: None,
+            scanned: false,
         }
     }
 }
 
 impl WifiLive {
+    pub fn menu_view(&self) -> crate::menu::WifiMenuView {
+        crate::menu::WifiMenuView {
+            enabled: self.enabled,
+            connected: self.connected,
+            networks: self.networks.clone(),
+            connecting: self.connecting.clone(),
+            password_for: self.password_for.clone(),
+            password_text: self.password_text.clone(),
+            saved: self.saved.clone(),
+            error: self.menu_error.clone(),
+            scanned: self.scanned,
+        }
+    }
+
     pub fn glyph_name(&self) -> &'static str {
         if !self.enabled {
             return "wifiDisabled";
@@ -677,6 +709,10 @@ pub struct BluetoothLive {
     pub step: StepLive,
     pub hidden: bool,
     pub restore_settled: bool,
+    pub devices: Vec<crate::menu::BtDevice>,
+    pub busy_path: Option<String>,
+    pub menu_error: Option<String>,
+    pub we_started_discovery: bool,
 }
 
 impl Default for BluetoothLive {
@@ -689,11 +725,25 @@ impl Default for BluetoothLive {
             step: StepLive::new(0),
             hidden: true,
             restore_settled: false,
+            devices: Vec::new(),
+            busy_path: None,
+            menu_error: None,
+            we_started_discovery: false,
         }
     }
 }
 
 impl BluetoothLive {
+    pub fn menu_view(&self) -> crate::menu::BluetoothMenuView {
+        crate::menu::BluetoothMenuView {
+            enabled: self.enabled,
+            discovering: self.discovering,
+            devices: self.devices.clone(),
+            busy_path: self.busy_path.clone(),
+            error: self.menu_error.clone(),
+        }
+    }
+
     pub fn glyph_name(&self) -> &'static str {
         if !self.enabled {
             "bluetoothDisabled"
@@ -1475,6 +1525,21 @@ impl LiveModels {
         ) {
             self.performance.auto_mode = auto;
         }
+        if self.performance.auto_mode && self.performance.profile != "unknown" {
+            let on_ac = matches!(
+                tinshell_applets::domains::battery::battery_ac_state(&self.battery.status),
+                Some("charging")
+            );
+            let target = if on_ac { "balanced" } else { "power-saver" };
+            if target != self.performance.profile {
+                let _ = backend.call(
+                    "power_profile",
+                    "writeProfile",
+                    &[Value::String(target.to_string())],
+                );
+                self.performance.profile = target.to_string();
+            }
+        }
         if let Some(tlp) = call_str(backend, "tlp", "tlpProfile", &[]) {
             self.performance.tlp_colour =
                 call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
@@ -1590,6 +1655,39 @@ impl LiveModels {
             config.timing.fade_easing,
         );
         self.battery.level_fade.advance(now);
+        if !self.battery.warned_loaded {
+            self.battery.warned = read_low_battery_warned();
+            self.battery.warned_loaded = true;
+        }
+        let reading = tinshell_applets::applets::battery::BatteryReading {
+            percentage: self.battery.percentage,
+            wattage: self.battery.wattage,
+            status: self.battery.status.clone(),
+        };
+        match tinshell_applets::applets::battery::low_warning_step(
+            &reading,
+            config.appearance.thresholds.battery_low,
+            self.battery.warned,
+        ) {
+            tinshell_applets::applets::battery::LowWarningAction::Warn => {
+                self.battery.warned = true;
+                write_low_battery_warned(true);
+                let body = format!("{}% remaining", reading.percentage.round());
+                std::thread::spawn(move || {
+                    let _ = Command::new("notify-send")
+                        .args(["-a", "Battery", "-u", "normal", "Battery low", &body])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                });
+            }
+            tinshell_applets::applets::battery::LowWarningAction::Rearm => {
+                self.battery.warned = false;
+                write_low_battery_warned(false);
+            }
+            tinshell_applets::applets::battery::LowWarningAction::Idle => {}
+        }
         let tlp = call_str(backend, "tlp", "tlpProfile", &[]).unwrap_or_default();
         if !tlp.is_empty() {
             self.battery.watt_colour =
@@ -1783,6 +1881,95 @@ impl LiveModels {
             .set_spin(2, self.bluetooth.discovering, now);
     }
 
+    /// Refresh Wi-Fi menu data from the backend.
+    pub fn refresh_wifi_menu(&mut self, backend: &mut Backend) {
+        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[]) {
+            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+                self.wifi.enabled = enabled;
+            }
+            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+                self.wifi.connected = connected;
+            }
+        }
+        if !self.wifi.enabled {
+            self.wifi.networks.clear();
+            self.wifi.saved.clear();
+            return;
+        }
+        if let AppletEnvelope::Ok(Value::Array(items)) =
+            backend.call("wifi", "scanWifiNetworks", &[])
+        {
+            self.wifi.networks = items
+                .into_iter()
+                .filter_map(|item| {
+                    Some(crate::menu::WifiNet {
+                        ssid: item.get("ssid")?.as_str()?.to_string(),
+                        signal: item.get("signal")?.as_i64()?,
+                        security: item
+                            .get("security")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        in_use: item.get("inUse").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect();
+            self.wifi.scanned = true;
+            if let Some(ssid) = &self.wifi.password_for
+                && !self.wifi.networks.iter().any(|net| &net.ssid == ssid)
+            {
+                self.wifi.password_for = None;
+            }
+        }
+        if let AppletEnvelope::Ok(Value::Array(items)) = backend.call("wifi", "savedSsidList", &[])
+        {
+            self.wifi.saved = items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+        }
+    }
+
+    /// Refresh Bluetooth menu data from the backend.
+    pub fn refresh_bluetooth_menu(&mut self, backend: &mut Backend) {
+        self.bluetooth.enabled =
+            call_bool(backend, "bluetooth", "isBluetoothEnabled", &[]).unwrap_or(false);
+        if !self.bluetooth.enabled {
+            self.bluetooth.discovering = false;
+            self.bluetooth.devices.clear();
+            return;
+        }
+        self.bluetooth.discovering =
+            call_bool(backend, "bluetooth", "adapterDiscovering", &[]).unwrap_or(false);
+        if let AppletEnvelope::Ok(Value::Array(items)) =
+            backend.call("bluetooth", "listBluetoothDevices", &[])
+        {
+            self.bluetooth.devices = items
+                .into_iter()
+                .filter_map(|item| {
+                    Some(crate::menu::BtDevice {
+                        path: item.get("path")?.as_str()?.to_string(),
+                        name: item.get("name")?.as_str()?.to_string(),
+                        icon: item
+                            .get("icon")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        connected: item
+                            .get("connected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        paired: item.get("paired").and_then(Value::as_bool).unwrap_or(false),
+                        trusted: item
+                            .get("trusted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
+    }
+
     fn refresh_screengrab(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         let recording = call_bool(backend, "screengrab", "isRecording", &[]).unwrap_or(false);
         if recording && !self.screengrab.recording {
@@ -1914,7 +2101,73 @@ pub fn execute_step_action(
             0 => {
                 let _ = backend.call("mpris", "playPause", &[]);
             }
-            1 => {}
+            1 => {
+                let output = Command::new("hyprctl")
+                    .args(["-j", "clients"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output();
+                if let Ok(output) = output {
+                    let clients = String::from_utf8_lossy(&output.stdout).to_string();
+                    if let AppletEnvelope::Ok(window) = backend.call(
+                        "media-window",
+                        "findMediaWindow",
+                        &[
+                            Value::String(clients.clone()),
+                            Value::String(models.media.player.clone()),
+                            Value::String(models.media.title.clone()),
+                            Value::String(models.media.artist.clone()),
+                        ],
+                    ) {
+                        if let Some(origin) = models.media.goto_origin.take() {
+                            let addr = origin.0.filter(|addr| clients.contains(addr));
+                            let dispatch = if let Some(addr) = addr {
+                                Some(("focuswindow", format!("address:{addr}")))
+                            } else {
+                                Some(("workspace", origin.1.to_string()))
+                            };
+                            if let Some((verb, arg)) = dispatch {
+                                let _ = Command::new("hyprctl")
+                                    .args(["dispatch", verb, &arg])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        } else {
+                            let addr = window.get("addr").and_then(Value::as_str);
+                            let ws = window.get("ws").and_then(Value::as_i64);
+                            let origin_ws = Command::new("hyprctl")
+                                .args(["-j", "activeworkspace"])
+                                .output()
+                                .ok()
+                                .and_then(|out| {
+                                    serde_json::from_slice::<Value>(&out.stdout)
+                                        .ok()
+                                        .and_then(|v| v.get("id").and_then(Value::as_i64))
+                                })
+                                .unwrap_or(1);
+                            models.media.goto_origin = Some((addr.map(str::to_string), origin_ws));
+                            if let Some(addr) = addr {
+                                let _ = Command::new("hyprctl")
+                                    .args(["dispatch", "focuswindow", &format!("address:{addr}")])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            } else if let Some(ws) = ws {
+                                let _ = Command::new("hyprctl")
+                                    .args(["dispatch", "workspace", &ws.to_string()])
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
             2 => {
                 let _ = backend.call("mpris", "previous", &[]);
             }
@@ -2025,13 +2278,34 @@ pub fn execute_step_action(
                 &[Value::String(action.to_string()), Value::Bool(true)],
             );
         }
-        "keyboard" => match step {
-            0 => spawn_route(&["keyboard", "show-mode", "set", "hide"]),
-            1 => spawn_route(&["keyboard", "show-mode", "set", "show"]),
-            2 => spawn_route(&["keyboard", "show-mode", "set", "auto"]),
-            3 => spawn_route(&["keyboard", "layout", "next"]),
-            _ => {}
-        },
+        "keyboard" => {
+            let enabled = call_bool(backend, "keyboard", "enabled", &[]).unwrap_or(false);
+            if enabled && models.keyboard.tablet_active {
+                let mode = match step {
+                    0 => Some("hide"),
+                    1 => Some("show"),
+                    2 => Some("auto"),
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    let _ = backend.call(
+                        "keyboard",
+                        "setShowMode",
+                        &[Value::String(mode.to_string())],
+                    );
+                    models.keyboard.show_mode = mode.to_string();
+                    models.keyboard.step.set_direct(step);
+                    models.keyboard.step.target = step as f64;
+                } else if step == 3 {
+                    if let Some(layout) = call_str(backend, "keyboard", "nextLayout", &[]) {
+                        models.keyboard.show_mode = models.keyboard.show_mode.clone();
+                        let _ = layout;
+                    }
+                    models.keyboard.step.set_direct(3);
+                    models.keyboard.step.target = 3.0;
+                }
+            }
+        }
         "screengrab" => match step {
             0 | 1 | 3 => {}
             2 => {
@@ -2056,6 +2330,43 @@ pub fn execute_step_action(
         },
         _ => {}
     }
+}
+
+fn low_battery_state_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    base.join("tinshell")
+        .join("apps")
+        .join("battery")
+        .join("state.json")
+}
+
+fn read_low_battery_warned() -> bool {
+    let Ok(text) = std::fs::read_to_string(low_battery_state_path()) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.get("lowBatteryWarned").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn write_low_battery_warned(warned: bool) {
+    let path = low_battery_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = serde_json::json!({
+        "version": 1,
+        "lowBatteryWarned": warned
+    })
+    .to_string();
+    let _ = std::fs::write(path, text);
 }
 
 pub fn format_elapsed(seconds: i64) -> String {

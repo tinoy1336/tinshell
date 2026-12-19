@@ -6,6 +6,7 @@ pub mod clock;
 pub mod commands;
 pub mod config;
 pub mod fade;
+pub mod fixture;
 pub mod host;
 pub mod input;
 pub mod layout;

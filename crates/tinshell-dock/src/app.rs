@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, OutputId, OutputInfo, Service, ServiceError,
     WindowId, register_config_commands,
@@ -57,6 +59,9 @@ impl MenuKind {
 pub struct MenuState {
     pub open: Option<MenuKind>,
     pub panel_rect: Option<Rect>,
+    pub hovered_row: Option<usize>,
+    pub scroll: f64,
+    pub capture_video: bool,
 }
 
 impl MenuState {
@@ -73,12 +78,18 @@ impl MenuState {
         }
         self.open = Some(kind);
         self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
+        self.hovered_row = None;
+        self.scroll = 0.0;
+        self.capture_video = false;
         true
     }
 
     pub fn close(&mut self) {
         self.open = None;
         self.panel_rect = None;
+        self.hovered_row = None;
+        self.scroll = 0.0;
+        self.capture_video = false;
     }
 
     pub fn debug_info(&self, config: &DockConfig) -> String {
@@ -210,6 +221,7 @@ impl DockApp {
             app.backend_poll_deadlines.insert(key.to_string(), interval);
         }
         app.refresh_all_models(0);
+        let _ = app.backend.call("tablet", "startTabletWatchdog", &[]);
         app.schedule_all_polls(0);
         app.seed_clock_lanes();
         app.sync_model_visibility();
@@ -859,146 +871,437 @@ impl DockApp {
     }
 
     /// Rows for the centred menu window from live state.
-    pub(crate) fn live_menu_rows(&self) -> Vec<crate::menu::Row> {
-        use crate::menu::{Role, Row, RowKind, Status, row_menu};
-        let config = &self.typed_config;
-        let icons = &config.appearance.icons;
-        match self.menus.open {
-            Some(MenuKind::Wifi) => {
-                if !self.models.wifi.enabled {
-                    vec![Row {
-                        kind: RowKind::Info {
-                            text: "Wi-Fi is off".to_string(),
-                            role: Role::Muted,
-                        },
-                        hovered: false,
-                    }]
-                } else if self.models.wifi.connected {
-                    vec![row_menu(
-                        Some(icons.wifi_connected_good.clone()),
-                        "Connected",
-                        Status::Glyph(icons.menu_check.clone()),
-                        false,
-                        true,
-                        Some(icons.menu_forget.clone()),
-                        Role::Accent,
-                        false,
-                    )]
-                } else {
-                    vec![row_menu(
-                        Some(icons.wifi_scanning_good.clone()),
-                        "Scanning…",
-                        Status::None,
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    )]
-                }
-            }
-            Some(MenuKind::Bluetooth) => {
-                if !self.models.bluetooth.enabled {
-                    vec![Row {
-                        kind: RowKind::Info {
-                            text: "Bluetooth is off".to_string(),
-                            role: Role::Muted,
-                        },
-                        hovered: false,
-                    }]
-                } else if self.models.bluetooth.discovering {
-                    vec![Row {
-                        kind: RowKind::Spinner,
-                        hovered: false,
-                    }]
-                } else {
-                    vec![row_menu(
-                        Some(icons.menu_bluetooth.clone()),
-                        if self.models.bluetooth.connected {
-                            "Connected"
-                        } else {
-                            "No devices"
-                        },
-                        if self.models.bluetooth.connected {
-                            Status::Glyph(icons.menu_check.clone())
-                        } else {
-                            Status::None
-                        },
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    )]
-                }
-            }
-            Some(MenuKind::ScreengrabSettings) => {
-                let sg = &config.screengrab;
-                vec![
-                    Row {
-                        kind: RowKind::Entry {
-                            label: icons.screengrab_storage.clone(),
-                            label_is_emoji: true,
-                            value: sg.dir.clone(),
-                            hovered: false,
-                            focused: true,
-                        },
-                        hovered: false,
-                    },
-                    row_menu(
-                        None,
-                        "Still format",
-                        Status::Label(sg.format.to_uppercase()),
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    ),
-                    row_menu(
-                        None,
-                        "Video codec",
-                        Status::Label(sg.codec.clone()),
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    ),
-                    row_menu(
-                        None,
-                        "Frame rate",
-                        Status::Label(format!("{}", sg.framerate.round())),
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    ),
-                    row_menu(
-                        None,
-                        "Record audio",
-                        Status::Label(if sg.audio { "On" } else { "Off" }.to_string()),
-                        false,
-                        false,
-                        None,
-                        Role::Muted,
-                        false,
-                    ),
-                    row_menu(
-                        None,
-                        "Show dock",
-                        Status::Label(if sg.show_dock { "On" } else { "Off" }.to_string()),
-                        false,
-                        sg.show_dock,
-                        None,
-                        Role::Muted,
-                        false,
-                    ),
-                ]
-            }
-            _ => Vec::new(),
+    /// Production menu model for the open menu, or none for the capture
+    /// overlay and closed shell.
+    pub(crate) fn live_menu_model(&self) -> Option<crate::menu::MenuModel> {
+        match self.menus.open? {
+            MenuKind::Wifi => Some(crate::menu::wifi_menu_model(
+                &self.typed_config,
+                &self.models.wifi.menu_view(),
+                self.menus.hovered_row,
+            )),
+            MenuKind::Bluetooth => Some(crate::menu::bluetooth_menu_model(
+                &self.typed_config,
+                &self.models.bluetooth.menu_view(),
+                self.menus.hovered_row,
+            )),
+            MenuKind::ScreengrabSettings => Some(crate::menu::screengrab_settings_model(
+                &self.typed_config,
+                self.menus.hovered_row,
+            )),
+            MenuKind::ScreengrabCapture => None,
         }
+    }
+
+    /// Prepare live menu data and poll timing after a menu opens.
+    pub fn prepare_menu(&mut self, kind: MenuKind, now_ms: u64) {
+        let now = now_ms as f64;
+        match kind {
+            MenuKind::Wifi => {
+                if self.models.wifi.enabled {
+                    let _ = self.backend.call("wifi", "rescanWifi", &[]);
+                    self.models.wifi.menu_scan = true;
+                    self.models.wifi.scanning = true;
+                    self.models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                }
+                self.models.refresh_wifi_menu(&mut self.backend);
+                self.backend_poll_deadlines
+                    .insert("wifiMenu".to_string(), 0);
+            }
+            MenuKind::Bluetooth => {
+                let _ = self.backend.call("bluetooth", "registerAgent", &[]);
+                self.models.refresh_bluetooth_menu(&mut self.backend);
+                if self.models.bluetooth.enabled {
+                    let _ = self.backend.call("bluetooth", "startDiscovery", &[]);
+                    self.models.bluetooth.we_started_discovery = true;
+                }
+                self.backend_poll_deadlines
+                    .insert("bluetoothMenu".to_string(), 0);
+            }
+            _ => {}
+        }
+        self.sync_open_menu_panel();
+    }
+
+    /// Close the open menu and stop discovery the menu started.
+    pub fn close_menu(&mut self, _now_ms: u64) {
+        let was = self.menus.open;
+        if was == Some(MenuKind::Bluetooth) {
+            let _ = self.backend.call("bluetooth", "unregisterAgent", &[]);
+            if self.models.bluetooth.we_started_discovery {
+                let _ = self.backend.call("bluetooth", "stopDiscovery", &[]);
+                self.models.bluetooth.we_started_discovery = false;
+            }
+        }
+        if was == Some(MenuKind::Wifi) {
+            self.models.wifi.menu_scan = false;
+        }
+        self.backend_poll_deadlines.remove("wifiMenu");
+        self.backend_poll_deadlines.remove("bluetoothMenu");
+        self.menus.close();
+    }
+
+    /// Update the input-region panel rect from the current menu model.
+    pub fn sync_open_menu_panel(&mut self) {
+        let Some(model) = self.live_menu_model() else {
+            return;
+        };
+        if model.rows.is_empty() {
+            return;
+        }
+        if let Ok(panel) = crate::menu::shell_menu_panel(&self.typed_config, &model.rows) {
+            self.menus.panel_rect = Some(panel);
+        }
+    }
+
+    /// Refresh live data for the open data-backed menu.
+    pub fn refresh_open_menu(&mut self) {
+        match self.menus.open {
+            Some(MenuKind::Wifi) => self.models.refresh_wifi_menu(&mut self.backend),
+            Some(MenuKind::Bluetooth) => self.models.refresh_bluetooth_menu(&mut self.backend),
+            _ => {}
+        }
+    }
+
+    /// Run one menu row action against the backend or config.
+    pub fn apply_menu_action(&mut self, action: crate::menu::MenuAction, now_ms: u64) {
+        let now = now_ms as f64;
+        match action {
+            crate::menu::MenuAction::WifiClick { ssid, security } => {
+                if self.models.wifi.connecting.is_some() {
+                    return;
+                }
+                if self.models.wifi.password_for.as_deref() == Some(ssid.as_str()) {
+                    self.models.wifi.password_for = None;
+                    self.models.wifi.password_text.clear();
+                    return;
+                }
+                self.models.wifi.connecting = Some(ssid.clone());
+                self.models.wifi.menu_error = None;
+                let result = self.backend.call(
+                    "wifi",
+                    "connectWifi",
+                    &[Value::String(ssid.clone()), Value::Null],
+                );
+                self.models.wifi.connecting = None;
+                let (ok, error) = connect_result(result);
+                if ok {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                } else if !security.is_empty() {
+                    self.models.wifi.password_for = Some(ssid);
+                    self.models.wifi.password_text.clear();
+                } else {
+                    self.models.wifi.menu_error =
+                        Some(error.unwrap_or_else(|| "Connection failed".into()));
+                }
+            }
+            crate::menu::MenuAction::WifiDisconnect => {
+                if self.models.wifi.connecting.is_some() {
+                    return;
+                }
+                self.models.wifi.connecting = Some(String::new());
+                self.models.wifi.menu_error = None;
+                let result = self.backend.call("wifi", "disconnectWifi", &[]);
+                self.models.wifi.connecting = None;
+                let (ok, error) = connect_result(result);
+                if ok {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                } else {
+                    self.models.wifi.menu_error =
+                        Some(error.unwrap_or_else(|| "Disconnect failed".into()));
+                }
+            }
+            crate::menu::MenuAction::WifiForget { ssid } => {
+                if self.models.wifi.connecting.is_some() {
+                    return;
+                }
+                let result = self
+                    .backend
+                    .call("wifi", "forgetWifiNetwork", &[Value::String(ssid)]);
+                let (ok, error) = connect_result(result);
+                if ok {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                } else {
+                    self.models.wifi.menu_error =
+                        Some(error.unwrap_or_else(|| "Forget failed".into()));
+                }
+            }
+            crate::menu::MenuAction::WifiSubmit { ssid } => {
+                if self.models.wifi.connecting.is_some() {
+                    return;
+                }
+                let password = std::mem::take(&mut self.models.wifi.password_text);
+                self.models.wifi.connecting = Some(ssid.clone());
+                self.models.wifi.password_for = None;
+                self.models.wifi.menu_error = None;
+                let result = self.backend.call(
+                    "wifi",
+                    "connectWifi",
+                    &[Value::String(ssid), Value::String(password)],
+                );
+                self.models.wifi.connecting = None;
+                let (ok, error) = connect_result(result);
+                if ok {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                } else {
+                    self.models.wifi.menu_error =
+                        Some(error.unwrap_or_else(|| "Connection failed".into()));
+                }
+            }
+            crate::menu::MenuAction::WifiCancelPassword => {
+                self.models.wifi.password_for = None;
+                self.models.wifi.password_text.clear();
+            }
+            crate::menu::MenuAction::BtClick {
+                path,
+                connected,
+                paired,
+            } => {
+                if self.models.bluetooth.busy_path.is_some() {
+                    return;
+                }
+                self.models.bluetooth.busy_path = Some(path.clone());
+                self.models.bluetooth.menu_error = None;
+                let ok = if connected {
+                    let result =
+                        self.backend
+                            .call("bluetooth", "disconnectDevice", &[Value::String(path)]);
+                    let (ok, error) = connect_result(result);
+                    if !ok {
+                        self.models.bluetooth.menu_error =
+                            Some(error.unwrap_or_else(|| "Disconnect failed".into()));
+                    }
+                    ok
+                } else if paired {
+                    let result =
+                        self.backend
+                            .call("bluetooth", "connectDevice", &[Value::String(path)]);
+                    let (ok, error) = connect_result(result);
+                    if !ok {
+                        self.models.bluetooth.menu_error =
+                            Some(error.unwrap_or_else(|| "Connection failed".into()));
+                    }
+                    ok
+                } else {
+                    let pair = self.backend.call(
+                        "bluetooth",
+                        "pairDevice",
+                        &[Value::String(path.clone())],
+                    );
+                    let (ok, error) = connect_result(pair);
+                    if ok {
+                        let connect =
+                            self.backend
+                                .call("bluetooth", "connectDevice", &[Value::String(path)]);
+                        let (ok, error) = connect_result(connect);
+                        if !ok {
+                            self.models.bluetooth.menu_error =
+                                Some(error.unwrap_or_else(|| "Connection failed".into()));
+                        }
+                        ok
+                    } else {
+                        self.models.bluetooth.menu_error =
+                            Some(error.unwrap_or_else(|| "Connection failed".into()));
+                        false
+                    }
+                };
+                let _ = ok;
+                self.models.bluetooth.busy_path = None;
+                self.models.refresh_bluetooth_menu(&mut self.backend);
+            }
+            crate::menu::MenuAction::BtForget { path } => {
+                if self.models.bluetooth.busy_path.is_some() {
+                    return;
+                }
+                let result = self
+                    .backend
+                    .call("bluetooth", "removeDevice", &[Value::String(path)]);
+                let (ok, error) = connect_result(result);
+                if ok {
+                    self.models.refresh_bluetooth_menu(&mut self.backend);
+                } else {
+                    self.models.bluetooth.menu_error =
+                        Some(error.unwrap_or_else(|| "Forget failed".into()));
+                }
+            }
+            crate::menu::MenuAction::SgCycle { key } => self.cycle_screengrab_setting(&key),
+            crate::menu::MenuAction::SgToggle { key } => self.toggle_screengrab_setting(&key),
+            crate::menu::MenuAction::SgReset => self.reset_screengrab_settings(),
+            crate::menu::MenuAction::Capture { mode } => {
+                let video = self.menus.capture_video || self.models.screengrab.recording;
+                self.start_capture(&mode, video, now);
+            }
+        }
+        self.refresh_open_menu();
+        self.refresh_live_samples();
+    }
+
+    /// Handle one key event while the menu has an inline password entry.
+    pub fn menu_key(&mut self, keysym: u32) -> bool {
+        if self.menus.open != Some(MenuKind::Wifi) || self.models.wifi.password_for.is_none() {
+            return false;
+        }
+        match keysym {
+            0xff08 => {
+                self.models.wifi.password_text.pop();
+            }
+            0xff0d => {
+                if let Some(ssid) = self.models.wifi.password_for.clone() {
+                    self.apply_menu_action(
+                        crate::menu::MenuAction::WifiSubmit { ssid },
+                        self.current_host_now_ms(),
+                    );
+                }
+            }
+            0xff1b => {
+                self.models.wifi.password_for = None;
+                self.models.wifi.password_text.clear();
+                self.refresh_live_samples();
+            }
+            0x20..=0x7e => {
+                if let Some(ch) = char::from_u32(keysym) {
+                    self.models.wifi.password_text.push(ch);
+                    self.refresh_live_samples();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn toggle_screengrab_setting(&mut self, key: &str) {
+        let current = match key {
+            "audio" => self.typed_config.screengrab.audio,
+            "hwEncode" => self.typed_config.screengrab.hw_encode,
+            "cursor" => self.typed_config.screengrab.cursor,
+            "notify" => self.typed_config.screengrab.notify,
+            "showDock" => self.typed_config.screengrab.show_dock,
+            _ => return,
+        };
+        let _ = key;
+        let path = format!("screengrab.{key}");
+        let _ = self.config.set(&path, Value::Bool(!current));
+        self.sync_config();
+    }
+
+    fn cycle_screengrab_setting(&mut self, key: &str) {
+        let sg = &self.typed_config.screengrab;
+        let (path, next) = match key {
+            "format" => (
+                "screengrab.format",
+                if sg.format.eq_ignore_ascii_case("jpg") {
+                    "png".to_string()
+                } else {
+                    "jpg".to_string()
+                },
+            ),
+            "codec" => (
+                "screengrab.codec",
+                match sg.codec.as_str() {
+                    "h264" => "vp9".to_string(),
+                    "vp9" => "av1".to_string(),
+                    _ => "h264".to_string(),
+                },
+            ),
+            "framerate" => (
+                "screengrab.framerate",
+                if (sg.framerate - 60.0).abs() < 0.1 {
+                    "30".to_string()
+                } else if (sg.framerate - 30.0).abs() < 0.1 {
+                    "24".to_string()
+                } else {
+                    "60".to_string()
+                },
+            ),
+            "videoQuality" => (
+                "screengrab.videoQuality",
+                match sg.video_quality.as_str() {
+                    "low" => "medium".to_string(),
+                    "medium" => "high".to_string(),
+                    _ => "low".to_string(),
+                },
+            ),
+            _ => return,
+        };
+        let _ = path;
+        let _ = next;
+        // The settings cycle values are persisted through the config store.
+        self.write_screengrab_value(path, &next);
+    }
+
+    fn write_screengrab_value(&mut self, path: &str, next: &str) {
+        let value = match path {
+            "screengrab.framerate" => next
+                .parse::<f64>()
+                .map(Value::from)
+                .unwrap_or(Value::from(60.0)),
+            _ => Value::String(next.to_string()),
+        };
+        let _ = self.config.set(path, value);
+        self.sync_config();
+    }
+
+    fn reset_screengrab_settings(&mut self) {
+        let defaults = crate::config::defaults();
+        let Some(sg) = defaults.get("screengrab").and_then(Value::as_object) else {
+            return;
+        };
+        for (key, value) in sg {
+            let _ = self.config.set(&format!("screengrab.{key}"), value.clone());
+        }
+        self.sync_config();
+    }
+
+    fn start_capture(&mut self, mode: &str, video: bool, _now: f64) {
+        let choice = mode.to_string();
+        if choice == "cancel" {
+            self.close_menu(self.host_now_ms);
+            return;
+        }
+        let sg = &self.typed_config.screengrab;
+        let dir = if let Some(rest) = sg.dir.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|home| format!("{home}/{rest}"))
+                .unwrap_or_else(|_| sg.dir.clone())
+        } else {
+            sg.dir.clone()
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ext = if video {
+            if sg.codec == "vp9" { "webm" } else { "mp4" }
+        } else if sg.format.eq_ignore_ascii_case("jpg") {
+            "jpg"
+        } else {
+            "png"
+        };
+        let file = format!("{dir}/capture-{stamp}.{ext}");
+        let geo = match self
+            .backend
+            .call("screengrab", "resolveGeometry", &[Value::String(choice)])
+        {
+            AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
+            _ => None,
+        };
+        let geo_value = geo.map(Value::String).unwrap_or(Value::Null);
+        if video {
+            let _ = self.backend.call(
+                "screengrab",
+                "startRecording",
+                &[geo_value, Value::String(file)],
+            );
+            self.models.screengrab.recording = true;
+            self.models.screengrab.start_ms = Some(_now);
+            self.models.screengrab.hidden = false;
+        } else {
+            let _ = self
+                .backend
+                .call("screengrab", "takeStill", &[geo_value, Value::String(file)]);
+        }
+        self.close_menu(self.host_now_ms);
     }
 
     /// Rebuild the row model at the persisted placement and overflow mode.
@@ -1107,6 +1410,23 @@ impl ConfigApp for DockApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+pub(crate) fn connect_result(result: AppletEnvelope) -> (bool, Option<String>) {
+    match result {
+        AppletEnvelope::Ok(value) => {
+            let ok = value
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let error = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            (ok, error)
+        }
+        AppletEnvelope::Error(error) => (false, Some(error.message)),
     }
 }
 

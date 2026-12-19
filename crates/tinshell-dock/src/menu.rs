@@ -6,18 +6,18 @@ use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::config::{ConfigColour, DockConfig};
 
-const SHELL_WIDTH: f64 = 560.0;
-const SHELL_HEIGHT: f64 = 296.0;
+pub(crate) const SHELL_WIDTH: f64 = 560.0;
+pub(crate) const SHELL_HEIGHT: f64 = 296.0;
 const ROW_L: f64 = 14.0;
-const ROW_R: f64 = 18.0;
-const ACTION_BOX: f64 = 24.0;
+pub(crate) const ROW_R: f64 = 18.0;
+pub(crate) const ACTION_BOX: f64 = 24.0;
 const CAPTURE_WIDTH: f64 = 142.0;
 const CAPTURE_HEIGHT: f64 = 40.0;
-const OVERLAY_BUTTON: f64 = 32.0;
-const OVERLAY_GAP: f64 = 2.0;
-const OVERLAY_PAD: f64 = 4.0;
-const ROW_HEIGHT: f64 = 40.0;
-const MENU_PAD: f64 = 8.0;
+pub(crate) const OVERLAY_BUTTON: f64 = 32.0;
+pub(crate) const OVERLAY_GAP: f64 = 2.0;
+pub(crate) const OVERLAY_PAD: f64 = 4.0;
+pub(crate) const ROW_HEIGHT: f64 = 40.0;
+pub(crate) const MENU_PAD: f64 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -139,6 +139,8 @@ pub(crate) enum RowKind {
     PasswordEntry {
         placeholder: String,
         eye: String,
+        value: String,
+        focused: bool,
     },
 }
 
@@ -518,6 +520,8 @@ fn draw_password_entry_row(
     row_rect: Rect,
     placeholder: &str,
     eye: &str,
+    value: &str,
+    focused: bool,
 ) {
     let menu = &config.appearance.menu;
     let content_right = row_rect.right() - ROW_R;
@@ -535,12 +539,26 @@ fn draw_password_entry_row(
     style.family = config.fonts.family.clone();
     style.ellipsize = true;
     style.letter_spacing = 3.0;
-    let layout = canvas.pango_layout_logical(placeholder, &style);
+    let shown: String = if value.is_empty() {
+        placeholder.to_string()
+    } else {
+        "•".repeat(value.chars().count())
+    };
+    let layout = canvas.pango_layout_logical(&shown, &style);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
-    canvas.paint_group(0.55, |group| {
+    let placeholder_alpha = if value.is_empty() { 0.55 } else { 1.0 };
+    canvas.paint_group(placeholder_alpha, |group| {
         draw_layout_by_runs(group, entry_left, y, &layout);
     });
+    if focused && !value.is_empty() {
+        let metrics = canvas.layout_metrics(&layout);
+        let caret_x = entry_left + metrics.logical_width + 1.0;
+        canvas.fill_rect(
+            Rect::new(caret_x, y, 1.0, metrics.logical_height),
+            Paint::new(0.9, 0.9, 0.9, 0.9),
+        );
+    }
     let rest = colour(config, Role::Muted);
     draw_glyph_box(
         canvas,
@@ -640,8 +658,13 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
                 *focused,
             );
         }
-        RowKind::PasswordEntry { placeholder, eye } => {
-            draw_password_entry_row(canvas, config, row_rect, placeholder, eye);
+        RowKind::PasswordEntry {
+            placeholder,
+            eye,
+            value,
+            focused,
+        } => {
+            draw_password_entry_row(canvas, config, row_rect, placeholder, eye, value, *focused);
         }
     }
 }
@@ -717,47 +740,7 @@ pub(crate) fn draw_shell_menu_content(
     }
 }
 
-fn render_shell_menu(
-    config: &DockConfig,
-    rows: &[Row],
-    scroll: f64,
-    scrollbar: bool,
-    scrollbar_range: (f64, f64),
-) -> Result<Vec<u8>, UiError> {
-    let panel = shell_menu_panel(config, rows)?;
-    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
-    HeadlessSurface::render_png(target, |canvas| {
-        draw_shell_menu_content(
-            canvas,
-            config,
-            rows,
-            panel,
-            scroll,
-            scrollbar,
-            scrollbar_range,
-            false,
-        );
-    })
-}
-
-/// Render one live menu panel into a surface at `scale`.
-pub(crate) fn render_live_menu_surface(
-    config: &DockConfig,
-    rows: &[Row],
-    scale: f64,
-) -> Result<cairo::ImageSurface, UiError> {
-    let panel = shell_menu_panel(config, rows)?;
-    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
-    HeadlessSurface::render(target, |canvas| {
-        draw_shell_menu_content(canvas, config, rows, panel, 0.0, false, (0.0, 0.0), false);
-    })
-}
-
-/// Render the capture-mode overlay pill into a surface at `scale`.
-pub(crate) fn render_capture_overlay_surface(
-    config: &DockConfig,
-    scale: f64,
-) -> Result<cairo::ImageSurface, UiError> {
+fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
     let icons = &config.appearance.icons;
     let menu = &config.appearance.menu;
     let glyphs = [
@@ -766,28 +749,36 @@ pub(crate) fn render_capture_overlay_surface(
         icons.screengrab_select.clone(),
         icons.screengrab_cancel.clone(),
     ];
+    fill_rounded(
+        canvas,
+        Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
+        CAPTURE_HEIGHT / 2.0,
+        paint(menu.bg, menu.bg.alpha),
+    );
+    let rest = config.appearance.glyph_colour;
+    for (index, glyph) in glyphs.iter().enumerate() {
+        let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+        let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
+        draw_glyph_box(
+            canvas,
+            config,
+            rect,
+            glyph,
+            config.fonts.icon_size,
+            rest,
+            rest.alpha.min(1.0),
+        );
+    }
+}
+
+/// Render the capture-mode overlay pill into a surface at `scale`.
+pub(crate) fn render_capture_overlay_surface(
+    config: &DockConfig,
+    scale: f64,
+) -> Result<cairo::ImageSurface, UiError> {
     let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
-        fill_rounded(
-            canvas,
-            Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
-            CAPTURE_HEIGHT / 2.0,
-            paint(menu.bg, menu.bg.alpha),
-        );
-        let rest = config.appearance.glyph_colour;
-        for (index, glyph) in glyphs.iter().enumerate() {
-            let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
-            let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
-            draw_glyph_box(
-                canvas,
-                config,
-                rect,
-                glyph,
-                config.fonts.icon_size,
-                rest,
-                rest.alpha,
-            );
-        }
+        draw_capture_overlay(canvas, config);
     })
 }
 
@@ -823,23 +814,6 @@ pub(crate) fn draw_window_csd(canvas: &Canvas, width: f64, height: f64) {
         );
     }
     canvas.fill_gsk_border(outline, radii, 1.0, Paint::new(1.0, 1.0, 1.0, 0.07));
-}
-
-fn render_menu_fade(config: &DockConfig, phase_ms: f64) -> Result<Vec<u8>, UiError> {
-    let rows = wifi_rows(config, "dock-menu-wifi-open");
-    let panel = shell_menu_panel(config, &rows)?;
-    let t = (phase_ms / config.timing.menu_fade).clamp(0.0, 1.0);
-    let opacity = 0.01 + 0.99 * ease_cubic_in_out(t);
-    // GTK quantizes window opacity to eight bits before applying it.
-    let opacity = (opacity * 255.0).round() / 255.0;
-    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
-    HeadlessSurface::render_png(target, |canvas| {
-        canvas.paint_group(opacity, |group| {
-            draw_window_csd(group, SHELL_WIDTH, SHELL_HEIGHT);
-            // Window snapshots clip each text run to its ink box.
-            draw_shell_menu_content(group, config, &rows, panel, 0.0, false, (0.0, 0.0), true);
-        });
-    })
 }
 
 fn wifi_glyph(config: &DockConfig, signal: f64) -> String {
@@ -893,384 +867,737 @@ pub(crate) fn row_menu(
     }
 }
 
-fn wifi_rows(config: &DockConfig, id: &str) -> Vec<Row> {
+/// One Wi-Fi network in the menu view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNet {
+    pub ssid: String,
+    pub signal: i64,
+    pub security: String,
+    pub in_use: bool,
+}
+
+/// Live Wi-Fi menu view state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifiMenuView {
+    pub enabled: bool,
+    pub connected: bool,
+    pub networks: Vec<WifiNet>,
+    pub connecting: Option<String>,
+    pub password_for: Option<String>,
+    pub password_text: String,
+    pub saved: Vec<String>,
+    pub error: Option<String>,
+    pub scanned: bool,
+}
+
+/// One Bluetooth device in the menu view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtDevice {
+    pub path: String,
+    pub name: String,
+    pub icon: String,
+    pub connected: bool,
+    pub paired: bool,
+    pub trusted: bool,
+}
+
+/// Live Bluetooth menu view state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothMenuView {
+    pub enabled: bool,
+    pub discovering: bool,
+    pub devices: Vec<BtDevice>,
+    pub busy_path: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Action bound to a menu row body or its trailing button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuAction {
+    WifiClick {
+        ssid: String,
+        security: String,
+    },
+    WifiDisconnect,
+    WifiForget {
+        ssid: String,
+    },
+    WifiSubmit {
+        ssid: String,
+    },
+    WifiCancelPassword,
+    BtClick {
+        path: String,
+        connected: bool,
+        paired: bool,
+    },
+    BtForget {
+        path: String,
+    },
+    SgCycle {
+        key: String,
+    },
+    SgToggle {
+        key: String,
+    },
+    SgReset,
+    Capture {
+        mode: String,
+    },
+}
+
+/// One row's body and trailing-button bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MenuBinding {
+    pub body: Option<MenuAction>,
+    pub trailing: Option<MenuAction>,
+}
+
+/// Production menu rows and their actions.
+pub(crate) struct MenuModel {
+    pub(crate) rows: Vec<Row>,
+    pub(crate) bindings: Vec<MenuBinding>,
+}
+
+fn push_menu_row(
+    model: &mut MenuModel,
+    row: Row,
+    body: Option<MenuAction>,
+    trailing: Option<MenuAction>,
+) {
+    model.rows.push(row);
+    model.bindings.push(MenuBinding { body, trailing });
+}
+
+fn bt_type_glyph(config: &DockConfig, icon: &str) -> String {
     let icons = &config.appearance.icons;
-    let hovered = id.ends_with("row-hover");
-    let state = id.strip_prefix("dock-menu-wifi-").unwrap_or_default();
-    if state == "scanning" {
-        return vec![Row {
-            kind: RowKind::Info {
-                text: "Scanning…".into(),
-                role: Role::Muted,
-            },
-            hovered: false,
-        }];
+    let lower = icon.to_lowercase();
+    if lower.contains("keyboard") {
+        icons.menu_keyboard.clone()
+    } else if lower.contains("mouse") {
+        icons.menu_mouse.clone()
+    } else if lower.contains("headset") || lower.contains("headphone") {
+        icons.menu_headphones.clone()
+    } else if lower.contains("audio") || lower.contains("speaker") {
+        icons.menu_audio.clone()
+    } else if lower.contains("phone") || lower.contains("cellular") {
+        icons.menu_phone.clone()
+    } else if lower.contains("watch") {
+        icons.menu_watch.clone()
+    } else {
+        icons.menu_bluetooth.clone()
     }
-    if state == "empty" {
-        return vec![Row {
-            kind: RowKind::Info {
-                text: "No networks found".into(),
-                role: Role::Muted,
-            },
-            hovered: false,
-        }];
-    }
-    if state == "connected" {
-        return vec![row_menu(
-            Some(wifi_connected_glyph(config, 80.0)),
-            "FixtureNet",
-            Status::Glyph(icons.menu_check.clone()),
-            false,
-            true,
-            Some(icons.menu_forget.clone()),
-            Role::Accent,
-            false,
-        )];
-    }
-    if state == "password-entry" {
-        return vec![
-            row_menu(
-                Some(wifi_glyph(config, 55.0)),
-                "OfficeNet",
-                Status::Glyph(icons.menu_lock.clone()),
-                false,
-                false,
-                None,
-                Role::Muted,
-                false,
-            ),
+}
+
+/// Build Wi-Fi menu rows and bindings from live state.
+pub(crate) fn wifi_menu_model(
+    config: &DockConfig,
+    view: &WifiMenuView,
+    hovered_row: Option<usize>,
+) -> MenuModel {
+    let icons = &config.appearance.icons;
+    let mut model = MenuModel {
+        rows: Vec::new(),
+        bindings: Vec::new(),
+    };
+    if let Some(error) = &view.error {
+        push_menu_row(
+            &mut model,
             Row {
-                kind: RowKind::PasswordEntry {
-                    placeholder: "Password for OfficeNet".into(),
-                    eye: icons.menu_eye_off.clone(),
+                kind: RowKind::Info {
+                    text: error.clone(),
+                    role: Role::Danger,
                 },
                 hovered: false,
             },
-        ];
+            None,
+            None,
+        );
     }
-    let mut rows = vec![row_menu(
-        Some(wifi_connected_glyph(config, 80.0)),
-        "FixtureNet",
-        Status::Glyph(icons.menu_check.clone()),
-        false,
-        true,
-        Some(icons.menu_forget.clone()),
-        Role::Accent,
-        hovered,
-    )];
-    rows.push(row_menu(
-        Some(wifi_glyph(config, 55.0)),
-        "OfficeNet",
-        Status::Glyph(icons.menu_lock.clone()),
-        false,
-        false,
-        Some(icons.menu_forget.clone()),
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        Some(wifi_glyph(config, 30.0)),
-        "GuestNet",
-        Status::None,
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows
+    if !view.enabled {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Info {
+                    text: "WiFi is off".into(),
+                    role: Role::Muted,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+        return model;
+    }
+    let current = view.networks.iter().find(|network| network.in_use);
+    if view.connected
+        && let Some(network) = current
+    {
+        let index = model.rows.len();
+        push_menu_row(
+            &mut model,
+            row_menu(
+                Some(wifi_connected_glyph(config, network.signal as f64)),
+                &network.ssid,
+                Status::Glyph(icons.menu_check.clone()),
+                false,
+                true,
+                Some(icons.menu_forget.clone()),
+                Role::Accent,
+                hovered_row == Some(index),
+            ),
+            Some(MenuAction::WifiDisconnect),
+            Some(MenuAction::WifiForget {
+                ssid: network.ssid.clone(),
+            }),
+        );
+    }
+    if view.connected && current.is_none() && view.networks.iter().all(|network| !network.in_use) {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Info {
+                    text: "Connected".into(),
+                    role: Role::Muted,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+    }
+    let listed: Vec<&WifiNet> = view
+        .networks
+        .iter()
+        .filter(|network| !network.in_use)
+        .collect();
+    if listed.is_empty() && !view.connected {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Info {
+                    text: if view.scanned {
+                        "No networks found".into()
+                    } else {
+                        "Scanning…".into()
+                    },
+                    role: Role::Muted,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+    }
+    for network in listed {
+        let index = model.rows.len();
+        let connecting = view.connecting.as_deref() == Some(network.ssid.as_str());
+        let emoji = if connecting {
+            Some(icons.menu_spinner.clone())
+        } else {
+            Some(wifi_glyph(config, network.signal as f64))
+        };
+        let status = if network.security.is_empty() {
+            Status::None
+        } else {
+            Status::Glyph(icons.menu_lock.clone())
+        };
+        let saved = view.saved.contains(&network.ssid);
+        push_menu_row(
+            &mut model,
+            row_menu(
+                emoji,
+                &network.ssid,
+                status,
+                false,
+                false,
+                saved.then(|| icons.menu_forget.clone()),
+                Role::Muted,
+                hovered_row == Some(index),
+            ),
+            Some(MenuAction::WifiClick {
+                ssid: network.ssid.clone(),
+                security: network.security.clone(),
+            }),
+            saved.then(|| MenuAction::WifiForget {
+                ssid: network.ssid.clone(),
+            }),
+        );
+        if view.password_for.as_deref() == Some(network.ssid.as_str()) {
+            push_menu_row(
+                &mut model,
+                Row {
+                    kind: RowKind::PasswordEntry {
+                        placeholder: format!("Password for {}", network.ssid),
+                        eye: icons.menu_eye_off.clone(),
+                        value: view.password_text.clone(),
+                        focused: true,
+                    },
+                    hovered: false,
+                },
+                Some(MenuAction::WifiSubmit {
+                    ssid: network.ssid.clone(),
+                }),
+                None,
+            );
+        }
+    }
+    model
 }
 
-fn bluetooth_rows(config: &DockConfig, id: &str) -> Vec<Row> {
+/// Build Bluetooth menu rows and bindings from live state.
+pub(crate) fn bluetooth_menu_model(
+    config: &DockConfig,
+    view: &BluetoothMenuView,
+    hovered_row: Option<usize>,
+) -> MenuModel {
     let icons = &config.appearance.icons;
-    let hovered = id.ends_with("row-hover");
-    let state = id.strip_prefix("dock-menu-bluetooth-").unwrap_or_default();
-    match state {
-        "off" => vec![Row {
+    let mut model = MenuModel {
+        rows: Vec::new(),
+        bindings: Vec::new(),
+    };
+    if !view.enabled {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Info {
+                    text: "Bluetooth is off".into(),
+                    role: Role::Muted,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+        return model;
+    }
+    if view.devices.is_empty() {
+        if view.discovering {
+            push_menu_row(
+                &mut model,
+                Row {
+                    kind: RowKind::Spinner,
+                    hovered: false,
+                },
+                None,
+                None,
+            );
+        } else {
+            push_menu_row(
+                &mut model,
+                Row {
+                    kind: RowKind::Info {
+                        text: "No devices found".into(),
+                        role: Role::Muted,
+                    },
+                    hovered: false,
+                },
+                None,
+                None,
+            );
+        }
+    }
+    for device in &view.devices {
+        let index = model.rows.len();
+        let busy = view.busy_path.as_deref() == Some(device.path.as_str());
+        let status = if busy {
+            Status::Glyph(icons.menu_spinner.clone())
+        } else if device.connected || device.paired {
+            Status::Glyph(icons.menu_check.clone())
+        } else {
+            Status::None
+        };
+        let muted = !device.paired && !device.connected && !device.trusted;
+        let forget = device.paired || device.trusted || device.connected;
+        let role = if device.connected {
+            Role::Accent
+        } else {
+            Role::Muted
+        };
+        push_menu_row(
+            &mut model,
+            row_menu(
+                Some(bt_type_glyph(config, &device.icon)),
+                &device.name,
+                status,
+                muted,
+                false,
+                forget.then(|| icons.menu_forget.clone()),
+                role,
+                hovered_row == Some(index),
+            ),
+            Some(MenuAction::BtClick {
+                path: device.path.clone(),
+                connected: device.connected,
+                paired: device.paired,
+            }),
+            forget.then(|| MenuAction::BtForget {
+                path: device.path.clone(),
+            }),
+        );
+    }
+    if let Some(error) = &view.error {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Info {
+                    text: error.clone(),
+                    role: Role::Danger,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+    }
+    model
+}
+
+fn screengrab_codec_label(codec: &str) -> String {
+    match codec {
+        "vp9" => "VP9 (.webm)".to_string(),
+        "av1" => "AV1 (.mp4)".to_string(),
+        _ => "H.264 (.mp4)".to_string(),
+    }
+}
+
+fn screengrab_quality_label(quality: &str) -> String {
+    let mut chars = quality.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Build screengrab settings rows and bindings from live config.
+pub(crate) fn screengrab_settings_model(
+    config: &DockConfig,
+    hovered_row: Option<usize>,
+) -> MenuModel {
+    let icons = &config.appearance.icons;
+    let sg = &config.screengrab;
+    let mut model = MenuModel {
+        rows: Vec::new(),
+        bindings: Vec::new(),
+    };
+    let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
+    push_menu_row(
+        &mut model,
+        Row {
+            kind: RowKind::Entry {
+                label: icons.screengrab_storage.clone(),
+                label_is_emoji: true,
+                value: sg.dir.clone(),
+                hovered: hovered_row == Some(0),
+                focused: true,
+            },
+            hovered: hovered_row == Some(0),
+        },
+        None,
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Still format",
+            Status::Label(sg.format.to_uppercase()),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgCycle {
+            key: "format".into(),
+        }),
+        None,
+    );
+    if sg.format.eq_ignore_ascii_case("jpg") || sg.format.eq_ignore_ascii_case("jpeg") {
+        push_menu_row(
+            &mut model,
+            Row {
+                kind: RowKind::Entry {
+                    label: "JPEG quality".into(),
+                    label_is_emoji: false,
+                    value: format!("{}", sg.jpeg_quality.round() as i64),
+                    hovered: false,
+                    focused: false,
+                },
+                hovered: false,
+            },
+            None,
+            None,
+        );
+    }
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Video codec",
+            Status::Label(screengrab_codec_label(&sg.codec)),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgCycle {
+            key: "codec".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Frame rate",
+            Status::Label(format!("{}", sg.framerate.round() as i64)),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgCycle {
+            key: "framerate".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Video quality",
+            Status::Label(screengrab_quality_label(&sg.video_quality)),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgCycle {
+            key: "videoQuality".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Record audio",
+            Status::Label(on_off(sg.audio)),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgToggle {
+            key: "audio".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Hardware encode (VAAPI)",
+            Status::Label(on_off(sg.hw_encode)),
+            false,
+            true,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgToggle {
+            key: "hwEncode".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        Row {
             kind: RowKind::Info {
-                text: "Bluetooth is off".into(),
+                text: "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails"
+                    .into(),
                 role: Role::Muted,
             },
             hovered: false,
-        }],
-        "scanning" => vec![Row {
-            kind: RowKind::Spinner,
+        },
+        None,
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        Row {
+            kind: RowKind::Entry {
+                label: "Filename".into(),
+                label_is_emoji: false,
+                value: sg.name_template.clone(),
+                hovered: false,
+                focused: false,
+            },
             hovered: false,
-        }],
-        "connected" => vec![
-            row_menu(
-                Some(icons.menu_headphones.clone()),
-                "Fixture Headset",
-                Status::Glyph(icons.menu_check.clone()),
-                false,
-                false,
-                Some(icons.menu_forget.clone()),
-                Role::Accent,
-                false,
-            ),
-            row_menu(
-                Some(icons.menu_audio.clone()),
-                "Fixture Speaker",
-                Status::Glyph(icons.menu_check.clone()),
-                false,
-                false,
-                Some(icons.menu_forget.clone()),
-                Role::Muted,
-                false,
-            ),
-        ],
-        _ => vec![
-            row_menu(
-                Some(icons.menu_keyboard.clone()),
-                "Fixture Keyboard",
-                Status::Glyph(icons.menu_check.clone()),
-                false,
-                false,
-                Some(icons.menu_forget.clone()),
-                Role::Accent,
-                hovered,
-            ),
-            row_menu(
-                Some(icons.menu_phone.clone()),
-                "Fixture Phone",
-                Status::None,
-                true,
-                false,
-                None,
-                Role::Muted,
-                false,
-            ),
-        ],
-    }
+        },
+        None,
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        Row {
+            kind: RowKind::Info {
+                text: "Example: capture-20260101-120000.png".into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        },
+        None,
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Capture cursor (stills)",
+            Status::Label(on_off(sg.cursor)),
+            false,
+            false,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgToggle {
+            key: "cursor".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        Row {
+            kind: RowKind::Info {
+                text: "Cursor is stills-only — wf-recorder 0.6 has no cursor capture".into(),
+                role: Role::Muted,
+            },
+            hovered: false,
+        },
+        None,
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Notify on capture",
+            Status::Label(on_off(sg.notify)),
+            false,
+            true,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgToggle {
+            key: "notify".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Show dock",
+            Status::Label(on_off(sg.show_dock)),
+            false,
+            true,
+            None,
+            Role::Muted,
+            false,
+        ),
+        Some(MenuAction::SgToggle {
+            key: "showDock".into(),
+        }),
+        None,
+    );
+    push_menu_row(
+        &mut model,
+        row_menu(
+            None,
+            "Reset to defaults",
+            Status::None,
+            false,
+            false,
+            None,
+            Role::Danger,
+            false,
+        ),
+        Some(MenuAction::SgReset),
+        None,
+    );
+    model
 }
 
-fn screengrab_settings_rows(config: &DockConfig, hovered: bool) -> Vec<Row> {
-    let icons = &config.appearance.icons;
-    let sg = &config.screengrab;
-    let mut rows = vec![Row {
-        kind: RowKind::Entry {
-            label: icons.screengrab_storage.clone(),
-            label_is_emoji: true,
-            value: sg.dir.clone(),
-            hovered,
-            focused: true,
-        },
-        hovered,
-    }];
-    rows.push(row_menu(
-        None,
-        "Still format",
-        Status::Label("PNG".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Video codec",
-        Status::Label("H.264 (.mp4)".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Frame rate",
-        Status::Label("60".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Video quality",
-        Status::Label("Medium".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Record audio",
-        Status::Label("Off".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Hardware encode (VAAPI)",
-        Status::Label("On".into()),
-        false,
-        true,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(Row {
-        kind: RowKind::Info {
-            text: "H.264/VP9/AV1 encode on the AMD iGPU; CPU fallback if the device fails".into(),
-            role: Role::Muted,
-        },
-        hovered: false,
-    });
-    rows.push(Row {
-        kind: RowKind::Entry {
-            label: "Filename".into(),
-            label_is_emoji: false,
-            value: sg.name_template.clone(),
-            hovered: false,
-            focused: false,
-        },
-        hovered: false,
-    });
-    rows.push(Row {
-        kind: RowKind::Info {
-            text: "Example: capture-20260101-120000.png".into(),
-            role: Role::Muted,
-        },
-        hovered: false,
-    });
-    rows.push(row_menu(
-        None,
-        "Capture cursor (stills)",
-        Status::Label("Off".into()),
-        false,
-        false,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(Row {
-        kind: RowKind::Info {
-            text: "Cursor is stills-only — wf-recorder 0.6 has no cursor capture".into(),
-            role: Role::Muted,
-        },
-        hovered: false,
-    });
-    rows.push(row_menu(
-        None,
-        "Notify on capture",
-        Status::Label("On".into()),
-        false,
-        true,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Show dock",
-        Status::Label("On".into()),
-        false,
-        true,
-        None,
-        Role::Muted,
-        false,
-    ));
-    rows.push(row_menu(
-        None,
-        "Reset to defaults",
-        Status::None,
-        false,
-        false,
-        None,
-        Role::Danger,
-        false,
-    ));
-    rows
+fn scrollbar_range(config: &DockConfig, rows: usize) -> (bool, (f64, f64)) {
+    let max_rows = config.appearance.menu.max_rows;
+    let visible = rows > max_rows;
+    let content = rows as f64 * ROW_HEIGHT - 280.0;
+    (visible, (0.0, content.max(0.0)))
 }
 
-fn render_capture_overlay(config: &DockConfig) -> Result<Vec<u8>, UiError> {
-    let icons = &config.appearance.icons;
-    let menu = &config.appearance.menu;
-    let glyphs = [
-        icons.screengrab_fullscreen.clone(),
-        icons.screengrab_window.clone(),
-        icons.screengrab_select.clone(),
-        icons.screengrab_cancel.clone(),
-    ];
-    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, 2.0);
-    HeadlessSurface::render_png(target, |canvas| {
-        fill_rounded(
-            canvas,
-            Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
-            CAPTURE_HEIGHT / 2.0,
-            paint(menu.bg, menu.bg.alpha),
-        );
-        let rest = config.appearance.glyph_colour;
-        for (index, glyph) in glyphs.iter().enumerate() {
-            let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
-            let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
-            draw_glyph_box(
-                canvas,
-                config,
-                rect,
-                glyph,
-                config.fonts.icon_size,
-                rest,
-                rest.alpha.min(1.0),
-            );
-        }
+/// Render one live menu panel with scroll offset into a surface.
+pub(crate) fn render_menu_surface(
+    config: &DockConfig,
+    rows: &[Row],
+    scroll: f64,
+    scale: f64,
+) -> Result<cairo::ImageSurface, UiError> {
+    let panel = shell_menu_panel(config, rows)?;
+    let (scrollbar, range) = scrollbar_range(config, rows.len());
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
+    HeadlessSurface::render(target, |canvas| {
+        draw_shell_menu_content(canvas, config, rows, panel, scroll, scrollbar, range, false);
     })
 }
 
-/// Render one captured dock-menu scenario, or none when the id is not a menu.
-pub fn render_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
-    if !id.starts_with("dock-menu-") {
-        return None;
+/// Render one production menu frame to PNG bytes.
+pub(crate) fn render_menu_png(
+    config: &DockConfig,
+    rows: &[Row],
+    scroll: f64,
+    fade_phase: Option<f64>,
+) -> Result<Vec<u8>, UiError> {
+    let panel = shell_menu_panel(config, rows)?;
+    let (scrollbar, range) = scrollbar_range(config, rows.len());
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
+    match fade_phase {
+        Some(phase) => {
+            let t = (phase / config.timing.menu_fade).clamp(0.0, 1.0);
+            let opacity = 0.01 + 0.99 * ease_cubic_in_out(t);
+            let opacity = (opacity * 255.0).round() / 255.0;
+            HeadlessSurface::render_png(target, |canvas| {
+                canvas.paint_group(opacity, |group| {
+                    draw_window_csd(group, SHELL_WIDTH, SHELL_HEIGHT);
+                    draw_shell_menu_content(
+                        group, config, rows, panel, scroll, scrollbar, range, true,
+                    );
+                });
+            })
+        }
+        None => HeadlessSurface::render_png(target, |canvas| {
+            draw_shell_menu_content(canvas, config, rows, panel, scroll, scrollbar, range, false);
+        }),
     }
-    let config = DockConfig::default();
-    match id {
-        "dock-menu-screengrab-capture-open" => Some(render_capture_overlay(&config)),
-        "dock-menu-fade-f0-t0ms" => Some(render_menu_fade(&config, 0.0)),
-        "dock-menu-fade-f5-t90ms" => Some(render_menu_fade(&config, 90.0)),
-        "dock-menu-fade-f11-t180ms" => Some(render_menu_fade(&config, 180.0)),
-        "dock-menu-screengrab-settings-open" => Some(render_shell_menu(
-            &config,
-            &screengrab_settings_rows(&config, false),
-            0.0,
-            true,
-            (0.0, 15.0 * ROW_HEIGHT - 280.0),
-        )),
-        "dock-menu-screengrab-settings-row-hover" => Some(render_shell_menu(
-            &config,
-            &screengrab_settings_rows(&config, true),
-            0.0,
-            true,
-            (0.0, 15.0 * ROW_HEIGHT - 280.0),
-        )),
-        _ if id.starts_with("dock-menu-wifi-") => Some(render_shell_menu(
-            &config,
-            &wifi_rows(&config, id),
-            0.0,
-            false,
-            (0.0, 0.0),
-        )),
-        _ if id.starts_with("dock-menu-bluetooth-") => Some(render_shell_menu(
-            &config,
-            &bluetooth_rows(&config, id),
-            0.0,
-            false,
-            (0.0, 0.0),
-        )),
-        _ => None,
-    }
+}
+
+/// Render the capture overlay pill to PNG bytes.
+pub(crate) fn render_capture_overlay_png(config: &DockConfig) -> Result<Vec<u8>, UiError> {
+    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, 2.0);
+    HeadlessSurface::render_png(target, |canvas| {
+        draw_capture_overlay(canvas, config);
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     fn decode_rgba(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
         let surface = tinshell_ui::image::decode_still(bytes).unwrap();
@@ -1296,7 +1623,7 @@ mod tests {
             "dock-menu-fade-f5-t90ms",
             "dock-menu-fade-f11-t180ms",
         ] {
-            let actual = render_scenario(id).unwrap().unwrap();
+            let actual = crate::fixture::render_scenario(id).unwrap().unwrap();
             let expected = std::fs::read(format!(
                 "{}/../../harness/expected/v1/{id}.png",
                 env!("CARGO_MANIFEST_DIR")
@@ -1340,8 +1667,8 @@ mod tests {
             ("dock-menu-fade-f11-t180ms", 1120, 592),
         ];
         for (id, width, height) in ids {
-            let first = render_scenario(id).unwrap().unwrap();
-            let second = render_scenario(id).unwrap().unwrap();
+            let first = crate::fixture::render_scenario(id).unwrap().unwrap();
+            let second = crate::fixture::render_scenario(id).unwrap().unwrap();
             assert_eq!(first, second, "{id} render is deterministic");
             let surface = tinshell_ui::image::decode_still(&first).unwrap();
             assert_eq!((surface.width(), surface.height()), (width, height), "{id}");

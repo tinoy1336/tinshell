@@ -208,31 +208,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dock-clock-clean-stacked.png",
         &render_row_png(&clean, &clock_row, &clock, &samples, 2.0)?,
     )?;
-    for id in tinshell_dock::parity::SCENARIOS {
-        if let Some(result) = tinshell_dock::parity::render_scenario(id) {
-            write_png(&out, &format!("{id}.png"), &result?)?;
-        }
-    }
-    for id in [
-        "dock-menu-wifi-open",
-        "dock-menu-wifi-scanning",
-        "dock-menu-wifi-empty",
-        "dock-menu-wifi-row-hover",
-        "dock-menu-wifi-password-entry",
-        "dock-menu-wifi-connected",
-        "dock-menu-bluetooth-open",
-        "dock-menu-bluetooth-scanning",
-        "dock-menu-bluetooth-connected",
-        "dock-menu-bluetooth-row-hover",
-        "dock-menu-bluetooth-off",
-        "dock-menu-screengrab-capture-open",
-        "dock-menu-screengrab-settings-open",
-        "dock-menu-screengrab-settings-row-hover",
-        "dock-menu-fade-f0-t0ms",
-        "dock-menu-fade-f5-t90ms",
-        "dock-menu-fade-f11-t180ms",
-    ] {
-        if let Some(result) = tinshell_dock::menu::render_scenario(id) {
+    for id in tinshell_dock::fixture::captured_scenarios() {
+        if let Some(result) = tinshell_dock::fixture::render_scenario(id) {
             write_png(&out, &format!("{id}.png"), &result?)?;
         }
     }

@@ -10,6 +10,7 @@ pub mod bluetooth;
 pub mod brightness;
 pub mod cpu;
 pub mod fs;
+pub mod keyboard;
 pub mod media_window;
 pub mod mpris;
 pub mod network;
@@ -170,6 +171,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(brightness::BrightnessDomain),
         Box::new(cpu::CpuDomain),
         Box::new(fs::FsDomain),
+        Box::new(keyboard::KeyboardDomain),
         Box::new(media_window::MediaWindowDomain),
         Box::new(mpris::MprisDomain),
         Box::new(network::NetworkDomain),

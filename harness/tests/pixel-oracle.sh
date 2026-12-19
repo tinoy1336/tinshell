@@ -100,7 +100,7 @@ manifest = json.loads((harness / "manifest" / "scenarios.json").read_text())
 def owner(scenario_id):
     if scenario_id == "files-card-default":
         return "files-card", "slice"
-    if scenario_id.startswith("slice-"):
+    if scenario_id.startswith("slice-clock-"):
         return "slice-clock", "slice"
     if scenario_id.startswith(("applet-", "dock-")):
         return "dock-applets-menus", "dock-render"
@@ -141,6 +141,28 @@ for scenario in manifest["scenarios"]:
 PY
 [ -s "$SCRATCH/map.tsv" ] || { echo "pixel-oracle.sh: empty scenario map" >&2; exit 1; }
 
+dock_expected="$(awk -F '\t' '$2 == "dock-applets-menus" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+slice_clock_expected="$(awk -F '\t' '$2 == "slice-clock" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+if [ "$dock_expected" -ne 232 ] || [ "$slice_clock_expected" -ne 7 ] || [ $((dock_expected + slice_clock_expected)) -ne 239 ]; then
+  echo "FAIL dock production coverage: expected 232 dock/applet/menu plus 7 slice-clock scenarios, mapped $dock_expected and $slice_clock_expected"
+  exit 1
+fi
+
+# Fail when the dock renderer falls back to parity fixtures or drops the
+# production scene and menu paths.
+if grep -Eq 'parity::render_scenario|menu::render_scenario' "$ROOT/crates/tinshell-dock/src/bin/dock-render.rs"; then
+  echo "FAIL dock-render still calls a parity or menu fixture scenario renderer"
+  exit 1
+fi
+if ! grep -q 'tinshell_dock::fixture::render_scenario' "$ROOT/crates/tinshell-dock/src/bin/dock-render.rs"; then
+  echo "FAIL dock-render does not call the production fixture driver"
+  exit 1
+fi
+if ! grep -q 'render_scene_png' "$ROOT/crates/tinshell-dock/src/fixture.rs" || ! grep -q 'render_menu_png' "$ROOT/crates/tinshell-dock/src/fixture.rs"; then
+  echo "FAIL dock fixture driver does not render through production scene and menu painters"
+  exit 1
+fi
+
 echo "== compare with committed references"
 total=0
 passed=0
@@ -180,10 +202,11 @@ while IFS=$'\t' read -r id family renderer relpath; do
 done <"$SCRATCH/map.tsv"
 
 echo "== renderer coverage"
-echo "parity fixture renderer: dock, applets, menus, clocks (232) via dock-render"
+echo "production dock renderer with fixture live state: dock, applets, clocks, menus (232) via dock-render"
+echo "slice renderer for the 3-slot slice pill previews: slice-clock (7) via tinshell-slice"
 echo "parity fixture renderer: launcher (13) via launcher-render"
 echo "parity fixture renderer: notifications (26) via notifications-render"
-echo "slice preview renderer: slice-clock (7), files-card-default (1) via tinshell-slice"
+echo "slice preview renderer: files-card-default (1) via tinshell-slice"
 echo "production draw with fixture state: annotate (11), clipboard (9), files (10), greeter (6), keyboard (7), media (4), notes (5), promptd (24), polkit (3)"
 echo "production backend, pointer routing and draw with fixture D-Bus options: portal (11)"
 

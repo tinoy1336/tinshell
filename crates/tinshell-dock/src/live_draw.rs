@@ -185,6 +185,7 @@ pub fn wifi_glyph(config: &DockConfig, icon: &str) -> String {
         "wifiNoInternetWeak" => icons.wifi_no_internet_weak.clone(),
         "wifiNoInternetFair" => icons.wifi_no_internet_fair.clone(),
         "wifiNoInternetGood" => icons.wifi_no_internet_good.clone(),
+        "wifiNoInternetStrong" => icons.wifi_no_internet_strong.clone(),
         other => {
             if other.is_empty() {
                 icons.wifi_connected_strong.clone()
@@ -556,7 +557,7 @@ fn draw_performance_temp(
     let a = colour.a * alpha;
     let num = match temp {
         Some(value) => format!("{}", value.round()),
-        None => "--".to_string(),
+        None => "0".to_string(),
     };
     let deg = "°";
     cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
@@ -708,10 +709,10 @@ pub fn draw_continuous_panel(
         Axis::Y => (slot, pill.icon_top_y),
         Axis::X => (pill.icon_top_y, slot),
     };
-    let icon_cx = ix + icon_size / 2.0;
-    let icon_cy = iy + icon_size / 2.0;
     let rf = crate::live::ring_fill_for(config, geometry, pill.oh, value);
-    draw_icon(canvas, icon_cx, icon_cy, icon_size, rf, true);
+    crate::render::paint_widget(canvas, ix, iy, icon_size, icon_size, |local| {
+        draw_icon(local, icon_size / 2.0, icon_size / 2.0, icon_size, rf, true);
+    });
 }
 
 pub fn step_option_positions(
@@ -935,31 +936,55 @@ pub fn draw_step_panel(
         Axis::Y => (slot, icon_top),
         Axis::X => (icon_top, slot),
     };
-    let icon_cx = ix + icon_size / 2.0;
-    let icon_cy = iy + icon_size / 2.0;
-    draw_step_icon(
-        canvas, config, key, icon, icon_cx, icon_cy, icon_size, ring_fill, false,
-    );
+    let settled_overflow = key == "overflow" && growth >= 0.999;
+    crate::render::paint_widget(canvas, ix, iy, icon_size, icon_size, |local| {
+        if settled_overflow {
+            draw_step_icon(
+                local,
+                config,
+                key,
+                &crate::live::StepIcon::None,
+                icon_size / 2.0,
+                icon_size / 2.0,
+                icon_size,
+                ring_fill,
+                false,
+            );
+        } else {
+            draw_step_icon(
+                local,
+                config,
+                key,
+                icon,
+                icon_size / 2.0,
+                icon_size / 2.0,
+                icon_size,
+                ring_fill,
+                false,
+            );
+        }
+    });
     let (pill_x, pill_y, pill_w, pill_h) = match geometry.grow_axis {
         Axis::Y => (slot, 0.0, icon_size, pill_height),
         Axis::X => (0.0, slot, pill_height, icon_size),
     };
-    let _ = (pill_x, pill_y, pill_w, pill_h);
-    draw_step_emojis(
-        canvas,
-        config,
-        geometry,
-        options,
-        skip0,
-        growth,
-        if oh < pill_height {
-            Some((top, oh))
-        } else {
-            None
-        },
-        spin_index,
-        spin_angle,
-    );
+    crate::render::paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
+        draw_step_emojis(
+            local,
+            config,
+            geometry,
+            options,
+            skip0,
+            growth,
+            if oh < pill_height {
+                Some((top, oh))
+            } else {
+                None
+            },
+            spin_index,
+            spin_angle,
+        );
+    });
     let _ = (dock_icon_top, iy140);
 }
 

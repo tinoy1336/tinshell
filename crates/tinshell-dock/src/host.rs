@@ -144,10 +144,16 @@ impl WindowApplication for DockApp {
                 return crate::menu::render_capture_overlay_surface(&self.typed_config, scale)
                     .map_err(|error| error.to_string());
             }
-            let rows = self.live_menu_rows();
-            if self.menus.open.is_some() && !rows.is_empty() {
-                return crate::menu::render_live_menu_surface(&self.typed_config, &rows, scale)
-                    .map_err(|error| error.to_string());
+            if let Some(model) = self.live_menu_model()
+                && !model.rows.is_empty()
+            {
+                return crate::menu::render_menu_surface(
+                    &self.typed_config,
+                    &model.rows,
+                    self.menus.scroll,
+                    scale,
+                )
+                .map_err(|error| error.to_string());
             }
         }
         HeadlessSurface::render(
@@ -253,7 +259,7 @@ impl DockApp {
                 }
                 let menu_open = self.menus.open.is_some();
                 if menu_open {
-                    self.menus.close();
+                    self.close_menu(self.host_now_ms);
                 }
                 if self.panel_hub.is_open() {
                     self.close_open_panel(now);
@@ -294,9 +300,7 @@ impl DockApp {
                     return Vec::new();
                 }
                 if role == Some(DockWindowRole::Menu) {
-                    if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
-                        self.menus.close();
-                    }
+                    self.handle_menu_pointer(kind, *x, *y, source, now);
                     return Vec::new();
                 }
                 if role != Some(DockWindowRole::Pill) {
@@ -341,6 +345,18 @@ impl DockApp {
                     }
                     return Vec::new();
                 }
+                if role == Some(DockWindowRole::Menu) {
+                    if *phase == TouchPhase::Down {
+                        self.handle_menu_pointer(
+                            &PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                            *x,
+                            *y,
+                            InputSource::Touch,
+                            now,
+                        );
+                    }
+                    return Vec::new();
+                }
                 if role != Some(DockWindowRole::Pill) {
                     return Vec::new();
                 }
@@ -382,11 +398,13 @@ impl DockApp {
                 pressed,
                 ..
             } => {
-                if *pressed
-                    && self.window_role(*window).is_some()
-                    && matches!(*keysym, Some(0xff1b))
-                {
-                    self.close_keyboard_dismiss(now);
+                if *pressed && let Some(keysym) = *keysym {
+                    if self.menu_key(keysym) {
+                        return Vec::new();
+                    }
+                    if keysym == 0xff1b && self.window_role(*window).is_some() {
+                        self.close_keyboard_dismiss(now);
+                    }
                 }
                 Vec::new()
             }
@@ -400,15 +418,42 @@ impl DockApp {
         if self.row.is_overflow_panel_open() {
             self.close_overflow_panel(now);
         }
-        self.menus.close();
+        self.close_menu(self.host_now_ms);
     }
 
     fn close_keyboard_dismiss(&mut self, now: f64) {
         if self.menus.open.is_some() {
-            self.menus.close();
+            self.close_menu(self.host_now_ms);
             return;
         }
         self.corner_cancel(now);
+    }
+
+    fn poll_open_menu(&mut self, now_ms: u64) {
+        let (key, poll_key) = match self.menus.open {
+            Some(crate::app::MenuKind::Wifi) => ("wifiMenu", "wifi"),
+            Some(crate::app::MenuKind::Bluetooth) => ("bluetoothMenu", "bluetooth"),
+            _ => return,
+        };
+        let deadline = self.backend_poll_deadlines.get(key).copied().unwrap_or(0);
+        if now_ms < deadline {
+            return;
+        }
+        self.refresh_open_menu();
+        let interval_ms = self
+            .typed_config
+            .timing
+            .poll
+            .get(key)
+            .or_else(|| self.typed_config.timing.poll.get(poll_key))
+            .copied()
+            .unwrap_or(2000.0)
+            .ceil()
+            .max(1.0) as u64;
+        self.backend_poll_deadlines
+            .insert(key.to_string(), now_ms.saturating_add(interval_ms));
+        self.sync_menu_panel();
+        self.refresh_live_samples();
     }
 
     /// Apply routed row events to panel, reveal and clock state, returning the
@@ -604,19 +649,18 @@ impl DockApp {
             "wifi" => {
                 if step == 3 && panel_open {
                     if self.menus.open == Some(crate::app::MenuKind::Wifi) {
-                        self.menus.close();
+                        self.close_menu(self.host_now_ms);
                         self.close_open_panel(now);
                     } else {
-                        self.menus.toggle(
+                        let opened = self.menus.toggle(
                             crate::app::MenuKind::Wifi,
                             &config,
                             1,
                             config.appearance.menu.width,
                         );
-                        self.models.wifi.menu_scan = true;
-                        self.models.wifi.scanning = true;
-                        let _ = self.backend.call("wifi", "rescanWifi", &[]);
-                        self.models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                        if opened {
+                            self.prepare_menu(crate::app::MenuKind::Wifi, now_ms);
+                        }
                     }
                 } else if panel_open
                     && self.menus.open != Some(crate::app::MenuKind::Wifi)
@@ -636,19 +680,22 @@ impl DockApp {
             "bluetooth" => {
                 if step == 3 && panel_open {
                     if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
-                        self.menus.close();
+                        self.close_menu(self.host_now_ms);
                         self.close_open_panel(now);
                     } else {
-                        self.menus.toggle(
+                        let opened = self.menus.toggle(
                             crate::app::MenuKind::Bluetooth,
                             &config,
                             1,
                             config.appearance.menu.width,
                         );
+                        if opened {
+                            self.prepare_menu(crate::app::MenuKind::Bluetooth, now_ms);
+                        }
                     }
                 } else if panel_open {
                     if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
-                        self.menus.close();
+                        self.close_menu(self.host_now_ms);
                     }
                     if (0..=2).contains(&step) {
                         self.close_open_panel(now);
@@ -754,6 +801,112 @@ impl DockApp {
         let current = self.panel_hub.current()?.to_string();
         let (captured, hit) = self.router.capture_at(&self.row, &self.typed_config, x, y);
         (captured && hit.as_deref() == Some(current.as_str())).then_some(current)
+    }
+
+    fn handle_menu_pointer(
+        &mut self,
+        kind: &PointerKind,
+        x: f64,
+        y: f64,
+        _source: InputSource,
+        now: f64,
+    ) {
+        let Some(open) = self.menus.open else {
+            return;
+        };
+        if open == crate::app::MenuKind::ScreengrabCapture {
+            if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON)) {
+                let index = ((x - crate::menu::OVERLAY_PAD)
+                    / (crate::menu::OVERLAY_BUTTON + crate::menu::OVERLAY_GAP))
+                    .floor() as i64;
+                let choices = ["fullscreen", "window", "select", "cancel"];
+                if (0..4).contains(&index) {
+                    let mode = choices[index as usize].to_string();
+                    self.apply_menu_action(
+                        crate::menu::MenuAction::Capture { mode },
+                        self.host_now_ms,
+                    );
+                }
+            }
+            return;
+        }
+        let Some(model) = self.live_menu_model() else {
+            return;
+        };
+        let rows = model.rows.clone();
+        let bindings = model.bindings.clone();
+        let panel = crate::menu::shell_menu_panel(&self.typed_config, &rows)
+            .unwrap_or(tinshell_draw::Rect::new(0.0, 0.0, 320.0, 296.0));
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
+        let row_width = (panel.width - 2.0 * crate::menu::MENU_PAD - 2.0).max(0.0);
+        let inside_x = x >= panel.x + crate::menu::MENU_PAD
+            && x <= panel.x + crate::menu::MENU_PAD + row_width;
+        let inside_y = y >= clip_top && y <= clip_top + inner_h;
+        let scroll = self.menus.scroll;
+        let row_at = || -> Option<usize> {
+            if !inside_x || !inside_y {
+                return None;
+            }
+            let offset = y - clip_top + scroll;
+            if offset < 0.0 {
+                return None;
+            }
+            let index = (offset / crate::menu::ROW_HEIGHT).floor() as usize;
+            (index < bindings.len()).then_some(index)
+        };
+        match kind {
+            PointerKind::Motion | PointerKind::Enter => {
+                self.menus.hovered_row = row_at();
+                self.refresh_live_samples();
+            }
+            PointerKind::Leave => {
+                self.menus.hovered_row = None;
+                self.refresh_live_samples();
+            }
+            PointerKind::Axis { dy, .. } => {
+                let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
+                let max_scroll = (content - inner_h).max(0.0);
+                self.menus.scroll = (self.menus.scroll + dy).clamp(0.0, max_scroll);
+                self.menus.hovered_row = row_at();
+            }
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.menus.hovered_row = row_at();
+                if let Some(index) = row_at()
+                    && let Some(binding) = bindings.get(index).cloned()
+                {
+                    let row_right = panel.x + crate::menu::MENU_PAD + row_width;
+                    let trailing_zone = row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
+                    let action = if x >= trailing_zone {
+                        binding.trailing.or(binding.body)
+                    } else {
+                        binding.body.or(binding.trailing)
+                    };
+                    if let Some(action) = action {
+                        self.apply_menu_action(action, self.host_now_ms);
+                        if self.menus.open.is_some() {
+                            self.sync_menu_panel();
+                        }
+                    }
+                }
+                let _ = now;
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_menu_panel(&mut self) {
+        let Some(model) = self.live_menu_model() else {
+            return;
+        };
+        if let Ok(panel) = crate::menu::shell_menu_panel(&self.typed_config, &model.rows) {
+            self.menus.panel_rect = Some(panel);
+        }
+        if let Some(hovered) = self.menus.hovered_row
+            && hovered >= model.rows.len()
+        {
+            self.menus.hovered_row = None;
+        }
     }
 
     /// Handle pointer events that belong to the open applet panel.
@@ -1145,6 +1298,7 @@ impl DockApp {
         let routed = self.router.tick(&self.row, &self.typed_config, now);
         self.apply_route_events(routed, now);
         self.poll_backend(now_ms);
+        self.poll_open_menu(now_ms);
         let live_tick = {
             let config = &self.typed_config;
             self.live.tick(now, config)
@@ -1887,7 +2041,7 @@ mod tests {
 
     #[test]
     fn live_dock_models_follow_backend_samples_and_panel_selection() {
-        use tinshell_applets::{Backend, domains::Domain};
+        use tinshell_applets::Backend;
         let mut app = app("live-models");
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut backend = Backend::empty();
@@ -2062,7 +2216,7 @@ mod tests {
         app.update_clock_readouts(expiry);
         assert!(app.clock.readout.is_none());
         let (_, bands) = app.clock.notch.clone().expect("battery notch bands");
-        assert!(bands.len() >= 1);
+        assert!(!bands.is_empty());
     }
 
     fn applet_point(app: &DockApp, name: &str) -> (f64, f64) {
