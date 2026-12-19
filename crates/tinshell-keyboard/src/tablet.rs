@@ -415,6 +415,10 @@ pub struct HelperStream {
 impl HelperStream {
     /// Kill the helper and stop line delivery.
     pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
@@ -425,6 +429,12 @@ impl HelperStream {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+impl Drop for HelperStream {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -610,6 +620,16 @@ mod tests {
         switch_only.tick(500);
         switch_only.apply_state(600, false, false, false, false);
         assert!(!switch_only.effective_tablet());
+    }
+
+    #[test]
+    fn dropping_the_helper_stream_stops_the_reader_and_child() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 2".to_string()];
+        let stream = spawn_helper_stream(&argv, |_| {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let started = std::time::Instant::now();
+        drop(stream);
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
     }
 
     #[test]

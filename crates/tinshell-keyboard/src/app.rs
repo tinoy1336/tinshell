@@ -1098,6 +1098,12 @@ impl KeyboardApp {
     }
 }
 
+impl Drop for KeyboardApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn pointer_button(code: u32) -> PointerButton {
     match code {
         0x110 => PointerButton::Left,
@@ -1149,20 +1155,27 @@ impl WindowApplication for KeyboardApp {
         &mut self,
         _key: &str,
         width: u32,
-        _height: u32,
+        height: u32,
         scale: f64,
     ) -> Result<ImageSurface, String> {
-        let Some(frame) = self.frame(self.surface_width()) else {
+        let width = if width > 0 {
+            f64::from(width)
+        } else {
+            self.surface_width()
+        };
+        let Some(frame) = self.frame(width) else {
             return Err("keyboard frame unavailable".to_string());
         };
-        let height = if frame.height > 0.0 {
+        let surface_height = if height > 0 {
+            f64::from(height)
+        } else if frame.height > 0.0 {
             frame.height
         } else {
-            f64::from(width.max(1))
+            1.0
         };
-        let view = self.render_view(self.surface_width());
+        let view = self.render_view(width);
         let style = style::KeyboardStyle::from_config(&self.config);
-        crate::render::render_surface(&view, &style, height, scale)
+        crate::render::render_surface(&view, &style, surface_height, scale)
             .map_err(|error| error.to_string())
     }
 }
