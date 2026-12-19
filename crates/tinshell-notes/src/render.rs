@@ -257,6 +257,38 @@ fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
     (pad_rect, viewport)
 }
 
+/// Map one window-local pointer point to a buffer character index.
+pub fn caret_index_for_point(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let scroll = scroll_offset.max(0.0);
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let (paragraphs, _) = build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let local_x = (x - viewport.x).max(0.0);
+        let local_y = y - viewport.y + scroll;
+        let paragraph = paragraphs
+            .iter()
+            .find(|para| local_y < para.top + para.height)
+            .or_else(|| paragraphs.last())?;
+        let rel_y = ((local_y - paragraph.top).max(0.0) * scale) as i32;
+        let rel_x = (local_x * scale) as i32;
+        let (_inside, index, _trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
+        let max_local = (paragraph.end_byte - paragraph.start_byte) as i32;
+        let local = index.clamp(0, max_local) as usize;
+        let absolute = (paragraph.start_byte + local).min(text.len());
+        Some(text[..absolute].chars().count())
+    })
+}
+
 /// Compute geometry and text metrics without drawing.
 pub fn note_geometry(
     style: &NotesStyle,

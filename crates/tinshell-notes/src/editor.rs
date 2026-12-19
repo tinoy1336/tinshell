@@ -388,6 +388,51 @@ impl NoteEditor {
         self.last_caret = caret;
     }
 
+    /// Insert committed text from an input method or multi-character key event.
+    pub fn type_text(&mut self, text: &str, now_ms: u64) -> bool {
+        if self.torn || text.is_empty() {
+            return false;
+        }
+        let before = self.buffer.text().to_string();
+        self.buffer.insert_str(text);
+        if self.buffer.text() == before {
+            return false;
+        }
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        true
+    }
+
+    /// Place the caret at a window-local pointer point.
+    pub fn click_caret(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(index) = crate::render::caret_index_for_point(
+            style,
+            self.buffer.text(),
+            width,
+            height,
+            self.scroll_offset,
+            x,
+            y,
+        ) else {
+            return false;
+        };
+        self.buffer.set_cursor(index);
+        self.buffer.clear_selection();
+        self.last_caret = index;
+        self.focus_text();
+        true
+    }
+
     /// Handle one key press, applying note chords and buffer editing.
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> NoteKeyAction {
         if self.torn {

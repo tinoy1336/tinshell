@@ -2,7 +2,7 @@
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, Service, ServiceError, ServiceHooks,
+    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
     WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
@@ -548,6 +548,23 @@ impl NotesApp {
         action
     }
 
+    /// Insert committed multi-character text into one note.
+    pub fn type_note_text(&mut self, path: &str, text: &str, now_ms: u64) -> bool {
+        let Some(index) = self.window_index(path) else {
+            return false;
+        };
+        let changed = self.windows[index].editor.type_text(text, now_ms);
+        if !changed {
+            return false;
+        }
+        let title = self.windows[index].editor.title().to_string();
+        if self.windows[index].frame.title() != title {
+            self.windows[index].frame.set_title(title.clone());
+            self.session.update_title(path, &title);
+        }
+        true
+    }
+
     /// Run the save-as prompt for one open note.
     pub fn save_as_for(&mut self, path: &str, now_ms: u64) -> SaveAsOutcome {
         let Some(index) = self.window_index(path) else {
@@ -638,6 +655,22 @@ impl WindowApplication for NotesApp {
                 modifiers,
                 ..
             } => {
+                let mods = Modifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl,
+                    alt: modifiers.alt,
+                    super_key: modifiers.super_key,
+                };
+                if !mods.ctrl
+                    && !mods.alt
+                    && !mods.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                {
+                    let _ = self.type_note_text(path, text, self.now);
+                    return;
+                }
                 let key = utf8
                     .as_deref()
                     .and_then(|text| text.chars().next())
@@ -647,15 +680,40 @@ impl WindowApplication for NotesApp {
                 let Some(key) = key else {
                     return;
                 };
-                let mods = Modifiers {
-                    shift: modifiers.shift,
-                    ctrl: modifiers.ctrl,
-                    alt: modifiers.alt,
-                    super_key: modifiers.super_key,
-                };
                 let _ = self.handle_note_key(path, key, mods, self.now);
             }
-            WindowEvent::Pointer { .. } | WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
+            WindowEvent::Pointer { kind, x, y, .. } => {
+                let (width, height) = config::window_size(&self.config);
+                if let Some(index) = self.window_index(path) {
+                    match kind {
+                        PointerKind::Press(button) if *button == 0x110 => {
+                            let style = crate::style::NotesStyle::from_store(&self.config);
+                            self.windows[index].editor.click_caret(
+                                &style, width, height, *x, *y,
+                            );
+                            self.focus_note(path);
+                        }
+                        PointerKind::Axis { dy, .. } => {
+                            let style = crate::style::NotesStyle::from_store(&self.config);
+                            let input =
+                                crate::render::NoteRenderInput::from_editor(
+                                    &self.windows[index].editor,
+                                    self.now,
+                                );
+                            let geometry = crate::render::note_geometry(
+                                &style, &input, width, height,
+                            );
+                            self.windows[index].editor.scroll_by(
+                                dy * 48.0,
+                                geometry.content_height,
+                                geometry.viewport.height,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::Touch { .. } | WindowEvent::Key { .. } => {}
         }
     }
 
@@ -683,5 +741,85 @@ impl ConfigApp for NotesApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tinshell_app::AppIdentity;
+    use tinshell_paths::MapEnv;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-app-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        dir
+    }
+
+    fn env(dir: &PathBuf) -> AppEnv {
+        let map = MapEnv::new()
+            .with("HOME", dir.join("home").to_string_lossy())
+            .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+            .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+            .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+            .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+            .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+            .with("TINSHELL_DEV", "1")
+            .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+            .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+            .with("TINSHELL_GREETER_DIR", dir.join("greeter").to_string_lossy())
+            .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+            .with("TINSHELL_CRASH_LOG", dir.join("crash.log").to_string_lossy());
+        AppEnv {
+            identity: AppIdentity::development("notes", "notes"),
+            paths: Paths::resolve(&map).unwrap(),
+        }
+    }
+
+    fn pointer_event(kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn window_events_insert_multi_character_text_move_the_caret_and_scroll() {
+        let dir = scratch("input");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.window_event(
+            &path,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: None,
+                utf8: Some("héllo".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert_eq!(app.editor_for(&path).unwrap().text(), "héllo");
+        assert_eq!(app.editor_for(&path).unwrap().title(), "héllo");
+
+        let (width, height) = config::window_size(&app.config);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), width - 2.0, height - 2.0));
+        let caret = app.editor_for(&path).unwrap().buffer().cursor();
+        assert!(caret > 0, "caret stayed at start");
+
+        let long = (0..60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        app.type_note_text(&path, &long, 1);
+        app.window_event(&path, &pointer_event(PointerKind::Axis { dx: 0.0, dy: 96.0 }, 50.0, 50.0));
+        assert!(app.editor_for(&path).unwrap().scroll_offset() > 0.0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
