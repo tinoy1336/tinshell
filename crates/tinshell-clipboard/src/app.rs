@@ -81,6 +81,9 @@ impl ClipboardApp {
             };
             eprintln!("tinshell-clipboard: capture disabled ({reason})");
         }
+        if capture_isolated {
+            eprintln!("tinshell-clipboard: live selection writes disabled (development-isolation)");
+        }
         let store = ClipboardStore::new(&env.paths.clipboard_dir);
         let thumbs = ThumbnailStore::new(store.clone());
         Ok(Self {
@@ -228,6 +231,16 @@ impl ClipboardApp {
     pub fn backfill_step(&mut self) -> Option<String> {
         let entries = self.store.all();
         self.thumbs.backfill_step(&entries)
+    }
+
+    /// Live writer for this deployment; development instances refuse writes.
+    pub fn live_writer(&self) -> LiveClipboardWriter {
+        let deployment = if self.capture_isolated {
+            Deployment::Development
+        } else {
+            Deployment::Production
+        };
+        LiveClipboardWriter::new(deployment)
     }
 
     /// Supply the logical monitor size used by picker layout hit testing.
@@ -529,7 +542,7 @@ impl WindowApplication for ClipboardApp {
         if key != "picker" {
             return;
         }
-        let mut writer = LiveClipboardWriter;
+        let mut writer = self.live_writer();
         let mut preview = HostPreview::new(self.env.socket_path());
         let now = crate::time::now_ms();
         let _ = self.handle_window_event(event, &mut writer, &mut preview, now);
@@ -587,6 +600,7 @@ fn modifiers_from_event(modifiers: KeyModifiers) -> Modifiers {
 mod tests {
     use super::*;
     use crate::capture::CaptureBackend;
+    use crate::picker::ClipboardWriteError;
     use crate::store::{ClipboardEntry, ImageExt};
     use tinshell_paths::{MapEnv, Paths};
 
@@ -757,12 +771,14 @@ cat >/dev/null
     }
 
     impl ClipboardWriter for StubWriter {
-        fn copy_text(&mut self, text: &str) {
+        fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError> {
             self.texts.push(text.to_string());
+            Ok(())
         }
 
-        fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) {
+        fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError> {
             self.images.push((ext, bytes.to_vec()));
+            Ok(())
         }
     }
 
@@ -1231,6 +1247,161 @@ cat >/dev/null
         assert!(
             !marker_exists,
             "development instance invoked live clipboard tools"
+        );
+    }
+
+    fn picker_activation_press(app: &mut ClipboardApp, entry_id: &str) -> WindowEvent {
+        app.set_monitor_size(1280.0, 800.0);
+        app.refresh_picker(None);
+        app.picker.show(&app.store);
+        let index = app
+            .picker
+            .rows
+            .iter()
+            .position(|row| row.id == entry_id)
+            .expect("entry row is visible");
+        let layout = app.picker_layout(1_000_000);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.index == index)
+            .expect("laid-out row")
+            .clone();
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind: PointerKind::Press(BTN_LEFT),
+            source: tinshell_app::InputSource::Pointer,
+            x: row.rect.x + row.rect.width / 2.0,
+            y: row.rect.y + row.rect.height / 2.0,
+        }
+    }
+
+    fn development_activation_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        set_capture_config(&dir, true);
+        let mut app = app_at(&dir);
+        assert!(app.capture_isolated);
+        let bytes = fixture_png(16, 16);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 2, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 3, "fixture-selection"), 10)
+                .ok
+        );
+        let press = picker_activation_press(&mut app, "t1");
+        WindowApplication::window_event(&mut app, "picker", &press);
+        assert!(
+            app.picker.visible,
+            "development activation closed the picker"
+        );
+        let mut writer = app.live_writer();
+        assert_eq!(
+            writer.copy_text("fixture-selection"),
+            Err(ClipboardWriteError::DevelopmentIsolation)
+        );
+        assert_eq!(
+            writer.copy_image(&bytes, ImageExt::Png),
+            Err(ClipboardWriteError::DevelopmentIsolation)
+        );
+        let image = ClipboardEntry::image("img1", 2, ImageExt::Png, None);
+        assert!(!app.picker.activate_entry(&image, &app.store, &mut writer));
+        assert!(app.picker.visible);
+        let mut backend = crate::capture::LiveBackend::new(Deployment::Development);
+        backend.claim_text("fixture-selection");
+        backend.claim_image(&bytes, ImageExt::Png);
+        let registry = app.register_commands();
+        let _ = registry.invoke(&mut app, &["clipboard".to_string(), "clear".to_string()]);
+        assert!(app.store.all().is_empty());
+        assert!(
+            !marker.exists(),
+            "development activation invoked live tools"
+        );
+    }
+
+    #[test]
+    fn development_activation_never_invokes_live_clipboard_tools() {
+        if std::env::var("TINSHELL_CLIPBOARD_DEV_ACT_CHILD").as_deref() == Ok("1") {
+            development_activation_child_probe();
+            return;
+        }
+        let dir = scratch("dev-activate");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::development_activation_never_invokes_live_clipboard_tools",
+            "TINSHELL_CLIPBOARD_DEV_ACT_CHILD",
+            &dir,
+            &marker,
+        );
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            !marker_exists,
+            "development activation invoked live clipboard tools"
+        );
+    }
+
+    fn production_activation_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        let mut app = production_app_at(&dir);
+        let bytes = fixture_png(16, 16);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 2, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 3, "fixture-selection"), 10)
+                .ok
+        );
+        let press = picker_activation_press(&mut app, "t1");
+        WindowApplication::window_event(&mut app, "picker", &press);
+        assert!(
+            !app.picker.visible,
+            "production activation kept picker open"
+        );
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("wl-copy"), "production copy missed: {calls}");
+        let mut writer = app.live_writer();
+        assert_eq!(writer.copy_image(&bytes, ImageExt::Png), Ok(()));
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("wl-copy --type image/png"));
+        assert!(!calls.contains("fixture-selection"));
+    }
+
+    #[test]
+    fn production_activation_uses_live_writer_with_fake_tools() {
+        if std::env::var("TINSHELL_CLIPBOARD_PROD_ACT_CHILD").as_deref() == Ok("1") {
+            production_activation_child_probe();
+            return;
+        }
+        let dir = scratch("prod-activate");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::production_activation_uses_live_writer_with_fake_tools",
+            "TINSHELL_CLIPBOARD_PROD_ACT_CHILD",
+            &dir,
+            &marker,
+        );
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            marker_exists,
+            "production activation did not invoke fake wl-copy"
         );
     }
 

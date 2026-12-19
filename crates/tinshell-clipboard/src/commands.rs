@@ -257,7 +257,7 @@ fn dump_heap(app: &mut ClipboardApp, args: &[String]) -> Reply {
 mod tests {
     use super::*;
     use crate::store::{ClipboardEntry, ImageExt, content_hash};
-    use tinshell_paths::{MapEnv, Paths};
+    use tinshell_paths::{Deployment, MapEnv, Paths};
     use tinshell_ui::input::Key;
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -674,7 +674,7 @@ mod tests {
             "ok"
         );
         assert!(app.picker.search_focused);
-        let mut writer = crate::picker::LiveClipboardWriter;
+        let mut writer = crate::picker::LiveClipboardWriter::new(Deployment::Development);
         // Typing goes through the picker input and filters rows.
         app.picker.handle_key(
             &Key::Character('a'),

@@ -41,7 +41,7 @@ case "$dir" in
 esac
 
 base="${TINSHELL_DEV_BASE:-$dir}"
-# TINSHELL_DEV=1 also disables clipboard live capture in development.
+# TINSHELL_DEV=1 also disables clipboard live capture and selection writes in development.
 vars=(
   "TINSHELL_DEV=1"
   "TINSHELL_HOME=$root"

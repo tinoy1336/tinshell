@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle};
+use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::scroll::ScrollState;
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextInput, UiError};
@@ -50,23 +51,53 @@ pub enum RowControl {
     Preview,
 }
 
-/// Clipboard write side used by picker activation.
-pub trait ClipboardWriter {
-    fn copy_text(&mut self, text: &str);
-    fn copy_image(&mut self, bytes: &[u8], ext: ImageExt);
+/// Why a picker activation could not write the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteError {
+    DevelopmentIsolation,
 }
 
-/// Live writer through `wl-copy`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LiveClipboardWriter;
+impl std::fmt::Display for ClipboardWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DevelopmentIsolation => write!(f, "development-isolation"),
+        }
+    }
+}
+
+/// Clipboard write side used by picker activation.
+pub trait ClipboardWriter {
+    fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError>;
+    fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError>;
+}
+
+/// Live writer through `wl-copy`. Non-production deployments refuse writes.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveClipboardWriter {
+    deployment: Deployment,
+}
+
+impl LiveClipboardWriter {
+    pub fn new(deployment: Deployment) -> Self {
+        Self { deployment }
+    }
+}
 
 impl ClipboardWriter for LiveClipboardWriter {
-    fn copy_text(&mut self, text: &str) {
-        LiveBackend.claim_text(text);
+    fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError> {
+        if self.deployment != Deployment::Production {
+            return Err(ClipboardWriteError::DevelopmentIsolation);
+        }
+        LiveBackend::new(self.deployment).claim_text(text);
+        Ok(())
     }
 
-    fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) {
-        LiveBackend.claim_image(bytes, ext);
+    fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError> {
+        if self.deployment != Deployment::Production {
+            return Err(ClipboardWriteError::DevelopmentIsolation);
+        }
+        LiveBackend::new(self.deployment).claim_image(bytes, ext);
+        Ok(())
     }
 }
 
@@ -333,8 +364,8 @@ impl PickerState {
         true
     }
 
-    /// Copy one entry and dismiss the picker. A missing image blob leaves the
-    /// picker open and returns false.
+    /// Copy one entry and dismiss the picker. A missing image blob or refused
+    /// write leaves the picker open and returns false.
     pub fn activate_entry(
         &mut self,
         entry: &ClipboardEntry,
@@ -343,8 +374,10 @@ impl PickerState {
     ) -> bool {
         match entry.mime {
             crate::store::EntryMime::Text => {
-                if let Some(text) = &entry.text {
-                    writer.copy_text(text);
+                if let Some(text) = &entry.text
+                    && writer.copy_text(text).is_err()
+                {
+                    return false;
                 }
             }
             crate::store::EntryMime::Image => {
@@ -354,7 +387,9 @@ impl PickerState {
                         return false;
                     };
                     let ext = entry.image_ext.unwrap_or(ImageExt::Png);
-                    writer.copy_image(&bytes, ext);
+                    if writer.copy_image(&bytes, ext).is_err() {
+                        return false;
+                    }
                 }
             }
         }
@@ -1198,6 +1233,7 @@ mod tests {
     struct StubWriter {
         texts: Vec<String>,
         images: Vec<(ImageExt, Vec<u8>)>,
+        refusal: Option<ClipboardWriteError>,
     }
 
     impl StubWriter {
@@ -1205,17 +1241,33 @@ mod tests {
             Self {
                 texts: Vec::new(),
                 images: Vec::new(),
+                refusal: None,
+            }
+        }
+
+        fn refusing(error: ClipboardWriteError) -> Self {
+            Self {
+                refusal: Some(error),
+                ..Self::new()
             }
         }
     }
 
     impl ClipboardWriter for StubWriter {
-        fn copy_text(&mut self, text: &str) {
+        fn copy_text(&mut self, text: &str) -> Result<(), ClipboardWriteError> {
+            if let Some(error) = self.refusal {
+                return Err(error);
+            }
             self.texts.push(text.to_string());
+            Ok(())
         }
 
-        fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) {
+        fn copy_image(&mut self, bytes: &[u8], ext: ImageExt) -> Result<(), ClipboardWriteError> {
+            if let Some(error) = self.refusal {
+                return Err(error);
+            }
             self.images.push((ext, bytes.to_vec()));
+            Ok(())
         }
     }
 
@@ -1454,6 +1506,34 @@ mod tests {
         assert!(!picker.activate_entry(&missing, &store, &mut writer));
         assert!(visible_before);
         assert!(picker.visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refused_activation_keeps_picker_visible_without_copy() {
+        let dir = scratch("refuse");
+        let store = ClipboardStore::new(dir.join("data/clipboard"));
+        let text = ClipboardEntry::text("t", 1, "hello");
+        assert!(store.save_image("i", b"png-bytes", ImageExt::Png));
+        store.append(text.clone(), 10);
+        store.append(
+            ClipboardEntry::image("i", 2, ImageExt::Png, Some(content_hash(b"png-bytes"))),
+            10,
+        );
+        let mut picker = PickerState::new();
+        let mut writer = StubWriter::refusing(ClipboardWriteError::DevelopmentIsolation);
+        picker.show(&store);
+        assert!(!picker.activate_entry(&text, &store, &mut writer));
+        assert!(picker.visible);
+        assert!(picker.handle_key(&Key::Enter, &Modifiers::default(), &store, &mut writer));
+        assert!(picker.visible);
+        assert!(picker.selected_entry().is_some());
+        let image_index = picker.rows.iter().position(|row| row.id == "i").unwrap();
+        picker.select_row(image_index);
+        assert!(!picker.activate_selected(&store, &mut writer));
+        assert!(picker.visible);
+        assert!(writer.texts.is_empty());
+        assert!(writer.images.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

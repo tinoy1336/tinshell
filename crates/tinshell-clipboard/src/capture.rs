@@ -68,11 +68,25 @@ pub trait CaptureBackend {
 }
 
 /// Live `wl-paste` / `wl-copy` backend. Every probe is bounded by `timeout 1`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LiveBackend;
+/// Non-production deployments refuse both reads and writes.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveBackend {
+    deployment: Deployment,
+}
 
 impl LiveBackend {
-    fn run_timeout_paste(args: &[&str]) -> Option<Vec<u8>> {
+    pub fn new(deployment: Deployment) -> Self {
+        Self { deployment }
+    }
+
+    fn live_allowed(&self) -> bool {
+        self.deployment == Deployment::Production
+    }
+
+    fn run_timeout_paste(&self, args: &[&str]) -> Option<Vec<u8>> {
+        if !self.live_allowed() {
+            return None;
+        }
         let output = Command::new("timeout")
             .arg("1")
             .arg("wl-paste")
@@ -88,7 +102,10 @@ impl LiveBackend {
         Some(output.stdout)
     }
 
-    fn wl_copy(mime: Option<&str>, bytes: &[u8]) {
+    fn wl_copy(&self, mime: Option<&str>, bytes: &[u8]) {
+        if !self.live_allowed() {
+            return;
+        }
         let mut command = Command::new("wl-copy");
         if let Some(mime) = mime {
             command.arg("--type").arg(mime);
@@ -110,7 +127,7 @@ impl LiveBackend {
 
 impl CaptureBackend for LiveBackend {
     fn list_types(&mut self) -> Vec<String> {
-        let Some(bytes) = Self::run_timeout_paste(&["--list-types"]) else {
+        let Some(bytes) = self.run_timeout_paste(&["--list-types"]) else {
             return Vec::new();
         };
         let Ok(text) = String::from_utf8(bytes) else {
@@ -124,7 +141,7 @@ impl CaptureBackend for LiveBackend {
     }
 
     fn read_text(&mut self) -> Option<String> {
-        let bytes = Self::run_timeout_paste(&[])?;
+        let bytes = self.run_timeout_paste(&[])?;
         let text = String::from_utf8(bytes).ok()?;
         let trimmed_end = text.strip_suffix('\n').unwrap_or(&text);
         if trimmed_end.trim().is_empty() {
@@ -135,16 +152,16 @@ impl CaptureBackend for LiveBackend {
 
     fn read_image(&mut self, kind: ImageExt) -> Option<Vec<u8>> {
         let mime = format!("image/{}", kind.as_str());
-        Self::run_timeout_paste(&["--type", &mime])
+        self.run_timeout_paste(&["--type", &mime])
     }
 
     fn claim_text(&mut self, text: &str) {
-        Self::wl_copy(None, text.as_bytes());
+        self.wl_copy(None, text.as_bytes());
     }
 
     fn claim_image(&mut self, bytes: &[u8], kind: ImageExt) {
         let mime = format!("image/{}", kind.as_str());
-        Self::wl_copy(Some(&mime), bytes);
+        self.wl_copy(Some(&mime), bytes);
     }
 }
 
@@ -592,7 +609,7 @@ impl LiveCapture {
     pub fn new(deployment: Deployment) -> Self {
         Self {
             machine: CaptureMachine::new(),
-            backend: Box::new(LiveBackend),
+            backend: Box::new(LiveBackend::new(deployment)),
             watcher: None,
             live_allowed: deployment == Deployment::Production,
         }
