@@ -242,6 +242,13 @@ impl WindowBridge {
         }
     }
 
+    /// True when any configured window needs a new frame.
+    pub fn has_dirty(&self) -> bool {
+        self.windows
+            .values()
+            .any(|window| window.configured && window.dirty)
+    }
+
     /// Reconcile the host windows with the app's declared bindings.
     pub fn sync<P: WindowPresenter + ?Sized, A: WindowApplication + ?Sized>(
         &mut self,
@@ -734,6 +741,43 @@ mod tests {
         let _ = runtime.poll(Some(std::time::Duration::ZERO));
         fn assert_presenter<T: WindowPresenter>() {}
         assert_presenter::<Runtime>();
+    }
+
+    #[test]
+    fn idle_bridge_skips_render_and_present_until_dirty_mark() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: WindowId(1),
+                    width: 80,
+                    height: 40,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert!(!bridge.has_dirty());
+        let rendered = app.rendered.len();
+        let presented = presenter.presented.len();
+        for _ in 0..10 {
+            bridge.sync(&mut presenter, &app).unwrap();
+            assert!(!bridge.has_dirty());
+            assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        }
+        assert_eq!(app.rendered.len(), rendered);
+        assert_eq!(presenter.presented.len(), presented);
+
+        bridge.mark_all_dirty();
+        assert!(bridge.has_dirty());
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(app.rendered.len(), rendered + 1);
+        assert_eq!(presenter.presented.len(), presented + 1);
+        assert!(!bridge.has_dirty());
     }
 
     #[test]
