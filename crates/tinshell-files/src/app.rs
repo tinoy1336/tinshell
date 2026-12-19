@@ -615,7 +615,7 @@ impl FilesApp {
                 let hit = self.pointer_hit(window_id, x, y);
                 if hit.is_some_and(|id| id.0 == HIT_LIST) {
                     if let Some(window) = self.registry.get_mut(window_id) {
-                        let moved = window.scroll.scroll_by(-dy * WHEEL_STEP);
+                        let moved = window.scroll.scroll_by(dy * WHEEL_STEP);
                         if moved {
                             window.hover_row = None;
                         }
