@@ -777,7 +777,7 @@ mod tests {
             member == "NotificationClosed"
                 && values == &vec![DbusValue::UInt32(accepted.id), DbusValue::UInt32(2)]
         }));
-        assert!(app.poll_daemon_with(&mut bus, 0).unwrap() == false);
+        assert!(!app.poll_daemon_with(&mut bus, 0).unwrap());
         assert_eq!(bus.signals.len(), 1);
     }
 

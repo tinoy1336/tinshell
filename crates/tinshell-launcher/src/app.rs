@@ -206,6 +206,7 @@ impl SystemExecutor {
             + 1
     }
 
+    #[cfg(test)]
     pub(crate) fn is_stale(&self, generation: u64) -> bool {
         self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
     }
