@@ -160,10 +160,10 @@ if [ "$production_expected" -ne 361 ] || [ "$slice_preview_expected" -ne 8 ]; th
   exit 1
 fi
 
-# Fail when the dock renderer falls back to parity fixtures or drops the
-# production scene and menu paths.
+# Fail when the dock renderer falls back to fixture-only scenario renderers or
+# drops the production scene and menu paths.
 if grep -Eq 'parity::render_scenario|menu::render_scenario' "$ROOT/crates/tinshell-dock/src/bin/dock-render.rs"; then
-  echo "FAIL dock-render still calls a parity or menu fixture scenario renderer"
+  echo "FAIL dock-render still calls a fixture-only or menu scenario renderer"
   exit 1
 fi
 if ! grep -q 'tinshell_dock::fixture::render_scenario' "$ROOT/crates/tinshell-dock/src/bin/dock-render.rs"; then
@@ -175,10 +175,10 @@ if ! grep -q 'render_scene_png' "$ROOT/crates/tinshell-dock/src/fixture.rs" || !
   exit 1
 fi
 
-# Fail when the launcher or notification renderers fall back to parity
-# fixtures or stop calling the production window, popup or centre paths.
+# Fail when the launcher or notification renderers fall back to fixture-only
+# scenario renderers or stop calling the production window, popup or centre paths.
 if grep -Eq 'parity::render_scenario|tinshell_launcher::parity' "$ROOT/crates/tinshell-launcher/src/bin/launcher-render.rs"; then
-  echo "FAIL launcher-render still calls a parity fixture scenario renderer"
+  echo "FAIL launcher-render still calls a fixture-only scenario renderer"
   exit 1
 fi
 if ! grep -q 'render_png' "$ROOT/crates/tinshell-launcher/src/bin/launcher-render.rs" || ! grep -q 'LauncherWindow' "$ROOT/crates/tinshell-launcher/src/fixture.rs" || ! grep -q 'render_png' "$ROOT/crates/tinshell-launcher/src/fixture.rs"; then
@@ -186,7 +186,7 @@ if ! grep -q 'render_png' "$ROOT/crates/tinshell-launcher/src/bin/launcher-rende
   exit 1
 fi
 if grep -Eq 'parity::render_scenario|tinshell_notifications::parity' "$ROOT/crates/tinshell-notifications/src/bin/notifications-render.rs"; then
-  echo "FAIL notifications-render still calls a parity fixture scenario renderer"
+  echo "FAIL notifications-render still calls a fixture-only scenario renderer"
   exit 1
 fi
 if ! grep -q 'tinshell_notifications::fixture' "$ROOT/crates/tinshell-notifications/src/bin/notifications-render.rs" || ! grep -q 'PopupSurfaceState' "$ROOT/crates/tinshell-notifications/src/fixture.rs" || ! grep -q 'CentreState' "$ROOT/crates/tinshell-notifications/src/fixture.rs" || ! grep -q 'render_png' "$ROOT/crates/tinshell-notifications/src/fixture.rs"; then

@@ -612,7 +612,7 @@
         "image": "harness/expected/v1/dock-pill-bottom-middle-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -757,7 +757,7 @@
         "image": "harness/expected/v1/dock-pill-bottom-left-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -902,7 +902,7 @@
         "image": "harness/expected/v1/dock-pill-bottom-right-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1047,7 +1047,7 @@
         "image": "harness/expected/v1/dock-pill-top-middle-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1192,7 +1192,7 @@
         "image": "harness/expected/v1/dock-pill-top-left-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1337,7 +1337,7 @@
         "image": "harness/expected/v1/dock-pill-top-right-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1482,7 +1482,7 @@
         "image": "harness/expected/v1/dock-pill-left-middle-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1627,7 +1627,7 @@
         "image": "harness/expected/v1/dock-pill-left-top-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1772,7 +1772,7 @@
         "image": "harness/expected/v1/dock-pill-left-bottom-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -1917,7 +1917,7 @@
         "image": "harness/expected/v1/dock-pill-right-middle-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2062,7 +2062,7 @@
         "image": "harness/expected/v1/dock-pill-right-top-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2207,7 +2207,7 @@
         "image": "harness/expected/v1/dock-pill-right-bottom-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2509,7 +2509,7 @@
         "image": "harness/expected/v1/dock-overflow-show-collapsed-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2560,7 +2560,7 @@
         "image": "harness/expected/v1/dock-overflow-show-collapsed-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2611,7 +2611,7 @@
         "image": "harness/expected/v1/dock-overflow-show-collapsed-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -2999,7 +2999,7 @@
         "image": "harness/expected/v1/dock-move-dragging-t100ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3046,7 +3046,7 @@
         "image": "harness/expected/v1/dock-move-dragging-t200ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -3093,7 +3093,7 @@
         "image": "harness/expected/v1/dock-move-committed-snap.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -6562,7 +6562,7 @@
         "image": "harness/expected/v1/applet-battery-variant-6.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -6675,7 +6675,7 @@
         "image": "harness/expected/v1/applet-battery-variant-9.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -6930,7 +6930,7 @@
         "image": "harness/expected/v1/applet-media-variant-6.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -6965,7 +6965,7 @@
         "image": "harness/expected/v1/applet-media-variant-7.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7035,7 +7035,7 @@
         "image": "harness/expected/v1/applet-media-variant-9.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7725,7 +7725,7 @@
         "image": "harness/expected/v1/applet-screengrab-capture-mode-step-2.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7760,7 +7760,7 @@
         "image": "harness/expected/v1/applet-screengrab-still-3.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7795,7 +7795,7 @@
         "image": "harness/expected/v1/applet-screengrab-video-4.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7938,7 +7938,7 @@
         "image": "harness/expected/v1/applet-screengrab-menu-open-8.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -7973,7 +7973,7 @@
         "image": "harness/expected/v1/applet-screengrab-settings-open-9.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8008,7 +8008,7 @@
         "image": "harness/expected/v1/applet-screengrab-after-capture-10.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8500,7 +8500,7 @@
         "image": "harness/expected/v1/applet-wifi-wifiOff-13.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8535,7 +8535,7 @@
         "image": "harness/expected/v1/applet-wifi-wifiOn-14.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8570,7 +8570,7 @@
         "image": "harness/expected/v1/applet-wifi-wifiReconnect-15.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8605,7 +8605,7 @@
         "image": "harness/expected/v1/applet-wifi-wifiOpen-16.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8640,7 +8640,7 @@
         "image": "harness/expected/v1/applet-wifi-idle-17.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8780,7 +8780,7 @@
         "image": "harness/expected/v1/applet-bluetooth-bluetoothOff-3.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8815,7 +8815,7 @@
         "image": "harness/expected/v1/applet-bluetooth-bluetoothOn-4.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8850,7 +8850,7 @@
         "image": "harness/expected/v1/applet-bluetooth-bluetoothReconnect-5.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -8885,7 +8885,7 @@
         "image": "harness/expected/v1/applet-bluetooth-bluetoothOpen-6.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9340,7 +9340,7 @@
         "image": "harness/expected/v1/applet-workspaces-variant-12.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9445,7 +9445,7 @@
         "image": "harness/expected/v1/applet-keyboard-tablet-on-2.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9480,7 +9480,7 @@
         "image": "harness/expected/v1/applet-keyboard-tablet-off-3.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9725,7 +9725,7 @@
         "image": "harness/expected/v1/applet-power-sleepBlocked-2.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9760,7 +9760,7 @@
         "image": "harness/expected/v1/applet-power-sleepAllowed-3.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9831,7 +9831,7 @@
         "image": "harness/expected/v1/applet-power-menu-hover-5.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9867,7 +9867,7 @@
         "image": "harness/expected/v1/applet-power-menu-hover-6.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -9903,7 +9903,7 @@
         "image": "harness/expected/v1/applet-power-menu-hover-7.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10147,7 +10147,7 @@
         "image": "harness/expected/v1/dock-clock-transient-cpu.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10195,7 +10195,7 @@
         "image": "harness/expected/v1/dock-clock-transient-ram.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10243,7 +10243,7 @@
         "image": "harness/expected/v1/dock-clock-transient-temp.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10435,7 +10435,7 @@
         "image": "harness/expected/v1/dock-clock-transient-uptime.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10634,7 +10634,7 @@
         "image": "harness/expected/v1/dock-clock-reappear-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10686,7 +10686,7 @@
         "image": "harness/expected/v1/dock-clock-reappear-t1000ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10738,7 +10738,7 @@
         "image": "harness/expected/v1/dock-clock-reappear-t2000ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -10971,7 +10971,7 @@
         "image": "harness/expected/v1/dock-menu-wifi-reconnect.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11004,7 +11004,7 @@
         "image": "harness/expected/v1/dock-menu-wifi-forget-confirm.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11204,7 +11204,7 @@
         "image": "harness/expected/v1/dock-menu-bluetooth-reconnect.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11339,7 +11339,7 @@
         "image": "harness/expected/v1/dock-menu-screengrab-settings-toggle-on.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11372,7 +11372,7 @@
         "image": "harness/expected/v1/dock-menu-screengrab-settings-toggle-off.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11521,7 +11521,7 @@
         "image": "harness/expected/v1/dock-menu-scrim-open.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11553,7 +11553,7 @@
         "image": "harness/expected/v1/dock-menu-scrim-closing-t90ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11584,7 +11584,7 @@
         "image": "harness/expected/v1/dock-corner-idle.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11615,7 +11615,7 @@
         "image": "harness/expected/v1/dock-corner-pressed.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11679,7 +11679,7 @@
         "image": "harness/expected/v1/launcher-querying.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11745,7 +11745,7 @@
         "image": "harness/expected/v1/launcher-results-files.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11808,7 +11808,7 @@
         "image": "harness/expected/v1/launcher-history.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -11904,7 +11904,7 @@
         "image": "harness/expected/v1/launcher-time-parsing.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12101,7 +12101,7 @@
         "image": "harness/expected/v1/launcher-preview-open.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12134,7 +12134,7 @@
         "image": "harness/expected/v1/launcher-preview-image.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12271,7 +12271,7 @@
         "image": "harness/expected/v1/launcher-scroll-history.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12304,7 +12304,7 @@
         "image": "harness/expected/v1/launcher-results-empty-long-content.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12336,7 +12336,7 @@
         "image": "harness/expected/v1/launcher-history-long-content.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12369,7 +12369,7 @@
         "image": "harness/expected/v1/launcher-calculator-long-content.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12402,7 +12402,7 @@
         "image": "harness/expected/v1/launcher-emoji-grid-long-content.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12843,7 +12843,7 @@
         "image": "harness/expected/v1/notifications-popup-exit-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12881,7 +12881,7 @@
         "image": "harness/expected/v1/notifications-popup-exit-t80ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -12919,7 +12919,7 @@
         "image": "harness/expected/v1/notifications-popup-exit-t160ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13232,7 +13232,7 @@
         "image": "harness/expected/v1/notifications-centre-clear-confirm.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13375,7 +13375,7 @@
         "image": "harness/expected/v1/notifications-centre-open-f150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13610,7 +13610,7 @@
         "image": "harness/expected/v1/clipboard-preview-open.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13648,7 +13648,7 @@
         "image": "harness/expected/v1/clipboard-preview-image.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13754,7 +13754,7 @@
         "image": "harness/expected/v1/clipboard-persist-images-on.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13788,7 +13788,7 @@
         "image": "harness/expected/v1/clipboard-persist-images-off.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13822,7 +13822,7 @@
         "image": "harness/expected/v1/clipboard-delete-confirm.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13902,7 +13902,7 @@
         "image": "harness/expected/v1/clipboard-open-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13943,7 +13943,7 @@
         "image": "harness/expected/v1/clipboard-open-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -13984,7 +13984,7 @@
         "image": "harness/expected/v1/clipboard-open-f18-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14112,7 +14112,7 @@
         "image": "harness/expected/v1/keyboard-standard-ctrl.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14144,7 +14144,7 @@
         "image": "harness/expected/v1/keyboard-standard-alt.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14176,7 +14176,7 @@
         "image": "harness/expected/v1/keyboard-standard-meta.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14272,7 +14272,7 @@
         "image": "harness/expected/v1/keyboard-thumbs-caps.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14304,7 +14304,7 @@
         "image": "harness/expected/v1/keyboard-thumbs-ctrl.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14336,7 +14336,7 @@
         "image": "harness/expected/v1/keyboard-thumbs-alt.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14368,7 +14368,7 @@
         "image": "harness/expected/v1/keyboard-thumbs-meta.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14466,7 +14466,7 @@
         "image": "harness/expected/v1/keyboard-repeat.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14498,7 +14498,7 @@
         "image": "harness/expected/v1/keyboard-touch.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14536,7 +14536,7 @@
         "image": "harness/expected/v1/keyboard-show-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14574,7 +14574,7 @@
         "image": "harness/expected/v1/keyboard-show-f4-t75ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14612,7 +14612,7 @@
         "image": "harness/expected/v1/keyboard-show-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14650,7 +14650,7 @@
         "image": "harness/expected/v1/keyboard-show-f14-t225ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14688,7 +14688,7 @@
         "image": "harness/expected/v1/keyboard-show-f18-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14726,7 +14726,7 @@
         "image": "harness/expected/v1/keyboard-hide-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14764,7 +14764,7 @@
         "image": "harness/expected/v1/keyboard-hide-f4-t75ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -14802,7 +14802,7 @@
         "image": "harness/expected/v1/keyboard-hide-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15264,7 +15264,7 @@
         "image": "harness/expected/v1/promptd-confirm-typed.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15330,7 +15330,7 @@
         "image": "harness/expected/v1/promptd-confirm-focus-input.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15396,7 +15396,7 @@
         "image": "harness/expected/v1/promptd-choice-typed.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15462,7 +15462,7 @@
         "image": "harness/expected/v1/promptd-choice-focus-input.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15660,7 +15660,7 @@
         "image": "harness/expected/v1/promptd-attempts-remaining.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15692,7 +15692,7 @@
         "image": "harness/expected/v1/promptd-locked-out.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15724,7 +15724,7 @@
         "image": "harness/expected/v1/promptd-timeout-warning.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15793,7 +15793,7 @@
         "image": "harness/expected/v1/promptd-button-disabled.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -15857,7 +15857,7 @@
         "image": "harness/expected/v1/promptd-form-validation-error.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16013,7 +16013,7 @@
         "image": "harness/expected/v1/polkit-approval-timeout.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16044,7 +16044,7 @@
         "image": "harness/expected/v1/polkit-approval-cancelled.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16075,7 +16075,7 @@
         "image": "harness/expected/v1/portal-loading.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16527,7 +16527,7 @@
         "image": "harness/expected/v1/notes-markdown-preview.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16558,7 +16558,7 @@
         "image": "harness/expected/v1/notes-session-list.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16589,7 +16589,7 @@
         "image": "harness/expected/v1/notes-history.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16621,7 +16621,7 @@
         "image": "harness/expected/v1/notes-hover-row.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -16823,7 +16823,7 @@
         "image": "harness/expected/v1/files-loading.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17386,7 +17386,7 @@
         "image": "harness/expected/v1/annotate-colour-picker.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17420,7 +17420,7 @@
         "image": "harness/expected/v1/annotate-line-width.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17524,7 +17524,7 @@
         "image": "harness/expected/v1/annotate-clear-confirm.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17661,7 +17661,7 @@
         "image": "harness/expected/v1/media-video-playing.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17695,7 +17695,7 @@
         "image": "harness/expected/v1/media-video-paused.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17730,7 +17730,7 @@
         "image": "harness/expected/v1/media-controls-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17835,7 +17835,7 @@
         "image": "harness/expected/v1/media-rotated-90.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17870,7 +17870,7 @@
         "image": "harness/expected/v1/media-fullscreen.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17904,7 +17904,7 @@
         "image": "harness/expected/v1/media-loading.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -17938,7 +17938,7 @@
         "image": "harness/expected/v1/media-error.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18102,7 +18102,7 @@
         "image": "harness/expected/v1/greeter-login-sessions-open.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18135,7 +18135,7 @@
         "image": "harness/expected/v1/greeter-login-power-hover.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18269,7 +18269,7 @@
         "image": "harness/expected/v1/greeter-lock-unlocking.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "v2-only",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18301,7 +18301,7 @@
         "image": "harness/expected/v1/greeter-preview-login.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18333,7 +18333,7 @@
         "image": "harness/expected/v1/greeter-preview-lock.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18378,7 +18378,7 @@
         "image": "harness/expected/v1/greeter-strip-default.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18428,7 +18428,7 @@
         "image": "harness/expected/v1/greeter-strip-values.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18464,7 +18464,7 @@
         "image": "harness/expected/v1/greeter-login-error-shake-f75ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18845,7 +18845,7 @@
         "image": "harness/expected/v1/dock-hover-fade-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18882,7 +18882,7 @@
         "image": "harness/expected/v1/dock-hover-fade-f5-t90ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -18919,7 +18919,7 @@
         "image": "harness/expected/v1/dock-hover-fade-f11-t180ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19168,7 +19168,7 @@
         "image": "harness/expected/v1/launcher-open-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19205,7 +19205,7 @@
         "image": "harness/expected/v1/launcher-open-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19242,7 +19242,7 @@
         "image": "harness/expected/v1/launcher-open-f18-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19279,7 +19279,7 @@
         "image": "harness/expected/v1/launcher-close-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19316,7 +19316,7 @@
         "image": "harness/expected/v1/launcher-close-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19353,7 +19353,7 @@
         "image": "harness/expected/v1/launcher-close-f18-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19538,7 +19538,7 @@
         "image": "harness/expected/v1/notification-popup-out-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19575,7 +19575,7 @@
         "image": "harness/expected/v1/notification-popup-out-f5-t80ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19612,7 +19612,7 @@
         "image": "harness/expected/v1/notification-popup-out-f10-t160ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "covered-by-feature-test",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19649,7 +19649,7 @@
         "image": "harness/expected/v1/notifications-centre-open-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19686,7 +19686,7 @@
         "image": "harness/expected/v1/notifications-centre-open-f9-t150ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19723,7 +19723,7 @@
         "image": "harness/expected/v1/notifications-centre-open-f18-t300ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19760,7 +19760,7 @@
         "image": "harness/expected/v1/promptd-close-f0-t0ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19797,7 +19797,7 @@
         "image": "harness/expected/v1/promptd-close-f5-t90ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }
@@ -19834,7 +19834,7 @@
         "image": "harness/expected/v1/promptd-close-f11-t180ms.png",
         "sha256": null,
         "dimensions": null,
-        "status": "scaffold",
+        "status": "non-v1-parity",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
       }

@@ -3,8 +3,8 @@
 
 State values are merged over defaults.state at capture time. Every scenario
 names a pinned geometry and expected image path. Captured scenarios carry the
-sha256 and dimensions of the committed PNG; the rest remain scaffold entries
-until a reference capture is recorded for them.
+sha256 and dimensions of the committed PNG. Other scenarios carry their
+triage status: covered-by-feature-test, non-v1-parity or v2-only.
 """
 
 from __future__ import annotations
@@ -387,6 +387,80 @@ def png_info(path: Path) -> tuple[str, str]:
     return digest, f"{width}x{height}"
 
 
+def non_captured_status(scenario_id: str) -> str:
+    if scenario_id.startswith("dock-pill-") and scenario_id.endswith("-hover"):
+        return "non-v1-parity"
+    if scenario_id.startswith("dock-overflow-show-collapsed-"):
+        return "non-v1-parity"
+    if scenario_id.startswith("dock-move-dragging-") or scenario_id == "dock-move-committed-snap":
+        return "covered-by-feature-test"
+    if scenario_id in {
+        "applet-battery-variant-6",
+        "applet-battery-variant-9",
+        "applet-media-variant-6",
+        "applet-media-variant-7",
+        "applet-media-variant-9",
+    }:
+        return "non-v1-parity"
+    if scenario_id.startswith(("applet-screengrab-", "applet-wifi-", "applet-bluetooth-", "applet-keyboard-tablet-", "applet-power-")):
+        return "non-v1-parity"
+    if scenario_id == "applet-workspaces-variant-12":
+        return "non-v1-parity"
+    if scenario_id in {
+        "dock-clock-transient-cpu",
+        "dock-clock-transient-ram",
+        "dock-clock-transient-temp",
+        "dock-clock-transient-uptime",
+    }:
+        return "non-v1-parity"
+    if scenario_id.startswith("dock-clock-reappear-"):
+        return "covered-by-feature-test"
+    if scenario_id in {
+        "dock-menu-wifi-reconnect",
+        "dock-menu-wifi-forget-confirm",
+        "dock-menu-bluetooth-reconnect",
+        "dock-menu-screengrab-settings-toggle-on",
+        "dock-menu-screengrab-settings-toggle-off",
+        "dock-menu-scrim-open",
+        "dock-menu-scrim-closing-t90ms",
+        "dock-corner-idle",
+        "dock-corner-pressed",
+    }:
+        return "non-v1-parity"
+    if scenario_id.startswith("dock-hover-fade-"):
+        return "non-v1-parity"
+    if scenario_id.startswith("launcher-"):
+        return "non-v1-parity"
+    if scenario_id.startswith(("notifications-popup-exit-", "notification-popup-out-")):
+        return "covered-by-feature-test"
+    if scenario_id.startswith("notifications-"):
+        return "non-v1-parity"
+    if scenario_id.startswith("clipboard-") or scenario_id.startswith("keyboard-"):
+        return "non-v1-parity"
+    if scenario_id.startswith(("promptd-", "polkit-", "portal-", "notes-", "files-")):
+        return "non-v1-parity"
+    if scenario_id in {"annotate-colour-picker", "annotate-line-width"}:
+        return "covered-by-feature-test"
+    if scenario_id == "annotate-clear-confirm":
+        return "non-v1-parity"
+    if scenario_id in {"media-video-playing", "media-video-paused", "media-controls-hover"}:
+        return "covered-by-feature-test"
+    if scenario_id.startswith("media-"):
+        return "non-v1-parity"
+    if scenario_id in {
+        "greeter-preview-login",
+        "greeter-preview-lock",
+        "greeter-strip-default",
+        "greeter-strip-values",
+    }:
+        return "covered-by-feature-test"
+    if scenario_id == "greeter-lock-unlocking":
+        return "v2-only"
+    if scenario_id.startswith("greeter-"):
+        return "non-v1-parity"
+    raise SystemExit(f"unclassified non-captured scenario: {scenario_id}")
+
+
 def expected_for(scenario_id: str) -> dict:
     image = f"harness/expected/v1/{scenario_id}.png"
     if scenario_id in CAPTURED:
@@ -406,7 +480,7 @@ def expected_for(scenario_id: str) -> dict:
         "image": image,
         "sha256": None,
         "dimensions": None,
-        "status": "scaffold",
+        "status": non_captured_status(scenario_id),
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0,
     }
@@ -942,7 +1016,7 @@ for phase in [0, 1000, 2000]:
 # Dock menus, scrim, corner handle.
 # Wifi, bluetooth and screengrab capture rows render the real menu components
 # in the shared 560x296 menu shell; the capture overlay renders its own 142x40
-# panel. Rows needing pointer/animation state stay scaffold.
+# panel. Rows needing pointer or animation state carry a non-captured disposition.
 dock_menus = {
     "wifi": [
         "open",

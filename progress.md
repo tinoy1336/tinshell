@@ -134,9 +134,10 @@
   and the vertical slice are complete.
 
 At milestone 1 only the dock pill and files card header had captured reference
-images, and the other 514 manifest entries were scaffold entries. The final
-manifest has 369 captured scenarios and 156 scaffold entries, recorded under
-Milestone 5 below; compositor blur and wallpaper scenarios are not captured.
+images, and the other 514 manifest entries had no reference image. The final
+manifest has 369 captured scenarios and 156 non-captured rows with explicit
+dispositions, recorded under Milestone 5 below; compositor blur and wallpaper
+scenarios are not captured.
 
 ### Blocked
 
@@ -349,17 +350,17 @@ test suite.
 ### Done
 
 - Manifest: 525 scenarios. 369 have committed reference images under
-  `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
-  The 156 rows are classified by reference or capture limit in
-  `harness/README.md`, with production coverage noted where it exists without a
-  v1 reference.
+  `harness/expected/v1/` and 156 carry an explicit non-captured status: 21
+  `covered-by-feature-test`, 134 `non-v1-parity` and 1 `v2-only`, with 0
+  `remaining-live-only`. Each row's v1 evidence and production tests are listed
+  in `harness/README.md` and `parity.md`.
 - Committed `harness/tests/pixel-oracle.sh` builds the release render binaries
   and `pixdiff`, renders all 369 captured scenarios under isolated HOME, XDG and
   font directories and compares each output with `harness/expected/v1/`:
   `ORACLE PASS captured=369 passed=369 failed=0`. The runner verifies the 232
   production dock ids, 13 launcher ids, 26 notification ids and 7 slice-clock
-  ids, and rejects parity fixture fallbacks in `dock-render`, `launcher-render`
-  and `notifications-render`.
+  ids, and rejects fixture-only scenario renderer fallbacks in `dock-render`,
+  `launcher-render` and `notifications-render`.
 - Production-path renderers and pixel tests cover 361 captured scenarios: dock,
   applets, menus and clocks 232 through production scene and menu painters;
   launcher 13 through production `LauncherWindow` and
@@ -390,7 +391,7 @@ test suite.
   `cargo clippy --offline --all-targets -- -D warnings` exit 0;
   `cargo check --offline --workspace --all-targets` exit 0;
   `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution exit 0, 81 suites, 1603 tests passed, 0 failed;
+  execution exit 0, 81 suites, 1606 tests passed, 0 failed;
   `cargo test --offline --manifest-path harness/Cargo.toml` exit 0, 3 passed;
   `harness/tests/pixel-oracle.sh` exit 0 with 369 passed and 0 failed;
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` exit 0 with 23
@@ -401,7 +402,7 @@ test suite.
   text files; `bash scripts/check-hypr-rules.sh --target
   /tmp/tinshell-rules-check` exit 0 with 14 fragments;
   `bash scripts/check-builds.sh` exit 0 with binaries present and source stamp
-  current (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`,
+  current (`2e9aeea8f2fb1589b80bcce9d08df9a15a093dff39458e71b11b43b484f9ade8`,
   454 source files); `bash scripts/build-all.sh --dry-run` exit 0;
   `bash scripts/check-builds.sh --dry-run` exit 0;
   `bash scripts/check-palette.sh` exit 0 with carriers current at revision
@@ -446,19 +447,20 @@ test suite.
   No host unit, package, compositor, audio, input or installed config path was
   modified. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that
   file supplied for the root install check.
-- Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
-  `parity-open-questions.md`, `harness/README.md` and this file with the
-  verified evidence, status values, production coverage, remaining scaffold
-  classification and open gaps.
+- Updated `parity.md`, `parity-open-questions.md`, `harness/README.md` and
+  this file with verified evidence, status values, production coverage,
+  non-captured scenario dispositions and open gaps. Added production tests for
+  dock auto/show visibility across positions, dock clock reappear fade frames
+  and launcher card height easing. Fixed stale code comments, Canadian spelling
+  and harness capture mountpoints; AGENTS.md and non-parity.md updates remain
+  for a follow-up pass.
 
 ### In flight
 
-- The 156 scaffold scenarios stay uncaptured because the v1 reference has no
-  such state, paints nothing, drives an undriven animation clock or needs live
-  hardware state. Each row and its reason are grouped in `harness/README.md`;
-  production coverage exists for several scaffold states without a v1 reference,
-  including greeter strip and preview, dock live panels, menus, overflow and
-  clock transitions, annotate dialogs and simulated media transport.
+- The 156 non-captured scenarios carry explicit dispositions rather than an
+  indefinite scaffold gap: 21 `covered-by-feature-test`, 134 `non-v1-parity`,
+  1 `v2-only` and 0 `remaining-live-only`. The rows are listed with v1 evidence
+  and v2 production tests in `harness/README.md` and `parity.md`.
 - Remaining live gaps: real PAM password authentication for greeter login and
   lock, system-bus polkit registration and authentication, live synthetic
   pointer and keyboard delivery on the user session (including notification
@@ -504,5 +506,5 @@ production session lock, and full host installation, compositor reload and
 host switchover. Provide the external emoji source and the boot splash frame
 asset before running those gates on the host. Rerun `scripts/build-all.sh`
 after any crate source change so the release stamp stays current. Keep the 156
-scaffold rows classified by their reference or capture limit and add
-production tests where a scaffold state has no v1 reference.
+non-captured rows classified by disposition and add production tests where a
+non-captured state has no v1 reference.

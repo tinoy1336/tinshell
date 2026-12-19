@@ -358,7 +358,10 @@
             "image": { "$ref": "#/$defs/posix_path" },
             "sha256": { "type": ["string", "null"] },
             "dimensions": { "type": ["string", "null"] },
-            "status": { "type": "string", "enum": ["captured", "scaffold"] },
+            "status": {
+              "type": "string",
+              "enum": ["captured", "covered-by-feature-test", "non-v1-parity", "v2-only"]
+            },
             "diff_tool": { "const": "pixdiff" },
             "required_differing_pixels": { "const": 0 }
           },
