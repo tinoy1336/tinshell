@@ -1,12 +1,15 @@
 //! Notification centre grouping, geometry, keyboard handling and rendering.
 
+#[allow(unused_imports)]
 use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, ScrollState, UiError};
 
 use crate::card::{
-    CardImageOptions, CardVariant, CardVisualState, GROUP_HEADER_HEIGHT, layout_card, paint_card,
+    CardImageOptions, CardVariant, CardVisualState, GROUP_HEADER_HEIGHT, layout_card,
 };
 use crate::notifd::NotificationEntry;
+#[allow(unused_imports)]
 use crate::paint::{PaintAlign, Rect2};
+#[allow(unused_imports)]
 use crate::style::{CONTROL_GLOW_ALPHA, NotificationStyle};
 
 /// Centre horizontal/vertical padding from CSS.
@@ -157,6 +160,7 @@ pub struct CentreState {
     last_group_sizes: Vec<(String, usize)>,
 }
 
+#[allow(unused_macros)]
 macro_rules! paint_control_glyph {
     ($cr:expr, $rect:expr, $glyph:expr, $style:expr, $hovered:expr, $rest:expr) => {{
         let cr = $cr;
@@ -187,6 +191,7 @@ macro_rules! paint_control_glyph {
     }};
 }
 
+#[allow(unused_macros)]
 macro_rules! paint_centre_panel {
     ($cr:expr, $centre:expr, $style:expr, $now_sec:expr) => {{
         let cr = $cr;
@@ -974,37 +979,26 @@ impl CentreState {
     /// Render the centre panel to an ARGB32 surface.
     pub fn render_surface(
         &self,
-        _history: &[NotificationEntry],
+        history: &[NotificationEntry],
         style: &NotificationStyle,
         now_sec: i64,
         scale: f64,
     ) -> Result<cairo::ImageSurface, UiError> {
-        let width = self.panel.width.max(1.0);
-        let height = self.panel.height.max(1.0);
-        let target = RenderTarget::new(width, height, scale);
-        HeadlessSurface::render(target, |canvas| {
-            let cr = canvas.context();
-            paint_centre_panel!(cr, self, style, now_sec);
-        })
+        crate::v1_render::render_centre_surface(self, history, style, now_sec, scale)
     }
 
     /// Render the centre panel to PNG bytes.
     pub fn render_png(
         &self,
-        _history: &[NotificationEntry],
+        history: &[NotificationEntry],
         style: &NotificationStyle,
         now_sec: i64,
         scale: f64,
     ) -> Result<Vec<u8>, UiError> {
-        let width = self.panel.width.max(1.0);
-        let height = self.panel.height.max(1.0);
-        let target = RenderTarget::new(width, height, scale);
-        HeadlessSurface::render_png(target, |canvas| {
-            let cr = canvas.context();
-            paint_centre_panel!(cr, self, style, now_sec);
-        })
+        crate::v1_render::render_centre_png(self, history, style, now_sec, scale)
     }
 
+    #[allow(dead_code)]
     fn card_visual(&self, id: u32) -> CardVisualState {
         let mut visual = CardVisualState {
             selected: self.selected_id == Some(id),

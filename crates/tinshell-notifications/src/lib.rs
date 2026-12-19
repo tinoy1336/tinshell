@@ -18,6 +18,7 @@ pub mod popups;
 mod shadow;
 pub mod state;
 pub mod style;
+pub mod v1_render;
 mod svg_icon;
 
 pub use app::{NotificationsApp, NotifyAction, NotifyWithAction, SimpleNotification};

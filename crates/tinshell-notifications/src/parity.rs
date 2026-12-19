@@ -7,7 +7,7 @@ use std::rc::Rc;
 // The scrolled centre reuses its pre-scroll backdrop for every card; each
 // capture renders one scenario on one thread.
 thread_local! {
-    static BACKDROP_SNAPSHOT: RefCell<Option<Rc<cairo::ImageSurface>>> = const { RefCell::new(None) };
+    pub(crate) static BACKDROP_SNAPSHOT: RefCell<Option<Rc<cairo::ImageSurface>>> = const { RefCell::new(None) };
 }
 
 use tinshell_ui::{
@@ -126,19 +126,19 @@ impl NotificationScenario {
     }
 }
 
-fn paint(style: &NotificationStyle, colour: crate::style::Rgba) -> Paint {
+pub(crate) fn paint(style: &NotificationStyle, colour: crate::style::Rgba) -> Paint {
     let _ = style;
     Paint::new(colour.r, colour.g, colour.b, colour.a)
 }
 
-fn text_style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
+pub(crate) fn text_style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
     let mut style = TextStyle::new(size, colour);
     style.family = FAMILY.to_string();
     style.weight = weight;
     style
 }
 
-fn draw_text(
+pub(crate) fn draw_text(
     canvas: &Canvas,
     rect: Rect,
     text: &str,
@@ -164,7 +164,7 @@ fn draw_text(
     canvas.draw_layout(x, y, &layout);
 }
 
-fn draw_text_group_clipped(
+pub(crate) fn draw_text_group_clipped(
     canvas: &Canvas,
     rect: Rect,
     text: &str,
@@ -192,7 +192,7 @@ fn draw_text_group_clipped(
     canvas.draw_layout_clipped(rect.x, y, 0.0, 0.0, clip_right, 2000.0, &layout);
 }
 
-fn draw_text_ink_clipped(
+pub(crate) fn draw_text_ink_clipped(
     canvas: &Canvas,
     rect: Rect,
     text: &str,
@@ -217,14 +217,14 @@ fn draw_text_ink_clipped(
 
 /// Which edge the captured centre body text clips against.
 #[derive(Clone, Copy)]
-enum BodyClip {
+pub(crate) enum BodyClip {
     Auto,
     Never,
     InkBox,
     Grouped,
 }
 
-fn draw_wrapped(
+pub(crate) fn draw_wrapped(
     canvas: &Canvas,
     rect: Rect,
     text: &str,
@@ -252,11 +252,11 @@ fn draw_wrapped(
     );
 }
 
-fn rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+pub(crate) fn rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect(rect, CornerRadii::uniform(radius), colour);
 }
 
-fn rounded_clipped(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
+pub(crate) fn rounded_clipped(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -386,7 +386,7 @@ fn sample_card_surface(
 // coordinates, then scales that surface onto the target. Reproduce the node:
 // the backdrop under the card bounds is reflected into the repeat bounds,
 // blurred in the node surface, and composited under the card's rounded clip.
-fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
+pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -481,7 +481,7 @@ fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
     let _ = cr.restore();
 }
 
-fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
+pub(crate) fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIcon, radius: f64) {
     let cr = canvas.context();
     let _ = cr.save();
     canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
@@ -490,7 +490,7 @@ fn draw_icon_clipped(canvas: &Canvas, rect: Rect, icon: &crate::svg_icon::SvgIco
     let _ = cr.restore();
 }
 
-fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
+pub(crate) fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
     let cr = canvas.context();
     let _ = cr.save();
     let (cx, cy, rx, ry) = (
@@ -507,26 +507,28 @@ fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
     let _ = cr.fill();
 }
 
-struct CardSpec<'a> {
-    y: f64,
-    width: f64,
-    height: f64,
-    critical: bool,
-    icon: &'a str,
-    icon_rect: Rect,
-    app_name: Rect,
-    summary: &'a str,
-    summary_rect: Rect,
-    time_rect: Rect,
-    close_rect: Rect,
-    body: &'a str,
-    body_rect: Rect,
-    action: Option<(Rect, &'a str)>,
-    action_hover: bool,
-    image: Option<Rect>,
+pub(crate) struct CardSpec<'a> {
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) critical: bool,
+    pub(crate) icon: &'a str,
+    pub(crate) icon_rect: Rect,
+    pub(crate) app_name: Rect,
+    pub(crate) summary: &'a str,
+    pub(crate) summary_rect: Rect,
+    pub(crate) time_rect: Rect,
+    pub(crate) close_rect: Rect,
+    pub(crate) body: &'a str,
+    pub(crate) body_rect: Rect,
+    pub(crate) action: Option<(Rect, &'a str)>,
+    pub(crate) action_hover: bool,
+    pub(crate) app_label: &'a str,
+    pub(crate) time_label: &'a str,
+    pub(crate) image: Option<Rect>,
 }
 
-fn draw_card_layer(
+pub(crate) fn draw_card_layer(
     canvas: &Canvas,
     style: &NotificationStyle,
     card: &CardSpec<'_>,
@@ -555,7 +557,7 @@ fn draw_card_layer(
         draw_text(
             group,
             card.app_name,
-            "Harness",
+            card.app_label,
             12.0,
             app_ink,
             TextStyleWeight::Normal,
@@ -574,7 +576,7 @@ fn draw_card_layer(
     draw_text(
         canvas,
         card.time_rect,
-        "2 mins ago",
+        card.time_label,
         14.0,
         muted,
         TextStyleWeight::Normal,
@@ -671,6 +673,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
         body_rect: Rect::new(24.0, y + 47.0, 329.0, 35.0),
         action: Some((Rect::new(20.0, y + 94.0, 114.0, 39.0), "Dismiss")),
         action_hover: false,
+        app_label: "Harness",
+        time_label: "2 mins ago",
         image: None,
     };
     match scenario {
@@ -709,6 +713,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body_rect: Rect::new(24.0, 47.0, 329.0, 18.0),
                 action: None,
                 action_hover: false,
+                app_label: "Harness",
+                time_label: "2 mins ago",
                 image: None,
             }],
         ),
@@ -717,6 +723,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
             155.0,
             vec![CardSpec {
                 action_hover: true,
+                app_label: "Harness",
+                time_label: "2 mins ago",
                 ..normal_card(0.0, 360.0)
             }],
         ),
@@ -739,6 +747,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body_rect: Rect::new(24.0, 47.0, 312.0, 35.0),
                 action: None,
                 action_hover: false,
+                app_label: "Harness",
+                time_label: "2 mins ago",
                 image: None,
             }],
         ),
@@ -761,6 +771,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body_rect: Rect::new(117.0, 47.0, 279.0, 35.0),
                 action: None,
                 action_hover: false,
+                app_label: "Harness",
+                time_label: "2 mins ago",
                 image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
             }],
         ),
@@ -783,6 +795,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 body_rect: Rect::new(117.0, 47.0, 304.0, 35.0),
                 action: Some((Rect::new(113.0, 94.0, 114.0, 39.0), "Dismiss")),
                 action_hover: false,
+                app_label: "Harness",
+                time_label: "2 mins ago",
                 image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
             }],
         ),
@@ -810,6 +824,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                     body_rect: Rect::new(24.0, 202.0, 329.0, 18.0),
                     action: None,
                     action_hover: false,
+                    app_label: "Harness",
+                    time_label: "2 mins ago",
                     image: None,
                 },
             ],
@@ -818,11 +834,11 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
     }
 }
 
-fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
+pub(crate) fn draw_centre_glyph(canvas: &Canvas, rect: Rect, glyph: &str, colour: Paint, size: f64) {
     let _ = canvas.draw_glyph_boxed(rect, glyph, FAMILY, size, colour, TextStyleWeight::Normal);
 }
 
-fn clip_list_top(canvas: &Canvas, draw: impl FnOnce()) {
+pub(crate) fn clip_list_top(canvas: &Canvas, draw: impl FnOnce()) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(0.0, 60.0, 500.0, 400.0);
@@ -831,14 +847,14 @@ fn clip_list_top(canvas: &Canvas, draw: impl FnOnce()) {
     let _ = cr.restore();
 }
 
-fn centre_group_header(canvas: &Canvas, style: &NotificationStyle, count: &str) {
+pub(crate) fn centre_group_header(canvas: &Canvas, style: &NotificationStyle, name: &str, count: &str) {
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));
     draw_text(
         canvas,
         Rect::new(72.0, 66.0, 320.0, 36.0),
-        "Harness",
+        name,
         DEFAULT_FONT_SIZE,
         ink,
         TextStyleWeight::Normal,
@@ -872,7 +888,7 @@ fn centre_group_header(canvas: &Canvas, style: &NotificationStyle, count: &str) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn centre_card(
+pub(crate) fn centre_card(
     canvas: &Canvas,
     style: &NotificationStyle,
     y: f64,
@@ -881,6 +897,8 @@ fn centre_card(
     icon: &str,
     summary: &str,
     body: &str,
+    app_name: &str,
+    time_label: &str,
     action: bool,
     image: Option<&Path>,
     body_clip: BodyClip,
@@ -914,7 +932,7 @@ fn centre_card(
             draw_text_ink_clipped(
                 group,
                 rect,
-                "Harness",
+                app_name,
                 12.0,
                 app_ink,
                 TextStyleWeight::Normal,
@@ -923,7 +941,7 @@ fn centre_card(
             draw_text(
                 group,
                 rect,
-                "Harness",
+                app_name,
                 12.0,
                 app_ink,
                 TextStyleWeight::Normal,
@@ -943,7 +961,7 @@ fn centre_card(
     draw_text(
         canvas,
         Rect::new(362.0, head_y, 85.0, 31.0),
-        "2 mins ago",
+        time_label,
         14.0,
         muted,
         TextStyleWeight::Normal,
@@ -1017,7 +1035,7 @@ fn centre_card(
 
 // Draws the pre-scroll centre panel and header at one pixel per scene unit
 // for each card's backdrop blur node.
-fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cairo::ImageSurface> {
+pub(crate) fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cairo::ImageSurface> {
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 500, 600).ok()?;
     let cr = cairo::Context::new(&surface).ok()?;
     let canvas = Canvas::new(&cr);
@@ -1189,6 +1207,8 @@ pub fn render_scenario(
                                     "utilities-terminal",
                                     "Build finished",
                                     "The fixture build completed with zero errors.",
+                                    "Harness",
+                                    "2 mins ago",
                                     true,
                                     None,
                                     BodyClip::Never,
@@ -1206,6 +1226,8 @@ pub fn render_scenario(
                                     "utilities-terminal",
                                     "Build finished",
                                     "The fixture build completed with zero errors.",
+                                    "Harness",
+                                    "2 mins ago",
                                     true,
                                     image_path,
                                     BodyClip::InkBox,
@@ -1213,7 +1235,7 @@ pub fn render_scenario(
                             });
                         }
                         NotificationScenario::CentreGroupedApp => {
-                            centre_group_header(canvas, style, "2");
+                            centre_group_header(canvas, style, "Harness", "2");
                             centre_card(
                                 canvas,
                                 style,
@@ -1223,6 +1245,8 @@ pub fn render_scenario(
                                 "utilities-terminal",
                                 "Build finished",
                                 "The fixture build completed with zero errors.",
+                                "Harness",
+                                "2 mins ago",
                                 true,
                                 None,
                                 BodyClip::Grouped,
@@ -1236,6 +1260,8 @@ pub fn render_scenario(
                                 "utilities-terminal",
                                 "Build finished",
                                 "The fixture build completed with zero errors.",
+                                "Harness",
+                                "2 mins ago",
                                 true,
                                 None,
                                 BodyClip::Grouped,
@@ -1249,7 +1275,7 @@ pub fn render_scenario(
                             cr.rectangle(8.0, 60.0, scene_w - 16.0, scene_h - 68.0);
                             cr.clip();
                             cr.translate(0.0, -160.0);
-                            centre_group_header(canvas, style, "12");
+                            centre_group_header(canvas, style, "Harness", "12");
                             let heights = [128.0, 77.0, 89.0];
                             let mut y = 108.0;
                             for index in 0..12 {
@@ -1265,6 +1291,8 @@ pub fn render_scenario(
                                         "utilities-terminal",
                                         "Build finished",
                                         "The fixture build completed with zero errors.",
+                                        "Harness",
+                                        "2 mins ago",
                                         true,
                                         None,
                                         BodyClip::Auto,
@@ -1278,6 +1306,8 @@ pub fn render_scenario(
                                         "dialog-information",
                                         "Background update",
                                         "A low priority fixture notice.",
+                                        "Harness",
+                                        "2 mins ago",
                                         false,
                                         None,
                                         BodyClip::Auto,
@@ -1291,6 +1321,8 @@ pub fn render_scenario(
                                         "dialog-warning",
                                         "Battery low",
                                         "A critical fixture notice that stays until dismissed.",
+                                        "Harness",
+                                        "2 mins ago",
                                         false,
                                         None,
                                         BodyClip::Auto,
@@ -1323,7 +1355,7 @@ pub fn render_scenario(
                             );
                         }
                         NotificationScenario::CentrePersistedRestored => {
-                            centre_group_header(canvas, style, "2");
+                            centre_group_header(canvas, style, "Harness", "2");
                             centre_card(
                                 canvas,
                                 style,
@@ -1333,6 +1365,8 @@ pub fn render_scenario(
                                 "utilities-terminal",
                                 "Build finished",
                                 "The fixture build completed with zero errors.",
+                                "Harness",
+                                "2 mins ago",
                                 false,
                                 None,
                                 BodyClip::Auto,
@@ -1346,13 +1380,15 @@ pub fn render_scenario(
                                 "dialog-warning",
                                 "Battery low",
                                 "A critical fixture notice that stays until dismissed.",
+                                "Harness",
+                                "2 mins ago",
                                 false,
                                 None,
                                 BodyClip::Never,
                             );
                         }
                         _ => {
-                            centre_group_header(canvas, style, "3");
+                            centre_group_header(canvas, style, "Harness", "3");
                             centre_card(
                                 canvas,
                                 style,
@@ -1362,6 +1398,8 @@ pub fn render_scenario(
                                 "utilities-terminal",
                                 "Build finished",
                                 "The fixture build completed with zero errors.",
+                                "Harness",
+                                "2 mins ago",
                                 true,
                                 None,
                                 BodyClip::Auto,
@@ -1375,6 +1413,8 @@ pub fn render_scenario(
                                 "dialog-information",
                                 "Background update",
                                 "A low priority fixture notice.",
+                                "Harness",
+                                "2 mins ago",
                                 false,
                                 None,
                                 BodyClip::Auto,
@@ -1388,6 +1428,8 @@ pub fn render_scenario(
                                 "dialog-warning",
                                 "Battery low",
                                 "A critical fixture notice that stays until dismissed.",
+                                "Harness",
+                                "2 mins ago",
                                 false,
                                 None,
                                 BodyClip::Auto,
@@ -1420,7 +1462,7 @@ pub fn render_scenario(
     })
 }
 
-fn fill_group_icon(canvas: &Canvas, rect: Rect) {
+pub(crate) fn fill_group_icon(canvas: &Canvas, rect: Rect) {
     let icon = crate::svg_icon::lookup("Harness", 28)
         .or_else(|| crate::svg_icon::lookup("image-missing", 28));
     if let Some(icon) = icon {

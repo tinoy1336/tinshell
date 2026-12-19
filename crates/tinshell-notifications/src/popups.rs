@@ -6,7 +6,7 @@ use std::path::Path;
 use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
 
 use crate::card::{
-    CardImageOptions, CardLayout, CardVariant, CardVisualState, layout_card, paint_card,
+    CardImageOptions, CardLayout, CardVariant, CardVisualState, layout_card,
 };
 use crate::notifd::NotificationEntry;
 use crate::paint::Rect2;
@@ -121,6 +121,10 @@ impl PopupSurfaceState {
 
     pub fn card_ids(&self) -> Vec<u32> {
         self.cards.iter().map(|card| card.id).collect()
+    }
+
+    pub(crate) fn active_cards(&self) -> Vec<(u32, u64)> {
+        self.cards.iter().map(|card| (card.id, card.created_ms)).collect()
     }
 
     pub fn exiting_ids(&self) -> Vec<u32> {
@@ -467,10 +471,15 @@ impl PopupSurfaceState {
         let target = RenderTarget::new(surface_width.max(1.0), surface_height.max(1.0), scale);
         let now_sec = now_ms.div_euclid(1000) as i64;
         HeadlessSurface::render(target, |canvas| {
+            crate::v1_render::paint_popups_with(
+                canvas,
+                self,
+                entries,
+                style,
+                now_ms,
+                surface_width,
+            );
             let cr = canvas.context();
-            for card in &frame.cards {
-                paint_card!(cr, &card.layout, &card.entry, style, now_sec, &card.visual);
-            }
             for exiting in &frame.exiting {
                 paint_exit_card!(
                     cr,
@@ -500,10 +509,15 @@ impl PopupSurfaceState {
         let target = RenderTarget::new(surface_width.max(1.0), surface_height.max(1.0), scale);
         let now_sec = now_ms.div_euclid(1000) as i64;
         HeadlessSurface::render_png(target, |canvas| {
+            crate::v1_render::paint_popups_with(
+                canvas,
+                self,
+                entries,
+                style,
+                now_ms,
+                surface_width,
+            );
             let cr = canvas.context();
-            for card in &frame.cards {
-                paint_card!(cr, &card.layout, &card.entry, style, now_sec, &card.visual);
-            }
             for exiting in &frame.exiting {
                 paint_exit_card!(
                     cr,

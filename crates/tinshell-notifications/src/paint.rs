@@ -201,6 +201,7 @@ macro_rules! paint_circle {
     }};
 }
 
+#[allow(unused_macros)]
 macro_rules! paint_halo {
     ($cr:expr, $cx:expr, $cy:expr, $radius:expr, $colour:expr, $core_alpha:expr) => {{
         let cr = $cr;
