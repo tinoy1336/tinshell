@@ -395,11 +395,13 @@ impl DockApp {
             WindowEvent::Key {
                 window,
                 keysym,
+                utf8,
                 pressed,
+                modifiers,
                 ..
             } => {
                 if *pressed && let Some(keysym) = *keysym {
-                    if self.menu_key(keysym) {
+                    if self.menu_key_with(keysym, *modifiers, utf8.as_deref()) {
                         return Vec::new();
                     }
                     if keysym == 0xff1b && self.window_role(*window).is_some() {
@@ -884,7 +886,7 @@ impl DockApp {
                     let action = if x >= trailing_zone {
                         binding.trailing.or(binding.body)
                     } else {
-                        binding.body.or(binding.trailing)
+                        binding.body.clone()
                     };
                     if let Some(action) = action {
                         self.apply_menu_action(action, self.host_now_ms);
@@ -2635,10 +2637,45 @@ mod tests {
             100,
         );
         assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe0"));
+        for keysym in "draft".chars().map(|ch| ch as u32) {
+            assert!(app.menu_key(keysym));
+        }
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        assert!(app.menu_key(0xff08));
+        assert!(app.models.wifi.password_buffer.text().is_empty());
+        let edit_row = app
+            .live_menu_model()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }))
+            .expect("password entry row");
+        let model = app.live_menu_model().unwrap();
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_right = panel.right() - crate::menu::MENU_PAD;
+        let eye_x =
+            row_right - crate::menu::ROW_R - app.typed_config.appearance.menu.emoji_size / 2.0;
+        let (_, eye_y) = menu_row_point(&app, edit_row);
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x: eye_x,
+                y: eye_y,
+            },
+            150,
+        );
+        assert!(app.models.wifi.password_visible);
+        assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe0"));
         for keysym in "secret".chars().map(|ch| ch as u32) {
             assert!(app.menu_key(keysym));
         }
-        assert_eq!(app.models.wifi.password_text, "secret");
+        assert_eq!(app.models.wifi.password_buffer.text(), "secret");
         assert!(app.menu_key(0xff0d));
         let connected_with_password = calls.lock().unwrap().iter().any(|call| {
             call["domain"] == "wifi"
@@ -2672,7 +2709,7 @@ mod tests {
         assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe1"));
         assert!(app.menu_key(0xff1b));
         assert!(app.models.wifi.password_for.is_none());
-        assert!(app.models.wifi.password_text.is_empty());
+        assert!(app.models.wifi.password_buffer.text().is_empty());
     }
 
     #[test]

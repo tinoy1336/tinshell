@@ -141,6 +141,8 @@ pub(crate) enum RowKind {
         eye: String,
         value: String,
         focused: bool,
+        visible: bool,
+        cursor: Option<usize>,
     },
 }
 
@@ -514,6 +516,7 @@ fn draw_layout_by_runs(canvas: &Canvas, x: f64, y: f64, layout: &tinshell_ui::pa
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_password_entry_row(
     canvas: &Canvas,
     config: &DockConfig,
@@ -522,6 +525,9 @@ fn draw_password_entry_row(
     eye: &str,
     value: &str,
     focused: bool,
+    visible: bool,
+    cursor: Option<usize>,
+    eye_hovered: bool,
 ) {
     let menu = &config.appearance.menu;
     let content_right = row_rect.right() - ROW_R;
@@ -541,6 +547,8 @@ fn draw_password_entry_row(
     style.letter_spacing = 3.0;
     let shown: String = if value.is_empty() {
         placeholder.to_string()
+    } else if visible {
+        value.to_string()
     } else {
         "•".repeat(value.chars().count())
     };
@@ -553,21 +561,32 @@ fn draw_password_entry_row(
     });
     if focused && !value.is_empty() {
         let metrics = canvas.layout_metrics(&layout);
-        let caret_x = entry_left + metrics.logical_width + 1.0;
+        let caret_x = if let Some(index) = cursor {
+            let prefix: String = shown.chars().take(index).collect();
+            let prefix_layout = canvas.pango_layout_logical(&prefix, &style);
+            entry_left + canvas.layout_metrics(&prefix_layout).logical_width + 1.0
+        } else {
+            entry_left + metrics.logical_width + 1.0
+        };
         canvas.fill_rect(
             Rect::new(caret_x, y, 1.0, metrics.logical_height),
             Paint::new(0.9, 0.9, 0.9, 0.9),
         );
     }
     let rest = colour(config, Role::Muted);
+    let (eye_colour, eye_alpha) = if eye_hovered {
+        (colour(config, Role::Text), 1.0)
+    } else {
+        (rest, rest.alpha.min(1.0))
+    };
     draw_glyph_box(
         canvas,
         config,
         eye_rect,
         eye,
         menu.emoji_size,
-        rest,
-        rest.alpha.min(1.0),
+        eye_colour,
+        eye_alpha,
     );
 }
 
@@ -663,8 +682,21 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
             eye,
             value,
             focused,
+            visible,
+            cursor,
         } => {
-            draw_password_entry_row(canvas, config, row_rect, placeholder, eye, value, *focused);
+            draw_password_entry_row(
+                canvas,
+                config,
+                row_rect,
+                placeholder,
+                eye,
+                value,
+                *focused,
+                *visible,
+                *cursor,
+                row.hovered,
+            );
         }
     }
 }
@@ -896,6 +928,8 @@ pub struct WifiMenuView {
     pub connecting: Option<String>,
     pub password_for: Option<String>,
     pub password_text: String,
+    pub password_visible: bool,
+    pub password_cursor: usize,
     pub saved: Vec<String>,
     pub error: Option<String>,
     pub scanned: bool,
@@ -937,6 +971,7 @@ pub enum MenuAction {
         ssid: String,
     },
     WifiCancelPassword,
+    WifiTogglePassword,
     BtClick {
         path: String,
         connected: bool,
@@ -1135,19 +1170,27 @@ pub(crate) fn wifi_menu_model(
             }),
         );
         if view.password_for.as_deref() == Some(network.ssid.as_str()) {
+            let index = model.rows.len();
+            let eye = if view.password_visible {
+                icons.menu_eye.clone()
+            } else {
+                icons.menu_eye_off.clone()
+            };
             push_menu_row(
                 &mut model,
                 Row {
                     kind: RowKind::PasswordEntry {
                         placeholder: format!("Password for {}", network.ssid),
-                        eye: icons.menu_eye_off.clone(),
+                        eye,
                         value: view.password_text.clone(),
                         focused: true,
+                        visible: view.password_visible,
+                        cursor: Some(view.password_cursor),
                     },
-                    hovered: false,
+                    hovered: hovered_row == Some(index),
                 },
                 None,
-                None,
+                Some(MenuAction::WifiTogglePassword),
             );
         }
     }

@@ -6,6 +6,7 @@ use serde_json::Value;
 use tinshell_applets::Backend;
 use tinshell_applets::domains::battery::battery_ac_state;
 use tinshell_ipc::applets::AppletEnvelope;
+use tinshell_ui::TextBuffer;
 
 use crate::clock::ReadoutSource;
 use crate::config::{ConfigColour, DockConfig};
@@ -624,7 +625,8 @@ pub struct WifiLive {
     pub saved: Vec<String>,
     pub connecting: Option<String>,
     pub password_for: Option<String>,
-    pub password_text: String,
+    pub password_buffer: TextBuffer,
+    pub password_visible: bool,
     pub menu_error: Option<String>,
     pub scanned: bool,
 }
@@ -650,7 +652,8 @@ impl Default for WifiLive {
             saved: Vec::new(),
             connecting: None,
             password_for: None,
-            password_text: String::new(),
+            password_buffer: TextBuffer::new(),
+            password_visible: false,
             menu_error: None,
             scanned: false,
         }
@@ -665,7 +668,9 @@ impl WifiLive {
             networks: self.networks.clone(),
             connecting: self.connecting.clone(),
             password_for: self.password_for.clone(),
-            password_text: self.password_text.clone(),
+            password_text: self.password_buffer.text().to_string(),
+            password_visible: self.password_visible,
+            password_cursor: self.password_buffer.cursor(),
             saved: self.saved.clone(),
             error: self.menu_error.clone(),
             scanned: self.scanned,
@@ -1972,6 +1977,8 @@ impl LiveModels {
                 && !self.wifi.networks.iter().any(|net| &net.ssid == ssid)
             {
                 self.wifi.password_for = None;
+                self.wifi.password_buffer.set_text("");
+                self.wifi.password_visible = false;
             }
         }
         if let AppletEnvelope::Ok(Value::Array(items)) = backend.call("wifi", "savedSsidList", &[])

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, OutputId, OutputInfo, Service, ServiceError,
-    WindowId, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, OutputId, OutputInfo, Service,
+    ServiceError, WindowId, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::Rect;
@@ -17,6 +17,7 @@ use tinshell_applets::domains::brightness::brightness_screen_from_json;
 use tinshell_applets::domains::volume::{SpeakerKind, VolumeState, no_sink_state};
 use tinshell_applets::{Applet, Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
+use tinshell_ui::{Key as UiKey, Modifiers as UiModifiers};
 
 use crate::applet_live::{ClockLaneState, ClockTransient, LiveModels};
 use crate::clock::{ClockState, ClockTimeline, DialTime, NotchBand, ReadoutSource};
@@ -1166,7 +1167,8 @@ impl DockApp {
                 }
                 if self.models.wifi.password_for.as_deref() == Some(ssid.as_str()) {
                     self.models.wifi.password_for = None;
-                    self.models.wifi.password_text.clear();
+                    self.models.wifi.password_buffer.set_text("");
+                    self.models.wifi.password_visible = false;
                     return;
                 }
                 self.models.wifi.connecting = Some(ssid.clone());
@@ -1182,7 +1184,8 @@ impl DockApp {
                     self.models.refresh_wifi_menu(&mut self.backend);
                 } else if !security.is_empty() {
                     self.models.wifi.password_for = Some(ssid);
-                    self.models.wifi.password_text.clear();
+                    self.models.wifi.password_buffer.set_text("");
+                    self.models.wifi.password_visible = false;
                 } else {
                     self.models.wifi.menu_error =
                         Some(error.unwrap_or_else(|| "Connection failed".into()));
@@ -1223,7 +1226,9 @@ impl DockApp {
                 if self.models.wifi.connecting.is_some() {
                     return;
                 }
-                let password = std::mem::take(&mut self.models.wifi.password_text);
+                let password = self.models.wifi.password_buffer.text().to_string();
+                self.models.wifi.password_buffer.set_text("");
+                self.models.wifi.password_visible = false;
                 self.models.wifi.connecting = Some(ssid.clone());
                 self.models.wifi.password_for = None;
                 self.models.wifi.menu_error = None;
@@ -1243,7 +1248,11 @@ impl DockApp {
             }
             crate::menu::MenuAction::WifiCancelPassword => {
                 self.models.wifi.password_for = None;
-                self.models.wifi.password_text.clear();
+                self.models.wifi.password_buffer.set_text("");
+                self.models.wifi.password_visible = false;
+            }
+            crate::menu::MenuAction::WifiTogglePassword => {
+                self.models.wifi.password_visible = !self.models.wifi.password_visible;
             }
             crate::menu::MenuAction::BtClick {
                 path,
@@ -1329,35 +1338,55 @@ impl DockApp {
         self.refresh_live_samples();
     }
 
-    /// Handle one key event while the menu has an inline password entry.
+    /// Handle one key event while the menu has an active inline text entry.
     pub fn menu_key(&mut self, keysym: u32) -> bool {
-        if self.menus.open != Some(MenuKind::Wifi) || self.models.wifi.password_for.is_none() {
-            return false;
+        self.menu_key_with(keysym, KeyModifiers::default(), None)
+    }
+
+    /// Handle one key event with modifiers and the decoded character text.
+    pub fn menu_key_with(
+        &mut self,
+        keysym: u32,
+        modifiers: KeyModifiers,
+        utf8: Option<&str>,
+    ) -> bool {
+        if self.menus.open == Some(MenuKind::Wifi) && self.models.wifi.password_for.is_some() {
+            return self.wifi_password_key(keysym, modifiers, utf8);
         }
-        match keysym {
-            0xff08 => {
-                self.models.wifi.password_text.pop();
+        false
+    }
+
+    fn wifi_password_key(
+        &mut self,
+        keysym: u32,
+        modifiers: KeyModifiers,
+        utf8: Option<&str>,
+    ) -> bool {
+        if matches!(keysym, 0xff0d | 0xff8d) {
+            if let Some(ssid) = self.models.wifi.password_for.clone() {
+                self.apply_menu_action(
+                    crate::menu::MenuAction::WifiSubmit { ssid },
+                    self.current_host_now_ms(),
+                );
             }
-            0xff0d => {
-                if let Some(ssid) = self.models.wifi.password_for.clone() {
-                    self.apply_menu_action(
-                        crate::menu::MenuAction::WifiSubmit { ssid },
-                        self.current_host_now_ms(),
-                    );
-                }
-            }
-            0xff1b => {
-                self.models.wifi.password_for = None;
-                self.models.wifi.password_text.clear();
+            return true;
+        }
+        if keysym == 0xff1b {
+            self.models.wifi.password_for = None;
+            self.models.wifi.password_buffer.set_text("");
+            self.models.wifi.password_visible = false;
+            self.refresh_live_samples();
+            return true;
+        }
+        if let Some(key) = menu_key_from_event(keysym, modifiers, utf8) {
+            let changed = self
+                .models
+                .wifi
+                .password_buffer
+                .handle_key(&key, &ui_modifiers(modifiers));
+            if changed {
                 self.refresh_live_samples();
             }
-            0x20..=0x7e => {
-                if let Some(ch) = char::from_u32(keysym) {
-                    self.models.wifi.password_text.push(ch);
-                    self.refresh_live_samples();
-                }
-            }
-            _ => {}
         }
         true
     }
@@ -1641,6 +1670,31 @@ fn poll_job_interval_ms(config: &DockConfig, key: &str) -> f64 {
         "tablet" => 1000.0,
         other => poll_interval_ms(config, other),
     }
+}
+
+fn ui_modifiers(modifiers: KeyModifiers) -> UiModifiers {
+    UiModifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.ctrl,
+        alt: modifiers.alt,
+        super_key: modifiers.super_key,
+    }
+}
+
+fn menu_key_from_event(keysym: u32, modifiers: KeyModifiers, utf8: Option<&str>) -> Option<UiKey> {
+    if !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.super_key
+        && let Some(text) = utf8
+    {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && !ch.is_control()
+        {
+            return Some(UiKey::Character(ch));
+        }
+    }
+    UiKey::from_keysym(keysym)
 }
 
 impl ConfigApp for DockApp {
