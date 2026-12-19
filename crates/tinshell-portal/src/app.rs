@@ -286,6 +286,16 @@ impl WindowApplication for PortalApp {
                 let Some(window) = self.backend.window_mut(&handle) else {
                     return;
                 };
+                if !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                {
+                    window.insert_text(text);
+                    return;
+                }
                 let Some(key) = map_key(*keysym, utf8.as_deref()) else {
                     return;
                 };

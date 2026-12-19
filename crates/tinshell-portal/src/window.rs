@@ -814,6 +814,27 @@ impl ChooserWindow {
         }
     }
 
+    /// Insert a committed multi-character text event into the focused entry.
+    pub fn insert_text(&mut self, text: &str) -> bool {
+        if self.modal.is_some() || text.is_empty() {
+            return false;
+        }
+        if self.path_editing {
+            for ch in text.chars() {
+                self.path_input.insert_char(ch);
+            }
+            return true;
+        }
+        if self.is_save() && self.focus == Focus::Name {
+            for ch in text.chars() {
+                self.name_input.insert_char(ch);
+            }
+            self.follow_current_item();
+            return true;
+        }
+        false
+    }
+
     /// Route one key press through the dialog.
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> KeyOutcome {
         if self.modal.is_some() {
@@ -1316,6 +1337,31 @@ mod tests {
         assert_eq!(win.divider_drag(90.0), 200.0);
         assert!(!win.preview_session.enabled);
         assert_eq!(win.preview_store.settings().width, 260);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn committed_multi_character_text_reaches_name_and_path_entries() {
+        let dir = temp_dir("ime");
+        let paths = paths_for(&dir);
+        let mut options = ChooserOptions::default();
+        options.current_name = Some("draft.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        assert!(window.focus == Focus::Name);
+        let before = window.name_input.text().to_string();
+        assert!(window.insert_text("é"));
+        assert_eq!(window.name_input.text(), format!("{before}é"));
+        window.begin_path_edit();
+        window.path_input.clear_selection();
+        let before_path = window.path_input.text().to_string();
+        assert!(window.insert_text("xy"));
+        assert!(window.path_input.text().starts_with(&before_path));
+        assert!(window.path_input.text().ends_with("xy"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

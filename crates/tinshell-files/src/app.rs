@@ -499,7 +499,8 @@ impl FilesApp {
         let Some(window) = self.registry.get_mut(window_id) else {
             return;
         };
-        let outcome = crate::preview::divider_drag(asked, &mut window.preview_session, preview_store);
+        let outcome =
+            crate::preview::divider_drag(asked, &mut window.preview_session, preview_store);
         window.preview_settings = preview_store.settings();
         window.sync_preview_layout();
         window.follow_preview();
@@ -520,9 +521,8 @@ impl FilesApp {
                         .get(window_id)
                         .and_then(|window| Self::control_for_id(window, id.0))
                 });
-                let row = hit.and_then(|id| {
-                    (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize)
-                });
+                let row = hit
+                    .and_then(|id| (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize));
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = control;
                     window.hover_row = row;
@@ -607,7 +607,9 @@ impl FilesApp {
                     }
                     return true;
                 }
-                id.0 == HIT_PATH_ENTRY || id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+                id.0 == HIT_PATH_ENTRY
+                    || id.0 == HIT_LIST
+                    || (HIT_SEGMENT_BASE..=199).contains(&id.0)
             }
             PointerKind::Release(button) if button == POINTER_PRIMARY => {
                 if self.divider_dragging {
@@ -860,6 +862,20 @@ impl WindowApplication for FilesApp {
                 modifiers,
                 ..
             } => {
+                if !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                    && let Some(window) = self.registry.get_mut(id)
+                    && window.path_bar.is_editing()
+                {
+                    for ch in text.chars() {
+                        window.path_bar.input_mut().insert_char(ch);
+                    }
+                    return;
+                }
                 let key = utf8
                     .as_deref()
                     .and_then(|text| text.chars().next())
@@ -918,16 +934,14 @@ impl ConfigApp for FilesApp {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
-    use tinshell_app::{AppIdentity, WindowBridge, WindowId, WindowPresenter, HostError};
+    use tinshell_app::{AppIdentity, HostError, WindowBridge, WindowId, WindowPresenter};
     use tinshell_ipc::{Call, Request};
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_window::{InputRegion, KeyboardInteractivity, WindowSpec};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-files-app-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-files-app-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -945,9 +959,15 @@ mod tests {
             .with("TINSHELL_DEV", "1")
             .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
             .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
-            .with("TINSHELL_GREETER_DIR", dir.join("greeter").to_string_lossy())
+            .with(
+                "TINSHELL_GREETER_DIR",
+                dir.join("greeter").to_string_lossy(),
+            )
             .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
-            .with("TINSHELL_CRASH_LOG", dir.join("crash.log").to_string_lossy());
+            .with(
+                "TINSHELL_CRASH_LOG",
+                dir.join("crash.log").to_string_lossy(),
+            );
         AppEnv {
             identity: AppIdentity::development("files", "files"),
             paths: Paths::resolve(&map).unwrap(),
@@ -1020,7 +1040,9 @@ mod tests {
         let hidden = app
             .registry
             .get(id)
-            .and_then(|window| crate::render::compute_layout(window).control_rect(BrowserControl::Hidden))
+            .and_then(|window| {
+                crate::render::compute_layout(window).control_rect(BrowserControl::Hidden)
+            })
             .unwrap();
         let (cx, cy) = center(hidden);
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), cx, cy);
@@ -1029,7 +1051,9 @@ mod tests {
         let preview = app
             .registry
             .get(id)
-            .and_then(|window| crate::render::compute_layout(window).control_rect(BrowserControl::Preview))
+            .and_then(|window| {
+                crate::render::compute_layout(window).control_rect(BrowserControl::Preview)
+            })
             .unwrap();
         let (px, py) = center(preview);
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), px, py);
@@ -1043,7 +1067,12 @@ mod tests {
             .unwrap();
         app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
         app.handle_pointer(id, PointerKind::Motion, divider - 60.0, 150.0);
-        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), divider - 60.0, 150.0);
+        app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            divider - 60.0,
+            150.0,
+        );
         assert_ne!(app.preview_settings().width, before);
 
         let mut presenter = FakePresenter::default();
@@ -1065,6 +1094,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(app.registry.get(id).unwrap().hover_row, None);
+        app.registry.get_mut(id).unwrap().path_bar.begin_edit();
+        app.window_event(
+            &format!("files-{id}"),
+            &WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: None,
+                utf8: Some("hé".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .path_bar
+                .input()
+                .text()
+                .ends_with("hé")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1080,7 +1130,11 @@ mod tests {
         let id = app.create_window(&work.to_string_lossy());
         assert!(app.wait_for_listings(Duration::from_secs(2)));
         let window = app.registry.get(id).unwrap();
-        let row_index = window.rows.iter().position(|entry| entry.name == "sub").unwrap();
+        let row_index = window
+            .rows
+            .iter()
+            .position(|entry| entry.name == "sub")
+            .unwrap();
         let layout = crate::render::compute_layout(window);
         let row = crate::render::row_rect(layout.list.unwrap(), row_index, 0.0);
         let (x, y) = center(row);

@@ -823,6 +823,13 @@ impl EditorWindow {
         }
     }
 
+    /// Push committed multi-character text into the open text entry.
+    pub fn text_push_str(&mut self, text: &str) {
+        if let Some(popover) = &mut self.text_popover {
+            popover.input.push_str(text);
+        }
+    }
+
     /// Remove the last character from the open text entry.
     pub fn text_backspace(&mut self) {
         if let Some(popover) = &mut self.text_popover {

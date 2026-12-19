@@ -99,16 +99,18 @@ impl AnnotateApp {
     /// Attach pending window placement to the shared service loop. The hook
     /// does nothing when no editor waits for a cascade rule.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
-        service.set_hooks(ServiceHooks::new().with_tick(|app: &mut Self, _now_ms: u64| {
-            if app.pending_placements() > 0 {
-                let source: Box<dyn HyprSource> = app
-                    .hypr_source
-                    .take()
-                    .unwrap_or_else(|| Box::new(SystemHypr));
-                app.place_pending(source.as_ref());
-                app.hypr_source = Some(source);
-            }
-        }));
+        service.set_hooks(
+            ServiceHooks::new().with_tick(|app: &mut Self, _now_ms: u64| {
+                if app.pending_placements() > 0 {
+                    let source: Box<dyn HyprSource> = app
+                        .hypr_source
+                        .take()
+                        .unwrap_or_else(|| Box::new(SystemHypr));
+                    app.place_pending(source.as_ref());
+                    app.hypr_source = Some(source);
+                }
+            }),
+        );
     }
 
     /// Wrap the app in the shared service loop with placement attached.
@@ -262,7 +264,11 @@ impl AnnotateApp {
     }
 
     fn apply_editor_action(&mut self, editor_id: u64, action: EditorAction) {
-        let Some(index) = self.editors.iter().position(|editor| editor.id == editor_id) else {
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|editor| editor.id == editor_id)
+        else {
             return;
         };
         match action {
@@ -270,26 +276,24 @@ impl AnnotateApp {
                 let _ = self.editors[index].save(&self.config, self.effects.as_ref());
             }
             EditorAction::Copy => {
-                let _ = self
-                    .editors[index]
-                    .copy_image(&self.env.paths, self.effects.as_ref());
+                let _ = self.editors[index].copy_image(&self.env.paths, self.effects.as_ref());
             }
             EditorAction::SaveAs => {
                 let path = self.editors[index].working_path.clone().or_else(|| {
-                    self.editors[index]
-                        .image
-                        .as_ref()
-                        .map(|image| crate::export::export_path(&image.path, &crate::config::AnnotateConfig::from_store(&self.config).suffix))
+                    self.editors[index].image.as_ref().map(|image| {
+                        crate::export::export_path(
+                            &image.path,
+                            &crate::config::AnnotateConfig::from_store(&self.config).suffix,
+                        )
+                    })
                 });
                 if let Some(path) = path {
-                    let _ = self.editors[index].save_as(
-                        path,
-                        &self.config,
-                        self.effects.as_ref(),
-                    );
+                    let _ = self.editors[index].save_as(path, &self.config, self.effects.as_ref());
                 }
             }
-            EditorAction::PickCustomColour | EditorAction::ColourSelected(_) | EditorAction::None => {}
+            EditorAction::PickCustomColour
+            | EditorAction::ColourSelected(_)
+            | EditorAction::None => {}
         }
     }
 
@@ -399,6 +403,17 @@ impl WindowApplication for AnnotateApp {
                 modifiers,
                 ..
             } => {
+                if !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.super_key
+                    && let Some(text) = utf8.as_deref()
+                    && text.chars().count() > 1
+                    && text.chars().all(|ch| !ch.is_control())
+                    && self.editors[index].text_popover.is_some()
+                {
+                    self.editors[index].text_push_str(text);
+                    return;
+                }
                 let key = utf8
                     .as_deref()
                     .and_then(|text| text.chars().next())
@@ -438,13 +453,20 @@ impl WindowApplication for AnnotateApp {
                         self.editors[index].pointer_move(*x, *y, width, height);
                         self.editors[index].drag_to(*x, *y, width, height);
                         if self.editors[index].pressed == Some(ids::WIDTH_SLIDER) {
-                            self.editors[index].drag_width_slider(*x, width, height, &mut self.config);
+                            self.editors[index].drag_width_slider(
+                                *x,
+                                width,
+                                height,
+                                &mut self.config,
+                            );
                         }
                     }
                     PointerKind::Leave => self.editors[index].pointer_leave(),
                     PointerKind::Press(button) if *button == 0x110 => {
                         self.editors[index].click_pressed();
-                        if let Some(target) = self.editors[index].pointer_down(*x, *y, width, height) {
+                        if let Some(target) =
+                            self.editors[index].pointer_down(*x, *y, width, height)
+                        {
                             match target {
                                 ids::CANVAS => {
                                     self.editors[index].drag_begin(
@@ -846,7 +868,11 @@ mod tests {
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
     }
 
-    fn header_rect(app: &AnnotateApp, id: u64, target: tinshell_ui::WidgetId) -> tinshell_draw::Rect {
+    fn header_rect(
+        app: &AnnotateApp,
+        id: u64,
+        target: tinshell_ui::WidgetId,
+    ) -> tinshell_draw::Rect {
         let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
         let layout = app.editor(id).unwrap().layout(width, height);
         layout
@@ -880,7 +906,10 @@ mod tests {
         let (bx, by) = center(body);
         app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
         app.window_event(&key, &pointer(PointerKind::Motion, bx + 20.0, by + 10.0));
-        app.window_event(&key, &pointer(PointerKind::Release(0x110), bx + 20.0, by + 10.0));
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), bx + 20.0, by + 10.0),
+        );
         let strokes = &app.editor(id).unwrap().strokes;
         assert_eq!(strokes.len(), 1);
         match &strokes[0] {
@@ -898,12 +927,21 @@ mod tests {
         app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
         app.window_event(&key, &pointer(PointerKind::Release(0x110), bx, by));
         assert!(app.editor(id).unwrap().text_popover.is_some());
-        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
-        app.window_event(&key, &key_event("i", Some(u32::from('i'))));
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: None,
+                utf8: Some("hé".to_string()),
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
         app.window_event(&key, &key_event("\r", Some(0xff0d)));
         assert!(matches!(
             app.editor(id).unwrap().strokes.last(),
-            Some(crate::tools::Stroke::Text { text, .. }) if text == "hi"
+            Some(crate::tools::Stroke::Text { text, .. }) if text == "hé"
         ));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -935,7 +973,9 @@ mod tests {
         let mut service = app.service().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            let _ = service.poll(Some(std::time::Duration::from_millis(5))).unwrap();
+            let _ = service
+                .poll(Some(std::time::Duration::from_millis(5)))
+                .unwrap();
             if service
                 .state
                 .editor(id)
