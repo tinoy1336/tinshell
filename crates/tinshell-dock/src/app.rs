@@ -612,7 +612,9 @@ impl DockApp {
             self.clock_lanes.volume_seen = true;
         }
         self.clock_lanes.brightness_baseline = None;
-        self.clock_lanes.last_ac = Some(self.models.battery.status.clone());
+        self.clock_lanes.last_ac =
+            tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status)
+                .map(str::to_string);
     }
 
     /// Compare readings against the dial lanes and arm transient readouts.

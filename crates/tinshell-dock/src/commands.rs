@@ -301,7 +301,21 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
     };
     if action == "refresh" {
         let now = app.current_host_now_ms();
-        app.refresh_applet_backend(name, now);
+        if name == "volume" || name == "brightness" {
+            app.refresh_applet_backend(name, now);
+        } else {
+            let config = app.typed_config.clone();
+            app.models.refresh_group(
+                &mut app.backend,
+                &config,
+                name,
+                now,
+                app.live.panel.name.as_deref(),
+                None,
+            );
+            app.sync_model_visibility();
+            app.refresh_live_samples();
+        }
         return Reply::text(app.live_snapshot(name));
     }
     let window = app
@@ -313,7 +327,13 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
     app.windows
         .entry(window)
         .or_insert(crate::host::DockWindowRole::Pill);
-    let (x, y) = debug_pointer_point(app, name).unwrap_or((0.0, 0.0));
+    let (x, y) = match (
+        args.get(2).and_then(|raw| raw.parse::<f64>().ok()),
+        args.get(3).and_then(|raw| raw.parse::<f64>().ok()),
+    ) {
+        (Some(x), Some(y)) => (x, y),
+        _ => debug_pointer_point(app, name).unwrap_or((0.0, 0.0)),
+    };
     let now_ms = app.current_host_now_ms();
     let event = match action {
         "enter" => WindowEvent::Pointer {
@@ -337,6 +357,20 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             x,
             y,
         },
+        "release" => WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Release(0x110),
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        },
+        "motion" => WindowEvent::Pointer {
+            window,
+            kind: PointerKind::Motion,
+            source: RuntimeInputSource::Pointer,
+            x,
+            y,
+        },
         "touch" => WindowEvent::Touch {
             window,
             phase: TouchPhase::Down,
@@ -348,7 +382,7 @@ fn command_debug_pointer(app: &mut DockApp, args: &[String]) -> Reply {
             return Reply::error(
                 ErrorKind::Usage,
                 format!(
-                    "unknown pointer action '{other}'; usage: debug pointer <applet> <enter|leave|press|touch|refresh>"
+                    "unknown pointer action '{other}'; usage: debug pointer <applet> <enter|motion|leave|press|release|touch|refresh> [x y]"
                 ),
             );
         }

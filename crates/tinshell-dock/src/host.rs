@@ -1223,7 +1223,7 @@ impl DockApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::DockApp;
+    use crate::app::{DockApp, MenuKind};
     use crate::state::OverflowMode;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tinshell_app::{AppEnv, AppIdentity, OutputEvent, OutputId};
@@ -2000,6 +2000,69 @@ mod tests {
         assert_eq!(workspace_calls.len(), 1);
         assert_eq!(workspace_calls[0].2, serde_json::json!(7));
         assert_eq!(app.models.workspaces.active, 7);
+    }
+
+    fn rendered_alpha_sum(surface: &mut ImageSurface) -> u64 {
+        let data = surface.data().unwrap();
+        data.chunks_exact(4).map(|px| u64::from(px[3])).sum()
+    }
+
+    #[test]
+    fn menu_window_renders_live_content_for_each_menu_kind() {
+        let mut app = app("live-menu");
+        for kind in [
+            MenuKind::Wifi,
+            MenuKind::Bluetooth,
+            MenuKind::ScreengrabCapture,
+            MenuKind::ScreengrabSettings,
+        ] {
+            app.menus.open = Some(kind);
+            let mut surface = app.render_window("menu", 560, 296, 1.0).unwrap();
+            assert!(
+                rendered_alpha_sum(&mut surface) > 0,
+                "{kind:?} menu painted nothing"
+            );
+            if kind == MenuKind::ScreengrabCapture {
+                assert_eq!((surface.width(), surface.height()), (142, 40));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_dial_shows_transient_volume_readout_in_readout_mode() {
+        let mut app = app("clock-dial");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 50.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            1_000.0,
+        );
+        app.seed_clock_lanes();
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 40.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            2_000.0,
+        );
+        app.update_clock_readouts(2_000);
+        assert_eq!(app.clock.readout.as_deref(), Some("40"));
+        let (value, bands) = app.clock.notch.clone().expect("transient notch bands");
+        assert!((value - 40.0).abs() < 0.001);
+        assert_eq!(bands.len(), 1);
+        let expiry = 2_000 + app.typed_config.appearance.clock.transient_hold_ms as u64 + 10;
+        app.clock_timeline
+            .advance(expiry as f64, false, &app.typed_config);
+        app.update_clock_readouts(expiry);
+        assert!(app.clock.readout.is_none());
+        let (_, bands) = app.clock.notch.clone().expect("battery notch bands");
+        assert!(bands.len() >= 1);
     }
 
     fn applet_point(app: &DockApp, name: &str) -> (f64, f64) {
