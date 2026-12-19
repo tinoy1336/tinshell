@@ -218,8 +218,7 @@ fn debug(app: &mut ClipboardApp, args: &[String]) -> Reply {
         return reply;
     }
     let clock = CaptureClock::now();
-    let settings = app.capture_settings();
-    let mut state = app.capture.state_json(clock, settings);
+    let mut state = app.capture_state_json(clock);
     if let Value::Object(map) = &mut state {
         map.insert("entries".to_string(), json!(app.store.all().len()));
         map.insert("pinned".to_string(), json!(app.store.pinned().len()));
@@ -236,15 +235,11 @@ fn dump_heap(app: &mut ClipboardApp, args: &[String]) -> Reply {
     }
     let path = &args[0];
     let clock = CaptureClock::now();
-    let settings = app.capture_settings();
     let mut snapshot = Map::new();
     snapshot.insert("at".to_string(), json!(format_iso(now_ms())));
     snapshot.insert("entries".to_string(), json!(app.store.all().len()));
     snapshot.insert("pinned".to_string(), json!(app.store.pinned().len()));
-    snapshot.insert(
-        "capture".to_string(),
-        app.capture.state_json(clock, settings),
-    );
+    snapshot.insert("capture".to_string(), app.capture_state_json(clock));
     let document = Value::Object(snapshot);
     let text = match serde_json::to_string_pretty(&document) {
         Ok(text) => format!("{text}\n"),
@@ -561,6 +556,11 @@ mod tests {
         assert_eq!(value["entries"], 2);
         assert_eq!(value["pinned"], 1);
         assert!(value["selection"].is_object());
+        assert_eq!(value["captureEnabled"], false);
+        assert_eq!(value["captureConfigured"], true);
+        assert_eq!(value["captureIsolated"], true);
+        assert_eq!(value["captureDisabledReason"], "development-isolation");
+        assert_eq!(value["running"], false);
         assert_eq!(
             reply(&mut app, &registry, &["clipboard", "debug", "--reveal"]),
             "error: usage: clipboard debug"
@@ -599,6 +599,12 @@ mod tests {
         let written = std::fs::read_to_string(&snapshot).unwrap();
         assert!(!written.is_empty());
         assert!(!written.contains(secret));
+        let written_value: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(written_value["capture"]["captureEnabled"], false);
+        assert_eq!(
+            written_value["capture"]["captureDisabledReason"],
+            "development-isolation"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

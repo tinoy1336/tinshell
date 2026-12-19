@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairo::ImageSurface;
+use serde_json::{Value, json};
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
     WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
+use tinshell_paths::Deployment;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::{
     Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
@@ -49,6 +51,8 @@ pub struct ClipboardApp {
     pub capture: CaptureMachine,
     pub live_capture: Option<LiveCapture>,
     pub capture_enabled: bool,
+    pub capture_configured: bool,
+    pub capture_isolated: bool,
     pub monitor_width: f64,
     pub monitor_height: f64,
 }
@@ -62,10 +66,21 @@ impl ClipboardApp {
             )));
         }
         let config = config::open(&env.paths);
-        let capture_enabled = config
+        let capture_configured = config
             .get("capture")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
+        let capture_isolated = env.paths.deployment == Deployment::Development
+            || env.identity.deployment() == Deployment::Development;
+        let capture_enabled = capture_configured && !capture_isolated;
+        if !capture_enabled {
+            let reason = if capture_isolated {
+                "development-isolation"
+            } else {
+                "config"
+            };
+            eprintln!("tinshell-clipboard: capture disabled ({reason})");
+        }
         let store = ClipboardStore::new(&env.paths.clipboard_dir);
         let thumbs = ThumbnailStore::new(store.clone());
         Ok(Self {
@@ -78,9 +93,42 @@ impl ClipboardApp {
             thumbs,
             env,
             capture_enabled,
+            capture_configured,
+            capture_isolated,
             monitor_width: 1280.0,
             monitor_height: 800.0,
         })
+    }
+
+    /// Why automatic capture is disabled, if it is.
+    pub fn capture_disabled_reason(&self) -> Option<&'static str> {
+        if self.capture_enabled {
+            return None;
+        }
+        if self.capture_isolated {
+            Some("development-isolation")
+        } else {
+            Some("config")
+        }
+    }
+
+    /// Capture-loop state plus the capture gate, without payload content.
+    pub fn capture_state_json(&self, clock: CaptureClock) -> Value {
+        let settings = self.capture_settings();
+        let mut state = self.capture.state_json(clock, settings);
+        if let Value::Object(map) = &mut state {
+            map.insert("captureEnabled".to_string(), json!(self.capture_enabled));
+            map.insert(
+                "captureConfigured".to_string(),
+                json!(self.capture_configured),
+            );
+            map.insert("captureIsolated".to_string(), json!(self.capture_isolated));
+            map.insert(
+                "captureDisabledReason".to_string(),
+                json!(self.capture_disabled_reason()),
+            );
+        }
+        state
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -153,10 +201,13 @@ impl ClipboardApp {
     /// Start the live capture backend when `capture` was enabled at mount.
     /// Returns the orphan image count removed by the start-time sweep.
     pub fn start_capture(&mut self, clock: CaptureClock) -> usize {
-        if !self.capture_enabled {
+        if !self.capture_enabled || self.capture_isolated {
             return 0;
         }
-        let capture = self.live_capture.get_or_insert_with(LiveCapture::new);
+        let deployment = self.env.paths.deployment;
+        let capture = self
+            .live_capture
+            .get_or_insert_with(|| LiveCapture::new(deployment));
         capture.start(&self.store, clock)
     }
 
@@ -549,15 +600,14 @@ mod tests {
         dir
     }
 
-    fn app_at(dir: &std::path::Path) -> ClipboardApp {
-        let env = MapEnv::new()
+    fn env_at(dir: &std::path::Path, development: bool) -> MapEnv {
+        let mut env = MapEnv::new()
             .with("HOME", dir.join("home").to_string_lossy())
             .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
             .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
             .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
             .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
             .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
-            .with("TINSHELL_DEV", "1")
             .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
             .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
             .with(
@@ -569,6 +619,14 @@ mod tests {
                 "TINSHELL_CRASH_LOG",
                 dir.join("crash.log").to_string_lossy(),
             );
+        if development {
+            env.insert("TINSHELL_DEV", "1");
+        }
+        env
+    }
+
+    fn app_at(dir: &std::path::Path) -> ClipboardApp {
+        let env = env_at(dir, true);
         let paths = Paths::resolve(&env).unwrap();
         ClipboardApp::mount(
             tinshell_app::AppEnv {
@@ -578,6 +636,99 @@ mod tests {
             &[],
         )
         .unwrap()
+    }
+
+    fn production_app_at(dir: &std::path::Path) -> ClipboardApp {
+        let env = env_at(dir, false);
+        let paths = Paths::resolve(&env).unwrap();
+        ClipboardApp::mount(
+            tinshell_app::AppEnv {
+                identity: tinshell_app::AppIdentity::production("clipboard"),
+                paths,
+            },
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn set_capture_config(dir: &std::path::Path, capture: bool) {
+        let config_dir = dir.join("config/tinshell");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("clipboard.json"),
+            format!("{{\"capture\": {capture}}}\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_fake_clipboard_tools(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = dir.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let paste = r#"#!/bin/sh
+printf 'wl-paste %s\n' "$*" >> "$TINSHELL_CLIPBOARD_FAKE_MARKER"
+case "$1" in
+  --watch)
+    printf 'changed\n'
+    exec sleep 5
+    ;;
+  --list-types)
+    printf 'text/plain\n'
+    ;;
+  --type)
+    ;;
+  *)
+    printf 'fake live selection\n'
+    ;;
+esac
+"#;
+        let copy = r#"#!/bin/sh
+printf 'wl-copy %s\n' "$*" >> "$TINSHELL_CLIPBOARD_FAKE_MARKER"
+cat >/dev/null
+"#;
+        let timeout = "#!/bin/sh\nshift\nexec \"$@\"\n";
+        for (name, body) in [("wl-paste", paste), ("wl-copy", copy), ("timeout", timeout)] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        bin
+    }
+
+    fn spawn_child_test(
+        test_name: &str,
+        child_var: &str,
+        dir: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> (bool, String, String) {
+        let bin = dir.join("fake-bin");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("timeout")
+            .arg("30")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(child_var, "1")
+            .env("TINSHELL_CLIPBOARD_TEST_DIR", dir)
+            .env("TINSHELL_CLIPBOARD_FAKE_MARKER", marker)
+            .env("PATH", path)
+            .env_remove("TINSHELL_DEV")
+            .env_remove("TINSHELL_HOST_INSTANCE")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 
     struct Stub {
@@ -681,7 +832,10 @@ mod tests {
         };
         assert!(ClipboardApp::mount(app_env.clone(), &["extra".into()]).is_err());
         let app = ClipboardApp::mount(app_env, &[]).unwrap();
-        assert!(app.capture_enabled);
+        assert!(!app.capture_enabled);
+        assert!(app.capture_configured);
+        assert!(app.capture_isolated);
+        assert_eq!(app.capture_disabled_reason(), Some("development-isolation"));
         assert!(app.capture_settings().persist_images);
         assert_eq!(app.capture_settings().max_entries, 100);
         let _ = std::fs::remove_dir_all(dir);
@@ -690,7 +844,9 @@ mod tests {
     #[test]
     fn probe_capture_updates_store_and_capture_state() {
         let dir = scratch("probe");
-        let mut app = app_at(&dir);
+        let mut app = production_app_at(&dir);
+        assert!(app.capture_enabled);
+        assert_eq!(app.capture_disabled_reason(), None);
         let clock = CaptureClock {
             monotonic_us: 1_000_000,
             epoch_ms: 5000,
@@ -796,7 +952,7 @@ mod tests {
         );
         app.picker.show(&app.store);
         assert_eq!(app.picker.rows.len(), 1);
-        let mut live = LiveCapture::new();
+        let mut live = LiveCapture::new(Deployment::Development);
         let clock = CaptureClock {
             monotonic_us: 1_000_000,
             epoch_ms: 2_000,
@@ -968,5 +1124,168 @@ mod tests {
         assert_eq!(app.gif_debug()[0]["running"], true);
         assert_eq!(app.gif_debug()[0]["frames"], 4);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_mount_disables_capture_and_ignores_config_enable() {
+        let dir = scratch("dev-gate");
+        set_capture_config(&dir, true);
+        let mut app = app_at(&dir);
+        assert!(app.capture_configured);
+        assert!(app.capture_isolated);
+        assert!(!app.capture_enabled);
+        assert_eq!(app.capture_disabled_reason(), Some("development-isolation"));
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        assert_eq!(app.start_capture(clock), 0);
+        assert!(app.live_capture.is_none());
+        app.poll_capture(clock);
+        assert!(!app.capture.is_running());
+        assert!(!app.store.history_path().exists());
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        ClipboardApp::attach_service_hooks(&mut service);
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        assert!(service.state.live_capture.is_none());
+        assert!(!service.state.capture.is_running());
+        assert!(!service.state.store.history_path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_config_disable_is_reported_as_config_reason() {
+        let dir = scratch("prod-config-off");
+        set_capture_config(&dir, false);
+        let mut app = production_app_at(&dir);
+        assert!(!app.capture_configured);
+        assert!(!app.capture_isolated);
+        assert!(!app.capture_enabled);
+        assert_eq!(app.capture_disabled_reason(), Some("config"));
+        assert_eq!(
+            app.start_capture(CaptureClock {
+                monotonic_us: 0,
+                epoch_ms: 1
+            }),
+            0
+        );
+        assert!(app.live_capture.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn development_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        set_capture_config(&dir, true);
+        let clipboard_dir = dir.join("data/clipboard");
+        std::fs::create_dir_all(&clipboard_dir).unwrap();
+        let history = clipboard_dir.join("history.jsonl");
+        let sentinel = b"{\"id\":\"seed\",\"ts\":1,\"mime\":\"text\",\"text\":\"fixture seed\"}\n";
+        std::fs::write(&history, sentinel).unwrap();
+
+        let mut app = app_at(&dir);
+        assert!(!app.capture_enabled);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        assert_eq!(app.start_capture(clock), 0);
+        assert!(app.live_capture.is_none());
+        app.poll_capture(clock);
+        assert!(!app.capture.is_running());
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        ClipboardApp::attach_service_hooks(&mut service);
+        let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
+        assert!(service.state.live_capture.is_none());
+        assert!(!service.state.capture.is_running());
+        assert_eq!(std::fs::read(&history).unwrap(), sentinel);
+        assert!(!clipboard_dir.join("img").exists());
+        assert!(!clipboard_dir.join("thumbs").exists());
+        assert!(
+            !marker.exists(),
+            "development capture invoked fake live tools"
+        );
+    }
+
+    #[test]
+    fn development_instance_never_invokes_live_clipboard_tools() {
+        if std::env::var("TINSHELL_CLIPBOARD_DEV_CHILD").as_deref() == Ok("1") {
+            development_child_probe();
+            return;
+        }
+        let dir = scratch("dev-path");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::development_instance_never_invokes_live_clipboard_tools",
+            "TINSHELL_CLIPBOARD_DEV_CHILD",
+            &dir,
+            &marker,
+        );
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            !marker_exists,
+            "development instance invoked live clipboard tools"
+        );
+    }
+
+    fn production_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        set_capture_config(&dir, true);
+        let mut app = production_app_at(&dir);
+        assert!(app.capture_enabled);
+        assert_eq!(app.capture_disabled_reason(), None);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        assert_eq!(app.start_capture(clock), 0);
+        let mut captured = false;
+        for _ in 0..150 {
+            app.poll_capture(CaptureClock::now());
+            if !app.store.all().is_empty() {
+                captured = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(captured, "fake live selection was not captured");
+        let rows = app.store.all();
+        assert_eq!(rows[0].text.as_deref(), Some("fake live selection"));
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("wl-paste"));
+        assert!(calls.contains("wl-copy"));
+        drop(app);
+    }
+
+    #[test]
+    fn production_instance_capture_with_fake_tools_writes_history() {
+        if std::env::var("TINSHELL_CLIPBOARD_PROD_CHILD").as_deref() == Ok("1") {
+            production_child_probe();
+            return;
+        }
+        let dir = scratch("prod-path");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::production_instance_capture_with_fake_tools_writes_history",
+            "TINSHELL_CLIPBOARD_PROD_CHILD",
+            &dir,
+            &marker,
+        );
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            marker_exists,
+            "production capture did not invoke fake tools"
+        );
     }
 }

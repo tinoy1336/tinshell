@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use serde_json::{Value, json};
+use tinshell_paths::Deployment;
 
 use crate::store::{ClipboardEntry, ClipboardStore, EntryMime, ImageExt, content_hash, fresh_id};
 use crate::thumbs::build_thumbnail;
@@ -583,25 +584,25 @@ pub struct LiveCapture {
     pub machine: CaptureMachine,
     pub backend: Box<dyn CaptureBackend>,
     pub watcher: Option<WatchProcess>,
-}
-
-impl Default for LiveCapture {
-    fn default() -> Self {
-        Self::new()
-    }
+    live_allowed: bool,
 }
 
 impl LiveCapture {
-    pub fn new() -> Self {
+    /// Development deployments never spawn a live watcher or run probes.
+    pub fn new(deployment: Deployment) -> Self {
         Self {
             machine: CaptureMachine::new(),
             backend: Box::new(LiveBackend),
             watcher: None,
+            live_allowed: deployment == Deployment::Production,
         }
     }
 
     /// Start capture and spawn the first watcher. Returns the orphan count.
     pub fn start(&mut self, store: &ClipboardStore, clock: CaptureClock) -> usize {
+        if !self.live_allowed {
+            return 0;
+        }
         let removed = self.machine.start(store, clock);
         if self.machine.is_running() && self.watcher.is_none() {
             self.spawn_watcher();
@@ -610,6 +611,9 @@ impl LiveCapture {
     }
 
     fn spawn_watcher(&mut self) {
+        if !self.live_allowed {
+            return;
+        }
         self.watcher = WatchProcess::spawn().ok();
         if self.watcher.is_none() {
             // A failed spawn schedules another attempt through the same path as
@@ -1043,6 +1047,17 @@ mod tests {
         assert_eq!(outcome, CaptureOutcome::NoCapture);
         assert!(!store.image_path("img1").exists());
         assert!(!store.thumbnail_path("img1").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_live_capture_refuses_start_and_watcher() {
+        let dir = scratch("dev-refuse");
+        let store = ClipboardStore::new(&dir);
+        let mut live = LiveCapture::new(Deployment::Development);
+        assert_eq!(live.start(&store, clock(0, 1)), 0);
+        assert!(!live.machine.is_running());
+        assert!(live.watcher.is_none());
         let _ = fs::remove_dir_all(dir);
     }
 
