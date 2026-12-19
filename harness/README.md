@@ -337,23 +337,20 @@ Renderer coverage by family:
 | --- | --- | --- |
 | Dock, applets, menus and clocks | 232 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; committed `production_dock_fixtures_match_v1_pixels` compares all 232. The oracle fails if `dock-render` returns to a parity or menu fixture scenario renderer. |
 | Slice clocks and files card | 7 + 1 | `tinshell-slice render` writes `slice-clock-*` and `files-card-default`. The slice crate is not linked by production apps, so these 8 are slice-only coverage. |
-| Launcher | 13 | `launcher-render` calls `tinshell_launcher::parity`; committed `production_renderer_matches_every_captured_launcher_reference` compares all 13 through production `LauncherWindow`. |
-| Notifications and centre | 26 | `notifications-render` calls `tinshell_notifications::parity`; committed `production_renderer_matches_every_captured_notification_reference` compares all 26 through production popup and centre renderers. |
+| Launcher | 13 | `launcher-render` through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; committed `production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. The oracle fails if `launcher-render` returns to a parity fixture scenario renderer. |
+| Notifications and centre | 26 | `notifications-render` through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; committed `production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. The oracle fails if `notifications-render` returns to a parity fixture scenario renderer. |
 | Portal | 11 | `portal-render` builds requests through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers, and renders with `render_chooser_surface`. |
 | Annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5, promptd 24, polkit 3 | 79 | Production draw functions called by render binaries with fixture-built state; committed crate reference tests cover the captured images, with live-app or live-editor construction for greeter, keyboard, notes and polkit payloads. |
 
 The oracle reports 361 captured scenarios with production-path proof (232 dock
 plus launcher 13, notifications 26, portal 11 and the 79 draw-path scenarios)
 and 8 slice-only previews. `files-card-default` is not produced by the
-production files renderer, and the launcher and notifications render binaries
-still use parity fixture renderers; their production comparisons are the crate
-tests above. The slice crate writes `slice-clock-*` and `slice-menu-*` output
-names so its preview renders cannot overwrite or claim the production `dock-*`
-reference names. The slice menu has no committed v1 reference.
-
-The slice crate writes `slice-clock-*` and `slice-menu-*` output names so its
-preview renders cannot overwrite or claim the production `dock-*` reference
-names. The slice menu has no committed v1 reference.
+production files renderer. The launcher and notifications render binaries use
+shared fixture drivers that call the production window, popup and centre
+renderers, matching their production reference tests. The slice crate writes
+`slice-clock-*` and `slice-menu-*` output names so its preview renders cannot
+overwrite or claim the production `dock-*` reference names. The slice menu has
+no committed v1 reference.
 
 ## Smoke test
 

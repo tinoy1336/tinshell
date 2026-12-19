@@ -10,11 +10,12 @@ The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 The audit found no new conflict between tinshell v1 documentation and code.
 All 369 captured reference scenarios compare with zero differing pixels against
 `harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
-production-path pixel tests and 8 are slice-crate previews. The workspace test
-suite passes 1558 tests across 81 suites, with 3 harness crate tests. The 156
-manifest rows that remain `scaffold` have no reference image and are classified
-by their reference or capture limit in `harness/README.md`. Release binaries
-and their source stamp are current over 441 source files, and palette carriers
+production-path oracle renderers and pixel tests and 8 are slice-crate
+previews. The workspace test suite passes 1558 tests across 81 suites, with 3
+harness crate tests. The 156 manifest rows that remain `scaffold` have no
+reference image and are classified by their reference or capture limit in
+`harness/README.md`. Release binaries and their source stamp are current over
+443 source files, and palette carriers
 are current at revision 2575377. The rulings below stay as recorded.
 
 Resolved status and remaining open items:

@@ -147,6 +147,18 @@ if [ "$dock_expected" -ne 232 ] || [ "$slice_clock_expected" -ne 7 ] || [ $((doc
   echo "FAIL dock production coverage: expected 232 dock/applet/menu plus 7 slice-clock scenarios, mapped $dock_expected and $slice_clock_expected"
   exit 1
 fi
+launcher_expected="$(awk -F '\t' '$2 == "launcher" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+notifications_expected="$(awk -F '\t' '$2 == "notifications" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+if [ "$launcher_expected" -ne 13 ] || [ "$notifications_expected" -ne 26 ]; then
+  echo "FAIL launcher and notification production coverage: expected 13 launcher and 26 notification scenarios, mapped $launcher_expected and $notifications_expected"
+  exit 1
+fi
+production_expected="$(awk -F '\t' '$3 != "slice" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+slice_preview_expected="$(awk -F '\t' '$3 == "slice" { count++ } END { print count + 0 }' "$SCRATCH/map.tsv")"
+if [ "$production_expected" -ne 361 ] || [ "$slice_preview_expected" -ne 8 ]; then
+  echo "FAIL captured oracle coverage: expected 361 production-path and 8 slice preview scenarios, mapped $production_expected and $slice_preview_expected"
+  exit 1
+fi
 
 # Fail when the dock renderer falls back to parity fixtures or drops the
 # production scene and menu paths.
@@ -160,6 +172,25 @@ if ! grep -q 'tinshell_dock::fixture::render_scenario' "$ROOT/crates/tinshell-do
 fi
 if ! grep -q 'render_scene_png' "$ROOT/crates/tinshell-dock/src/fixture.rs" || ! grep -q 'render_menu_png' "$ROOT/crates/tinshell-dock/src/fixture.rs"; then
   echo "FAIL dock fixture driver does not render through production scene and menu painters"
+  exit 1
+fi
+
+# Fail when the launcher or notification renderers fall back to parity
+# fixtures or stop calling the production window, popup or centre paths.
+if grep -Eq 'parity::render_scenario|tinshell_launcher::parity' "$ROOT/crates/tinshell-launcher/src/bin/launcher-render.rs"; then
+  echo "FAIL launcher-render still calls a parity fixture scenario renderer"
+  exit 1
+fi
+if ! grep -q 'render_png' "$ROOT/crates/tinshell-launcher/src/bin/launcher-render.rs" || ! grep -q 'LauncherWindow' "$ROOT/crates/tinshell-launcher/src/fixture.rs" || ! grep -q 'render_png' "$ROOT/crates/tinshell-launcher/src/fixture.rs"; then
+  echo "FAIL launcher fixture driver does not render through the production LauncherWindow"
+  exit 1
+fi
+if grep -Eq 'parity::render_scenario|tinshell_notifications::parity' "$ROOT/crates/tinshell-notifications/src/bin/notifications-render.rs"; then
+  echo "FAIL notifications-render still calls a parity fixture scenario renderer"
+  exit 1
+fi
+if ! grep -q 'tinshell_notifications::fixture' "$ROOT/crates/tinshell-notifications/src/bin/notifications-render.rs" || ! grep -q 'PopupSurfaceState' "$ROOT/crates/tinshell-notifications/src/fixture.rs" || ! grep -q 'CentreState' "$ROOT/crates/tinshell-notifications/src/fixture.rs" || ! grep -q 'render_png' "$ROOT/crates/tinshell-notifications/src/fixture.rs"; then
+  echo "FAIL notification fixture driver does not render through the production popup and centre paths"
   exit 1
 fi
 
@@ -203,12 +234,12 @@ done <"$SCRATCH/map.tsv"
 
 echo "== renderer coverage"
 echo "production dock renderer with fixture live state: dock, applets, clocks, menus (232) via dock-render"
-echo "slice renderer for the 3-slot slice pill previews: slice-clock (7) via tinshell-slice"
-echo "parity fixture renderer: launcher (13) via launcher-render"
-echo "parity fixture renderer: notifications (26) via notifications-render"
-echo "slice preview renderer: files-card-default (1) via tinshell-slice"
+echo "production launcher renderer with fixture live state: launcher (13) via launcher-render"
+echo "production notification renderer with fixture popup and centre state: notifications and centre (26) via notifications-render"
 echo "production draw with fixture state: annotate (11), clipboard (9), files (10), greeter (6), keyboard (7), media (4), notes (5), promptd (24), polkit (3)"
 echo "production backend, pointer routing and draw with fixture D-Bus options: portal (11)"
+echo "slice renderer for the 3-slot slice pill and files card previews: slice-clock (7) and files-card-default (1) via tinshell-slice"
+echo "production-path captured: $production_expected; slice previews: $slice_preview_expected; total captured: $total"
 
 if [ "$failed" -ne 0 ]; then
   echo "ORACLE FAIL captured=$total passed=$passed failed=$failed"

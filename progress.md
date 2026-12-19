@@ -315,7 +315,7 @@ test suite.
   `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
   `check` verifies records, output hashes and rendered content. Added committed
   carriers generated from the shipped token values.
-- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 626 tracked text files.
+- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 628 tracked text files.
 - Added tests for bridge sync, event routing, close/teardown, input regions,
   output updates, host service window callbacks, palette write/check round trip,
   and last-window unload signals in files, annotate and media.
@@ -354,13 +354,16 @@ test suite.
   and `pixdiff`, renders all 369 captured scenarios under isolated HOME, XDG and
   font directories and compares each output with `harness/expected/v1/`:
   `ORACLE PASS captured=369 passed=369 failed=0`. The runner verifies the 232
-  production dock ids plus 7 slice-clock ids and rejects parity fixture
-  fallbacks in `dock-render`.
-- Production-path pixel proof covers 361 captured scenarios: dock, applets,
-  menus and clocks 232 through production scene and menu painters; launcher 13
-  (`production_renderer_matches_every_captured_launcher_reference`); notifications
-  26 (`production_renderer_matches_every_captured_notification_reference`);
-  portal 11 through production request, pointer routing and chooser rendering;
+  production dock ids, 13 launcher ids, 26 notification ids and 7 slice-clock
+  ids, and rejects parity fixture fallbacks in `dock-render`, `launcher-render`
+  and `notifications-render`.
+- Production-path renderers and pixel tests cover 361 captured scenarios: dock,
+  applets, menus and clocks 232 through production scene and menu painters;
+  launcher 13 through production `LauncherWindow` and
+  `production_renderer_matches_every_captured_launcher_reference`; notifications
+  26 through production popup and centre state and
+  `production_renderer_matches_every_captured_notification_reference`; portal 11
+  through production request, pointer routing and chooser rendering;
   annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5,
   promptd 24 and polkit 3 through production draw paths. The remaining 8 are
   `tinshell-slice` previews: 7 slice clocks and `files-card-default`.
@@ -391,12 +394,12 @@ test suite.
   family captures zero-diff, both failure-path checks and `SMOKE PASS`;
   `bash scripts/check-scripts.sh` exit 0 with 60 scripts checked;
   `bash scripts/tests/run.sh` exit 0 with all shell checks and 17 Python tests
-  passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 626 tracked
+  passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 628 tracked
   text files; `bash scripts/check-hypr-rules.sh --target
   /tmp/tinshell-rules-check` exit 0 with 14 fragments;
   `bash scripts/check-builds.sh` exit 0 with binaries present and source stamp
-  current (`3580b91658a00b7e627f190b3a7b761618e89ca19b4599b35c81d5b5436391e0`,
-  441 source files); `bash scripts/build-all.sh --dry-run` exit 0;
+  current (`dcb6010e4a863b30ff47ba23458a32d83b012d9fed717174f9e070e11cbc0136`,
+  443 source files); `bash scripts/build-all.sh --dry-run` exit 0;
   `bash scripts/check-builds.sh --dry-run` exit 0;
   `bash scripts/check-palette.sh` exit 0 with carriers current at revision
   2575377; `bash scripts/check-emoji.sh` exit 2 without `--source`;

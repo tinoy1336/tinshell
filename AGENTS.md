@@ -29,14 +29,14 @@ render binaries and `pixdiff`, renders each captured scenario under isolated
 HOME, XDG and font directories, and fails on any differing pixel, dimension
 mismatch, missing image or renderer failure.
 
-Committed production-path pixel tests cover 361 of the 369 captured scenarios:
-dock, applets, menus and clocks 232 through the production dock scene and menu
-painters; launcher 13 and notifications 26 through their production renderers;
-portal 11 through production request, pointer routing and chooser rendering;
-annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5,
-promptd 24 and polkit 3 through production draw functions. The remaining 8 are
-previews from the development `tinshell-slice` crate: 7 slice-clock scenarios
-and `files-card-default`. Render binaries need `FONTCONFIG_FILE` set to
+Production-path pixel renderers and tests cover 361 of the 369 captured
+scenarios: dock, applets, menus and clocks 232 through the production dock scene
+and menu painters; launcher 13 and notifications 26 through their production
+window, popup and centre renderers; portal 11 through production request,
+pointer routing and chooser rendering; annotate 11, clipboard 9, files 10,
+greeter 6, keyboard 7, media 4, notes 5, promptd 24 and polkit 3 through
+production draw functions. The remaining 8 are previews from the development
+`tinshell-slice` crate: 7 slice-clock scenarios and `files-card-default`. Render binaries need `FONTCONFIG_FILE` set to
 `harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
 glyphs use the pinned font instead of the system colour font.
 
@@ -72,7 +72,7 @@ Known gaps:
   Host service installation, compositor reload and host switchover have not
   run. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM
   file supplied for the root install check.
-- Release artifacts and their source stamp are current over 441 source files;
+- Release artifacts and their source stamp are current over 443 source files;
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -818,10 +818,12 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
   desktop entries, listings, media images and Hyprland monitor fixtures.
 - `tests/pixel-oracle.sh` builds the release render binaries and `pixdiff`,
   renders every captured scenario in an isolated temporary directory and
-  compares each image with its committed reference. It checks the production
-  dock fixture coverage (232 dock scenarios plus 7 slice-clock scenarios) and
-  rejects a return to fixture-only dock scenario renderers. The run reports
-  `ORACLE PASS captured=369 passed=369 failed=0`.
+  compares each image with its committed reference. It checks production
+  renderer coverage for dock, launcher and notifications (232 dock, 13
+  launcher and 26 notification scenarios plus 7 slice-clock scenarios) and
+  rejects a return to parity fixture-only scenario renderers. The run reports
+  `ORACLE PASS captured=369 passed=369 failed=0` with 361 production-path
+  captured scenarios and 8 slice previews.
 - `tests/smoke.sh` checks the manifest, rebuilds `pixdiff`, captures one
   scenario per family, compares it against the committed image, checks the
   differing-pixel and dimension-mismatch failure paths, and runs the production
