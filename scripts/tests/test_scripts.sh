@@ -535,15 +535,30 @@ stage_home="$stage/home"
 stage_sys="$stage/sys"
 stage_bin="$stage/bin"
 mkdir -p "$stage_home/.run" "$stage_home/.local/bin" "$stage_home/.config/tinshell" \
-  "$stage_sys/usr/local/src/tinshell-splash" "$stage_sys/efi/grub" \
+  "$stage_sys/etc/pam.d" "$stage_sys/usr/local/src/tinshell-splash" "$stage_sys/efi/grub" \
   "$stage_sys/boot/grub/themes/house" "$stage_sys/run/systemd/ask-password" "$stage_bin"
 printf '{"dock":"stage"}\n' >"$stage_home/.config/tinshell/dock.json"
+printf 'auth required pam_unix.so\n' >"$stage_sys/etc/pam.d/astal-auth"
 printf 'old-route\n' >"$stage_home/.local/bin/tinshell-route"
-chmod 755 "$stage_home/.local/bin/tinshell-route"
-for tool in gcc rsvg-convert magick grub-mkfont dracut-rebuild uki-rebuild grub-mkconfig visudo systemctl; do
+chmod 750 "$stage_home/.local/bin/tinshell-route"
+touch -d @1600000000 "$stage_home/.local/bin/tinshell-route"
+route_mode="$(stat -c %a "$stage_home/.local/bin/tinshell-route")"
+route_mtime="$(stat -c %Y "$stage_home/.local/bin/tinshell-route")"
+route_hash="$(sha256sum "$stage_home/.local/bin/tinshell-route" | cut -d' ' -f1)"
+ln -s old-prompt.sh "$stage_home/.local/bin/prompt"
+for tool in gcc rsvg-convert magick grub-mkfont dracut-rebuild uki-rebuild grub-mkconfig visudo systemctl xdg-mime update-desktop-database; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$stage_bin/$tool"
   chmod +x "$stage_bin/$tool"
 done
+cat >"$stage_bin/xdg-mime" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = query ] && [ "$2" = default ] && [ "$3" = inode/directory ]; then
+  printf 'tinshell-files.desktop\n'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$stage_bin/xdg-mime"
 ln -sf "$(command -v bash)" "$stage_bin/bash"
 touch "$stage_sys/usr/local/src/tinshell-splash/mark.svg" \
   "$stage_sys/efi/grub/bgrt-splash.bmp" "$stage_sys/boot/grub/themes/house/theme.txt"
@@ -578,8 +593,25 @@ env "${stage_env[@]}" "$scripts/switchover.sh" apply --no-build --backup-dir "$s
 printf 'changed\n' >"$stage_sys/etc/modprobe.d/asus-nb-wmi.conf"
 env "${stage_env[@]}" "$scripts/switchover.sh" rollback --backup-dir "$stage/backup" >/dev/null
 [ ! -e "$stage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "staging root rollback removed new file"
+[ ! -e "$stage_sys/etc/modprobe.d" ] || fail "staging rollback removed created modprobe directory"
+[ ! -e "$stage_sys/etc/udev" ] || fail "staging rollback removed created udev directory"
+[ ! -e "$stage_sys/etc/sudoers.d" ] || fail "staging rollback removed created sudoers directory"
+[ ! -e "$stage_sys/etc/greetd" ] || fail "staging rollback removed created greetd directory"
+[ ! -e "$stage_sys/var" ] || fail "staging rollback removed created var directory"
+[ ! -e "$stage_sys/usr/local/sbin" ] || fail "staging rollback removed created sbin directory"
+[ ! -e "$stage_sys/usr/lib" ] || fail "staging rollback removed created lib directory"
+[ -d "$stage_sys/etc/pam.d" ] || fail "staging preexisting PAM directory kept"
+assert_eq "auth required pam_unix.so" "$(cat "$stage_sys/etc/pam.d/astal-auth")" "staging unrelated PAM fixture kept"
 [ -f "$stage_home/.local/bin/tinshell-route" ] && [ ! -L "$stage_home/.local/bin/tinshell-route" ] || fail "staging route file restored"
 assert_eq "old-route" "$(cat "$stage_home/.local/bin/tinshell-route")" "staging route content"
+assert_eq "$route_mode" "$(stat -c %a "$stage_home/.local/bin/tinshell-route")" "staging route mode restored"
+assert_eq "$route_mtime" "$(stat -c %Y "$stage_home/.local/bin/tinshell-route")" "staging route mtime restored"
+assert_eq "$route_hash" "$(sha256sum "$stage_home/.local/bin/tinshell-route" | cut -d' ' -f1)" "staging route hash restored"
+assert_eq "old-prompt.sh" "$(readlink "$stage_home/.local/bin/prompt")" "staging prompt symlink restored"
+[ -d "$stage_home/.local/bin" ] || fail "staging preexisting bin directory kept"
+[ ! -e "$stage_home/.config/hypr" ] || fail "staging rollback removed created hypr directory"
+[ ! -e "$stage_home/.config/systemd" ] || fail "staging rollback removed created systemd directory"
+[ ! -e "$stage_home/.local/share/applications" ] || fail "staging rollback removed created applications directory"
 env HOME="$switch_home" XDG_CONFIG_HOME="$switch_home/.config" XDG_DATA_HOME="$switch_home/.local/share" \
   XDG_STATE_HOME="$switch_home/.local/state" \
   "$scripts/switchover.sh" apply --dry-run --user-only >/dev/null
@@ -594,6 +626,7 @@ out="$(env HOME="$tmp/root-home" TINSHELL_SESSION_USER=tester \
   TINSHELL_SESSION_HOME="$tmp/root-home" TINSHELL_SYSROOT="$root_sys" TINSHELL_DEPLOY_SUDO="" \
   "$scripts/install-root.sh" --dry-run --no-greeter)"
 assert_contains "$out" "dry-run: config line" "root install dry-run"
+assert_contains "$out" "dry-run: prerequisite missing" "root install dry-run reports missing PAM"
 if [ -e "$root_sys/etc" ]; then
   fail "root install dry-run wrote files"
 fi
@@ -604,6 +637,72 @@ out="$(env HOME="$tmp/root-home" TINSHELL_SESSION_USER=tester \
 assert_contains "$out" "dry-run: enable greetd and disable plasmalogin" "root install dm plan"
 out="$(TINSHELL_SPLASH_SRC="$tmp/no-splash" "$scripts/install-boot-splash.sh" --dry-run)"
 assert_contains "$out" "boot splash source directory" "boot splash dry-run"
+
+# Missing PAM refuses real root install before any write.
+pam_sys="$tmp/root-pam-missing"
+mkdir -p "$pam_sys"
+pam_before="$(find "$pam_sys" -printf '%P|%y\n' | sort)"
+set +e
+pam_out="$(env HOME="$tmp/root-home" TINSHELL_SESSION_USER=tester \
+  TINSHELL_SESSION_HOME="$tmp/root-home" TINSHELL_SYSROOT="$pam_sys" TINSHELL_DEPLOY_SUDO="" \
+  TINSHELL_BUILD_STAMP="$tmp/build-stamp.json" \
+  TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/install-root.sh" --no-greeter --no-boot 2>&1)"
+rc=$?
+set -e
+assert_eq "1" "$rc" "root install refuses missing PAM"
+assert_contains "$pam_out" "missing required PAM service file" "root install missing PAM message"
+assert_eq "$pam_before" "$(find "$pam_sys" -printf '%P|%y\n' | sort)" "missing PAM wrote nothing"
+
+# Missing or mismatched stamp refuses before any root write and exits 3.
+stamp_sys="$tmp/root-badstamp"
+mkdir -p "$stamp_sys/etc/pam.d"
+printf 'auth required pam_unix.so\n' >"$stamp_sys/etc/pam.d/astal-auth"
+stamp_before="$(find "$stamp_sys" -printf '%P|%y\n' | sort)"
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); m["files"]["Cargo.lock"] = "0" * 64; json.dump(m, open(sys.argv[2], "w"))' \
+  "$tmp/build-stamp.json" "$tmp/mismatch-stamp.json"
+for stamp_case in missing mismatch; do
+  if [ "$stamp_case" = missing ]; then
+    stamp_file="$tmp/absent-stamp.json"
+  else
+    stamp_file="$tmp/mismatch-stamp.json"
+  fi
+  set +e
+  stamp_out="$(env HOME="$tmp/root-home" TINSHELL_SESSION_USER=tester \
+    TINSHELL_SESSION_HOME="$tmp/root-home" TINSHELL_SYSROOT="$stamp_sys" TINSHELL_DEPLOY_SUDO="" \
+    TINSHELL_BUILD_STAMP="$stamp_file" \
+    TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+    "$scripts/install-root.sh" --no-boot 2>&1)"
+  rc=$?
+  set -e
+  assert_eq "3" "$rc" "root install $stamp_case stamp refused"
+  assert_contains "$stamp_out" "refused" "root install $stamp_case stamp message"
+  assert_eq "$stamp_before" "$(find "$stamp_sys" -printf '%P|%y\n' | sort)" \
+    "root install $stamp_case stamp wrote nothing"
+done
+
+# Switchover preflights root install before taking a snapshot or writing files.
+preflight_home="$tmp/switch-preflight-home"
+preflight_sys="$tmp/switch-preflight-sys"
+mkdir -p "$preflight_home/.run" "$preflight_sys"
+set +e
+preflight_out="$(env HOME="$preflight_home" XDG_CONFIG_HOME="$preflight_home/.config" \
+  XDG_DATA_HOME="$preflight_home/.local/share" XDG_STATE_HOME="$preflight_home/.local/state" \
+  TINSHELL_SYSROOT="$preflight_sys" TINSHELL_DEPLOY_SUDO="" TINSHELL_SESSION_USER=tester \
+  TINSHELL_BUILD_STAMP="$tmp/mismatch-stamp.json" \
+  TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/switchover.sh" apply --no-build --backup-dir "$tmp/switch-preflight-backup" 2>&1)"
+rc=$?
+set -e
+assert_eq "3" "$rc" "switchover preflight refuses mismatched stamp"
+assert_contains "$preflight_out" "refused" "switchover preflight stamp message"
+if [ -e "$tmp/switch-preflight-backup" ]; then
+  fail "switchover preflight created backup"
+fi
+if [ -e "$preflight_home/.local/bin" ] || [ -e "$preflight_home/.local/state" ]; then
+  fail "switchover preflight wrote to HOME"
+fi
+assert_eq "" "$(find "$preflight_sys" -mindepth 1 -print -quit)" "switchover preflight wrote to sysroot"
 
 # check-builds passes with fake binaries and a matching temporary stamp.
 for bin in tinshell-host tinshell-mode tinshell-route tinshell-boot tinshell-greeter tinshell-rules tinshell-palette tinshell-emoji; do

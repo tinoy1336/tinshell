@@ -6,14 +6,16 @@ dry_run=0
 force=0
 no_build=0
 no_boot=0
+preflight=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=1 ;;
     --force) force=1 ;;
     --no-build) no_build=1 ;;
     --no-boot) no_boot=1 ;;
+    --preflight) preflight=1 ;;
     -h|--help)
-      printf 'usage: install-greeter.sh [--dry-run] [--force] [--no-build] [--no-boot]\n'
+      printf 'usage: install-greeter.sh [--dry-run] [--force] [--no-build] [--no-boot] [--preflight]\n'
       exit 0
       ;;
     *)
@@ -62,9 +64,63 @@ export TINSHELL_SESSION_HOME="${TINSHELL_SESSION_HOME:-$session_home}"
 
 greeter_bin="${TINSHELL_GREETER_BIN:-$root/target/release/tinshell-greeter}"
 stamp_path="${TINSHELL_BUILD_STAMP:-${XDG_CACHE_HOME:-$session_home/.cache}/tinshell-v2/build-stamp.json}"
+greeter_dir="$(sysroot_path /etc/greetd/tinshell-greeter)"
+templates="$script_dir/greeter/templates"
 
-if [ "$dry_run" -eq 0 ]; then
-  if [ "$no_build" -eq 0 ]; then
+verify_greeter_lua() {
+  local file="$1"
+  grep -q 'namespace = "greeter"' "$file" 2>/dev/null &&
+    grep -q XF86MonBrightnessUp "$file" 2>/dev/null &&
+    grep -q XF86MonBrightnessDown "$file" 2>/dev/null
+}
+
+verify_sources() {
+  local src
+  for src in \
+    "$root/crates/tinshell-greeter/config.defaults.json" \
+    "$templates/greetd.config.toml" \
+    "$templates/greeter.lua" \
+    "$templates/greeter-handoff.sh" \
+    "$templates/tinshell-greeter-lock.sh" \
+    "$templates/pam.d.greetd"; do
+    if [ ! -f "$src" ]; then
+      printf 'install-greeter: missing payload source: %s\n' "$src" >&2
+      exit 1
+    fi
+  done
+  if ! verify_greeter_lua "$templates/greeter.lua"; then
+    printf 'install-greeter: greeter.lua lacks the greeter blur rule or brightness binds\n' >&2
+    exit 1
+  fi
+  if [ "$no_boot" -eq 0 ]; then
+    local splash_dir="${TINSHELL_SPLASH_SRC:-$root/scripts/boot-splash}"
+    local required
+    for required in tinshell-splash.c tinshell-boot-refresh; do
+      if [ ! -f "$splash_dir/$required" ]; then
+        printf 'install-greeter: missing boot splash source: %s/%s\n' "$splash_dir" "$required" >&2
+        exit 1
+      fi
+    done
+    for required in \
+      "$root/crates/tinshell-greeter/boot-config.defaults.json" \
+      "$root/crates/tinshell-greeter/boot-config.schema.json"; do
+      if [ ! -f "$required" ]; then
+        printf 'install-greeter: missing boot splash config input: %s\n' "$required" >&2
+        exit 1
+      fi
+    done
+    if ! "$script_dir/check-boot-splash.sh"; then
+      printf 'install-greeter: boot splash prerequisites are missing; nothing installed\n' >&2
+      exit 1
+    fi
+  fi
+}
+
+run_preflight() {
+  if [ "$dry_run" -eq 1 ]; then
+    return 0
+  fi
+  if [ "$preflight" -eq 0 ] && [ "$no_build" -eq 0 ]; then
     "$script_dir/build-all.sh" --quiet
   fi
   if [ ! -x "$greeter_bin" ]; then
@@ -79,20 +135,13 @@ if [ "$dry_run" -eq 0 ]; then
     printf 'install-greeter: refused: build stamp missing: %s\n' "$stamp_path" >&2
     exit 3
   fi
-fi
-
-greeter_dir="$(sysroot_path /etc/greetd/tinshell-greeter)"
-templates="$script_dir/greeter/templates"
-
-verify_greeter_lua() {
-  local file="$1"
-  grep -q 'namespace = "greeter"' "$file" 2>/dev/null &&
-    grep -q XF86MonBrightnessUp "$file" 2>/dev/null &&
-    grep -q XF86MonBrightnessDown "$file" 2>/dev/null
+  verify_sources
 }
-if ! verify_greeter_lua "$templates/greeter.lua"; then
-  printf 'install-greeter: greeter.lua lacks the greeter blur rule or brightness binds\n' >&2
-  exit 1
+
+run_preflight
+if [ "$preflight" -eq 1 ]; then
+  printf 'install-greeter: preflight passed\n'
+  exit 0
 fi
 
 if [ "$dry_run" -eq 1 ]; then

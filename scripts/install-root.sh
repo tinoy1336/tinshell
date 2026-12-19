@@ -6,14 +6,16 @@ dry_run=0
 force=0
 no_greeter=0
 no_boot=0
+preflight=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=1 ;;
     --force) force=1 ;;
     --no-greeter) no_greeter=1 ;;
     --no-boot) no_boot=1 ;;
+    --preflight) preflight=1 ;;
     -h|--help)
-      printf 'usage: install-root.sh [--dry-run] [--force] [--no-greeter] [--no-boot]\n'
+      printf 'usage: install-root.sh [--dry-run] [--force] [--no-greeter] [--no-boot] [--preflight]\n'
       exit 0
       ;;
     *)
@@ -62,6 +64,46 @@ if [ -z "$session_home" ]; then
 fi
 export TINSHELL_SESSION_HOME="${TINSHELL_SESSION_HOME:-$session_home}"
 legacy_state="${TINSHELL_LEGACY_STATE_DIR:-$session_home/.local/state/tinshell/apps}"
+
+# Preflight every dependency that can fail later before any root path changes.
+if [ "$no_greeter" -eq 0 ]; then
+  greeter_preflight_args=(--preflight --no-build)
+  [ "$DRY_RUN" -eq 1 ] && greeter_preflight_args+=(--dry-run)
+  [ "$force" -eq 1 ] && greeter_preflight_args+=(--force)
+  [ "$no_boot" -eq 1 ] && greeter_preflight_args+=(--no-boot)
+  "$script_dir/install-greeter.sh" "${greeter_preflight_args[@]}"
+fi
+
+pam_file="$(sysroot_path /etc/pam.d/astal-auth)"
+if [ ! -f "$pam_file" ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'dry-run: prerequisite missing: %s (lock authentication requires this PAM service file)\n' "$pam_file"
+  else
+    printf 'install-root: missing required PAM service file %s for lock authentication; no root configuration written\n' "$pam_file" >&2
+    exit 1
+  fi
+fi
+
+if [ "$DRY_RUN" -eq 0 ]; then
+  for required in \
+    systemd/tmpfiles.d/tinshell-applets.conf \
+    systemd/pacman.d/hyprland-session-redirect.sh \
+    systemd/pacman.d/hooks/95-hyprland-session-log.hook; do
+    if [ ! -f "$root/$required" ]; then
+      printf 'install-root: missing source file: %s\n' "$root/$required" >&2
+      exit 1
+    fi
+  done
+  if ! command -v visudo >/dev/null 2>&1; then
+    printf 'install-root: missing visudo; no root configuration written\n' >&2
+    exit 1
+  fi
+fi
+
+if [ "$preflight" -eq 1 ]; then
+  printf 'install-root: preflight passed\n'
+  exit 0
+fi
 
 write_text_file() {
   local mode="$1" dst="$2" content="$3" tmp
@@ -132,10 +174,8 @@ if id greeter >/dev/null 2>&1; then
     "greeter ALL=(root) NOPASSWD: $cap_tee" "charge-cap" 440 visudo -c -f
 fi
 
-if [ -f "$(sysroot_path /etc/pam.d/astal-auth)" ]; then
+if [ -f "$pam_file" ]; then
   printf 'install-root: /etc/pam.d/astal-auth present\n'
-else
-  printf 'install-root: missing PAM service file /etc/pam.d/astal-auth for lock authentication\n' >&2
 fi
 
 # Applets socket group and tmpfiles entry.

@@ -168,6 +168,11 @@ case "$action" in
     if [ "$no_build" -eq 0 ]; then
       "$script_dir/build-all.sh" --quiet
     fi
+    if [ "$user_only" -eq 0 ]; then
+      root_preflight_args=(--preflight)
+      [ "$force" -eq 1 ] && root_preflight_args+=(--force)
+      "$script_dir/install-root.sh" "${root_preflight_args[@]}"
+    fi
     run_snapshot create "$backup_dir"
     user_args=()
     [ "$force" -eq 1 ] && user_args+=(--force)
