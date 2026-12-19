@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use cairo::ImageSurface;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, LazyAppSpec, PointerKind, WindowApplication,
-    WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, LazyAppSpec, PointerKind, Service, ServiceError,
+    ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
@@ -19,8 +19,10 @@ use crate::config;
 use crate::editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 use crate::effects::{SideEffects, SystemEffects};
 use crate::hypr::{
-    HyprSource, cascade_rule_code, cascade_target, monitor_box_from_json, monotonic_micros,
+    HyprSource, SystemHypr, cascade_rule_code, cascade_target, monitor_box_from_json,
+    monotonic_micros,
 };
+use crate::layout::ids;
 use crate::state::AnnotateState;
 use crate::window::resolve_target;
 
@@ -36,6 +38,7 @@ pub struct AnnotateApp {
     pub state: AnnotateState,
     pub logger: Logger,
     pub effects: Box<dyn SideEffects>,
+    pub hypr_source: Option<Box<dyn HyprSource>>,
     pub editors: Vec<EditorWindow>,
     pending: VecDeque<PendingPlacement>,
     next_id: u64,
@@ -67,6 +70,7 @@ impl AnnotateApp {
             state,
             logger,
             effects: Box::new(SystemEffects),
+            hypr_source: None,
             editors: Vec::new(),
             pending: VecDeque::new(),
             next_id: 1,
@@ -90,6 +94,29 @@ impl AnnotateApp {
         commands::register(&mut registry);
         register_config_commands(&mut registry, true);
         registry
+    }
+
+    /// Attach pending window placement to the shared service loop. The hook
+    /// does nothing when no editor waits for a cascade rule.
+    pub fn attach_service_hooks(service: &mut Service<Self>) {
+        service.set_hooks(ServiceHooks::new().with_tick(|app: &mut Self, _now_ms: u64| {
+            if app.pending_placements() > 0 {
+                let source: Box<dyn HyprSource> = app
+                    .hypr_source
+                    .take()
+                    .unwrap_or_else(|| Box::new(SystemHypr));
+                app.place_pending(source.as_ref());
+                app.hypr_source = Some(source);
+            }
+        }));
+    }
+
+    /// Wrap the app in the shared service loop with placement attached.
+    pub fn service(mut self) -> Result<Service<Self>, ServiceError> {
+        let registry = self.register_commands();
+        let mut service = Service::new(self, registry)?;
+        Self::attach_service_hooks(&mut service);
+        Ok(service)
     }
 
     /// Lazy mount hook for resident hosts.
@@ -186,6 +213,11 @@ impl AnnotateApp {
         self.pending.len()
     }
 
+    /// Replace the compositor placement source for tests and custom hosts.
+    pub fn set_hypr_source(&mut self, source: Box<dyn HyprSource>) {
+        self.hypr_source = Some(source);
+    }
+
     /// Run one control click on an editor and apply colour history updates.
     pub fn click_control(
         &mut self,
@@ -227,6 +259,38 @@ impl AnnotateApp {
     pub fn copy_newest(&mut self, paths: &Paths, effects: &dyn SideEffects) -> Option<SaveResult> {
         let editor = self.editors.last_mut()?;
         Some(editor.copy_image(paths, effects))
+    }
+
+    fn apply_editor_action(&mut self, editor_id: u64, action: EditorAction) {
+        let Some(index) = self.editors.iter().position(|editor| editor.id == editor_id) else {
+            return;
+        };
+        match action {
+            EditorAction::Save => {
+                let _ = self.editors[index].save(&self.config, self.effects.as_ref());
+            }
+            EditorAction::Copy => {
+                let _ = self
+                    .editors[index]
+                    .copy_image(&self.env.paths, self.effects.as_ref());
+            }
+            EditorAction::SaveAs => {
+                let path = self.editors[index].working_path.clone().or_else(|| {
+                    self.editors[index]
+                        .image
+                        .as_ref()
+                        .map(|image| crate::export::export_path(&image.path, &crate::config::AnnotateConfig::from_store(&self.config).suffix))
+                });
+                if let Some(path) = path {
+                    let _ = self.editors[index].save_as(
+                        path,
+                        &self.config,
+                        self.effects.as_ref(),
+                    );
+                }
+            }
+            EditorAction::PickCustomColour | EditorAction::ColourSelected(_) | EditorAction::None => {}
+        }
     }
 
     /// Close one editor by id. Returns true when the registry is now empty.
@@ -372,24 +436,41 @@ impl WindowApplication for AnnotateApp {
                 match kind {
                     PointerKind::Motion | PointerKind::Enter => {
                         self.editors[index].pointer_move(*x, *y, width, height);
+                        self.editors[index].drag_to(*x, *y, width, height);
+                        if self.editors[index].pressed == Some(ids::WIDTH_SLIDER) {
+                            self.editors[index].drag_width_slider(*x, width, height, &mut self.config);
+                        }
                     }
                     PointerKind::Leave => self.editors[index].pointer_leave(),
                     PointerKind::Press(button) if *button == 0x110 => {
                         self.editors[index].click_pressed();
-                        self.editors[index].drag_begin(*x, *y, width, height, &self.config);
-                        if let Some(target) =
-                            self.editors[index].pointer_down(*x, *y, width, height)
-                            && let Some(action) = self.click_control(id, target)
-                        {
-                            let _ = action;
+                        if let Some(target) = self.editors[index].pointer_down(*x, *y, width, height) {
+                            match target {
+                                ids::CANVAS => {
+                                    self.editors[index].drag_begin(
+                                        *x,
+                                        *y,
+                                        width,
+                                        height,
+                                        &self.config,
+                                    );
+                                }
+                                ids::WIDTH_SLIDER => {
+                                    self.editors[index].drag_width_slider(
+                                        *x,
+                                        width,
+                                        height,
+                                        &mut self.config,
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     PointerKind::Release(button) if *button == 0x110 => {
                         let released = self.editors[index].pointer_up(*x, *y, width, height);
                         self.editors[index].drag_end();
-                        if let Some(target) = released {
-                            let _ = self.click_control(id, target);
-                        } else {
+                        if released == Some(ids::CANVAS) {
                             self.editors[index].click_released(
                                 *x,
                                 *y,
@@ -397,6 +478,10 @@ impl WindowApplication for AnnotateApp {
                                 height,
                                 &mut self.config,
                             );
+                        } else if let Some(target) = released
+                            && let Some(action) = self.click_control(id, target)
+                        {
+                            self.apply_editor_action(id, action);
                         }
                     }
                     PointerKind::Axis { dy, .. } => {
@@ -733,6 +818,135 @@ mod tests {
         assert!(app.close_editor(id));
         assert!(app.take_unload_request());
         assert!(!app.take_unload_request());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn pointer(kind: PointerKind, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn key_event(utf8: &str, keysym: Option<u32>) -> WindowEvent {
+        WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym,
+            utf8: Some(utf8.to_string()),
+            pressed: true,
+            modifiers: tinshell_app::KeyModifiers::default(),
+        }
+    }
+
+    fn center(rect: tinshell_draw::Rect) -> (f64, f64) {
+        (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    fn header_rect(app: &AnnotateApp, id: u64, target: tinshell_ui::WidgetId) -> tinshell_draw::Rect {
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let layout = app.editor(id).unwrap().layout(width, height);
+        layout
+            .header
+            .leading
+            .iter()
+            .chain(layout.header.trailing.iter())
+            .find(|placement| placement.id == target)
+            .map(|placement| placement.rect)
+            .unwrap()
+    }
+
+    #[test]
+    fn live_pointer_events_draw_strokes_place_text_and_run_save_copy_actions() {
+        let dir = scratch("live-pointer");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let save = header_rect(&app, id, crate::layout::ids::SAVE);
+        let (sx, sy) = center(save);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), sx, sy));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), sx, sy));
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 0);
+        assert_eq!(recorded.lock().unwrap().notified.len(), 1);
+
+        let body = app.editor(id).unwrap().layout(width, height).body;
+        let (bx, by) = center(body);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Motion, bx + 20.0, by + 10.0));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), bx + 20.0, by + 10.0));
+        let strokes = &app.editor(id).unwrap().strokes;
+        assert_eq!(strokes.len(), 1);
+        match &strokes[0] {
+            crate::tools::Stroke::Freehand { points, .. } => assert!(points.len() >= 2),
+            other => panic!("expected freehand stroke, got {other:?}"),
+        }
+
+        let copy = header_rect(&app, id, crate::layout::ids::COPY);
+        let (cx, cy) = center(copy);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), cx, cy));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), cx, cy));
+        assert_eq!(recorded.lock().unwrap().copied_images.len(), 1);
+
+        app.window_event(&key, &key_event("t", Some(u32::from('t'))));
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), bx, by));
+        assert!(app.editor(id).unwrap().text_popover.is_some());
+        app.window_event(&key, &key_event("h", Some(u32::from('h'))));
+        app.window_event(&key, &key_event("i", Some(u32::from('i'))));
+        app.window_event(&key, &key_event("\r", Some(0xff0d)));
+        assert!(matches!(
+            app.editor(id).unwrap().strokes.last(),
+            Some(crate::tools::Stroke::Text { text, .. }) if text == "hi"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct SharedHypr {
+        codes: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HyprSource for SharedHypr {
+        fn monitors_json(&self) -> Option<String> {
+            Some(monitor_json())
+        }
+        fn eval_rule(&self, code: &str) -> Result<(), String> {
+            self.codes.lock().unwrap().push(code.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn service_hook_places_new_editors_without_a_manual_drain() {
+        let dir = scratch("hook-placement");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let codes = Arc::new(Mutex::new(Vec::new()));
+        app.set_hypr_source(Box::new(SharedHypr {
+            codes: Arc::clone(&codes),
+        }));
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let mut service = app.service().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let _ = service.poll(Some(std::time::Duration::from_millis(5))).unwrap();
+            if service
+                .state
+                .editor(id)
+                .is_some_and(|editor| editor.is_presented())
+            {
+                break;
+            }
+        }
+        assert!(service.state.editor(id).unwrap().is_presented());
+        assert_eq!(codes.lock().unwrap().len(), 1);
+        assert_eq!(service.state.pending_placements(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

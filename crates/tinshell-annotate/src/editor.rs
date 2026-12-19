@@ -708,6 +708,19 @@ impl EditorWindow {
         self.push_stroke(stroke);
     }
 
+    /// Update the active drag stroke to a window-local pointer point.
+    pub fn drag_to(&mut self, window_x: f64, window_y: f64, width: f64, height: f64) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        self.drag_update(
+            window_x - drag.last_start.0,
+            window_y - drag.last_start.1,
+            width,
+            height,
+        );
+    }
+
     /// Update the active drag stroke from the press origin plus offset.
     pub fn drag_update(&mut self, dx: f64, dy: f64, width: f64, height: f64) {
         if self.image.is_none() || self.mode == ToolMode::Text {
