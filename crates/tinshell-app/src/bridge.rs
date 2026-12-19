@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use cairo::ImageSurface;
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 
-use crate::event::{OutputEvent, WindowEvent, WindowId};
+use crate::event::{OutputEvent, OutputInfo, WindowEvent, WindowId};
 use crate::host::HostError;
 use crate::runtime::Runtime;
 
@@ -68,7 +68,13 @@ pub trait WindowApplication {
 
 /// Host window operations the bridge presents through.
 pub trait WindowPresenter {
+    fn outputs(&self) -> Vec<OutputInfo> {
+        Vec::new()
+    }
     fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError>;
+    fn set_buffer_scale(&mut self, _window: WindowId, _scale: i32) -> Result<(), HostError> {
+        Ok(())
+    }
     fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError>;
     fn set_input_region(&mut self, window: WindowId, region: &InputRegion)
     -> Result<(), HostError>;
@@ -82,8 +88,16 @@ pub trait WindowPresenter {
 }
 
 impl WindowPresenter for Runtime {
+    fn outputs(&self) -> Vec<OutputInfo> {
+        Runtime::outputs(self)
+    }
+
     fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError> {
         Runtime::create_window(self, spec, scale)
+    }
+
+    fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
+        Runtime::set_buffer_scale(self, window, scale)
     }
 
     fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
@@ -123,6 +137,8 @@ struct BoundWindow {
     height: u32,
     configured: bool,
     dirty: bool,
+    scale: f64,
+    lock_output: Option<usize>,
 }
 
 impl BoundWindow {
@@ -175,6 +191,22 @@ pub fn event_window(event: &WindowEvent) -> WindowId {
     }
 }
 
+/// Maximum output scale across `outputs`, or 1.0 when none are reported.
+pub fn shared_output_scale(outputs: &[OutputInfo]) -> f64 {
+    outputs
+        .iter()
+        .map(|output| f64::from(output.scale.max(1)))
+        .fold(1.0_f64, f64::max)
+}
+
+fn output_scale_at(outputs: &[OutputInfo], index: usize) -> Option<f64> {
+    if outputs.is_empty() {
+        return None;
+    }
+    let output = &outputs[index.min(outputs.len() - 1)];
+    Some(f64::from(output.scale.max(1)))
+}
+
 /// Per-app binding between app window keys and host window ids.
 pub struct WindowBridge {
     windows: BTreeMap<WindowId, BoundWindow>,
@@ -205,13 +237,46 @@ impl WindowBridge {
         self.scale
     }
 
-    pub fn set_scale(&mut self, scale: f64) {
-        if scale.is_finite() && scale > 0.0 && scale != self.scale {
-            self.scale = scale;
-            for window in self.windows.values_mut() {
-                window.dirty = true;
-            }
+    pub fn set_scale<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        scale: f64,
+    ) -> Result<(), BridgeError> {
+        if !(scale.is_finite() && scale > 0.0) || scale == self.scale {
+            return Ok(());
         }
+        self.scale = scale;
+        let ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, bound)| bound.lock_output.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.apply_window_scale(presenter, id, scale)?;
+        }
+        Ok(())
+    }
+
+    fn apply_window_scale<P: WindowPresenter + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        id: WindowId,
+        scale: f64,
+    ) -> Result<(), BridgeError> {
+        {
+            let Some(bound) = self.windows.get_mut(&id) else {
+                return Ok(());
+            };
+            if bound.scale == scale {
+                return Ok(());
+            }
+            bound.scale = scale;
+            bound.dirty = true;
+        }
+        let wire_scale = scale.round().max(1.0) as i32;
+        presenter.set_buffer_scale(id, wire_scale)?;
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -274,6 +339,29 @@ impl WindowBridge {
             self.remove_window(presenter, id)?;
         }
 
+        let mut outputs = presenter.outputs();
+        outputs.sort_by_key(|output| output.id);
+        if !outputs.is_empty() {
+            self.set_scale(presenter, shared_output_scale(&outputs))?;
+        }
+        let lock_targets: Vec<(WindowId, f64)> = self
+            .windows
+            .iter()
+            .filter_map(|(id, bound)| {
+                let index = bound.lock_output?;
+                let scale = output_scale_at(&outputs, index).unwrap_or(self.scale);
+                Some((*id, scale))
+            })
+            .collect();
+        for (id, scale) in lock_targets {
+            self.apply_window_scale(presenter, id, scale)?;
+        }
+
+        let mut lock_count = self
+            .windows
+            .values()
+            .filter(|bound| bound.lock_output.is_some())
+            .count();
         for (key, binding) in wanted {
             if let Some(id) = self.keys.get(&key).copied() {
                 let window = self
@@ -287,8 +375,18 @@ impl WindowBridge {
                 }
                 continue;
             }
-            let scale = self.scale.round().max(1.0) as i32;
-            let id = presenter.create_window(binding.spec.clone(), scale)?;
+            let lock_output = if matches!(binding.spec.kind, WindowKind::SessionLock(_)) {
+                let index = lock_count;
+                lock_count += 1;
+                Some(index)
+            } else {
+                None
+            };
+            let scale = lock_output
+                .and_then(|index| output_scale_at(&outputs, index))
+                .unwrap_or(self.scale);
+            let wire_scale = scale.round().max(1.0) as i32;
+            let id = presenter.create_window(binding.spec.clone(), wire_scale)?;
             if let Some(region) = &binding.input_region {
                 presenter.set_input_region(id, region)?;
             }
@@ -303,6 +401,8 @@ impl WindowBridge {
                     height,
                     configured: false,
                     dirty: true,
+                    scale,
+                    lock_output,
                 },
             );
             self.keys.insert(key, id);
@@ -388,8 +488,9 @@ impl WindowBridge {
                 continue;
             }
             let key = bound.key.clone();
+            let scale = bound.scale;
             let surface = app
-                .render_window(&key, width, height, self.scale)
+                .render_window(&key, width, height, scale)
                 .map_err(|message| BridgeError::Render { key, message })?;
             presenter.present(id, &surface)?;
             if let Some(window) = self.windows.get_mut(&id) {
@@ -427,15 +528,20 @@ impl WindowBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{PointerKind, RuntimeEvent};
+    use crate::event::{OutputId, PointerKind, RuntimeEvent};
     use crate::runtime::RuntimeError;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use tinshell_window::{Anchors, Layer, LayerSurfaceSpec, SurfaceDimension, WindowSizeRules};
+    use tinshell_window::{
+        Anchors, Layer, LayerSurfaceSpec, SessionLockSpec, SurfaceDimension, WindowSizeRules,
+    };
 
     struct FakePresenter {
         next: u32,
         created: Vec<WindowSpec>,
+        created_scales: Vec<i32>,
+        buffer_scales: Vec<(WindowId, i32)>,
+        outputs: Vec<OutputInfo>,
         presented: Vec<(WindowId, i32, i32)>,
         destroyed: Vec<WindowId>,
         regions: Vec<(WindowId, InputRegion)>,
@@ -447,6 +553,9 @@ mod tests {
             Self {
                 next: 0,
                 created: Vec::new(),
+                created_scales: Vec::new(),
+                buffer_scales: Vec::new(),
+                outputs: Vec::new(),
                 presented: Vec::new(),
                 destroyed: Vec::new(),
                 regions: Vec::new(),
@@ -456,12 +565,22 @@ mod tests {
     }
 
     impl WindowPresenter for FakePresenter {
-        fn create_window(&mut self, spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+        fn outputs(&self) -> Vec<OutputInfo> {
+            self.outputs.clone()
+        }
+
+        fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError> {
             self.created.push(spec);
+            self.created_scales.push(scale);
             self.next += 1;
             let id = WindowId(self.next);
             self.log.borrow_mut().push(format!("create:{}", id.0));
             Ok(id)
+        }
+
+        fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
+            self.buffer_scales.push((window, scale));
+            Ok(())
         }
 
         fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
@@ -729,6 +848,176 @@ mod tests {
             },
         );
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+    }
+
+    struct ScaledApp {
+        entries: Vec<(String, WindowSpec)>,
+        rendered: Vec<(String, u32, u32, f64)>,
+    }
+
+    impl ScaledApp {
+        fn new(entries: Vec<(&str, WindowSpec)>) -> Self {
+            Self {
+                entries: entries
+                    .into_iter()
+                    .map(|(key, spec)| (key.to_string(), spec))
+                    .collect(),
+                rendered: Vec::new(),
+            }
+        }
+    }
+
+    impl WindowApplication for ScaledApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            self.entries
+                .iter()
+                .map(|(key, spec)| WindowBinding::new(key.clone(), spec.clone()))
+                .collect()
+        }
+
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+        fn render_window(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            scale: f64,
+        ) -> Result<ImageSurface, String> {
+            self.rendered.push((key.to_string(), width, height, scale));
+            let pixel_width = (f64::from(width) * scale).round().max(1.0) as i32;
+            let pixel_height = (f64::from(height) * scale).round().max(1.0) as i32;
+            ImageSurface::create(cairo::Format::ARgb32, pixel_width, pixel_height)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn output(id: u32, scale: i32) -> OutputInfo {
+        OutputInfo {
+            id: OutputId(id),
+            scale,
+            ..OutputInfo::default()
+        }
+    }
+
+    fn lock_spec() -> WindowSpec {
+        WindowSpec::session_lock(SessionLockSpec::new("app.test", Vec::new()))
+    }
+
+    fn configure_main(
+        presenter: &mut FakePresenter,
+        bridge: &mut WindowBridge,
+        app: &mut ScaledApp,
+    ) {
+        let id = bridge.window_id("main").unwrap();
+        bridge
+            .handle_event(
+                presenter,
+                app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 80,
+                    height: 40,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn bridge_initializes_scale_from_outputs_before_first_render() {
+        let mut presenter = FakePresenter::new();
+        presenter.outputs = vec![output(1, 1), output(2, 2)];
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = ScaledApp::new(vec![("main", xdg_spec("main"))]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(bridge.scale(), 2.0);
+        assert_eq!(presenter.created_scales, vec![2]);
+
+        configure_main(&mut presenter, &mut bridge, &mut app);
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(app.rendered, vec![("main".to_string(), 80, 40, 2.0)]);
+        assert_eq!(presenter.presented, vec![(WindowId(1), 160, 80)]);
+    }
+
+    #[test]
+    fn output_scale_change_updates_existing_window_scale_and_rerenders() {
+        let mut presenter = FakePresenter::new();
+        presenter.outputs = vec![output(1, 1)];
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = ScaledApp::new(vec![("main", xdg_spec("main"))]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created_scales, vec![1]);
+        configure_main(&mut presenter, &mut bridge, &mut app);
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented, vec![(WindowId(1), 80, 40)]);
+
+        presenter.outputs = vec![output(1, 2)];
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.buffer_scales, vec![(WindowId(1), 2)]);
+        assert!(bridge.has_dirty());
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            app.rendered.last(),
+            Some(&("main".to_string(), 80, 40, 2.0))
+        );
+        assert_eq!(presenter.presented.last(), Some(&(WindowId(1), 160, 80)));
+
+        let rendered = app.rendered.len();
+        let presented = presenter.presented.len();
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.buffer_scales.len(), 1);
+        assert!(!bridge.has_dirty());
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        assert_eq!(app.rendered.len(), rendered);
+        assert_eq!(presenter.presented.len(), presented);
+    }
+
+    #[test]
+    fn session_lock_windows_use_their_output_scale() {
+        let mut presenter = FakePresenter::new();
+        presenter.outputs = vec![output(1, 1), output(2, 2)];
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = ScaledApp::new(vec![("lock-0", lock_spec()), ("lock-1", lock_spec())]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(bridge.scale(), 2.0);
+        assert_eq!(presenter.created_scales, vec![1, 2]);
+        for (id, width) in [(WindowId(1), 80), (WindowId(2), 80)] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Configure {
+                        window: id,
+                        width,
+                        height: 40,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 2);
+        assert_eq!(
+            app.rendered,
+            vec![
+                ("lock-0".to_string(), 80, 40, 1.0),
+                ("lock-1".to_string(), 80, 40, 2.0),
+            ]
+        );
+        assert_eq!(
+            presenter.presented,
+            vec![(WindowId(1), 80, 40), (WindowId(2), 160, 80)]
+        );
+
+        presenter.outputs = vec![output(1, 2), output(2, 1)];
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(
+            presenter.buffer_scales,
+            vec![(WindowId(1), 2), (WindowId(2), 1)]
+        );
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 2);
+        assert_eq!(
+            presenter.presented[2..],
+            [(WindowId(1), 160, 80), (WindowId(2), 80, 40)]
+        );
     }
 
     #[test]

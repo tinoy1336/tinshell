@@ -1590,6 +1590,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
 }
 
 fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
+    let initial_scale = tinshell_app::bridge::shared_output_scale(&runtime.outputs());
     let HostState {
         services,
         window_bridges,
@@ -1598,7 +1599,7 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
     for app in services.keys() {
         window_bridges
             .entry(app.clone())
-            .or_insert_with(|| WindowBridge::new(1.0));
+            .or_insert_with(|| WindowBridge::new(initial_scale));
     }
     let mut removed = Vec::new();
     for (app, bridge) in window_bridges.iter_mut() {

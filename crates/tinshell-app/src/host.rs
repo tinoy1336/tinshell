@@ -340,6 +340,15 @@ pub(crate) fn create_window(
                 .get(&output_id)
                 .cloned()
                 .ok_or_else(|| HostError::Global("wl_output".to_string()))?;
+            let output_scale = shared
+                .output_info
+                .get(&output_id)
+                .map(|info| info.scale.max(1))
+                .unwrap_or(window.buffer_scale);
+            if output_scale != window.buffer_scale {
+                window.buffer_scale = output_scale;
+                window.surface.set_buffer_scale(output_scale);
+            }
             let lock_surface = lock.get_lock_surface(&surface, &output, qh, id);
             window.lock_surface = Some(lock_surface);
         }
@@ -347,8 +356,11 @@ pub(crate) fn create_window(
             return Err(HostError::UnsupportedRole("input-panel".to_string()));
         }
     }
+    let initial_commit = !matches!(spec.kind, WindowKind::SessionLock(_));
     shared.windows.insert(id, window);
-    surface.commit();
+    if initial_commit {
+        surface.commit();
+    }
     Ok(id)
 }
 
@@ -372,6 +384,26 @@ pub(crate) fn set_input_region(
     }
     surface.set_input_region(Some(&wl_region));
     wl_region.destroy();
+    Ok(())
+}
+
+/// Change a live window's wl_surface buffer scale and force the next frame.
+pub(crate) fn set_buffer_scale(
+    shared: &mut HostShared,
+    id: WindowId,
+    scale: i32,
+) -> Result<(), HostError> {
+    let window = shared
+        .windows
+        .get_mut(&id)
+        .ok_or(HostError::UnknownWindow(id))?;
+    let scale = scale.max(1);
+    if window.buffer_scale == scale {
+        return Ok(());
+    }
+    window.buffer_scale = scale;
+    window.surface.set_buffer_scale(scale);
+    window.last_frame = None;
     Ok(())
 }
 
@@ -535,6 +567,13 @@ pub(crate) fn set_visible(
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
     window.visible = visible;
+    if window.lock_surface.is_some() {
+        if visible && let Some(buffer) = &window.buffer {
+            window.surface.attach(Some(buffer), 0, 0);
+            window.surface.commit();
+        }
+        return Ok(());
+    }
     if visible {
         if let Some(buffer) = &window.buffer {
             window.surface.attach(Some(buffer), 0, 0);
@@ -1362,6 +1401,13 @@ mod tests {
     fn host_error_display_names_missing_window() {
         let error = HostError::UnknownWindow(WindowId(7));
         assert!(error.to_string().contains("7"));
+    }
+
+    #[test]
+    fn set_buffer_scale_rejects_unknown_window() {
+        let mut shared = HostShared::default();
+        let error = set_buffer_scale(&mut shared, WindowId(3), 2).unwrap_err();
+        assert!(matches!(error, HostError::UnknownWindow(WindowId(3))));
     }
 
     #[test]

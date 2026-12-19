@@ -202,10 +202,28 @@ impl Runtime {
         }
         let connection = Connection::connect_to_env()
             .map_err(|error| RuntimeError::Connect(error.to_string()))?;
-        let (qh, shared, queue) = host::bind_globals(&connection)?;
+        self.attach_wayland(connection)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_wayland_with_connection(
+        &mut self,
+        connection: Connection,
+    ) -> Result<(), RuntimeError> {
+        if self.connection.is_some() {
+            return Ok(());
+        }
+        self.attach_wayland(connection)
+    }
+
+    fn attach_wayland(&mut self, connection: Connection) -> Result<(), RuntimeError> {
+        let (qh, shared, mut queue) = host::bind_globals(&connection)?;
         *self.host.borrow_mut() = shared;
         self.connection = Some(connection.clone());
         self.queue_handle = Some(qh);
+        queue
+            .roundtrip(&mut self.loop_data)
+            .map_err(|error| RuntimeError::Connect(error.to_string()))?;
         WaylandSource::new(connection, queue)
             .insert(self.loop_handle.clone())
             .map_err(|error| RuntimeError::Source(error.to_string()))?;
@@ -242,6 +260,12 @@ impl Runtime {
         let qh = self.queue_handle.as_ref().ok_or(HostError::NotConnected)?;
         let mut shared = self.host.borrow_mut();
         host::present(&mut shared, qh, &self.shm_dir, window, surface)
+    }
+
+    /// Update wl_surface buffer scale for an existing window.
+    pub fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
+        let mut shared = self.host.borrow_mut();
+        host::set_buffer_scale(&mut shared, window, scale)
     }
 
     /// Set the pointer input region for `window`.
@@ -307,8 +331,16 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::ServiceEvent;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::bridge::{WindowApplication, WindowBinding, WindowBridge};
+    use crate::event::{ServiceEvent, WindowEvent};
     use serde_json::json;
+    use tinshell_window::{SessionLockSpec, WindowSpec};
 
     #[test]
     fn runtime_drains_posted_events_and_returns_handle() {
@@ -379,6 +411,10 @@ mod tests {
             ),
             Err(HostError::NotConnected)
         ));
+        assert!(matches!(
+            runtime.set_buffer_scale(crate::event::WindowId(1), 2),
+            Err(HostError::UnknownWindow(_))
+        ));
         assert!(runtime.poll(Some(Duration::ZERO)).is_ok());
     }
 
@@ -397,5 +433,521 @@ mod tests {
         let first = runtime.now_ms();
         std::thread::sleep(Duration::from_millis(5));
         assert!(runtime.now_ms() >= first);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FakeObject {
+        Display,
+        Registry,
+        Compositor,
+        Shm,
+        ShmPool,
+        Buffer,
+        Region,
+        LayerShell,
+        WmBase,
+        Output,
+        SessionLockManager,
+        SessionLock,
+        LockSurface,
+        Surface,
+        Callback,
+        Unknown,
+    }
+
+    #[derive(Default)]
+    struct FakeSurface {
+        lock: Option<u32>,
+        pending_attach: Option<u32>,
+        attach_dirty: bool,
+        attached: Option<u32>,
+        pending_scale: Option<i32>,
+        scale: i32,
+    }
+
+    struct FakeLockSurface {
+        serial: u32,
+        acked: bool,
+    }
+
+    #[derive(Default)]
+    struct FakeAssertions {
+        output_objects: Vec<u32>,
+        lock_surfaces: usize,
+        lock_output: Option<u32>,
+        null_buffer_commits: usize,
+        commit_before_ack: usize,
+        invalid_acks: usize,
+        acked: bool,
+        committed_buffers: Vec<(i32, i32, i32)>,
+        scale_requests: Vec<i32>,
+    }
+
+    struct FakeServerShared {
+        assertions: Mutex<FakeAssertions>,
+        stop: AtomicBool,
+    }
+
+    fn payload_u32(payload: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn payload_i32(payload: &[u8], offset: usize) -> i32 {
+        i32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn payload_string(payload: &[u8], offset: &mut usize) -> String {
+        let len = payload_u32(payload, *offset) as usize;
+        *offset += 4;
+        let end = (*offset + len).min(payload.len());
+        let text = String::from_utf8_lossy(&payload[*offset..end])
+            .trim_end_matches('\0')
+            .to_string();
+        *offset += (len + 3) & !3;
+        text
+    }
+
+    fn push_string(buffer: &mut Vec<u8>, text: &str) {
+        let bytes = text.as_bytes();
+        buffer.extend(((bytes.len() + 1) as u32).to_le_bytes());
+        buffer.extend(bytes);
+        buffer.push(0);
+        while !buffer.len().is_multiple_of(4) {
+            buffer.push(0);
+        }
+    }
+
+    struct FakeServer {
+        stream: UnixStream,
+        shared: Arc<FakeServerShared>,
+        pending: Vec<u8>,
+        objects: HashMap<u32, FakeObject>,
+        surfaces: HashMap<u32, FakeSurface>,
+        locks: HashMap<u32, FakeLockSurface>,
+        buffers: HashMap<u32, (i32, i32)>,
+    }
+
+    impl FakeServer {
+        fn start(stream: UnixStream) -> (Arc<FakeServerShared>, std::thread::JoinHandle<()>) {
+            let shared = Arc::new(FakeServerShared {
+                assertions: Mutex::new(FakeAssertions::default()),
+                stop: AtomicBool::new(false),
+            });
+            let server_shared = Arc::clone(&shared);
+            let handle = std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut objects = HashMap::new();
+                objects.insert(1, FakeObject::Display);
+                let mut server = FakeServer {
+                    stream,
+                    shared: server_shared,
+                    pending: Vec::new(),
+                    objects,
+                    surfaces: HashMap::new(),
+                    locks: HashMap::new(),
+                    buffers: HashMap::new(),
+                };
+                server.run();
+            });
+            (shared, handle)
+        }
+
+        fn run(&mut self) {
+            let mut buffer = [0u8; 4096];
+            loop {
+                if self.shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match self.stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        self.pending.extend_from_slice(&buffer[..count]);
+                        self.process_pending();
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        fn process_pending(&mut self) {
+            while self.pending.len() >= 8 {
+                let object = u32::from_le_bytes(self.pending[0..4].try_into().unwrap());
+                let word = u32::from_le_bytes(self.pending[4..8].try_into().unwrap());
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as usize;
+                if size < 8 || !size.is_multiple_of(4) || self.pending.len() < size {
+                    break;
+                }
+                let payload = self.pending[8..size].to_vec();
+                self.pending.drain(..size);
+                self.dispatch(object, opcode, &payload);
+            }
+        }
+
+        fn send(&mut self, object: u32, opcode: u16, payload: &[u8]) {
+            let size = 8 + payload.len();
+            let mut message = Vec::with_capacity(size);
+            message.extend(object.to_le_bytes());
+            let word = ((size as u32) << 16) | u32::from(opcode);
+            message.extend(word.to_le_bytes());
+            message.extend_from_slice(payload);
+            let _ = self.stream.write_all(&message);
+        }
+
+        fn send_globals(&mut self, registry: u32) {
+            let globals = [
+                (1u32, "wl_compositor", 4u32),
+                (2, "wl_shm", 1),
+                (3, "zwlr_layer_shell_v1", 3),
+                (4, "xdg_wm_base", 1),
+                (5, "ext_session_lock_manager_v1", 1),
+                (6, "wl_output", 4),
+            ];
+            for (name, interface, version) in globals {
+                let mut payload = Vec::new();
+                payload.extend(name.to_le_bytes());
+                push_string(&mut payload, interface);
+                payload.extend(version.to_le_bytes());
+                self.send(registry, 0, &payload);
+            }
+        }
+
+        fn send_output_events(&mut self, output: u32) {
+            let mut geometry = Vec::new();
+            for value in [0i32, 0, 0, 0, 0] {
+                geometry.extend(value.to_le_bytes());
+            }
+            push_string(&mut geometry, "Fake");
+            push_string(&mut geometry, "Output");
+            geometry.extend(0i32.to_le_bytes());
+            self.send(output, 0, &geometry);
+
+            let mut mode = Vec::new();
+            mode.extend(0u32.to_le_bytes());
+            mode.extend(80i32.to_le_bytes());
+            mode.extend(40i32.to_le_bytes());
+            mode.extend(60000i32.to_le_bytes());
+            self.send(output, 1, &mode);
+
+            self.send(output, 3, &2i32.to_le_bytes());
+            self.send(output, 2, &[]);
+        }
+
+        fn dispatch(&mut self, object: u32, opcode: usize, payload: &[u8]) {
+            let kind = self
+                .objects
+                .get(&object)
+                .copied()
+                .unwrap_or(FakeObject::Unknown);
+            match kind {
+                FakeObject::Display => match opcode {
+                    0 => {
+                        let callback = payload_u32(payload, 0);
+                        self.objects.insert(callback, FakeObject::Callback);
+                        self.send(callback, 0, &1u32.to_le_bytes());
+                    }
+                    1 => {
+                        let registry = payload_u32(payload, 0);
+                        self.objects.insert(registry, FakeObject::Registry);
+                        self.send_globals(registry);
+                    }
+                    _ => {}
+                },
+                FakeObject::Registry => match opcode {
+                    0 => {
+                        let mut offset = 4;
+                        let interface = payload_string(payload, &mut offset);
+                        offset += 4;
+                        let new_id = payload_u32(payload, offset);
+                        let kind = match interface.as_str() {
+                            "wl_compositor" => FakeObject::Compositor,
+                            "wl_shm" => FakeObject::Shm,
+                            "zwlr_layer_shell_v1" => FakeObject::LayerShell,
+                            "xdg_wm_base" => FakeObject::WmBase,
+                            "ext_session_lock_manager_v1" => FakeObject::SessionLockManager,
+                            "wl_output" => FakeObject::Output,
+                            _ => FakeObject::Unknown,
+                        };
+                        self.objects.insert(new_id, kind);
+                        if kind == FakeObject::Output {
+                            self.shared
+                                .assertions
+                                .lock()
+                                .unwrap()
+                                .output_objects
+                                .push(new_id);
+                            self.send_output_events(new_id);
+                        }
+                    }
+                    1 => {
+                        self.objects.remove(&object);
+                    }
+                    _ => {}
+                },
+                FakeObject::Compositor => match opcode {
+                    0 => {
+                        let surface = payload_u32(payload, 0);
+                        self.objects.insert(surface, FakeObject::Surface);
+                        self.surfaces.insert(surface, FakeSurface::default());
+                    }
+                    1 => {
+                        let region = payload_u32(payload, 0);
+                        self.objects.insert(region, FakeObject::Region);
+                    }
+                    _ => {}
+                },
+                FakeObject::Surface => self.surface_request(object, opcode, payload),
+                FakeObject::Shm if opcode == 0 => {
+                    let pool = payload_u32(payload, 0);
+                    self.objects.insert(pool, FakeObject::ShmPool);
+                }
+                FakeObject::ShmPool => match opcode {
+                    0 => {
+                        let buffer = payload_u32(payload, 0);
+                        let width = payload_i32(payload, 8);
+                        let height = payload_i32(payload, 12);
+                        self.buffers.insert(buffer, (width, height));
+                        self.objects.insert(buffer, FakeObject::Buffer);
+                    }
+                    1 => {
+                        self.objects.remove(&object);
+                    }
+                    _ => {}
+                },
+                FakeObject::Buffer if opcode == 0 => {
+                    self.objects.remove(&object);
+                    self.buffers.remove(&object);
+                }
+                FakeObject::SessionLockManager => match opcode {
+                    0 => {
+                        self.objects.remove(&object);
+                    }
+                    1 => {
+                        let lock = payload_u32(payload, 0);
+                        self.objects.insert(lock, FakeObject::SessionLock);
+                        self.send(lock, 0, &[]);
+                    }
+                    _ => {}
+                },
+                FakeObject::SessionLock => match opcode {
+                    0 | 2 => {
+                        self.objects.remove(&object);
+                    }
+                    1 => {
+                        let lock_surface = payload_u32(payload, 0);
+                        let surface = payload_u32(payload, 4);
+                        let output = payload_u32(payload, 8);
+                        self.objects.insert(lock_surface, FakeObject::LockSurface);
+                        self.surfaces.entry(surface).or_default().lock = Some(lock_surface);
+                        self.locks.insert(
+                            lock_surface,
+                            FakeLockSurface {
+                                serial: 1,
+                                acked: false,
+                            },
+                        );
+                        {
+                            let mut assertions = self.shared.assertions.lock().unwrap();
+                            assertions.lock_surfaces += 1;
+                            assertions.lock_output = Some(output);
+                        }
+                        let mut configure = Vec::new();
+                        configure.extend(1u32.to_le_bytes());
+                        configure.extend(80u32.to_le_bytes());
+                        configure.extend(40u32.to_le_bytes());
+                        self.send(lock_surface, 0, &configure);
+                    }
+                    _ => {}
+                },
+                FakeObject::LockSurface => match opcode {
+                    0 => {
+                        self.objects.remove(&object);
+                        for surface in self.surfaces.values_mut() {
+                            if surface.lock == Some(object) {
+                                surface.lock = None;
+                            }
+                        }
+                    }
+                    1 => {
+                        let serial = payload_u32(payload, 0);
+                        if let Some(lock) = self.locks.get_mut(&object) {
+                            if lock.serial == serial {
+                                lock.acked = true;
+                                self.shared.assertions.lock().unwrap().acked = true;
+                            } else {
+                                self.shared.assertions.lock().unwrap().invalid_acks += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        fn surface_request(&mut self, surface: u32, opcode: usize, payload: &[u8]) {
+            match opcode {
+                0 => {
+                    self.objects.remove(&surface);
+                    self.surfaces.remove(&surface);
+                }
+                1 => {
+                    let buffer = payload_u32(payload, 0);
+                    let state = self.surfaces.entry(surface).or_default();
+                    state.pending_attach = (buffer != 0).then_some(buffer);
+                    state.attach_dirty = true;
+                }
+                3 => {
+                    let callback = payload_u32(payload, 0);
+                    self.objects.insert(callback, FakeObject::Callback);
+                    self.send(callback, 0, &0u32.to_le_bytes());
+                }
+                6 => {
+                    let Some(state) = self.surfaces.get_mut(&surface) else {
+                        return;
+                    };
+                    if state.attach_dirty {
+                        state.attached = state.pending_attach;
+                        state.attach_dirty = false;
+                    }
+                    if let Some(scale) = state.pending_scale.take() {
+                        state.scale = scale;
+                    }
+                    let attached = state.attached;
+                    let scale = state.scale;
+                    let lock = state.lock;
+                    let Some(lock) = lock else {
+                        return;
+                    };
+                    let acked = self.locks.get(&lock).is_some_and(|state| state.acked);
+                    let dims = attached.and_then(|buffer| self.buffers.get(&buffer).copied());
+                    let mut assertions = self.shared.assertions.lock().unwrap();
+                    if !acked {
+                        assertions.commit_before_ack += 1;
+                    }
+                    if attached.is_none() {
+                        assertions.null_buffer_commits += 1;
+                    }
+                    if let Some((width, height)) = dims {
+                        assertions.committed_buffers.push((width, height, scale));
+                    }
+                }
+                8 => {
+                    let scale = payload_i32(payload, 0);
+                    self.surfaces.entry(surface).or_default().pending_scale = Some(scale);
+                    self.shared
+                        .assertions
+                        .lock()
+                        .unwrap()
+                        .scale_requests
+                        .push(scale);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct LockApp {
+        rendered: Vec<(String, u32, u32, f64)>,
+    }
+
+    impl WindowApplication for LockApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            vec![WindowBinding::new(
+                "lock-0",
+                WindowSpec::session_lock(SessionLockSpec::new("test.lock", Vec::new())),
+            )]
+        }
+
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+        fn render_window(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            scale: f64,
+        ) -> Result<cairo::ImageSurface, String> {
+            self.rendered.push((key.to_string(), width, height, scale));
+            let pixel_width = (f64::from(width) * scale).round().max(1.0) as i32;
+            let pixel_height = (f64::from(height) * scale).round().max(1.0) as i32;
+            cairo::ImageSurface::create(cairo::Format::ARgb32, pixel_width, pixel_height)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn session_lock_surface_maps_and_presents_without_null_commit() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (shared, handle) = FakeServer::start(server);
+        let connection = Connection::from_socket(client).unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        runtime.connect_wayland_with_connection(connection).unwrap();
+        let outputs = runtime.outputs();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].scale, 2);
+
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = LockApp::default();
+        bridge.sync(&mut runtime, &app).unwrap();
+        assert_eq!(bridge.scale(), 2.0);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut configured = false;
+        while Instant::now() < deadline && !configured {
+            runtime.flush_wayland().unwrap();
+            let events = runtime.poll(Some(Duration::from_millis(50))).unwrap();
+            for event in events {
+                if let RuntimeEvent::Window(event) = event {
+                    if matches!(event, WindowEvent::Configure { .. }) {
+                        configured = true;
+                    }
+                    bridge.handle_event(&mut runtime, &mut app, &event).unwrap();
+                }
+            }
+        }
+        assert!(configured, "lock surface did not configure");
+        assert_eq!(bridge.present_dirty(&mut runtime, &mut app).unwrap(), 1);
+        assert_eq!(app.rendered, vec![("lock-0".to_string(), 80, 40, 2.0)]);
+        runtime.flush_wayland().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let committed = {
+                let assertions = shared.assertions.lock().unwrap();
+                !assertions.committed_buffers.is_empty()
+            };
+            if committed || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let assertions = shared.assertions.lock().unwrap();
+        assert_eq!(assertions.lock_surfaces, 1);
+        assert_eq!(assertions.output_objects.len(), 1);
+        assert_eq!(
+            assertions.lock_output,
+            assertions.output_objects.first().copied()
+        );
+        assert_eq!(assertions.null_buffer_commits, 0);
+        assert_eq!(assertions.commit_before_ack, 0);
+        assert_eq!(assertions.invalid_acks, 0);
+        assert!(assertions.acked);
+        assert_eq!(assertions.committed_buffers, vec![(160, 80, 2)]);
+        assert!(assertions.scale_requests.contains(&2));
+        drop(assertions);
+
+        shared.stop.store(true, Ordering::Release);
+        drop(bridge);
+        drop(runtime);
+        handle.join().unwrap();
     }
 }
