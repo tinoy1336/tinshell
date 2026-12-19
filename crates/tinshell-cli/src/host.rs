@@ -1261,7 +1261,8 @@ fn build_app_service(
                 app.mount_lazy()?;
             }
             let registry = app.register_commands();
-            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            FilesApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_unload(|app: &mut FilesApp| app.take_unload_request())
                 .on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
@@ -1273,7 +1274,8 @@ fn build_app_service(
                 app.mount_lazy()?;
             }
             let registry = app.register_commands();
-            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            AnnotateApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_unload(|app: &mut AnnotateApp| app.take_unload_request())
                 .on_shutdown(|app: &mut AnnotateApp| app.unmount_lazy());
@@ -1285,7 +1287,8 @@ fn build_app_service(
                 app.mount_lazy()?;
             }
             let registry = app.register_commands();
-            let service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
+            MediaApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_unload(|app: &mut MediaApp| app.take_unload_request())
                 .on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
