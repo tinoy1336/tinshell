@@ -20,7 +20,18 @@ done
 
 sysroot="${TINSHELL_SYSROOT:-}"
 splash_dir="${TINSHELL_SPLASH_DIR:-$sysroot/usr/local/src/tinshell-splash}"
-palette="${COLOURWAY_PALETTE:-$HOME/.config/colourway/palette.json}"
+if [ -z "${COLOURWAY_PALETTE:-}" ]; then
+  if [ -n "${TINSHELL_SESSION_HOME:-}" ]; then
+    invoking_home="$TINSHELL_SESSION_HOME"
+  elif [ -n "${SUDO_USER:-}" ]; then
+    invoking_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+  else
+    invoking_home="$HOME"
+  fi
+  palette="${XDG_CONFIG_HOME:-${invoking_home:-$HOME}/.config}/colourway/palette.json"
+else
+  palette="$COLOURWAY_PALETTE"
+fi
 
 missing=0
 require_path() {
@@ -30,12 +41,22 @@ require_path() {
     missing=$((missing + 1))
   fi
 }
+require_command() {
+  local tool="$1"
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf 'boot-splash: missing build tool: %s\n' "$tool" >&2
+    missing=$((missing + 1))
+  fi
+}
 
 require_path mark "$splash_dir/mark.svg"
 require_path frame "$sysroot/efi/grub/bgrt-splash.bmp"
 require_path theme "$sysroot/boot/grub/themes/house/theme.txt"
 require_path palette "$palette"
 require_path ask-password "$sysroot/run/systemd/ask-password"
+for tool in gcc rsvg-convert magick grub-mkfont dracut-rebuild uki-rebuild grub-mkconfig; do
+  require_command "$tool"
+done
 
 if [ "$installed" -eq 1 ]; then
   require_path source "$splash_dir/tinshell-splash.c"
@@ -45,6 +66,8 @@ if [ "$installed" -eq 1 ]; then
   require_path module "$sysroot/usr/lib/dracut/modules.d/80tinshell-splash/module-setup.sh"
   require_path service "$sysroot/usr/lib/systemd/system/tinshell-splash.service"
   require_path fallback "$sysroot/usr/lib/systemd/system/tinshell-splash-fallback.service"
+  require_path dracut-conf "$sysroot/etc/dracut.conf.d/50-tinshell-splash.conf"
+  require_path dracut-conf "$sysroot/etc/dracut.conf.d/zz-tinshell-splash.conf"
 fi
 
 if [ "$missing" -ne 0 ]; then

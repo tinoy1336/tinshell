@@ -24,7 +24,9 @@ official=(
   python firefox chromium kitty brightnessctl wl-clipboard xdg-utils zenity
   dbus mesa libva vulkan-radeon nvidia-utils nvidia-open nvidia-prime
   systemd tlp jq greetd
-  rust cargo gcc pkgconf cairo pango
+  rust cargo gcc pkgconf cairo pango glib2 gdk-pixbuf2 gtk4 librsvg libxkbcommon
+  gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good gst-plugins-bad gst-libav
+  pam imagemagick grub
 )
 aur=(
   ttf-jetbrains-mono-nerd hyprshutdown ydotool wtype yad

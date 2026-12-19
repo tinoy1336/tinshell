@@ -51,8 +51,17 @@ export TINSHELL_DEPLOY_SUDO
 # shellcheck source=lib/deploy-config.sh
 . "$script_dir/lib/deploy-config.sh"
 
+session_home="${TINSHELL_SESSION_HOME:-}"
+if [ -z "$session_home" ] && [ -n "${SUDO_USER:-}" ]; then
+  session_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+fi
+if [ -z "$session_home" ]; then
+  session_home="$HOME"
+fi
+export TINSHELL_SESSION_HOME="${TINSHELL_SESSION_HOME:-$session_home}"
+
 greeter_bin="${TINSHELL_GREETER_BIN:-$root/target/release/tinshell-greeter}"
-stamp_path="${TINSHELL_BUILD_STAMP:-${XDG_CACHE_HOME:-$HOME/.cache}/tinshell-v2/build-stamp.json}"
+stamp_path="${TINSHELL_BUILD_STAMP:-${XDG_CACHE_HOME:-$session_home/.cache}/tinshell-v2/build-stamp.json}"
 
 if [ "$dry_run" -eq 0 ]; then
   if [ "$no_build" -eq 0 ]; then
@@ -75,6 +84,17 @@ fi
 greeter_dir="$(sysroot_path /etc/greetd/tinshell-greeter)"
 templates="$script_dir/greeter/templates"
 
+verify_greeter_lua() {
+  local file="$1"
+  grep -q 'namespace = "greeter"' "$file" 2>/dev/null &&
+    grep -q XF86MonBrightnessUp "$file" 2>/dev/null &&
+    grep -q XF86MonBrightnessDown "$file" 2>/dev/null
+}
+if ! verify_greeter_lua "$templates/greeter.lua"; then
+  printf 'install-greeter: greeter.lua lacks the greeter blur rule or brightness binds\n' >&2
+  exit 1
+fi
+
 if [ "$dry_run" -eq 1 ]; then
   printf 'dry-run: install greeter binary %s -> %s\n' "$greeter_bin" "$(sysroot_path /etc/greetd/tinshell-greeter.sh)"
 else
@@ -84,8 +104,13 @@ fi
 
 deploy_seed "$root/crates/tinshell-greeter/config.defaults.json" "$greeter_dir/config.json"
 
-dock_live="${TINSHELL_DOCK_CONFIG:-$HOME/.config/tinshell/dock.json}"
+dock_live="${TINSHELL_DOCK_CONFIG:-$session_home/.config/tinshell/dock.json}"
 dock_dst="$greeter_dir/dock/config.json"
+if [ "$dry_run" -eq 1 ]; then
+  printf 'dry-run: ensure directory %s\n' "$greeter_dir/dock"
+else
+  mkdir -p "$greeter_dir/dock"
+fi
 if [ -r "$dock_live" ]; then
   install_file 644 "$dock_live" "$dock_dst"
 else

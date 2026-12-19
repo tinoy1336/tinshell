@@ -57,7 +57,7 @@ if [ ! -f "$root/crates/tinshell-greeter/boot-config.defaults.json" ] || \
   exit 1
 fi
 
-if ! "$script_dir/check-boot-splash.sh" --installed; then
+if ! "$script_dir/check-boot-splash.sh"; then
   printf 'install-boot-splash: external boot prerequisites are missing; nothing installed\n' >&2
   exit 1
 fi
@@ -71,6 +71,11 @@ install_file 644 "$root/systemd/boot/tinshell-splash.service" "$(sysroot_path /u
 install_file 644 "$root/systemd/boot/tinshell-splash-fallback.service" "$(sysroot_path /usr/lib/systemd/system/tinshell-splash-fallback.service)"
 install_file 644 "$root/systemd/boot/50-tinshell-splash.conf" "$(sysroot_path /etc/dracut.conf.d/50-tinshell-splash.conf)"
 install_file 644 "$root/systemd/boot/zz-tinshell-splash.conf" "$(sysroot_path /etc/dracut.conf.d/zz-tinshell-splash.conf)"
+
+if ! "$script_dir/check-boot-splash.sh" --installed; then
+  printf 'install-boot-splash: installed boot splash files are incomplete\n' >&2
+  exit 1
+fi
 
 if [ -z "$SYSROOT" ]; then
   run_cmd /usr/local/sbin/tinshell-boot-refresh

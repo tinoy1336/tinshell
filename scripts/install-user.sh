@@ -75,6 +75,14 @@ done
 if [ "$skip_xdg" -eq 0 ] && [ "$dry_run" -eq 0 ] && command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
 fi
+if [ "$skip_xdg" -eq 0 ] && [ "$dry_run" -eq 0 ] && command -v xdg-mime >/dev/null 2>&1; then
+  folder_default="$(xdg-mime query default inode/directory 2>/dev/null || true)"
+  if [ "$folder_default" = "tinshell-files.desktop" ]; then
+    printf 'install-user: inode/directory resolves to tinshell-files.desktop\n'
+  else
+    warn "inode/directory resolves to '${folder_default:-none}', not tinshell-files.desktop"
+  fi
+fi
 
 # Portal backend files.
 install_file 644 "$root/desktop/tinshell-portal.portal" "$portal_data/tinshell-portal.portal"
@@ -139,6 +147,59 @@ if [ "$dry_run" -eq 1 ]; then
   printf 'dry-run: %s/gen-hypr-rules.sh --target %s\n' "$script_dir" "$rules_dir"
 else
   "$script_dir/gen-hypr-rules.sh" --target "$rules_dir"
+fi
+
+if [ "$dry_run" -eq 1 ]; then
+  printf 'dry-run: verify Hyprland rules, keybinds and live bind duplicates\n'
+else
+  verify_hyprland_integration() {
+    local config="$config_home/hypr/hyprland.lua"
+    local missing=()
+    hypr_rule_present() {
+      grep -q "$1" "$config" 2>/dev/null || grep -rq "$1" "$rules_dir" 2>/dev/null
+    }
+    hypr_rule_present 'dock-\.\*' || missing+=('layerrule blur, dock-.*')
+    hypr_rule_present 'namespace = "launcher"' || missing+=('layerrule blur, launcher')
+    hypr_rule_present 'namespace = "promptd"' || missing+=('layerrule blur, promptd')
+    hypr_rule_present 'start tinshell-shell' || missing+=('systemctl --user start tinshell-shell')
+    hypr_rule_present 'notifications-\.\*' || missing+=('layerrule blur, notifications-.*')
+    hypr_rule_present 'keyboard-\.\*' || missing+=('layerrule blur, keyboard-.*')
+    hypr_rule_present 'clipboard-picker' || missing+=('layerrule blur, clipboard-picker')
+    hypr_rule_present 'session-overlay' || missing+=('layerrule blur, session-overlay')
+    hypr_rule_present 'files-float' || missing+=('windowrule files-float')
+    hypr_rule_present 'notes-float' || missing+=('windowrule notes-float')
+    hypr_rule_present 'annotate-float' || missing+=('windowrule annotate-float')
+    hypr_rule_present 'portal-float' || missing+=('windowrule portal-float')
+    hypr_rule_present 'media-float' || missing+=('windowrule media-float')
+    hypr_rule_present 'tinshell-route launcher toggle' || missing+=('SUPER+Space launcher bind')
+    hypr_rule_present 'tinshell-ensure-screengrab' || missing+=('Print screengrab bind')
+    hypr_rule_present 'tinshell-route notifications toggle-centre' || missing+=('SUPER+TAB notifications bind')
+    hypr_rule_present 'tinshell-route clipboard toggle' || missing+=('SUPER+SHIFT+V clipboard bind')
+    hypr_rule_present 'tinshell-route notes fresh' || missing+=('SUPER+N notes bind')
+    hypr_rule_present 'tinshell-restart-shell' || missing+=('SUPER+SHIFT+B restart bind')
+    if [ "${#missing[@]}" -eq 0 ]; then
+      printf 'install-user: Hyprland integration verified\n'
+    else
+      warn "Hyprland config is missing integration lines: ${missing[*]}"
+    fi
+    if command -v hyprctl >/dev/null 2>&1 && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
+      hyprctl -j binds >/dev/null 2>&1; then
+      local duplicates
+      duplicates="$(hyprctl -j binds 2>/dev/null | python3 -c 'import json,sys
+binds=json.load(sys.stdin)
+seen={}
+for bind in binds:
+    key=(bind.get("modmask"), bind.get("key"))
+    seen[key]=seen.get(key,0)+1
+print(", ".join(f"{m}:{k}" for (m,k),n in seen.items() if n>1))' 2>/dev/null || true)"
+      if [ -n "$duplicates" ]; then
+        warn "live compositor binds one key twice: $duplicates"
+      else
+        printf 'install-user: no duplicate live keybinds\n'
+      fi
+    fi
+  }
+  verify_hyprland_integration
 fi
 
 if [ "$dry_run" -eq 1 ]; then

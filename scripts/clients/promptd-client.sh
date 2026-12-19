@@ -7,11 +7,7 @@
 _promptd_script="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 _promptd_root="$(cd -- "$_promptd_script/../.." && pwd)"
 if [ -z "${PROMPTD_ROUTE:-}" ]; then
-  if [ -x "${HOME:-}/.local/bin/tinshell-route" ]; then
-    PROMPTD_ROUTE="$HOME/.local/bin/tinshell-route"
-  else
-    PROMPTD_ROUTE="$_promptd_root/scripts/tinshell-route"
-  fi
+  PROMPTD_ROUTE="$_promptd_root/scripts/tinshell-route"
 fi
 unset _promptd_script _promptd_root
 

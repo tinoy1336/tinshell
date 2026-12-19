@@ -7,7 +7,7 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=__TREE__/scripts/amdgpu-watch.sh
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 [Install]

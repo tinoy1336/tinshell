@@ -52,7 +52,16 @@ export TINSHELL_DEPLOY_SUDO
 . "$script_dir/lib/deploy-config.sh"
 
 user="${TINSHELL_SESSION_USER:-${SUDO_USER:-$(id -un)}}"
-legacy_state="${TINSHELL_LEGACY_STATE_DIR:-$HOME/.local/state/tinshell/apps}"
+export TINSHELL_SESSION_USER="$user"
+session_home="${TINSHELL_SESSION_HOME:-}"
+if [ -z "$session_home" ] && [ -n "${SUDO_USER:-}" ]; then
+  session_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+fi
+if [ -z "$session_home" ]; then
+  session_home="$HOME"
+fi
+export TINSHELL_SESSION_HOME="${TINSHELL_SESSION_HOME:-$session_home}"
+legacy_state="${TINSHELL_LEGACY_STATE_DIR:-$session_home/.local/state/tinshell/apps}"
 
 write_text_file() {
   local mode="$1" dst="$2" content="$3" tmp
@@ -168,6 +177,20 @@ if [ "$no_greeter" -eq 0 ]; then
   [ "$no_boot" -eq 1 ] && greeter_args+=(--no-boot)
   greeter_args+=(--no-build)
   "$script_dir/install-greeter.sh" "${greeter_args[@]}"
+fi
+
+if [ "$no_greeter" -eq 0 ] && [ "$DRY_RUN" -eq 1 ]; then
+  printf 'dry-run: enable greetd and disable plasmalogin when plasmalogin is the active DM\n'
+elif [ "$no_greeter" -eq 0 ] && [ -z "$SYSROOT" ]; then
+  if systemctl is-enabled greetd >/dev/null 2>&1 && ! systemctl is-enabled plasmalogin >/dev/null 2>&1; then
+    printf 'install-root: display manager already uses greetd\n'
+  elif [ -f /etc/greetd/tinshell-greeter.sh ] && systemctl is-enabled plasmalogin >/dev/null 2>&1; then
+    run_cmd systemctl enable greetd
+    run_cmd systemctl disable plasmalogin
+    printf 'install-root: display manager switched to greetd; plasmalogin remains installed for rollback\n'
+  else
+    printf 'install-root: display manager switch skipped (greetd not deployed or plasmalogin not enabled)\n'
+  fi
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then

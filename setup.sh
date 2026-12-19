@@ -77,9 +77,13 @@ if [ "$no_root" -eq 0 ]; then
   if [ "$dry_run" -eq 1 ] || [ -n "${TINSHELL_SYSROOT:-}" ]; then
     "$script_dir/install-root.sh" "${root_args[@]}"
   else
+    user_stamp="${TINSHELL_BUILD_STAMP:-${XDG_CACHE_HOME:-$HOME/.cache}/tinshell-v2/build-stamp.json}"
+    user_dock="${TINSHELL_DOCK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/tinshell/dock.json}"
     sudo env TINSHELL_HOME="$root" \
       TINSHELL_SESSION_USER="$(id -un)" \
       TINSHELL_SESSION_HOME="$HOME" \
+      TINSHELL_BUILD_STAMP="$user_stamp" \
+      TINSHELL_DOCK_CONFIG="$user_dock" \
       "$script_dir/install-root.sh" "${root_args[@]}"
   fi
 fi

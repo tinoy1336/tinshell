@@ -102,7 +102,26 @@ target_paths() {
       "$sysroot/etc/greetd/greeter.lua" \
       "$sysroot/etc/greetd/greeter-handoff.sh" \
       "$sysroot/etc/greetd/tinshell-lock.sh" \
-      "$sysroot/etc/pam.d/greetd"
+      "$sysroot/etc/pam.d/greetd" \
+      "$sysroot/etc/modprobe.d/asus-nb-wmi.conf" \
+      "$sysroot/etc/udev/rules.d/99-battery-charge-threshold.rules" \
+      "$sysroot/var/lib/tinshell/charge-cap" \
+      "$sysroot/var/lib/tinshell/plugged-since" \
+      "$sysroot/etc/sudoers.d/tinshell-battery" \
+      "$sysroot/etc/sudoers.d/50-tinshell-greeter-battery" \
+      "$sysroot/etc/tmpfiles.d/tinshell-applets.conf" \
+      "$sysroot/usr/local/lib/hyprland-session-redirect.sh" \
+      "$sysroot/etc/pacman.d/hooks/95-hyprland-session-log.hook" \
+      "$sysroot/usr/share/wayland-sessions/hyprland.desktop" \
+      "$sysroot/usr/local/sbin/tinshell-boot-refresh" \
+      "$sysroot/usr/local/src/tinshell-splash/tinshell-splash.c" \
+      "$sysroot/usr/local/src/tinshell-splash/config.defaults.json" \
+      "$sysroot/usr/local/src/tinshell-splash/config.schema.json" \
+      "$sysroot/usr/lib/dracut/modules.d/80tinshell-splash/module-setup.sh" \
+      "$sysroot/usr/lib/systemd/system/tinshell-splash.service" \
+      "$sysroot/usr/lib/systemd/system/tinshell-splash-fallback.service" \
+      "$sysroot/etc/dracut.conf.d/50-tinshell-splash.conf" \
+      "$sysroot/etc/dracut.conf.d/zz-tinshell-splash.conf"
   fi
 }
 

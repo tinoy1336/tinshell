@@ -166,6 +166,7 @@ install_env=(
   "XDG_CACHE_HOME=$install_home/.cache"
   "XDG_RUNTIME_DIR=$install_home/.run"
   "TINSHELL_INSTALL_SKIP_SYSTEMCTL=1"
+  "HYPRLAND_INSTANCE_SIGNATURE="
 )
 mkdir -p "$install_home/.run"
 env "${install_env[@]}" "$scripts/install-user.sh" --skip-xdg >/dev/null
@@ -189,6 +190,43 @@ count="$(grep -c 'FileChooser=tinshell-portal' "$install_home/.config/xdg-deskto
 assert_eq "1" "$count" "portal preference idempotent"
 env "${install_env[@]}" "$scripts/install-user.sh" --dry-run >/dev/null
 
+# Hyprland integration verification and live duplicate bind report.
+verify_home="$tmp/verify-home"
+mkdir -p "$verify_home/.run" "$tmp/fake-hypr"
+cat >"$tmp/fake-hypr/hyprctl" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "-j" ] && [ "$2" = "binds" ]; then
+  printf '[{"modmask":64,"key":"V"},{"modmask":64,"key":"V"}]\n'
+fi
+EOF
+chmod +x "$tmp/fake-hypr/hyprctl"
+verify_out="$(env PATH="$tmp/fake-hypr:$PATH" HYPRLAND_INSTANCE_SIGNATURE=test \
+  HOME="$verify_home" XDG_CONFIG_HOME="$verify_home/.config" \
+  XDG_DATA_HOME="$verify_home/.local/share" XDG_STATE_HOME="$verify_home/.local/state" \
+  XDG_CACHE_HOME="$verify_home/.cache" XDG_RUNTIME_DIR="$verify_home/.run" \
+  TINSHELL_INSTALL_SKIP_SYSTEMCTL=1 "$scripts/install-user.sh" --skip-xdg 2>&1)"
+assert_contains "$verify_out" "Hyprland integration verified" "hyprland rules verified"
+assert_contains "$verify_out" "binds one key twice: 64:V" "live duplicate binds named"
+
+# The folder mime default is checked by result after installing the desktop entries.
+xdg_home="$tmp/xdg-home"
+mkdir -p "$xdg_home/.run" "$tmp/fake-xdg"
+cat >"$tmp/fake-xdg/xdg-mime" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "query" ] && [ "$2" = "default" ] && [ "$3" = "inode/directory" ]; then
+  printf 'tinshell-files.desktop\n'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$tmp/fake-xdg/xdg-mime"
+xdg_out="$(env PATH="$tmp/fake-xdg:$PATH" HYPRLAND_INSTANCE_SIGNATURE= \
+  HOME="$xdg_home" XDG_CONFIG_HOME="$xdg_home/.config" \
+  XDG_DATA_HOME="$xdg_home/.local/share" XDG_STATE_HOME="$xdg_home/.local/state" \
+  XDG_CACHE_HOME="$xdg_home/.cache" XDG_RUNTIME_DIR="$xdg_home/.run" \
+  TINSHELL_INSTALL_SKIP_SYSTEMCTL=1 "$scripts/install-user.sh" 2>&1)"
+assert_contains "$xdg_out" "inode/directory resolves to tinshell-files.desktop" "folder mime result check"
+
 # Promptd client wrappers tokenize the command and payload.
 client_tmp="$tmp/clients"
 mkdir -p "$client_tmp"
@@ -202,6 +240,30 @@ esac
 exit "${FAKE_REPLY_RC:-0}"
 EOF
 chmod +x "$client_tmp/route"
+
+# The tree router is used even when an older installed router exists in HOME.
+tree_home="$tmp/tree-home"
+mkdir -p "$tree_home/.local/bin" "$tmp/tree-bin"
+cat >"$tree_home/.local/bin/tinshell-route" <<'EOF'
+#!/usr/bin/env bash
+printf 'installed router called\n' >"$TREE_ROUTER_MARKER"
+exit 9
+EOF
+chmod +x "$tree_home/.local/bin/tinshell-route"
+cat >"$tmp/tree-bin/tinshell-route" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TREE_ROUTER_LOG"
+printf 'tree-reply\n'
+EOF
+chmod +x "$tmp/tree-bin/tinshell-route"
+: >"$tmp/tree.log"
+tree_out="$(env -u PROMPTD_ROUTE HOME="$tree_home" TINSHELL_BIN_DIR="$tmp/tree-bin" \
+  TREE_ROUTER_LOG="$tmp/tree.log" TREE_ROUTER_MARKER="$tmp/tree-installed-called" \
+  "$scripts/clients/prompt.sh" --entry --title=Title --text=Body)"
+assert_eq "tree-reply" "$tree_out" "tree router reply"
+assert_contains "$(cat "$tmp/tree.log")" "promptd input " "tree router promptd tokens"
+[ ! -e "$tmp/tree-installed-called" ] || fail "installed router was preferred"
+
 export PROMPTD_ROUTE="$client_tmp/route"
 export PROMPTD_LOG="$client_tmp/log"
 : >"$PROMPTD_LOG"
@@ -237,13 +299,31 @@ assert_eq "$tmp/dev2/state" "$run_out" "dev command env"
 # Boot splash prerequisite checker in a fake sysroot.
 sys="$tmp/sysroot"
 splash="$sys/usr/local/src/tinshell-splash"
-mkdir -p "$splash" "$sys/efi/grub" "$sys/boot/grub/themes/house" "$sys/run/systemd/ask-password"
+toolbin="$tmp/boot-tools"
+mkdir -p "$splash" "$sys/efi/grub" "$sys/boot/grub/themes/house" "$sys/run/systemd/ask-password" "$toolbin"
+for tool in gcc rsvg-convert magick grub-mkfont dracut-rebuild uki-rebuild grub-mkconfig; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$toolbin/$tool"
+  chmod +x "$toolbin/$tool"
+done
+ln -sf "$(command -v bash)" "$toolbin/bash"
+ln -sf "$(command -v env)" "$toolbin/env"
 touch "$splash/mark.svg" "$sys/efi/grub/bgrt-splash.bmp" "$sys/boot/grub/themes/house/theme.txt"
 printf '{}\n' >"$sys/palette.json"
-COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" "$scripts/check-boot-splash.sh" >/dev/null
+PATH="$toolbin:$PATH" COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" \
+  "$scripts/check-boot-splash.sh" >/dev/null
+mv "$toolbin/magick" "$toolbin/magick.off"
+set +e
+out="$(PATH="$toolbin" COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" \
+  "$scripts/check-boot-splash.sh" 2>&1)"
+rc=$?
+set -e
+assert_eq "1" "$rc" "boot splash missing tool"
+assert_contains "$out" "missing build tool: magick" "boot splash names missing tool"
+mv "$toolbin/magick.off" "$toolbin/magick"
 rm -f "$splash/mark.svg"
 set +e
-out="$(COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" "$scripts/check-boot-splash.sh" 2>&1)"
+out="$(PATH="$toolbin:$PATH" COLOURWAY_PALETTE="$sys/palette.json" TINSHELL_SYSROOT="$sys" \
+  "$scripts/check-boot-splash.sh" 2>&1)"
 rc=$?
 set -e
 assert_eq "1" "$rc" "boot splash missing asset"
@@ -251,6 +331,23 @@ assert_contains "$out" "missing external prerequisite (mark)" "boot splash names
 assert_contains "$out" "TINSHELL_SYSROOT" "boot splash names staging override"
 out="$("$scripts/check-boot-splash.sh" --help)"
 assert_contains "$out" "usage: check-boot-splash.sh" "boot splash help usage"
+
+# Boot splash installs into a prepared staging root and validates installed files.
+boot_sys="$tmp/boot-sys"
+boot_splash="$boot_sys/usr/local/src/tinshell-splash"
+mkdir -p "$boot_splash" "$boot_sys/efi/grub" "$boot_sys/boot/grub/themes/house" \
+  "$boot_sys/run/systemd/ask-password"
+touch "$boot_splash/mark.svg" "$boot_sys/efi/grub/bgrt-splash.bmp" \
+  "$boot_sys/boot/grub/themes/house/theme.txt"
+printf '{}\n' >"$boot_sys/palette.json"
+boot_out="$(PATH="$toolbin:$PATH" COLOURWAY_PALETTE="$boot_sys/palette.json" \
+  TINSHELL_SYSROOT="$boot_sys" TINSHELL_DEPLOY_SUDO="" \
+  "$scripts/install-boot-splash.sh" 2>&1)"
+assert_contains "$boot_out" "installed boot splash files" "boot splash staging install"
+[ -x "$boot_sys/usr/local/sbin/tinshell-boot-refresh" ] || fail "boot refresh installed"
+[ -f "$boot_sys/usr/local/src/tinshell-splash/config.defaults.json" ] || fail "boot config installed"
+[ -f "$boot_sys/etc/dracut.conf.d/50-tinshell-splash.conf" ] || fail "dracut drop-in installed"
+[ -f "$boot_sys/usr/lib/dracut/modules.d/80tinshell-splash/module-setup.sh" ] || fail "dracut module installed"
 
 # Ported boot splash sources and default install source directory.
 [ -f "$scripts/boot-splash/tinshell-splash.c" ] || fail "boot splash C source missing"
@@ -335,6 +432,13 @@ env "${greeter_env[@]}" "$scripts/install-greeter.sh" --no-build --no-boot >/dev
 assert_eq '{"dock":"live"}' "$(cat "$greeter_root/etc/greetd/tinshell-greeter/dock/config.json")" "dock mirror"
 [ -f "$greeter_root/etc/pam.d/greetd" ] || fail "greeter PAM payload"
 [ -x "$greeter_root/etc/greetd/tinshell-lock.sh" ] || fail "lock entry install"
+printf '#!/usr/bin/env bash\nprintf "mode:%%s\\n" "${TINSHELL_GREETER_MODE:-}"\n' >"$tmp/lock-probe"
+chmod +x "$tmp/lock-probe"
+lock_out="$(env -u TINSHELL_HOME -u TINSHELL_GREETER_BIN TINSHELL_GREETER_BIN="$tmp/lock-probe" \
+  "$greeter_root/etc/greetd/tinshell-lock.sh")"
+assert_eq "mode:lock" "$lock_out" "lock entry sets lock mode"
+assert_contains "$(cat "$scripts/greeter/templates/tinshell-greeter-lock.sh")" \
+  "/etc/greetd/tinshell-greeter.sh" "lock entry default deployed binary"
 printf '{"user":"kept"}\n' >"$greeter_root/etc/greetd/tinshell-greeter/config.json"
 env "${greeter_env[@]}" "$scripts/install-greeter.sh" --no-build --no-boot >/dev/null
 assert_eq '{"user":"kept"}' "$(cat "$greeter_root/etc/greetd/tinshell-greeter/config.json")" "greeter config preserved"
@@ -354,12 +458,128 @@ if [ -e "$bad_root/etc/greetd/tinshell-greeter.sh" ]; then
   fail "greeter deploy wrote after refused stamp"
 fi
 
+# Under sudo, the invoking user's session home resolves the dock mirror and stamp.
+sudo_home="$tmp/sudo-home"
+session_home="$tmp/session-home"
+sudo_root="$tmp/sudo-root"
+mkdir -p "$sudo_home" "$session_home/.config/tinshell" \
+  "$session_home/.cache/tinshell-v2" "$sudo_root"
+printf '{"dock":"session"}\n' >"$session_home/.config/tinshell/dock.json"
+cp "$tmp/build-stamp.json" "$session_home/.cache/tinshell-v2/build-stamp.json"
+env -u TINSHELL_BUILD_STAMP -u TINSHELL_DOCK_CONFIG HOME="$sudo_home" \
+  TINSHELL_SESSION_HOME="$session_home" TINSHELL_SYSROOT="$sudo_root" \
+  TINSHELL_DEPLOY_SUDO="" TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/install-greeter.sh" --no-build --no-boot >/dev/null
+assert_eq '{"dock":"session"}' \
+  "$(cat "$sudo_root/etc/greetd/tinshell-greeter/dock/config.json")" "session dock mirror"
+[ -f "$sudo_root/etc/greetd/tinshell-greeter.sh.stamp.json" ] || fail "session stamp deployed"
+nodock_home="$tmp/nodock-home"
+nodock_root="$tmp/nodock-root"
+mkdir -p "$nodock_home/.cache/tinshell-v2" "$nodock_root"
+cp "$tmp/build-stamp.json" "$nodock_home/.cache/tinshell-v2/build-stamp.json"
+env -u TINSHELL_BUILD_STAMP -u TINSHELL_DOCK_CONFIG HOME="$sudo_home" \
+  TINSHELL_SESSION_HOME="$nodock_home" TINSHELL_SYSROOT="$nodock_root" \
+  TINSHELL_DEPLOY_SUDO="" TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/install-greeter.sh" --no-build --no-boot >/dev/null
+[ -d "$nodock_root/etc/greetd/tinshell-greeter/dock" ] || fail "deployed dock directory created"
+missing_root="$tmp/sudo-missing-root"
+mkdir -p "$missing_root"
+rm -f "$session_home/.cache/tinshell-v2/build-stamp.json"
+set +e
+env -u TINSHELL_BUILD_STAMP -u TINSHELL_DOCK_CONFIG HOME="$sudo_home" \
+  TINSHELL_SESSION_HOME="$session_home" TINSHELL_SYSROOT="$missing_root" \
+  TINSHELL_DEPLOY_SUDO="" TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/install-greeter.sh" --no-build --no-boot >/dev/null 2>&1
+rc=$?
+set -e
+assert_eq "3" "$rc" "session stamp missing refused"
+[ ! -e "$missing_root/etc/greetd/tinshell-greeter.sh" ] || fail "missing session stamp wrote"
+grep -q 'namespace = "greeter"' "$scripts/greeter/templates/greeter.lua" || fail "greeter lua blur rule"
+grep -q XF86MonBrightnessUp "$scripts/greeter/templates/greeter.lua" || fail "greeter lua brightness up"
+grep -q XF86MonBrightnessDown "$scripts/greeter/templates/greeter.lua" || fail "greeter lua brightness down"
+
+# Display manager switch script keeps plasmalogin as rollback.
+dm_bin="$tmp/dm-bin"
+mkdir -p "$dm_bin"
+cat >"$dm_bin/systemctl" <<EOF
+#!/usr/bin/env bash
+printf '%s\\n' "\$*" >>"$tmp/dm.log"
+EOF
+chmod +x "$dm_bin/systemctl"
+: >"$tmp/dm.log"
+PATH="$dm_bin:$PATH" TINSHELL_DM_SUDO="" TINSHELL_SYSTEMCTL=systemctl \
+  "$scripts/dm-switch.sh" greetd >/dev/null
+assert_eq "disable plasmalogin|enable greetd|start greetd" \
+  "$(paste -sd'|' "$tmp/dm.log")" "dm switch to greetd"
+: >"$tmp/dm.log"
+PATH="$dm_bin:$PATH" TINSHELL_DM_SUDO="" TINSHELL_SYSTEMCTL=systemctl \
+  "$scripts/dm-switch.sh" plasmalogin >/dev/null
+assert_eq "disable --now greetd|enable plasmalogin|start plasmalogin" \
+  "$(paste -sd'|' "$tmp/dm.log")" "dm switch rollback"
+
 # Switchover dry-run and plan do not touch the target HOME.
 switch_home="$tmp/switch-home"
 mkdir -p "$switch_home"
 env HOME="$switch_home" XDG_CONFIG_HOME="$switch_home/.config" XDG_DATA_HOME="$switch_home/.local/share" \
   XDG_STATE_HOME="$switch_home/.local/state" \
   "$scripts/switchover.sh" plan --user-only >/dev/null
+plan_out="$(env TINSHELL_SYSROOT="$tmp/plan-sys" "$scripts/switchover.sh" plan 2>&1)"
+assert_contains "$plan_out" "/etc/modprobe.d/asus-nb-wmi.conf" "switchover root plan modprobe"
+assert_contains "$plan_out" "/var/lib/tinshell/charge-cap" "switchover root plan charge cap"
+assert_contains "$plan_out" "/usr/local/sbin/tinshell-boot-refresh" "switchover root plan boot refresh"
+assert_contains "$plan_out" "/usr/share/wayland-sessions/hyprland.desktop" "switchover root plan session entry"
+
+# Staging install/switchover/rollback rehearsal with scratch HOME and sysroot.
+stage="$tmp/switch-stage"
+stage_home="$stage/home"
+stage_sys="$stage/sys"
+stage_bin="$stage/bin"
+mkdir -p "$stage_home/.run" "$stage_home/.local/bin" "$stage_home/.config/tinshell" \
+  "$stage_sys/usr/local/src/tinshell-splash" "$stage_sys/efi/grub" \
+  "$stage_sys/boot/grub/themes/house" "$stage_sys/run/systemd/ask-password" "$stage_bin"
+printf '{"dock":"stage"}\n' >"$stage_home/.config/tinshell/dock.json"
+printf 'old-route\n' >"$stage_home/.local/bin/tinshell-route"
+chmod 755 "$stage_home/.local/bin/tinshell-route"
+for tool in gcc rsvg-convert magick grub-mkfont dracut-rebuild uki-rebuild grub-mkconfig visudo systemctl; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$stage_bin/$tool"
+  chmod +x "$stage_bin/$tool"
+done
+ln -sf "$(command -v bash)" "$stage_bin/bash"
+touch "$stage_sys/usr/local/src/tinshell-splash/mark.svg" \
+  "$stage_sys/efi/grub/bgrt-splash.bmp" "$stage_sys/boot/grub/themes/house/theme.txt"
+printf '{}\n' >"$stage/palette.json"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$stage/greeter-bin"
+chmod +x "$stage/greeter-bin"
+python3 "$scripts/build_stamp.py" write --root "$root" --stamp "$stage/stamp.json" --quiet
+stage_env=(
+  "PATH=$stage_bin:$PATH"
+  "HOME=$stage_home"
+  "TINSHELL_SESSION_HOME=$stage_home"
+  "TINSHELL_SESSION_USER=tester"
+  "TINSHELL_SYSROOT=$stage_sys"
+  "TINSHELL_DEPLOY_SUDO="
+  "TINSHELL_BUILD_STAMP=$stage/stamp.json"
+  "TINSHELL_GREETER_BIN=$stage/greeter-bin"
+  "TINSHELL_DOCK_CONFIG=$stage_home/.config/tinshell/dock.json"
+  "COLOURWAY_PALETTE=$stage/palette.json"
+  "XDG_CONFIG_HOME=$stage_home/.config"
+  "XDG_DATA_HOME=$stage_home/.local/share"
+  "XDG_STATE_HOME=$stage_home/.local/state"
+  "XDG_CACHE_HOME=$stage_home/.cache"
+  "XDG_RUNTIME_DIR=$stage_home/.run"
+  "HYPRLAND_INSTANCE_SIGNATURE="
+  "TINSHELL_INSTALL_SKIP_SYSTEMCTL=1"
+)
+env "${stage_env[@]}" "$scripts/switchover.sh" apply --no-build --backup-dir "$stage/backup" >/dev/null
+[ -f "$stage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "staging root modprobe installed"
+[ -f "$stage_sys/var/lib/tinshell/charge-cap" ] || fail "staging charge cap installed"
+[ -x "$stage_sys/etc/greetd/tinshell-lock.sh" ] || fail "staging greeter lock entry"
+[ -L "$stage_home/.local/bin/tinshell-route" ] || fail "staging user route link installed"
+printf 'changed\n' >"$stage_sys/etc/modprobe.d/asus-nb-wmi.conf"
+env "${stage_env[@]}" "$scripts/switchover.sh" rollback --backup-dir "$stage/backup" >/dev/null
+[ ! -e "$stage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "staging root rollback removed new file"
+[ -f "$stage_home/.local/bin/tinshell-route" ] && [ ! -L "$stage_home/.local/bin/tinshell-route" ] || fail "staging route file restored"
+assert_eq "old-route" "$(cat "$stage_home/.local/bin/tinshell-route")" "staging route content"
 env HOME="$switch_home" XDG_CONFIG_HOME="$switch_home/.config" XDG_DATA_HOME="$switch_home/.local/share" \
   XDG_STATE_HOME="$switch_home/.local/state" \
   "$scripts/switchover.sh" apply --dry-run --user-only >/dev/null
@@ -377,6 +597,11 @@ assert_contains "$out" "dry-run: config line" "root install dry-run"
 if [ -e "$root_sys/etc" ]; then
   fail "root install dry-run wrote files"
 fi
+out="$(env HOME="$tmp/root-home" TINSHELL_SESSION_USER=tester \
+  TINSHELL_SESSION_HOME="$tmp/root-home" TINSHELL_SYSROOT="$root_sys" TINSHELL_DEPLOY_SUDO="" \
+  TINSHELL_GREETER_BIN="$tmp/greeter-bin/tinshell-greeter" \
+  "$scripts/install-root.sh" --dry-run --no-boot 2>&1)"
+assert_contains "$out" "dry-run: enable greetd and disable plasmalogin" "root install dm plan"
 out="$(TINSHELL_SPLASH_SRC="$tmp/no-splash" "$scripts/install-boot-splash.sh" --dry-run)"
 assert_contains "$out" "boot splash source directory" "boot splash dry-run"
 
@@ -394,6 +619,12 @@ rc=$?
 set -e
 assert_eq "1" "$rc" "check-builds rejects missing stamp"
 
+# Package list covers the linked GTK, GStreamer, PAM and boot splash libraries.
+pkg_out="$("$scripts/install-packages.sh" --dry-run)"
+for pkg in gtk4 gstreamer gst-plugins-base-libs libxkbcommon pam imagemagick grub; do
+  assert_contains "$pkg_out" "$pkg" "package list $pkg"
+done
+
 # Full setup dry-run writes nothing under the isolated HOME.
 setup_home="$tmp/setup-home"
 mkdir -p "$setup_home/.run"
@@ -405,5 +636,31 @@ assert_contains "$out" "dry-run: loginctl enable-linger" "setup linger plan"
 if [ -e "$setup_home/.config/tinshell" ] || [ -e "$setup_home/.local/bin/tinshell-route" ]; then
   fail "setup dry-run wrote to HOME"
 fi
+
+# Setup forwards the invoking user's stamp and dock config through sudo install-root.
+setup_run="$tmp/setup-run"
+setup_fake="$tmp/setup-fake"
+mkdir -p "$setup_run/.run" "$setup_fake"
+for tool in cargo loginctl systemctl update-desktop-database sudo xdg-mime; do
+  cat >"$setup_fake/$tool" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "$tool \$*" >>"$tmp/setup-tools.log"
+exit 0
+EOF
+  chmod +x "$setup_fake/$tool"
+done
+: >"$tmp/setup-tools.log"
+env PATH="$setup_fake:$PATH" HYPRLAND_INSTANCE_SIGNATURE= \
+  TINSHELL_INSTALL_SKIP_SYSTEMCTL=1 \
+  HOME="$setup_run" XDG_CONFIG_HOME="$setup_run/.config" XDG_DATA_HOME="$setup_run/.local/share" \
+  XDG_STATE_HOME="$setup_run/.local/state" XDG_CACHE_HOME="$setup_run/.cache" \
+  XDG_RUNTIME_DIR="$setup_run/.run" \
+  "$root/setup.sh" --no-packages --no-greeter --no-boot >/dev/null 2>&1
+assert_contains "$(cat "$tmp/setup-tools.log")" "loginctl enable-linger" "setup linger call"
+assert_contains "$(cat "$tmp/setup-tools.log")" \
+  "TINSHELL_BUILD_STAMP=$setup_run/.cache/tinshell-v2/build-stamp.json" "setup sudo stamp forwarding"
+assert_contains "$(cat "$tmp/setup-tools.log")" \
+  "TINSHELL_DOCK_CONFIG=$setup_run/.config/tinshell/dock.json" "setup sudo dock config forwarding"
+assert_contains "$(cat "$tmp/setup-tools.log")" "systemctl --user start tinshell-shell.service" "setup start call"
 
 printf 'test_scripts: all checks passed\n'
