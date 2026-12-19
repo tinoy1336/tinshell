@@ -2034,6 +2034,19 @@ mod tests {
     }
 
     #[test]
+    fn animated_height_eases_endpoints_and_stays_monotonic() {
+        assert_eq!(animated_height(36.0, 262.0, 0.0), 36.0);
+        assert_eq!(animated_height(36.0, 262.0, 1.0), 262.0);
+        assert_eq!(animated_height(36.0, 262.0, 0.5), 149.0);
+        let mut previous = animated_height(36.0, 262.0, 0.0);
+        for step in 1..=10 {
+            let next = animated_height(36.0, 262.0, step as f64 / 10.0);
+            assert!(next >= previous, "height decreased at step {step}");
+            previous = next;
+        }
+    }
+
+    #[test]
     fn rendered_states_are_deterministic_pngs() {
         let fixture = Fixture::new("window-render");
         let ctx = fixture.context(&[]);
