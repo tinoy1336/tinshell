@@ -11,6 +11,7 @@ use tinshell_ui::scroll::ScrollState;
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextInput, UiError};
 
 use crate::capture::{CaptureBackend, LiveBackend};
+use crate::gif::GifPlayers;
 use crate::preview::{PreviewHost, preview_entry};
 use crate::store::{ClipboardEntry, ClipboardStore, ImageExt};
 use crate::style::ClipboardStyle;
@@ -128,14 +129,6 @@ pub fn format_ts(ts_ms: i64, now_ms: i64, offset_seconds: i32) -> String {
     format_picker_ts_with_offset(ts_ms, now_ms, offset_seconds)
 }
 
-/// GIF animation diagnostic row for `clipboard debug`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GifDebug {
-    pub id: String,
-    pub running: bool,
-    pub frames: u32,
-}
-
 /// Picker visibility, filter, rows, selection and scroll state.
 #[derive(Debug, Clone)]
 pub struct PickerState {
@@ -150,7 +143,6 @@ pub struct PickerState {
     pub hovered_row: Option<usize>,
     pub hovered_control: Option<(usize, RowControl)>,
     pub focused_control: Option<(usize, RowControl)>,
-    pub gif_players: Vec<GifDebug>,
 }
 
 impl Default for PickerState {
@@ -167,7 +159,6 @@ impl Default for PickerState {
             hovered_row: None,
             hovered_control: None,
             focused_control: None,
-            gif_players: Vec::new(),
         }
     }
 }
@@ -480,20 +471,6 @@ impl PickerState {
         })
     }
 
-    pub fn gif_debug(&self) -> Value {
-        Value::Array(
-            self.gif_players
-                .iter()
-                .map(|player| {
-                    json!({
-                        "id": player.id,
-                        "running": player.running,
-                        "frames": player.frames,
-                    })
-                })
-                .collect(),
-        )
-    }
 }
 
 fn line_height(size: f64) -> f64 {
@@ -556,6 +533,7 @@ pub struct PickerRenderState<'a> {
     pub now_ms: i64,
     pub tz_offset_seconds: i32,
     pub thumbs: Option<&'a mut ThumbnailStore>,
+    pub gifs: Option<&'a GifPlayers>,
 }
 
 /// Picker frame render error.
@@ -1122,12 +1100,18 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
                 row.image_path.clone().unwrap_or_else(|| "image".into())
             }
         };
-        if let Some(thumb_rect) = row_layout.thumb_rect
-            && let Some(thumbs) = state.thumbs.as_deref_mut()
-            && let Some(surface) = thumbs.texture(&row.id)
-        {
-            let thumb_natural = unscale(thumb_rect, sx, sy);
-            draw_thumbnail(canvas, thumb_natural, surface, THUMB_RADIUS);
+        if let Some(thumb_rect) = row_layout.thumb_rect {
+            let gif_frame = state.gifs.and_then(|gifs| gifs.current_frame(&row.id));
+            let thumb_surface = gif_frame.or_else(|| {
+                state
+                    .thumbs
+                    .as_deref_mut()
+                    .and_then(|thumbs| thumbs.texture(&row.id))
+            });
+            if let Some(surface) = thumb_surface {
+                let thumb_natural = unscale(thumb_rect, sx, sy);
+                draw_thumbnail(canvas, thumb_natural, surface, THUMB_RADIUS);
+            }
         }
         let snippet_natural = unscale(row_layout.snippet_rect, sx, sy);
         draw_label_at(
@@ -1520,6 +1504,7 @@ mod tests {
             now_ms: 1_700_000_000_000,
             tz_offset_seconds: 0,
             thumbs: None,
+            gifs: None,
         }
     }
 

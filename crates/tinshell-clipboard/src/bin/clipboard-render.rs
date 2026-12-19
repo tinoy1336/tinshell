@@ -196,6 +196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             monitor_height: 768.0,
             now_ms: FIXED_NOW_MS,
             tz_offset_seconds: 0,
+            gifs: None,
         };
         state.thumbs = Some(&mut thumbs);
         let png = render_picker_png(&mut state, 2.0)?;

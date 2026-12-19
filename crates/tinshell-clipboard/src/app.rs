@@ -23,6 +23,7 @@ use crate::capture::{
 };
 use crate::commands;
 use crate::config;
+use crate::gif::GifPlayers;
 use crate::picker::{
     ClipboardWriter, LiveClipboardWriter, PickerLayout, PickerRenderState, PickerState, RowControl,
     compute_layout, hit_test, render_picker_surface,
@@ -43,6 +44,7 @@ pub struct ClipboardApp {
     pub config: ConfigStore,
     pub store: ClipboardStore,
     pub thumbs: ThumbnailStore,
+    pub gifs: GifPlayers,
     pub picker: PickerState,
     pub capture: CaptureMachine,
     pub live_capture: Option<LiveCapture>,
@@ -69,6 +71,7 @@ impl ClipboardApp {
         Ok(Self {
             store,
             config,
+            gifs: GifPlayers::new(),
             picker: PickerState::new(),
             capture: CaptureMachine::new(),
             live_capture: None,
@@ -102,6 +105,36 @@ impl ClipboardApp {
         self.picker.refresh_rows(&store, preferred);
         let live_ids: Vec<String> = self.store.all().into_iter().map(|entry| entry.id).collect();
         self.thumbs.prune_textures(&live_ids);
+        self.refresh_gifs(crate::time::now_ms());
+    }
+
+    /// Create players for GIF entries, run only the selected row and advance
+    /// any frame whose delay elapsed.
+    pub fn refresh_gifs(&mut self, now_ms: i64) -> bool {
+        let entries = self.store.all();
+        let live_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+        self.gifs.prune(&live_ids);
+        if !self.picker.visible {
+            self.gifs.stop_all();
+            return false;
+        }
+        for entry in &entries {
+            if entry.mime == crate::store::EntryMime::Image
+                && entry.image_ext == Some(crate::store::ImageExt::Gif)
+                && let Some(image_path) = entry.image_path.as_deref()
+            {
+                let path = self.store.dir().join(image_path);
+                let _ = self.gifs.ensure(&entry.id, &path);
+            }
+        }
+        let selected = self.picker.selected_entry().map(|entry| entry.id.clone());
+        self.gifs.sync_selection(selected.as_deref(), now_ms);
+        self.gifs.advance(now_ms)
+    }
+
+    /// Current GIF players for `clipboard debug`.
+    pub fn gif_debug(&self) -> serde_json::Value {
+        self.gifs.debug_json()
     }
 
     /// Run one capture probe through an injected backend. Tests use stubs; the
@@ -175,7 +208,9 @@ impl ClipboardApp {
     /// one missing thumbnail per loop wake.
     pub fn service_hooks() -> ServiceHooks<Self> {
         let next_poll_ms = Rc::new(Cell::new(0u64));
+        let last_tick_ms = Rc::new(Cell::new(0u64));
         let deadline_state = Rc::clone(&next_poll_ms);
+        let tick_state = Rc::clone(&last_tick_ms);
         ServiceHooks::new()
             .with_poll(|app: &mut ClipboardApp| {
                 let clock = CaptureClock::now();
@@ -184,10 +219,21 @@ impl ClipboardApp {
                 }
                 app.poll_capture(clock);
                 let _ = app.backfill_step();
+                app.refresh_gifs(crate::time::now_ms());
             })
-            .with_deadline(move |app| app.poll_pending().then(|| deadline_state.get()))
+            .with_deadline(move |app| {
+                let mut due = app.poll_pending().then(|| deadline_state.get());
+                if let Some(gif_due) = app.gifs.next_due_ms() {
+                    let now_wall = crate::time::now_ms();
+                    let remaining = gif_due.saturating_sub(now_wall).max(0) as u64;
+                    let gif_deadline = tick_state.get().saturating_add(remaining);
+                    due = Some(due.map_or(gif_deadline, |current| current.min(gif_deadline)));
+                }
+                due
+            })
             .with_tick(move |_, now_ms| {
                 next_poll_ms.set(now_ms.saturating_add(SERVICE_POLL_MS));
+                last_tick_ms.set(now_ms);
             })
     }
 
@@ -211,13 +257,23 @@ impl ClipboardApp {
             now_ms,
             tz_offset_seconds: local_offset_seconds(now_ms.div_euclid(1000)),
             thumbs: None,
+            gifs: None,
         };
         compute_layout(&state)
     }
 
     /// Render the current picker frame to an ARGB32 surface.
     pub fn render_picker_frame(&mut self, scale: f64) -> Result<ImageSurface, String> {
-        let now = crate::time::now_ms();
+        self.render_picker_frame_at(scale, crate::time::now_ms())
+    }
+
+    /// Render the picker frame at an explicit animation clock.
+    pub fn render_picker_frame_at(
+        &mut self,
+        scale: f64,
+        now: i64,
+    ) -> Result<ImageSurface, String> {
+        self.refresh_gifs(now);
         let style = ClipboardStyle::from_config(&self.config);
         let entries = self.store.all();
         let pinned = self.picker.pinned.clone();
@@ -237,6 +293,7 @@ impl ClipboardApp {
             now_ms: now,
             tz_offset_seconds: local_offset_seconds(now.div_euclid(1000)),
             thumbs: Some(&mut self.thumbs),
+            gifs: Some(&self.gifs),
         };
         render_picker_surface(&mut state, scale).map_err(|error| error.to_string())
     }
@@ -253,15 +310,20 @@ impl ClipboardApp {
             WindowEvent::Configure { .. } => false,
             WindowEvent::Close(_) if self.picker.visible => {
                 self.picker.hide();
+                self.refresh_gifs(now_ms);
                 true
             }
             WindowEvent::Focus { focused: false, .. } if self.picker.visible => {
                 self.picker.hide();
+                self.refresh_gifs(now_ms);
                 true
             }
             WindowEvent::Focus { .. } => false,
             WindowEvent::Pointer { kind, x, y, .. } => {
-                self.handle_picker_pointer(*kind, *x, *y, writer, preview, now_ms)
+                let changed =
+                    self.handle_picker_pointer(*kind, *x, *y, writer, preview, now_ms);
+                self.refresh_gifs(now_ms);
+                changed
             }
             WindowEvent::Key {
                 keysym,
@@ -280,6 +342,7 @@ impl ClipboardApp {
                 let store = self.store.clone();
                 let _ = self.picker.handle_key(&key, &modifiers, &store, writer);
                 self.prune_picker_textures();
+                self.refresh_gifs(now_ms);
                 true
             }
             _ => false,
@@ -868,6 +931,48 @@ mod tests {
         assert_eq!(preview.sent[0][0], "media");
         assert_eq!(preview.hides, 1);
         assert!(!app.picker.visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selected_gif_animates_through_the_production_picker_render_path() {
+        let dir = scratch("gif-picker");
+        let mut app = app_at(&dir);
+        assert!(app.store.save_image(
+            "gif1",
+            crate::gif::FIXTURE_GIF,
+            ImageExt::Gif
+        ));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("gif1", 1, ImageExt::Gif, None), 10)
+                .ok
+        );
+        app.set_monitor_size(1280.0, 800.0);
+        app.picker.show(&app.store);
+        let mut first = app.render_picker_frame_at(1.0, 1_000).unwrap();
+        let first_pixels = first.data().unwrap().to_vec();
+        let debug = app.gif_debug();
+        assert_eq!(debug[0]["id"], "gif1");
+        assert_eq!(debug[0]["running"], true);
+        assert_eq!(debug[0]["frames"], 1);
+        let mut same = app.render_picker_frame_at(1.0, 1_050).unwrap();
+        assert_eq!(first_pixels, same.data().unwrap().to_vec());
+        let mut second = app.render_picker_frame_at(1.0, 1_100).unwrap();
+        let second_pixels = second.data().unwrap().to_vec();
+        assert_ne!(first_pixels, second_pixels);
+        assert_eq!(app.gif_debug()[0]["frames"], 2);
+        let mut third = app.render_picker_frame_at(1.0, 1_250).unwrap();
+        let third_pixels = third.data().unwrap().to_vec();
+        assert_ne!(second_pixels, third_pixels);
+        assert_eq!(app.gif_debug()[0]["frames"], 3);
+        app.picker.hide();
+        app.refresh_gifs(1_300);
+        assert_eq!(app.gif_debug()[0]["running"], false);
+        app.picker.show(&app.store);
+        app.refresh_gifs(2_000);
+        assert_eq!(app.gif_debug()[0]["running"], true);
+        assert_eq!(app.gif_debug()[0]["frames"], 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

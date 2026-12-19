@@ -65,6 +65,7 @@ fn toggle(app: &mut ClipboardApp, args: &[String]) -> Reply {
     }
     let store = app.store.clone();
     app.picker.toggle(&store);
+    app.refresh_gifs(crate::time::now_ms());
     Reply::text("ok")
 }
 
@@ -74,6 +75,7 @@ fn show(app: &mut ClipboardApp, args: &[String]) -> Reply {
     }
     let store = app.store.clone();
     app.picker.show(&store);
+    app.refresh_gifs(crate::time::now_ms());
     Reply::text("ok")
 }
 
@@ -82,6 +84,7 @@ fn hide(app: &mut ClipboardApp, args: &[String]) -> Reply {
         return reply;
     }
     app.picker.hide();
+    app.refresh_gifs(crate::time::now_ms());
     Reply::text("ok")
 }
 
@@ -220,7 +223,7 @@ fn debug(app: &mut ClipboardApp, args: &[String]) -> Reply {
     if let Value::Object(map) = &mut state {
         map.insert("entries".to_string(), json!(app.store.all().len()));
         map.insert("pinned".to_string(), json!(app.store.pinned().len()));
-        map.insert("gif".to_string(), app.picker.gif_debug());
+        map.insert("gif".to_string(), app.gif_debug());
         map.insert("selection".to_string(), app.picker.selection_debug());
     }
     Reply::json(state)
