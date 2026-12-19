@@ -581,6 +581,11 @@ impl DockApp {
         self.menus.open.map(|kind| kind.label()).hash(&mut hasher);
         self.clock.time.hh.hash(&mut hasher);
         self.clock.time.mm.hash(&mut hasher);
+        self.clock.time.second.hash(&mut hasher);
+        if let Some((value, bands)) = &self.clock.notch {
+            value.to_bits().hash(&mut hasher);
+            bands.len().hash(&mut hasher);
+        }
         self.clock.fade.to_bits().hash(&mut hasher);
         self.clock.readout.hash(&mut hasher);
         self.clock.panel_toggled.hash(&mut hasher);
