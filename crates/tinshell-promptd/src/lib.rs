@@ -14,6 +14,9 @@ pub mod system;
 pub mod ui;
 pub mod worker;
 
+#[cfg(test)]
+mod reference_tests;
+
 pub use app::{DialogCommandKind, PromptdApp};
 pub use backend::{
     BackendStep, LivePromptBackend, PromptAnswer, PromptBackend, UnavailableBackend,

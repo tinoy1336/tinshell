@@ -17,6 +17,9 @@ pub mod style;
 pub mod tools;
 pub mod window;
 
+#[cfg(test)]
+mod reference_tests;
+
 pub use app::AnnotateApp;
 pub use canvas::{FitTransform, LoadedImage, fit_transform, render_canvas, window_to_image};
 pub use config::{AnnotateConfig, defaults, open, schema};

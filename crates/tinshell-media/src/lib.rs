@@ -19,6 +19,9 @@ pub mod types;
 pub mod window;
 pub mod zoom;
 
+#[cfg(test)]
+mod reference_tests;
+
 pub use active::ActiveMedia;
 pub use app::{BackendFactory, MediaApp, MediaWindow};
 pub use cache::StillCache;
