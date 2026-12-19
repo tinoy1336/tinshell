@@ -11,9 +11,9 @@ use crate::dialog::{
 use crate::path::{PathAutofill, is_path_shaped};
 use crate::system::{
     CACHE_EXPIRED_NOTE, CACHE_NOTE, CACHE_PROBE_TIMEOUT_MS, CACHE_WATCH_INTERVAL_MS,
-    PasswordValidator, SudoProbe, VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS,
-    ValidationResult, write_password_file,
+    VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS, ValidationResult, write_password_file,
 };
+use crate::worker::{SystemDispatcher, WORKER_POLL_INTERVAL_MS, WorkerResult};
 
 /// Active dialog kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1138,28 +1138,31 @@ fn valid_number(text: &str) -> bool {
     }
 }
 
-/// Complete prompt driver over a state machine and injected system services.
+/// Complete prompt driver over a state machine and an off-loop system dispatcher.
 pub struct DialogController {
     state: DialogState,
-    prober: Box<dyn SudoProbe>,
-    validator: Box<dyn PasswordValidator>,
+    dispatcher: Box<dyn SystemDispatcher>,
     password_dir: PathBuf,
     outcome: Option<PromptOutcome>,
+    next_seq: u64,
+    pending_validation: Option<(u64, u64)>,
+    in_flight: usize,
 }
 
 impl DialogController {
     pub fn new(
         state: DialogState,
-        prober: Box<dyn SudoProbe>,
-        validator: Box<dyn PasswordValidator>,
+        dispatcher: Box<dyn SystemDispatcher>,
         password_dir: PathBuf,
     ) -> Self {
         Self {
             state,
-            prober,
-            validator,
+            dispatcher,
             password_dir,
             outcome: None,
+            next_seq: 0,
+            pending_validation: None,
+            in_flight: 0,
         }
     }
 
@@ -1169,14 +1172,6 @@ impl DialogController {
 
     pub fn state_mut(&mut self) -> &mut DialogState {
         &mut self.state
-    }
-
-    pub fn prober_mut(&mut self) -> &mut dyn SudoProbe {
-        self.prober.as_mut()
-    }
-
-    pub fn validator_mut(&mut self) -> &mut dyn PasswordValidator {
-        self.validator.as_mut()
     }
 
     pub fn outcome(&self) -> Option<&PromptOutcome> {
@@ -1191,46 +1186,103 @@ impl DialogController {
         self.outcome = None;
     }
 
-    fn drive(&mut self, mut step: StateStep, now_ms: u64) -> Result<(), PromptFailure> {
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    fn prune_pending(&mut self) {
+        if self.pending_validation.is_some_and(|(_, id)| {
+            !self.state.is_validating() || self.state.active_id() != Some(id)
+        }) {
+            self.pending_validation = None;
+        }
+    }
+
+    /// Dispatch system work off the loop and apply any results already ready.
+    fn advance(&mut self, mut step: StateStep, now_ms: u64) -> Result<(), PromptFailure> {
         loop {
             match step {
-                StateStep::None => return Ok(()),
+                StateStep::None => {
+                    self.prune_pending();
+                    return Ok(());
+                }
                 StateStep::Finished(outcome) => {
+                    self.pending_validation = None;
                     self.outcome = Some(outcome);
                     return Ok(());
                 }
                 StateStep::ProbeCache { id, purpose } => {
-                    let valid = self.prober.cache_valid();
-                    step = self.state.finish_cache_probe(id, purpose, valid, now_ms);
+                    let seq = self.next_seq();
+                    self.in_flight += 1;
+                    self.dispatcher.probe_cache(seq, id, purpose);
+                    return self.drain_ready(now_ms);
                 }
                 StateStep::ValidatePassword { id, password } => {
-                    let result = self.validator.validate(&password);
-                    step = self.state.finish_validation(id, result, now_ms);
-                    if let StateStep::ApprovedNeedsPasswordFile { id: file_id } = step {
-                        match write_password_file(&self.password_dir, &password) {
-                            Ok(path) => {
-                                step = self.state.complete_approval(
-                                    file_id,
-                                    path.to_string_lossy().into_owned(),
-                                );
-                            }
-                            Err(error) => {
-                                self.state.abandon_approval();
-                                return Err(PromptFailure::Internal(format!(
-                                    "could not write password file: {error}"
-                                )));
-                            }
+                    let seq = self.next_seq();
+                    self.pending_validation = Some((seq, id));
+                    self.in_flight += 1;
+                    self.dispatcher.validate_password(seq, id, password);
+                    return self.drain_ready(now_ms);
+                }
+                StateStep::ApprovedNeedsPasswordFile { id } => {
+                    let password = self.state.entry.text().to_string();
+                    match write_password_file(&self.password_dir, &password) {
+                        Ok(path) => {
+                            step = self
+                                .state
+                                .complete_approval(id, path.to_string_lossy().into_owned());
+                        }
+                        Err(error) => {
+                            self.state.abandon_approval();
+                            return Err(PromptFailure::Internal(format!(
+                                "could not write password file: {error}"
+                            )));
                         }
                     }
                 }
-                StateStep::ApprovedNeedsPasswordFile { id: _ } => {
-                    self.state.abandon_approval();
-                    return Err(PromptFailure::Internal(
-                        "password file requested without a validated password".to_string(),
-                    ));
-                }
             }
         }
+    }
+
+    fn drain_ready(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        loop {
+            let results = self.dispatcher.try_results();
+            if results.is_empty() {
+                self.prune_pending();
+                return Ok(());
+            }
+            for result in results {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                let step = match result {
+                    WorkerResult::Probed {
+                        id, purpose, valid, ..
+                    } => self.state.finish_cache_probe(id, purpose, valid, now_ms),
+                    WorkerResult::Validated { seq, id, result } => {
+                        if self.pending_validation != Some((seq, id)) {
+                            StateStep::None
+                        } else {
+                            self.pending_validation = None;
+                            self.state.finish_validation(id, result, now_ms)
+                        }
+                    }
+                };
+                self.advance(step, now_ms)?;
+            }
+        }
+    }
+
+    /// Earliest dialog deadline, or the next worker poll while work is in flight.
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let state_deadline = self.state.next_deadline_ms();
+        if self.in_flight == 0 {
+            return state_deadline;
+        }
+        let poll = now_ms.saturating_add(WORKER_POLL_INTERVAL_MS);
+        Some(match state_deadline {
+            Some(deadline) => deadline.min(poll),
+            None => poll,
+        })
     }
 
     pub fn open_ask(&mut self, request: PromptRequest, now_ms: u64) -> Result<(), PromptFailure> {
@@ -1268,22 +1320,25 @@ impl DialogController {
     ) -> Result<(), PromptFailure> {
         self.outcome = None;
         let step = self.state.open_approve(payload, now_ms)?;
-        self.drive(step, now_ms)
+        self.advance(step, now_ms)
     }
 
     pub fn submit(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
         let step = self.state.submit(now_ms);
-        self.drive(step, now_ms)
+        self.advance(step, now_ms)
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
+        self.drain_ready(now_ms)?;
         let step = self.state.tick(now_ms);
-        self.drive(step, now_ms)
+        self.prune_pending();
+        self.advance(step, now_ms)?;
+        self.drain_ready(now_ms)
     }
 
     pub fn cancel(&mut self, now_ms: u64) -> Result<(), PromptFailure> {
         let step = self.state.cancel(now_ms);
-        self.drive(step, now_ms)
+        self.advance(step, now_ms)
     }
 
     pub fn pointer_move(&mut self, point: tinshell_draw::Point) {
@@ -1296,7 +1351,7 @@ impl DialogController {
 
     pub fn click(&mut self, point: tinshell_draw::Point, now_ms: u64) -> Result<(), PromptFailure> {
         let step = self.state.click(point, now_ms);
-        self.drive(step, now_ms)
+        self.advance(step, now_ms)
     }
 
     pub fn scroll(&mut self, point: tinshell_draw::Point, dy: f64) -> bool {
@@ -1310,7 +1365,7 @@ impl DialogController {
         now_ms: u64,
     ) -> Result<(), PromptFailure> {
         let step = self.state.key(key, modifiers, now_ms);
-        self.drive(step, now_ms)
+        self.advance(step, now_ms)
     }
 }
 
@@ -1318,6 +1373,7 @@ impl DialogController {
 mod tests {
     use super::*;
     use crate::base64;
+    use crate::system::{PasswordValidator, SudoProbe};
     use serde_json::json;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1411,6 +1467,34 @@ mod tests {
         }
     }
 
+    struct InlineDispatcher {
+        prober: Box<dyn SudoProbe>,
+        validator: Box<dyn PasswordValidator>,
+        results: Vec<WorkerResult>,
+    }
+
+    impl SystemDispatcher for InlineDispatcher {
+        fn probe_cache(&mut self, seq: u64, id: u64, purpose: CacheProbePurpose) {
+            let valid = self.prober.cache_valid();
+            self.results.push(WorkerResult::Probed {
+                seq,
+                id,
+                purpose,
+                valid,
+            });
+        }
+
+        fn validate_password(&mut self, seq: u64, id: u64, password: String) {
+            let result = self.validator.validate(&password);
+            self.results
+                .push(WorkerResult::Validated { seq, id, result });
+        }
+
+        fn try_results(&mut self) -> Vec<WorkerResult> {
+            std::mem::take(&mut self.results)
+        }
+    }
+
     fn controller(
         home: PathBuf,
         probe: FakeProbe,
@@ -1420,8 +1504,11 @@ mod tests {
         (
             DialogController::new(
                 DialogState::with_home(home),
-                Box::new(probe),
-                Box::new(validator),
+                Box::new(InlineDispatcher {
+                    prober: Box::new(probe),
+                    validator: Box::new(validator),
+                    results: Vec::new(),
+                }),
                 dir.clone(),
             ),
             dir,

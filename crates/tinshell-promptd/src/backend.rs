@@ -10,7 +10,7 @@ use crate::dialog::{
     ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload, PromptRequest,
 };
 use crate::state::{DialogController, DialogState, PromptFailure, PromptOutcome};
-use crate::system::{PamPasswordValidator, PasswordValidator, SudoCommandProbe, SudoProbe};
+use crate::worker::{BackgroundDispatcher, SystemDispatcher};
 
 const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 
@@ -165,22 +165,20 @@ pub struct LivePromptBackend {
 
 impl LivePromptBackend {
     pub fn new(home: PathBuf, password_dir: PathBuf) -> Self {
-        Self::with_parts(
+        Self::with_dispatcher(
             DialogState::with_home(home),
-            Box::new(SudoCommandProbe),
-            Box::new(PamPasswordValidator::new()),
+            Box::new(BackgroundDispatcher::new()),
             password_dir,
         )
     }
 
-    pub fn with_parts(
+    pub fn with_dispatcher(
         state: DialogState,
-        prober: Box<dyn SudoProbe>,
-        validator: Box<dyn PasswordValidator>,
+        dispatcher: Box<dyn SystemDispatcher>,
         password_dir: PathBuf,
     ) -> Self {
         Self {
-            controller: DialogController::new(state, prober, validator, password_dir),
+            controller: DialogController::new(state, dispatcher, password_dir),
             answer: None,
             now_ms: 0,
             focused: false,
@@ -271,7 +269,7 @@ impl PromptBackend for LivePromptBackend {
     }
 
     fn next_deadline_ms(&self) -> Option<u64> {
-        self.controller.state().next_deadline_ms()
+        self.controller.next_deadline_ms(self.now_ms)
     }
 
     fn set_now_ms(&mut self, now_ms: u64) {
@@ -377,26 +375,49 @@ mod tests {
     use super::*;
     use crate::dialog::{ApproveCommand, ConfirmPayload, InputMode, PromptRequest};
     use crate::render::{ID_CONFIRM, glyph_centre};
-    use crate::system::{SudoProbe, ValidationResult};
+    use crate::state::CacheProbePurpose;
+    use crate::system::ValidationResult;
+    use crate::worker::{WORKER_POLL_INTERVAL_MS, WorkerResult};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
     use tinshell_app::{PointerKind, WindowEvent, WindowId};
 
-    struct Probe {
-        result: bool,
-        calls: Rc<RefCell<usize>>,
+    #[derive(Default)]
+    struct ManualJobs {
+        probes: Vec<(u64, u64, CacheProbePurpose)>,
+        validations: Vec<(u64, u64)>,
+        results: VecDeque<WorkerResult>,
     }
-    impl SudoProbe for Probe {
-        fn cache_valid(&mut self) -> bool {
-            *self.calls.borrow_mut() += 1;
-            self.result
+
+    struct ManualDispatcher {
+        jobs: Rc<RefCell<ManualJobs>>,
+    }
+
+    impl ManualDispatcher {
+        fn new() -> (Self, Rc<RefCell<ManualJobs>>) {
+            let jobs = Rc::new(RefCell::new(ManualJobs::default()));
+            (
+                Self {
+                    jobs: Rc::clone(&jobs),
+                },
+                jobs,
+            )
         }
     }
 
-    struct Validator;
-    impl PasswordValidator for Validator {
-        fn validate(&mut self, _password: &str) -> ValidationResult {
-            ValidationResult::failure("Authentication failure")
+    impl SystemDispatcher for ManualDispatcher {
+        fn probe_cache(&mut self, seq: u64, id: u64, purpose: CacheProbePurpose) {
+            self.jobs.borrow_mut().probes.push((seq, id, purpose));
+        }
+
+        fn validate_password(&mut self, seq: u64, id: u64, _password: String) {
+            self.jobs.borrow_mut().validations.push((seq, id));
+        }
+
+        fn try_results(&mut self) -> Vec<WorkerResult> {
+            self.jobs.borrow_mut().results.drain(..).collect()
         }
     }
 
@@ -439,13 +460,9 @@ mod tests {
     #[test]
     fn live_backend_applies_utf8_and_edit_keys_until_answer() {
         let dir = temp_dir("keys");
-        let mut backend = LivePromptBackend::with_parts(
+        let mut backend = LivePromptBackend::with_dispatcher(
             DialogState::with_home(dir.clone()),
-            Box::new(Probe {
-                result: false,
-                calls: Rc::new(RefCell::new(0)),
-            }),
-            Box::new(Validator),
+            Box::new(BackgroundDispatcher::new()),
             dir.clone(),
         );
         let step = backend
@@ -473,13 +490,9 @@ mod tests {
     #[test]
     fn live_backend_routes_pointer_click_to_confirm_dialog() {
         let dir = temp_dir("pointer");
-        let mut backend = LivePromptBackend::with_parts(
+        let mut backend = LivePromptBackend::with_dispatcher(
             DialogState::with_home(dir.clone()),
-            Box::new(Probe {
-                result: false,
-                calls: Rc::new(RefCell::new(0)),
-            }),
-            Box::new(Validator),
+            Box::new(BackgroundDispatcher::new()),
             dir.clone(),
         );
         assert_eq!(
@@ -511,14 +524,10 @@ mod tests {
     #[test]
     fn live_backend_cache_watch_advances_through_tick_deadline() {
         let dir = temp_dir("watch");
-        let calls = Rc::new(RefCell::new(0));
-        let mut backend = LivePromptBackend::with_parts(
+        let (dispatcher, jobs) = ManualDispatcher::new();
+        let mut backend = LivePromptBackend::with_dispatcher(
             DialogState::with_home(dir.clone()),
-            Box::new(Probe {
-                result: true,
-                calls: Rc::clone(&calls),
-            }),
-            Box::new(Validator),
+            Box::new(dispatcher),
             dir.clone(),
         );
         let payload = ApprovePayload {
@@ -532,13 +541,123 @@ mod tests {
             cache_valid: None,
         };
         assert_eq!(backend.approve(payload).unwrap(), BackendStep::Pending);
-        assert_eq!(*calls.borrow(), 1);
-        assert_eq!(backend.next_deadline_ms(), Some(20_000));
-        backend.tick(20_000).unwrap();
-        assert_eq!(*calls.borrow(), 2);
+        let probe = jobs.borrow().probes[0];
+        assert_eq!(probe.2, CacheProbePurpose::Initial);
+        assert_eq!(backend.next_deadline_ms(), Some(WORKER_POLL_INTERVAL_MS));
+        jobs.borrow_mut().results.push_back(WorkerResult::Probed {
+            seq: probe.0,
+            id: probe.1,
+            purpose: probe.2,
+            valid: true,
+        });
+        backend.tick(10).unwrap();
         assert!(backend.window_state().unwrap().cache_mode);
-        assert_eq!(backend.next_deadline_ms(), Some(40_000));
+        assert_eq!(backend.next_deadline_ms(), Some(20_010));
+        backend.tick(20_010).unwrap();
+        let watch = jobs.borrow().probes[1];
+        assert_eq!(watch.2, CacheProbePurpose::Watch);
+        jobs.borrow_mut().results.push_back(WorkerResult::Probed {
+            seq: watch.0,
+            id: watch.1,
+            purpose: watch.2,
+            valid: false,
+        });
+        backend.tick(20_020).unwrap();
+        assert!(backend.window_state().unwrap().entry_visible);
+        assert_eq!(
+            backend.window_state().unwrap().note.as_ref().unwrap().text,
+            crate::system::CACHE_EXPIRED_NOTE
+        );
         assert!(backend.window_state().unwrap().approve_error.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_backend_validation_runs_off_loop_and_ignores_late_results() {
+        let dir = temp_dir("async-validate");
+        let (dispatcher, jobs) = ManualDispatcher::new();
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(dispatcher),
+            dir.clone(),
+        );
+        let payload = ApprovePayload {
+            title: None,
+            commands: vec![ApproveCommand {
+                command: "echo ok".into(),
+                justification: None,
+            }],
+            justification: None,
+            error: None,
+            cache_valid: Some(false),
+        };
+        assert_eq!(backend.approve(payload).unwrap(), BackendStep::Pending);
+        let state = backend.window_state_mut().unwrap();
+        for ch in "fixture-pass".chars() {
+            state.insert_char(ch);
+        }
+        let key_event = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff0d),
+            utf8: Some("\r".into()),
+            pressed: true,
+            modifiers: KeyModifiers::default(),
+        };
+        assert!(backend.handle_window_event(&key_event, 100));
+        assert_eq!(backend.take_answer(), None);
+        assert_eq!(jobs.borrow().validations.len(), 1);
+        let job = jobs.borrow().validations[0];
+        let state = backend.window_state().unwrap();
+        assert!(state.validating);
+        assert!(state.locked);
+        assert!(state.spinner_visible);
+        assert_eq!(
+            backend.next_deadline_ms(),
+            Some(100 + WORKER_POLL_INTERVAL_MS)
+        );
+        backend
+            .tick(100 + crate::system::VALIDATION_TIMEOUT_MS)
+            .unwrap();
+        let state = backend.window_state().unwrap();
+        assert!(!state.validating);
+        assert!(state.entry_red_error);
+        assert_eq!(state.attempts, 1);
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: job.0,
+                id: job.1,
+                result: ValidationResult::success(),
+            });
+        backend.tick(8_200).unwrap();
+        assert_eq!(backend.take_answer(), None);
+        assert_eq!(backend.window_state().unwrap().attempts, 1);
+        for ch in "fixture-pass".chars() {
+            backend.window_state_mut().unwrap().insert_char(ch);
+        }
+        assert!(backend.handle_window_event(&key_event, 8_300));
+        assert_eq!(jobs.borrow().validations.len(), 2);
+        let second = jobs.borrow().validations[1];
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: second.0,
+                id: second.1,
+                result: ValidationResult::success(),
+            });
+        backend.tick(8_310).unwrap();
+        let Some(Ok(PromptAnswer::Approved(ApproveResult::Approve {
+            password_file: Some(path),
+        }))) = backend.take_answer()
+        else {
+            panic!("expected approval after late result was discarded");
+        };
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

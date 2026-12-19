@@ -151,13 +151,17 @@ mod tests {
     use crate::dialog::{
         ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload,
     };
-    use crate::state::DialogState;
-    use crate::system::{PasswordValidator, SudoProbe, ValidationResult};
+    use crate::state::{CacheProbePurpose, DialogState};
+    use crate::system::ValidationResult;
+    use crate::worker::{SystemDispatcher, WorkerResult};
     use serde_json::json;
     use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tinshell_app::{AppEnv, AppIdentity, KeyModifiers, Service, WindowEvent, WindowId};
     use tinshell_ipc::{Call, Reply};
@@ -265,17 +269,28 @@ mod tests {
         }
     }
 
-    struct NoProbe;
-    impl SudoProbe for NoProbe {
-        fn cache_valid(&mut self) -> bool {
-            false
-        }
+    #[derive(Default)]
+    struct ManualJobs {
+        probes: Vec<(u64, u64, CacheProbePurpose)>,
+        validations: Vec<(u64, u64)>,
+        results: VecDeque<WorkerResult>,
     }
 
-    struct NoValidator;
-    impl PasswordValidator for NoValidator {
-        fn validate(&mut self, _password: &str) -> ValidationResult {
-            ValidationResult::failure("Authentication failure")
+    struct ManualDispatcher {
+        jobs: Arc<Mutex<ManualJobs>>,
+    }
+
+    impl SystemDispatcher for ManualDispatcher {
+        fn probe_cache(&mut self, seq: u64, id: u64, purpose: CacheProbePurpose) {
+            self.jobs.lock().unwrap().probes.push((seq, id, purpose));
+        }
+
+        fn validate_password(&mut self, seq: u64, id: u64, _password: String) {
+            self.jobs.lock().unwrap().validations.push((seq, id));
+        }
+
+        fn try_results(&mut self) -> Vec<WorkerResult> {
+            self.jobs.lock().unwrap().results.drain(..).collect()
         }
     }
 
@@ -677,10 +692,9 @@ mod tests {
         let password_dir = dir.join("pw");
         std::fs::create_dir_all(&password_dir).unwrap();
         let mut app = PromptdApp::mount(env, &[]).unwrap();
-        app.set_backend(LivePromptBackend::with_parts(
+        app.set_backend(LivePromptBackend::with_dispatcher(
             DialogState::with_home(home),
-            Box::new(NoProbe),
-            Box::new(NoValidator),
+            Box::new(crate::worker::BackgroundDispatcher::new()),
             password_dir,
         ));
         let mut service = app.service().unwrap();
@@ -732,6 +746,114 @@ mod tests {
         );
         let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(response.reply, Reply::text("secret"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn approve_probes_and_validates_off_the_service_loop_over_ipc() {
+        let (dir, env) = promptd_home();
+        let home = env.paths.home.clone();
+        let password_dir = dir.join("pw");
+        std::fs::create_dir_all(&password_dir).unwrap();
+        let jobs = Arc::new(Mutex::new(ManualJobs::default()));
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(LivePromptBackend::with_dispatcher(
+            DialogState::with_home(home),
+            Box::new(ManualDispatcher {
+                jobs: Arc::clone(&jobs),
+            }),
+            password_dir,
+        ));
+        let mut service = app.service().unwrap();
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        service.runtime.attach_ipc(&path).unwrap();
+        let client_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let payload = b64(r#"{"commands":[{"command":"echo ok"}]}"#);
+        std::thread::spawn(move || {
+            let argv = vec!["promptd".to_string(), "approve".to_string(), payload];
+            let response =
+                tinshell_ipc::send_call(&client_path, 11, Call::Invoke { argv }).unwrap();
+            let _ = tx.send(response);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while jobs.lock().unwrap().probes.is_empty() && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(service.state.pending_reply.is_some());
+        assert!(!service.state.dialog_state().unwrap().visible);
+        assert!(rx.try_recv().is_err());
+        let probe = jobs.lock().unwrap().probes[0];
+        assert_eq!(probe.2, CacheProbePurpose::Initial);
+        assert!(service.state.backend.next_deadline_ms().is_some());
+        jobs.lock()
+            .unwrap()
+            .results
+            .push_back(WorkerResult::Probed {
+                seq: probe.0,
+                id: probe.1,
+                purpose: probe.2,
+                valid: false,
+            });
+        while !service.state.dialog_state().unwrap().visible && Instant::now() < deadline {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(service.state.dialog_state().unwrap().entry_visible);
+        service
+            .state
+            .dialog_state_mut()
+            .unwrap()
+            .type_text("fixture-pass");
+        let window = WindowId(1);
+        service.state.handle_window_event(
+            &WindowEvent::Key {
+                window,
+                keycode: 0,
+                keysym: Some(0xff0d),
+                utf8: Some("\r".into()),
+                pressed: true,
+                modifiers: KeyModifiers::default(),
+            },
+            10,
+        );
+        assert_eq!(jobs.lock().unwrap().validations.len(), 1);
+        assert_eq!(jobs.lock().unwrap().probes.len(), 1);
+        let state = service.state.dialog_state().unwrap();
+        assert!(state.validating);
+        assert!(state.locked);
+        assert!(state.spinner_visible);
+        for _ in 0..4 {
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(rx.try_recv().is_err());
+        let job = jobs.lock().unwrap().validations[0];
+        jobs.lock()
+            .unwrap()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: job.0,
+                id: job.1,
+                result: ValidationResult::success(),
+            });
+        let response = loop {
+            if let Ok(response) = rx.try_recv() {
+                break response;
+            }
+            assert!(Instant::now() < deadline, "approval reply never arrived");
+            let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
+        };
+        let Reply::Json { value } = response.reply else {
+            panic!("expected approve envelope");
+        };
+        assert_eq!(value["decision"], "approve");
+        let file = value["passwordFile"].as_str().unwrap();
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"fixture-pass\n");
+        let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(&path);
     }
 }

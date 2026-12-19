@@ -12,6 +12,7 @@ pub mod render;
 pub mod state;
 pub mod system;
 pub mod ui;
+pub mod worker;
 
 pub use app::{DialogCommandKind, PromptdApp};
 pub use backend::{
