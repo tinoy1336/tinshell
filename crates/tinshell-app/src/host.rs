@@ -5,6 +5,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cairo::ImageSurface;
 use tinshell_window::session_lock_protocol::{
@@ -53,6 +55,19 @@ pub enum HostError {
     Io(#[from] std::io::Error),
 }
 
+struct RetiredBuffer {
+    buffer: wl_buffer::WlBuffer,
+    released: Arc<AtomicBool>,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameSignature {
+    width: u32,
+    height: u32,
+    hash: u64,
+}
+
 struct HostWindow {
     surface: wl_surface::WlSurface,
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
@@ -66,6 +81,9 @@ struct HostWindow {
     configured: bool,
     visible: bool,
     buffer: Option<wl_buffer::WlBuffer>,
+    buffer_released: Option<Arc<AtomicBool>>,
+    retired_buffers: Vec<RetiredBuffer>,
+    last_frame: Option<FrameSignature>,
     shm_file: Option<File>,
     shm_path: Option<PathBuf>,
     buffer_generation: u64,
@@ -107,11 +125,14 @@ impl Drop for HostShared {
         {
             seat.release();
         }
-        let paths: Vec<PathBuf> = self
+        let mut paths: Vec<PathBuf> = self
             .windows
             .values()
             .filter_map(|window| window.shm_path.clone())
             .collect();
+        for window in self.windows.values() {
+            paths.extend(window.retired_buffers.iter().map(|slot| slot.path.clone()));
+        }
         for path in paths {
             let _ = fs::remove_file(path);
         }
@@ -246,6 +267,9 @@ pub(crate) fn create_window(
         configured: false,
         visible: true,
         buffer: None,
+        buffer_released: None,
+        retired_buffers: Vec::new(),
+        last_frame: None,
         shm_file: None,
         shm_path: None,
         buffer_generation: 0,
@@ -391,6 +415,32 @@ fn surface_bytes(surface: &ImageSurface) -> Result<(Vec<u8>, i32), HostError> {
     Ok((bytes, stride))
 }
 
+fn frame_signature(width: u32, height: u32, bytes: &[u8]) -> FrameSignature {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    FrameSignature {
+        width,
+        height,
+        hash,
+    }
+}
+
+fn cleanup_retired_buffers(window: &mut HostWindow) {
+    let mut keep = Vec::new();
+    for slot in window.retired_buffers.drain(..) {
+        if slot.released.load(Ordering::Acquire) {
+            slot.buffer.destroy();
+            let _ = fs::remove_file(slot.path);
+        } else {
+            keep.push(slot);
+        }
+    }
+    window.retired_buffers = keep;
+}
+
 /// Upload an ARGB32 Cairo surface to a wl_shm buffer and commit it.
 pub(crate) fn present(
     shared: &mut HostShared,
@@ -401,16 +451,26 @@ pub(crate) fn present(
 ) -> Result<(), HostError> {
     let shm = shared.shm.clone().ok_or(HostError::NotConnected)?;
     let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
+    {
+        let window = shared
+            .windows
+            .get(&id)
+            .ok_or(HostError::UnknownWindow(id))?;
+        if !window.configured {
+            return Err(HostError::NotConfigured(id));
+        }
+        if !window.visible {
+            return Ok(());
+        }
+    }
     let (bytes, stride) = surface_bytes(surface)?;
-    fs::create_dir_all(shm_dir)?;
+    let signature = frame_signature(surface.width() as u32, surface.height() as u32, &bytes);
     let window = shared
         .windows
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
-    if !window.configured {
-        return Err(HostError::NotConfigured(id));
-    }
-    if !window.visible {
+    cleanup_retired_buffers(window);
+    if window.last_frame == Some(signature) {
         return Ok(());
     }
     window.buffer_generation += 1;
@@ -421,7 +481,9 @@ pub(crate) fn present(
         window.buffer_generation,
         surface.width()
     ));
+    fs::create_dir_all(shm_dir)?;
     let file = create_shm_file(&path, &bytes)?;
+    let released = Arc::new(AtomicBool::new(false));
     let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
@@ -430,7 +492,7 @@ pub(crate) fn present(
         stride,
         wl_shm::Format::Argb8888,
         qh,
-        (),
+        Arc::clone(&released),
     );
     pool.destroy();
     window.surface.attach(Some(&buffer), 0, 0);
@@ -438,13 +500,26 @@ pub(crate) fn present(
         .surface
         .damage(0, 0, surface.width(), surface.height());
     window.surface.commit();
-    if let Some(old_buffer) = window.buffer.replace(buffer) {
-        old_buffer.destroy();
+    if let Some(old_buffer) = window.buffer.take() {
+        let old_released = window
+            .buffer_released
+            .take()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+        if let Some(old_path) = window.shm_path.take() {
+            window.retired_buffers.push(RetiredBuffer {
+                buffer: old_buffer,
+                released: old_released,
+                path: old_path,
+            });
+        } else {
+            old_buffer.destroy();
+        }
     }
-    if let Some(old_path) = window.shm_path.replace(path) {
-        let _ = fs::remove_file(old_path);
-    }
+    window.buffer = Some(buffer);
+    window.buffer_released = Some(released);
     window.shm_file = Some(file);
+    window.shm_path = Some(path);
+    window.last_frame = Some(signature);
     let _ = compositor;
     Ok(())
 }
@@ -491,6 +566,10 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     }
     if let Some(buffer) = window.buffer {
         buffer.destroy();
+    }
+    for slot in window.retired_buffers {
+        slot.buffer.destroy();
+        let _ = fs::remove_file(slot.path);
     }
     window.surface.destroy();
     if let Some(path) = window.shm_path {
@@ -600,8 +679,22 @@ delegate_noop!(LoopData: ignore wl_compositor::WlCompositor);
 delegate_noop!(LoopData: ignore wl_surface::WlSurface);
 delegate_noop!(LoopData: ignore wl_shm::WlShm);
 delegate_noop!(LoopData: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(LoopData: ignore wl_buffer::WlBuffer);
 delegate_noop!(LoopData: ignore wl_region::WlRegion);
+
+impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for LoopData {
+    fn event(
+        _state: &mut Self,
+        _buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        released: &Arc<AtomicBool>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            released.store(true, Ordering::Release);
+        }
+    }
+}
 delegate_noop!(LoopData: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, WindowId> for LoopData {
