@@ -153,6 +153,7 @@ mod tests {
     };
     use crate::state::{CacheProbePurpose, DialogState};
     use crate::system::ValidationResult;
+    use crate::test_support::ShortTempDir;
     use crate::worker::{SystemDispatcher, WorkerResult};
     use serde_json::json;
     use std::cell::RefCell;
@@ -168,7 +169,6 @@ mod tests {
     use tinshell_paths::{MapEnv, Paths};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
-    static SOCKET_COUNTER: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Debug, Default)]
     struct Calls {
@@ -337,14 +337,9 @@ mod tests {
         (app.service().unwrap(), calls)
     }
 
-    fn socket_path() -> std::path::PathBuf {
-        let n = SOCKET_COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("v2-promptd-ipc-{}-{n}.sock", std::process::id()))
-    }
-
     fn call(service: &mut Service<PromptdApp>, argv: &[&str]) -> Reply {
-        let path = socket_path();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("call");
+        let path = sockets.join("ipc.sock");
         service.runtime.attach_ipc(&path).unwrap();
         let client_path = path.clone();
         let args: Vec<String> = argv.iter().map(|part| (*part).to_string()).collect();
@@ -356,7 +351,6 @@ mod tests {
             let _ = service.poll(Some(Duration::from_millis(5))).unwrap();
         }
         let response = handle.join().unwrap();
-        let _ = std::fs::remove_file(&path);
         response.reply
     }
 
@@ -655,8 +649,8 @@ mod tests {
             answer: Rc::clone(&answer),
         });
         let mut service = app.service().unwrap();
-        let path = socket_path();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("deferred");
+        let path = sockets.join("ipc.sock");
         service.runtime.attach_ipc(&path).unwrap();
         let client_path = path.clone();
         let (tx, rx) = mpsc::channel();
@@ -682,7 +676,6 @@ mod tests {
         let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(response.id, 5);
         assert_eq!(response.reply, Reply::text("late answer"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -698,8 +691,8 @@ mod tests {
             password_dir,
         ));
         let mut service = app.service().unwrap();
-        let path = socket_path();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("live");
+        let path = sockets.join("ipc.sock");
         service.runtime.attach_ipc(&path).unwrap();
         let client_path = path.clone();
         let (tx, rx) = mpsc::channel();
@@ -746,7 +739,6 @@ mod tests {
         );
         let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(response.reply, Reply::text("secret"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -765,8 +757,8 @@ mod tests {
             password_dir,
         ));
         let mut service = app.service().unwrap();
-        let path = socket_path();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("approve");
+        let path = sockets.join("ipc.sock");
         service.runtime.attach_ipc(&path).unwrap();
         let client_path = path.clone();
         let (tx, rx) = mpsc::channel();
@@ -854,6 +846,5 @@ mod tests {
         );
         assert_eq!(std::fs::read(file).unwrap(), b"fixture-pass\n");
         let _ = std::fs::remove_file(file);
-        let _ = std::fs::remove_file(&path);
     }
 }

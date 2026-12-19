@@ -150,20 +150,10 @@ pub fn parse_workspace_id(raw: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
     use tinshell_paths::MapEnv;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_socket() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "tinshell-hypr-test-{}-{n}.sock",
-            std::process::id()
-        ))
-    }
 
     #[test]
     fn resolves_socket_paths_from_environment() {
@@ -222,8 +212,8 @@ mod tests {
 
     #[test]
     fn queries_a_command_socket() {
-        let path = temp_socket();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("dispatch");
+        let path = sockets.join("cmd.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server_path = path.clone();
         let handle = thread::spawn(move || {
@@ -241,13 +231,12 @@ mod tests {
         let reply = client.dispatch("workspace 2").unwrap();
         handle.join().unwrap();
         assert_eq!(reply, "ok");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn dispatch_rejects_non_ok_reply() {
-        let path = temp_socket();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("reject");
+        let path = sockets.join("cmd.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -265,6 +254,5 @@ mod tests {
             error,
             ServiceError::Failed("hyprland: Invalid dispatcher".to_string())
         );
-        let _ = std::fs::remove_file(&path);
     }
 }

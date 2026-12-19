@@ -19,6 +19,9 @@ pub mod runtime;
 pub mod service;
 pub mod timers;
 
+#[cfg(test)]
+mod test_support;
+
 pub use bridge::{
     BridgeError, WindowApplication, WindowBinding, WindowBridge, WindowPresenter, event_window,
 };

@@ -659,21 +659,9 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicU32;
     use tinshell_services::dbus::HEADER_MEMBER;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_socket(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let base = std::env::temp_dir().join("willc-scratch");
-        let _ = std::fs::create_dir_all(&base);
-        base.join(format!(
-            "tinshell-polkit-bus-{}-{n}-{name}.sock",
-            std::process::id()
-        ))
-    }
 
     #[test]
     fn bus_address_parsing_handles_paths_and_percent_escapes() {
@@ -714,8 +702,8 @@ mod tests {
 
     #[test]
     fn connection_handshakes_calls_and_replies_to_incoming_calls() {
-        let path = temp_socket("fake");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("bus-fake");
+        let path = sockets.join("bus.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -807,13 +795,12 @@ mod tests {
         assert!(!call.invocation.reply_ok());
         server.join().unwrap();
         connection.shutdown();
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn method_error_replies_become_call_errors_and_closed_calls_fail() {
-        let path = temp_socket("error");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("bus-error");
+        let path = sockets.join("bus.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -875,7 +862,6 @@ mod tests {
         );
         connection.shutdown();
         server.join().unwrap();
-        let _ = std::fs::remove_file(&path);
     }
 
     fn bare_header(msg_type: u8, serial: u32, body_len: u32) -> Vec<u8> {

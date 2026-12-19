@@ -21,6 +21,8 @@ pub mod zoom;
 
 #[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod test_support;
 
 pub use active::ActiveMedia;
 pub use app::{BackendFactory, MediaApp, MediaWindow};

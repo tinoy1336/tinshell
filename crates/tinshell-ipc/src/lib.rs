@@ -22,6 +22,9 @@ pub mod frame;
 pub mod protocol;
 pub mod router;
 
+#[cfg(test)]
+mod test_support;
+
 pub use client::{ClientError, exchange, send_call, send_request};
 pub use frame::{MAX_FRAME_BYTES, PROTOCOL_VERSION, read_frame, write_frame};
 pub use protocol::{

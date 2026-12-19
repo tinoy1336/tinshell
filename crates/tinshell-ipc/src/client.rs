@@ -75,16 +75,9 @@ mod tests {
     use super::*;
     use crate::frame::read_frame;
     use crate::protocol::Reply;
+    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_socket() -> std::path::PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("tinshell-ipc-test-{}-{n}.sock", std::process::id()))
-    }
 
     #[test]
     fn exchange_round_trips_request_and_reply() {
@@ -143,8 +136,8 @@ mod tests {
 
     #[test]
     fn send_request_talks_over_a_unix_socket() {
-        let path = temp_socket();
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("client-send");
+        let path = sockets.join("ipc.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -156,6 +149,5 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(response.id, 12);
         assert_eq!(response.reply, Reply::json(serde_json::json!({"ok": true})));
-        let _ = std::fs::remove_file(&path);
     }
 }

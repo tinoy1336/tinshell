@@ -11,6 +11,9 @@ pub mod render;
 pub mod request;
 pub mod window;
 
+#[cfg(test)]
+mod test_support;
+
 pub use app::{LAZY_START, PortalApp, attach_service};
 pub use chooser::{ChooserMode, ChooserOptions, Filter, FilterRule, FilterRuleKind};
 pub use config::{PortalAppearance, PortalSettings, PortalWindowConfig, defaults, open, schema};

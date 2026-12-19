@@ -339,6 +339,7 @@ mod tests {
 
     use crate::bridge::{WindowApplication, WindowBinding, WindowBridge};
     use crate::event::{ServiceEvent, WindowEvent};
+    use crate::test_support::ShortTempDir;
     use serde_json::json;
     use tinshell_window::{SessionLockSpec, WindowSpec};
 
@@ -383,18 +384,14 @@ mod tests {
     #[test]
     fn runtime_poll_without_work_waits_for_timeout() {
         let mut runtime = Runtime::new().unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("tinshell-runtime-idle-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        runtime.attach_ipc(&dir.join("ipc.sock")).unwrap();
+        let sockets = ShortTempDir::new("runtime-idle");
+        runtime.attach_ipc(&sockets.join("ipc.sock")).unwrap();
         let _ = runtime.poll(Some(Duration::ZERO)).unwrap();
         let started = Instant::now();
         let events = runtime.poll(Some(Duration::from_millis(30))).unwrap();
         assert!(events.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(20));
         drop(runtime);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

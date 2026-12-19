@@ -356,19 +356,9 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicU32;
     use std::thread;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_socket(name: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "tinshell-polkit-prompt-{}-{n}-{name}.sock",
-            std::process::id()
-        ))
-    }
 
     fn serve_ping(stream: &mut UnixStream) {
         let probe: Request = read_frame(stream, MAX_FRAME_BYTES).unwrap();
@@ -446,8 +436,8 @@ mod tests {
 
     #[test]
     fn input_reply_text_returns_password_and_error_reply_dismisses() {
-        let path = temp_socket("text");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("prompt-text");
+        let path = sockets.join("text.sock");
         let handle = respond_with(&path, Reply::text("hunter2"));
         let client = IpcPromptClient::from_sockets(vec![path.clone()]);
         let request = PromptRequest::for_password("a", "b", "c");
@@ -457,10 +447,8 @@ mod tests {
             PromptOutcome::Password("hunter2".to_string())
         );
         handle.join().unwrap();
-        let _ = std::fs::remove_file(&path);
 
-        let path = temp_socket("error");
-        let _ = std::fs::remove_file(&path);
+        let path = sockets.join("error.sock");
         let handle = respond_with(
             &path,
             Reply::error(tinshell_ipc::ErrorKind::Cancelled, "cancelled"),
@@ -472,16 +460,14 @@ mod tests {
             PromptOutcome::Dismissed("error: cancelled".to_string())
         );
         handle.join().unwrap();
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn missing_sockets_fall_back_in_order_and_report_unavailable() {
-        let good = temp_socket("fallback");
-        let _ = std::fs::remove_file(&good);
+        let sockets = ShortTempDir::new("prompt-fallback");
+        let good = sockets.join("good.sock");
         let handle = respond_with(&good, Reply::text("pw"));
-        let missing = temp_socket("missing");
-        let _ = std::fs::remove_file(&missing);
+        let missing = sockets.join("missing.sock");
         let client = IpcPromptClient::from_sockets(vec![missing.clone(), good.clone()]);
         let prompt = client
             .open_input(&PromptRequest::for_password("a", "b", "c"))
@@ -491,7 +477,6 @@ mod tests {
             PromptOutcome::Password("pw".to_string())
         );
         handle.join().unwrap();
-        let _ = std::fs::remove_file(&good);
 
         let client = IpcPromptClient::from_sockets(vec![missing]);
         match client.open_input(&PromptRequest::for_password("a", "b", "c")) {
@@ -544,10 +529,9 @@ mod tests {
     #[test]
     fn socket_without_promptd_falls_back_to_the_hosting_instance() {
         use tinshell_ipc::ErrorKind;
-        let empty = temp_socket("empty-instance");
-        let good = temp_socket("hosting-instance");
-        let _ = std::fs::remove_file(&empty);
-        let _ = std::fs::remove_file(&good);
+        let sockets = ShortTempDir::new("prompt-hosted");
+        let empty = sockets.join("empty.sock");
+        let good = sockets.join("good.sock");
         let empty_listener = UnixListener::bind(&empty).unwrap();
         let good_listener = UnixListener::bind(&good).unwrap();
         let empty_server = thread::spawn(move || {
@@ -578,17 +562,14 @@ mod tests {
         );
         empty_server.join().unwrap();
         good_server.join().unwrap();
-        let _ = std::fs::remove_file(&empty);
-        let _ = std::fs::remove_file(&good);
     }
 
     #[test]
     fn close_falls_back_when_the_first_instance_does_not_host_promptd() {
         use tinshell_ipc::ErrorKind;
-        let empty = temp_socket("close-empty");
-        let good = temp_socket("close-good");
-        let _ = std::fs::remove_file(&empty);
-        let _ = std::fs::remove_file(&good);
+        let sockets = ShortTempDir::new("prompt-close");
+        let empty = sockets.join("empty.sock");
+        let good = sockets.join("good.sock");
         let empty_listener = UnixListener::bind(&empty).unwrap();
         let good_listener = UnixListener::bind(&good).unwrap();
         let empty_server = thread::spawn(move || {
@@ -626,14 +607,12 @@ mod tests {
                 argv: vec!["promptd".to_string(), "close".to_string()]
             }
         );
-        let _ = std::fs::remove_file(&empty);
-        let _ = std::fs::remove_file(&good);
     }
 
     #[test]
     fn timeout_and_kill_are_bounded_and_close_requests_are_sent() {
-        let path = temp_socket("slow");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("prompt-slow");
+        let path = sockets.join("slow.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -654,6 +633,5 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         prompt.kill();
         let _ = server.join();
-        let _ = std::fs::remove_file(&path);
     }
 }

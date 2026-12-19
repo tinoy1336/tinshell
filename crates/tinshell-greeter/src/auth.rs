@@ -244,6 +244,7 @@ fn transport_error(card: &mut LoginCardState, message: &str) -> LoginOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use tinshell_services::greetd::{GreetdError, Request};
     use tinshell_services::pam::PamOutcome;
 
@@ -600,12 +601,7 @@ mod tests {
 
         use tinshell_services::greetd::{GreetdClient, read_request, write_response};
 
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-greeter-greetd-flow-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ShortTempDir::new("greetd-flow");
         let socket = dir.join("greetd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
@@ -656,6 +652,5 @@ mod tests {
             ]
         );
         assert!(card.busy);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

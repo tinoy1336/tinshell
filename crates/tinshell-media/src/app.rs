@@ -1411,6 +1411,7 @@ impl ConfigApp for MediaApp {
 mod tests {
     use super::*;
     use crate::pipeline::SimulatedBackend;
+    use crate::test_support::ShortTempDir;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use tinshell_app::AppIdentity;
@@ -1929,15 +1930,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn start_dbus_fixture(name: &str) -> (std::process::Child, std::path::PathBuf, String) {
+    struct DbusFixture {
+        child: std::process::Child,
+        _dir: ShortTempDir,
+        address: String,
+    }
+
+    impl Drop for DbusFixture {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn start_dbus_fixture(name: &str) -> DbusFixture {
         use std::process::{Command, Stdio};
-        let dir =
-            std::env::temp_dir().join(format!("tinshell-media-dbus-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ShortTempDir::new(name);
         let sock = dir.join("bus.sock");
         let address = format!("unix:path={}", sock.display());
-        let stderr = std::fs::File::create(dir.join("dbus.stderr")).unwrap();
+        let stderr_path = dir.join("dbus.stderr");
+        let stderr = std::fs::File::create(&stderr_path).unwrap();
         let mut child = Command::new("dbus-daemon")
             .args([
                 "--session",
@@ -1962,8 +1974,21 @@ mod tests {
         let printed = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap_or_default();
-        assert!(printed.starts_with("unix:path="), "dbus-daemon address");
-        (child, dir, printed)
+        if !printed.starts_with("unix:path=") {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            drop(dir);
+            panic!(
+                "private dbus-daemon did not report an address (stderr: {})",
+                detail.trim()
+            );
+        }
+        DbusFixture {
+            child,
+            _dir: dir,
+            address: printed,
+        }
     }
 
     fn start_fake_portal(address: String, uri: String) -> mpsc::Receiver<String> {
@@ -2050,13 +2075,13 @@ mod tests {
     fn empty_window_raises_portal_prompt_and_loads_the_picked_file() {
         let dir = scratch("portal-pick");
         let image = photo(&dir);
-        let (mut daemon, dbus_dir, address) = start_dbus_fixture("picker");
-        let ready = start_fake_portal(address.clone(), format!("file://{image}"));
+        let daemon = start_dbus_fixture("picker");
+        let ready = start_fake_portal(daemon.address.clone(), format!("file://{image}"));
         let _ = ready
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         let mut state = app(&dir);
-        state.set_picker_bus_address(Some(address));
+        state.set_picker_bus_address(Some(daemon.address.clone()));
         state.open_path(None).unwrap();
         let id = state.active_window_id().unwrap();
         assert!(state.window_state(id).unwrap().empty);
@@ -2084,9 +2109,7 @@ mod tests {
             state.window_state(id).unwrap().mode,
             MediaWindowMode::Viewer
         );
-        let _ = daemon.kill();
-        let _ = daemon.wait();
-        let _ = std::fs::remove_dir_all(dbus_dir);
+        drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

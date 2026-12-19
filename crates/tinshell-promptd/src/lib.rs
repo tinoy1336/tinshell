@@ -16,6 +16,8 @@ pub mod worker;
 
 #[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod test_support;
 
 pub use app::{DialogCommandKind, PromptdApp};
 pub use backend::{

@@ -18,6 +18,9 @@ pub mod tools;
 pub mod window;
 
 #[cfg(test)]
+mod test_support;
+
+#[cfg(test)]
 mod reference_tests;
 
 pub use app::AnnotateApp;

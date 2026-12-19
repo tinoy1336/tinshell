@@ -21,6 +21,9 @@ pub mod strip;
 pub mod theme;
 pub mod window;
 
+#[cfg(test)]
+mod test_support;
+
 pub use app::GreeterApp;
 pub use auth::{LoginFlow, LoginOutcome, LoginStep, interpret_response};
 pub use auth_failure::{

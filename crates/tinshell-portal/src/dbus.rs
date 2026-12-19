@@ -669,6 +669,7 @@ impl PortalDbus {
 mod tests {
     use super::*;
     use crate::request::PortalBackend;
+    use crate::test_support::ShortTempDir;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use tinshell_paths::{MapEnv, Paths};
@@ -676,18 +677,13 @@ mod tests {
 
     struct BusGuard {
         child: Child,
-        dir: std::path::PathBuf,
+        dir: ShortTempDir,
         address: String,
     }
 
     impl BusGuard {
         fn start(name: &str) -> Self {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static COUNTER: AtomicU32 = AtomicU32::new(1);
-            let base = std::env::temp_dir().join(format!("tinshell-portal-{}", std::process::id()));
-            let dir = base.join(format!("{}-{name}", COUNTER.fetch_add(1, Ordering::SeqCst)));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = ShortTempDir::new(name);
             let sock = dir.join("bus.sock");
             let address = format!("unix:path={}", sock.display());
             let stderr_path = dir.join("dbus.stderr");
@@ -721,7 +717,7 @@ mod tests {
                 let _ = child.kill();
                 let _ = child.wait();
                 let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                let _ = std::fs::remove_dir_all(&dir);
+                drop(dir);
                 panic!(
                     "private dbus-daemon did not report an address (stderr: {})",
                     detail.trim()
@@ -739,7 +735,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 

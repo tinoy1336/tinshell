@@ -20,6 +20,8 @@ mod shadow;
 pub mod state;
 pub mod style;
 mod svg_icon;
+#[cfg(test)]
+mod test_support;
 pub mod v1_render;
 
 pub use app::{NotificationsApp, NotifyAction, NotifyWithAction, SimpleNotification};

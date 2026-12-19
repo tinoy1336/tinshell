@@ -485,38 +485,13 @@ pub fn serve_connection(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
 
     use serde_json::{Value, json};
 
     use super::*;
     use crate::domains::{Domain, unknown};
-
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let id = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir().join(format!(
-                "tinshell-applets-{label}-{}-{id}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::test_support::ShortTempDir;
 
     struct EchoDomain;
 
@@ -794,7 +769,7 @@ mod tests {
 
     #[test]
     fn listener_sets_mode_and_inherits_directory_group() {
-        let temp = TempDir::new("mode");
+        let temp = ShortTempDir::new("mode");
         let _ = fs::set_permissions(&temp.path, fs::Permissions::from_mode(SOCKET_DIR_MODE));
         let path = temp.path.join("applets.sock");
         let listener = AppletsListener::bind(&path).unwrap();
@@ -809,7 +784,7 @@ mod tests {
 
     #[test]
     fn listener_replaces_stale_socket_and_preserves_non_sockets() {
-        let temp = TempDir::new("stale");
+        let temp = ShortTempDir::new("stale");
         let path = temp.path.join("applets.sock");
         let stale = UnixListener::bind(&path).unwrap();
         drop(stale);
@@ -840,7 +815,7 @@ mod tests {
 
     #[test]
     fn listener_accepts_and_serves_frames_with_peer_credentials() {
-        let temp = TempDir::new("serve");
+        let temp = ShortTempDir::new("serve");
         let path = temp.path.join("applets.sock");
         let listener = AppletsListener::bind(&path).unwrap();
         let client_path = path.clone();

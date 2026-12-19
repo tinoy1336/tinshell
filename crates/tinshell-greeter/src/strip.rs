@@ -537,22 +537,15 @@ pub fn probe_session_media(
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::thread;
 
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::ShortTempDir;
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn scratch_dir() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("tinshell-greeter-strip-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch_dir() -> ShortTempDir {
+        ShortTempDir::new("strip")
     }
 
     #[test]
@@ -639,7 +632,6 @@ mod tests {
         std::fs::write(&stat, "cpu  1 2 3\n").unwrap();
         std::fs::write(&meminfo, "MemTotal: 1 kB\n").unwrap();
         assert!(performance_counters_readable(&stat, &meminfo));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -807,7 +799,6 @@ mod tests {
         let envelope = probe_session_media(&mut client).unwrap();
         assert_eq!(envelope, AppletEnvelope::ok(json!({"player": "mpv"})));
         server.join().unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -818,6 +809,5 @@ mod tests {
             probe_session_media(&mut client),
             Err(StripSocketError::Io(_))
         ));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

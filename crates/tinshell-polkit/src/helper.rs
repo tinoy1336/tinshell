@@ -213,20 +213,10 @@ fn time_left(deadline: Instant) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::AtomicU32;
     use std::thread;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    fn temp_socket(name: &str) -> std::path::PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "tinshell-polkit-helper-{}-{n}-{name}.sock",
-            std::process::id()
-        ))
-    }
 
     fn spawn_helper(
         path: &std::path::Path,
@@ -247,8 +237,8 @@ mod tests {
 
     #[test]
     fn helper_success_reads_user_cookie_prompt_then_success() {
-        let path = temp_socket("success");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("helper-success");
+        let path = sockets.join("helper.sock");
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = observed.clone();
         let handle = spawn_helper(&path, move |stream| {
@@ -280,13 +270,12 @@ mod tests {
             *observed.lock().unwrap(),
             vec!["alice", "cookie-1", "s3cret"]
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn helper_failure_and_eof_map_to_failure() {
-        let path = temp_socket("failure");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("helper-failure");
+        let path = sockets.join("failure.sock");
         let handle = spawn_helper(&path, |stream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let _ = read_line(&mut reader);
@@ -305,10 +294,8 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
         assert_eq!(outcome, HelperOutcome::Failure);
-        let _ = std::fs::remove_file(&path);
 
-        let path = temp_socket("eof");
-        let _ = std::fs::remove_file(&path);
+        let path = sockets.join("eof.sock");
         let handle = spawn_helper(&path, |stream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let _ = read_line(&mut reader);
@@ -329,13 +316,12 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
         assert_eq!(outcome, HelperOutcome::Failure);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn informational_lines_keep_the_conversation_going() {
-        let path = temp_socket("info");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("helper-info");
+        let path = sockets.join("helper.sock");
         let handle = spawn_helper(&path, |stream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let _ = read_line(&mut reader);
@@ -361,13 +347,12 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
         assert_eq!(outcome, HelperOutcome::Success);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn cancellation_closes_without_writing_a_password() {
-        let path = temp_socket("cancel");
-        let _ = std::fs::remove_file(&path);
+        let sockets = ShortTempDir::new("helper-cancel");
+        let path = sockets.join("helper.sock");
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = observed.clone();
@@ -399,13 +384,12 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(outcome, HelperOutcome::Cancelled);
         assert_eq!(*observed.lock().unwrap(), vec!["alice", "cookie-5", ""]);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn timeouts_and_missing_socket_are_reported() {
-        let missing = temp_socket("missing");
-        let _ = std::fs::remove_file(&missing);
+        let sockets = ShortTempDir::new("helper-timeout");
+        let missing = sockets.join("missing.sock");
         let cancel = AtomicBool::new(false);
         let error = run_at(
             &missing,
@@ -418,8 +402,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, HelperError::Connect(_)));
 
-        let path = temp_socket("timeout");
-        let _ = std::fs::remove_file(&path);
+        let path = sockets.join("helper.sock");
         let handle = spawn_helper(&path, |stream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let _ = read_line(&mut reader);
@@ -437,6 +420,5 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, HelperOutcome::Timeout);
         let _ = handle.join();
-        let _ = std::fs::remove_file(&path);
     }
 }

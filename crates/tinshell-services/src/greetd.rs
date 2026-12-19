@@ -217,18 +217,9 @@ impl<T: GreeterTransport> GreetdSession<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::os::unix::net::UnixListener;
     use std::thread;
-
-    fn scratch_socket(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-greetd-test-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("greetd.sock")
-    }
 
     #[test]
     fn json_shapes_match_the_greetd_wire_tags() {
@@ -299,7 +290,8 @@ mod tests {
 
     #[test]
     fn client_exchanges_one_frame_per_connection() {
-        let socket = scratch_socket("client");
+        let sockets = ShortTempDir::new("client");
+        let socket = sockets.join("greetd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server_path = socket.clone();
         let handle = thread::spawn(move || {
@@ -333,17 +325,16 @@ mod tests {
             }
         );
         handle.join().unwrap();
-        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 
     #[test]
     fn missing_socket_and_oversized_length_are_errors() {
-        let path = scratch_socket("missing");
+        let sockets = ShortTempDir::new("missing");
+        let path = sockets.join("greetd.sock");
         let mut client = GreetdClient::new(&path).with_timeout(Duration::from_millis(100));
         assert!(client.request(&Request::CancelSession).is_err());
         let bytes = (MAX_GREETD_FRAME as u32 + 1).to_ne_bytes();
         let error = read_response(&mut bytes.as_slice()).unwrap_err();
         assert!(matches!(error, GreetdError::LengthTooLarge(_)));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

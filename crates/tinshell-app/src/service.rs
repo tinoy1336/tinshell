@@ -171,6 +171,7 @@ impl<S> Service<S> {
 mod tests {
     use super::*;
     use crate::commands::{CommandRegistry, ping};
+    use crate::test_support::ShortTempDir;
     use serde_json::json;
     use std::time::Duration;
 
@@ -264,7 +265,8 @@ mod tests {
 
     #[test]
     fn runtime_serves_ipc_requests_through_registry() {
-        let path = std::env::temp_dir().join(format!("v2-ipc-test-{}.sock", std::process::id()));
+        let sockets = ShortTempDir::new("service-ipc");
+        let path = sockets.join("ipc.sock");
         let mut service = service();
         service.runtime.attach_ipc(&path).unwrap();
         let client_path = path.clone();
@@ -289,7 +291,6 @@ mod tests {
             Reply::json(json!({"value": 1, "args": ["x"]}))
         );
         drop(service);
-        let _ = std::fs::remove_file(path);
     }
 
     struct PendingState {

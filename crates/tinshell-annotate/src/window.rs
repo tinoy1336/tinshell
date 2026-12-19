@@ -104,6 +104,7 @@ pub fn resolve_target(target: &str, home: &Path, cwd: &Path) -> Result<PathBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use tinshell_window::WindowKind;
 
     fn scratch(name: &str) -> PathBuf {
@@ -194,7 +195,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixListener;
-            let socket_path = dir.join("sock.png");
+            let sockets = ShortTempDir::new("window-target");
+            let socket_path = sockets.join("sock.png");
             let _listener = UnixListener::bind(&socket_path).unwrap();
             assert_eq!(
                 resolve_target(&socket_path.to_string_lossy(), &home, &dir).unwrap_err(),

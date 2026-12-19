@@ -677,6 +677,7 @@ pub fn prepare_session(shared: &AgentShared, backends: &AgentBackends) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use std::sync::Mutex as StdMutex;
 
     struct FakeAuthority {
@@ -1029,7 +1030,8 @@ mod tests {
     #[test]
     fn agent_loop_runs_helper_and_logs_outcome_without_password() {
         let dir = temp_dir("success");
-        let socket = dir.join("helper.socket");
+        let sockets = ShortTempDir::new("helper-success");
+        let socket = sockets.join("helper.socket");
         let server = helper_server(&socket, "s3cret-fixture", true);
         let (mut agent, events, shared) = loop_with(&dir, socket.clone());
         let invocation = RecordingInvocation::new();
@@ -1055,7 +1057,8 @@ mod tests {
     #[test]
     fn agent_loop_maps_helper_failure_to_failed_and_hides_password() {
         let dir = temp_dir("failure");
-        let socket = dir.join("helper.socket");
+        let sockets = ShortTempDir::new("helper-failure");
+        let socket = sockets.join("helper.socket");
         let server = helper_server(&socket, "bad-fixture", false);
         let (mut agent, events, shared) = loop_with(&dir, socket);
         let invocation = RecordingInvocation::new();
@@ -1107,18 +1110,13 @@ mod tests {
 
     struct PrivateBus {
         child: std::process::Child,
-        dir: PathBuf,
+        _dir: ShortTempDir,
         address: String,
     }
 
     impl PrivateBus {
         fn start(name: &str) -> Self {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static COUNTER: AtomicU32 = AtomicU32::new(1);
-            let base = std::env::temp_dir().join(format!("tinshell-polkit-{}", std::process::id()));
-            let dir = base.join(format!("{}-{name}", COUNTER.fetch_add(1, Ordering::SeqCst)));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = ShortTempDir::new(name);
             let sock = dir.join("bus.sock");
             let address = format!("unix:path={}", sock.display());
             let stderr_path = dir.join("dbus.stderr");
@@ -1151,7 +1149,7 @@ mod tests {
                 let _ = child.kill();
                 let _ = child.wait();
                 let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                let _ = std::fs::remove_dir_all(&dir);
+                drop(dir);
                 panic!(
                     "private dbus-daemon did not report an address (stderr: {})",
                     detail.trim()
@@ -1159,7 +1157,7 @@ mod tests {
             }
             Self {
                 child,
-                dir,
+                _dir: dir,
                 address: printed,
             }
         }
@@ -1169,7 +1167,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -1391,7 +1388,8 @@ mod tests {
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let dir = temp_dir("held-e2e-loop");
-        let helper_path = dir.join("helper.socket");
+        let helper_sockets = ShortTempDir::new("held-helper");
+        let helper_path = helper_sockets.join("helper.socket");
         let helper_listener = std::os::unix::net::UnixListener::bind(&helper_path).unwrap();
         let (helper_tx, helper_rx) = mpsc::channel::<String>();
         let (release_tx, release_rx) = mpsc::channel::<()>();

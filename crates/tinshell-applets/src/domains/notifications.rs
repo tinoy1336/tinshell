@@ -87,19 +87,15 @@ impl Domain for NotificationsDomain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ShortTempDir;
     use serde_json::json;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc;
     use tinshell_ipc::{MAX_FRAME_BYTES, Response, read_frame, write_frame};
     use tinshell_paths::MapEnv;
 
-    fn test_paths(name: &str) -> Paths {
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-notifications-domain-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn test_paths(name: &str) -> (Paths, ShortTempDir) {
+        let dir = ShortTempDir::new(name);
         let env = MapEnv::new()
             .with("HOME", dir.join("home").to_string_lossy())
             .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
@@ -124,12 +120,12 @@ mod tests {
             );
         let paths = Paths::resolve(&env).unwrap();
         std::fs::create_dir_all(&paths.runtime_dir).unwrap();
-        paths
+        (paths, dir)
     }
 
     #[test]
     fn toggle_centre_at_dispatches_to_a_live_instance_socket() {
-        let paths = test_paths("dispatch");
+        let (paths, dir) = test_paths("dispatch");
         let socket = paths.instance_socket_path("shell");
         let listener = UnixListener::bind(&socket).unwrap();
         let (sent, received) = mpsc::channel();
@@ -148,7 +144,7 @@ mod tests {
                 argv: vec!["notifications".to_string(), "toggle-centre".to_string()],
             }
         );
-        let _ = std::fs::remove_dir_all(paths.runtime_dir.parent().unwrap().parent().unwrap());
+        drop(dir);
     }
 
     #[test]
