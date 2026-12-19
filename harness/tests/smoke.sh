@@ -170,4 +170,7 @@ case "$dim_out" in
 esac
 [ -s "$SCRATCH/cropped.diff.png" ] || { echo "smoke.sh: dimension diff image was not written" >&2; exit 1; }
 
+echo "== production render oracle"
+bash "$HARNESS/tests/pixel-oracle.sh"
+
 echo "SMOKE PASS"

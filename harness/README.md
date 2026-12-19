@@ -38,7 +38,8 @@ tolerances, masks or perceptual thresholds.
 | `capture/compare-gsk.sh` | Compares `Gsk.CairoRenderer` with `Gsk.GLRenderer` in a nested compositor. |
 | `fixtures/` | Pinned configs, fontconfig, font hashes, GTK settings, generated desktop entries, portal and files listings, media images, Hyprland monitor fixture and generated test data. |
 | `expected/v1/` | Committed reference captures for the captured scenarios. |
-| `tests/smoke.sh` | End-to-end smoke test for capture, zero-diff pass and failure reporting. |
+| `tests/smoke.sh` | End-to-end smoke test for capture, zero-diff pass, failure reporting and the production render oracle. |
+| `tests/pixel-oracle.sh` | Builds the workspace render binaries, renders every captured manifest scenario and compares each frame with its committed reference. |
 | `tests/make-synthetic.py` | Builds a mutated image and a cropped image for the smoke failure checks. |
 
 ## Dependencies
@@ -314,6 +315,36 @@ Generated fixtures are committed. Regenerate them with:
 ```bash
 python3 harness/fixtures/generate.py
 ```
+
+## Production render oracle
+
+```bash
+harness/tests/pixel-oracle.sh
+```
+
+The runner builds the workspace binaries in release mode and `pixdiff` in
+`harness/target/debug`, renders every captured manifest scenario under an
+isolated temporary directory with the pinned `FONTCONFIG_FILE` and
+`XDG_CACHE_HOME`, and compares each output with `harness/expected/v1/`. Any
+differing pixel, dimension mismatch, missing image or renderer failure exits
+non-zero. The temporary home, XDG directories, portal fixture root and diff
+images are removed on exit. `tests/smoke.sh` runs the oracle as part of the
+harness verification.
+
+Renderer coverage by family:
+
+| Family | Renderer path |
+| --- | --- |
+| Dock, applets, menus and clocks (232) | `dock-render` through `tinshell_dock::parity` and `menu` fixture renderers; owner migration to production renderers pending |
+| Launcher (13) | `launcher-render` through `tinshell_launcher::parity` fixture renderer; owner migration pending |
+| Notifications and centre (26) | `notifications-render` through `tinshell_notifications::parity` fixture renderer; owner migration pending |
+| Slice clocks (7) and `files-card-default` (1) | `tinshell-slice render` preview crate not linked by production apps; `files-card-default` is slice-only |
+| Portal (11) | `portal-render` builds requests through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through pointer handlers, and renders with `render_chooser_surface` |
+| Annotate (11), clipboard (9), files (10), greeter (6), keyboard (7), media (4), notes (5), promptd (24), polkit (3) | Production draw functions called by render binaries with fixture-built state |
+
+The slice crate writes `slice-clock-*` and `slice-menu-*` output names so its
+preview renders cannot overwrite or claim the production `dock-*` reference
+names. The slice menu has no committed v1 reference.
 
 ## Smoke test
 
