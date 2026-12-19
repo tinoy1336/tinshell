@@ -129,16 +129,34 @@ impl NotificationsApp {
         bus: &mut B,
         timeout_ms: u64,
     ) -> Result<bool, DbusError> {
-        let handled = match bus.next_call(std::time::Duration::from_millis(timeout_ms)) {
-            Ok(Some(call)) => match crate::daemon::handle_call(bus, self, &call, now_ms()) {
-                Ok(()) => Ok(true),
-                Err(error) => Err(error),
-            },
-            Ok(None) => Ok(false),
-            Err(error) => Err(error),
-        };
+        let mut handled = false;
+        let mut pending_error = None;
+        loop {
+            let wait = if handled {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_millis(timeout_ms)
+            };
+            match bus.next_call(wait) {
+                Ok(Some(call)) => match crate::daemon::handle_call(bus, self, &call, now_ms()) {
+                    Ok(()) => handled = true,
+                    Err(error) => {
+                        pending_error = Some(error);
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(error) => {
+                    pending_error = Some(error);
+                    break;
+                }
+            }
+        }
         let signals = crate::daemon::emit_signals(bus, self);
-        handled.and_then(|handled| signals.map(|_| handled))
+        match pending_error {
+            Some(error) => Err(error),
+            None => signals.map(|_| handled),
+        }
     }
 
     /// Mount with an explicit persistence backend and clock for tests.
@@ -1005,6 +1023,78 @@ mod tests {
         )
     }
 
+    struct PrivateBus {
+        child: std::process::Child,
+        dir: PathBuf,
+        address: String,
+    }
+
+    impl PrivateBus {
+        fn start(name: &str) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static COUNTER: AtomicU32 = AtomicU32::new(1);
+            let dir = std::env::temp_dir().join(format!(
+                "tns-dbus-{}-{}-{name}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("bus.sock");
+            let address = format!("unix:path={}", sock.display());
+            let stderr_path = dir.join("dbus.stderr");
+            let stderr = std::fs::File::create(&stderr_path).unwrap();
+            let mut child = Command::new("dbus-daemon")
+                .args([
+                    "--session",
+                    "--nofork",
+                    "--print-address=1",
+                    "--nopidfile",
+                    &format!("--address={address}"),
+                ])
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .expect("private dbus-daemon starts");
+            let stdout = child.stdout.take().unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(stdout).read_line(&mut line);
+                let _ = sender.send(line.trim().to_string());
+            });
+            let printed = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_default();
+            if !printed.starts_with("unix:path=") {
+                let _ = child.kill();
+                let _ = child.wait();
+                let detail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!(
+                    "private dbus-daemon did not report an address (stderr: {})",
+                    detail.trim()
+                );
+            }
+            Self {
+                child,
+                dir,
+                address: printed,
+            }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     fn restored_entry(id: u32, summary: &str, urgency: Urgency, time: i64) -> NotificationEntry {
         NotificationEntry {
             id,
@@ -1640,6 +1730,323 @@ mod tests {
             &pointer(PointerKind::Press(0x110), close_x, close_y),
         );
         assert_eq!(app.store.history().len(), before - 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_bus_answers_capabilities_notify_and_close_signal_through_poll_daemon() {
+        use crate::daemon::{CAPABILITIES, NOTIFICATIONS_INTERFACE, NOTIFICATIONS_PATH};
+        use std::time::{Duration, Instant};
+        use tinshell_services::dbus::{
+            DbusValue, HEADER_MEMBER, HEADER_REPLY_SERIAL, Message, NameOwner, SessionBus,
+            TYPE_METHOD_RETURN, TYPE_SIGNAL,
+        };
+
+        fn read_reply(client: &mut SessionBus, serial: u32) -> Message {
+            loop {
+                let message = client
+                    .read_message()
+                    .unwrap()
+                    .expect("reply before read timeout");
+                if message.header_u32(HEADER_REPLY_SERIAL) == Some(serial) {
+                    return message;
+                }
+            }
+        }
+
+        fn notify_values() -> Vec<DbusValue> {
+            vec![
+                DbusValue::String("fixture-app".into()),
+                DbusValue::UInt32(0),
+                DbusValue::String(String::new()),
+                DbusValue::String("E2E summary".into()),
+                DbusValue::String("E2E body".into()),
+                DbusValue::Array(Vec::new()),
+                DbusValue::Dict(Vec::new()),
+                DbusValue::Int32(-1),
+            ]
+        }
+
+        let bus = PrivateBus::start("e2e");
+        let (env, dir) = test_env("dbus-e2e");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let bus_name = app.daemon_bus_name().to_string();
+        assert!(bus_name.starts_with("org.tinshell.v2dev."));
+        let mut server = SessionBus::connect_address(&bus.address).unwrap();
+        assert!(matches!(
+            server.request_name(&bus_name).unwrap(),
+            NameOwner::PrimaryOwner | NameOwner::AlreadyOwner
+        ));
+        app.daemon_bus = Some(server);
+
+        let (phase_one_tx, phase_one_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel::<()>();
+        let address = bus.address.clone();
+        let destination = bus_name.clone();
+        let client = std::thread::spawn(move || {
+            let mut client = SessionBus::connect_address(&address).unwrap();
+            client.set_read_timeout(Duration::from_secs(5));
+            let add_match = Message::method_call(
+                1,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "AddMatch",
+                "s",
+                &[DbusValue::String(format!(
+                    "type='signal',interface='{NOTIFICATIONS_INTERFACE}',path='{NOTIFICATIONS_PATH}'"
+                ))],
+            )
+            .unwrap();
+            client.call(&add_match).unwrap();
+            let capabilities = Message::method_call(
+                2,
+                &destination,
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS_INTERFACE,
+                "GetCapabilities",
+                "",
+                &[],
+            )
+            .unwrap();
+            let notify = Message::method_call(
+                3,
+                &destination,
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS_INTERFACE,
+                "Notify",
+                "susssasa{sv}i",
+                &notify_values(),
+            )
+            .unwrap();
+            client.write_message(&capabilities).unwrap();
+            client.write_message(&notify).unwrap();
+            let capabilities_reply = read_reply(&mut client, 2);
+            assert_eq!(capabilities_reply.msg_type, TYPE_METHOD_RETURN);
+            assert_eq!(
+                capabilities_reply.body_values().unwrap(),
+                vec![DbusValue::Array(
+                    CAPABILITIES
+                        .iter()
+                        .map(|capability| DbusValue::String((*capability).into()))
+                        .collect()
+                )]
+            );
+            let notify_reply = read_reply(&mut client, 3);
+            assert_eq!(notify_reply.msg_type, TYPE_METHOD_RETURN);
+            assert_eq!(
+                notify_reply.body_values().unwrap(),
+                vec![DbusValue::UInt32(1)]
+            );
+            phase_one_tx.send(()).unwrap();
+            continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let close = Message::method_call(
+                4,
+                &destination,
+                NOTIFICATIONS_PATH,
+                NOTIFICATIONS_INTERFACE,
+                "CloseNotification",
+                "u",
+                &[DbusValue::UInt32(1)],
+            )
+            .unwrap();
+            client.write_message(&close).unwrap();
+            let close_reply = read_reply(&mut client, 4);
+            assert_eq!(close_reply.msg_type, TYPE_METHOD_RETURN);
+            assert!(close_reply.body_values().unwrap().is_empty());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let message = client
+                    .read_message()
+                    .unwrap()
+                    .expect("NotificationClosed signal before read timeout");
+                if message.msg_type == TYPE_SIGNAL
+                    && message.header_string(HEADER_MEMBER) == Some("NotificationClosed")
+                {
+                    assert_eq!(
+                        message.body_values().unwrap(),
+                        vec![DbusValue::UInt32(1), DbusValue::UInt32(3)]
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "NotificationClosed signal did not arrive"
+                );
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut handled = false;
+        let mut phase_one_done = false;
+        while Instant::now() < deadline && !phase_one_done {
+            if app.poll_daemon(0).unwrap() {
+                handled = true;
+            }
+            match phase_one_rx.try_recv() {
+                Ok(()) => phase_one_done = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if !phase_one_done {
+            let _ = continue_tx.send(());
+            let _ = client.join();
+            panic!("notification daemon did not answer GetCapabilities and Notify");
+        }
+        assert!(handled);
+        let entry = app.store.live_entry(1).expect("live notification");
+        assert_eq!(entry.summary, "E2E summary");
+        assert_eq!(app.store.popup_ids(), &[1]);
+        assert_eq!(app.persistence.load().len(), 1);
+
+        continue_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !client.is_finished() {
+            let _ = app.poll_daemon(0).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            client.is_finished(),
+            "CloseNotification exchange did not finish"
+        );
+        client.join().unwrap();
+        assert!(app.store.live_entry(1).is_none());
+        assert!(app.store.popup_ids().is_empty());
+        assert_eq!(app.store.history().len(), 1);
+        drop(bus);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn private_bus_answers_gdbus_get_capabilities_notify_and_error_calls() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        use tinshell_services::dbus::{NameOwner, SessionBus};
+
+        fn run_gdbus(
+            app: &mut NotificationsApp,
+            address: &str,
+            destination: &str,
+            method: &str,
+            arguments: &[&str],
+        ) -> std::process::Output {
+            let mut command = Command::new("gdbus");
+            command.args([
+                "call",
+                "--address",
+                address,
+                "--dest",
+                destination,
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                method,
+            ]);
+            command.args(arguments);
+            let mut child = command
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("gdbus starts");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = app.poll_daemon(0).unwrap();
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("gdbus hung calling {method}");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            child.wait_with_output().expect("gdbus output")
+        }
+
+        if Command::new("gdbus").arg("--version").output().is_err() {
+            return;
+        }
+        let bus = PrivateBus::start("gdbus");
+        let (env, dir) = test_env("gdbus-e2e");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let bus_name = app.daemon_bus_name().to_string();
+        assert!(bus_name.starts_with("org.tinshell.v2dev."));
+        let mut server = SessionBus::connect_address(&bus.address).unwrap();
+        assert!(matches!(
+            server.request_name(&bus_name).unwrap(),
+            NameOwner::PrimaryOwner | NameOwner::AlreadyOwner
+        ));
+        app.daemon_bus = Some(server);
+
+        let capabilities = run_gdbus(
+            &mut app,
+            &bus.address,
+            &bus_name,
+            "org.freedesktop.Notifications.GetCapabilities",
+            &[],
+        );
+        assert!(
+            capabilities.status.success(),
+            "GetCapabilities stderr: {}",
+            String::from_utf8_lossy(&capabilities.stderr)
+        );
+        let text = String::from_utf8_lossy(&capabilities.stdout);
+        assert!(text.contains("action-icons"), "capabilities: {text}");
+        assert!(text.contains("sound"), "capabilities: {text}");
+
+        let notify = run_gdbus(
+            &mut app,
+            &bus.address,
+            &bus_name,
+            "org.freedesktop.Notifications.Notify",
+            &[
+                "'fixture-app'",
+                "uint32 0",
+                "''",
+                "'GDBus summary'",
+                "'GDBus body'",
+                "@as []",
+                "@a{sv} {}",
+                "int32 -1",
+            ],
+        );
+        assert!(
+            notify.status.success(),
+            "Notify stderr: {}",
+            String::from_utf8_lossy(&notify.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&notify.stdout).contains("uint32 1"),
+            "Notify output: {}",
+            String::from_utf8_lossy(&notify.stdout)
+        );
+        let entry = app.store.live_entry(1).expect("live notification");
+        assert_eq!(entry.summary, "GDBus summary");
+        assert_eq!(app.store.popup_ids(), &[1]);
+        assert_eq!(app.persistence.load().len(), 1);
+
+        let error = run_gdbus(
+            &mut app,
+            &bus.address,
+            &bus_name,
+            "org.freedesktop.Notifications.NoSuchMethod",
+            &[],
+        );
+        assert!(!error.status.success());
+        assert!(
+            String::from_utf8_lossy(&error.stderr).contains("UnknownMethod"),
+            "error stderr: {}",
+            String::from_utf8_lossy(&error.stderr)
+        );
+        drop(bus);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

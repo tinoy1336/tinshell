@@ -813,12 +813,16 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Largest wire message accepted, matching the D-Bus specification limit.
+const MAX_MESSAGE_LEN: usize = 128 * 1024 * 1024;
+
 /// Client connection to a session bus.
 pub struct SessionBus {
     stream: UnixStream,
     next_serial: u32,
     unique_name: String,
     read_timeout: Duration,
+    read_buffer: Vec<u8>,
 }
 
 impl SessionBus {
@@ -852,6 +856,7 @@ impl SessionBus {
             next_serial: 1,
             unique_name: String::new(),
             read_timeout: Duration::from_millis(500),
+            read_buffer: Vec::new(),
         };
         bus.authenticate()?;
         bus.hello()?;
@@ -867,6 +872,7 @@ impl SessionBus {
         // A zero socket timeout means blocking on Linux, so zero polls use
         // non-blocking reads instead.
         if timeout.is_zero() {
+            let _ = self.stream.set_read_timeout(None);
             let _ = self.stream.set_nonblocking(true);
         } else {
             let _ = self.stream.set_nonblocking(false);
@@ -963,36 +969,61 @@ impl SessionBus {
             .map_err(|error| DbusError::Io(error.to_string()))
     }
 
-    /// Read one message, returning `None` on a read timeout.
-    pub fn read_message(&mut self) -> Result<Option<Message>, DbusError> {
-        let mut fixed = [0u8; 16];
-        match self.stream.read_exact(&mut fixed) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(DbusError::Io(error.to_string())),
+    fn buffered_message_len(&self) -> Result<usize, DbusError> {
+        let fixed = &self.read_buffer[..16];
+        if fixed[0] != b'l' {
+            return Err(DbusError::Protocol(
+                "only little-endian is supported".into(),
+            ));
         }
-        let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
         let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let header_end = align_up(16 + fields_len, 8);
-        let total = header_end + body_len;
-        let mut bytes = Vec::with_capacity(total);
-        bytes.extend_from_slice(&fixed);
-        let remaining = total.saturating_sub(16);
-        if remaining > 0 {
-            let mut rest = vec![0u8; remaining];
-            self.stream
-                .read_exact(&mut rest)
-                .map_err(|error| DbusError::Io(error.to_string()))?;
-            bytes.extend_from_slice(&rest);
+        let fields_len = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
+        let fields_end = 16usize
+            .checked_add(fields_len)
+            .ok_or_else(|| DbusError::Protocol("header fields length overflow".into()))?;
+        let total = align_up(fields_end, 8)
+            .checked_add(body_len)
+            .ok_or_else(|| DbusError::Protocol("message length overflow".into()))?;
+        if total > MAX_MESSAGE_LEN {
+            return Err(DbusError::Protocol(format!(
+                "message length {total} exceeds limit"
+            )));
         }
-        Message::decode(&bytes).map(Some)
+        Ok(total)
+    }
+
+    /// Read one complete message, returning `None` on a read timeout.
+    /// Partial reads stay buffered across calls so non-blocking polling can
+    /// resume a split message without losing bytes.
+    pub fn read_message(&mut self) -> Result<Option<Message>, DbusError> {
+        loop {
+            if self.read_buffer.len() >= 16 {
+                let total = self.buffered_message_len()?;
+                if self.read_buffer.len() >= total {
+                    let bytes: Vec<u8> = self.read_buffer.drain(..total).collect();
+                    return Message::decode(&bytes).map(Some);
+                }
+            }
+            let mut chunk = [0u8; 8192];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(DbusError::Io("d-bus connection closed".into()));
+                }
+                Ok(read) => {
+                    self.read_buffer.extend_from_slice(&chunk[..read]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(DbusError::Io(error.to_string())),
+            }
+        }
     }
 
     /// Request ownership of one bus name without replacing another owner.
@@ -1092,17 +1123,196 @@ mod tests {
     use super::*;
     use std::thread;
 
-    #[test]
-    fn zero_read_timeout_returns_would_block_without_blocking() {
-        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut bus = SessionBus {
-            stream: left,
+    fn test_bus(stream: UnixStream) -> SessionBus {
+        SessionBus {
+            stream,
             next_serial: 1,
             unique_name: String::new(),
             read_timeout: Duration::from_millis(500),
-        };
+            read_buffer: Vec::new(),
+        }
+    }
+
+    fn test_call(serial: u32, member: &str, body: &str) -> Message {
+        Message::method_call(
+            serial,
+            "org.example.Service",
+            "/org/example/Object",
+            "org.example.Interface",
+            member,
+            "s",
+            &[DbusValue::String(body.to_string())],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn zero_read_timeout_returns_would_block_without_blocking() {
+        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
         bus.set_read_timeout(Duration::ZERO);
         assert_eq!(bus.read_message().unwrap(), None);
+        assert!(bus.read_buffer.is_empty());
+    }
+
+    #[test]
+    fn nonblocking_read_reassembles_a_split_fixed_header() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let encoded = test_call(11, "SplitHeader", "split").encode().unwrap();
+        right.write_all(&encoded[..7]).unwrap();
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert_eq!(bus.read_buffer.len(), 7);
+        right.write_all(&encoded[7..]).unwrap();
+        let decoded = bus.read_message().unwrap().unwrap();
+        assert_eq!(decoded.serial, 11);
+        assert_eq!(decoded.header_string(HEADER_MEMBER), Some("SplitHeader"));
+        assert!(bus.read_buffer.is_empty());
+        assert_eq!(bus.read_message().unwrap(), None);
+    }
+
+    #[test]
+    fn nonblocking_read_reassembles_a_split_body() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let encoded = test_call(12, "SplitBody", "split body payload")
+            .encode()
+            .unwrap();
+        let fields_len = u32::from_le_bytes(encoded[12..16].try_into().unwrap()) as usize;
+        let header_end = align_up(16 + fields_len, 8);
+        assert!(header_end + 2 < encoded.len());
+        let cut = encoded.len() - 2;
+        right.write_all(&encoded[..cut]).unwrap();
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert_eq!(bus.read_buffer.len(), cut);
+        right.write_all(&encoded[cut..]).unwrap();
+        let decoded = bus.read_message().unwrap().unwrap();
+        assert_eq!(decoded.serial, 12);
+        assert_eq!(
+            decoded.body_values().unwrap(),
+            vec![DbusValue::String("split body payload".into())]
+        );
+        assert!(bus.read_buffer.is_empty());
+    }
+
+    #[test]
+    fn nonblocking_read_accepts_one_byte_at_a_time() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let encoded = test_call(13, "ByteAtATime", "drip").encode().unwrap();
+        let last = encoded.len() - 1;
+        for (index, byte) in encoded.iter().enumerate() {
+            right.write_all(&[*byte]).unwrap();
+            let message = bus.read_message().unwrap();
+            if index == last {
+                let decoded = message.expect("final byte completes message");
+                assert_eq!(decoded.serial, 13);
+                assert_eq!(
+                    decoded.body_values().unwrap(),
+                    vec![DbusValue::String("drip".into())]
+                );
+            } else {
+                assert!(message.is_none(), "byte {index} completed early");
+            }
+        }
+        assert!(bus.read_buffer.is_empty());
+    }
+
+    #[test]
+    fn nonblocking_read_returns_multiple_buffered_messages_in_order() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let first = test_call(21, "First", "one").encode().unwrap();
+        let second = test_call(22, "Second", "two").encode().unwrap();
+        let mut combined = first;
+        combined.extend_from_slice(&second);
+        right.write_all(&combined).unwrap();
+        let one = bus.read_message().unwrap().unwrap();
+        let two = bus.read_message().unwrap().unwrap();
+        assert_eq!(one.serial, 21);
+        assert_eq!(one.header_string(HEADER_MEMBER), Some("First"));
+        assert_eq!(two.serial, 22);
+        assert_eq!(two.header_string(HEADER_MEMBER), Some("Second"));
+        assert!(bus.read_buffer.is_empty());
+        assert_eq!(bus.read_message().unwrap(), None);
+    }
+
+    #[test]
+    fn nonblocking_read_preserves_partial_bytes_across_repeated_would_blocks() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let encoded = test_call(31, "WouldBlock", "kept").encode().unwrap();
+        assert_eq!(bus.read_message().unwrap(), None);
+        right.write_all(&encoded[..5]).unwrap();
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert_eq!(bus.read_buffer.len(), 5);
+        right.write_all(&encoded[5..17]).unwrap();
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert_eq!(bus.read_buffer.len(), 17);
+        right.write_all(&encoded[17..]).unwrap();
+        let decoded = bus.read_message().unwrap().unwrap();
+        assert_eq!(decoded.serial, 31);
+        assert_eq!(
+            decoded.body_values().unwrap(),
+            vec![DbusValue::String("kept".into())]
+        );
+    }
+
+    #[test]
+    fn timeout_read_retains_a_partial_message_between_calls() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::from_millis(20));
+        let encoded = test_call(41, "TimeoutSplit", "retained").encode().unwrap();
+        right.write_all(&encoded[..6]).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(bus.read_message().unwrap(), None);
+        assert!(started.elapsed() >= Duration::from_millis(5));
+        assert_eq!(bus.read_buffer.len(), 6);
+        right.write_all(&encoded[6..]).unwrap();
+        let decoded = bus.read_message().unwrap().unwrap();
+        assert_eq!(decoded.serial, 41);
+        assert_eq!(
+            decoded.body_values().unwrap(),
+            vec![DbusValue::String("retained".into())]
+        );
+    }
+
+    #[test]
+    fn malformed_header_lengths_fail_before_waiting_for_more_bytes() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let mut fixed = [0u8; 16];
+        fixed[0] = b'l';
+        fixed[1] = TYPE_METHOD_CALL;
+        fixed[3] = 1;
+        fixed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        fixed[8..12].copy_from_slice(&1u32.to_le_bytes());
+        right.write_all(&fixed).unwrap();
+        let error = bus.read_message().unwrap_err();
+        assert!(matches!(error, DbusError::Protocol(_)));
+    }
+
+    #[test]
+    fn non_little_endian_fixed_header_is_rejected() {
+        let (left, mut right) = UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        let mut fixed = [0u8; 16];
+        fixed[0] = b'B';
+        fixed[1] = TYPE_METHOD_CALL;
+        fixed[3] = 1;
+        fixed[8..12].copy_from_slice(&1u32.to_le_bytes());
+        right.write_all(&fixed).unwrap();
+        let error = bus.read_message().unwrap_err();
+        assert!(matches!(error, DbusError::Protocol(_)));
     }
 
     #[test]

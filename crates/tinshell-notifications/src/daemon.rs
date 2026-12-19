@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use tinshell_services::NotificationAction;
 use tinshell_services::dbus::{
-    DbusError, DbusValue, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER,
-    IncomingCall, Message, NameOwner, SessionBus, TYPE_METHOD_CALL,
+    DbusError, DbusValue, HEADER_DESTINATION, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH,
+    HEADER_SENDER, IncomingCall, Message, NameOwner, SessionBus, TYPE_METHOD_CALL,
 };
 
 use crate::app::NotificationsApp;
@@ -416,7 +416,10 @@ impl BusTransport for SessionBus {
         values: &[DbusValue],
     ) -> Result<(), DbusError> {
         let serial = self.allocate_serial();
-        let message = Message::method_return(serial, call.serial, signature, values)?;
+        let mut message = Message::method_return(serial, call.serial, signature, values)?;
+        if let Some(sender) = &call.sender {
+            message = message.set_header(HEADER_DESTINATION, DbusValue::String(sender.clone()));
+        }
         self.write_message(&message)
     }
 
@@ -427,7 +430,10 @@ impl BusTransport for SessionBus {
         message: &str,
     ) -> Result<(), DbusError> {
         let serial = self.allocate_serial();
-        let reply = Message::error_message(serial, call.serial, error_name, message)?;
+        let mut reply = Message::error_message(serial, call.serial, error_name, message)?;
+        if let Some(sender) = &call.sender {
+            reply = reply.set_header(HEADER_DESTINATION, DbusValue::String(sender.clone()));
+        }
         self.write_message(&reply)
     }
 
@@ -779,6 +785,20 @@ mod tests {
         }));
         assert!(!app.poll_daemon_with(&mut bus, 0).unwrap());
         assert_eq!(bus.signals.len(), 1);
+    }
+
+    #[test]
+    fn zero_timeout_poll_drains_queued_method_calls() {
+        let mut app = test_app("drain");
+        let mut bus = FakeBus::default();
+        bus.incoming.push_back(call(1, "GetCapabilities", vec![]));
+        bus.incoming
+            .push_back(call(2, "GetServerInformation", vec![]));
+        assert!(app.poll_daemon_with(&mut bus, 0).unwrap());
+        assert_eq!(bus.replies.len(), 2);
+        assert_eq!(bus.replies[0].0, 1);
+        assert_eq!(bus.replies[1].0, 2);
+        assert!(!app.poll_daemon_with(&mut bus, 0).unwrap());
     }
 
     #[test]
