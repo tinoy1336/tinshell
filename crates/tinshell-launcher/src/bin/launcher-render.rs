@@ -3,8 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use tinshell_config::ConfigStore;
-use tinshell_launcher::parity::{LauncherScenario, render_scenario};
+use tinshell_launcher::fixture::{scenarios, store};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = PathBuf::from("/tmp/pix1-scratch/renders");
@@ -18,34 +17,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     fs::create_dir_all(&out)?;
-    let store = ConfigStore::new(
-        "/tmp/pix1-scratch/launcher-config.json",
-        tinshell_launcher::schema(),
-        tinshell_launcher::defaults(),
-    );
-    let scenarios = [
-        LauncherScenario::Empty,
-        LauncherScenario::ResultsEmpty,
-        LauncherScenario::Units,
-        LauncherScenario::Url,
-        LauncherScenario::ResultsApps,
-        LauncherScenario::EmojiGrid,
-        LauncherScenario::Calculator,
-        LauncherScenario::EmojiRecents,
-        LauncherScenario::KeyboardNavigation,
-        LauncherScenario::ScrollResults,
-        LauncherScenario::RowHover,
-        LauncherScenario::BangSearch,
-        LauncherScenario::BangPreview,
-    ];
-    for scenario in scenarios {
+    let store = store();
+    for scenario in scenarios() {
         if let Some(ref filter) = only
-            && scenario.name() != filter
+            && scenario.name != filter
         {
             continue;
         }
-        let png = render_scenario(scenario, &store)?;
-        let path = out.join(format!("{}.png", scenario.name()));
+        let png = scenario.render_png(&store)?;
+        let path = out.join(format!("{}.png", scenario.name));
         fs::write(&path, png)?;
         println!("{}", path.display());
     }
