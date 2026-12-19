@@ -162,7 +162,7 @@ Milestone 5 below; compositor blur and wallpaper scenarios are not captured.
   `tinshell-polkit` and `tinshell-portal`.
 - Split `tinshell-applets` into one file per applet module under
   `src/applets/` and one file per OS domain under `src/domains/`, with every
-  module and domain file created so parallel workers can own separate files.
+  module and domain file created so each owner has a separate file.
 - Split `tinshell-launcher` query sources into one file each under
   `src/sources/`.
 - Copied the shipped app config schema and defaults into each app crate and
@@ -193,8 +193,8 @@ Milestone 5 below; compositor blur and wallpaper scenarios are not captured.
 
 ### In flight
 
-- Downstream milestone 2 workers implement applet modules, OS domains, and
-  each app's full behaviour and pixel matrix on the scaffold.
+- Applet modules, OS domains and each app's full behaviour and pixel matrix
+  are implemented on the scaffold.
 
 ### Blocked
 
@@ -239,8 +239,8 @@ test suite.
 
 ### In flight
 
-- Downstream workers implement full behaviour and pixel comparisons for notes,
-  files, annotate, media and greeter on these scaffolds.
+- Full behaviour and pixel comparisons for notes, files, annotate, media and
+  greeter are implemented on these scaffolds.
 
 ### Blocked
 
@@ -315,7 +315,7 @@ test suite.
   `crates/tinshell-cli/assets/palette/` or `TINSHELL_PALETTE_CARRIER_DIR`, and
   `check` verifies records, output hashes and rendered content. Added committed
   carriers generated from the shipped token values.
-- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 575 tracked text files.
+- Fixed every path gate hit in crates, scripts and docs. `python3 scripts/check-paths.py` reports 0 hits in 626 tracked text files.
 - Added tests for bridge sync, event routing, close/teardown, input regions,
   output updates, host service window callbacks, palette write/check round trip,
   and last-window unload signals in files, annotate and media.
@@ -337,105 +337,118 @@ test suite.
 ### Blocked
 
 - No user blockers.
-- No technical blockers. Live host machine rehearsal needs an approved window
-  that leaves the installed production shell untouched; the staging run
-  reported `/etc/pam.d/astal-auth` missing as a host PAM prerequisite.
+- Host machine rehearsal stays deferred while the installed production shell
+  must stay untouched. The host has `/etc/pam.d/astal-auth`; a staging sysroot
+  needs that PAM file supplied for the root install check.
 
 ## Milestone 5: parity audit
 
 ### Done
 
-- Manifest: 525 scenarios. 369 are captured under `harness/expected/v1/` and
-  156 remain `scaffold` with no reference image. The 156 rows are classified
-  by their reference-behaviour reason in `harness/README.md`.
-- Re-rendered all 369 captured scenarios from current workspace binaries with
-  `FONTCONFIG_FILE=harness/fixtures/fonts/fonts.conf` and an isolated
-  `XDG_CACHE_HOME`, then compared each with `harness/target/debug/pixdiff`
-  against the committed reference: 369 PASS, zero differing pixels, exact
-  manifest dimensions. Families: dock, applets and clock 239; annotate 11;
-  clipboard 9; files 11; greeter 6; keyboard 7; launcher 13; media 4; notes 5;
-  notifications 26; polkit 3; portal 11; promptd 24. New captures in milestone
-  5: `applet-screengrab-hover-1`, `launcher-bang-search` and
-  `launcher-bang-preview`.
-- `cargo fmt --all -- --check`, `cargo clippy --offline --all-targets -- -D
-  warnings`, `cargo check --offline --workspace --all-targets` and
-  `cargo test --offline --workspace --no-fail-fast` pass; 1423 workspace tests
-  pass across 81 suites. Harness crate tests pass (3 tests).
-- `harness/tests/smoke.sh --v1-root <old-tree>` passed. It covers manifest
-  verification, reference capture, zero-diff comparisons for every capture
-  family, synthetic differing-pixel failure and dimension mismatch failure.
-- `scripts/check-scripts.sh` passes with 59 scripts; `scripts/tests/run.sh`
-  passes all shell checks and 16 Python tests; `python3 scripts/check-paths.py`
-  reports 0 hits in 605 tracked text files; `scripts/check-hypr-rules.sh`
-  renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh`
-  pass with current release binaries and source stamp; `scripts/check-palette.sh`
-  passes with carriers current at revision 2575377; `scripts/check-emoji.sh`
-  exits 2 without `--source`; `scripts/check-boot-splash.sh` exits 1 because
-  the host lacks `/efi/grub/bgrt-splash.bmp` and exits 0 with a prepared
-  staging sysroot.
-- Isolated staging rehearsal passed for `install-user.sh --skip-xdg`,
+- Manifest: 525 scenarios. 369 have committed reference images under
+  `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
+  The 156 rows are classified by reference or capture limit in
+  `harness/README.md`, with production coverage noted where it exists without a
+  v1 reference.
+- Committed `harness/tests/pixel-oracle.sh` builds the release render binaries
+  and `pixdiff`, renders all 369 captured scenarios under isolated HOME, XDG and
+  font directories and compares each output with `harness/expected/v1/`:
+  `ORACLE PASS captured=369 passed=369 failed=0`. The runner verifies the 232
+  production dock ids plus 7 slice-clock ids and rejects parity fixture
+  fallbacks in `dock-render`.
+- Production-path pixel proof covers 361 captured scenarios: dock, applets,
+  menus and clocks 232 through production scene and menu painters; launcher 13
+  (`production_renderer_matches_every_captured_launcher_reference`); notifications
+  26 (`production_renderer_matches_every_captured_notification_reference`);
+  portal 11 through production request, pointer routing and chooser rendering;
+  annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5,
+  promptd 24 and polkit 3 through production draw paths. The remaining 8 are
+  `tinshell-slice` previews: 7 slice clocks and `files-card-default`.
+- Greeter production tests cover all six captured login and lock screens through
+  the live app path plus fixture-backed preview and strip images. Promptd tests
+  cover all 24 promptd and 3 polkit references, and
+  `polkit_production_payloads_match_v1_reference_pixels` builds state from the
+  real polkit payload. Keyboard tests render through `KeyboardApp`. Notes tests
+  build state through live editors, and portal render tests enter through
+  `PortalBackend::start_request` with production pointer routing.
+- Production renderers match v1 through captured references and feature tests:
+  launcher panel geometry, row styles, scrollbars and prime hover; notification
+  popup and centre geometry, hit regions, touch, images, persistence layout and
+  entrance frames; dock live applets, panels, menus, capture overlay, overflow,
+  move mode, clock easing and low-battery latch; clipboard GIF playback;
+  annotate save-as and custom colour dialogs; media portal picker, preload and
+  touch cancel; promptd asynchronous validation and cache probes; notes save-as
+  off the event loop. Promptd mask placeholder suppression matches the captured
+  polkit ask reference while masked approvals keep their placeholder.
+- Verification pass results: `cargo fmt --all -- --check` exit 0;
+  `cargo clippy --offline --all-targets -- -D warnings` exit 0;
+  `cargo check --offline --workspace --all-targets` exit 0;
+  `cargo test --offline --workspace --no-fail-fast` with default parallel
+  execution exit 0, 81 suites, 1558 tests passed, 0 failed;
+  `cargo test --offline --manifest-path harness/Cargo.toml` exit 0, 3 passed;
+  `harness/tests/pixel-oracle.sh` exit 0 with 369 passed and 0 failed;
+  `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` exit 0 with 23
+  family captures zero-diff, both failure-path checks and `SMOKE PASS`;
+  `bash scripts/check-scripts.sh` exit 0 with 60 scripts checked;
+  `bash scripts/tests/run.sh` exit 0 with all shell checks and 17 Python tests
+  passed; `python3 scripts/check-paths.py` exit 0 with 0 hits in 626 tracked
+  text files; `bash scripts/check-hypr-rules.sh --target
+  /tmp/tinshell-rules-check` exit 0 with 14 fragments;
+  `bash scripts/check-builds.sh` exit 0 with binaries present and source stamp
+  current (`3580b91658a00b7e627f190b3a7b761618e89ca19b4599b35c81d5b5436391e0`,
+  441 source files); `bash scripts/build-all.sh --dry-run` exit 0;
+  `bash scripts/check-builds.sh --dry-run` exit 0;
+  `bash scripts/check-palette.sh` exit 0 with carriers current at revision
+  2575377; `bash scripts/check-emoji.sh` exit 2 without `--source`;
+  `bash scripts/check-boot-splash.sh` exit 1 because
+  `/efi/grub/bgrt-splash.bmp` is missing on this host.
+- Isolated development instances ran against the real Hyprland compositor with
+  `TINSHELL_DEV=1`, isolated XDG and runtime directories, distinct
+  `tinshell-v2-dev-*` namespaces, symlinked Wayland and Hyprland sockets and
+  exact-pid cleanup. The production shell stayed active. Dock pill, menu and
+  corner layers mapped; live volume and brightness samples, backend applet
+  values, workspace state, hover and leave grace, touch origin, overflow
+  reveal and collapse, clock easing, menu open and close, move drag and commit
+  debug paths answered. Idle CPU measured about 1.25 to 1.6 percent of one core.
+- Isolated fake Wayland compositor and private D-Bus validation mapped dock,
+  notifications, promptd and portal windows, delivered key and pointer events,
+  and answered notification, promptd input and portal `OpenFile` flows.
+- Isolated staging rehearsal passed `install-user.sh --skip-xdg`,
   `install-root.sh --no-boot`, `switchover.sh apply --user-only` and
-  `switchover.sh rollback` with scratch HOME, sysroot and fake `systemctl`,
-  `loginctl`, `xdg-mime` and `update-desktop-database` wrappers. No host unit,
-  package, compositor or installed config path was touched.
+  `switchover.sh rollback` with scratch HOME, sysroot and fake tool wrappers.
+  No host unit, package, compositor, audio, input or installed config path was
+  modified. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that
+  file supplied for the root install check.
 - Updated `AGENTS.md`, `parity.md`, `non-parity.md`,
   `parity-open-questions.md`, `harness/README.md` and this file with the
-  verified evidence, zero-diff coverage, remaining scaffold rows and open
-  gaps.
-- Portal chooser pointer input routes through `WindowApplication` and the
-  host bridge: hover, row selection, double-click accept, places, breadcrumbs,
-  header and action buttons, preview divider drag, listing scroll, modal
-  buttons, filter dropdown open and option select, and the preview-pane open
-  button. Tests in `crates/tinshell-portal/src/app.rs` use a fake presenter and
-  bridge for the filter popup and preview open flows.
-- Fixed the flaky private-bus polkit test: the test now creates a unique
-  temporary directory, removes inherited `DBUS_SESSION_BUS_ADDRESS`, bounds
-  startup to 15 seconds, records daemon stderr for diagnostics and removes the
-  child and directory on failure. Portal's private bus guard uses the same
-  fix. `cargo test --offline -p tinshell-polkit -p tinshell-portal` passes.
-- Isolated live Wayland validation of `tinshell-host internal-serve --set
-  dock,notifications,promptd,portal --name v2probe` against a private fake
-  Wayland compositor (`v2-probe` socket), private `dbus-daemon`, private
-  `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
-  `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR`, and v2 development names. No
-  production display, bus, unit or state was touched. Results: dock pill,
-  menu and corner layer windows mapped with 394x140, 560x296 and 160x160
-  buffers; `notifications show-centre` mapped the centre and a fake seat Escape
-  key destroyed it; `promptd input` mapped its dialog, fake keyboard input of
-  `abc` plus Return replied `abc`; a private D-Bus `OpenFile` call mapped the
-  portal XDG window, pointer hover and double click selected `alpha.txt` and
-  answered code 0 with its file URI.
-- Fixed a host stall found by the live run: `SessionBus::set_read_timeout`
-  passed a zero duration to the socket, which Linux treats as a blocking read;
-  notifications daemon polling in a host with a live session bus blocked before
-  the Wayland queue was served. Zero timeouts now switch the stream to
-  non-blocking mode. Test: `zero_read_timeout_returns_would_block_without_blocking`.
-- Closed earlier milestone 5 items: portal uses `tinshell_services::media_preview`;
-  clipboard, launcher, notifications, promptd, polkit and portal all implement
-  `WindowApplication` and attach through the host bridge.
+  verified evidence, status values, production coverage, remaining scaffold
+  classification and open gaps.
 
 ### In flight
 
-- The 156 scaffold scenarios stay uncaptured; each row in `harness/README.md`
-  records the reference behaviour or capture limit that prevents a deterministic
-  Cairo reference. They cover dock hover, press and move states, additional dock
-  menu and applet variants, launcher extras, promptd variants, keyboard layouts,
-  portal loading, media video states, greeter preview and strip, and lazy app
-  edge states.
-- Verify the host attach and input path against a real compositor (private
-  nested or headless session, never production): real layer-shell configure,
-  keyboard interactivity, XDG configure, and pointer/key/touch event delivery.
-- Avoid marking every bridged window dirty each host loop; the live fake
-  compositor recorded redraws at loop cadence for the dock windows.
-- Host service install, compositor reload and host switchover stay unperformed.
-  External inputs remain absent on this host: the Unicode emoji source and
-  CLDR annotations, `/efi/grub/bgrt-splash.bmp`, and `/etc/pam.d/astal-auth`.
+- The 156 scaffold scenarios stay uncaptured because the v1 reference has no
+  such state, paints nothing, drives an undriven animation clock or needs live
+  hardware state. Each row and its reason are grouped in `harness/README.md`;
+  production coverage exists for several scaffold states without a v1 reference,
+  including greeter strip and preview, dock live panels, menus, overflow and
+  clock transitions, annotate dialogs and simulated media transport.
+- Live checks deferred while the user is at the machine: real `wl-copy`,
+  `wl-paste`, `grim` and `wf-recorder` execution and clipboard round trips;
+  live `gdbus` monitors for NetworkManager, BlueZ and UPower; Hyprland socket2
+  watcher streams; real compositor layer-shell configure, keyboard
+  interactivity, XDG popup and parent behaviour and libinput/tablet/touch
+  delivery; real session-lock and multi-output lock cards; real PAM login and
+  system-bus polkit authentication; full host installation, compositor reload
+  and host switchover.
 
 ### Blocked
 
 - No user blockers.
-- Live host Wayland, compositor, service and switchover rehearsal stays
-  deferred to avoid touching the installed production shell.
+- External inputs remain absent on this host: the Unicode emoji source and
+  CLDR annotations for `scripts/check-emoji.sh` (exit 2), and
+  `/efi/grub/bgrt-splash.bmp` for `scripts/check-boot-splash.sh` (exit 1).
+- Host service installation, compositor reload and host switchover wait for an
+  approved window that leaves the installed production shell untouched.
 
 ## Milestone plan
 
@@ -457,8 +470,11 @@ test suite.
 
 ## Next work
 
-Run the host attach and input path against a real private compositor, perform
-host service installation and switchover rehearsal in an approved window, and
-provide the external emoji source, boot splash frame asset and host PAM file
-before installing on the host. The 156 scaffold rows remain classified by their
-reference or capture limit.
+Run the deferred live checks when the desktop is available: real clipboard,
+capture and gdbus streams, real compositor input delivery, session-lock and PAM
+login, and an approved host install and switchover rehearsal on a scratch
+sysroot with `/etc/pam.d/astal-auth`. Provide the external emoji source and the
+boot splash frame asset before running those gates on the host. Rerun
+`scripts/build-all.sh` after any crate source change so the release stamp stays
+current. Keep the 156 scaffold rows classified by their reference or capture
+limit and add production tests where a scaffold state has no v1 reference.

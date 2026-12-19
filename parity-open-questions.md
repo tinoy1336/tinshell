@@ -8,15 +8,38 @@ The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 ## Milestone 5 audit status
 
 The audit found no new conflict between tinshell v1 documentation and code.
-All 369 captured reference scenarios render with zero differing pixels against
-`harness/expected/v1/`, while 156 manifest rows remain `scaffold` with no
-reference image and are classified by their reference or capture limit in
-`harness/README.md`. Release binaries and their source stamp are current. The
-rulings below stay as recorded. Remaining open work is validation against a
-real private compositor, host installation and switchover rehearsal (isolated
-staging rehearsal passed), and providing external emoji source data, the boot
-splash frame asset and the host `/etc/pam.d/astal-auth` file. Those gaps are
-tracked in `parity.md` and `progress.md`.
+All 369 captured reference scenarios compare with zero differing pixels against
+`harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
+production-path pixel tests and 8 are slice-crate previews. The workspace test
+suite passes 1558 tests across 81 suites, with 3 harness crate tests. The 156
+manifest rows that remain `scaffold` have no reference image and are classified
+by their reference or capture limit in `harness/README.md`. Release binaries
+and their source stamp are current over 441 source files, and palette carriers
+are current at revision 2575377. The rulings below stay as recorded.
+
+Resolved status and remaining open items:
+
+- Resolved: Q1 to Q20 below, including the approved `keyboard.enabled` default
+  of false, promptd `astal-auth` PAM validation, approve payload error text and
+  cache re-check lock, greeter config seeding, and the emoji, palette and boot
+  splash input contracts.
+- Verified live in isolation: development instances on the real Hyprland
+  compositor mapped dock layers and served live applet, hover, touch, overflow,
+  menu and clock debug paths while the production shell stayed active; a fake
+  Wayland compositor and private D-Bus covered notification, promptd input and
+  portal `OpenFile` flows; isolated staging rehearsal passed user install, root
+  install and switchover apply and rollback.
+- Open gap: real `wl-copy` and `wl-paste`, `grim` and `wf-recorder`, live
+  `gdbus` monitors and Hyprland socket2 streams, real compositor input and
+  session-lock delivery, multi-output lock cards, real PAM login and
+  system-bus polkit authentication are deferred while the user is at the
+  machine.
+- Open gap: full host service installation, compositor reload and host
+  switchover have not run. The host has `/etc/pam.d/astal-auth`; a staging
+  sysroot needs that file supplied for the root install check.
+- Blocked external inputs: the Unicode emoji source and CLDR annotations make
+  `scripts/check-emoji.sh` exit 2, and the missing `/efi/grub/bgrt-splash.bmp`
+  makes `scripts/check-boot-splash.sh` exit 1 on this host.
 
 ## Resolved questions
 

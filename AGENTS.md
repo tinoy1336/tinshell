@@ -18,11 +18,25 @@ The project does not depend on GTK or AGS.
 ## Current state
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
-the shared crates, every app crate and the greeter. The pixel manifest holds
-525 scenarios. 369 have committed reference images under
-`harness/expected/v1/` and 156 remain `scaffold` with no reference image. All
-369 captured scenarios render with zero differing pixels against their
-references. Render binaries need `FONTCONFIG_FILE` set to
+the shared crates, every app crate and the greeter. The workspace test suite
+passes 1558 tests across 81 suites, with 3 harness crate tests.
+
+The pixel manifest holds 525 scenarios. 369 have committed reference images
+under `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
+All 369 captured scenarios compare with zero differing pixels against their
+references through `harness/tests/pixel-oracle.sh`, which builds the release
+render binaries and `pixdiff`, renders each captured scenario under isolated
+HOME, XDG and font directories, and fails on any differing pixel, dimension
+mismatch, missing image or renderer failure.
+
+Committed production-path pixel tests cover 361 of the 369 captured scenarios:
+dock, applets, menus and clocks 232 through the production dock scene and menu
+painters; launcher 13 and notifications 26 through their production renderers;
+portal 11 through production request, pointer routing and chooser rendering;
+annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5,
+promptd 24 and polkit 3 through production draw functions. The remaining 8 are
+previews from the development `tinshell-slice` crate: 7 slice-clock scenarios
+and `files-card-default`. Render binaries need `FONTCONFIG_FILE` set to
 `harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
 glyphs use the pinned font instead of the system colour font.
 
@@ -30,27 +44,42 @@ Known gaps:
 
 - 156 scaffold scenarios stay uncaptured because the reference build has no
   such state, paints nothing, drives an undriven animation clock or needs live
-  hardware state. Each row and its reason are listed in `harness/README.md`.
-  They cover dock hover, press and move states, additional dock menu and applet
-  variants, launcher extras, promptd variants, keyboard layouts, portal
-  loading, media video states, greeter preview and strip states, and lazy app
-  edge states.
-- Live host attach and input have run only in an isolated fake Wayland
-  compositor. Real layer-shell configure, keyboard interactivity, XDG
-  popup/parent behaviour and libinput/tablet/touch delivery are unverified.
-- The host marks every bridged window dirty each loop and redraws at loop
-  cadence.
+  hardware state. Each row and its reason are listed in `harness/README.md`,
+  grouped into rows with no v1 state, transparent input-only surfaces, separate
+  or live-hardware surfaces, GTK frame-clock timing limits and timing or
+  production-only states. Some scaffold states have production coverage without
+  a v1 reference, including greeter strip and preview fixture renders, dock
+  panel, menu and overflow states, annotate dialogs and simulated media
+  transport states.
+- Isolated development instances with `TINSHELL_DEV=1`, isolated XDG and
+  runtime directories, distinct `tinshell-v2-dev-*` namespaces and a private
+  instance ran against the live Hyprland compositor without touching the
+  installed shell. The dock pill, menu and corner layers mapped; live volume,
+  brightness, backend applet samples, hover, touch, overflow and menu debug
+  paths answered; idle CPU measured about 1.25 to 1.6 percent of one core.
+  Isolated dev hosts also mapped notifications, promptd and portal windows and
+  delivered key and pointer events through a private fake Wayland compositor.
+  Real session-lock surfaces, multi-output lock cards, real PAM login and
+  system-bus polkit authentication have not run live.
+- Live checks that need the desktop are deferred while the user is at the
+  machine: real `wl-copy` and `wl-paste` round trips, `grim` and `wf-recorder`
+  capture, live `gdbus` monitors for NetworkManager, BlueZ and UPower, and real
+  compositor pointer, keyboard and touch delivery through libinput. The host
+  presents only dirty bridged windows, skips unchanged buffers and blocks its
+  idle poll instead of redrawing every window each loop.
 - User install, root install and switchover apply and rollback passed in an
   isolated staging rehearsal with scratch HOME, sysroot and fake tool wrappers.
   Host service installation, compositor reload and host switchover have not
-  run. Staging reports `/etc/pam.d/astal-auth` as a missing host PAM file.
-- Release artifacts and their source stamp are current; `scripts/check-builds.sh`
-  exits 0 and `scripts/build-all.sh` must run after any crate source change.
-  `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
+  run. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM
+  file supplied for the root install check.
+- Release artifacts and their source stamp are current over 441 source files;
+  `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
+  any crate source change. `scripts/check-palette.sh` exits 0 with carriers
+  current at revision 2575377.
 - `scripts/check-emoji.sh` exits 2 without its external Unicode emoji source
-  inputs. `scripts/check-boot-splash.sh` exits 1 on a host missing the external
-  frame asset `/efi/grub/bgrt-splash.bmp` and exits 0 with a prepared
-  `TINSHELL_SYSROOT` staging root.
+  inputs. `scripts/check-boot-splash.sh` exits 1 on this host because the
+  external frame asset `/efi/grub/bgrt-splash.bmp` is missing; it exits 0 with a
+  prepared `TINSHELL_SYSROOT` staging root.
 
 ## Architecture
 
@@ -787,9 +816,16 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
   diff PNG on failure.
 - `fixtures/` holds pinned configs, fonts, fontconfig, GTK settings, generated
   desktop entries, listings, media images and Hyprland monitor fixtures.
+- `tests/pixel-oracle.sh` builds the release render binaries and `pixdiff`,
+  renders every captured scenario in an isolated temporary directory and
+  compares each image with its committed reference. It checks the production
+  dock fixture coverage (232 dock scenarios plus 7 slice-clock scenarios) and
+  rejects a return to fixture-only dock scenario renderers. The run reports
+  `ORACLE PASS captured=369 passed=369 failed=0`.
 - `tests/smoke.sh` checks the manifest, rebuilds `pixdiff`, captures one
-  scenario per family, compares it against the committed image, and checks the
-  differing-pixel and dimension-mismatch failure paths.
+  scenario per family, compares it against the committed image, checks the
+  differing-pixel and dimension-mismatch failure paths, and runs the production
+  pixel oracle.
 - `capture/compare-gsk.sh` records the Cairo and GL renderer comparison as
   evidence only; the Cairo baseline is the reference.
 
@@ -799,6 +835,7 @@ harness/target/debug/pixdiff EXPECTED ACTUAL --diff /tmp/out.diff.png
 cargo test --manifest-path harness/Cargo.toml
 python3 harness/manifest/generate.py
 harness/capture/capture-v1.sh --v1-root "$TINSHELL_V1_ROOT" --out /tmp/capture-out
+harness/tests/pixel-oracle.sh
 harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"
 ```
 
@@ -814,12 +851,16 @@ cargo clippy --offline --all-targets -- -D warnings
 cargo check --offline --workspace --all-targets
 cargo test --offline --workspace --no-fail-fast
 cargo test --offline --manifest-path harness/Cargo.toml
+harness/tests/pixel-oracle.sh
+harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"
 bash scripts/check-scripts.sh
 bash scripts/tests/run.sh
 python3 scripts/check-paths.py
 bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check
-bash scripts/check-builds.sh --dry-run
+bash scripts/check-builds.sh
 bash scripts/build-all.sh --dry-run
+bash scripts/check-builds.sh --dry-run
+bash scripts/check-palette.sh
 ```
 
 `scripts/build-all.sh` writes the release stamp and binary artifacts;

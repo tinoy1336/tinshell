@@ -333,14 +333,23 @@ harness verification.
 
 Renderer coverage by family:
 
-| Family | Renderer path |
-| --- | --- |
-| Dock, applets, menus and clocks (232) | `dock-render` through `tinshell_dock::parity` and `menu` fixture renderers; owner migration to production renderers pending |
-| Launcher (13) | `launcher-render` through `tinshell_launcher::parity` fixture renderer; owner migration pending |
-| Notifications and centre (26) | `notifications-render` through `tinshell_notifications::parity` fixture renderer; owner migration pending |
-| Slice clocks (7) and `files-card-default` (1) | `tinshell-slice render` preview crate not linked by production apps; `files-card-default` is slice-only |
-| Portal (11) | `portal-render` builds requests through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through pointer handlers, and renders with `render_chooser_surface` |
-| Annotate (11), clipboard (9), files (10), greeter (6), keyboard (7), media (4), notes (5), promptd (24), polkit (3) | Production draw functions called by render binaries with fixture-built state |
+| Family | Count | Pixel path and production classification |
+| --- | --- | --- |
+| Dock, applets, menus and clocks | 232 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; committed `production_dock_fixtures_match_v1_pixels` compares all 232. The oracle fails if `dock-render` returns to a parity or menu fixture scenario renderer. |
+| Slice clocks and files card | 7 + 1 | `tinshell-slice render` writes `slice-clock-*` and `files-card-default`. The slice crate is not linked by production apps, so these 8 are slice-only coverage. |
+| Launcher | 13 | `launcher-render` calls `tinshell_launcher::parity`; committed `production_renderer_matches_every_captured_launcher_reference` compares all 13 through production `LauncherWindow`. |
+| Notifications and centre | 26 | `notifications-render` calls `tinshell_notifications::parity`; committed `production_renderer_matches_every_captured_notification_reference` compares all 26 through production popup and centre renderers. |
+| Portal | 11 | `portal-render` builds requests through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers, and renders with `render_chooser_surface`. |
+| Annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5, promptd 24, polkit 3 | 79 | Production draw functions called by render binaries with fixture-built state; committed crate reference tests cover the captured images, with live-app or live-editor construction for greeter, keyboard, notes and polkit payloads. |
+
+The oracle reports 361 captured scenarios with production-path proof (232 dock
+plus launcher 13, notifications 26, portal 11 and the 79 draw-path scenarios)
+and 8 slice-only previews. `files-card-default` is not produced by the
+production files renderer, and the launcher and notifications render binaries
+still use parity fixture renderers; their production comparisons are the crate
+tests above. The slice crate writes `slice-clock-*` and `slice-menu-*` output
+names so its preview renders cannot overwrite or claim the production `dock-*`
+reference names. The slice menu has no committed v1 reference.
 
 The slice crate writes `slice-clock-*` and `slice-menu-*` output names so its
 preview renders cannot overwrite or claim the production `dock-*` reference
@@ -445,7 +454,8 @@ window).
 ## Known limits
 
 - 369 of the 525 manifest entries are captured; the other 156 remain scaffold
-  entries, classified in the Remaining scaffold rows section.
+  entries. They are grouped by reference or capture limit in the scaffold triage
+  section before the per-row list.
 - Dock menu captures mount the shared 560x296 menu shell and the 142x40
   screengrab capture pill. Menu fade frames are captured by pumping the shared
   window opacity fade. Scrim open and closing states, corner idle and pressed
@@ -553,7 +563,37 @@ window).
 - No user config, clipboard, notification, session or image data is used as a
   fixture. All fixtures are generated or copied from shipped defaults.
 
-## Remaining scaffold rows
+## Scaffold triage
+
+The 156 scaffold rows have no committed v1 reference image. They fall into
+these groups:
+
+- No v1 state or surface: the reference has no such UI state or paints nothing.
+  Examples include notification centre clear-confirm and open fade, clipboard
+  preview, persist and delete states, launcher history, time parsing and long
+  content, promptd attempts, lockout, timeout, disabled and form validation
+  rows, keyboard ctrl, alt, meta, thumbs-caps, repeat and touch rows, notes
+  markdown, history, session and hover rows, files and portal loading, annotate
+  clear-confirm, media rotation, fullscreen, loading and error rows, greeter
+  session picker, power hover, unlocking and error-shake rows, and dock
+  reconnect, forget-confirm and missing-variant rows.
+- Transparent input-only surfaces: dock menu scrim and corner window rows paint
+  nothing; production input surfaces and pointer routing are covered by dock
+  feature tests.
+- Separate windows or live-hardware surfaces: annotate colour and line-width
+  popovers are separate GTK popovers; media video playing, paused and controls
+  hover need live GStreamer frames; greeter strip and preview use live sysfs,
+  proc and socket inputs. Production greeter preview and strip now have
+  fixture-backed expected-image tests without a v1 reference, annotate dialogs
+  are production Cairo windows, and media transport has simulated pipeline
+  feature tests.
+- GTK frame-clock timing limits: notification exit frames and aliases run in a
+  `Gtk.Revealer` C transition outside the JS frame driver.
+- Timing or production-only states: dock move drag and snap, overflow show
+  collapse, hover fade, clock reappear and transient cpu, ram, temperature and
+  uptime rows; v1 either has no matching phase or no reveal session. Production
+  dock live renderers and tests cover move, overflow, panel, menu and clock
+  states without v1 references.
 
 Every remaining scaffold row is classified by the v1 behaviour that prevents a
 deterministic Cairo reference capture.

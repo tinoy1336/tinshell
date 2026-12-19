@@ -46,18 +46,26 @@ All replacements above are present in the workspace: the Rust CLI binaries
 under `crates/tinshell-cli/src/bin/`, the launcher scripts under `scripts/`,
 the install and switchover scripts, the C boot splash sources under
 `scripts/boot-splash/`, and the deterministic pixel harness under `harness/`.
-The 369 captured harness scenarios pass zero-diff pixel comparison; the other
+The workspace test suite passes 1558 tests across 81 suites, with 3 harness
+crate tests. The 369 captured harness scenarios pass zero-diff pixel
+comparison through `harness/tests/pixel-oracle.sh`: 361 through committed
+production-path tests (dock, applets, menus and clocks 232 through production
+scene and menu painters; launcher 13 and notifications 26 through production
+renderers; portal 11 through production request, pointer and chooser paths;
+annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5,
+promptd 24 and polkit 3 through production draw paths) and 8 through the
+development slice crate (7 slice clocks and `files-card-default`). The other
 156 manifest rows remain scaffold and are classified by their reference or
 capture limit in `harness/README.md`. The generator scripts and the Rust
 `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
 Palette carriers are current and `scripts/check-palette.sh` exits 0. Release
-binaries and their source stamp are current, so `scripts/check-builds.sh`
-exits 0 after `scripts/build-all.sh`, which must rerun after any crate source
-change. `scripts/check-emoji.sh` needs an external Unicode emoji source and
-`scripts/check-boot-splash.sh` needs external boot assets or a prepared
-staging sysroot. Every app, including portal, uses the shared media preview
-store, attaches through `WindowApplication` and routes pointer and touch input
-through the bridge.
+binaries and their source stamp are current over 441 source files, so
+`scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`, which must
+rerun after any crate source change. `scripts/check-emoji.sh` exits 2 without
+an external Unicode emoji source and `scripts/check-boot-splash.sh` exits 1
+without the external frame asset or a prepared staging sysroot. Every app,
+including portal, uses the shared media preview store, attaches through
+`WindowApplication` and routes pointer and touch input through the bridge.
 
 ## Not replaced
 
