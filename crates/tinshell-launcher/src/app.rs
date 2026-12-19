@@ -50,6 +50,15 @@ pub trait LauncherExecutor {
         settings: &InsertSettings,
         target_before: Option<TargetInfo>,
     );
+
+    /// Capture the focused window for a new launcher session. Implementations
+    /// may invalidate insertions scheduled by an earlier pick.
+    fn begin_pick(&mut self) -> Option<TargetInfo> {
+        self.active_window()
+    }
+
+    /// Cancel any insertion still waiting on its delay.
+    fn reset_target(&mut self) {}
 }
 
 fn detached(argv: &[String]) -> Result<(), String> {
@@ -178,9 +187,40 @@ fn probe_active_window() -> Option<TargetInfo> {
 }
 
 /// System effects backed by subprocesses and bounded probes.
-pub struct SystemExecutor;
+pub struct SystemExecutor {
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for SystemExecutor {
+    fn default() -> Self {
+        Self {
+            generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+impl SystemExecutor {
+    pub(crate) fn bump_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    pub(crate) fn is_stale(&self, generation: u64) -> bool {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation
+    }
+}
 
 impl LauncherExecutor for SystemExecutor {
+    fn begin_pick(&mut self) -> Option<TargetInfo> {
+        self.bump_generation();
+        self.active_window()
+    }
+
+    fn reset_target(&mut self) {
+        self.bump_generation();
+    }
+
     fn copy(&mut self, text: &str) -> Result<(), String> {
         write_clipboard(text)
     }
@@ -234,13 +274,22 @@ impl LauncherExecutor for SystemExecutor {
     ) {
         let glyphs = glyphs.to_string();
         let settings = settings.clone();
+        let generation = self.bump_generation();
+        let current = std::sync::Arc::clone(&self.generation);
         std::thread::spawn(move || {
+            let stale = || current.load(std::sync::atomic::Ordering::SeqCst) != generation;
+            if stale() {
+                return;
+            }
             let prior = if settings.restore_clipboard {
                 clipboard_text()
             } else {
                 None
             };
             std::thread::sleep(std::time::Duration::from_millis(settings.delay_ms));
+            if stale() {
+                return;
+            }
             let target_after = probe_active_window();
             let wtype_available = SystemInsertDeps.has_binary("wtype");
             let ydotool_available = SystemInsertDeps.has_binary("ydotool");
@@ -312,7 +361,7 @@ impl LauncherApp {
             services: system_services().clone(),
             now_ms: None,
             tree_root: None,
-            executor: Box::new(SystemExecutor),
+            executor: Box::new(SystemExecutor::default()),
             history,
             window_id: None,
             surface_size: (1280.0, 900.0),
@@ -496,11 +545,13 @@ impl LauncherApp {
     }
 
     pub fn show(&mut self) {
-        self.window.target_before = self.executor.active_window();
+        self.window.target_before = self.executor.begin_pick();
         self.window_context(|window, ctx| window.show(ctx));
     }
 
     pub fn hide(&mut self) {
+        self.flush_records();
+        self.executor.reset_target();
         self.window.hide();
     }
 
@@ -547,7 +598,7 @@ impl LauncherApp {
                 .combiner
                 .apply_async(&work.query, crate::combiner::AsyncOutcome::Python(row))
             {
-                self.window.apply_batch(batch);
+                self.window.apply_batch(batch, &self.config);
             }
         }
         if let Some(query) = work.q_query.clone() {
@@ -557,7 +608,7 @@ impl LauncherApp {
                 .combiner
                 .apply_async(&work.query, crate::combiner::AsyncOutcome::Calculated(row))
             {
-                self.window.apply_batch(batch);
+                self.window.apply_batch(batch, &self.config);
             }
         } else if work.want_implicit_calc {
             let query = crate::sources::calc::qalc_input(&work.query);
@@ -567,7 +618,7 @@ impl LauncherApp {
                 .combiner
                 .apply_async(&work.query, crate::combiner::AsyncOutcome::Calculated(row))
             {
-                self.window.apply_batch(batch);
+                self.window.apply_batch(batch, &self.config);
             }
         }
         if let Some(preview_input) = work.bang_preview.clone() {
@@ -673,7 +724,7 @@ impl LauncherApp {
                 replace: true,
             },
         ) {
-            self.window.apply_batch(batch);
+            self.window.apply_batch(batch, &self.config);
         }
     }
 
@@ -700,7 +751,7 @@ impl LauncherApp {
 
     pub fn emoji_insert(&mut self, glyph: &str) {
         let settings = insert_settings(&self.config);
-        let target = self.executor.active_window();
+        let target = self.executor.begin_pick();
         self.executor.insert(glyph, &settings, target);
     }
 
@@ -715,9 +766,6 @@ impl LauncherApp {
 
     pub(crate) fn flush_pending_effects(&mut self) {
         self.flush_records();
-        if let Some(text) = self.window.pending_clipboard.take() {
-            let _ = self.executor.copy(&text);
-        }
         if let Some(glyphs) = self.window.pending_insertion.take() {
             let settings = insert_settings(&self.config);
             let target = self.window.target_before.clone();

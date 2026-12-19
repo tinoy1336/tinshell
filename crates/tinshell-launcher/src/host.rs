@@ -12,6 +12,9 @@ const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 
 /// Map a keysym and UTF-8 text into the launcher key identity.
 pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
+    if matches!(keysym, Some(0xfe20)) {
+        return Some(Key::Tab);
+    }
     match keysym.and_then(Key::from_keysym) {
         Some(Key::Character(keysym_char)) => {
             if let Some(text) = utf8
@@ -273,6 +276,9 @@ mod integration_tests {
     struct Calls {
         opens: Vec<String>,
         copies: Vec<String>,
+        inserts: Vec<(String, Option<TargetInfo>)>,
+        picks: usize,
+        resets: usize,
     }
 
     struct StubExecutor {
@@ -307,12 +313,23 @@ mod integration_tests {
         fn active_window(&mut self) -> Option<TargetInfo> {
             None
         }
+        fn begin_pick(&mut self) -> Option<TargetInfo> {
+            self.calls.borrow_mut().picks += 1;
+            None
+        }
+        fn reset_target(&mut self) {
+            self.calls.borrow_mut().resets += 1;
+        }
         fn insert(
             &mut self,
-            _glyphs: &str,
+            glyphs: &str,
             _settings: &InsertSettings,
-            _target_before: Option<TargetInfo>,
+            target_before: Option<TargetInfo>,
         ) {
+            self.calls
+                .borrow_mut()
+                .inserts
+                .push((glyphs.to_string(), target_before));
         }
     }
 
@@ -393,6 +410,115 @@ mod integration_tests {
             pressed,
             modifiers: KeyModifiers::default(),
         }
+    }
+
+    #[test]
+    fn copy_row_activation_executes_one_copy() {
+        let fixture = Fixture::new("copy-once");
+        let (mut app, calls) = fixture.app("copy-once");
+        app.show();
+        app.window.results = vec![
+            LauncherRow::new("calc", "Answer", RowCategory::Calc)
+                .action(RowAction::Copy("answer".into())),
+        ];
+        app.window.selected = 0;
+        let activation = app.activate_selected();
+        assert!(activation.ran);
+        assert_eq!(calls.borrow().copies, vec!["answer"]);
+        assert!(!app.window.visible);
+    }
+
+    #[test]
+    fn configured_list_height_keeps_selection_in_view() {
+        let fixture = Fixture::new("list-height");
+        let (mut app, _) = fixture.app("list-height");
+        app.config.set("listHeight", serde_json::json!(2)).unwrap();
+        app.show();
+        app.window.results = (0..6)
+            .map(|index| {
+                LauncherRow::new(format!("row:{index}"), format!("Row {index}"), RowCategory::App)
+                    .action(RowAction::Spawn(vec!["app".into()]))
+            })
+            .collect();
+        app.window.selected = 0;
+        app.window.scroll_offset = 0.0;
+        app.handle_window_event(&key_event(0xff54, "", true));
+        assert_eq!(app.window.selected, 1);
+        assert_eq!(app.window.scroll_offset, 0.0);
+        app.handle_window_event(&key_event(0xff54, "", true));
+        assert_eq!(app.window.selected, 2);
+        assert_eq!(app.window.scroll_offset, 1.0);
+    }
+
+    #[test]
+    fn hiding_a_launcher_session_persists_pending_glyph_records() {
+        let fixture = Fixture::new("glyph-records");
+        let (mut app, _) = fixture.app("glyph-records");
+        app.show();
+        let mut row = LauncherRow::new("emoji-section", "Emoji", RowCategory::Emoji)
+            .action(RowAction::Emoji);
+        row.emoji_entries = vec![crate::types::EmojiEntry {
+            glyph: "😀".into(),
+            name: "grinning face".into(),
+            keywords: vec![],
+        }];
+        app.window.results = vec![row];
+        app.window.selected = 0;
+        app.key(
+            Key::Enter,
+            tinshell_ui::input::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.window.pending_records.len(), 1);
+        app.hide();
+        assert_eq!(app.state.recent_glyphs(4), vec!["😀"]);
+    }
+
+    #[test]
+    fn show_pick_hide_reset_and_emoji_insert_use_pick_generation_hooks() {
+        let fixture = Fixture::new("generation-hooks");
+        let (mut app, calls) = fixture.app("generation-hooks");
+        app.show();
+        assert_eq!(calls.borrow().picks, 1);
+        app.hide();
+        assert_eq!(calls.borrow().resets, 1);
+        app.emoji_insert("😀");
+        assert_eq!(calls.borrow().picks, 2);
+        assert_eq!(calls.borrow().inserts.len(), 1);
+        let mut executor = crate::app::SystemExecutor::default();
+        let generation = executor.bump_generation();
+        assert!(!executor.is_stale(generation));
+        executor.reset_target();
+        assert!(executor.is_stale(generation));
+    }
+
+    #[test]
+    fn iso_left_tab_moves_list_selection_back() {
+        let fixture = Fixture::new("iso-left-tab");
+        let (mut app, _) = fixture.app("iso-left-tab");
+        app.show();
+        app.window.results = (0..3)
+            .map(|index| {
+                LauncherRow::new(format!("row:{index}"), format!("Row {index}"), RowCategory::App)
+                    .action(RowAction::Spawn(vec!["app".into()]))
+            })
+            .collect();
+        app.window.selected = 0;
+        app.handle_window_event(&WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xfe20),
+            utf8: None,
+            pressed: true,
+            modifiers: KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(app.window.selected, 2);
+        assert!(app.window.input.text().is_empty());
     }
 
     #[test]

@@ -123,7 +123,6 @@ pub struct LauncherWindow {
     pub show_cursor: bool,
     pub pending_insertion: Option<String>,
     pub pending_records: Vec<String>,
-    pub pending_clipboard: Option<String>,
     pub last_activation: Option<Activation>,
     pub pending_history: Vec<String>,
     pub click_count: u32,
@@ -163,7 +162,6 @@ impl LauncherWindow {
             show_cursor: true,
             pending_insertion: None,
             pending_records: Vec::new(),
-            pending_clipboard: None,
             last_activation: None,
             pending_history: Vec::new(),
             click_count: 0,
@@ -195,7 +193,7 @@ impl LauncherWindow {
             self.combiner.set_emoji_mode(false, ctx);
         }
         let batch = self.combiner.query_did_change("", ctx);
-        self.apply_batch(batch);
+        self.apply_batch(batch, ctx.config);
         self.visible = true;
     }
 
@@ -226,14 +224,14 @@ impl LauncherWindow {
         if !self.visible {
             self.show(ctx);
             if let Some(batch) = self.combiner.set_emoji_mode(true, ctx) {
-                self.apply_batch(batch);
+                self.apply_batch(batch, ctx.config);
             }
             return;
         }
         if self.combiner.is_emoji_mode() {
             self.hide();
         } else if let Some(batch) = self.combiner.set_emoji_mode(true, ctx) {
-            self.apply_batch(batch);
+            self.apply_batch(batch, ctx.config);
         }
     }
 
@@ -243,10 +241,10 @@ impl LauncherWindow {
         self.selection_start = None;
         self.selection_end = None;
         let batch = self.combiner.query_did_change(text, ctx);
-        self.apply_batch(batch);
+        self.apply_batch(batch, ctx.config);
     }
 
-    pub fn apply_batch(&mut self, batch: ResultBatch) {
+    pub fn apply_batch(&mut self, batch: ResultBatch, store: &ConfigStore) {
         let previous = self.selected;
         let fresh = !batch.incremental;
         self.results = batch.results;
@@ -267,7 +265,7 @@ impl LauncherWindow {
             self.emoji_selected = 0;
             self.emoji_scroll_row = 0;
         }
-        self.follow_selection(false);
+        self.follow_selection_with_config(store);
     }
 
     pub fn emoji_row_index(&self) -> Option<usize> {
@@ -288,13 +286,13 @@ impl LauncherWindow {
         self.results[index].emoji_entries.len().div_ceil(columns)
     }
 
-    pub fn move_selection(&mut self, delta: i32) {
+    pub fn move_selection(&mut self, delta: i32, store: &ConfigStore) {
         if self.results.is_empty() {
             return;
         }
         let len = self.results.len() as i64;
         self.selected = (((self.selected as i64 + delta as i64) % len + len) % len) as usize;
-        self.follow_selection(false);
+        self.follow_selection_with_config(store);
     }
 
     pub fn move_emoji_selection(&mut self, delta: i32, store: &ConfigStore) {
@@ -339,24 +337,6 @@ impl LauncherWindow {
     fn viewport_height(&self, store: &ConfigStore) -> f64 {
         let pitch = self.list_pitch(store);
         viewport_pixels(config::list_height(store), pitch)
-    }
-
-    pub fn follow_selection(&mut self, _animate: bool) {
-        if self.results.is_empty() {
-            return;
-        }
-        // Config list height is fixed at 5 unless a caller overrides; the
-        // window stores a row pitch-independent offset.
-        let viewport = 5usize.min(self.results.len()).max(1);
-        let target = offset_for_selection(
-            self.selected,
-            self.scroll_offset,
-            viewport,
-            self.results.len(),
-        );
-        if (target - self.scroll_offset).abs() > f64::EPSILON {
-            self.scroll_offset = target;
-        }
     }
 
     pub fn follow_selection_with_config(&mut self, store: &ConfigStore) {
@@ -1065,8 +1045,7 @@ impl LauncherWindow {
                     ran: true,
                 })
             }
-            RowAction::Copy(text) => {
-                self.pending_clipboard = Some(text);
+            RowAction::Copy(_) => {
                 self.record_history();
                 self.hide();
                 Some(Activation {
@@ -1269,7 +1248,7 @@ impl LauncherWindow {
             self.selection_start = Some(result.committed_len);
             self.selection_end = Some(result.text.chars().count());
             let batch = self.combiner.query_did_change(&result.text, ctx);
-            self.apply_batch(batch);
+            self.apply_batch(batch, ctx.config);
             return true;
         }
         false
@@ -1322,11 +1301,11 @@ impl LauncherWindow {
                     if self.handle_tab(true, ctx) {
                         return KeyOutcome::Handled;
                     }
-                    self.move_selection(-1);
+                    self.move_selection(-1, ctx.config);
                 } else if self.handle_tab(false, ctx) {
                     return KeyOutcome::Handled;
                 } else {
-                    self.move_selection(1);
+                    self.move_selection(1, ctx.config);
                 }
                 KeyOutcome::Handled
             }
@@ -1334,7 +1313,7 @@ impl LauncherWindow {
                 if self.emoji_grid_active() {
                     self.move_emoji_selection(config::emoji_columns(ctx.config) as i32, ctx.config);
                 } else {
-                    self.move_selection(1);
+                    self.move_selection(1, ctx.config);
                 }
                 KeyOutcome::Handled
             }
@@ -1345,7 +1324,7 @@ impl LauncherWindow {
                         ctx.config,
                     );
                 } else {
-                    self.move_selection(-1);
+                    self.move_selection(-1, ctx.config);
                 }
                 KeyOutcome::Handled
             }
@@ -1387,7 +1366,7 @@ impl LauncherWindow {
                     let text = self.input.text().to_string();
                     self.autofill.on_input(&text);
                     let batch = self.combiner.query_did_change(&text, ctx);
-                    self.apply_batch(batch);
+                    self.apply_batch(batch, ctx.config);
                     KeyOutcome::Handled
                 } else {
                     KeyOutcome::Unhandled
@@ -1497,7 +1476,7 @@ impl LauncherWindow {
             return Err("empty query");
         }
         let batch = self.combiner.query_did_change(text, ctx);
-        self.apply_batch(batch);
+        self.apply_batch(batch, ctx.config);
         Ok(())
     }
 
@@ -1816,9 +1795,9 @@ mod tests {
         assert_eq!(window.emoji_scroll_row, 2);
         window.results = (0..3).map(app_row).collect();
         window.selected = 0;
-        window.move_selection(-1);
+        window.move_selection(-1, &fixture.config);
         assert_eq!(window.selected, 2);
-        window.move_selection(1);
+        window.move_selection(1, &fixture.config);
         assert_eq!(window.selected, 0);
     }
 

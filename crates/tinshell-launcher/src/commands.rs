@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(result["selected"], 0);
         assert_eq!(result["count"], 1);
         assert_eq!(result["ran"], true);
-        assert_eq!(app.window.pending_clipboard, None);
+        assert!(!app.window.visible);
     }
 
     #[test]
