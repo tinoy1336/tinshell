@@ -647,14 +647,12 @@ impl WindowApplication for NotificationsApp {
         let style = self.style();
         let mut bindings = Vec::new();
         if self.centre_visible {
-            let width = style.centre_width.max(1.0).round() as u32;
-            let height = self
-                .centre
-                .panel
-                .height
-                .max(style.centre_min_height)
-                .max(1.0)
-                .round() as u32;
+            let history: Vec<NotificationEntry> =
+                self.store.history().into_iter().cloned().collect();
+            let (width, height) =
+                crate::v1_render::centre_render_size(&self.centre, &history, &style);
+            let width = width.max(1.0).round() as u32;
+            let height = height.max(1.0).round() as u32;
             let spec = WindowSpec::layer(
                 LayerSurfaceSpec::new(
                     self.env
