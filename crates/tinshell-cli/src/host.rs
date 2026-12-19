@@ -1278,6 +1278,8 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             FilesApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
+                .on_deadline(|app: &FilesApp| app.next_deadline_ms())
+                .on_fingerprint(|app: &FilesApp| app.render_fingerprint())
                 .on_unload(|app: &mut FilesApp| app.take_unload_request())
                 .on_shutdown(|app: &mut FilesApp| app.unmount_lazy());
             Ok(boxed.into_host())
@@ -1291,6 +1293,8 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             AnnotateApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
+                .on_deadline(|app: &AnnotateApp| app.next_deadline_ms())
+                .on_fingerprint(|app: &AnnotateApp| app.render_fingerprint())
                 .on_unload(|app: &mut AnnotateApp| app.take_unload_request())
                 .on_shutdown(|app: &mut AnnotateApp| app.unmount_lazy());
             Ok(boxed.into_host())
@@ -1304,6 +1308,8 @@ fn build_app_service(
             let mut service = Service::new(app, registry).map_err(|error| error.to_string())?;
             MediaApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
+                .on_deadline(|app: &MediaApp| app.next_deadline_ms())
+                .on_fingerprint(|app: &MediaApp| app.render_fingerprint())
                 .on_unload(|app: &mut MediaApp| app.take_unload_request())
                 .on_shutdown(|app: &mut MediaApp| app.unmount_lazy());
             Ok(boxed.into_host())
