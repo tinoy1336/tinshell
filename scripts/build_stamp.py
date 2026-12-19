@@ -26,8 +26,8 @@ def input_files(root: Path) -> list[str]:
         for dirpath, dirnames, filenames in os.walk(crates):
             dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
             for filename in sorted(filenames):
-                if filename.endswith((".rs", ".toml", ".json")) or filename == "Cargo.toml":
-                    path = Path(dirpath) / filename
+                path = Path(dirpath) / filename
+                if path.is_file():
                     files.append(str(path.relative_to(root)))
     return sorted(set(files))
 

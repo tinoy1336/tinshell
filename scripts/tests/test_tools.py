@@ -180,6 +180,24 @@ class BuildStampTests(unittest.TestCase):
             self.assertIn("build stamp missing", missing.stderr)
 
 
+    def test_crate_asset_changes_invalidate_the_stamp(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            root = tmp / "repo"
+            stamp = tmp / "stamp.json"
+            asset = root / "crates" / "demo" / "assets" / "image.png"
+            asset.parent.mkdir(parents=True)
+            (root / "crates" / "demo" / "src").mkdir(parents=True)
+            (root / "crates" / "demo" / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+            (root / "crates" / "demo" / "src" / "lib.rs").write_text("pub fn a() {}\n", encoding="utf-8")
+            asset.write_bytes(b"one")
+            write = run([sys.executable, str(SCRIPTS / "build_stamp.py"), "write", "--root", str(root), "--stamp", str(stamp)])
+            self.assertEqual(write.returncode, 0, write.stderr)
+            asset.write_bytes(b"two")
+            check = run([sys.executable, str(SCRIPTS / "build_stamp.py"), "check", "--root", str(root), "--stamp", str(stamp)])
+            self.assertEqual(check.returncode, 1)
+            self.assertIn("changed: crates/demo/assets/image.png", check.stderr)
+
 class SnapshotTests(unittest.TestCase):
     def test_create_and_restore_files_symlinks_and_absent_paths(self):
         with tempfile.TemporaryDirectory() as tmp_name:
