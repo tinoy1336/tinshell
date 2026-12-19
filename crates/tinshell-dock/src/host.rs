@@ -2959,6 +2959,47 @@ mod tests {
     }
 
     #[test]
+    fn lock_session_notifications_step_calls_the_applet_domain() {
+        struct NotifyFake {
+            calls: std::sync::Arc<std::sync::Mutex<u32>>,
+        }
+        impl tinshell_applets::domains::Domain for NotifyFake {
+            fn name(&self) -> &'static str {
+                "notifications"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["toggleCentre"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "toggleCentre" {
+                    *self.calls.lock().unwrap() += 1;
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(NotifyFake {
+            calls: calls.clone(),
+        }));
+        let mut models = crate::applet_live::LiveModels::new();
+        let config = crate::config::DockConfig::default();
+        crate::applet_live::execute_step_action(
+            &mut backend,
+            &mut models,
+            &config,
+            "lockSession",
+            1,
+            1_000,
+        );
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[test]
     fn performance_drift_restore_reapplies_stored_profile_once() {
         struct ProfileFake {
             writes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,

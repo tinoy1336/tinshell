@@ -125,6 +125,7 @@ mod tests {
             "media-window",
             "mpris",
             "network",
+            "notifications",
             "power",
             "power-profile",
             "power-supply-events",
@@ -139,7 +140,7 @@ mod tests {
         ] {
             assert!(backend.has_domain(name), "missing domain {name}");
         }
-        assert_eq!(backend.names().len(), 20);
+        assert_eq!(backend.names().len(), 21);
         assert_eq!(backend.members("volume").unwrap().len(), 4);
     }
 }

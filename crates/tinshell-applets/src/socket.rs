@@ -48,6 +48,7 @@ pub const OWNER_ONLY_MEMBERS: &[&str] = &[
     "mpris playPause",
     "mpris next",
     "mpris previous",
+    "notifications toggleCentre",
     "tablet startTabletWatchdog",
     "tablet setTabletOverride",
     "volume setVolume",
@@ -682,6 +683,10 @@ mod tests {
             SocketPolicy::Allowed
         );
         assert_eq!(socket_policy("volume", "setVolume"), SocketPolicy::Owner);
+        assert_eq!(
+            socket_policy("notifications", "toggleCentre"),
+            SocketPolicy::Owner
+        );
         assert_eq!(
             socket_policy("battery", "chargeThresholdStore.get"),
             SocketPolicy::Allowed

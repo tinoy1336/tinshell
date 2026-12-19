@@ -55,50 +55,6 @@ fn call_bool(backend: &mut Backend, domain: &str, member: &str, args: &[Value]) 
     }
 }
 
-/// Fire a router command in the background; applet actions that target a
-/// sibling app (keyboard, notifications) go through the installed router.
-pub fn spawn_route(tokens: &[&str]) {
-    let tokens: Vec<String> = tokens.iter().map(|token| (*token).to_string()).collect();
-    std::thread::spawn(move || {
-        let Ok(route) = which_route() else {
-            return;
-        };
-        let mut command = Command::new(route);
-        command
-            .args(&tokens)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = command.status();
-    });
-}
-
-fn which_route() -> Result<std::path::PathBuf, ()> {
-    if let Ok(dir) = std::env::var("TINSHELL_BIN_DIR") {
-        let candidate = std::path::PathBuf::from(dir).join("tinshell-route");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(root) = std::env::var("TINSHELL_HOME") {
-        let candidate = std::path::PathBuf::from(&root).join("target/release/tinshell-route");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        let candidate = std::path::PathBuf::from(&root).join("target/debug/tinshell-route");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(root) = std::env::var("HOME") {
-        let candidate = std::path::PathBuf::from(root).join(".local/bin/tinshell-route");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err(())
-}
-
 /// Close animation for one step applet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StepAnim {
@@ -2310,7 +2266,9 @@ pub fn execute_step_action(
                 models.lock_session.inhibit =
                     call_bool(backend, "power", "isInhibitActive", &[]).unwrap_or(false);
             }
-            1 => spawn_route(&["notifications", "toggle-centre"]),
+            1 => {
+                let _ = backend.call("notifications", "toggleCentre", &[]);
+            }
             2 => {
                 let _ = backend.call(
                     "power",

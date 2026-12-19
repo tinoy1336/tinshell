@@ -15,6 +15,7 @@ pub mod keyboard;
 pub mod media_window;
 pub mod mpris;
 pub mod network;
+pub mod notifications;
 pub mod power;
 pub mod power_profile;
 pub mod power_supply_events;
@@ -176,6 +177,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(media_window::MediaWindowDomain),
         Box::new(mpris::MprisDomain),
         Box::new(network::NetworkDomain),
+        Box::new(notifications::NotificationsDomain),
         Box::new(power::PowerDomain),
         Box::new(power_profile::PowerProfileDomain),
         Box::new(power_supply_events::PowerSupplyEventsDomain),
