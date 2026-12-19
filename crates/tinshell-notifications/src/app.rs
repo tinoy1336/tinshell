@@ -1375,8 +1375,7 @@ mod tests {
             app.popup_surface_width,
         );
         let image = frame.cards[0].layout.body_image.expect("thumbnail box");
-        let (expected_w, expected_h) =
-            crate::card::thumbnail_box(160, 80, style.thumbnail_size);
+        let (expected_w, expected_h) = crate::card::thumbnail_box(160, 80, style.thumbnail_size);
         assert_eq!((image.width, image.height), (expected_w, expected_h));
         let mut with_image = app.render_window("popups", 500, 400, 1.0).unwrap();
         app.popups.image_sizes.clear();
@@ -1394,12 +1393,9 @@ mod tests {
         app.sync_popups(5_000);
         let entries: Vec<NotificationEntry> =
             app.store.popup_entries().into_iter().cloned().collect();
-        let frame = app.popups.frame(
-            &entries,
-            &app.style(),
-            5_000,
-            app.popup_surface_width,
-        );
+        let frame = app
+            .popups
+            .frame(&entries, &app.style(), 5_000, app.popup_surface_width);
         assert!(
             frame
                 .cards

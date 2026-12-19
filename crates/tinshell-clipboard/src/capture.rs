@@ -643,10 +643,7 @@ impl LiveCapture {
                             clock,
                             &id,
                         );
-                        changed |= matches!(
-                            outcome,
-                            CaptureOutcome::Captured { ok: true, .. }
-                        );
+                        changed |= matches!(outcome, CaptureOutcome::Captured { ok: true, .. });
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
