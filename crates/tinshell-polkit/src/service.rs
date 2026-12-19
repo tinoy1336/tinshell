@@ -64,7 +64,10 @@ impl AgentBackends {
         Self {
             session,
             usernames,
-            prompt: Arc::new(IpcPromptClient::new(&env.paths)),
+            prompt: Arc::new(IpcPromptClient::new_for_instance(
+                &env.paths,
+                Some(env.identity.instance()),
+            )),
             helper_socket: PathBuf::from(&env.identity.service_names().polkit_helper_socket),
             prompt_timeout: PROMPT_TIMEOUT,
             helper_timeout: HELPER_TIMEOUT,

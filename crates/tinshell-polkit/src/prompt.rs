@@ -97,9 +97,15 @@ pub struct IpcPromptClient {
 impl IpcPromptClient {
     /// Build the client for the instances hosting promptd in this deployment.
     pub fn new(paths: &Paths) -> Self {
+        Self::new_for_instance(paths, None)
+    }
+
+    /// Build the client with the current instance socket first, then the
+    /// standard shell and dev island sockets.
+    pub fn new_for_instance(paths: &Paths, instance: Option<&str>) -> Self {
         let mut sockets = Vec::new();
-        for instance in PROMPT_INSTANCES {
-            let path = paths.instance_socket_path(instance);
+        for name in instance.into_iter().chain(PROMPT_INSTANCES.iter().copied()) {
+            let path = paths.instance_socket_path(name);
             if !sockets.contains(&path) {
                 sockets.push(path);
             }
@@ -432,6 +438,39 @@ mod tests {
             Err(PromptError::Unavailable(_)) => {}
             Ok(_) => panic!("expected unavailable prompt"),
         }
+    }
+
+    #[test]
+    fn current_instance_socket_is_preferred_over_shell_and_island() {
+        let base = std::env::temp_dir().join(format!(
+            "tinshell-polkit-prompt-instance-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", base.join("home").to_string_lossy())
+                .with("XDG_CONFIG_HOME", base.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", base.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", base.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", base.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", base.join("runtime").to_string_lossy()),
+        )
+        .unwrap();
+        let client = IpcPromptClient::new_for_instance(&paths, Some("livev2"));
+        assert_eq!(client.sockets[0], paths.instance_socket_path("livev2"));
+        assert!(client.sockets.contains(&paths.instance_socket_path("shell")));
+        assert!(client.sockets.contains(&paths.instance_socket_path("promptd")));
+        let shell = IpcPromptClient::new_for_instance(&paths, Some("shell"));
+        assert_eq!(
+            shell
+                .sockets
+                .iter()
+                .filter(|path| **path == paths.instance_socket_path("shell"))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
