@@ -1,6 +1,8 @@
 //! Cached 96 px image thumbnails for picker rows.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -121,6 +123,10 @@ pub struct ThumbnailStore {
     store: ClipboardStore,
     attempted: HashSet<String>,
     textures: HashMap<String, ImageSurface>,
+    pending: VecDeque<(String, ImageExt)>,
+    scanned_revision: Option<u64>,
+    #[cfg(test)]
+    stat_count: Cell<u64>,
 }
 
 impl ThumbnailStore {
@@ -129,25 +135,66 @@ impl ThumbnailStore {
             store,
             attempted: HashSet::new(),
             textures: HashMap::new(),
+            pending: VecDeque::new(),
+            scanned_revision: None,
+            #[cfg(test)]
+            stat_count: Cell::new(0),
         }
     }
 
     pub fn has_thumb(&self, id: &str) -> bool {
+        #[cfg(test)]
+        self.stat_count.set(self.stat_count.get() + 1);
         self.store.thumbnail_path(id).is_file()
     }
 
     /// Build the cached thumbnail for `id` when missing. A failed attempt is
     /// remembered so a corrupt source is not retried on every row rebuild.
     pub fn ensure_thumb(&mut self, id: &str, ext: ImageExt) -> bool {
-        let out = self.store.thumbnail_path(id);
-        if out.is_file() {
+        self.pending.retain(|(candidate, _)| candidate != id);
+        if self.has_thumb(id) {
             return true;
         }
         if !self.attempted.insert(id.to_string()) {
             return false;
         }
+        let out = self.store.thumbnail_path(id);
         let src = self.store.image_path_for(id, ext);
         build_thumbnail(&src, &out).is_ok()
+    }
+
+    fn refresh_missing(&mut self) {
+        let revision = self.store.history_revision();
+        if self.scanned_revision == Some(revision) {
+            return;
+        }
+        let entries = self.store.all();
+        self.pending = self.missing_thumbs(&entries).into_iter().collect();
+        self.scanned_revision = Some(revision);
+    }
+
+    /// True while known history rows still need a thumbnail.
+    pub fn has_pending_backfill(&mut self) -> bool {
+        self.refresh_missing();
+        !self.pending.is_empty()
+    }
+
+    /// Pop and build the next known missing thumbnail.
+    pub fn backfill_pending_step(&mut self) -> Option<String> {
+        self.refresh_missing();
+        loop {
+            let (id, ext) = self.pending.pop_front()?;
+            if self.attempted.contains(&id) {
+                continue;
+            }
+            self.ensure_thumb(&id, ext);
+            return Some(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stat_count(&self) -> u64 {
+        self.stat_count.get()
     }
 
     /// Decoded cached thumbnail for `id`, loaded from disk once.

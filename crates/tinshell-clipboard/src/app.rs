@@ -38,6 +38,8 @@ use crate::time::local_offset_seconds;
 
 /// Poll interval for capture watcher lines and thumbnail backfill.
 const SERVICE_POLL_MS: u64 = 100;
+/// Coarse interval for checking history and pin file metadata.
+const STORE_REVALIDATE_MS: i64 = 2_000;
 const BTN_LEFT: u32 = 0x110;
 
 /// One clipboard instance: config, store, capture loop and picker state.
@@ -55,6 +57,9 @@ pub struct ClipboardApp {
     pub capture_isolated: bool,
     pub monitor_width: f64,
     pub monitor_height: f64,
+    next_store_check_ms: i64,
+    next_backfill_ms: i64,
+    backfill_active: bool,
 }
 
 impl ClipboardApp {
@@ -100,6 +105,9 @@ impl ClipboardApp {
             capture_isolated,
             monitor_width: 1280.0,
             monitor_height: 800.0,
+            next_store_check_ms: 0,
+            next_backfill_ms: 0,
+            backfill_active: false,
         })
     }
 
@@ -229,8 +237,7 @@ impl ClipboardApp {
 
     /// Build at most one missing thumbnail for image rows.
     pub fn backfill_step(&mut self) -> Option<String> {
-        let entries = self.store.all();
-        self.thumbs.backfill_step(&entries)
+        self.thumbs.backfill_pending_step()
     }
 
     /// Live writer for this deployment; development instances refuse writes.
@@ -253,14 +260,77 @@ impl ClipboardApp {
         }
     }
 
-    /// True while capture polling or a missing thumbnail keeps the loop busy.
-    pub fn poll_pending(&self) -> bool {
+    /// True while capture polling or a pending thumbnail keeps the loop busy.
+    pub fn poll_pending(&mut self) -> bool {
         self.capture_enabled
             || self
                 .live_capture
                 .as_ref()
                 .is_some_and(|capture| capture.machine.is_running())
-            || !self.thumbs.missing_thumbs(&self.store.all()).is_empty()
+            || self.thumbs.has_pending_backfill()
+    }
+
+    /// Next wake deadline in monotonic milliseconds for pending hook work.
+    pub fn next_deadline_ms(&self, monotonic_now_ms: u64, wall_now_ms: i64) -> Option<u64> {
+        let mut due = None;
+        let capture_active = self.capture_enabled
+            || self
+                .live_capture
+                .as_ref()
+                .is_some_and(|capture| capture.machine.is_running());
+        if capture_active {
+            due = Some(monotonic_now_ms.saturating_add(SERVICE_POLL_MS));
+        }
+        if self.backfill_active {
+            let remaining = self.next_backfill_ms.saturating_sub(wall_now_ms).max(0) as u64;
+            let deadline = monotonic_now_ms.saturating_add(remaining);
+            due = Some(due.map_or(deadline, |current| current.min(deadline)));
+        }
+        if self.picker.visible
+            && let Some(gif_due) = self.gifs.next_due_ms()
+        {
+            let remaining = gif_due.saturating_sub(wall_now_ms).max(0) as u64;
+            let deadline = monotonic_now_ms.saturating_add(remaining);
+            due = Some(due.map_or(deadline, |current| current.min(deadline)));
+        }
+        due
+    }
+
+    fn poll_hook(&mut self, clock: CaptureClock) {
+        if self.capture_enabled && self.live_capture.is_none() {
+            let _ = self.start_capture(clock);
+        }
+        self.poll_capture(clock);
+        if clock.epoch_ms >= self.next_store_check_ms {
+            self.next_store_check_ms = clock.epoch_ms.saturating_add(STORE_REVALIDATE_MS);
+            if self.store.refresh_if_changed() && self.picker.visible {
+                self.refresh_picker(None);
+            }
+        }
+        if self.picker.visible {
+            if let Some(due) = self.gifs.next_due_ms()
+                && clock.epoch_ms >= due
+            {
+                self.gifs.advance(clock.epoch_ms);
+            }
+        } else if self.gifs.next_due_ms().is_some() {
+            self.gifs.stop_all();
+        }
+        if self.thumbs.has_pending_backfill() {
+            if !self.backfill_active {
+                self.backfill_active = true;
+                self.next_backfill_ms = clock.epoch_ms;
+            }
+            if clock.epoch_ms >= self.next_backfill_ms {
+                let _ = self.thumbs.backfill_pending_step();
+                self.next_backfill_ms = clock.epoch_ms.saturating_add(SERVICE_POLL_MS as i64);
+                if !self.thumbs.has_pending_backfill() {
+                    self.backfill_active = false;
+                }
+            }
+        } else {
+            self.backfill_active = false;
+        }
     }
 
     /// Attach capture polling and thumbnail backfill to a service loop.
@@ -269,34 +339,19 @@ impl ClipboardApp {
     }
 
     /// Build service hooks that start capture once, poll the watcher and fill
-    /// one missing thumbnail per loop wake.
+    /// one missing thumbnail per backfill deadline.
     pub fn service_hooks() -> ServiceHooks<Self> {
-        let next_poll_ms = Rc::new(Cell::new(0u64));
         let last_tick_ms = Rc::new(Cell::new(0u64));
-        let deadline_state = Rc::clone(&next_poll_ms);
-        let tick_state = Rc::clone(&last_tick_ms);
+        let deadline_state = Rc::clone(&last_tick_ms);
         ServiceHooks::new()
             .with_poll(|app: &mut ClipboardApp| {
                 let clock = CaptureClock::now();
-                if app.capture_enabled && app.live_capture.is_none() {
-                    let _ = app.start_capture(clock);
-                }
-                app.poll_capture(clock);
-                let _ = app.backfill_step();
-                app.refresh_gifs(crate::time::now_ms());
+                app.poll_hook(clock);
             })
             .with_deadline(move |app| {
-                let mut due = app.poll_pending().then(|| deadline_state.get());
-                if let Some(gif_due) = app.gifs.next_due_ms() {
-                    let now_wall = crate::time::now_ms();
-                    let remaining = gif_due.saturating_sub(now_wall).max(0) as u64;
-                    let gif_deadline = tick_state.get().saturating_add(remaining);
-                    due = Some(due.map_or(gif_deadline, |current| current.min(gif_deadline)));
-                }
-                due
+                app.next_deadline_ms(deadline_state.get(), crate::time::now_ms())
             })
             .with_tick(move |_, now_ms| {
-                next_poll_ms.set(now_ms.saturating_add(SERVICE_POLL_MS));
                 last_tick_ms.set(now_ms);
             })
     }
@@ -919,6 +974,162 @@ cat >/dev/null
         assert!(service.state.thumbs.has_thumb("img1"));
         assert!(service.state.live_capture.is_none());
         assert!(!service.state.poll_pending());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_poll_hook_reads_no_history_or_thumbnails_after_initial_load() {
+        let dir = scratch("idle-hook");
+        let mut app = app_at(&dir);
+        let bytes = fixture_png(80, 40);
+        assert!(app.store.save_image("img1", &bytes, ImageExt::Png));
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 1, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("txt1", 2, "fixture"), 10)
+                .ok
+        );
+        app.poll_hook(CaptureClock {
+            monotonic_us: 10_000_000,
+            epoch_ms: 10_000,
+        });
+        assert!(app.thumbs.has_thumb("img1"));
+        assert_eq!(app.next_deadline_ms(10_000, 10_000), None);
+        let reads = app.store.history_read_count();
+        let store_stats = app.store.history_stat_count();
+        let thumb_stats = app.thumbs.stat_count();
+        for step in 1..50 {
+            let wall = 10_000 + step * 25;
+            app.poll_hook(CaptureClock {
+                monotonic_us: wall * 1_000,
+                epoch_ms: wall,
+            });
+        }
+        assert_eq!(app.store.history_read_count(), reads);
+        assert_eq!(app.store.history_stat_count(), store_stats);
+        assert_eq!(app.thumbs.stat_count(), thumb_stats);
+        assert_eq!(app.store.all().len(), 2);
+        assert_eq!(app.store.history_read_count(), reads);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coarse_deadline_reloads_history_only_when_file_changes() {
+        let dir = scratch("coarse-store");
+        let mut app = app_at(&dir);
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("old", 1, "old"), 10)
+                .ok
+        );
+        app.poll_hook(CaptureClock {
+            monotonic_us: 10_000_000,
+            epoch_ms: 10_000,
+        });
+        let reads = app.store.history_read_count();
+        let stats = app.store.history_stat_count();
+        app.poll_hook(CaptureClock {
+            monotonic_us: 12_000_000,
+            epoch_ms: 12_000,
+        });
+        assert_eq!(app.store.history_read_count(), reads);
+        assert_eq!(app.store.history_stat_count(), stats + 2);
+        let replacement =
+            ClipboardStore::serialize_history(&[ClipboardEntry::text("fresh", 2, "coarse-change")]);
+        std::fs::write(app.store.history_path(), replacement).unwrap();
+        app.poll_hook(CaptureClock {
+            monotonic_us: 14_000_000,
+            epoch_ms: 14_000,
+        });
+        assert_eq!(app.store.history_read_count(), reads + 1);
+        let rows = app.store.all();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "fresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thumbnail_backfill_runs_on_its_deadline_and_exposes_wake() {
+        let dir = scratch("backfill-deadline");
+        let mut app = app_at(&dir);
+        let bytes = fixture_png(80, 40);
+        for id in ["img1", "img2"] {
+            assert!(app.store.save_image(id, &bytes, ImageExt::Png));
+        }
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img1", 1, ImageExt::Png, None), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("img2", 2, ImageExt::Png, None), 10)
+                .ok
+        );
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 1_000,
+        });
+        assert!(app.thumbs.has_thumb("img2"));
+        assert!(!app.thumbs.has_thumb("img1"));
+        assert_eq!(app.next_deadline_ms(1_000, 1_000), Some(1_100));
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_025_000,
+            epoch_ms: 1_025,
+        });
+        assert!(!app.thumbs.has_thumb("img1"));
+        assert_eq!(app.next_deadline_ms(1_025, 1_025), Some(1_100));
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_100_000,
+            epoch_ms: 1_100,
+        });
+        assert!(app.thumbs.has_thumb("img1"));
+        assert_eq!(app.next_deadline_ms(1_100, 1_100), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_hook_advances_on_due_deadline_only_while_picker_visible() {
+        let dir = scratch("gif-deadline");
+        let mut app = app_at(&dir);
+        assert!(
+            app.store
+                .save_image("gif1", crate::gif::FIXTURE_GIF, ImageExt::Gif)
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::image("gif1", 1, ImageExt::Gif, None), 10)
+                .ok
+        );
+        app.picker.show(&app.store);
+        app.refresh_gifs(1_000);
+        assert_eq!(app.gif_debug()[0]["running"], true);
+        assert_eq!(app.gif_debug()[0]["frames"], 1);
+        assert_eq!(app.next_deadline_ms(1_000, 1_000), Some(1_100));
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_050_000,
+            epoch_ms: 1_050,
+        });
+        assert_eq!(app.gif_debug()[0]["frames"], 1);
+        assert_eq!(app.next_deadline_ms(1_050, 1_050), Some(1_100));
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_100_000,
+            epoch_ms: 1_100,
+        });
+        assert_eq!(app.gif_debug()[0]["frames"], 2);
+        assert_eq!(app.next_deadline_ms(1_100, 1_100), Some(1_250));
+        app.picker.hide();
+        app.poll_hook(CaptureClock {
+            monotonic_us: 1_250_000,
+            epoch_ms: 1_250,
+        });
+        assert_eq!(app.gif_debug()[0]["running"], false);
+        assert_eq!(app.gif_debug()[0]["frames"], 2);
+        assert_eq!(app.next_deadline_ms(1_250, 1_250), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -157,7 +157,6 @@ impl<S> Service<S> {
                 other => out.push(other),
             }
         }
-        self.hooks.poll_services(&mut self.state);
         let now_ms = self.runtime.now_ms();
         self.hooks.tick(&mut self.state, now_ms);
         if !self.running {
@@ -329,6 +328,27 @@ mod tests {
     }
 
     #[test]
+    fn poll_runs_hooks_once_and_ticks_each_loop() {
+        struct Counters {
+            polls: u32,
+            ticks: u32,
+        }
+        let mut service = Service::new(
+            Counters { polls: 0, ticks: 0 },
+            CommandRegistry::new("demo"),
+        )
+        .unwrap();
+        let hooks = crate::hooks::ServiceHooks::new()
+            .with_poll(|state: &mut Counters| state.polls += 1)
+            .with_tick(|state: &mut Counters, _now_ms| state.ticks += 1);
+        service.set_hooks(hooks);
+        service.poll(Some(Duration::ZERO)).unwrap();
+        service.poll(Some(Duration::ZERO)).unwrap();
+        assert_eq!(service.state.polls, 2);
+        assert_eq!(service.state.ticks, 2);
+    }
+
+    #[test]
     fn hooks_poll_tick_and_cap_the_loop_wait() {
         let mut service = service();
         let deadline = service.runtime.now_ms() + 40;
@@ -342,6 +362,7 @@ mod tests {
         assert!(events.is_empty());
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(service.state.value >= 3);
+        // One poll hook call plus one tick call per loop.
+        assert_eq!(service.state.value, 2);
     }
 }

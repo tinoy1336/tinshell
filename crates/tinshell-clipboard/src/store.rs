@@ -1,9 +1,12 @@
 //! Clipboard storage layout, history JSONL, pinned ids and payload hashing.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -99,15 +102,201 @@ impl ClipboardEntry {
     }
 }
 
+/// File identity used to detect history or pinned changes without parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_signature(path: &Path) -> Option<FileSignature> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileSignature {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+#[derive(Debug, Default)]
+struct StoreCache {
+    entries: Vec<ClipboardEntry>,
+    pinned: BTreeSet<String>,
+    history_loaded: bool,
+    pinned_loaded: bool,
+    history_sig: Option<FileSignature>,
+    pinned_sig: Option<FileSignature>,
+    history_revision: u64,
+    #[cfg(test)]
+    history_reads: u64,
+    #[cfg(test)]
+    history_stats: u64,
+}
+
 /// Storage paths under `~/.local/share/clipboard`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ClipboardStore {
     dir: PathBuf,
+    cache: Rc<RefCell<StoreCache>>,
 }
+
+impl std::fmt::Debug for ClipboardStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardStore")
+            .field("dir", &self.dir)
+            .finish()
+    }
+}
+
+impl PartialEq for ClipboardStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+    }
+}
+
+impl Eq for ClipboardStore {}
 
 impl ClipboardStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            cache: Rc::new(RefCell::new(StoreCache::default())),
+        }
+    }
+
+    fn load_history_disk(&self) -> (Vec<ClipboardEntry>, Option<FileSignature>) {
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().history_reads += 1;
+        }
+        let path = self.history_path();
+        let entries = match fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                Self::parse_history(&text)
+            }
+            Err(_) => Vec::new(),
+        };
+        (entries, file_signature(&path))
+    }
+
+    fn load_pinned_disk(&self) -> (BTreeSet<String>, Option<FileSignature>) {
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().history_reads += 1;
+        }
+        let path = self.pinned_path();
+        let pinned = match fs::read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                parse_pinned_text(&text)
+            }
+            Err(_) => BTreeSet::new(),
+        };
+        (pinned, file_signature(&path))
+    }
+
+    fn ensure_history_loaded(&self) {
+        if self.cache.borrow().history_loaded {
+            return;
+        }
+        let (entries, sig) = self.load_history_disk();
+        let mut cache = self.cache.borrow_mut();
+        if !cache.history_loaded {
+            cache.entries = entries;
+            cache.history_sig = sig;
+            cache.history_loaded = true;
+            cache.history_revision = cache.history_revision.wrapping_add(1);
+        }
+    }
+
+    fn ensure_pinned_loaded(&self) {
+        if self.cache.borrow().pinned_loaded {
+            return;
+        }
+        let (pinned, sig) = self.load_pinned_disk();
+        let mut cache = self.cache.borrow_mut();
+        if !cache.pinned_loaded {
+            cache.pinned = pinned;
+            cache.pinned_sig = sig;
+            cache.pinned_loaded = true;
+        }
+    }
+
+    /// Re-read history and pins when either file's metadata changed.
+    pub fn refresh_if_changed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.cache.borrow_mut().history_stats += 2;
+        }
+        let history_sig = file_signature(&self.history_path());
+        let pinned_sig = file_signature(&self.pinned_path());
+        let (reload_history, reload_pinned) = {
+            let cache = self.cache.borrow();
+            (
+                !cache.history_loaded || cache.history_sig != history_sig,
+                !cache.pinned_loaded || cache.pinned_sig != pinned_sig,
+            )
+        };
+        let mut changed = false;
+        if reload_history {
+            let (entries, sig) = self.load_history_disk();
+            let mut cache = self.cache.borrow_mut();
+            if !cache.history_loaded || cache.entries != entries {
+                cache.history_revision = cache.history_revision.wrapping_add(1);
+                changed = true;
+            }
+            cache.entries = entries;
+            cache.history_sig = sig;
+            cache.history_loaded = true;
+        }
+        if reload_pinned {
+            let (pinned, sig) = self.load_pinned_disk();
+            let mut cache = self.cache.borrow_mut();
+            if !cache.pinned_loaded || cache.pinned != pinned {
+                changed = true;
+            }
+            cache.pinned = pinned;
+            cache.pinned_sig = sig;
+            cache.pinned_loaded = true;
+        }
+        changed
+    }
+
+    /// Force a history and pin re-read from disk.
+    pub fn reload(&self) -> bool {
+        let (entries, history_sig) = self.load_history_disk();
+        let (pinned, pinned_sig) = self.load_pinned_disk();
+        let mut cache = self.cache.borrow_mut();
+        let changed = !cache.history_loaded
+            || cache.entries != entries
+            || !cache.pinned_loaded
+            || cache.pinned != pinned;
+        if !cache.history_loaded || cache.entries != entries {
+            cache.history_revision = cache.history_revision.wrapping_add(1);
+        }
+        cache.entries = entries;
+        cache.history_sig = history_sig;
+        cache.history_loaded = true;
+        cache.pinned = pinned;
+        cache.pinned_sig = pinned_sig;
+        cache.pinned_loaded = true;
+        changed
+    }
+
+    /// Bumped when the cached history rows change.
+    pub fn history_revision(&self) -> u64 {
+        self.ensure_history_loaded();
+        self.cache.borrow().history_revision
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_read_count(&self) -> u64 {
+        self.cache.borrow().history_reads
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_stat_count(&self) -> u64 {
+        self.cache.borrow().history_stats
     }
 
     pub fn dir(&self) -> &Path {
@@ -196,35 +385,29 @@ impl ClipboardStore {
     }
 
     pub fn read_history(&self) -> Vec<ClipboardEntry> {
-        let path = self.history_path();
-        let Ok(bytes) = fs::read(&path) else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        Self::parse_history(&text)
+        self.ensure_history_loaded();
+        self.cache.borrow().entries.clone()
     }
 
     pub fn write_history(&self, entries: &[ClipboardEntry]) -> bool {
         let text = Self::serialize_history(entries);
-        write_file(&self.history_path(), text.as_bytes())
+        let ok = write_file(&self.history_path(), text.as_bytes());
+        if ok {
+            let sig = file_signature(&self.history_path());
+            let mut cache = self.cache.borrow_mut();
+            if !cache.history_loaded || cache.entries != entries {
+                cache.history_revision = cache.history_revision.wrapping_add(1);
+            }
+            cache.entries = entries.to_vec();
+            cache.history_sig = sig;
+            cache.history_loaded = true;
+        }
+        ok
     }
 
     pub fn read_pinned(&self) -> BTreeSet<String> {
-        let path = self.pinned_path();
-        let Ok(bytes) = fs::read(&path) else {
-            return BTreeSet::new();
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return BTreeSet::new();
-        };
-        let Some(items) = value.as_array() else {
-            return BTreeSet::new();
-        };
-        items
-            .iter()
-            .filter_map(|item| item.as_str().map(ToString::to_string))
-            .collect()
+        self.ensure_pinned_loaded();
+        self.cache.borrow().pinned.clone()
     }
 
     pub fn write_pinned(&self, pinned: &BTreeSet<String>) -> bool {
@@ -232,7 +415,15 @@ impl ClipboardStore {
         let Ok(text) = serde_json::to_string(&items) else {
             return false;
         };
-        write_file(&self.pinned_path(), text.as_bytes())
+        let ok = write_file(&self.pinned_path(), text.as_bytes());
+        if ok {
+            let sig = file_signature(&self.pinned_path());
+            let mut cache = self.cache.borrow_mut();
+            cache.pinned = pinned.clone();
+            cache.pinned_sig = sig;
+            cache.pinned_loaded = true;
+        }
+        ok
     }
 
     /// Payload byte size: UTF-8 length for text, image file size for images,
@@ -534,6 +725,19 @@ pub fn new_id(ts_ms: i64) -> String {
 /// Current-time entry id.
 pub fn fresh_id() -> String {
     new_id(now_ms())
+}
+
+fn parse_pinned_text(text: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return BTreeSet::new();
+    };
+    let Some(items) = value.as_array() else {
+        return BTreeSet::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.as_str().map(ToString::to_string))
+        .collect()
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> bool {

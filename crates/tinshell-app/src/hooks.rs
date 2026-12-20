@@ -32,8 +32,8 @@ impl<S> ServiceHooks<S> {
         Self::default()
     }
 
-    /// Non-blocking poll for app-owned services and watchers. Runs before each
-    /// runtime wait and again after events drain.
+    /// Non-blocking poll for app-owned services and watchers. Runs once per
+    /// service loop before the runtime wait.
     pub fn with_poll(mut self, poll: impl FnMut(&mut S) + 'static) -> Self {
         self.poll = Some(Box::new(poll));
         self
