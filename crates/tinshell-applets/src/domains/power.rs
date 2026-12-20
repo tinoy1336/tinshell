@@ -76,6 +76,16 @@ pub struct SystemPowerProvider {
     inhibit_child: Option<std::process::Child>,
 }
 
+impl Drop for SystemPowerProvider {
+    fn drop(&mut self) {
+        // A dropped provider must not leave its inhibitor child behind.
+        if let Some(mut child) = self.inhibit_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl PowerProvider for SystemPowerProvider {
     fn acquire_inhibit(&mut self) -> Result<u32, String> {
         // A detached systemd-inhibit child holds the idle lock until killed.
@@ -262,7 +272,7 @@ pub struct PowerDomain {
 pub const PowerDomain: PowerDomain = PowerDomain { inner: None };
 
 impl PowerDomain {
-    pub fn with_provider(provider: Box<dyn PowerProvider>, store_path: PathBuf) -> Self {
+    fn assembled(provider: Box<dyn PowerProvider>, store_path: PathBuf) -> Self {
         Self {
             inner: Some(PowerState {
                 provider,
@@ -272,6 +282,17 @@ impl PowerDomain {
                 events: Vec::new(),
             }),
         }
+    }
+
+    pub fn with_provider(provider: Box<dyn PowerProvider>, store_path: PathBuf) -> Self {
+        Self::assembled(provider, store_path)
+    }
+
+    pub fn for_paths(paths: &Paths) -> Self {
+        Self::assembled(
+            Box::new(SystemPowerProvider::default()),
+            paths.state_file(STORE_APP, "state.json"),
+        )
     }
 
     fn state(&mut self) -> &mut PowerState {
@@ -471,6 +492,87 @@ mod tests {
         assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
         domain.call("restoreInhibitState", &[]).unwrap();
         assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_saved_inhibit_value_is_ignored_on_restore() {
+        let (dir, path) = temp_path("invalid");
+        std::fs::write(
+            &path,
+            "{\n  \"version\": 1,\n  \"sleepInhibit\": \"yes\"\n}\n",
+        )
+        .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut domain = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&log),
+                ..Default::default()
+            }),
+            path,
+        );
+        domain.call("restoreInhibitState", &[]).unwrap();
+        assert_eq!(
+            domain.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restart_restores_both_saved_inhibit_directions() {
+        let (dir, path) = temp_path("restart");
+        let on_log = Arc::new(Mutex::new(Vec::new()));
+        let mut on = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&on_log),
+                ..Default::default()
+            }),
+            path.clone(),
+        );
+        on.call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        assert_eq!(on_log.lock().unwrap().as_slice(), &["acquire"]);
+        drop(on);
+
+        let restored_log = Arc::new(Mutex::new(Vec::new()));
+        let mut restored = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&restored_log),
+                ..Default::default()
+            }),
+            path.clone(),
+        );
+        restored.call("restoreInhibitState", &[]).unwrap();
+        assert_eq!(
+            restored.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(restored_log.lock().unwrap().as_slice(), &["acquire"]);
+        restored
+            .call("executePowerAction", &[serde_json::json!("inhibit")])
+            .unwrap();
+        assert_eq!(
+            restored.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        drop(restored);
+
+        let off_log = Arc::new(Mutex::new(Vec::new()));
+        let mut off = PowerDomain::with_provider(
+            Box::new(FakePower {
+                log: Arc::clone(&off_log),
+                ..Default::default()
+            }),
+            path,
+        );
+        off.call("restoreInhibitState", &[]).unwrap();
+        assert_eq!(
+            off.call("isInhibitActive", &[]).unwrap(),
+            Value::Bool(false)
+        );
+        assert!(off_log.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

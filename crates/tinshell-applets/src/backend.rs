@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletEnvelope, AppletError, AppletErrorKind};
+use tinshell_paths::Paths;
 
 use crate::domains::{self, Domain, MemberResolution, resolve_member};
 
@@ -60,6 +61,15 @@ impl Backend {
             subscriptions: Vec::new(),
             next_subscription: 0,
         }
+    }
+
+    /// Build a backend whose state-backed domains use the app's paths.
+    pub fn for_paths(paths: &Paths) -> Self {
+        let mut backend = Self::new();
+        backend.register_domain(Box::new(crate::domains::power::PowerDomain::for_paths(
+            paths,
+        )));
+        backend
     }
 
     /// Build a backend with no domains, for tests and custom hosts.
