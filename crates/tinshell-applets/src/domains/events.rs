@@ -12,6 +12,15 @@ use serde_json::{Value, json};
 use super::DomainEvent;
 use super::workspaces::event_workspace_id;
 
+/// Optional flag set when a watcher or worker queues a domain event.
+pub type WakeFlag = Arc<AtomicBool>;
+
+pub(crate) fn notify_wake(wake: &Option<WakeFlag>) {
+    if let Some(flag) = wake {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Live OS watchers stay out of test and isolated development processes.
 pub fn watchers_enabled() -> bool {
     !cfg!(test) && std::env::var("TINSHELL_DEV").ok().as_deref() != Some("1")
@@ -55,39 +64,48 @@ fn dbus_monitor_command(destination: &str) -> Command {
 }
 
 /// Watch every system-bus signal from `destination` and emit one event per line.
-pub fn spawn_dbus_watch(destination: &str, member: &'static str) -> Option<DbusWatch> {
+pub fn spawn_dbus_watch(
+    destination: &str,
+    member: &'static str,
+    wake: Option<WakeFlag>,
+) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
     }
-    spawn_command_watch(dbus_monitor_command(destination), member, |_| {
-        Some(json!({"event": [true]}))
-    })
+    spawn_command_watch(
+        dbus_monitor_command(destination),
+        member,
+        |_| Some(json!({"event": [true]})),
+        wake,
+    )
 }
 
 /// Watch `pactl subscribe` events and forward parsed lines.
 pub fn spawn_pactl_watch(
     member: &'static str,
     parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
     }
     let mut command = Command::new("pactl");
     command.arg("subscribe");
-    spawn_command_watch(command, member, parser)
+    spawn_command_watch(command, member, parser, wake)
 }
 
 /// Watch kernel backlight uevents and forward parsed lines.
 pub fn spawn_udev_backlight_watch(
     member: &'static str,
     parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
     }
     let mut command = Command::new("udevadm");
     command.args(["monitor", "--kernel", "--subsystem-match=backlight"]);
-    spawn_command_watch(command, member, parser)
+    spawn_command_watch(command, member, parser, wake)
 }
 
 /// Watch session-bus signals matching `rules` with `dbus-monitor`.
@@ -95,6 +113,7 @@ pub fn spawn_session_dbus_watch(
     rules: &[String],
     member: &'static str,
     parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
@@ -104,7 +123,7 @@ pub fn spawn_session_dbus_watch(
     for rule in rules {
         command.arg(rule);
     }
-    spawn_command_watch(command, member, parser)
+    spawn_command_watch(command, member, parser, wake)
 }
 
 /// Watch one file for settled changes: after the signature stops changing for
@@ -114,11 +133,12 @@ pub fn spawn_file_watch(
     member: &'static str,
     settle: Duration,
     reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
     }
-    spawn_file_watch_inner(path, member, settle, reader)
+    spawn_file_watch_inner(path, member, settle, reader, wake)
 }
 
 type FileSignature = (u64, i64, i64);
@@ -135,6 +155,7 @@ fn spawn_file_watch_inner(
     member: &'static str,
     settle: Duration,
     reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     let (sender, receiver) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -156,6 +177,7 @@ fn spawn_file_watch_inner(
                             if sender.send(DomainEvent::new(member, value)).is_err() {
                                 break;
                             }
+                            notify_wake(&wake);
                         }
                     }
                     _ if settled != current => {
@@ -178,6 +200,7 @@ fn spawn_command_watch(
     mut command: Command,
     member: &'static str,
     mut parse: impl FnMut(&str) -> Option<Value> + Send + 'static,
+    wake: Option<WakeFlag>,
 ) -> Option<DbusWatch> {
     let mut child = command
         .stdin(Stdio::null())
@@ -209,6 +232,7 @@ fn spawn_command_watch(
                 if sender.send(DomainEvent::new(member, value)).is_err() {
                     break;
                 }
+                notify_wake(&wake);
             }
         })
         .ok()?;
@@ -233,7 +257,7 @@ pub(crate) fn spawn_test_filtered_watch(
 ) -> Option<DbusWatch> {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
-    spawn_command_watch(command, member, parser)
+    spawn_command_watch(command, member, parser, None)
 }
 
 #[cfg(test)]
@@ -243,7 +267,7 @@ pub(crate) fn spawn_test_file_watch(
     settle: Duration,
     reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
 ) -> Option<DbusWatch> {
-    spawn_file_watch_inner(path, member, settle, reader)
+    spawn_file_watch_inner(path, member, settle, reader, None)
 }
 
 /// One Hyprland socket2 workspace event watcher.
@@ -290,7 +314,7 @@ pub fn workspace_event_from_line(line: &str) -> Option<DomainEvent> {
 }
 
 /// Watch Hyprland's socket2 stream and reconnect with capped backoff.
-pub fn spawn_workspace_watch() -> Option<WorkspaceWatch> {
+pub fn spawn_workspace_watch(wake: Option<WakeFlag>) -> Option<WorkspaceWatch> {
     if !watchers_enabled() {
         return None;
     }
@@ -318,10 +342,11 @@ pub fn spawn_workspace_watch() -> Option<WorkspaceWatch> {
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
                         Ok(_) => {
-                            if let Some(event) = workspace_event_from_line(&line)
-                                && sender.send(event).is_err()
-                            {
-                                return;
+                            if let Some(event) = workspace_event_from_line(&line) {
+                                if sender.send(event).is_err() {
+                                    return;
+                                }
+                                notify_wake(&wake);
                             }
                         }
                         Err(error)
@@ -433,17 +458,23 @@ mod tests {
     #[test]
     fn watchers_stay_off_in_test_processes() {
         assert!(!watchers_enabled());
-        assert!(spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus").is_none());
+        assert!(spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus", None).is_none());
         assert!(
-            spawn_dbus_watch("org.freedesktop.UPower.PowerProfiles", "onProfileChanged").is_none()
+            spawn_dbus_watch(
+                "org.freedesktop.UPower.PowerProfiles",
+                "onProfileChanged",
+                None
+            )
+            .is_none()
         );
-        assert!(spawn_workspace_watch().is_none());
+        assert!(spawn_workspace_watch(None).is_none());
         assert!(
             spawn_file_watch(
                 std::path::PathBuf::from("/tmp/never-watched"),
                 "demo",
                 Duration::from_millis(10),
-                |_| json!(null)
+                |_| json!(null),
+                None
             )
             .is_none()
         );

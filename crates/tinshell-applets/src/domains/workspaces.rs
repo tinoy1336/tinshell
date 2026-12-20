@@ -123,12 +123,14 @@ struct WorkspacesState {
 pub struct WorkspacesDomain {
     inner: Option<WorkspacesState>,
     events: Option<super::events::WorkspaceWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
 pub const WorkspacesDomain: WorkspacesDomain = WorkspacesDomain {
     inner: None,
     events: None,
+    wake: None,
 };
 
 impl WorkspacesDomain {
@@ -136,6 +138,7 @@ impl WorkspacesDomain {
         Self {
             inner: Some(WorkspacesState { provider }),
             events: None,
+            wake: None,
         }
     }
 
@@ -154,6 +157,10 @@ impl Domain for WorkspacesDomain {
         "workspaces"
     }
 
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake);
+    }
+
     fn members(&self) -> &'static [&'static str] {
         &[
             "fetchWorkspaceState",
@@ -164,7 +171,7 @@ impl Domain for WorkspacesDomain {
 
     fn take_events(&mut self) -> Vec<super::DomainEvent> {
         if self.events.is_none() {
-            self.events = super::events::spawn_workspace_watch();
+            self.events = super::events::spawn_workspace_watch(self.wake.clone());
         }
         let mut events = self
             .events

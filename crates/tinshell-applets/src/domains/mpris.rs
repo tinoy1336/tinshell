@@ -232,12 +232,19 @@ impl MprisInner {
 struct MprisDomainState {
     inner: Option<MprisInner>,
     events: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl MprisDomainState {
     fn state(&mut self) -> &mut MprisInner {
-        self.inner
-            .get_or_insert_with(|| MprisInner::new(Box::new(SystemMprisProvider)))
+        let wake = self.wake.clone();
+        let inner = self
+            .inner
+            .get_or_insert_with(|| MprisInner::new(Box::new(SystemMprisProvider)));
+        if let Some(wake) = wake {
+            inner.probe.set_wake(wake);
+        }
+        inner
     }
 }
 
@@ -251,6 +258,7 @@ pub const MprisDomain: MprisDomain = MprisDomain {
     state: MprisDomainState {
         inner: None,
         events: None,
+        wake: None,
     },
 };
 
@@ -261,6 +269,7 @@ impl MprisDomain {
             state: MprisDomainState {
                 inner: Some(MprisInner::new(provider)),
                 events: None,
+                wake: None,
             },
         }
     }
@@ -277,10 +286,12 @@ impl Domain for MprisDomain {
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
         if self.state.events.is_none() {
+            let wake = self.state.wake.clone();
             self.state.events = super::events::spawn_session_dbus_watch(
                 &mpris_monitor_rules(),
                 "mprisState",
                 |line| mpris_signal_member(line).map(|_| json!({"event": [true]})),
+                wake,
             );
         }
         let triggered = !self
@@ -335,6 +346,13 @@ impl Domain for MprisDomain {
                 Ok(Value::Null)
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.state.wake = Some(wake.clone());
+        if let Some(inner) = &mut self.state.inner {
+            inner.probe.set_wake(wake);
         }
     }
 }

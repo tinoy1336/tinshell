@@ -536,7 +536,7 @@ struct DebounceTicker {
 }
 
 impl DebounceTicker {
-    fn spawn(watchdog: Arc<Mutex<TabletWatchdog>>) -> Self {
+    fn spawn(watchdog: Arc<Mutex<TabletWatchdog>>, wake: Option<super::events::WakeFlag>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
@@ -544,8 +544,11 @@ impl DebounceTicker {
             .spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(25));
-                    if let Ok(mut watchdog) = watchdog.lock() {
-                        let _ = watchdog.tick(Instant::now());
+                    if let Ok(mut watchdog) = watchdog.lock()
+                        && watchdog.tick(Instant::now()).is_some()
+                        && let Some(flag) = &wake
+                    {
+                        flag.store(true, Ordering::SeqCst);
                     }
                 }
             })
@@ -586,10 +589,14 @@ impl Default for TabletState {
 #[derive(Default)]
 pub struct TabletDomain {
     inner: Option<TabletState>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const TabletDomain: TabletDomain = TabletDomain { inner: None };
+pub const TabletDomain: TabletDomain = TabletDomain {
+    inner: None,
+    wake: None,
+};
 
 impl TabletDomain {
     pub fn with_watchdog(watchdog: TabletWatchdog) -> Self {
@@ -602,6 +609,7 @@ impl TabletDomain {
                 helper: None,
                 ticker: None,
             }),
+            wake: None,
         }
     }
 
@@ -613,6 +621,10 @@ impl TabletDomain {
 impl Domain for TabletDomain {
     fn name(&self) -> &'static str {
         "tablet"
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake);
     }
 
     fn members(&self) -> &'static [&'static str] {
@@ -661,17 +673,25 @@ impl Domain for TabletDomain {
                 Ok(serde_json::json!({"event": [tablet]}))
             }
             "startTabletWatchdog" => {
+                let wake = self.wake.clone();
                 let state = self.state();
                 if !state.started {
                     state.started = true;
                     if helper_spawning_enabled() {
                         let shared = Arc::clone(&state.watchdog);
+                        let helper_wake = wake.clone();
                         state.helper = Some(subscribe_tablet_helper(move |reading| {
-                            if let Ok(mut watchdog) = shared.lock() {
-                                let _ = watchdog.apply_reading(reading, Instant::now());
+                            let changed = if let Ok(mut watchdog) = shared.lock() {
+                                watchdog.apply_reading(reading, Instant::now()).is_some()
+                            } else {
+                                false
+                            };
+                            if changed && let Some(flag) = &helper_wake {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
                             }
                         }));
-                        state.ticker = Some(DebounceTicker::spawn(Arc::clone(&state.watchdog)));
+                        state.ticker =
+                            Some(DebounceTicker::spawn(Arc::clone(&state.watchdog), wake));
                     }
                 }
                 Ok(Value::Null)

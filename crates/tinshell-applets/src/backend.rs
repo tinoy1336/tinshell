@@ -1,6 +1,8 @@
 //! Domain registry and data updates behind the `applets` namespace and socket.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletEnvelope, AppletError, AppletErrorKind};
@@ -42,6 +44,7 @@ pub struct Backend {
     latest: BTreeMap<String, BTreeMap<String, Value>>,
     subscriptions: Vec<Subscription>,
     next_subscription: u64,
+    wake: Arc<AtomicBool>,
 }
 
 impl Default for Backend {
@@ -55,11 +58,16 @@ impl Backend {
     pub fn new() -> Self {
         let mut domains: BTreeMap<String, Box<dyn Domain>> = BTreeMap::new();
         domains::register_all(&mut domains);
+        let wake = Arc::new(AtomicBool::new(false));
+        for domain in domains.values_mut() {
+            domain.attach_wake(Arc::clone(&wake));
+        }
         Self {
             domains,
             latest: BTreeMap::new(),
             subscriptions: Vec::new(),
             next_subscription: 0,
+            wake,
         }
     }
 
@@ -79,12 +87,19 @@ impl Backend {
             latest: BTreeMap::new(),
             subscriptions: Vec::new(),
             next_subscription: 0,
+            wake: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Add or replace one domain provider.
-    pub fn register_domain(&mut self, domain: Box<dyn Domain>) {
+    pub fn register_domain(&mut self, mut domain: Box<dyn Domain>) {
+        domain.attach_wake(Arc::clone(&self.wake));
         self.domains.insert(domain.name().to_string(), domain);
+    }
+
+    /// True while a watcher or worker has queued events since the last drain.
+    pub fn wake_pending(&self) -> bool {
+        self.wake.load(Ordering::SeqCst)
     }
 
     /// Domain names in sorted order.
@@ -178,6 +193,7 @@ impl Backend {
 
     /// Drain domain events, publish each one and return every update in order.
     pub fn poll_updates(&mut self) -> Vec<BackendUpdate> {
+        let _ = self.wake.swap(false, Ordering::SeqCst);
         let mut collected = Vec::new();
         for (name, domain) in &mut self.domains {
             for event in domain.take_events() {
@@ -399,6 +415,42 @@ mod tests {
         let updates = backend.poll_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registered_domains_share_the_backend_wake_flag_and_poll_clears_it() {
+        struct WakeDomain {
+            wake: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        }
+        impl Domain for WakeDomain {
+            fn name(&self) -> &'static str {
+                "wake"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["state"]
+            }
+            fn call(&mut self, _member: &str, _args: &[Value]) -> Result<Value, AppletError> {
+                Ok(Value::Null)
+            }
+            fn attach_wake(&mut self, wake: Arc<AtomicBool>) {
+                *self.wake.lock().unwrap() = Some(wake);
+            }
+        }
+        let shared = Arc::new(Mutex::new(None));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(WakeDomain {
+            wake: shared.clone(),
+        }));
+        assert!(!backend.wake_pending());
+        shared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("domain received wake flag")
+            .store(true, Ordering::SeqCst);
+        assert!(backend.wake_pending());
+        assert!(backend.poll_updates().is_empty());
+        assert!(!backend.wake_pending());
     }
 
     #[test]

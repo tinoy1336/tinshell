@@ -703,6 +703,7 @@ struct BackgroundBluetooth {
     store: StateStore,
     agent: Option<BlueZAgent>,
     agent_registered: bool,
+    wake: Option<super::events::WakeFlag>,
 }
 
 fn agent_live() -> bool {
@@ -710,9 +711,14 @@ fn agent_live() -> bool {
 }
 
 impl BackgroundBluetooth {
-    fn new(provider: Box<dyn BluetoothProvider>, store: StateStore) -> Self {
+    fn new(
+        provider: Box<dyn BluetoothProvider>,
+        store: StateStore,
+        wake: Option<super::events::WakeFlag>,
+    ) -> Self {
         let (job_tx, job_rx) = channel::<BtJob>();
         let (done_tx, done_rx) = channel::<BtJobResult>();
+        let worker_wake = wake.clone();
         let mut provider = provider;
         std::thread::Builder::new()
             .name("tinshell-bluetooth-worker".to_string())
@@ -771,6 +777,9 @@ impl BackgroundBluetooth {
                     if done_tx.send(BtJobResult { op, done }).is_err() {
                         break;
                     }
+                    if let Some(wake) = &worker_wake {
+                        wake.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             })
             .ok();
@@ -788,6 +797,7 @@ impl BackgroundBluetooth {
             store,
             agent: None,
             agent_registered: false,
+            wake,
         }
     }
 
@@ -820,12 +830,14 @@ enum BluetoothInner {
 pub struct BluetoothDomain {
     inner: Option<BluetoothInner>,
     events: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
 pub const BluetoothDomain: BluetoothDomain = BluetoothDomain {
     inner: None,
     events: None,
+    wake: None,
 };
 
 impl BluetoothDomain {
@@ -837,6 +849,7 @@ impl BluetoothDomain {
                 agent_registered: false,
             })),
             events: None,
+            wake: None,
         }
     }
 
@@ -849,8 +862,10 @@ impl BluetoothDomain {
             inner: Some(BluetoothInner::Background(BackgroundBluetooth::new(
                 provider,
                 store_at(store_path),
+                None,
             ))),
             events: None,
+            wake: None,
         }
     }
 
@@ -862,6 +877,7 @@ impl BluetoothDomain {
     }
 
     fn background(&mut self) -> &mut BackgroundBluetooth {
+        let wake = self.wake.clone();
         if !matches!(self.inner, Some(BluetoothInner::Background(_))) {
             let (provider, store): (Box<dyn BluetoothProvider>, StateStore) =
                 match self.inner.take() {
@@ -869,8 +885,13 @@ impl BluetoothDomain {
                     _ => (Box::new(SystemBluetoothProvider), default_store()),
                 };
             self.inner = Some(BluetoothInner::Background(BackgroundBluetooth::new(
-                provider, store,
+                provider,
+                store,
+                wake.clone(),
             )));
+        }
+        if let Some(BluetoothInner::Background(background)) = &mut self.inner {
+            background.wake = wake;
         }
         match self.inner.as_mut() {
             Some(BluetoothInner::Background(background)) => background,
@@ -915,6 +936,13 @@ impl Domain for BluetoothDomain {
         "bluetooth"
     }
 
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake.clone());
+        if let Some(BluetoothInner::Background(background)) = &mut self.inner {
+            background.wake = Some(wake);
+        }
+    }
+
     fn members(&self) -> &'static [&'static str] {
         &[
             "bluetoothEnabledStore.path",
@@ -943,7 +971,11 @@ impl Domain for BluetoothDomain {
 
     fn take_events(&mut self) -> Vec<super::DomainEvent> {
         if self.events.is_none() {
-            self.events = super::events::spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus");
+            self.events = super::events::spawn_dbus_watch(
+                "org.bluez",
+                "subscribeBluetoothStatus",
+                self.wake.clone(),
+            );
         }
         let mut events = self
             .events

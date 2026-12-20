@@ -1,7 +1,7 @@
 //! Capture geometry, stills and video recording domain.
 
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
 use super::screengrab_naming::expand_tilde;
-use super::{Domain, unknown};
+use super::{Domain, DomainEvent, unknown};
 
 const DEFAULT_FRAMERATE: f64 = 60.0;
 const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
@@ -289,10 +289,10 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
-fn callback_member(member: &str) -> AppletError {
-    AppletError {
-        kind: AppletErrorKind::CallFailed,
-        message: format!("screengrab {member} returns a callback subscription"),
+fn recording_state_value(recording: Option<&Recording>) -> Value {
+    match recording {
+        Some(recording) => json!({"recording": true, "startUs": recording.start_us}),
+        None => json!({"recording": false, "startUs": Value::Null}),
     }
 }
 
@@ -304,7 +304,25 @@ fn optional_string(args: &[Value], index: usize) -> Result<Option<String>, Apple
     }
 }
 
-pub struct ScreengrabDomain;
+pub struct ScreengrabDomain {
+    events: Arc<Mutex<Vec<DomainEvent>>>,
+}
+
+impl Default for ScreengrabDomain {
+    fn default() -> Self {
+        Self {
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl ScreengrabDomain {
+    fn push_event(&self, member: &'static str, value: Value) {
+        if let Ok(mut events) = self.events.lock() {
+            events.push(DomainEvent::new(member, value));
+        }
+    }
+}
 
 impl Domain for ScreengrabDomain {
     fn name(&self) -> &'static str {
@@ -315,6 +333,8 @@ impl Domain for ScreengrabDomain {
         &[
             "isRecording",
             "recordingStartUs",
+            "recordingState",
+            "showDockState",
             "subscribeRecording",
             "dockVisibleEffective",
             "syncShowDock",
@@ -325,6 +345,13 @@ impl Domain for ScreengrabDomain {
             "stopRecording",
             "expandTilde",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        self.events
+            .lock()
+            .map(|mut events| std::mem::take(&mut *events))
+            .unwrap_or_default()
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -349,7 +376,20 @@ impl Domain for ScreengrabDomain {
                     None => Value::Null,
                 })
             }
-            "subscribeRecording" => Err(callback_member("subscribeRecording")),
+            "recordingState" | "subscribeRecording" => {
+                let state = STATE.lock().map_err(|_| AppletError {
+                    kind: AppletErrorKind::CallFailed,
+                    message: "capture state lock poisoned".to_string(),
+                })?;
+                Ok(recording_state_value(state.recording.as_ref()))
+            }
+            "showDockState" | "subscribeShowDock" => {
+                let state = STATE.lock().map_err(|_| AppletError {
+                    kind: AppletErrorKind::CallFailed,
+                    message: "capture state lock poisoned".to_string(),
+                })?;
+                Ok(json!(state.show_dock))
+            }
             "dockVisibleEffective" => {
                 let state = STATE.lock().map_err(|_| AppletError {
                     kind: AppletErrorKind::CallFailed,
@@ -361,14 +401,18 @@ impl Domain for ScreengrabDomain {
                 )))
             }
             "syncShowDock" => {
+                let mut changed = false;
                 if let Some(show_dock) = args.first().and_then(Value::as_bool)
                     && let Ok(mut state) = STATE.lock()
                 {
+                    changed = state.show_dock != show_dock;
                     state.show_dock = show_dock;
+                }
+                if changed {
+                    self.push_event("showDockState", json!(args_first_bool(args)));
                 }
                 Ok(Value::Null)
             }
-            "subscribeShowDock" => Err(callback_member("subscribeShowDock")),
             "resolveGeometry" => {
                 let mode = args
                     .first()
@@ -396,11 +440,28 @@ impl Domain for ScreengrabDomain {
                     .get(1)
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad_arg("startRecording expects a file path"))?;
-                let _ = start_recording(geo.as_deref(), file);
-                Ok(Value::Null)
+                let ok = start_recording(geo.as_deref(), file);
+                if ok {
+                    let value = STATE
+                        .lock()
+                        .map(|state| recording_state_value(state.recording.as_ref()))
+                        .unwrap_or_else(|_| json!({"recording": false, "startUs": Value::Null}));
+                    self.push_event("recordingState", value);
+                }
+                Ok(json!(ok))
             }
             "stopRecording" => {
+                let was = STATE
+                    .lock()
+                    .map(|state| state.recording.is_some())
+                    .unwrap_or(false);
                 stop_recording();
+                if was {
+                    self.push_event(
+                        "recordingState",
+                        json!({"recording": false, "startUs": Value::Null}),
+                    );
+                }
                 Ok(Value::Null)
             }
             "expandTilde" => {
@@ -413,6 +474,10 @@ impl Domain for ScreengrabDomain {
             _ => unreachable!(),
         }
     }
+}
+
+fn args_first_bool(args: &[Value]) -> bool {
+    args.first().and_then(Value::as_bool).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -547,7 +612,7 @@ mod tests {
 
     #[test]
     fn domain_answers_safe_members_and_errors() {
-        let mut domain = ScreengrabDomain;
+        let mut domain = ScreengrabDomain::default();
         assert_eq!(domain.call("expandTilde", &[json!("~/x")]).unwrap(), {
             let home = std::env::var("HOME").unwrap_or_default();
             json!(format!("{home}/x"))
@@ -555,12 +620,13 @@ mod tests {
         assert_eq!(domain.call("isRecording", &[]).unwrap(), json!(false));
         assert_eq!(domain.call("recordingStartUs", &[]).unwrap(), Value::Null);
         assert_eq!(
+            domain.call("recordingState", &[]).unwrap(),
+            json!({"recording": false, "startUs": Value::Null})
+        );
+        assert_eq!(domain.call("showDockState", &[]).unwrap(), json!(true));
+        assert_eq!(
             domain.call("dockVisibleEffective", &[]).unwrap(),
             json!(true)
-        );
-        assert_eq!(
-            domain.call("subscribeRecording", &[]).unwrap_err().kind,
-            AppletErrorKind::CallFailed
         );
         assert_eq!(
             domain
@@ -577,5 +643,21 @@ mod tests {
             domain.call("nope", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+
+    #[test]
+    fn sync_show_dock_pushes_state_change_event_once() {
+        let mut domain = ScreengrabDomain::default();
+        assert!(domain.take_events().is_empty());
+        domain.call("syncShowDock", &[json!(false)]).unwrap();
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "showDockState");
+        assert_eq!(events[0].value, json!(false));
+        assert_eq!(domain.call("showDockState", &[]).unwrap(), json!(false));
+        domain.call("syncShowDock", &[json!(false)]).unwrap();
+        assert!(domain.take_events().is_empty());
+        domain.call("syncShowDock", &[json!(true)]).unwrap();
+        assert_eq!(domain.take_events().len(), 1);
     }
 }

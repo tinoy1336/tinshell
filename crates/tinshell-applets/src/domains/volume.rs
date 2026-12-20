@@ -297,12 +297,19 @@ impl VolumeStateInner {
 struct VolumeDomainState {
     inner: Option<VolumeStateInner>,
     events: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl VolumeDomainState {
     fn state(&mut self) -> &mut VolumeStateInner {
-        self.inner
-            .get_or_insert_with(|| VolumeStateInner::new(Box::new(SystemVolumeProvider)))
+        let wake = self.wake.clone();
+        let inner = self
+            .inner
+            .get_or_insert_with(|| VolumeStateInner::new(Box::new(SystemVolumeProvider)));
+        if let Some(wake) = wake {
+            inner.probe.set_wake(wake);
+        }
+        inner
     }
 }
 
@@ -337,6 +344,7 @@ pub const VolumeDomain: VolumeDomain = VolumeDomain {
     state: VolumeDomainState {
         inner: None,
         events: None,
+        wake: None,
     },
 };
 
@@ -347,6 +355,7 @@ impl VolumeDomain {
             state: VolumeDomainState {
                 inner: Some(VolumeStateInner::new(provider)),
                 events: None,
+                wake: None,
             },
         }
     }
@@ -363,9 +372,12 @@ impl Domain for VolumeDomain {
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
         if self.state.events.is_none() {
-            self.state.events = super::events::spawn_pactl_watch("volumeState", |line| {
-                volume_event_is_relevant(line).then(|| json!({"event": [true]}))
-            });
+            let wake = self.state.wake.clone();
+            self.state.events = super::events::spawn_pactl_watch(
+                "volumeState",
+                |line| volume_event_is_relevant(line).then(|| json!({"event": [true]})),
+                wake,
+            );
         }
         let changed = !self
             .state
@@ -422,6 +434,13 @@ impl Domain for VolumeDomain {
                 Ok(Value::Null)
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.state.wake = Some(wake.clone());
+        if let Some(inner) = &mut self.state.inner {
+            inner.probe.set_wake(wake);
         }
     }
 }

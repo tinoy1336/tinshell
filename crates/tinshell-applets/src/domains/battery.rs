@@ -231,6 +231,7 @@ struct MachineStore {
     ignore_until: Option<Instant>,
     verify_at: Option<Instant>,
     watch: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl MachineStore {
@@ -252,6 +253,7 @@ impl MachineStore {
             ignore_until: None,
             verify_at: None,
             watch: None,
+            wake: None,
         }
     }
 
@@ -261,11 +263,13 @@ impl MachineStore {
         }
         let key = self.key;
         let valid = self.valid;
+        let wake = self.wake.clone();
         self.watch = super::events::spawn_file_watch(
             self.path.clone(),
             self.member,
             Duration::from_millis(120),
             move |path| machine_value_json(path, key, valid),
+            wake,
         );
     }
 
@@ -344,21 +348,27 @@ struct BatteryStateInner {
 }
 
 impl BatteryStateInner {
-    fn new(dir: PathBuf) -> Self {
-        Self {
-            charge: MachineStore::new(
-                dir.join("charge-cap"),
-                "chargeThresholdStore.changed",
-                CHARGE_THRESHOLD_KEY,
-                valid_percentage,
-            ),
-            plugged: MachineStore::new(
-                dir.join("plugged-since"),
-                "pluggedSinceStore.changed",
-                PLUGGED_SINCE_KEY,
-                valid_stamp,
-            ),
-        }
+    fn new(dir: PathBuf, wake: Option<super::events::WakeFlag>) -> Self {
+        let mut charge = MachineStore::new(
+            dir.join("charge-cap"),
+            "chargeThresholdStore.changed",
+            CHARGE_THRESHOLD_KEY,
+            valid_percentage,
+        );
+        charge.wake = wake.clone();
+        let mut plugged = MachineStore::new(
+            dir.join("plugged-since"),
+            "pluggedSinceStore.changed",
+            PLUGGED_SINCE_KEY,
+            valid_stamp,
+        );
+        plugged.wake = wake;
+        Self { charge, plugged }
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.charge.wake = Some(wake.clone());
+        self.plugged.wake = Some(wake);
     }
 }
 
@@ -369,22 +379,29 @@ fn default_machine_dir() -> PathBuf {
 #[derive(Default)]
 pub struct BatteryDomain {
     inner: Option<BatteryStateInner>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const BatteryDomain: BatteryDomain = BatteryDomain { inner: None };
+pub const BatteryDomain: BatteryDomain = BatteryDomain {
+    inner: None,
+    wake: None,
+};
 
 impl BatteryDomain {
     /// Build a domain whose machine stores live under `dir`.
     pub fn with_machine_dir(dir: PathBuf) -> Self {
         Self {
-            inner: Some(BatteryStateInner::new(dir)),
+            inner: Some(BatteryStateInner::new(dir, None)),
+            wake: None,
         }
     }
 
     fn state(&mut self) -> &mut BatteryStateInner {
+        let wake = self.wake.clone();
+        let dir = default_machine_dir();
         self.inner
-            .get_or_insert_with(|| BatteryStateInner::new(default_machine_dir()))
+            .get_or_insert_with(|| BatteryStateInner::new(dir, wake))
     }
 }
 
@@ -418,6 +435,13 @@ impl Domain for BatteryDomain {
         let mut events = state.charge.take_events(now);
         events.extend(state.plugged.take_events(now));
         events
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake.clone());
+        if let Some(inner) = &mut self.inner {
+            inner.attach_wake(wake);
+        }
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {

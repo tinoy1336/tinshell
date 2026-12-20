@@ -171,6 +171,7 @@ impl BrightnessInner {
 struct BrightnessDomainState {
     inner: Option<BrightnessInner>,
     events: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl BrightnessDomainState {
@@ -192,6 +193,7 @@ pub const BrightnessDomain: BrightnessDomain = BrightnessDomain {
     state: BrightnessDomainState {
         inner: None,
         events: None,
+        wake: None,
     },
 };
 
@@ -207,6 +209,7 @@ impl BrightnessDomain {
                     write_via_logind,
                 )),
                 events: None,
+                wake: None,
             },
         }
     }
@@ -221,6 +224,7 @@ impl BrightnessDomain {
             state: BrightnessDomainState {
                 inner: Some(BrightnessInner::new(root.to_string(), Some(initial), write)),
                 events: None,
+                wake: None,
             },
         }
     }
@@ -237,10 +241,12 @@ impl Domain for BrightnessDomain {
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
         if self.state.events.is_none() {
-            self.state.events =
-                super::events::spawn_udev_backlight_watch("brightnessState", |line| {
-                    brightness_event_is_relevant(line).then(|| json!({"event": [true]}))
-                });
+            let wake = self.state.wake.clone();
+            self.state.events = super::events::spawn_udev_backlight_watch(
+                "brightnessState",
+                |line| brightness_event_is_relevant(line).then(|| json!({"event": [true]})),
+                wake,
+            );
         }
         let changed = !self
             .state
@@ -289,6 +295,10 @@ impl Domain for BrightnessDomain {
             }
             _ => unreachable!(),
         }
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.state.wake = Some(wake);
     }
 }
 

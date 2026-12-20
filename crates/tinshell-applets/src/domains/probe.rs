@@ -1,5 +1,6 @@
 //! Asynchronous cached probes for OS commands that can block the host loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ struct ProbeState<T> {
     last_request: Option<Instant>,
     completed: bool,
     closed: bool,
+    wake: Option<Arc<AtomicBool>>,
 }
 
 /// One background probe fetch loop with a cached last value.
@@ -28,6 +30,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
                 last_request: None,
                 completed: false,
                 closed: false,
+                wake: None,
             }),
             Condvar::new(),
         ));
@@ -54,6 +57,9 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
                     {
                         state.value = Some(value);
                         state.completed = true;
+                        if let Some(wake) = &state.wake {
+                            wake.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             });
@@ -97,6 +103,11 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
     /// Replace the cached value after a successful local write.
     pub fn set_cached(&self, value: T) {
         self.shared.0.lock().unwrap().value = Some(value);
+    }
+
+    /// Wake `flag` when a background fetch completes.
+    pub fn set_wake(&self, flag: Arc<AtomicBool>) {
+        self.shared.0.lock().unwrap().wake = Some(flag);
     }
 
     /// True once after a background fetch completes with a value.

@@ -174,14 +174,22 @@ fn bad_arg(message: &str) -> AppletError {
 #[derive(Default)]
 pub struct PowerProfileDomain {
     events: Option<super::events::DbusWatch>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const PowerProfileDomain: PowerProfileDomain = PowerProfileDomain { events: None };
+pub const PowerProfileDomain: PowerProfileDomain = PowerProfileDomain {
+    events: None,
+    wake: None,
+};
 
 impl Domain for PowerProfileDomain {
     fn name(&self) -> &'static str {
         "power-profile"
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake);
     }
 
     fn members(&self) -> &'static [&'static str] {
@@ -200,7 +208,8 @@ impl Domain for PowerProfileDomain {
 
     fn take_events(&mut self) -> Vec<super::DomainEvent> {
         if self.events.is_none() {
-            self.events = super::events::spawn_dbus_watch(SERVICE, "onProfileChanged");
+            self.events =
+                super::events::spawn_dbus_watch(SERVICE, "onProfileChanged", self.wake.clone());
         }
         let mut events = self
             .events

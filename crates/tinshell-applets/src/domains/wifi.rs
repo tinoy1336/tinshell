@@ -602,12 +602,14 @@ struct BackgroundWifi {
     saved: Vec<String>,
     scanning: bool,
     pending_action: Option<String>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl BackgroundWifi {
-    fn new(provider: Box<dyn WifiProvider>) -> Self {
+    fn new(provider: Box<dyn WifiProvider>, wake: Option<super::events::WakeFlag>) -> Self {
         let (job_tx, job_rx) = channel::<WifiJob>();
         let (done_tx, done_rx) = channel::<WifiJobResult>();
+        let worker_wake = wake.clone();
         let mut provider = provider;
         std::thread::Builder::new()
             .name("tinshell-wifi-worker".to_string())
@@ -643,6 +645,9 @@ impl BackgroundWifi {
                     if done_tx.send(WifiJobResult { op, done }).is_err() {
                         break;
                     }
+                    if let Some(wake) = &worker_wake {
+                        wake.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             })
             .ok();
@@ -656,6 +661,7 @@ impl BackgroundWifi {
             saved: Vec::new(),
             scanning: false,
             pending_action: None,
+            wake,
         }
     }
 
@@ -701,6 +707,7 @@ pub struct WifiDomain {
     inner: Option<WifiInner>,
     events: Option<super::events::DbusWatch>,
     refresh_probe: bool,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
@@ -708,6 +715,7 @@ pub const WifiDomain: WifiDomain = WifiDomain {
     inner: None,
     events: None,
     refresh_probe: false,
+    wake: None,
 };
 
 impl WifiDomain {
@@ -716,15 +724,17 @@ impl WifiDomain {
             inner: Some(WifiInner::Inline(provider)),
             events: None,
             refresh_probe: false,
+            wake: None,
         }
     }
 
     /// Build a domain that runs provider operations on a background worker.
     pub fn with_background_provider(provider: Box<dyn WifiProvider>) -> Self {
         Self {
-            inner: Some(WifiInner::Background(BackgroundWifi::new(provider))),
+            inner: Some(WifiInner::Background(BackgroundWifi::new(provider, None))),
             events: None,
             refresh_probe: false,
+            wake: None,
         }
     }
 
@@ -736,12 +746,19 @@ impl WifiDomain {
     }
 
     fn background(&mut self) -> &mut BackgroundWifi {
+        let wake = self.wake.clone();
         if !matches!(self.inner, Some(WifiInner::Background(_))) {
             let provider: Box<dyn WifiProvider> = match self.inner.take() {
                 Some(WifiInner::Inline(provider)) => provider,
                 _ => Box::new(SystemWifiProvider),
             };
-            self.inner = Some(WifiInner::Background(BackgroundWifi::new(provider)));
+            self.inner = Some(WifiInner::Background(BackgroundWifi::new(
+                provider,
+                wake.clone(),
+            )));
+        }
+        if let Some(WifiInner::Background(background)) = &mut self.inner {
+            background.wake = wake;
         }
         match self.inner.as_mut() {
             Some(WifiInner::Background(background)) => background,
@@ -776,6 +793,13 @@ impl Domain for WifiDomain {
         "wifi"
     }
 
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake.clone());
+        if let Some(WifiInner::Background(background)) = &mut self.inner {
+            background.wake = Some(wake);
+        }
+    }
+
     fn members(&self) -> &'static [&'static str] {
         &[
             "wifiStatus",
@@ -797,6 +821,7 @@ impl Domain for WifiDomain {
             self.events = super::events::spawn_dbus_watch(
                 "org.freedesktop.NetworkManager",
                 "subscribeWifiStatus",
+                self.wake.clone(),
             );
         }
         let mut events = self
@@ -1223,6 +1248,7 @@ mod tests {
             inner: None,
             events: Some(watch),
             refresh_probe: false,
+            wake: None,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut events = Vec::new();

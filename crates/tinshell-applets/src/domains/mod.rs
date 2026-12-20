@@ -1,6 +1,8 @@
 //! OS-domain modules served by the applets backend.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
@@ -61,6 +63,10 @@ pub trait Domain {
     fn take_events(&mut self) -> Vec<DomainEvent> {
         Vec::new()
     }
+
+    /// Install a flag the domain's watcher and worker threads set when they
+    /// queue an event, so the host loop can wake before its poll deadline.
+    fn attach_wake(&mut self, _wake: Arc<AtomicBool>) {}
 }
 
 /// Members whose payload is a stream event instead of a pulled value.
@@ -74,6 +80,8 @@ pub const PUSH_MEMBERS: &[&str] = &[
     "mpris mprisState",
     "power-profile onProfileChanged",
     "power-supply-events onPowerSupplyEvent",
+    "screengrab recordingState",
+    "screengrab showDockState",
     "tablet onTabletChange",
     "wifi savedSsidList",
     "wifi scanWifiNetworks",
@@ -191,7 +199,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(power::PowerDomain),
         Box::new(power_profile::PowerProfileDomain::default()),
         Box::new(power_supply_events::PowerSupplyEventsDomain),
-        Box::new(screengrab::ScreengrabDomain),
+        Box::new(screengrab::ScreengrabDomain::default()),
         Box::new(screengrab_naming::ScreengrabNamingDomain),
         Box::new(system::SystemDomain),
         Box::new(tablet::TabletDomain),
