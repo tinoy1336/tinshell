@@ -528,6 +528,26 @@ assert_contains "$plan_out" "/etc/modprobe.d/asus-nb-wmi.conf" "switchover root 
 assert_contains "$plan_out" "/var/lib/tinshell/charge-cap" "switchover root plan charge cap"
 assert_contains "$plan_out" "/usr/local/sbin/tinshell-boot-refresh" "switchover root plan boot refresh"
 assert_contains "$plan_out" "/usr/share/wayland-sessions/hyprland.desktop" "switchover root plan session entry"
+plan_noboot="$(env TINSHELL_SYSROOT="$tmp/plan-sys" "$scripts/switchover.sh" plan --no-boot 2>&1)"
+assert_contains "$plan_noboot" "/etc/modprobe.d/asus-nb-wmi.conf" "switchover no-boot plan modprobe"
+case "$plan_noboot" in
+  *tinshell-boot-refresh*) fail "switchover --no-boot plan includes boot splash target" ;;
+esac
+
+# Full apply without a sysroot refuses before writing user files; run phases separately.
+refuse_home="$tmp/switch-refuse-home"
+mkdir -p "$refuse_home"
+set +e
+refuse_out="$(env HOME="$refuse_home" XDG_CONFIG_HOME="$refuse_home/.config" \
+  XDG_DATA_HOME="$refuse_home/.local/share" XDG_STATE_HOME="$refuse_home/.local/state" \
+  "$scripts/switchover.sh" apply --no-build --no-boot --backup-dir "$tmp/switch-refuse-backup" 2>&1)"
+rc=$?
+set -e
+assert_eq "1" "$rc" "switchover full apply refuses non-root host run"
+assert_contains "$refuse_out" "phases separately" "switchover phase message"
+if [ -e "$tmp/switch-refuse-backup" ] || [ -e "$refuse_home/.local/bin" ]; then
+  fail "switchover full apply refusal wrote files"
+fi
 
 # Staging install/switchover/rollback rehearsal with scratch HOME and sysroot.
 stage="$tmp/switch-stage"
@@ -585,6 +605,54 @@ stage_env=(
   "HYPRLAND_INSTANCE_SIGNATURE="
   "TINSHELL_INSTALL_SKIP_SYSTEMCTL=1"
 )
+# Root-only phase with --no-boot leaves user paths and boot splash assets untouched.
+rootstage="$tmp/switch-rootstage"
+rootstage_home="$rootstage/home"
+rootstage_sys="$rootstage/sys"
+mkdir -p "$rootstage_home/.run" "$rootstage_home/.config/tinshell" "$rootstage_sys/etc/pam.d"
+printf '{"dock":"stage"}\n' >"$rootstage_home/.config/tinshell/dock.json"
+printf 'auth required pam_unix.so\n' >"$rootstage_sys/etc/pam.d/astal-auth"
+rootstage_env=(
+  "PATH=$stage_bin:$PATH"
+  "HOME=$rootstage_home"
+  "TINSHELL_SESSION_HOME=$rootstage_home"
+  "TINSHELL_SESSION_USER=tester"
+  "TINSHELL_SYSROOT=$rootstage_sys"
+  "TINSHELL_DEPLOY_SUDO="
+  "TINSHELL_BUILD_STAMP=$stage/stamp.json"
+  "TINSHELL_GREETER_BIN=$stage/greeter-bin"
+  "TINSHELL_DOCK_CONFIG=$rootstage_home/.config/tinshell/dock.json"
+  "COLOURWAY_PALETTE=$stage/palette.json"
+  "XDG_CONFIG_HOME=$rootstage_home/.config"
+  "XDG_DATA_HOME=$rootstage_home/.local/share"
+  "XDG_STATE_HOME=$rootstage_home/.local/state"
+  "XDG_CACHE_HOME=$rootstage_home/.cache"
+  "XDG_RUNTIME_DIR=$rootstage_home/.run"
+  "HYPRLAND_INSTANCE_SIGNATURE="
+  "TINSHELL_INSTALL_SKIP_SYSTEMCTL=1"
+)
+env "${rootstage_env[@]}" "$scripts/switchover.sh" apply --no-build --no-boot --root-only \
+  --backup-dir "$rootstage/backup" >/dev/null
+[ -f "$rootstage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "root-only phase installs root config"
+[ ! -e "$rootstage_sys/usr/local/sbin/tinshell-boot-refresh" ] || fail "root-only no-boot skipped boot refresh"
+[ ! -e "$rootstage_sys/usr/lib/dracut" ] || fail "root-only no-boot skipped dracut files"
+[ ! -e "$rootstage_sys/etc/dracut.conf.d" ] || fail "root-only no-boot skipped dracut conf"
+[ ! -e "$rootstage_home/.local/bin" ] || fail "root-only phase wrote user bin"
+python3 - "$rootstage/backup/manifest.json" "$rootstage_sys" <<'PY'
+import json, sys
+manifest = json.load(open(sys.argv[1]))
+prefix = sys.argv[2]
+paths = [entry["path"] for entry in manifest["entries"]]
+assert paths and all(p.startswith(prefix) for p in paths), paths[:3]
+assert not any("tinshell-boot-refresh" in p or "dracut" in p for p in paths)
+assert any(p.endswith("/etc/modprobe.d/asus-nb-wmi.conf") for p in paths)
+PY
+env "${rootstage_env[@]}" "$scripts/switchover.sh" rollback --root-only \
+  --backup-dir "$rootstage/backup" >/dev/null
+[ ! -e "$rootstage_sys/etc/modprobe.d" ] || fail "root-only rollback removed modprobe file"
+[ ! -e "$rootstage_sys/etc/greetd" ] || fail "root-only rollback removed greeter files"
+[ -f "$rootstage_sys/etc/pam.d/astal-auth" ] || fail "root-only rollback kept PAM fixture"
+
 env "${stage_env[@]}" "$scripts/switchover.sh" apply --no-build --backup-dir "$stage/backup" >/dev/null
 [ -f "$stage_sys/etc/modprobe.d/asus-nb-wmi.conf" ] || fail "staging root modprobe installed"
 [ -f "$stage_sys/var/lib/tinshell/charge-cap" ] || fail "staging charge cap installed"
