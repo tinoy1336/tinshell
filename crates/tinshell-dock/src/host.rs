@@ -1038,7 +1038,7 @@ impl DockApp {
                 false
             }
             TouchPhase::Cancel => {
-                if self.models.pointer_drag.take().is_some() {
+                if self.models.pointer_drag.is_some() {
                     self.cancel_panel_drag();
                     return true;
                 }
@@ -1053,6 +1053,13 @@ impl DockApp {
         let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
         let from_touch = source == InputSource::Touch;
         let origin = self.panel_hub.origin().unwrap_or(PanelOrigin::Pointer);
+        let start_muted = if name == "volume" {
+            self.live
+                .applet("volume")
+                .is_some_and(|applet| applet.muted)
+        } else {
+            false
+        };
         let (anchor_value, anchor_centre, start_display) = match name {
             "volume" | "brightness" => {
                 let applet = self.live.applet(name);
@@ -1112,13 +1119,14 @@ impl DockApp {
             anchor_value,
             anchor_centre,
             start_display,
+            start_muted,
             dragging: false,
             from_touch,
             origin,
         });
     }
 
-    fn update_panel_drag(&mut self, x: f64, y: f64, _now: f64) {
+    fn update_panel_drag(&mut self, x: f64, y: f64, now: f64) {
         let geometry = self.row.geometry().clone();
         let config = self.typed_config.clone();
         let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
@@ -1142,7 +1150,9 @@ impl DockApp {
                     applet.display = raw;
                     applet.target = target;
                 }
-                self.commit_live_continuous(&drag.name, target);
+                self.apply_live_commit_state(&drag.name, target);
+                self.live_commits
+                    .schedule(&drag.name, target, now.max(0.0) as u64);
             }
             "battery" => {
                 let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
@@ -1194,8 +1204,11 @@ impl DockApp {
                     applet.display = value;
                     applet.target = value;
                 }
-                if !drag.dragging {
-                    self.commit_live_continuous(&drag.name, value);
+                if let Some(commit_value) =
+                    self.live_commits
+                        .take_final(&drag.name, value, now.max(0.0) as u64)
+                {
+                    self.commit_live_continuous(&drag.name, commit_value);
                 }
             }
             "battery" => {
@@ -1254,6 +1267,17 @@ impl DockApp {
             return;
         };
         match drag.name.as_str() {
+            "volume" | "brightness" => {
+                self.live_commits.cancel(&drag.name);
+                if let Some(applet) = self.live.applet_mut(&drag.name) {
+                    applet.display = drag.start_display;
+                    applet.target = drag.anchor_value;
+                    applet.reading = drag.anchor_value;
+                    if drag.name == "volume" {
+                        applet.muted = drag.start_muted;
+                    }
+                }
+            }
             "battery" => {
                 let slider = &mut self.models.battery.slider;
                 slider.display = drag.start_display;
@@ -1273,13 +1297,13 @@ impl DockApp {
         }
     }
 
-    fn commit_live_continuous(&mut self, key: &str, value: f64) {
+    fn apply_live_commit_state(&mut self, key: &str, value: f64) {
         let value = value.clamp(0.0, 100.0);
+        if !value.is_finite() {
+            return;
+        }
         match key {
             "volume" => {
-                let _ = self
-                    .backend
-                    .call("volume", "setVolume", &[Value::from(value)]);
                 if let Some(applet) = self.live.applet_mut("volume") {
                     applet.reading = value;
                     if value > 0.0 {
@@ -1288,15 +1312,42 @@ impl DockApp {
                 }
             }
             "brightness" => {
-                let _ =
-                    self.backend
-                        .call("brightness", "setScreenBrightness", &[Value::from(value)]);
                 if let Some(applet) = self.live.applet_mut("brightness") {
                     applet.reading = value;
                 }
             }
             _ => {}
         }
+    }
+
+    fn commit_live_continuous(&mut self, key: &str, value: f64) {
+        let value = value.clamp(0.0, 100.0);
+        if !value.is_finite() {
+            return;
+        }
+        self.apply_live_commit_state(key, value);
+        match key {
+            "volume" => {
+                let _ = self
+                    .backend
+                    .call("volume", "setVolume", &[Value::from(value)]);
+            }
+            "brightness" => {
+                let _ =
+                    self.backend
+                        .call("brightness", "setScreenBrightness", &[Value::from(value)]);
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_due_live_commits(&mut self, now_ms: u64) -> bool {
+        let due = self.live_commits.take_due(now_ms);
+        let changed = !due.is_empty();
+        for (key, value) in due {
+            self.commit_live_continuous(&key, value);
+        }
+        changed
     }
 
     fn commit_continuous_value(&mut self, key: &str, value: f64, now_ms: f64) {
@@ -1402,6 +1453,9 @@ impl DockApp {
         if let Some(deadline) = self.backend_poll_deadlines.values().copied().min() {
             deadlines.push(deadline);
         }
+        if let Some(deadline) = self.live_commits.next_deadline_ms() {
+            deadlines.push(deadline);
+        }
         deadlines.into_iter().min()
     }
 
@@ -1427,6 +1481,7 @@ impl DockApp {
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
         self.host_anchor_ms = now_ms;
+        let live_commits_changed = self.flush_due_live_commits(now_ms);
         if self.typed_config.appearance.clock.enabled {
             if self
                 .clock_deadline_ms
@@ -1487,6 +1542,7 @@ impl DockApp {
             || self.scene_dirty
             || backend_changed
             || menu_changed
+            || live_commits_changed
             || actions_changed
             || live_closed
             || row_changed
@@ -3435,6 +3491,19 @@ mod tests {
         );
     }
 
+    fn send_touch(app: &mut DockApp, phase: TouchPhase, x: f64, y: f64, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Touch {
+                window: WindowId(1),
+                phase,
+                id: 1,
+                x,
+                y,
+            },
+            now_ms,
+        );
+    }
+
     fn continuous_point(app: &DockApp, name: &str, value: f64) -> (f64, f64) {
         let (x, _) = point_for(app, name);
         let y = crate::panels::value_to_icon_centre_y(
@@ -3735,6 +3804,207 @@ mod tests {
                 && call["args"][0] == 72.0),
             "{entries:?}"
         );
+    }
+
+    fn open_control_panel(
+        name: &str,
+        value: f64,
+    ) -> (
+        DockApp,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let mut app = volume_app(&format!("control-{name}"));
+        set_volume(&mut app, 50.0, false, SpeakerKind::Speaker, 0.0);
+        app.apply_brightness_screen(50.0, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, name, 1000);
+        app.tick(1300);
+        assert_eq!(app.panel_hub.current(), Some(name));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = control_backend(&calls);
+        let (x, y) = continuous_point(&app, name, value);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1400,
+        );
+        (app, calls)
+    }
+
+    #[test]
+    fn rapid_volume_drag_updates_display_and_commits_only_final_value() {
+        let (mut app, calls) = open_control_panel("volume", 50.0);
+        let mut previous = app.live.applet("volume").unwrap().display;
+        let mut last = (0.0, 0.0);
+        for step in 0..200u64 {
+            let value = 20.0 + step as f64 * 0.2;
+            let (x, y) = continuous_point(&app, "volume", value);
+            send_pointer(&mut app, PointerKind::Motion, x, y, 1410 + step);
+            let applet = app.live.applet("volume").unwrap();
+            assert_ne!(applet.display, previous, "display stalled at step {step}");
+            assert!(
+                (applet.display - value).abs() < 0.01,
+                "display {} != {value} at step {step}",
+                applet.display
+            );
+            assert_eq!(applet.target, value.round());
+            previous = applet.display;
+            last = (x, y);
+        }
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "motion committed synchronously: {:?}",
+            calls.lock().unwrap()
+        );
+        assert_eq!(app.live_commits.pending_len(), 1);
+        assert_eq!(app.live_commits.awaiting_len(), 1);
+        let target = app.live.applet("volume").unwrap().target;
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            last.0,
+            last.1,
+            2000,
+        );
+        let entries = calls.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["domain"], "volume");
+        assert_eq!(entries[0]["member"], "setVolume");
+        assert_eq!(entries[0]["args"][0], serde_json::json!(target));
+        assert_eq!(app.live_commits.pending_len(), 0);
+        assert_eq!(app.live_commits.awaiting_len(), 1);
+    }
+
+    #[test]
+    fn long_high_frequency_drag_keeps_work_bounded_and_release_exact() {
+        let (mut app, calls) = open_control_panel("volume", 50.0);
+        let mut last = (0.0, 0.0);
+        for step in 0..500u64 {
+            let phase = step % 120;
+            let value = if phase < 60 {
+                20.0 + phase as f64
+            } else {
+                80.0 - (phase - 60) as f64
+            };
+            let (x, y) = continuous_point(&app, "volume", value);
+            send_pointer(&mut app, PointerKind::Motion, x, y, 1401 + step);
+            app.tick(1401 + step);
+            assert!(app.live_commits.pending_len() <= 1);
+            assert!(app.live_commits.awaiting_len() <= 1);
+            last = (x, y);
+        }
+        let during = calls.lock().unwrap().len();
+        assert!(during > 0, "drag did not commit live updates");
+        assert!(during <= 20, "drag sent {during} writes for 500 motions");
+        let target = app.live.applet("volume").unwrap().target;
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            last.0,
+            last.1,
+            1902,
+        );
+        let entries = calls.lock().unwrap().clone();
+        assert!(entries.len() <= 21, "{entries:?}");
+        let final_call = entries.last().expect("final commit");
+        assert_eq!(final_call["member"], "setVolume");
+        assert_eq!(final_call["args"][0], serde_json::json!(target));
+        assert_eq!(app.live_commits.pending_len(), 0);
+        assert_eq!(app.live_commits.awaiting_len(), 1);
+    }
+
+    #[test]
+    fn stale_readings_do_not_overwrite_newer_volume_or_brightness_targets() {
+        let (mut app, calls) = open_control_panel("volume", 50.0);
+        let (mx, my) = continuous_point(&app, "volume", 80.0);
+        send_pointer(&mut app, PointerKind::Motion, mx, my, 1510);
+        assert_eq!(app.live.applet("volume").unwrap().target, 80.0);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 50.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            1511.0,
+        );
+        assert_eq!(app.live.applet("volume").unwrap().target, 80.0);
+        app.tick(1510);
+        app.tick(1543);
+        let entries = calls.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["args"][0], 80.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            mx,
+            my,
+            1600,
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 80.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            1601.0,
+        );
+        assert_eq!(app.live_commits.awaiting_len(), 0);
+
+        let (mut app, calls) = open_control_panel("brightness", 50.0);
+        let (mx, my) = continuous_point(&app, "brightness", 75.0);
+        send_pointer(&mut app, PointerKind::Motion, mx, my, 1510);
+        app.apply_brightness_screen(50.0, 1511.0);
+        assert_eq!(app.live.applet("brightness").unwrap().target, 75.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            mx,
+            my,
+            1600,
+        );
+        let entries = calls.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["domain"], "brightness");
+        assert_eq!(entries[0]["member"], "setScreenBrightness");
+        assert_eq!(entries[0]["args"][0], 75.0);
+        assert_eq!(app.live_commits.pending_len(), 0);
+    }
+
+    #[test]
+    fn touch_cancel_restores_volume_display_without_committing() {
+        let mut app = volume_app("volume-cancel");
+        set_volume(&mut app, 50.0, true, SpeakerKind::Speaker, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "volume", 1000);
+        app.tick(1300);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = control_backend(&calls);
+        let (sx, sy) = continuous_point(&app, "volume", 50.0);
+        send_touch(&mut app, TouchPhase::Down, sx, sy, 1400);
+        assert!(app.models.pointer_drag.is_some());
+        let (mx, my) = continuous_point(&app, "volume", 80.0);
+        send_touch(&mut app, TouchPhase::Motion, mx, my, 1410);
+        assert_eq!(app.live.applet("volume").unwrap().target, 80.0);
+        assert!(!app.live.applet("volume").unwrap().muted);
+        assert_eq!(app.live_commits.pending_len(), 1);
+        assert!(calls.lock().unwrap().is_empty());
+        send_touch(&mut app, TouchPhase::Cancel, mx, my, 1420);
+        assert!(app.models.pointer_drag.is_none());
+        let applet = app.live.applet("volume").unwrap();
+        assert_eq!(applet.display, 50.0);
+        assert_eq!(applet.target, 50.0);
+        assert_eq!(applet.reading, 50.0);
+        assert!(applet.muted);
+        assert_eq!(app.live_commits.pending_len(), 0);
+        assert_eq!(app.live_commits.awaiting_len(), 0);
+        app.tick(1600);
+        app.tick(2000);
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]

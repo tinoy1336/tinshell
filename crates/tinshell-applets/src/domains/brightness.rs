@@ -1,8 +1,11 @@
 //! Screen backlight domain.
 
+use std::sync::OnceLock;
+
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
+use super::commit::LatestCommit;
 use super::fs::{list_dir_entries, read_file_trimmed, run_bounded};
 use super::{Domain, unknown};
 
@@ -103,16 +106,36 @@ fn write_via_logind(device: &BrightnessDevice, raw: u32) {
     let _ = run_bounded("busctl", &args, 1000);
 }
 
-/// Apply a percentage to every device discovered under `root`.
-pub fn set_screen_brightness_in(root: &str, pct: f64) {
+fn brightness_commit() -> &'static LatestCommit<f64> {
+    static COMMIT: OnceLock<LatestCommit<f64>> = OnceLock::new();
+    COMMIT.get_or_init(|| {
+        LatestCommit::new("brightness-commit", |pct| {
+            apply_screen_brightness_in(BACKLIGHT_ROOT, pct, write_via_logind);
+        })
+    })
+}
+
+fn apply_screen_brightness_in(root: &str, pct: f64, mut write: impl FnMut(&BrightnessDevice, u32)) {
     if !pct.is_finite() {
         return;
     }
     let clamped = pct.clamp(0.0, 100.0);
     for device in discover_devices_in(root) {
         let raw = ((clamped / 100.0) * f64::from(device.max_brightness)).round() as u32;
-        write_via_logind(&device, raw);
+        write(&device, raw);
     }
+}
+
+/// Apply a percentage to every device discovered under `root`.
+pub fn set_screen_brightness_in(root: &str, pct: f64) {
+    apply_screen_brightness_in(root, pct, write_via_logind);
+}
+
+fn set_screen_brightness(pct: f64) {
+    if !pct.is_finite() {
+        return;
+    }
+    brightness_commit().submit(pct);
 }
 
 pub struct BrightnessDomain;
@@ -140,7 +163,7 @@ impl Domain for BrightnessDomain {
                 if !pct.is_finite() {
                     return Err(bad_arg("brightness must be finite"));
                 }
-                set_screen_brightness_in(BACKLIGHT_ROOT, pct);
+                set_screen_brightness(pct);
                 Ok(Value::Null)
             }
             _ => unreachable!(),
@@ -197,6 +220,102 @@ mod tests {
     fn missing_device_answers_placeholder() {
         let root = fixture_root();
         assert_eq!(read_screen_in(root.to_str().unwrap()), 100.0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn brightness_apply_writes_every_device_with_rounded_level() {
+        let root = fixture_root();
+        for (name, max) in [("intel_backlight", "200"), ("acpi_video0", "100")] {
+            let dev = root.join(name);
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("max_brightness"), max).unwrap();
+            fs::write(dev.join("brightness"), "0").unwrap();
+        }
+        let mut writes = Vec::new();
+        apply_screen_brightness_in(root.to_str().unwrap(), 25.0, |device, raw| {
+            writes.push((device.name.clone(), raw));
+        });
+        writes.sort();
+        assert_eq!(
+            writes,
+            vec![
+                ("acpi_video0".to_string(), 25),
+                ("intel_backlight".to_string(), 50)
+            ]
+        );
+        writes.clear();
+        apply_screen_brightness_in(root.to_str().unwrap(), 140.0, |device, raw| {
+            writes.push((device.name.clone(), raw));
+        });
+        writes.sort();
+        assert_eq!(
+            writes,
+            vec![
+                ("acpi_video0".to_string(), 100),
+                ("intel_backlight".to_string(), 200),
+            ]
+        );
+        writes.clear();
+        apply_screen_brightness_in(root.to_str().unwrap(), f64::NAN, |device, raw| {
+            writes.push((device.name.clone(), raw));
+        });
+        assert!(writes.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn brightness_worker_coalesces_rapid_levels_off_caller_thread() {
+        use super::super::commit::LatestCommit;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let root = fixture_root();
+        let dev = root.join("intel_backlight");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("max_brightness"), "200").unwrap();
+        fs::write(dev.join("brightness"), "0").unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let writes_for_worker = Arc::clone(&writes);
+        let worker_root = root.clone();
+        let commit = LatestCommit::new("brightness-test", move |pct: f64| {
+            if pct == 10.0 {
+                let _ = started_tx.send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            apply_screen_brightness_in(worker_root.to_str().unwrap(), pct, |device, raw| {
+                writes_for_worker
+                    .lock()
+                    .unwrap()
+                    .push((device.name.clone(), raw));
+            });
+        });
+        commit.submit(10.0);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first write started");
+        let started = Instant::now();
+        for step in 1..=100 {
+            commit.submit(10.0 + f64::from(step) * 0.5);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writes.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for writes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![
+                ("intel_backlight".to_string(), 20),
+                ("intel_backlight".to_string(), 120),
+            ]
+        );
+        drop(commit);
         let _ = fs::remove_dir_all(&root);
     }
 

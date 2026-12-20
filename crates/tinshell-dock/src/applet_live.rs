@@ -1,5 +1,6 @@
 //! Live applet state fed by the applets backend.
 
+use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -398,6 +399,144 @@ impl ContinuousLive {
     pub fn settle(&mut self) {
         self.display = self.target;
         self.external = None;
+    }
+}
+
+/// Minimum spacing between live volume and brightness backend writes.
+pub const LIVE_COMMIT_INTERVAL_MS: u64 = 33;
+/// Local target readings stop rejecting backend state after this window.
+pub const AWAITING_READING_TIMEOUT_MS: u64 = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingLiveCommit {
+    value: f64,
+    due_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AwaitingReading {
+    target: f64,
+    since_ms: u64,
+}
+
+/// Coalesces live volume and brightness commits and guards newer local targets
+/// from stale backend readings.
+#[derive(Debug, Clone, Default)]
+pub struct LiveCommitQueue {
+    pending: BTreeMap<String, PendingLiveCommit>,
+    awaiting: BTreeMap<String, AwaitingReading>,
+}
+
+impl LiveCommitQueue {
+    fn clamp(value: f64) -> f64 {
+        value.clamp(0.0, 100.0)
+    }
+
+    /// Record the latest drag target for a throttled backend write.
+    pub fn schedule(&mut self, key: &str, value: f64, now_ms: u64) {
+        if !value.is_finite() {
+            return;
+        }
+        let value = Self::clamp(value);
+        match self.pending.get_mut(key) {
+            Some(pending) => pending.value = value,
+            None => {
+                self.pending.insert(
+                    key.to_string(),
+                    PendingLiveCommit {
+                        value,
+                        due_ms: now_ms.saturating_add(LIVE_COMMIT_INTERVAL_MS),
+                    },
+                );
+            }
+        }
+        self.awaiting.insert(
+            key.to_string(),
+            AwaitingReading {
+                target: value,
+                since_ms: now_ms,
+            },
+        );
+    }
+
+    /// Take every pending value whose throttle window elapsed.
+    pub fn take_due(&mut self, now_ms: u64) -> Vec<(String, f64)> {
+        let due: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| now_ms >= pending.due_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut values = Vec::with_capacity(due.len());
+        for key in due {
+            if let Some(pending) = self.pending.remove(&key) {
+                self.awaiting.insert(
+                    key.clone(),
+                    AwaitingReading {
+                        target: pending.value,
+                        since_ms: now_ms,
+                    },
+                );
+                values.push((key, pending.value));
+            }
+        }
+        values
+    }
+
+    /// Commit the exact final drag or click value unless it was just sent.
+    pub fn take_final(&mut self, key: &str, value: f64, now_ms: u64) -> Option<f64> {
+        if !value.is_finite() {
+            return None;
+        }
+        let value = Self::clamp(value);
+        let had_pending = self.pending.remove(key).is_some();
+        let already_sent = self
+            .awaiting
+            .get(key)
+            .is_some_and(|awaiting| (awaiting.target - value).abs() < 0.5);
+        if !had_pending && already_sent {
+            return None;
+        }
+        self.awaiting.insert(
+            key.to_string(),
+            AwaitingReading {
+                target: value,
+                since_ms: now_ms,
+            },
+        );
+        Some(value)
+    }
+
+    /// Drop throttled writes and local target protection on drag cancel.
+    pub fn cancel(&mut self, key: &str) {
+        self.pending.remove(key);
+        self.awaiting.remove(key);
+    }
+
+    /// True when a backend reading may replace the local live reading.
+    pub fn accept_reading(&mut self, key: &str, reading: f64, now_ms: u64) -> bool {
+        let Some(awaiting) = self.awaiting.get(key).copied() else {
+            return true;
+        };
+        if (awaiting.target.round() - reading.round()).abs() < 0.5
+            || now_ms.saturating_sub(awaiting.since_ms) >= AWAITING_READING_TIMEOUT_MS
+        {
+            self.awaiting.remove(key);
+            return true;
+        }
+        false
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.pending.values().map(|pending| pending.due_ms).min()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn awaiting_len(&self) -> usize {
+        self.awaiting.len()
     }
 }
 
@@ -825,6 +964,7 @@ pub struct PanelPointer {
     pub anchor_value: f64,
     pub anchor_centre: f64,
     pub start_display: f64,
+    pub start_muted: bool,
     pub dragging: bool,
     pub from_touch: bool,
     pub origin: PanelOrigin,

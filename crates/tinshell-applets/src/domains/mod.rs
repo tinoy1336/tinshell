@@ -8,6 +8,7 @@ use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 pub mod battery;
 pub mod bluetooth;
 pub mod brightness;
+pub mod commit;
 pub mod cpu;
 pub mod events;
 pub mod fs;

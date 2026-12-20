@@ -22,7 +22,7 @@ use tinshell_applets::{Applet, Backend, BackendUpdate};
 use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ui::{Key as UiKey, Modifiers as UiModifiers};
 
-use crate::applet_live::{ClockLaneState, ClockTransient, LiveModels};
+use crate::applet_live::{ClockLaneState, ClockTransient, LiveCommitQueue, LiveModels};
 use crate::clock::{ClockState, ClockTimeline, DialTime, NotchBand, ReadoutSource};
 use crate::commands;
 use crate::config::{self, ClockMode, DockConfig};
@@ -142,6 +142,7 @@ pub struct DockApp {
     pub samples: BTreeMap<String, AppletSample>,
     pub live: LiveState,
     pub models: LiveModels,
+    pub live_commits: LiveCommitQueue,
     pub clock_lanes: ClockLaneState,
     pub scene_fingerprint: u64,
     pub pill_fingerprint: u64,
@@ -218,6 +219,7 @@ impl DockApp {
             samples: BTreeMap::new(),
             live: LiveState::new(),
             models: LiveModels::new(),
+            live_commits: LiveCommitQueue::default(),
             clock_lanes: ClockLaneState::default(),
             scene_fingerprint: 0,
             pill_fingerprint: 0,
@@ -642,6 +644,12 @@ impl DockApp {
 
     /// Apply a volume reading to the live volume applet state.
     pub fn apply_volume_state(&mut self, state: &VolumeState, now_ms: f64) {
+        if !self
+            .live_commits
+            .accept_reading("volume", state.volume, now_ms.max(0.0) as u64)
+        {
+            return;
+        }
         let config = self.typed_config.clone();
         let panel_open = self.live.panel_open("volume");
         let panel_closing = self.live.is_closing("volume");
@@ -678,6 +686,12 @@ impl DockApp {
 
     /// Apply a brightness reading to the live brightness applet state.
     pub fn apply_brightness_screen(&mut self, screen: f64, now_ms: f64) {
+        if !self
+            .live_commits
+            .accept_reading("brightness", screen, now_ms.max(0.0) as u64)
+        {
+            return;
+        }
         let config = self.typed_config.clone();
         let panel_open = self.live.panel_open("brightness");
         let panel_closing = self.live.is_closing("brightness");

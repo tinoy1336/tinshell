@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
+use super::commit::LatestCommit;
 use super::fs::run_bounded;
 use super::probe::AsyncProbe;
 use super::{Domain, DomainEvent, unknown};
@@ -14,6 +15,11 @@ use super::{Domain, DomainEvent, unknown};
 fn volume_probe() -> &'static AsyncProbe<Value> {
     static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
     PROBE.get_or_init(|| AsyncProbe::new("volume-probe", || read_sink().to_json()))
+}
+
+fn volume_commit() -> &'static LatestCommit<f64> {
+    static COMMIT: OnceLock<LatestCommit<f64>> = OnceLock::new();
+    COMMIT.get_or_init(|| LatestCommit::new("volume-commit", apply_volume_value))
 }
 
 /// Output device class used for the applet ring colour.
@@ -172,25 +178,34 @@ fn read_sink() -> VolumeState {
     }
 }
 
-/// Set the default sink level and release mute for a positive level.
-pub fn set_volume_value(pct: f64) {
-    if !pct.is_finite() {
-        return;
-    }
-    let state = read_sink();
-    if !state.available {
+fn run_volume_level(pct: f64, state: &VolumeState, mut run: impl FnMut(&[&str])) {
+    if !pct.is_finite() || !state.available {
         return;
     }
     let level = pct.clamp(0.0, 100.0);
     let fraction = format!("{:.4}", level / 100.0);
-    let _ = run_bounded(
-        "wpctl",
-        &["set-volume", "@DEFAULT_AUDIO_SINK@", fraction.as_str()],
-        1000,
-    );
+    run(&["set-volume", "@DEFAULT_AUDIO_SINK@", fraction.as_str()]);
     if level > 0.0 && state.muted {
-        let _ = run_bounded("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], 1000);
+        run(&["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
     }
+}
+
+fn apply_volume_value(pct: f64) {
+    if !pct.is_finite() {
+        return;
+    }
+    let state = read_sink();
+    run_volume_level(pct, &state, |args| {
+        let _ = run_bounded("wpctl", args, 1000);
+    });
+}
+
+/// Queue the default sink level and release mute for a positive level.
+pub fn set_volume_value(pct: f64) {
+    if !pct.is_finite() {
+        return;
+    }
+    volume_commit().submit(pct);
 }
 
 /// Set the default sink mute state.
@@ -355,6 +370,101 @@ mod tests {
         assert_eq!(VolumeState::from_json(&json!({"volume": 50})), None);
         assert_eq!(SpeakerKind::parse("headset"), Some(SpeakerKind::Headset));
         assert_eq!(SpeakerKind::parse("unknown"), None);
+    }
+
+    #[test]
+    fn volume_write_commands_preserve_mute_and_availability_rules() {
+        fn record(commands: &mut Vec<String>, pct: f64, state: &VolumeState) {
+            run_volume_level(pct, state, |args| commands.push(args.join(" ")));
+        }
+        let mut commands: Vec<String> = Vec::new();
+        let muted = VolumeState {
+            available: true,
+            volume: 40.0,
+            muted: true,
+            kind: SpeakerKind::Speaker,
+        };
+        record(&mut commands, 65.0, &muted);
+        assert_eq!(
+            commands,
+            vec![
+                "set-volume @DEFAULT_AUDIO_SINK@ 0.6500",
+                "set-mute @DEFAULT_AUDIO_SINK@ 0",
+            ]
+        );
+        commands.clear();
+        record(&mut commands, 0.0, &muted);
+        assert_eq!(commands, vec!["set-volume @DEFAULT_AUDIO_SINK@ 0.0000"]);
+        commands.clear();
+        record(&mut commands, 140.0, &muted);
+        assert_eq!(commands[0], "set-volume @DEFAULT_AUDIO_SINK@ 1.0000");
+        commands.clear();
+        let unmuted = VolumeState {
+            muted: false,
+            ..muted.clone()
+        };
+        record(&mut commands, 50.0, &unmuted);
+        assert_eq!(commands, vec!["set-volume @DEFAULT_AUDIO_SINK@ 0.5000"]);
+        commands.clear();
+        let unavailable = VolumeState {
+            available: false,
+            ..muted.clone()
+        };
+        record(&mut commands, 50.0, &unavailable);
+        record(&mut commands, f64::NAN, &muted);
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn volume_worker_coalesces_rapid_levels_and_keeps_final_mute_release() {
+        use super::super::commit::LatestCommit;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_for_worker = Arc::clone(&commands);
+        let muted = VolumeState {
+            available: true,
+            volume: 40.0,
+            muted: true,
+            kind: SpeakerKind::Speaker,
+        };
+        let commit = LatestCommit::new("volume-test", move |pct: f64| {
+            if pct == 10.0 {
+                let _ = started_tx.send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            run_volume_level(pct, &muted, |args| {
+                commands_for_worker.lock().unwrap().push(args.join(" "));
+            });
+        });
+        commit.submit(10.0);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first write started");
+        let started = Instant::now();
+        for step in 1..=100 {
+            commit.submit(10.0 + f64::from(step) * 0.5);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while commands.lock().unwrap().len() < 4 {
+            assert!(Instant::now() < deadline, "timed out waiting for writes");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![
+                "set-volume @DEFAULT_AUDIO_SINK@ 0.1000",
+                "set-mute @DEFAULT_AUDIO_SINK@ 0",
+                "set-volume @DEFAULT_AUDIO_SINK@ 0.6000",
+                "set-mute @DEFAULT_AUDIO_SINK@ 0",
+            ]
+        );
     }
 
     #[test]
