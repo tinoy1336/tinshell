@@ -64,6 +64,16 @@ unsafe extern "C" {
     fn pam_strerror(pamh: *mut c_void, errnum: c_int) -> *const c_char;
 }
 
+/// Whether account management runs after a successful authentication.
+///
+/// A service whose PAM stack defines only `auth` lines has no account stack;
+/// calling `pam_acct_mgmt` falls through to `/etc/pam.d/other` and denies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountCheck {
+    Skip,
+    AfterAuth,
+}
+
 /// Prompt styles in the PAM conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptStyle {
@@ -167,22 +177,34 @@ pub fn authenticate(service: &str, credentials: &PamCredentials) -> PamOutcome {
     authenticate_detailed(service, credentials).outcome
 }
 
+/// Authenticate a user without running the account stage.
+pub fn authenticate_only(service: &str, credentials: &PamCredentials) -> PamOutcome {
+    authenticate_only_detailed(service, credentials).outcome
+}
+
 /// Authenticate a user and return the raw PAM code and libpam error text with
-/// the classified outcome.
+/// the classified outcome, running the account stage after a valid password.
 pub fn authenticate_detailed(service: &str, credentials: &PamCredentials) -> PamReport {
+    authenticate_detailed_with(service, credentials, AccountCheck::AfterAuth)
+}
+
+/// Authenticate a user and return the PAM report without running the account
+/// stage, matching one-shot `pam_authenticate` behaviour.
+pub fn authenticate_only_detailed(service: &str, credentials: &PamCredentials) -> PamReport {
+    authenticate_detailed_with(service, credentials, AccountCheck::Skip)
+}
+
+/// Authenticate a user with an explicit account-stage policy.
+pub fn authenticate_detailed_with(
+    service: &str,
+    credentials: &PamCredentials,
+    account_check: AccountCheck,
+) -> PamReport {
     let Ok(service_c) = CString::new(service) else {
-        return PamReport {
-            outcome: PamOutcome::SystemError,
-            code: PAM_SYSTEM_ERR,
-            message: strerror(PAM_SYSTEM_ERR),
-        };
+        return system_error_report();
     };
     let Ok(user_c) = CString::new(credentials.username.as_str()) else {
-        return PamReport {
-            outcome: PamOutcome::SystemError,
-            code: PAM_SYSTEM_ERR,
-            message: strerror(PAM_SYSTEM_ERR),
-        };
+        return system_error_report();
     };
     let mut appdata = ConversationData {
         username: credentials.username.clone(),
@@ -216,18 +238,40 @@ pub fn authenticate_detailed(service: &str, credentials: &PamCredentials) -> Pam
         };
     }
     let auth_code = unsafe { pam_authenticate(handle, 0) };
-    let final_code = if auth_code == PAM_SUCCESS {
-        unsafe { pam_acct_mgmt(handle, 0) }
-    } else {
-        auth_code
-    };
+    let final_code = complete_authentication(auth_code, account_check, || unsafe {
+        pam_acct_mgmt(handle, 0)
+    });
     unsafe {
         pam_end(handle, final_code);
     }
-    let message = if appdata.messages.is_empty() {
+    finish_report(final_code, appdata.messages)
+}
+
+fn system_error_report() -> PamReport {
+    PamReport {
+        outcome: PamOutcome::SystemError,
+        code: PAM_SYSTEM_ERR,
+        message: strerror(PAM_SYSTEM_ERR),
+    }
+}
+
+fn complete_authentication(
+    auth_code: c_int,
+    account_check: AccountCheck,
+    account: impl FnOnce() -> c_int,
+) -> c_int {
+    if auth_code == PAM_SUCCESS && account_check == AccountCheck::AfterAuth {
+        account()
+    } else {
+        auth_code
+    }
+}
+
+fn finish_report(final_code: c_int, messages: Vec<String>) -> PamReport {
+    let message = if messages.is_empty() {
         strerror(final_code)
     } else {
-        appdata.messages.join(" ")
+        messages.join(" ")
     };
     PamReport {
         outcome: PamOutcome::from_code(final_code),
@@ -374,6 +418,51 @@ mod tests {
         assert_eq!(PamOutcome::from_code(4), PamOutcome::SystemError);
         assert_eq!(PamOutcome::from_code(3), PamOutcome::Other(3));
         assert!(!PamOutcome::from_code(7).is_success());
+    }
+
+    #[test]
+    fn authenticate_only_skips_account_stage_and_keeps_auth_failure() {
+        let mut account_called = false;
+        let success = complete_authentication(PAM_SUCCESS, AccountCheck::Skip, || {
+            account_called = true;
+            PAM_ACCT_EXPIRED
+        });
+        assert_eq!(success, PAM_SUCCESS);
+        assert!(!account_called);
+        let report = finish_report(success, Vec::new());
+        assert!(report.outcome.is_success());
+
+        let failed = complete_authentication(PAM_AUTH_ERR, AccountCheck::Skip, || {
+            account_called = true;
+            PAM_SUCCESS
+        });
+        assert_eq!(failed, PAM_AUTH_ERR);
+        assert!(!account_called);
+        let report = finish_report(failed, vec!["Authentication failure".into()]);
+        assert_eq!(report.outcome, PamOutcome::AuthFailed);
+        assert_eq!(report.code, PAM_AUTH_ERR);
+        assert_eq!(report.message, "Authentication failure");
+    }
+
+    #[test]
+    fn account_stage_outcomes_expire_and_lock_in_greetd_flow() {
+        let expired =
+            complete_authentication(PAM_SUCCESS, AccountCheck::AfterAuth, || PAM_ACCT_EXPIRED);
+        assert_eq!(expired, PAM_ACCT_EXPIRED);
+        assert_eq!(PamOutcome::from_code(expired), PamOutcome::AccountExpired);
+        let new_token = complete_authentication(PAM_SUCCESS, AccountCheck::AfterAuth, || {
+            PAM_NEW_AUTHTOK_REQD
+        });
+        assert_eq!(
+            PamOutcome::from_code(new_token),
+            PamOutcome::NewAuthTokenRequired
+        );
+        let locked = complete_authentication(PAM_SUCCESS, AccountCheck::AfterAuth, || PAM_AUTH_ERR);
+        assert_eq!(PamOutcome::from_code(locked), PamOutcome::AuthFailed);
+        let wrong_password = complete_authentication(PAM_AUTH_ERR, AccountCheck::AfterAuth, || {
+            panic!("account stage must not run after a failed password")
+        });
+        assert_eq!(wrong_password, PAM_AUTH_ERR);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Authentication interface over system libpam for the greeter lock screen
 //! and promptd.
 
-use crate::pam::{self, PamCredentials, PamReport};
+use crate::pam::{self, AccountCheck, PamCredentials, PamReport};
 
 /// PAM service used by the in-session lock screen.
 pub const LOCK_PAM_SERVICE: &str = "astal-auth";
@@ -70,16 +70,29 @@ impl PamAuthenticator {
     pub fn lock() -> Self {
         Self::new(LOCK_PAM_SERVICE)
     }
+
+    /// Account-stage policy for this PAM service.
+    ///
+    /// `astal-auth` carries only `auth include login`, so its account stage
+    /// falls through to `pam_deny`; greetd owns the full login stack.
+    pub fn account_check(&self) -> AccountCheck {
+        if self.service == GREETER_LOGIN_SERVICE {
+            AccountCheck::AfterAuth
+        } else {
+            AccountCheck::Skip
+        }
+    }
 }
 
 impl Authenticator for PamAuthenticator {
     fn authenticate(&mut self, username: &str, password: &str) -> PamReport {
-        pam::authenticate_detailed(
+        pam::authenticate_detailed_with(
             &self.service,
             &PamCredentials {
                 username: username.to_string(),
                 password: password.to_string(),
             },
+            self.account_check(),
         )
     }
 }
@@ -108,6 +121,15 @@ mod tests {
         assert_eq!(LOCK_PAM_SERVICE, "astal-auth");
         assert_eq!(GREETER_LOGIN_SERVICE, "greetd");
         assert_eq!(PamAuthenticator::lock().service, "astal-auth");
+    }
+
+    #[test]
+    fn auth_only_and_greetd_services_pick_the_matching_account_policy() {
+        assert_eq!(PamAuthenticator::lock().account_check(), AccountCheck::Skip);
+        assert_eq!(
+            PamAuthenticator::new(GREETER_LOGIN_SERVICE).account_check(),
+            AccountCheck::AfterAuth
+        );
     }
 
     #[test]
