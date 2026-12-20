@@ -640,6 +640,7 @@ impl DockApp {
         }
         self.row.set_panel_open(&name, false);
         self.row.detach_panel(&name);
+        self.row.end_reveal(now_ms);
         self.panel_auto_close
             .set_panel_state(false, PanelOrigin::Pointer, now_ms);
         self.router
@@ -659,6 +660,7 @@ impl DockApp {
         }
         self.row.set_panel_open(name, false);
         self.row.detach_panel(name);
+        self.row.end_reveal(now_ms);
         self.refresh_live_samples();
     }
 
@@ -3667,6 +3669,46 @@ mod tests {
         app.tick(4000);
         assert_eq!(app.row.mode(), OverflowMode::Show);
         assert!(!app.row.is_overflow_panel_open());
+    }
+
+    #[test]
+    fn overflow_auto_collapses_after_hidden_applet_panel_closes() {
+        let mut app = volume_app("overflow-auto-hidden-panel");
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        app.commit_position("top-right");
+        app.set_screen_size(1440.0, 900.0);
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "overflow", 1300);
+        app.tick(1700);
+        assert!(app.row.is_revealed());
+        let (x, y) = point_for(&app, "volume");
+        send_pointer(&mut app, PointerKind::Motion, x, y, 1800);
+        app.tick(2500);
+        pointer_leave(&mut app, 3000);
+        for step in 1..=120 {
+            app.tick(3000 + step * 100);
+        }
+        let dbg = format!(
+            "revealed={} revealing={} cursor={:?} panels={:?} deadline={:?} live_panel={:?} overflow_open={}",
+            app.row.is_revealed(),
+            app.row.is_revealing(),
+            app.row.cursor_inside(),
+            app.row.panel_open_set(),
+            app.row.next_deadline_ms(15000.0),
+            app.live.panel.name,
+            app.row.is_overflow_panel_open(),
+        );
+        assert!(
+            !app.panel_hub.is_open(),
+            "hidden applet panel stayed open: {dbg}"
+        );
+        assert!(
+            !app.row.is_revealed(),
+            "auto reveal stayed open after hidden panel closed: {dbg}"
+        );
     }
 
     #[test]
