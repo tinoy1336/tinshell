@@ -279,14 +279,7 @@ impl KeyboardApp {
         self.tablet_stream_started = true;
         let sender = self.tablet_lines_tx.clone();
         self.tablet_subscription = Some(subscribe_tablet_helper(move |reading| {
-            let line = format!(
-                "SW:{} TRUST:{} TILT:{} LU:{}",
-                u8::from(reading.sw),
-                u8::from(reading.trusted),
-                u8::from(reading.tilted),
-                u8::from(reading.landscape_upright)
-            );
-            let _ = sender.send(line);
+            let _ = sender.send(tablet_line_from_reading(&reading));
         }));
         true
     }
@@ -295,6 +288,7 @@ impl KeyboardApp {
     pub fn shutdown(&mut self) {
         self.stop_repeat();
         self.tablet_subscription = None;
+        self.tablet_stream_started = false;
         self.monitor_poll_deadline = None;
         self.fullscreen_deadline = None;
         self.auto_show_deadline = None;
@@ -1099,6 +1093,16 @@ impl Drop for KeyboardApp {
     }
 }
 
+fn tablet_line_from_reading(reading: &tinshell_applets::domains::tablet::HelperReading) -> String {
+    format!(
+        "SW:{} TRUST:{} TILT:{} LU:{}",
+        u8::from(reading.sw),
+        u8::from(reading.trusted),
+        u8::from(reading.tilted),
+        u8::from(reading.landscape_upright)
+    )
+}
+
 fn pointer_button(code: u32) -> PointerButton {
     match code {
         0x110 => PointerButton::Left,
@@ -1851,6 +1855,93 @@ mod tests {
         }
         assert!(log.borrow().len() >= 2);
         service.state.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_tablet_stream_edges_and_overrides_update_visibility() {
+        let mut h = harness(
+            "stream-edges",
+            Some(r#"{"enabled":true,"showMode":"auto"}"#),
+            vec![MonitorInfo {
+                width: 1440.0,
+                height: 900.0,
+                transform: 0,
+                scale: 1.0,
+            }],
+        );
+        h.app.start();
+        h.probe.borrow_mut().active = Some(ActiveWindowInfo {
+            fullscreen: false,
+            class: "kitty".to_string(),
+        });
+        let reading = tinshell_applets::domains::tablet::HelperReading {
+            sw: true,
+            trusted: true,
+            tilted: true,
+            landscape_upright: false,
+        };
+        assert_eq!(
+            tablet_line_from_reading(&reading),
+            "SW:1 TRUST:1 TILT:1 LU:0"
+        );
+        let sender = h.app.tablet_lines_tx.clone();
+        sender.send(tablet_line_from_reading(&reading)).unwrap();
+        h.app.poll_tablet_stream();
+        assert!(h.app.tablet.state().switch);
+        assert!(!h.app.visible);
+        h.app.tick(499);
+        assert!(!h.app.visible);
+        h.app.tick(500);
+        assert!(h.app.visible);
+
+        sender.send("SW:0 TRUST:1 TILT:0 LU:1".to_string()).unwrap();
+        h.app.tick(600);
+        assert!(!h.app.tablet.effective_tablet());
+        assert!(!h.app.visible);
+
+        h.app.set_tablet_override("on").unwrap();
+        h.app.tick(1_100);
+        assert!(h.app.visible);
+        h.app.set_tablet_override("off").unwrap();
+        assert!(!h.app.visible);
+        h.app.set_tablet_override("auto").unwrap();
+        assert_eq!(
+            h.app.tablet_info(),
+            "override=auto switch=false tilted=false tablet=no"
+        );
+    }
+
+    #[test]
+    fn tablet_watchdog_registers_once_and_releases_the_shared_subscription() {
+        let (dir, env) = test_env("watchdog-refcount");
+        fs::create_dir_all(&env.paths.config_dir).unwrap();
+        fs::write(env.paths.config_file("keyboard"), r#"{"enabled":true}"#).unwrap();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let daemon = Rc::new(RefCell::new(false));
+        let probe = Rc::new(RefCell::new(ProbeState::default()));
+        let backend = RecordingBackend {
+            log: Rc::clone(&log),
+            daemon: Rc::clone(&daemon),
+        };
+        let mut app = KeyboardApp::mount_with(
+            env,
+            &[],
+            Box::new(backend),
+            Box::new(StubProbe(Rc::clone(&probe))),
+        )
+        .unwrap();
+        assert!(app.start_tablet_watchdog());
+        assert!(app.tablet_stream_started);
+        assert!(app.tablet_subscription.is_some());
+        assert!(app.start_tablet_watchdog());
+        assert!(app.tablet_subscription.is_some());
+        app.shutdown();
+        assert!(!app.tablet_stream_started);
+        assert!(app.tablet_subscription.is_none());
+        assert!(app.start_tablet_watchdog());
+        assert!(app.tablet_subscription.is_some());
+        app.shutdown();
         let _ = fs::remove_dir_all(dir);
     }
 }
