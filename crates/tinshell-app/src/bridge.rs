@@ -10,6 +10,7 @@ use cairo::ImageSurface;
 use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 
 use crate::event::{OutputEvent, OutputInfo, WindowEvent, WindowId};
+use crate::frame_log;
 use crate::host::HostError;
 use crate::runtime::Runtime;
 
@@ -85,6 +86,10 @@ pub trait WindowPresenter {
     ) -> Result<(), HostError>;
     fn set_visible(&mut self, window: WindowId, visible: bool) -> Result<(), HostError>;
     fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError>;
+    /// Drop the duplicate-frame check so the next present commits a buffer.
+    fn force_next_frame(&mut self, _window: WindowId) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 impl WindowPresenter for Runtime {
@@ -126,6 +131,10 @@ impl WindowPresenter for Runtime {
 
     fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
         Runtime::destroy_window(self, window)
+    }
+
+    fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
+        Runtime::force_next_frame(self, window)
     }
 }
 
@@ -204,6 +213,15 @@ fn output_scale_for(outputs: &[OutputInfo], id: crate::event::OutputId) -> Optio
         .iter()
         .find(|output| output.id == id)
         .map(|output| f64::from(output.scale.max(1)))
+}
+
+/// Host window identity used by on-demand frame measurement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub key: String,
+    pub label: String,
+    pub configured: bool,
 }
 
 /// Per-app binding between app window keys and host window ids.
@@ -298,6 +316,30 @@ impl WindowBridge {
         self.windows
             .get(&window)
             .is_some_and(|bound| bound.configured)
+    }
+
+    /// Host windows with their stable keys and report labels.
+    pub fn window_infos(&self) -> Vec<WindowInfo> {
+        self.windows
+            .iter()
+            .map(|(id, bound)| WindowInfo {
+                id: *id,
+                key: bound.key.clone(),
+                label: frame_log::window_label(&bound.spec),
+                configured: bound.configured,
+            })
+            .collect()
+    }
+
+    /// Mark one configured window dirty for the next present.
+    pub fn mark_window_dirty(&mut self, window: WindowId) -> bool {
+        match self.windows.get_mut(&window) {
+            Some(bound) if bound.configured => {
+                bound.dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -479,6 +521,16 @@ impl WindowBridge {
         presenter: &mut P,
         app: &mut A,
     ) -> Result<usize, BridgeError> {
+        self.present_dirty_with(presenter, app, |_| {})
+    }
+
+    /// Present dirty frames and report every window id that presented.
+    pub fn present_dirty_with<P: WindowPresenter + ?Sized, A: WindowApplication + ?Sized>(
+        &mut self,
+        presenter: &mut P,
+        app: &mut A,
+        mut on_presented: impl FnMut(WindowId),
+    ) -> Result<usize, BridgeError> {
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         let mut presented = 0;
         for id in ids {
@@ -502,6 +554,7 @@ impl WindowBridge {
                 window.dirty = false;
             }
             presented += 1;
+            on_presented(id);
         }
         Ok(presented)
     }
@@ -763,6 +816,41 @@ mod tests {
                 ("main".to_string(), "pointer".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn window_infos_labels_and_tracked_present_report_ids() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main", "layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(
+            bridge
+                .window_infos()
+                .iter()
+                .map(|info| (info.id, info.label.as_str(), info.configured))
+                .collect::<Vec<_>>(),
+            vec![
+                (WindowId(1), "test-layer", false),
+                (WindowId(2), "app.test", false)
+            ]
+        );
+        let configured = WindowEvent::Configure {
+            window: WindowId(1),
+            width: 30,
+            height: 10,
+        };
+        bridge
+            .handle_event(&mut presenter, &mut app, &configured)
+            .unwrap();
+        assert!(!bridge.mark_window_dirty(WindowId(2)));
+        assert!(bridge.mark_window_dirty(WindowId(1)));
+        let mut presented = Vec::new();
+        let count = bridge
+            .present_dirty_with(&mut presenter, &mut app, |id| presented.push(id))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(presented, vec![WindowId(1)]);
     }
 
     #[test]

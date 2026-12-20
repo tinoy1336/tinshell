@@ -404,6 +404,16 @@ pub(crate) fn set_input_region(
     Ok(())
 }
 
+/// Drop the duplicate-frame signature so the next present commits a buffer.
+pub(crate) fn force_next_frame(shared: &mut HostShared, id: WindowId) -> Result<(), HostError> {
+    let window = shared
+        .windows
+        .get_mut(&id)
+        .ok_or(HostError::UnknownWindow(id))?;
+    window.last_frame = None;
+    Ok(())
+}
+
 /// Change a live window's wl_surface buffer scale and force the next frame.
 pub(crate) fn set_buffer_scale(
     shared: &mut HostShared,

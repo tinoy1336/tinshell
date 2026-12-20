@@ -262,6 +262,12 @@ impl Runtime {
         host::present(&mut shared, qh, &self.shm_dir, window, surface)
     }
 
+    /// Commit the next present even when its pixels match the previous frame.
+    pub fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
+        let mut shared = self.host.borrow_mut();
+        host::force_next_frame(&mut shared, window)
+    }
+
     /// Update wl_surface buffer scale for an existing window.
     pub fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
         let mut shared = self.host.borrow_mut();

@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config_commands;
 pub mod event;
+pub mod frame_log;
 pub mod hooks;
 pub mod host;
 pub mod identity;

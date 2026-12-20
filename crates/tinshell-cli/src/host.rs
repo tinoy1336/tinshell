@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use cairo::ImageSurface;
 use serde_json::json;
 use tinshell_annotate::app::AnnotateApp;
-use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent};
+use tinshell_app::event::{CommandResponder, IpcRequest, RuntimeEvent, WindowId};
+use tinshell_app::frame_log::{self, FrameRecord, FrameRecorder};
 use tinshell_app::{
     AppEnv, AppIdentity, LazyAppSpec, LazyHost, OutputEvent, Runtime, Service, WindowApplication,
     WindowBinding, WindowBridge, WindowEvent,
@@ -1059,6 +1060,32 @@ impl WindowApplication for ServiceWindowApp<'_> {
     }
 }
 
+struct FrameTarget {
+    app: String,
+    window: WindowId,
+    label: String,
+}
+
+struct ActiveFrameRun {
+    target: FrameTarget,
+    seconds: u64,
+    started: Instant,
+    recorder: FrameRecorder,
+    next_due: Option<Instant>,
+    frame_period: Option<Duration>,
+    stall_note: Option<String>,
+    responder: CommandResponder,
+}
+
+impl ActiveFrameRun {
+    fn record_presented(&mut self, at: Instant, period: Duration) {
+        if let FrameRecord::Stalled(delta_us) = self.recorder.record(at) {
+            self.stall_note = Some(frame_log::stall_note(delta_us));
+        }
+        self.next_due = Some(at + period);
+    }
+}
+
 struct HostState {
     paths: Paths,
     instance: String,
@@ -1066,6 +1093,7 @@ struct HostState {
     resident: bool,
     services: BTreeMap<String, Box<dyn HostService>>,
     window_bridges: BTreeMap<String, WindowBridge>,
+    frame_runs: Vec<ActiveFrameRun>,
     wayland_connected: bool,
     quit: bool,
 }
@@ -1076,6 +1104,17 @@ impl HostState {
         for service in self.services.values() {
             if let Some(remaining) = service.next_wake_ms() {
                 wait_ms = wait_ms.min(remaining.max(1));
+            }
+        }
+        let now = Instant::now();
+        for run in &self.frame_runs {
+            let deadline = run.started + Duration::from_secs(run.seconds);
+            wait_ms = wait_ms.min(ceil_millis(deadline.saturating_duration_since(now)));
+            match run.next_due {
+                Some(due) => {
+                    wait_ms = wait_ms.min(ceil_millis(due.saturating_duration_since(now)));
+                }
+                None => wait_ms = 0,
             }
         }
         Duration::from_millis(wait_ms)
@@ -1144,6 +1183,109 @@ impl HostState {
             service.shutdown();
         }
         self.services.clear();
+    }
+}
+
+fn ceil_millis(duration: Duration) -> u64 {
+    duration
+        .as_micros()
+        .div_ceil(1000)
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn select_frame_target(state: &HostState, prefix: &str) -> Option<FrameTarget> {
+    for (app, bridge) in &state.window_bridges {
+        for window in bridge.window_infos() {
+            if !window.configured || (!prefix.is_empty() && !window.label.starts_with(prefix)) {
+                continue;
+            }
+            return Some(FrameTarget {
+                app: app.clone(),
+                window: window.id,
+                label: window.label,
+            });
+        }
+    }
+    None
+}
+
+fn start_debug_frames(
+    state: &mut HostState,
+    args: &[String],
+    responder: &CommandResponder,
+) -> Result<(), Reply> {
+    let request = frame_log::parse_frame_request(args)
+        .map_err(|message| Reply::error(ErrorKind::Usage, message))?;
+    let Some(target) = select_frame_target(state, &request.prefix) else {
+        let message = if request.prefix.is_empty() {
+            "no mapped window to measure".to_string()
+        } else {
+            format!(
+                "no mapped window whose label starts with \"{}\"",
+                request.prefix
+            )
+        };
+        return Err(Reply::error(ErrorKind::Unavailable, message));
+    };
+    state.frame_runs.push(ActiveFrameRun {
+        target,
+        seconds: request.seconds,
+        started: Instant::now(),
+        recorder: FrameRecorder::default(),
+        next_due: None,
+        frame_period: None,
+        stall_note: None,
+        responder: responder.clone(),
+    });
+    Ok(())
+}
+
+fn finish_frame_run(state: &HostState, run: &ActiveFrameRun, finished_at: Instant) -> Reply {
+    let elapsed = finished_at.saturating_duration_since(run.started);
+    let intervals = run.recorder.intervals_us();
+    let Some(stats) = frame_log::compute_stats(intervals, elapsed) else {
+        let note = run
+            .stall_note
+            .as_deref()
+            .unwrap_or(frame_log::NO_FRAME_NOTE);
+        return Reply::text(frame_log::report_no_frames(
+            &run.target.label,
+            elapsed,
+            note,
+        ));
+    };
+    let now_ms = tinshell_clipboard::time::now_ms();
+    let epoch_secs = now_ms.div_euclid(1000);
+    let offset_secs = tinshell_clipboard::time::local_offset_seconds(epoch_secs);
+    let ts_iso = frame_log::format_iso_local(epoch_secs, offset_secs);
+    let row = frame_log::format_row(&ts_iso, &run.target.label, run.seconds, &stats);
+    let path = frame_log::results_path(&state.paths);
+    let wrote = frame_log::append_tsv(&path, &row).is_ok();
+    Reply::text(frame_log::report_with_stats(
+        &run.target.label,
+        elapsed,
+        &stats,
+        run.stall_note.as_deref(),
+        &path,
+        wrote,
+    ))
+}
+
+fn finish_frame_runs(state: &mut HostState, now: Instant) {
+    let mut done = Vec::new();
+    let mut kept = Vec::new();
+    for run in state.frame_runs.drain(..) {
+        let deadline = run.started + Duration::from_secs(run.seconds);
+        if run.stall_note.is_some() || now >= deadline {
+            done.push(run);
+        } else {
+            kept.push(run);
+        }
+    }
+    state.frame_runs = kept;
+    for run in done {
+        let reply = finish_frame_run(state, &run, now);
+        let _ = run.responder.respond_reply(reply);
     }
 }
 
@@ -1530,6 +1672,7 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         resident,
         services: BTreeMap::new(),
         window_bridges: BTreeMap::new(),
+        frame_runs: Vec::new(),
         wayland_connected: false,
         quit: false,
     };
@@ -1591,9 +1734,22 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
 
 fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
     let initial_scale = tinshell_app::bridge::shared_output_scale(&runtime.outputs());
+    let period = frame_log::frame_period(&runtime.outputs());
+    let now = Instant::now();
+    for run in &mut state.frame_runs {
+        if run.frame_period.is_none() {
+            run.frame_period = Some(period);
+        }
+        if run.next_due.is_none_or(|due| now >= due)
+            && let Some(bridge) = state.window_bridges.get_mut(&run.target.app)
+        {
+            bridge.mark_window_dirty(run.target.window);
+        }
+    }
     let HostState {
         services,
         window_bridges,
+        frame_runs,
         ..
     } = state;
     for app in services.keys() {
@@ -1602,6 +1758,7 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
             .or_insert_with(|| WindowBridge::new(initial_scale));
     }
     let mut removed = Vec::new();
+    let mut presented = Vec::new();
     for (app, bridge) in window_bridges.iter_mut() {
         let Some(service) = services.get_mut(app) else {
             if let Err(error) = bridge.destroy_all(runtime) {
@@ -1620,14 +1777,43 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
         if redraw {
             bridge.mark_all_dirty();
         }
-        if bridge.has_dirty()
-            && let Err(error) = bridge.present_dirty(runtime, &mut window_app)
-        {
-            eprintln!("tinshell-host: window present failed for '{app}': {error}");
+        let tracked: Vec<WindowId> = frame_runs
+            .iter()
+            .filter(|run| run.target.app.as_str() == app.as_str())
+            .map(|run| run.target.window)
+            .collect();
+        for window in &tracked {
+            let _ = runtime.force_next_frame(*window);
+        }
+        if bridge.has_dirty() {
+            if tracked.is_empty() {
+                if let Err(error) = bridge.present_dirty(runtime, &mut window_app) {
+                    eprintln!("tinshell-host: window present failed for '{app}': {error}");
+                }
+            } else {
+                let mut presented_here = Vec::new();
+                match bridge.present_dirty_with(runtime, &mut window_app, |id| {
+                    presented_here.push((id, Instant::now()));
+                }) {
+                    Ok(_) => presented.extend(presented_here),
+                    Err(error) => {
+                        eprintln!("tinshell-host: window present failed for '{app}': {error}");
+                    }
+                }
+            }
         }
     }
     for app in removed {
         window_bridges.remove(&app);
+    }
+    for (window, at) in presented {
+        for run in frame_runs
+            .iter_mut()
+            .filter(|run| run.target.window == window)
+        {
+            let period = run.frame_period.unwrap_or(period);
+            run.record_presented(at, period);
+        }
     }
 }
 
@@ -1683,6 +1869,7 @@ fn serve_loop(
         poll_services(state, lazy, runtime.now_ms());
         if state.wayland_connected {
             sync_windows(runtime, state);
+            finish_frame_runs(state, Instant::now());
         }
         if state.quit {
             return Ok(());
@@ -1810,6 +1997,19 @@ fn handle_invoke(
         && !state.app_owns_path(namespace, &["debug", "build"])
     {
         let _ = responder.respond_reply(debug_build_reply(state));
+        return;
+    }
+    if namespace == state.instance
+        && command == Some("debug")
+        && argv.get(2).map(String::as_str) == Some("frames")
+        && !state.app_owns_path(namespace, &["debug", "frames"])
+    {
+        match start_debug_frames(state, &argv[3..], &responder) {
+            Ok(()) => {}
+            Err(reply) => {
+                let _ = responder.respond_reply(reply);
+            }
+        }
         return;
     }
     if lazy.is_registered(namespace) {
@@ -2167,6 +2367,317 @@ mod tests {
         assert_ne!(first, replaced);
         app.centre_visible = true;
         assert_ne!(replaced, notifications_fingerprint(&app));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn host_paths_at(dir: &Path) -> Paths {
+        Paths::resolve(
+            &tinshell_paths::MapEnv::new()
+                .with("HOME", dir.join("home").to_string_lossy())
+                .with("XDG_CONFIG_HOME", dir.join("config").to_string_lossy())
+                .with("XDG_STATE_HOME", dir.join("state").to_string_lossy())
+                .with("XDG_DATA_HOME", dir.join("data").to_string_lossy())
+                .with("XDG_CACHE_HOME", dir.join("cache").to_string_lossy())
+                .with("XDG_RUNTIME_DIR", dir.join("runtime").to_string_lossy())
+                .with("TINSHELL_DEV", "1")
+                .with("TINSHELL_VAR_DIR", dir.join("var").to_string_lossy())
+                .with("TINSHELL_RUN_DIR", dir.join("run").to_string_lossy())
+                .with(
+                    "TINSHELL_GREETER_DIR",
+                    dir.join("greeter").to_string_lossy(),
+                )
+                .with("TINSHELL_SPLASH_DIR", dir.join("splash").to_string_lossy())
+                .with(
+                    "TINSHELL_CRASH_LOG",
+                    dir.join("crash.log").to_string_lossy(),
+                ),
+        )
+        .unwrap()
+    }
+
+    fn empty_host_state(paths: &Paths) -> HostState {
+        HostState {
+            paths: paths.clone(),
+            instance: "testhost".to_string(),
+            set: vec!["promptd".to_string()],
+            resident: true,
+            services: BTreeMap::new(),
+            window_bridges: BTreeMap::new(),
+            frame_runs: Vec::new(),
+            wayland_connected: false,
+            quit: false,
+        }
+    }
+
+    fn invoke_ipc(
+        runtime: &mut Runtime,
+        state: &mut HostState,
+        lazy: &mut LazyHost<HostState>,
+        argv: &[&str],
+    ) -> Reply {
+        let socket = state.paths.instance_socket_path(&state.instance);
+        let argv: Vec<String> = argv.iter().map(|token| (*token).to_string()).collect();
+        let client = std::thread::spawn(move || {
+            let request = Request::new(7, Call::Invoke { argv });
+            tinshell_ipc::send_request(&socket, &request).unwrap().reply
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut handled = false;
+        while !handled && Instant::now() < deadline {
+            for event in runtime.poll(Some(Duration::from_millis(50))).unwrap() {
+                if let RuntimeEvent::Ipc(ipc) = event {
+                    handle_ipc(state, lazy, ipc);
+                    handled = true;
+                }
+            }
+        }
+        assert!(handled, "ipc request did not arrive");
+        client.join().unwrap()
+    }
+
+    #[test]
+    fn debug_frames_command_reports_usage_and_missing_window_over_ipc() {
+        let dir = PathBuf::from("/tmp").join(format!("tsh-df-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let mut state = empty_host_state(&paths);
+        let mut lazy = LazyHost::new();
+        let socket = paths.instance_socket_path("testhost");
+        let mut runtime = Runtime::new().unwrap();
+        runtime.attach_ipc(&socket).unwrap();
+
+        assert_eq!(
+            invoke_ipc(
+                &mut runtime,
+                &mut state,
+                &mut lazy,
+                &["testhost", "debug", "frames", "nope"]
+            ),
+            Reply::error(
+                ErrorKind::Usage,
+                "usage: debug frames [seconds] [window-label-prefix]"
+            )
+        );
+        assert_eq!(
+            invoke_ipc(
+                &mut runtime,
+                &mut state,
+                &mut lazy,
+                &["testhost", "debug", "frames", "1", "dock"]
+            ),
+            Reply::error(
+                ErrorKind::Unavailable,
+                "no mapped window whose label starts with \"dock\""
+            )
+        );
+        assert_eq!(
+            invoke_ipc(
+                &mut runtime,
+                &mut state,
+                &mut lazy,
+                &["testhost", "debug", "frames"]
+            ),
+            Reply::error(ErrorKind::Unavailable, "no mapped window to measure")
+        );
+        assert!(state.frame_runs.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FrameTestPresenter {
+        next: u32,
+    }
+
+    impl tinshell_app::WindowPresenter for FrameTestPresenter {
+        fn create_window(
+            &mut self,
+            _spec: tinshell_window::WindowSpec,
+            _scale: i32,
+        ) -> Result<WindowId, tinshell_app::HostError> {
+            self.next += 1;
+            Ok(WindowId(self.next))
+        }
+
+        fn present(
+            &mut self,
+            _window: WindowId,
+            _surface: &ImageSurface,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            _window: WindowId,
+            _region: &tinshell_window::InputRegion,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: WindowId,
+            _mode: tinshell_window::KeyboardInteractivity,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_visible(
+            &mut self,
+            _window: WindowId,
+            _visible: bool,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(&mut self, _window: WindowId) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+    }
+
+    struct FrameTestApp {
+        rendered: usize,
+    }
+
+    impl WindowApplication for FrameTestApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            let spec = tinshell_window::WindowSpec::layer(
+                tinshell_window::LayerSurfaceSpec::new("dock-pill", tinshell_window::Layer::Bottom)
+                    .size(
+                        tinshell_window::SurfaceDimension::Px(120),
+                        tinshell_window::SurfaceDimension::Px(32),
+                    ),
+            );
+            vec![WindowBinding::new("pill", spec)]
+        }
+
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+        fn render_window(
+            &mut self,
+            _key: &str,
+            width: u32,
+            height: u32,
+            _scale: f64,
+        ) -> Result<ImageSurface, String> {
+            self.rendered += 1;
+            ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn debug_frames_command_measures_writes_tsv_and_replies_fields_over_ipc() {
+        let dir = PathBuf::from("/tmp").join(format!("tsh-df-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = host_paths_at(&dir);
+        let mut state = empty_host_state(&paths);
+
+        let mut presenter = FrameTestPresenter { next: 0 };
+        let mut app = FrameTestApp { rendered: 0 };
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: WindowId(1),
+                    width: 120,
+                    height: 32,
+                },
+            )
+            .unwrap();
+        state.window_bridges.insert("dock".to_string(), bridge);
+
+        let mut lazy = LazyHost::new();
+        let socket = paths.instance_socket_path("testhost");
+        let mut runtime = Runtime::new().unwrap();
+        runtime.attach_ipc(&socket).unwrap();
+        let client_socket = socket.clone();
+        let client = std::thread::spawn(move || {
+            let request = Request::new(
+                11,
+                Call::Invoke {
+                    argv: vec![
+                        "testhost".to_string(),
+                        "debug".to_string(),
+                        "frames".to_string(),
+                        "1".to_string(),
+                        "dock".to_string(),
+                    ],
+                },
+            );
+            tinshell_ipc::send_request(&client_socket, &request)
+                .unwrap()
+                .reply
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut handled = false;
+        while !handled && Instant::now() < deadline {
+            for event in runtime.poll(Some(Duration::from_millis(50))).unwrap() {
+                if let RuntimeEvent::Ipc(ipc) = event {
+                    handle_ipc(&mut state, &mut lazy, ipc);
+                    handled = true;
+                }
+            }
+        }
+        assert!(handled, "debug frames request did not arrive");
+        assert_eq!(state.frame_runs.len(), 1);
+        assert_eq!(state.frame_runs[0].target.label, "dock-pill");
+        assert_eq!(state.frame_runs[0].seconds, 1);
+
+        let now = Instant::now();
+        let run = &mut state.frame_runs[0];
+        run.started = now - Duration::from_secs(2);
+        let base = run.started;
+        run.recorder.record(base + Duration::from_millis(10));
+        run.recorder.record(base + Duration::from_millis(30));
+        run.recorder.record(base + Duration::from_millis(60));
+        finish_frame_runs(&mut state, Instant::now());
+        assert!(state.frame_runs.is_empty());
+
+        let reply = client.join().unwrap();
+        let Reply::Text { text } = reply else {
+            panic!("expected frame report text, got {reply:?}");
+        };
+        assert!(
+            text.starts_with("window: dock-pill\nframes: 2 over "),
+            "{text}"
+        );
+        assert!(text.contains("fps sustained"), "{text}");
+        assert!(
+            text.contains("intervals (ms): mean 25.0  p50 30.0  p95 30.0  worst 30.0  best 20.0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("missed deadlines: 1 past 1.5x60Hz, 0 past 1.5x30Hz"),
+            "{text}"
+        );
+        assert!(text.contains("logged to "), "{text}");
+
+        let tsv_path = paths.state_dir.join("frame-runs.tsv");
+        assert_eq!(
+            tsv_path,
+            dir.join("state/tinshell/frame-runs.tsv"),
+            "dev frame log belongs under isolated state"
+        );
+        let tsv = fs::read_to_string(&tsv_path).unwrap();
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines.len(), 2, "{tsv}");
+        assert_eq!(lines[0], frame_log::RESULTS_HEADER);
+        let columns: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(columns.len(), 11, "{tsv}");
+        assert_eq!(columns[1], "dock-pill");
+        assert_eq!(columns[2], "1");
+        assert_eq!(columns[3], "2");
+        assert_eq!(columns[5], "25.0");
+        assert_eq!(columns[6], "30.0");
+        assert_eq!(columns[7], "30.0");
+        assert_eq!(columns[8], "30.0");
+        assert_eq!(columns[9], "1");
+        assert_eq!(columns[10], "0");
         let _ = fs::remove_dir_all(&dir);
     }
 
