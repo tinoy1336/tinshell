@@ -42,13 +42,22 @@ impl Drop for DbusWatch {
     }
 }
 
+fn dbus_monitor_command(destination: &str) -> Command {
+    let mut command = Command::new("gdbus");
+    command.args(["monitor", "--system", "--dest", destination]);
+    command
+}
+
 /// Watch every system-bus signal from `destination` and emit one event per line.
 pub fn spawn_dbus_watch(destination: &str, member: &'static str) -> Option<DbusWatch> {
     if !watchers_enabled() {
         return None;
     }
-    let mut child = Command::new("gdbus")
-        .args(["monitor", "--system", "--dest", destination])
+    spawn_command_watch(dbus_monitor_command(destination), member)
+}
+
+fn spawn_command_watch(mut command: Command, member: &'static str) -> Option<DbusWatch> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -59,7 +68,7 @@ pub fn spawn_dbus_watch(destination: &str, member: &'static str) -> Option<DbusW
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     std::thread::Builder::new()
-        .name(format!("tinshell-{destination}-watch"))
+        .name(format!("tinshell-{member}-watch"))
         .spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
@@ -86,6 +95,13 @@ pub fn spawn_dbus_watch(destination: &str, member: &'static str) -> Option<DbusW
         stop,
         child,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_watch(script: &str, member: &'static str) -> Option<DbusWatch> {
+    let mut command = Command::new("sh");
+    command.args(["-c", script]);
+    spawn_command_watch(command, member)
 }
 
 /// One Hyprland socket2 workspace event watcher.
@@ -188,6 +204,45 @@ mod tests {
         assert_eq!(event.value, json!({"event": [7]}));
         assert!(workspace_event_from_line("workspace>>name").is_none());
         assert!(workspace_event_from_line("activewindow>>kitty").is_none());
+    }
+
+    #[test]
+    fn dbus_monitor_arguments_target_the_system_bus_destination() {
+        let command = dbus_monitor_command("org.freedesktop.NetworkManager");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "monitor".to_string(),
+                "--system".to_string(),
+                "--dest".to_string(),
+                "org.freedesktop.NetworkManager".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn line_watch_forwards_each_stdout_line_as_a_domain_event() {
+        let watch = spawn_test_watch("printf 'first\\nsecond\\n'", "subscribeWifiStatus")
+            .expect("fake watch spawns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.len() < 2 && std::time::Instant::now() < deadline {
+            events.extend(watch.drain());
+            if events.len() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.member == "subscribeWifiStatus")
+        );
+        assert_eq!(events[0].value, json!({"event": [true]}));
     }
 
     #[test]

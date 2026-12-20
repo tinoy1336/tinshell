@@ -583,12 +583,14 @@ struct WifiState {
 pub struct WifiDomain {
     inner: Option<WifiState>,
     events: Option<super::events::DbusWatch>,
+    refresh_probe: bool,
 }
 
 #[allow(non_upper_case_globals)]
 pub const WifiDomain: WifiDomain = WifiDomain {
     inner: None,
     events: None,
+    refresh_probe: false,
 };
 
 impl WifiDomain {
@@ -596,6 +598,7 @@ impl WifiDomain {
         Self {
             inner: Some(WifiState { provider }),
             events: None,
+            refresh_probe: false,
         }
     }
 
@@ -658,6 +661,9 @@ impl Domain for WifiDomain {
             .as_ref()
             .map(super::events::DbusWatch::drain)
             .unwrap_or_default();
+        if !events.is_empty() {
+            self.refresh_probe = true;
+        }
         let probe = wifi_status_probe();
         if probe.take_completed()
             && let Some(value) = probe.cached()
@@ -674,11 +680,15 @@ impl Domain for WifiDomain {
                     let status = self.provider().status();
                     return to_value(status, member);
                 }
-                Ok(wifi_status_probe()
-                    .get(Duration::from_millis(200))
-                    .unwrap_or_else(|| {
-                        to_value(WifiStatus::default(), member).unwrap_or(Value::Null)
-                    }))
+                let probe = wifi_status_probe();
+                let cached = if std::mem::take(&mut self.refresh_probe) {
+                    probe.request_now()
+                } else {
+                    probe.get(Duration::from_millis(200))
+                };
+                Ok(cached.unwrap_or_else(|| {
+                    to_value(WifiStatus::default(), member).unwrap_or(Value::Null)
+                }))
             }
             "activeWifiSsid" => {
                 let ssid = self.provider().active_ssid();
@@ -957,6 +967,30 @@ mod tests {
             domain.call("bogus", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+
+    #[test]
+    fn watch_event_is_delivered_and_requests_a_fresh_probe() {
+        let watch =
+            crate::domains::events::spawn_test_watch("printf 'signal\\n'", "subscribeWifiStatus")
+                .expect("fake watch spawns");
+        let mut domain = WifiDomain {
+            inner: None,
+            events: Some(watch),
+            refresh_probe: false,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events = domain.take_events();
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "subscribeWifiStatus");
+        assert_eq!(events[0].value, json!({"event": [true]}));
+        assert!(domain.refresh_probe);
     }
 
     #[test]

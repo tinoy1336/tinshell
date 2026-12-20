@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 struct ProbeState<T> {
     value: Option<T>,
     requested: bool,
+    generation: u64,
     last_request: Option<Instant>,
     completed: bool,
     closed: bool,
@@ -23,6 +24,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
             Mutex::new(ProbeState {
                 value: None,
                 requested: false,
+                generation: 0,
                 last_request: None,
                 completed: false,
                 closed: false,
@@ -41,12 +43,15 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
                     if state.closed {
                         break;
                     }
+                    let generation = state.generation;
                     state.requested = false;
                     drop(state);
                     let value =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut fetch)).ok();
                     let mut state = worker.0.lock().unwrap();
-                    if let Some(value) = value {
+                    if state.generation == generation
+                        && let Some(value) = value
+                    {
                         state.value = Some(value);
                         state.completed = true;
                     }
@@ -64,9 +69,22 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
             .is_none_or(|last| now.saturating_duration_since(last) >= min_interval);
         if stale && !state.requested {
             state.requested = true;
+            state.generation = state.generation.wrapping_add(1);
             state.last_request = Some(now);
             self.shared.1.notify_one();
         }
+        state.value.clone()
+    }
+
+    /// Request a fresh fetch even inside the polling interval. A fetch already
+    /// in flight is discarded when it completes, so the next completed value
+    /// reflects state at or after this request.
+    pub fn request_now(&self) -> Option<T> {
+        let mut state = self.shared.0.lock().unwrap();
+        state.requested = true;
+        state.generation = state.generation.wrapping_add(1);
+        state.last_request = Some(Instant::now());
+        self.shared.1.notify_one();
         state.value.clone()
     }
 
@@ -122,6 +140,52 @@ mod tests {
         assert!(!probe.take_completed());
         assert_eq!(probe.get(Duration::from_secs(60)), Some(42));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_now_discards_stale_inflight_result_and_refreshes() {
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let first_gate = Mutex::new(first_rx);
+        let second_gate = Mutex::new(second_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        let probe = AsyncProbe::new("probe-refresh", move || {
+            let index = call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if index == 1 {
+                let guard = first_gate.lock().unwrap();
+                let _ = guard.recv();
+                "stale"
+            } else {
+                let guard = second_gate.lock().unwrap();
+                let _ = guard.recv();
+                "fresh"
+            }
+        });
+        assert_eq!(probe.get(Duration::ZERO), None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert_eq!(probe.request_now(), None);
+        first_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(probe.cached().is_none());
+        assert!(!probe.take_completed());
+
+        second_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.cached().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.cached(), Some("fresh"));
+        assert!(probe.take_completed());
     }
 
     #[test]
