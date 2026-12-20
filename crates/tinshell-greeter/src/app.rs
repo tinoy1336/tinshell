@@ -60,6 +60,9 @@ pub struct GreeterApp {
     pub quit_requested: bool,
     pub clock_time: String,
     pub clock_date: String,
+    clock_epoch_sec: i64,
+    clock_mono_ms: Option<u64>,
+    clock_next_deadline_ms: Option<u64>,
     pub screen_size: (f64, f64),
     pub outputs: Vec<String>,
     pub window_sizes: BTreeMap<String, (f64, f64)>,
@@ -124,8 +127,10 @@ impl GreeterApp {
         } else {
             (1440.0, 900.0)
         };
+        let clock_wall_ms = crate::clock::now_epoch_millis();
+        let clock_epoch_sec = clock_wall_ms.div_euclid(1000);
         let (clock_time, clock_date) = clock_strings(
-            crate::clock::now_epoch(),
+            clock_epoch_sec,
             &settings.time_format,
             &settings.date_format,
         );
@@ -152,6 +157,9 @@ impl GreeterApp {
             quit_requested: false,
             clock_time,
             clock_date,
+            clock_epoch_sec,
+            clock_mono_ms: None,
+            clock_next_deadline_ms: None,
             screen_size,
             outputs: Vec::new(),
             window_sizes: BTreeMap::new(),
@@ -181,8 +189,9 @@ impl GreeterApp {
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
             .with_poll(|app: &mut Self| app.poll_local_backend())
-            .with_deadline(|app: &Self| app.next_strip_deadline_ms())
+            .with_deadline(|app: &Self| app.next_deadline_ms())
             .with_tick(|app, now_ms| {
+                app.tick_clock(now_ms);
                 app.advance_strip(now_ms);
                 app.refresh_local_strip(now_ms);
             })
@@ -201,11 +210,18 @@ impl GreeterApp {
         self.strip.state.advance(now_ms, &config)
     }
 
-    /// Next strip animation or media progress deadline.
+    /// Next strip animation, media progress or clock tick deadline.
     pub fn next_strip_deadline_ms(&self) -> Option<u64> {
         let config = self.strip_config();
         let now = self.strip.state.now_ms();
         self.strip.state.next_deadline_ms(now, &config)
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        [self.next_strip_deadline_ms(), self.clock_next_deadline_ms]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn dock_config(&self) -> Option<ConfigStore> {
@@ -261,13 +277,48 @@ impl GreeterApp {
     }
 
     pub fn sync_clock(&mut self) {
+        let wall_ms = crate::clock::now_epoch_millis();
+        let _ = self.apply_clock_wall(wall_ms);
+        if let Some(now_ms) = self.clock_mono_ms {
+            self.clock_next_deadline_ms =
+                Some(now_ms.saturating_add(crate::clock::millis_until_next_second(wall_ms)));
+        }
+    }
+
+    /// Refresh clock strings from a wall-clock millisecond sample and realign
+    /// the next tick to the next wall-clock second.
+    pub fn tick_clock_at(&mut self, wall_ms: i64, now_ms: u64) -> bool {
+        self.clock_mono_ms = Some(now_ms);
+        let due = self
+            .clock_next_deadline_ms
+            .is_none_or(|deadline| now_ms >= deadline);
+        let sec = wall_ms.div_euclid(1000);
+        if !due && sec == self.clock_epoch_sec {
+            return false;
+        }
+        let changed = self.apply_clock_wall(wall_ms);
+        self.clock_next_deadline_ms =
+            Some(now_ms.saturating_add(crate::clock::millis_until_next_second(wall_ms)));
+        changed
+    }
+
+    pub fn tick_clock(&mut self, now_ms: u64) -> bool {
+        let wall_ms = crate::clock::now_epoch_millis();
+        self.tick_clock_at(wall_ms, now_ms)
+    }
+
+    fn apply_clock_wall(&mut self, wall_ms: i64) -> bool {
+        let epoch_sec = wall_ms.div_euclid(1000);
         let (time, date) = clock_strings(
-            crate::clock::now_epoch(),
+            epoch_sec,
             &self.settings.time_format,
             &self.settings.date_format,
         );
+        self.clock_epoch_sec = epoch_sec;
+        let changed = time != self.clock_time || date != self.clock_date;
         self.clock_time = time;
         self.clock_date = date;
+        changed
     }
 
     /// Window descriptors for the active mode.
@@ -2336,5 +2387,54 @@ mod tests {
             .filter(|(left, right)| left != right)
             .count();
         assert_eq!(differing, 0, "strip-samples: differing pixels");
+    }
+
+    #[test]
+    fn clock_tick_aligns_deadline_and_recovers_after_wall_jump() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        let time_format = app.settings.time_format.clone();
+        let date_format = app.settings.date_format.clone();
+
+        let wall_ms = 1_722_988_800_400i64;
+        let (time, date) = clock_strings(wall_ms.div_euclid(1000), &time_format, &date_format);
+        assert!(app.tick_clock_at(wall_ms, 100));
+        assert_eq!(app.clock_time, time);
+        assert_eq!(app.clock_date, date);
+        assert_eq!(app.clock_next_deadline_ms, Some(700));
+
+        for step in 1..=10u64 {
+            let now_ms = 100 + step * 50;
+            assert!(!app.tick_clock_at(wall_ms + step as i64 * 50, now_ms));
+            assert_eq!(app.clock_next_deadline_ms, Some(700));
+        }
+
+        // Suspend/resume: the monotonic clock advances only 50 ms while the
+        // wall clock jumps 61 s, before the old deadline at mono 700.
+        let jumped_wall_ms = wall_ms + 61_000;
+        let jump_time = clock_strings(jumped_wall_ms.div_euclid(1000), &time_format, &date_format);
+        assert!(app.tick_clock_at(jumped_wall_ms, 650));
+        assert_eq!(app.clock_time, jump_time.0);
+        assert_eq!(app.clock_date, jump_time.1);
+        // Realigned to the next wall second: 600 ms after the jump lands now
+        // at mono 1250, not the stale pre-suspend deadline.
+        assert_eq!(app.clock_next_deadline_ms, Some(1_250));
+        assert!(!app.tick_clock_at(jumped_wall_ms + 100, 750));
+        assert_eq!(app.clock_next_deadline_ms, Some(1_250));
+        let _ = app.tick_clock_at(jumped_wall_ms + 600, 1_250);
+        assert_eq!(app.clock_next_deadline_ms, Some(2_250));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

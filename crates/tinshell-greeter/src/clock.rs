@@ -316,6 +316,21 @@ pub fn now_epoch() -> i64 {
     epoch_seconds(SystemTime::now())
 }
 
+/// Current wall clock in epoch milliseconds. Fractional milliseconds carry
+/// the sub-second phase used to align the next clock tick.
+pub fn now_epoch_millis() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(error) => -(error.duration().as_millis() as i64),
+    }
+}
+
+/// Milliseconds from `epoch_ms` until the next whole wall-clock second.
+pub fn millis_until_next_second(epoch_ms: i64) -> u64 {
+    let rem = epoch_ms.rem_euclid(1000) as u64;
+    if rem == 0 { 1000 } else { 1000 - rem }
+}
+
 /// Format the current local time with the given time and date formats.
 pub fn clock_strings(epoch: i64, time_format: &str, date_format: &str) -> (String, String) {
     let offset = local_offset_seconds(epoch);
@@ -362,6 +377,13 @@ mod tests {
         let (time, date) = clock_strings(epoch, "%H:%M", "%a, %b %-e");
         assert_eq!(time.len(), 5);
         assert!(!date.is_empty());
+    }
+
+    #[test]
+    fn next_second_delay_aligns_to_the_wall_boundary() {
+        assert_eq!(millis_until_next_second(1_000), 1000);
+        assert_eq!(millis_until_next_second(1_250), 750);
+        assert_eq!(millis_until_next_second(1_999), 1);
     }
 
     #[test]
