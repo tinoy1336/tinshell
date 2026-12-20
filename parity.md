@@ -31,7 +31,7 @@ from antialiasing and alpha 128 versus 127, and is an internal GTK rendering
 detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with zero
 differing pixels and no tolerances.
 
-## Milestone 5 audit evidence
+## Verification evidence
 
 Status values: `not-started`, `in-progress`, `done` and `blocked`. A row is
 `done` only when a committed programmatic test or pixel comparison covers its
@@ -82,8 +82,8 @@ Non-captured manifest statuses by family: dock 59 `non-v1-parity` and 6
 annotate 1 `non-v1-parity` each plus annotate 2 `covered-by-feature-test`;
 notes 4 `non-v1-parity`; media 4 `non-v1-parity` and 3
 `covered-by-feature-test`; greeter 3 `non-v1-parity`, 4
-`covered-by-feature-test` and 1 `v2-only`. Status rows total 901: 600 done,
-295 in-progress and 6 blocked.
+`covered-by-feature-test` and 1 `v2-only`. Status rows total 901: 602 done,
+293 in-progress and 6 blocked.
 
 Verification run results:
 
@@ -91,7 +91,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1606 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1618 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -100,11 +100,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 639 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 640 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`2e9aeea8f2fb1589b80bcce9d08df9a15a093dff39458e71b11b43b484f9ade8`, 454
+  (`ce0b8c176a1d588d1a8fdb562550f23a1dee03b6ab5b2ac3c28853307003d10c`, 455
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -117,6 +117,13 @@ Verification run results:
   `TINSHELL_SYSROOT` staging root passes the script checks. The host has
   `/etc/pam.d/astal-auth`; a staging sysroot needs that file supplied for the
   root install check.
+- `<instance> debug frames`: host IPC tests cover the usage and no-mapped-window
+  replies, the deferred measurement reply fields, TSV header/append/atomic
+  replacement and the isolated development state path. `tinshell-app::frame_log`
+  tests cover duration parsing, window label selection, percentile and missed
+  deadline boundaries, cycle reporting, stall detection, local ISO timestamps,
+  report formatting and output refresh period. Live compositor frame cadence was
+  not measured in this pass.
 
 Live validation and rehearsal evidence:
 
@@ -742,7 +749,7 @@ applies to the equivalent tinshell v2 command and its tests.
 | `<lazy-app> quit` | Unload a lazy app in a resident host and release its claim; never quit the host. | in-progress |
 | `<instance> quit` | Run teardown and quit the instance. | in-progress |
 | `<instance> debug build` | Report bundle and source stamp. | in-progress |
-| `<instance> debug frames` | Measure frame cadence on demand. | in-progress |
+| `<instance> debug frames [seconds] [window-label-prefix]` | Measure one configured window's frame cadence on demand: default 5 s, cap 60 s, first match by label prefix, paced repaints at the fastest output refresh, interval stats, stall guard and atomic TSV append. | done |
 
 ### Applet backend requests
 
@@ -1449,7 +1456,7 @@ unparseable state file loads as an empty state.
 | `/tmp/tinshell-crashes.log` | Tee target for instance stderr, appended and re-emitted to stderr; value overridable by `TINSHELL_CRASH_LOG`. | in-progress |
 | `/tmp/tinshell-route-<first>.lock` | Flock file for router cold start, keyed by the first app in the request. | in-progress |
 | `/tmp/tinshell-<app>-debug.log` | Per-app text debug logs for annotate, files, media, notes, polkit and portal; dock, notifications, keyboard, clipboard and launcher append to `/tmp/tinshell-debug.log`. | in-progress |
-| `~/.local/state/tinshell/frame-runs.tsv` | Frame cadence measurements, one TSV row per run with header `ts_iso window seconds frames fps mean_ms p50_ms p95_ms worst_ms missed_60hz missed_30hz`. | in-progress |
+| `~/.local/state/tinshell/frame-runs.tsv` | Frame cadence measurements, one TSV row per run under the configured state directory with header `ts_iso window seconds frames fps mean_ms p50_ms p95_ms worst_ms missed_60hz missed_30hz`, appended atomically. | done |
 | `/tmp/greeter-compositor.log`, `/tmp/greeter-awww.log` | Greeter compositor and wallpaper daemon output logs written by the greeter templates. | in-progress |
 | `~/.local/state/amdgpu-crashes.log` and `~/.local/state/amdgpu-devcoredumps/` | Watchdog log lines and `devcoredump-<timestamp>.bin` files from the amdgpu monitor service. | in-progress |
 | `gsettings io.astal.notifd` | Persistent unresolved notification records in the `notifications` key, written by the tinshell v1 Astal daemon. | done |
@@ -1623,15 +1630,11 @@ old specs and the matching code paths.
 | Greeter unlock progress | Lock progress dims the card and preview lock stays transparent. | done |
 | Switchover user data read | Existing tinshell v1 config, state, clipboard, notes, local index, greeter config and last-user files load in place without conversion. | in-progress |
 
-## Milestone 2 crate map and work packages
+## Crate map
 
-These rows track the milestone 2 crate scaffolds. A scaffold row says the
-crate exists with config, state, command and runtime interfaces and
-compile-time tests; the feature rows above stay `not-started` until each
-behaviour has a passing feature test and, for rendered output, a zero-diff
-pixel result.
+These rows map each app crate to its owned modules, interfaces and tests.
 
-| Work package | Crate and owned paths | Contract and tests |
+| Area | Crate and owned paths | Contract and tests |
 | --- | --- | --- |
 | Shared app runtime | `tinshell-app` | Calloop loop, timers, service events, IPC listener, command registry, shared config commands, deployment identity and paths, layer-shell and card window host. Tests: timer clamp and ordering, command prefix dispatch, config commands, service request handling, runtime event and timer delivery, IPC socket round trip. |
 | Shared UI toolkit | `tinshell-ui` | Cairo/Pango text and icon drawing, buttons, rows, scroll state, menus, text input editing, popup placement, hit regions, input state routing and headless PNG rendering. Tests: hit test topmost and scroll target, hover and touch rules, press and click routing, focus and key routing, text input Unicode editing, scroll ranges, popup clamping, deterministic PNG bytes. |
@@ -1665,15 +1668,12 @@ pixel result.
   `HitMap`, route events through `UiInput` and render deterministically
   through `HeadlessSurface`.
 
-## Milestone 3 crate map and work packages
+## Lazy app and greeter crates
 
-These rows track the milestone 3 lazy app and greeter scaffolds. A scaffold row
-records the crate, config and state shapes, command routes and shared
-interfaces present with compile-time tests. Feature rows above stay
-`not-started` until each behaviour has a passing feature test and, for rendered
-output, a zero-diff pixel result.
+These rows map the notes, files, annotate, media and greeter crates to their
+config, state, command routes, shared contracts and tests.
 
-| Work package | Crate and owned paths | Contract and tests |
+| Area | Crate and owned paths | Contract and tests |
 | --- | --- | --- |
 | Shared card framework and editing primitives | `tinshell-ui/src/card/**`, `src/text_buffer.rs`, `src/input.rs`, `src/scroll.rs`, `src/text_input.rs` | Card frame, geometry, header controls, status bar, action bar, tri-state key bindings, path bar state and colour parsing. Focus cycle, multi-line text buffer, scroll visibility and text input selection and mask helpers. Tests: `header_slots_place_leading_title_and_trailing_controls`, `geometry_stacks_header_body_status_and_actions`, `tri_state_modifiers_and_first_match_win`, `edit_mode_prefills_the_path_and_returns_to_breadcrumbs`, `focus_cycle_wraps_through_focusable_regions`, `unicode_insert_delete_and_selection_work`, `line_navigation_and_splice_preserve_indices`, `ensure_visible_moves_the_minimum_offset`, `appearance_derives_ink_levels_and_card_alpha`. |
 | Shared lazy lifecycle and restore | `tinshell-app/src/lazy.rs`, `src/hooks.rs`, `src/service.rs` | `LazyAppSpec`, `LazyHost`, `LoadedMemory`, `RestoreClaim`, restore plan and `ServiceHooks::with_loaded_apps`. Tests: `lazy_host_loads_clamps_grace_and_unloads_on_deadline`, `lazy_status_reports_loaded_apps_from_hooks`, `restore_claim_is_exclusive_reclaims_dead_pids_and_releases`, `restore_adopts_candidates_and_drops_after_two_failures`, `island_restore_skips_durable_signal_when_memory_file_exists_and_does_not_write_empty_file`, `loaded_memory_reports_missing_corrupt_and_valid_files`. |
@@ -1684,7 +1684,7 @@ output, a zero-diff pixel result.
 | Media | `crates/tinshell-media/**` | Copied closed-root config trio; defaults and timing bounds; style view; media-kind and still-image predicate; transport contracts and status shape; pipeline constants for playbin3, decoder ranks and poll clamp; animated frame timing and scaling; zoom arithmetic; MPRIS identity; cascade titles and pinned window descriptor; active transport selection; `media` command routes with ping and config working. Tests: `defaults_match_shipped_media_values`, `schema_is_closed_and_enforces_bounds`, `extensions_map_to_media_kinds`, `status_serializes_with_camel_case_keys`, `playlist_entry_omits_false_flags_and_absent_title`, `poll_period_clamps_to_the_minimum_and_reads_config`, `clock_tracks_frames_and_minimum_delay`, `scaled_size_fits_within_cap_without_upscaling`, `fit_and_steps_follow_the_old_model`, `titles_cascade_by_window_index`, `playback_status_maps_from_transport_state`, `playing_window_wins_over_focused_and_close_clears_both`, `every_media_route_is_registered_and_basic_commands_work`. |
 | Greeter | `crates/tinshell-greeter/**` | Copied greeter config defaults and schema; deployed config store and dock config resolution; boot splash defaults and schema inputs; run modes; last-user state; login card state; greetd response steps and PAM notice precedence; PAM failure wording; lock surface fallback; strip local and session domains with logind power actions and no-sink volume policy; preview submission; theme palette; deployment seed rule; window descriptors; `greeter` ping and build report routes. Tests: `defaults_match_shipped_greeter_values`, `schema_is_closed_and_bounds_widths_and_applets`, `settings_read_live_config_over_defaults`, `dock_config_view_prefers_live_then_deployed_then_none`, `preview_accepts_one_login_and_lock_and_ignores_other_values`, `from_env_reads_mode_and_preview_variables`, `last_user_round_trips_and_empty_write_is_ignored`, `submission_validates_user_session_and_busy_state`, `auth_failure_sets_error_state_and_caps_lock_suffix`, `responses_map_to_card_steps`, `specific_pam_notice_survives_the_following_credential_line`, `card_failure_uses_minimal_surface_and_strip_failure_keeps_card`, `local_and_session_domains_are_split`, `power_actions_map_to_logind_methods`, `preview_message_names_session_and_user`, `login_layer_uses_greeter_namespace_overlay_and_exclusive_keyboard`, `lock_and_preview_descriptors_use_greeter_app_id`, `seed_preserves_existing_unless_forced`, `boot_defaults_match_shipped_values_and_schema_bounds`, `greeter_registers_ping_and_build_report`, `mirrored_defaults_match_the_dock_menu_tokens`, `credential_failures_use_retry_wording`, `expired_and_locked_accounts_get_actionable_lines`, `stack_failures_keep_raw_evidence_and_unknown_codes_stay_visible`. |
 
-### Milestone 3 shared contracts
+### Shared contracts
 
 - Card windows use `CardFrameSpec`/`CardFrame` with pinned size rules and the
   resolved XDG app id through `CardFrame::window_spec`. `CardGeometry` splits
@@ -1711,7 +1711,7 @@ output, a zero-diff pixel result.
   domains bind in process, session domains read the applets socket, power
   actions call logind directly, and volume reports no sink before login.
 
-### Milestone 3 module boundaries
+### Module boundaries
 
 - Each app crate contains its app code; shared crate contracts hold the common
   runtime, UI and service interfaces.
@@ -1726,17 +1726,18 @@ output, a zero-diff pixel result.
   readable and otherwise uses the deployed dock directory under
   `paths.greeter_dir`; neither present omits the strip.
 
-## Milestone 4 work packages
+## Machine integration
 
-These rows track the machine integration work. Script, unit and generator
-tests run in isolated temporary directories and dry-run mode. The workspace
-binaries for the CLI launchers, boot orchestrator, greeter, rules, palette and
-emoji commands exist and their unit and CLI integration tests pass. Release
-binaries and the source stamp are current. No host install, unit start,
-compositor reload or host switchover has run; user install, root install and
-switchover apply and rollback passed in an isolated staging rehearsal.
+These rows map the machine integration scripts, units, generators and
+documented contracts. Script, unit and generator tests run in isolated
+temporary directories and dry-run mode. The workspace binaries for the CLI
+launchers, boot orchestrator, greeter, rules, palette and emoji commands exist
+and their unit and CLI integration tests pass. Release binaries and the source
+stamp are current. No host install, unit start, compositor reload or host
+switchover has run; user install, root install and switchover apply and
+rollback passed in an isolated staging rehearsal.
 
-| Work package | Owned paths | Contract and tests | Status |
+| Area | Owned paths | Contract and tests | Status |
 | --- | --- | --- | --- |
 | CLI launchers and handlers | `scripts/tinshell-*`, `scripts/ensure-*.sh`, `scripts/notify-failed.sh`, `scripts/restart-shell.sh`, `scripts/route-map.conf` | Token-based launcher dispatch, environment defaults and handler argument mapping. Tests: `scripts/tests/test_scripts.sh` launcher and handler checks. Required binaries are listed in `AGENTS.md`. | in-progress |
 | Promptd client wrappers | `scripts/clients/**` | Installed names keep their contracts; requests use separate tokens and base64 payloads; cancel and fallback paths stay unchanged. Tests: `scripts/tests/test_scripts.sh` prompt, zenity and pinentry checks. | in-progress |
@@ -1747,5 +1748,5 @@ switchover apply and rollback passed in an isolated staging rehearsal.
 | Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; root preflight for greeter binary, stamp (exit 3) and PAM (exit 1) before any root write; dry-run reports missing prerequisites without writing; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install, greeter deploy and zero-write preflight refusals; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Root preflight before snapshot; snapshot and restore of files, symlinks, absent paths, created parent directories and file and symlink mtimes; digest check; dry-run writes nothing; clipboard development capture and write isolation; isolated XDG and names. Tests: `test_tools.py` snapshot v1 and v2 checks and `test_scripts.sh` dev-env, switchover plan, preflight and staging rollback checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 639 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp (`4bfe45b0...`, 454 source files). | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 640 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp (`ce0b8c17...`, 455 source files). | in-progress |
 | Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; portal crate tests `app::tests::pointer_filter_dropdown_opens_and_selects_option_through_bridge` and `app::tests::pointer_preview_open_button_accepts_selected_file_through_bridge`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Isolated dev instances on real Hyprland mapped dock layers and served live applet, hover, touch, menu, overflow and clock debug paths. Live verification also covered output scale buffers, dynamic output hotplug and per-output lock cards, notification D-Bus calls and popup mapping, dock geometry, input regions and focus state, clipboard development isolation, nested tool round trips and greeter preview. Gaps: live synthetic pointer and keyboard delivery, real PAM and system-bus polkit authentication, production host install and switchover, and distinct-resolution lock cards in indistinguishable nested multi-output metadata. The host presents only dirty windows and skips unchanged buffers. | in-progress |

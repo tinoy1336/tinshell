@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1603 tests across 81 suites, with 3 harness crate tests.
+passes 1618 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
@@ -87,8 +87,8 @@ Known gaps:
   service installation, compositor reload and host switchover have not run.
   The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 454 source files
-  (`4bfe45b0d42ee6f12e0cd2bab392dc0374a9a742d9973fbabe0ab0d85d97349b`);
+- Release artifacts and their source stamp are current over 455 source files
+  (`ce0b8c176a1d588d1a8fdb562550f23a1dee03b6ab5b2ac3c28853307003d10c`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -298,7 +298,7 @@ Coordinator commands:
 | `<lazy-app> quit` | Unload a lazy app in a resident host and release its claim; never quit the host. |
 | `<instance> quit` | Run teardown and quit the instance. |
 | `<instance> debug build` | Report the artifact and source stamp. |
-| `<instance> debug frames` | Measure frame cadence on demand. |
+| `<instance> debug frames [seconds] [window-label-prefix]` | Measure one configured window's frame cadence on demand: default 5 s, maximum 60 s, first configured label prefix match, paced repaints at the fastest output refresh, stats reply and one appended TSV row. |
 
 The applets backend serves `applets <domain> <member>` requests and the socket
 protocol with the same domain members:
@@ -443,15 +443,19 @@ User data:
   reply per connection, group `tinshell-greeter`, mode 0660. `/run/tinshell` is
   mode 2750 owned by the session user with group `tinshell-greeter`.
 - `/tmp/tinshell-crashes.log`: tee target for instance stderr, appended and
-  re-emitted to stderr; `TINSHELL_CRASH_LOG` overrides it. A bare `ags run` and
-  the greeter are exempt.
+  re-emitted to stderr; `TINSHELL_CRASH_LOG` overrides it. A bare development
+  run and the greeter are exempt.
 - `/tmp/tinshell-route-<first>.lock`: flock file for router cold start, keyed by
   the first app in the request.
 - `/tmp/tinshell-<app>-debug.log` for annotate, files, media, notes, polkit and
   portal; dock, notifications, keyboard, clipboard and launcher append to
   `/tmp/tinshell-debug.log`.
-- `~/.local/state/tinshell/frame-runs.tsv`: TSV header `ts_iso window seconds
-  frames fps mean_ms p50_ms p95_ms worst_ms missed_60hz missed_30hz`.
+- `~/.local/state/tinshell/frame-runs.tsv`: one tab-separated row per
+  `debug frames` run under the configured state directory; header `ts_iso
+  window seconds frames fps mean_ms p50_ms p95_ms worst_ms missed_60hz
+  missed_30hz`. Missing or empty files gain the header on the first append;
+  every append replaces the file atomically. Development instances write under
+  their isolated state directory.
 - `/tmp/greeter-compositor.log`, `/tmp/greeter-awww.log`,
   `~/.local/state/amdgpu-crashes.log` and
   `~/.local/state/amdgpu-devcoredumps/devcoredump-<timestamp>.bin`.
@@ -549,9 +553,10 @@ Systemd units and installed files:
   install time and keep their ids, names and mime types: markdown only for
   notes, directory only for files, no mime type for annotate, concrete media
   types for media.
-- `~/.local/bin` links `tinshell-mode`, `tinshell-host`, `tinshell-route` and
-  the promptd wrappers `prompt`, `zenity`, `pinentry-promptd`,
-  `ssh-askpass-promptd`, `sudo-approve-askpass` and
+- `~/.local/bin` links `tinshell-mode`, `tinshell-host`, `tinshell-route`,
+  `tinshell-boot`, `tinshell-restart-shell`, `tinshell-ensure-screengrab`,
+  `tinshell-notify-failed` and the promptd wrappers `prompt`, `zenity`,
+  `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass` and
   `sudo-approve-password-cat`.
 - Root machine configuration: `input` group membership, `asus_nb_wmi`
   `tablet_mode_sw=2`, charge-threshold udev rule, `/var/lib/tinshell/charge-cap`,
@@ -596,16 +601,16 @@ Current binds:
 
 | Key | Fires |
 | --- | --- |
-| `SUPER + Space` | `common/shell/ensure-launcher-toggle.sh` |
-| `SUPER + period` | `common/shell/ensure-launcher-emoji.sh` |
+| `SUPER + Space` | `tinshell-route launcher toggle` |
+| `SUPER + period` | `tinshell-route launcher emoji` |
 | `SUPER + TAB` | `tinshell-route notifications toggle-centre` |
 | `SUPER + SHIFT + V` | `tinshell-route clipboard toggle` |
-| `SUPER + N` | `apps/notes/ensure-new.sh fresh` |
-| `SUPER + SHIFT + N` | `apps/notes/ensure-new.sh new` |
-| `Print` | `common/shell/ensure-screengrab.sh` |
+| `SUPER + N` | `tinshell-route notes fresh` |
+| `SUPER + SHIFT + N` | `tinshell-route notes new` |
+| `Print` | `tinshell-ensure-screengrab` |
 | `SUPER + 0` / `SUPER + MINUS` | focus workspace 10 / 11 |
 | `SUPER + SHIFT + 0` / `SUPER + SHIFT + MINUS` | move the window to workspace 10 / 11 |
-| `SUPER + SHIFT + B` | `common/shell/restart-shell.sh` |
+| `SUPER + SHIFT + B` | `tinshell-restart-shell` |
 
 Palette, emoji and boot splash:
 
@@ -708,6 +713,16 @@ Host and boot:
   boot spawns one universal host.
 - Crash log tee applies to foreground and transient unit spawns; a bare
   development run and the greeter are exempt.
+- `<instance> debug frames [seconds] [window-label-prefix]` measures one
+  configured window without blocking the host loop: duration defaults to 5 s
+  and caps at 60 s, invalid or non-positive durations answer the usage error,
+  and an unmatched prefix answers no mapped window. The host forces repaints
+  at the fastest output refresh only while a run is active and records each
+  presented frame timestamp. The reply reports window, frames, elapsed time,
+  fps, mean, p50, p95, worst and best interval milliseconds, missed 60 Hz and
+  30 Hz deadlines (strictly past 1.5 times the period), and a stall past
+  1.5 s ends the run early. Rows append atomically under the configured state
+  directory. Idle redraw gating and idle CPU stay unchanged after the run.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 
@@ -889,7 +904,7 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
   compares each image with its committed reference. It checks production
   renderer coverage for dock, launcher and notifications (232 dock, 13
   launcher and 26 notification scenarios plus 7 slice-clock scenarios) and
-  rejects a return to parity fixture-only scenario renderers. The run reports
+  rejects a return to fixture-only scenario renderers. The run reports
   `ORACLE PASS captured=369 passed=369 failed=0` with 361 production-path
   captured scenarios and 8 slice previews.
 - `tests/smoke.sh` checks the manifest, rebuilds `pixdiff`, captures one

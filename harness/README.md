@@ -357,7 +357,9 @@ no committed v1 reference.
 The production dock, launcher and notifications renderers cover those captured
 families. Non-captured scenario dispositions are classified in the next section;
 live and staging verification, workspace test counts and the source stamp are
-recorded in `parity.md` and `progress.md`.
+recorded in `parity.md` and `progress.md`. Host-side frame cadence measurement
+through `<instance> debug frames` writes `frame-runs.tsv` at runtime and has no
+pixel scenario.
 
 ## Smoke test
 

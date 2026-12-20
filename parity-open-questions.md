@@ -1,25 +1,27 @@
 # Open questions
 
 No open questions remain. Every conflict between tinshell v1 documentation and
-code, and every design decision that needed requester input, is resolved below.
-The rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
+code, and every design decision behind the contract, is resolved below. The
+rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 `progress.md`.
 
-## Milestone 5 audit status
+## Current verification status
 
-The audit found no new conflict between tinshell v1 documentation and code.
-All 369 captured reference scenarios compare with zero differing pixels against
+No conflict remains between tinshell v1 documentation and code. All 369
+captured reference scenarios compare with zero differing pixels against
 `harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
 production-path oracle renderers and pixel tests and 8 are slice-crate
-previews. The workspace test suite passes 1606 tests across 81 suites, with 3
+previews. The workspace test suite passes 1618 tests across 81 suites, with 3
 harness crate tests. The 156 manifest rows without a reference image carry an
 explicit disposition: 21 `covered-by-feature-test`, 134 `non-v1-parity`, 1
 `v2-only` and 0 `remaining-live-only`, with per-row evidence in
-`harness/README.md` and `parity.md`. Release binaries and their source stamp
-are current over 454 source files
-(`2e9aeea8f2fb1589b80bcce9d08df9a15a093dff39458e71b11b43b484f9ade8`), and
-palette carriers are current at revision 2575377. The rulings below stay as
-recorded.
+`harness/README.md` and `parity.md`. `<instance> debug frames` and the state
+`frame-runs.tsv` log have host IPC and `tinshell-app::frame_log` tests for
+option parsing, reply fields, percentile and missed-deadline boundaries, stall
+handling, atomic append and isolated development state paths. Release binaries
+and their source stamp are current over 455 source files
+(`ce0b8c176a1d588d1a8fdb562550f23a1dee03b6ab5b2ac3c28853307003d10c`), and palette carriers are current at revision 2575377. The
+rulings below stay as recorded.
 
 Resolved status and remaining open items:
 
