@@ -1,12 +1,13 @@
 //! Background directory enumeration, directory change polling and reload
 //! debounce for browser windows.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::UNIX_EPOCH;
 
 use crate::fs::{DirEntry, ListError, friendly_error_for, list_dir_cancellable};
 
@@ -74,29 +75,100 @@ impl ListingHub {
     }
 }
 
-/// Snapshot of a directory's identity used to detect entry changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DirFingerprint {
-    modified_ns: u128,
+/// Minimum delay between directory scans in milliseconds. A scan compares the
+/// directory identity and each child's metadata so in-place writes, renames
+/// and directory replacement all register without polling on every host tick.
+pub const MONITOR_SCAN_INTERVAL_MS: u64 = 250;
+
+fn timestamp_ns(seconds: i64, nanos: i64) -> i128 {
+    i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
+}
+
+/// Identity of the watched directory itself, including its inode so a
+/// replacement directory at the same path counts as a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
     size: u64,
+    mode: u32,
+    modified_ns: i128,
+    changed_ns: i128,
+}
+
+impl DirIdentity {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mode: meta.mode(),
+            modified_ns: timestamp_ns(meta.mtime(), meta.mtime_nsec()),
+            changed_ns: timestamp_ns(meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    modified_ns: i128,
+    changed_ns: i128,
+}
+
+impl ChildIdentity {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mode: meta.mode(),
+            modified_ns: timestamp_ns(meta.mtime(), meta.mtime_nsec()),
+            changed_ns: timestamp_ns(meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirSnapshot {
+    identity: Option<DirIdentity>,
+    children: BTreeMap<String, ChildIdentity>,
 }
 
 /// Poll-based directory watcher. The host calls [`DirectoryMonitor::changed`]
-/// on its timer; an entry change updates the directory mtime and schedules a
-/// debounced reload.
-#[derive(Debug, Clone, Default)]
+/// at its timer; scans are gated by [`MONITOR_SCAN_INTERVAL_MS`] so idle host
+/// ticks do not stat the tree, and child metadata catches in-place writes that
+/// leave the directory mtime unchanged. Replace with an inotify watch if the
+/// workspace gains a safe crate for it.
+#[derive(Debug, Clone)]
 pub struct DirectoryMonitor {
     path: Option<String>,
-    fingerprint: Option<DirFingerprint>,
+    snapshot: Option<DirSnapshot>,
+    interval_ms: u64,
+    last_scan_ms: Option<u64>,
+}
+
+impl Default for DirectoryMonitor {
+    fn default() -> Self {
+        Self {
+            path: None,
+            snapshot: None,
+            interval_ms: MONITOR_SCAN_INTERVAL_MS,
+            last_scan_ms: None,
+        }
+    }
 }
 
 impl DirectoryMonitor {
     pub fn new(path: &str) -> Self {
         let mut monitor = Self {
             path: Some(path.to_string()),
-            fingerprint: None,
+            ..Self::default()
         };
-        monitor.fingerprint = monitor.read_fingerprint();
+        monitor.snapshot = monitor.read_snapshot();
         monitor
     }
 
@@ -104,32 +176,58 @@ impl DirectoryMonitor {
         self.path.as_deref()
     }
 
-    fn read_fingerprint(&self) -> Option<DirFingerprint> {
-        let path = self.path.as_deref()?;
-        let meta = fs::metadata(path).ok()?;
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        Some(DirFingerprint {
-            modified_ns,
-            size: meta.len(),
-        })
+    /// Next scan deadline for the host loop, while a path is watched.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.path.as_ref()?;
+        self.last_scan_ms
+            .map(|last| last.saturating_add(self.interval_ms))
     }
 
-    /// True when the watched directory has changed since the last check.
-    pub fn changed(&mut self) -> bool {
-        let current = self.read_fingerprint();
-        let changed = current != self.fingerprint;
-        self.fingerprint = current;
+    fn read_snapshot(&self) -> Option<DirSnapshot> {
+        let path = self.path.as_deref()?;
+        let meta = fs::metadata(path).ok()?;
+        let identity = Some(DirIdentity::from_meta(&meta));
+        let mut children = BTreeMap::new();
+        if let Ok(read) = fs::read_dir(path) {
+            for entry in read {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let Ok(child_meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                children.insert(name, ChildIdentity::from_meta(&child_meta));
+            }
+        }
+        Some(DirSnapshot { identity, children })
+    }
+
+    /// True when the watched directory changed since the last scan. Calls
+    /// inside the scan interval return false without touching the filesystem.
+    pub fn changed(&mut self, now_ms: u64) -> bool {
+        if self.path.is_none() {
+            return false;
+        }
+        if let Some(last) = self.last_scan_ms
+            && now_ms.saturating_sub(last) < self.interval_ms
+        {
+            return false;
+        }
+        let current = self.read_snapshot();
+        let changed = current != self.snapshot;
+        self.snapshot = current;
+        self.last_scan_ms = Some(now_ms);
         changed
     }
 
     pub fn cancel(&mut self) {
         self.path = None;
-        self.fingerprint = None;
+        self.snapshot = None;
+        self.last_scan_ms = None;
     }
 }
 
@@ -231,25 +329,87 @@ mod tests {
     }
 
     #[test]
-    fn monitor_reports_entry_changes_and_cancel_stops_it() {
+    fn monitor_reports_create_delete_rename_and_in_place_writes() {
         let dir = scratch("monitor");
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let path = work.to_string_lossy().into_owned();
+        let mut monitor = DirectoryMonitor::new(&path);
+        assert!(!monitor.changed(0));
+        assert!(!monitor.changed(100));
+        assert_eq!(monitor.next_deadline_ms(), Some(MONITOR_SCAN_INTERVAL_MS));
+
+        fs::write(work.join("alpha.txt"), b"a").unwrap();
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 2));
+
+        let dir_mtime_before = fs::metadata(&work).unwrap().modified().unwrap();
+        fs::write(work.join("alpha.txt"), b"alpha grew in place").unwrap();
+        let dir_mtime_after = fs::metadata(&work).unwrap().modified().unwrap();
+        assert_eq!(
+            dir_mtime_before, dir_mtime_after,
+            "in-place write must not change the directory mtime"
+        );
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS * 3));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 4));
+
+        fs::rename(work.join("alpha.txt"), work.join("beta.txt")).unwrap();
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS * 5));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 6));
+
+        fs::remove_file(work.join("beta.txt")).unwrap();
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS * 7));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 8));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn monitor_detects_directory_replacement_and_cancel_stops_it() {
+        let dir = scratch("monitor-replace");
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("old.txt"), b"old").unwrap();
+        let path = work.to_string_lossy().into_owned();
+        let mut monitor = DirectoryMonitor::new(&path);
+        assert!(!monitor.changed(0));
+
+        let moved = dir.join("work-old");
+        fs::rename(&work, &moved).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("new.txt"), b"new").unwrap();
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 2));
+
+        fs::write(work.join("second.txt"), b"second").unwrap();
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS * 3));
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 4));
+
+        monitor.cancel();
+        assert!(!monitor.changed(MONITOR_SCAN_INTERVAL_MS * 5));
+        assert_eq!(monitor.path(), None);
+        assert_eq!(monitor.next_deadline_ms(), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn monitor_scan_interval_bounds_idle_polling() {
+        let dir = scratch("monitor-interval");
         let path = dir.to_string_lossy().into_owned();
         let mut monitor = DirectoryMonitor::new(&path);
-        assert!(!monitor.changed());
-        fs::write(dir.join("new.txt"), b"new").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut seen = false;
-        while Instant::now() < deadline {
-            if monitor.changed() {
-                seen = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+        assert!(!monitor.changed(0));
+        fs::write(dir.join("late.txt"), b"late").unwrap();
+        for now in (25..MONITOR_SCAN_INTERVAL_MS).step_by(25) {
+            assert!(
+                !monitor.changed(now),
+                "scan at {now} ran inside the interval"
+            );
+            assert_eq!(monitor.next_deadline_ms(), Some(MONITOR_SCAN_INTERVAL_MS));
         }
-        assert!(seen);
-        monitor.cancel();
-        assert!(!monitor.changed());
-        assert_eq!(monitor.path(), None);
+        assert!(monitor.changed(MONITOR_SCAN_INTERVAL_MS));
+        assert_eq!(
+            monitor.next_deadline_ms(),
+            Some(MONITOR_SCAN_INTERVAL_MS * 2)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

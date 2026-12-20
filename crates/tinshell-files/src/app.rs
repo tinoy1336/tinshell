@@ -499,12 +499,19 @@ impl FilesApp {
         Ok(service)
     }
 
-    /// Next debounce deadline so the host wakes for a pending reload.
+    /// Next monitor scan or debounce deadline so the host wakes for pending
+    /// directory checks and reloads.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.registry
             .windows()
             .iter()
-            .filter_map(|window| window.debounce.deadline())
+            .flat_map(|window| {
+                [
+                    window.debounce.deadline(),
+                    window.monitor.next_deadline_ms(),
+                ]
+            })
+            .flatten()
             .min()
     }
 

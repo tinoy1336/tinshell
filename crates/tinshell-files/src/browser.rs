@@ -387,7 +387,7 @@ impl BrowserWindow {
         if self.destroyed {
             return;
         }
-        if self.monitor.changed() {
+        if self.monitor.changed(now_ms) {
             self.debounce.schedule(now_ms);
         }
         if self.debounce.due(now_ms) {
