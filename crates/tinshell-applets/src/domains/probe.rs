@@ -84,6 +84,7 @@ impl<T: Clone + Send + 'static> AsyncProbe<T> {
         state.requested = true;
         state.generation = state.generation.wrapping_add(1);
         state.last_request = Some(Instant::now());
+        state.completed = false;
         self.shared.1.notify_one();
         state.value.clone()
     }

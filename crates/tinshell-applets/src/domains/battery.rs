@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::{read_file_trimmed, write_file_with_fallback};
-use super::{Domain, unknown};
+use super::{Domain, DomainEvent, unknown};
 
 pub const CHARGE_CAP_FILE: &str = "/var/lib/tinshell/charge-cap";
 pub const PLUGGED_SINCE_FILE: &str = "/var/lib/tinshell/plugged-since";
@@ -49,12 +50,6 @@ pub fn seed_battery_state() -> BatteryState {
         wattage: None,
         status: "Unknown".to_string(),
     }
-}
-
-/// Path of a machine-level store; `TINSHELL_VAR_DIR` overrides the directory.
-fn machine_path(file: &str) -> String {
-    let dir = env::var("TINSHELL_VAR_DIR").unwrap_or_else(|_| "/var/lib/tinshell".to_string());
-    format!("{}/{file}", dir.trim_end_matches('/'))
 }
 
 /// Value as JSON preserving integer spelling for whole numbers.
@@ -205,20 +200,6 @@ pub fn read_battery_state_in(root: &str) -> Option<BatteryState> {
     parse_battery_files(&capacity, &power_now, &status)
 }
 
-fn charge_store_get(key: &str) -> Option<f64> {
-    if key != CHARGE_THRESHOLD_KEY {
-        return None;
-    }
-    read_machine_number(machine_path("charge-cap"), key, valid_percentage)
-}
-
-fn plugged_store_get(key: &str) -> Option<f64> {
-    if key != PLUGGED_SINCE_KEY {
-        return None;
-    }
-    read_machine_number(machine_path("plugged-since"), key, valid_stamp)
-}
-
 fn bad_arg(message: &str) -> AppletError {
     AppletError {
         kind: AppletErrorKind::BadArg,
@@ -232,7 +213,180 @@ fn arg_str(args: &[Value], index: usize) -> Result<&str, AppletError> {
         .ok_or_else(|| bad_arg(&format!("argument {index} must be a string")))
 }
 
-pub struct BatteryDomain;
+fn machine_value_json(path: &Path, key: &str, valid: fn(&Value) -> bool) -> Value {
+    match read_machine_number(path, key, valid) {
+        Some(value) => number_value(value),
+        None => Value::Null,
+    }
+}
+
+struct MachineStore {
+    path: PathBuf,
+    member: &'static str,
+    key: &'static str,
+    valid: fn(&Value) -> bool,
+    value: Option<f64>,
+    ready: bool,
+    writes_in_flight: u32,
+    ignore_until: Option<Instant>,
+    verify_at: Option<Instant>,
+    watch: Option<super::events::DbusWatch>,
+}
+
+impl MachineStore {
+    fn new(
+        path: PathBuf,
+        member: &'static str,
+        key: &'static str,
+        valid: fn(&Value) -> bool,
+    ) -> Self {
+        let value = read_machine_number(&path, key, valid);
+        Self {
+            path,
+            member,
+            key,
+            valid,
+            value,
+            ready: true,
+            writes_in_flight: 0,
+            ignore_until: None,
+            verify_at: None,
+            watch: None,
+        }
+    }
+
+    fn ensure_watch(&mut self) {
+        if self.watch.is_some() {
+            return;
+        }
+        let key = self.key;
+        let valid = self.valid;
+        self.watch = super::events::spawn_file_watch(
+            self.path.clone(),
+            self.member,
+            Duration::from_millis(120),
+            move |path| machine_value_json(path, key, valid),
+        );
+    }
+
+    fn observe_value(&mut self, value: Option<f64>) -> Option<DomainEvent> {
+        if value == self.value {
+            return None;
+        }
+        self.value = value;
+        Some(DomainEvent::new(
+            self.member,
+            json!({
+                "key": self.key,
+                "value": self.value.map(number_value).unwrap_or(Value::Null),
+            }),
+        ))
+    }
+
+    fn take_events(&mut self, now: Instant) -> Vec<DomainEvent> {
+        self.ensure_watch();
+        let mut events = Vec::new();
+        let drained = self
+            .watch
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default();
+        for event in drained {
+            if self.ignore_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            let value = event.value.as_f64();
+            if let Some(change) = self.observe_value(value) {
+                events.push(change);
+            }
+        }
+        if let Some(deadline) = self.verify_at
+            && now >= deadline
+        {
+            self.verify_at = None;
+            self.ignore_until = None;
+            if self.writes_in_flight == 0 {
+                let disk = read_machine_number(&self.path, self.key, self.valid);
+                if let Some(change) = self.observe_value(disk) {
+                    events.push(change);
+                }
+            }
+        }
+        events
+    }
+
+    fn set(&mut self, value: f64) {
+        self.value = Some(value);
+        self.writes_in_flight = self.writes_in_flight.saturating_add(1);
+        // File events can land mid-write; ignore them during the settle window
+        // and re-read after it so an external settled write is still adopted.
+        let guard = Instant::now() + Duration::from_millis(600);
+        self.ignore_until = Some(guard);
+        self.verify_at = Some(guard);
+        let _ = write_machine_number(&self.path.to_string_lossy(), self.key, value);
+        self.writes_in_flight = self.writes_in_flight.saturating_sub(1);
+    }
+
+    fn reload(&mut self) {
+        self.value = read_machine_number(&self.path, self.key, self.valid);
+        self.ignore_until = None;
+        self.verify_at = None;
+    }
+
+    fn dump(&self) -> String {
+        dump_machine_number(&self.path.to_string_lossy(), self.key, self.value)
+    }
+}
+
+struct BatteryStateInner {
+    charge: MachineStore,
+    plugged: MachineStore,
+}
+
+impl BatteryStateInner {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            charge: MachineStore::new(
+                dir.join("charge-cap"),
+                "chargeThresholdStore.changed",
+                CHARGE_THRESHOLD_KEY,
+                valid_percentage,
+            ),
+            plugged: MachineStore::new(
+                dir.join("plugged-since"),
+                "pluggedSinceStore.changed",
+                PLUGGED_SINCE_KEY,
+                valid_stamp,
+            ),
+        }
+    }
+}
+
+fn default_machine_dir() -> PathBuf {
+    PathBuf::from(env::var("TINSHELL_VAR_DIR").unwrap_or_else(|_| "/var/lib/tinshell".to_string()))
+}
+
+#[derive(Default)]
+pub struct BatteryDomain {
+    inner: Option<BatteryStateInner>,
+}
+
+#[allow(non_upper_case_globals)]
+pub const BatteryDomain: BatteryDomain = BatteryDomain { inner: None };
+
+impl BatteryDomain {
+    /// Build a domain whose machine stores live under `dir`.
+    pub fn with_machine_dir(dir: PathBuf) -> Self {
+        Self {
+            inner: Some(BatteryStateInner::new(dir)),
+        }
+    }
+
+    fn state(&mut self) -> &mut BatteryStateInner {
+        self.inner
+            .get_or_insert_with(|| BatteryStateInner::new(default_machine_dir()))
+    }
+}
 
 impl Domain for BatteryDomain {
     fn name(&self) -> &'static str {
@@ -256,6 +410,14 @@ impl Domain for BatteryDomain {
             "pluggedSinceStore.dump",
             "batteryState",
         ]
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        let now = Instant::now();
+        let state = self.state();
+        let mut events = state.charge.take_events(now);
+        events.extend(state.plugged.take_events(now));
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -284,15 +446,20 @@ impl Domain for BatteryDomain {
                 let warn = thresholds.get("batteryWarn").copied();
                 Ok(json!(battery_colour(percentage, low, warn)))
             }
-            "chargeThresholdStore.path" => Ok(json!(machine_path("charge-cap"))),
+            "chargeThresholdStore.path" => Ok(json!(self.state().charge.path.to_string_lossy())),
             "chargeThresholdStore.get" => {
                 let key = arg_str(args, 0)?;
-                Ok(match charge_store_get(key) {
-                    Some(value) => number_value(value),
-                    None => Value::Null,
-                })
+                if key != CHARGE_THRESHOLD_KEY {
+                    return Ok(Value::Null);
+                }
+                Ok(self
+                    .state()
+                    .charge
+                    .value
+                    .map(number_value)
+                    .unwrap_or(Value::Null))
             }
-            "chargeThresholdStore.ready" => Ok(json!(true)),
+            "chargeThresholdStore.ready" => Ok(json!(self.state().charge.ready)),
             "chargeThresholdStore.set" => {
                 let key = arg_str(args, 0)?;
                 let Some(value) = args.get(1) else {
@@ -302,28 +469,28 @@ impl Domain for BatteryDomain {
                     return Ok(json!(false));
                 }
                 let number = value.as_f64().unwrap_or(0.0);
-                let _ = write_machine_number(&machine_path("charge-cap"), key, number);
+                self.state().charge.set(number);
                 Ok(json!(true))
             }
-            "chargeThresholdStore.reload" => Ok(Value::Null),
-            "chargeThresholdStore.dump" => {
-                let key = CHARGE_THRESHOLD_KEY;
-                let path = machine_path("charge-cap");
-                Ok(json!(dump_machine_number(
-                    &path,
-                    key,
-                    charge_store_get(key)
-                )))
+            "chargeThresholdStore.reload" => {
+                self.state().charge.reload();
+                Ok(Value::Null)
             }
-            "pluggedSinceStore.path" => Ok(json!(machine_path("plugged-since"))),
+            "chargeThresholdStore.dump" => Ok(json!(self.state().charge.dump())),
+            "pluggedSinceStore.path" => Ok(json!(self.state().plugged.path.to_string_lossy())),
             "pluggedSinceStore.get" => {
                 let key = arg_str(args, 0)?;
-                Ok(match plugged_store_get(key) {
-                    Some(value) => number_value(value),
-                    None => Value::Null,
-                })
+                if key != PLUGGED_SINCE_KEY {
+                    return Ok(Value::Null);
+                }
+                Ok(self
+                    .state()
+                    .plugged
+                    .value
+                    .map(number_value)
+                    .unwrap_or(Value::Null))
             }
-            "pluggedSinceStore.ready" => Ok(json!(true)),
+            "pluggedSinceStore.ready" => Ok(json!(self.state().plugged.ready)),
             "pluggedSinceStore.set" => {
                 let key = arg_str(args, 0)?;
                 let Some(value) = args.get(1) else {
@@ -333,19 +500,14 @@ impl Domain for BatteryDomain {
                     return Ok(json!(false));
                 }
                 let number = value.as_f64().unwrap_or(0.0);
-                let _ = write_machine_number(&machine_path("plugged-since"), key, number);
+                self.state().plugged.set(number);
                 Ok(json!(true))
             }
-            "pluggedSinceStore.reload" => Ok(Value::Null),
-            "pluggedSinceStore.dump" => {
-                let key = PLUGGED_SINCE_KEY;
-                let path = machine_path("plugged-since");
-                Ok(json!(dump_machine_number(
-                    &path,
-                    key,
-                    plugged_store_get(key)
-                )))
+            "pluggedSinceStore.reload" => {
+                self.state().plugged.reload();
+                Ok(Value::Null)
             }
+            "pluggedSinceStore.dump" => Ok(json!(self.state().plugged.dump())),
             "batteryState" => {
                 if let Some(first) = args.first()
                     && !first.is_null()
@@ -483,5 +645,140 @@ mod tests {
                 .kind,
             AppletErrorKind::BadArg
         );
+    }
+    fn temp_machine_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-battery-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn external_machine_store_write_emits_settled_change_event() {
+        use std::time::{Duration, Instant};
+        let dir = temp_machine_dir("watch");
+        let path = dir.join("charge-cap");
+        fs::write(&path, machine_document(CHARGE_THRESHOLD_KEY, 60.0)).unwrap();
+        let mut domain = BatteryDomain::with_machine_dir(dir.clone());
+        assert_eq!(
+            domain
+                .call("chargeThresholdStore.get", &[json!("chargeThreshold")])
+                .unwrap(),
+            json!(60)
+        );
+        let watch_path = path.clone();
+        domain.state().charge.watch = Some(
+            crate::domains::events::spawn_test_file_watch(
+                watch_path,
+                "chargeThresholdStore.changed",
+                Duration::from_millis(20),
+                |p| machine_value_json(p, CHARGE_THRESHOLD_KEY, valid_percentage),
+            )
+            .expect("fake file watch spawns"),
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        fs::write(&path, machine_document(CHARGE_THRESHOLD_KEY, 75.0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && Instant::now() < deadline {
+            events.extend(domain.take_events());
+            if events.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 1, "settled write event missing");
+        assert_eq!(events[0].member, "chargeThresholdStore.changed");
+        assert_eq!(
+            events[0].value,
+            json!({"key": "chargeThreshold", "value": 75})
+        );
+        assert_eq!(
+            domain
+                .call("chargeThresholdStore.get", &[json!("chargeThreshold")])
+                .unwrap(),
+            json!(75)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_write_guard_ignores_partial_event_until_verified() {
+        let dir = temp_machine_dir("guard");
+        let mut domain = BatteryDomain::with_machine_dir(dir.clone());
+        domain.state().charge.watch = Some(
+            crate::domains::events::spawn_test_filtered_watch(
+                "sleep 0.03; printf 'partial\\n'",
+                "chargeThresholdStore.changed",
+                |_| Some(Value::Null),
+            )
+            .expect("fake file watch spawns"),
+        );
+        assert_eq!(
+            domain
+                .call(
+                    "chargeThresholdStore.set",
+                    &[json!("chargeThreshold"), json!(60)]
+                )
+                .unwrap(),
+            json!(true)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            domain.take_events().is_empty(),
+            "partial own-write event should be ignored"
+        );
+        assert_eq!(
+            domain
+                .call("chargeThresholdStore.get", &[json!("chargeThreshold")])
+                .unwrap(),
+            json!(60)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_store_ready_reload_and_dump_follow_the_file() {
+        let dir = temp_machine_dir("reload");
+        let path = dir.join("plugged-since");
+        fs::write(&path, machine_document(PLUGGED_SINCE_KEY, 1_700_000_000.0)).unwrap();
+        let mut domain = BatteryDomain::with_machine_dir(dir.clone());
+        assert_eq!(
+            domain.call("pluggedSinceStore.ready", &[]).unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            domain
+                .call("pluggedSinceStore.get", &[json!("pluggedSince")])
+                .unwrap(),
+            json!(1_700_000_000)
+        );
+        fs::write(&path, machine_document(PLUGGED_SINCE_KEY, 1_700_000_100.0)).unwrap();
+        assert_eq!(
+            domain.call("pluggedSinceStore.reload", &[]).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            domain
+                .call("pluggedSinceStore.get", &[json!("pluggedSince")])
+                .unwrap(),
+            json!(1_700_000_100)
+        );
+        let dump = domain.call("pluggedSinceStore.dump", &[]).unwrap();
+        assert!(dump.as_str().unwrap().contains("pluggedSince=1700000100"));
+        fs::write(&path, "{broken").unwrap();
+        domain.call("pluggedSinceStore.reload", &[]).unwrap();
+        assert_eq!(
+            domain
+                .call("pluggedSinceStore.get", &[json!("pluggedSince")])
+                .unwrap(),
+            Value::Null
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

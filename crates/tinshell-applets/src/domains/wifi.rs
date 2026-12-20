@@ -3,15 +3,14 @@
 //! Status comes from NetworkManager D-Bus properties when available; menu
 //! operations drive `nmcli`. Parsers and error wording keep menus, probes and scripts on the same values.
 
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::{CommandOutput, run_bounded};
-use super::probe::AsyncProbe;
 use super::{Domain, DomainEvent, unknown};
 
 const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
@@ -272,17 +271,6 @@ fn as_u64(value: &Value) -> Option<u64> {
 
 /// Default provider using NetworkManager over `busctl` and `nmcli`.
 pub struct SystemWifiProvider;
-
-fn wifi_status_probe() -> &'static AsyncProbe<Value> {
-    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        AsyncProbe::new("wifi-status-probe", || {
-            let mut provider = SystemWifiProvider;
-            let status = provider.status();
-            to_value(status, "wifiStatus").unwrap_or(Value::Null)
-        })
-    })
-}
 
 impl SystemWifiProvider {
     fn devices(&mut self) -> Vec<String> {
@@ -575,13 +563,142 @@ fn decode_ssid_string(text: &str) -> Vec<u8> {
     }
 }
 
-struct WifiState {
-    provider: Box<dyn WifiProvider>,
+enum WifiJob {
+    Status,
+    Rescan,
+    Scan,
+    Saved,
+    Connect {
+        ssid: String,
+        password: Option<String>,
+    },
+    Disconnect,
+    Forget {
+        ssid: String,
+    },
+    SetEnabled(bool),
+}
+
+enum WifiDone {
+    Status(WifiStatus, Option<String>),
+    Saved(Vec<String>),
+    Scan(Vec<WifiNetwork>),
+    Action(WifiActionResult),
+    None,
+}
+
+struct WifiJobResult {
+    op: &'static str,
+    done: WifiDone,
+}
+
+struct BackgroundWifi {
+    sender: Sender<WifiJob>,
+    receiver: Receiver<WifiJobResult>,
+    pending: BTreeSet<&'static str>,
+    status: WifiStatus,
+    active_ssid: Option<String>,
+    networks: Vec<WifiNetwork>,
+    saved: Vec<String>,
+    scanning: bool,
+    pending_action: Option<String>,
+}
+
+impl BackgroundWifi {
+    fn new(provider: Box<dyn WifiProvider>) -> Self {
+        let (job_tx, job_rx) = channel::<WifiJob>();
+        let (done_tx, done_rx) = channel::<WifiJobResult>();
+        let mut provider = provider;
+        std::thread::Builder::new()
+            .name("tinshell-wifi-worker".to_string())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let (op, done) = match job {
+                        WifiJob::Status => {
+                            let status = provider.status();
+                            let ssid = provider.active_ssid();
+                            ("status", WifiDone::Status(status, ssid))
+                        }
+                        WifiJob::Rescan => {
+                            provider.rescan();
+                            ("rescan", WifiDone::None)
+                        }
+                        WifiJob::Scan => ("scan", WifiDone::Scan(provider.scan_networks())),
+                        WifiJob::Saved => ("saved", WifiDone::Saved(provider.saved_ssids())),
+                        WifiJob::Connect { ssid, password } => (
+                            "connect",
+                            WifiDone::Action(provider.connect(&ssid, password.as_deref())),
+                        ),
+                        WifiJob::Disconnect => {
+                            ("disconnect", WifiDone::Action(provider.disconnect()))
+                        }
+                        WifiJob::Forget { ssid } => {
+                            ("forget", WifiDone::Action(provider.forget(&ssid)))
+                        }
+                        WifiJob::SetEnabled(on) => {
+                            provider.set_enabled(on);
+                            ("enable", WifiDone::None)
+                        }
+                    };
+                    if done_tx.send(WifiJobResult { op, done }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            sender: job_tx,
+            receiver: done_rx,
+            pending: BTreeSet::new(),
+            status: WifiStatus::default(),
+            active_ssid: None,
+            networks: Vec::new(),
+            saved: Vec::new(),
+            scanning: false,
+            pending_action: None,
+        }
+    }
+
+    fn queue(&mut self, op: &'static str, job: WifiJob) -> bool {
+        if !self.pending.insert(op) {
+            return false;
+        }
+        if matches!(job, WifiJob::Scan) {
+            self.scanning = true;
+        }
+        if matches!(
+            job,
+            WifiJob::Connect { .. } | WifiJob::Disconnect | WifiJob::Forget { .. }
+        ) {
+            self.pending_action = Some(op.to_string());
+        }
+        let _ = self.sender.send(job);
+        true
+    }
+
+    fn snapshot(&self) -> Value {
+        let status = serde_json::to_value(&self.status).unwrap_or(Value::Null);
+        let networks = serde_json::to_value(&self.networks).unwrap_or(Value::Null);
+        let saved = serde_json::to_value(&self.saved).unwrap_or(Value::Null);
+        serde_json::json!({
+            "status": status,
+            "activeSsid": self.active_ssid,
+            "networks": networks,
+            "saved": saved,
+            "scanning": self.scanning,
+            "pendingAction": self.pending_action,
+        })
+    }
+}
+
+enum WifiInner {
+    Inline(Box<dyn WifiProvider>),
+    Background(BackgroundWifi),
 }
 
 #[derive(Default)]
 pub struct WifiDomain {
-    inner: Option<WifiState>,
+    inner: Option<WifiInner>,
     events: Option<super::events::DbusWatch>,
     refresh_probe: bool,
 }
@@ -596,19 +713,40 @@ pub const WifiDomain: WifiDomain = WifiDomain {
 impl WifiDomain {
     pub fn with_provider(provider: Box<dyn WifiProvider>) -> Self {
         Self {
-            inner: Some(WifiState { provider }),
+            inner: Some(WifiInner::Inline(provider)),
             events: None,
             refresh_probe: false,
         }
     }
 
-    fn provider(&mut self) -> &mut dyn WifiProvider {
-        &mut *self
-            .inner
-            .get_or_insert_with(|| WifiState {
-                provider: Box::new(SystemWifiProvider),
-            })
-            .provider
+    /// Build a domain that runs provider operations on a background worker.
+    pub fn with_background_provider(provider: Box<dyn WifiProvider>) -> Self {
+        Self {
+            inner: Some(WifiInner::Background(BackgroundWifi::new(provider))),
+            events: None,
+            refresh_probe: false,
+        }
+    }
+
+    fn inline(&mut self) -> Option<&mut Box<dyn WifiProvider>> {
+        match &mut self.inner {
+            Some(WifiInner::Inline(provider)) => Some(provider),
+            _ => None,
+        }
+    }
+
+    fn background(&mut self) -> &mut BackgroundWifi {
+        if !matches!(self.inner, Some(WifiInner::Background(_))) {
+            let provider: Box<dyn WifiProvider> = match self.inner.take() {
+                Some(WifiInner::Inline(provider)) => provider,
+                _ => Box::new(SystemWifiProvider),
+            };
+            self.inner = Some(WifiInner::Background(BackgroundWifi::new(provider)));
+        }
+        match self.inner.as_mut() {
+            Some(WifiInner::Background(background)) => background,
+            _ => unreachable!("background state was just installed"),
+        }
     }
 }
 
@@ -629,6 +767,10 @@ fn to_value<T: Serialize>(value: T, member: &str) -> Result<Value, AppletError> 
     })
 }
 
+fn pending_result(member: &str) -> Value {
+    serde_json::json!({"ok": true, "pending": true, "action": member})
+}
+
 impl Domain for WifiDomain {
     fn name(&self) -> &'static str {
         "wifi"
@@ -638,6 +780,7 @@ impl Domain for WifiDomain {
         &[
             "wifiStatus",
             "activeWifiSsid",
+            "wifiSnapshot",
             "subscribeWifiStatus",
             "setWifiEnabled",
             "scanWifiNetworks",
@@ -663,12 +806,61 @@ impl Domain for WifiDomain {
             .unwrap_or_default();
         if !events.is_empty() {
             self.refresh_probe = true;
+            if let Some(WifiInner::Background(background)) = &mut self.inner {
+                background.queue("status", WifiJob::Status);
+            }
         }
-        let probe = wifi_status_probe();
-        if probe.take_completed()
-            && let Some(value) = probe.cached()
-        {
-            events.push(DomainEvent::new("wifiStatus", value));
+        let mut done = Vec::new();
+        if let Some(WifiInner::Background(background)) = &mut self.inner {
+            while let Ok(result) = background.receiver.try_recv() {
+                done.push(result);
+            }
+        }
+        for result in done {
+            let Some(WifiInner::Background(background)) = &mut self.inner else {
+                break;
+            };
+            background.pending.remove(result.op);
+            match result.done {
+                WifiDone::Status(status, ssid) => {
+                    background.status = status.clone();
+                    background.active_ssid = ssid;
+                    events.push(DomainEvent::new(
+                        "wifiStatus",
+                        to_value(status, "wifiStatus").unwrap_or(Value::Null),
+                    ));
+                }
+                WifiDone::Scan(networks) => {
+                    background.networks = networks.clone();
+                    background.scanning = false;
+                    events.push(DomainEvent::new(
+                        "scanWifiNetworks",
+                        to_value(networks, "scanWifiNetworks").unwrap_or(Value::Null),
+                    ));
+                }
+                WifiDone::Saved(saved) => {
+                    background.saved = saved.clone();
+                    events.push(DomainEvent::new(
+                        "savedSsidList",
+                        to_value(saved, "savedSsidList").unwrap_or(Value::Null),
+                    ));
+                }
+                WifiDone::Action(action) => {
+                    background.pending_action = None;
+                    let mut value = to_value(action, "wifiActionResult")
+                        .unwrap_or_else(|_| serde_json::json!({"ok": false}));
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("action".to_string(), Value::String(result.op.to_string()));
+                    }
+                    events.push(DomainEvent::new("wifiActionResult", value));
+                    background.queue("status", WifiJob::Status);
+                }
+                WifiDone::None => {
+                    if result.op == "enable" {
+                        background.queue("status", WifiJob::Status);
+                    }
+                }
+            }
         }
         events
     }
@@ -676,26 +868,45 @@ impl Domain for WifiDomain {
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         match member {
             "wifiStatus" => {
-                if self.inner.is_some() {
-                    let status = self.provider().status();
+                if let Some(provider) = self.inline() {
+                    let status = provider.status();
                     return to_value(status, member);
                 }
-                let probe = wifi_status_probe();
-                let cached = if std::mem::take(&mut self.refresh_probe) {
-                    probe.request_now()
-                } else {
-                    probe.get(Duration::from_millis(200))
-                };
-                Ok(cached.unwrap_or_else(|| {
-                    to_value(WifiStatus::default(), member).unwrap_or(Value::Null)
-                }))
+                let background = self.background();
+                background.queue("status", WifiJob::Status);
+                Ok(to_value(background.status.clone(), member).unwrap_or(Value::Null))
             }
             "activeWifiSsid" => {
-                let ssid = self.provider().active_ssid();
-                Ok(match ssid {
-                    Some(ssid) => Value::String(ssid),
+                if let Some(provider) = self.inline() {
+                    let ssid = provider.active_ssid();
+                    return Ok(match ssid {
+                        Some(ssid) => Value::String(ssid),
+                        None => Value::Null,
+                    });
+                }
+                let background = self.background();
+                Ok(match &background.active_ssid {
+                    Some(ssid) => Value::String(ssid.clone()),
                     None => Value::Null,
                 })
+            }
+            "wifiSnapshot" => {
+                if self.inline().is_some() {
+                    let provider = self.inline().unwrap();
+                    let status = provider.status();
+                    let networks = provider.scan_networks();
+                    let saved = provider.saved_ssids();
+                    return Ok(serde_json::json!({
+                        "status": status,
+                        "activeSsid": provider.active_ssid(),
+                        "networks": networks,
+                        "saved": saved,
+                        "scanning": false,
+                        "pendingAction": Value::Null,
+                    }));
+                }
+                let background = self.background();
+                Ok(background.snapshot())
             }
             "subscribeWifiStatus" => Err(AppletError {
                 kind: AppletErrorKind::NoSample,
@@ -708,12 +919,21 @@ impl Domain for WifiDomain {
                         message: "setWifiEnabled expects a boolean".to_string(),
                     });
                 };
-                self.provider().set_enabled(on);
+                if let Some(provider) = self.inline() {
+                    provider.set_enabled(on);
+                } else {
+                    self.background().queue("enable", WifiJob::SetEnabled(on));
+                }
                 Ok(Value::Null)
             }
             "scanWifiNetworks" => {
-                let networks = self.provider().scan_networks();
-                to_value(networks, member)
+                if let Some(provider) = self.inline() {
+                    let networks = provider.scan_networks();
+                    return to_value(networks, member);
+                }
+                let background = self.background();
+                background.queue("scan", WifiJob::Scan);
+                to_value(background.networks.clone(), member)
             }
             "connectWifi" => {
                 let ssid = string_arg(args, 0, "ssid")?;
@@ -727,22 +947,46 @@ impl Domain for WifiDomain {
                         });
                     }
                 };
-                let result = self.provider().connect(&ssid, password.as_deref());
-                to_value(result, member)
+                if let Some(provider) = self.inline() {
+                    let result = provider.connect(&ssid, password.as_deref());
+                    return to_value(result, member);
+                }
+                self.background()
+                    .queue("connect", WifiJob::Connect { ssid, password });
+                Ok(pending_result(member))
             }
             "rescanWifi" => {
-                self.provider().rescan();
+                if let Some(provider) = self.inline() {
+                    provider.rescan();
+                } else {
+                    self.background().queue("rescan", WifiJob::Rescan);
+                }
                 Ok(Value::Null)
             }
-            "savedSsidList" => to_value(self.provider().saved_ssids(), member),
+            "savedSsidList" => {
+                if let Some(provider) = self.inline() {
+                    return to_value(provider.saved_ssids(), member);
+                }
+                let background = self.background();
+                background.queue("saved", WifiJob::Saved);
+                to_value(background.saved.clone(), member)
+            }
             "forgetWifiNetwork" => {
                 let ssid = string_arg(args, 0, "ssid")?;
-                let result = self.provider().forget(&ssid);
-                to_value(result, member)
+                if let Some(provider) = self.inline() {
+                    let result = provider.forget(&ssid);
+                    return to_value(result, member);
+                }
+                self.background().queue("forget", WifiJob::Forget { ssid });
+                Ok(pending_result(member))
             }
             "disconnectWifi" => {
-                let result = self.provider().disconnect();
-                to_value(result, member)
+                if let Some(provider) = self.inline() {
+                    let result = provider.disconnect();
+                    return to_value(result, member);
+                }
+                self.background().queue("disconnect", WifiJob::Disconnect);
+                Ok(pending_result(member))
             }
             other => unknown("wifi", other),
         }
@@ -753,6 +997,7 @@ impl Domain for WifiDomain {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     struct FakeWifi {
         status: WifiStatus,
@@ -1003,5 +1248,204 @@ mod tests {
             serde_json::to_value(WifiActionResult::ok()).unwrap(),
             json!({"ok": true})
         );
+    }
+    struct BgWifi {
+        status: std::sync::Arc<std::sync::Mutex<WifiStatus>>,
+        networks: Vec<WifiNetwork>,
+        saved: Vec<String>,
+        scan_started: std::sync::mpsc::Sender<()>,
+        scan_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        scan_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WifiProvider for BgWifi {
+        fn status(&mut self) -> WifiStatus {
+            self.status.lock().unwrap().clone()
+        }
+        fn active_ssid(&mut self) -> Option<String> {
+            Some("Home".to_string())
+        }
+        fn set_enabled(&mut self, _on: bool) {}
+        fn scan_networks(&mut self) -> Vec<WifiNetwork> {
+            self.scan_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.scan_started.send(());
+            let _ = self
+                .scan_release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            self.networks.clone()
+        }
+        fn connect(&mut self, _ssid: &str, _password: Option<&str>) -> WifiActionResult {
+            WifiActionResult::ok()
+        }
+        fn rescan(&mut self) {}
+        fn saved_ssids(&mut self) -> Vec<String> {
+            self.saved.clone()
+        }
+        fn forget(&mut self, _ssid: &str) -> WifiActionResult {
+            WifiActionResult::ok()
+        }
+        fn disconnect(&mut self) -> WifiActionResult {
+            WifiActionResult::ok()
+        }
+    }
+
+    fn network(ssid: &str, signal: i64) -> WifiNetwork {
+        WifiNetwork {
+            ssid: ssid.to_string(),
+            signal,
+            security: "WPA2".to_string(),
+            in_use: true,
+        }
+    }
+
+    #[test]
+    fn blocking_provider_scan_does_not_block_caller_and_emits_events() {
+        use std::time::{Duration, Instant};
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scan_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut domain = WifiDomain::with_background_provider(Box::new(BgWifi {
+            status: std::sync::Arc::new(std::sync::Mutex::new(WifiStatus {
+                enabled: true,
+                connected: true,
+                signal: 70,
+                connectivity: "full".to_string(),
+            })),
+            networks: vec![network("Home", 70)],
+            saved: vec!["Home".to_string()],
+            scan_started: started_tx,
+            scan_release: std::sync::Mutex::new(release_rx),
+            scan_calls: std::sync::Arc::clone(&scan_calls),
+        }));
+        let began = Instant::now();
+        assert_eq!(domain.call("scanWifiNetworks", &[]).unwrap(), json!([]));
+        assert!(
+            began.elapsed() < Duration::from_millis(150),
+            "scanWifiNetworks blocked caller for {:?}",
+            began.elapsed()
+        );
+        assert_eq!(domain.call("scanWifiNetworks", &[]).unwrap(), json!([]));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("scan worker started");
+        assert_eq!(
+            scan_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "duplicate scan job was queued"
+        );
+        let snapshot = domain.call("wifiSnapshot", &[]).unwrap();
+        assert_eq!(snapshot["scanning"], true);
+        let began = Instant::now();
+        let connect = domain
+            .call("connectWifi", &[json!("Home"), Value::Null])
+            .unwrap();
+        assert_eq!(connect["pending"], true);
+        assert!(began.elapsed() < Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|event: &DomainEvent| event.member == "wifiActionResult")
+            && Instant::now() < deadline
+        {
+            events.extend(domain.take_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            events.iter().any(|event| {
+                event.member == "scanWifiNetworks"
+                    && event.value[0]["ssid"] == "Home"
+                    && event.value[0]["signal"] == 70
+            }),
+            "scan event missing: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.member == "wifiActionResult"
+                    && event.value["action"] == "connect"
+                    && event.value["ok"] == true
+            }),
+            "action event missing: {events:?}"
+        );
+    }
+
+    #[test]
+    fn scripted_nm_signal_refreshes_cached_wifi_status() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let status = Arc::new(Mutex::new(WifiStatus {
+            enabled: true,
+            connected: false,
+            signal: 10,
+            connectivity: "full".to_string(),
+        }));
+        struct StaticStatus(Arc<Mutex<WifiStatus>>);
+        impl WifiProvider for StaticStatus {
+            fn status(&mut self) -> WifiStatus {
+                self.0.lock().unwrap().clone()
+            }
+            fn active_ssid(&mut self) -> Option<String> {
+                None
+            }
+            fn set_enabled(&mut self, _on: bool) {}
+            fn scan_networks(&mut self) -> Vec<WifiNetwork> {
+                Vec::new()
+            }
+            fn connect(&mut self, _ssid: &str, _password: Option<&str>) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+            fn rescan(&mut self) {}
+            fn saved_ssids(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+            fn forget(&mut self, _ssid: &str) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+            fn disconnect(&mut self) -> WifiActionResult {
+                WifiActionResult::ok()
+            }
+        }
+        let mut domain =
+            WifiDomain::with_background_provider(Box::new(StaticStatus(Arc::clone(&status))));
+        domain.events = Some(
+            crate::domains::events::spawn_test_watch(
+                "sleep 0.08; printf 'signal\\n'",
+                "subscribeWifiStatus",
+            )
+            .expect("fake nm watch spawns"),
+        );
+        let _ = domain.call("wifiStatus", &[]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_10 = false;
+        while !saw_10 && Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "wifiStatus" && event.value["signal"] == 10 {
+                    saw_10 = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_10, "initial status event missing");
+        status.lock().unwrap().connected = true;
+        status.lock().unwrap().signal = 77;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_77 = false;
+        while !saw_77 && Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "wifiStatus"
+                    && event.value["signal"] == 77
+                    && event.value["connected"] == true
+                {
+                    saw_77 = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_77, "watcher signal did not refresh wifiStatus");
     }
 }

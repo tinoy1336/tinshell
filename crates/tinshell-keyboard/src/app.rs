@@ -27,10 +27,8 @@ use crate::render::KeyboardView;
 use crate::repeat::{RepeatPhase, RepeatState};
 use crate::state::{KeyboardState, Layout, adopt_layout};
 use crate::style;
-use crate::tablet::{
-    HelperStream, TabletFallback, TabletOverride, TabletWatchdog, find_accel_device, helper_argv,
-    probe_switch_device, spawn_helper_stream,
-};
+use crate::tablet::{TabletFallback, TabletOverride, TabletWatchdog};
+use tinshell_applets::domains::tablet::{TabletSubscription, subscribe_tablet_helper};
 
 /// Failure of a probe command.
 const HYPRCTL_TIMEOUT_MS: u64 = 3_000;
@@ -169,7 +167,7 @@ pub struct KeyboardApp {
     tablet_edges: Rc<RefCell<Vec<bool>>>,
     tablet_lines_tx: Sender<String>,
     tablet_lines_rx: Receiver<String>,
-    tablet_stream: Option<HelperStream>,
+    tablet_subscription: Option<TabletSubscription>,
     tablet_stream_started: bool,
     monitor_poll_deadline: Option<u64>,
     fullscreen_deadline: Option<u64>,
@@ -233,7 +231,7 @@ impl KeyboardApp {
             tablet_edges,
             tablet_lines_tx,
             tablet_lines_rx,
-            tablet_stream: None,
+            tablet_subscription: None,
             tablet_stream_started: false,
             monitor_poll_deadline: None,
             fullscreen_deadline: None,
@@ -275,31 +273,28 @@ impl KeyboardApp {
 
     /// Start the long-lived poll helper that feeds tablet readings.
     pub fn start_tablet_watchdog(&mut self) -> bool {
-        if !self.enabled || self.tablet_stream.is_some() {
-            return self.tablet_stream.is_some();
+        if !self.enabled || self.tablet_subscription.is_some() {
+            return self.tablet_subscription.is_some();
         }
         self.tablet_stream_started = true;
-        let device = probe_switch_device();
-        let accel = find_accel_device();
-        let argv = helper_argv(&device, &accel, Some(500));
         let sender = self.tablet_lines_tx.clone();
-        match spawn_helper_stream(&argv, move |line| {
+        self.tablet_subscription = Some(subscribe_tablet_helper(move |reading| {
+            let line = format!(
+                "SW:{} TRUST:{} TILT:{} LU:{}",
+                u8::from(reading.sw),
+                u8::from(reading.trusted),
+                u8::from(reading.tilted),
+                u8::from(reading.landscape_upright)
+            );
             let _ = sender.send(line);
-        }) {
-            Ok(stream) => {
-                self.tablet_stream = Some(stream);
-                true
-            }
-            Err(_) => false,
-        }
+        }));
+        true
     }
 
-    /// Stop repeat and any helper stream owned by the app.
+    /// Stop repeat and release the shared tablet helper subscription.
     pub fn shutdown(&mut self) {
         self.stop_repeat();
-        if let Some(stream) = self.tablet_stream.take() {
-            stream.stop();
-        }
+        self.tablet_subscription = None;
         self.monitor_poll_deadline = None;
         self.fullscreen_deadline = None;
         self.auto_show_deadline = None;

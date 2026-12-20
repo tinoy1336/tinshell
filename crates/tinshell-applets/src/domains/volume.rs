@@ -1,7 +1,8 @@
 //! Default audio sink level, mute state and device class.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -11,16 +12,6 @@ use super::commit::LatestCommit;
 use super::fs::run_bounded;
 use super::probe::AsyncProbe;
 use super::{Domain, DomainEvent, unknown};
-
-fn volume_probe() -> &'static AsyncProbe<Value> {
-    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
-    PROBE.get_or_init(|| AsyncProbe::new("volume-probe", || read_sink().to_json()))
-}
-
-fn volume_commit() -> &'static LatestCommit<f64> {
-    static COMMIT: OnceLock<LatestCommit<f64>> = OnceLock::new();
-    COMMIT.get_or_init(|| LatestCommit::new("volume-commit", apply_volume_value))
-}
 
 /// Output device class used for the applet ring colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,31 +181,129 @@ fn run_volume_level(pct: f64, state: &VolumeState, mut run: impl FnMut(&[&str]))
     }
 }
 
-fn apply_volume_value(pct: f64) {
-    if !pct.is_finite() {
-        return;
-    }
-    let state = read_sink();
-    run_volume_level(pct, &state, |args| {
-        let _ = run_bounded("wpctl", args, 1000);
-    });
+/// Operations against the audio server behind the volume domain.
+pub trait VolumeProvider: Send {
+    fn read(&mut self) -> VolumeState;
+    fn set_level(&mut self, pct: f64);
+    fn set_muted(&mut self, muted: bool);
 }
 
-/// Queue the default sink level and release mute for a positive level.
-pub fn set_volume_value(pct: f64) {
-    if !pct.is_finite() {
-        return;
+/// Default provider calling `wpctl`.
+pub struct SystemVolumeProvider;
+
+impl VolumeProvider for SystemVolumeProvider {
+    fn read(&mut self) -> VolumeState {
+        read_sink()
     }
-    volume_commit().submit(pct);
+
+    fn set_level(&mut self, pct: f64) {
+        let state = read_sink();
+        run_volume_level(pct, &state, |args| {
+            let _ = run_bounded("wpctl", args, 1000);
+        });
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        if !read_sink().available {
+            return;
+        }
+        let value = if muted { "1" } else { "0" };
+        let _ = run_bounded("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", value], 1000);
+    }
 }
 
-/// Set the default sink mute state.
-pub fn set_muted_value(muted: bool) {
-    if !read_sink().available {
-        return;
+/// True for `pactl subscribe` events that can change the default sink level,
+/// mute flag or device class.
+pub fn volume_event_is_relevant(line: &str) -> bool {
+    let line = line.trim();
+    if !line.starts_with("Event '") {
+        return false;
     }
-    let value = if muted { "1" } else { "0" };
-    let _ = run_bounded("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", value], 1000);
+    let Some((_, rest)) = line.split_once(" on ") else {
+        return false;
+    };
+    matches!(
+        rest.split_whitespace().next(),
+        Some("sink" | "server" | "card")
+    )
+}
+
+struct VolumeWrite {
+    seq: u64,
+    action: VolumeWriteAction,
+}
+
+enum VolumeWriteAction {
+    Level(f64),
+    Muted(bool),
+}
+
+struct VolumeStateInner {
+    probe: Arc<AsyncProbe<Value>>,
+    pending_writes: Arc<AtomicBool>,
+    latest_write: Arc<AtomicU64>,
+    commit: LatestCommit<VolumeWrite>,
+}
+
+impl VolumeStateInner {
+    fn new(provider: Box<dyn VolumeProvider>) -> Self {
+        let provider: Arc<Mutex<Box<dyn VolumeProvider>>> = Arc::new(Mutex::new(provider));
+        let probe_provider = Arc::clone(&provider);
+        let probe = Arc::new(AsyncProbe::new("volume-probe", move || {
+            let mut provider = probe_provider.lock().unwrap();
+            provider.read().to_json()
+        }));
+        let pending_writes = Arc::new(AtomicBool::new(false));
+        let latest_write = Arc::new(AtomicU64::new(0));
+        let commit_provider = Arc::clone(&provider);
+        let commit_probe = Arc::clone(&probe);
+        let commit_pending = Arc::clone(&pending_writes);
+        let commit_latest = Arc::clone(&latest_write);
+        let commit = LatestCommit::new("volume-commit", move |write: VolumeWrite| {
+            {
+                let mut provider = commit_provider.lock().unwrap();
+                match write.action {
+                    VolumeWriteAction::Level(pct) => provider.set_level(pct),
+                    VolumeWriteAction::Muted(muted) => provider.set_muted(muted),
+                }
+            }
+            // Discard any probe that started before this write so a stale level
+            // cannot be published after the local change.
+            commit_probe.request_now();
+            if write.seq == commit_latest.load(Ordering::SeqCst) {
+                commit_pending.store(false, Ordering::SeqCst);
+                if write.seq != commit_latest.load(Ordering::SeqCst) {
+                    commit_pending.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            probe,
+            pending_writes,
+            latest_write,
+            commit,
+        }
+    }
+
+    fn submit(&self, action: VolumeWriteAction) {
+        let seq = self.latest_write.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pending_writes.store(true, Ordering::SeqCst);
+        self.commit.submit(VolumeWrite { seq, action });
+        self.probe.request_now();
+    }
+}
+
+#[derive(Default)]
+struct VolumeDomainState {
+    inner: Option<VolumeStateInner>,
+    events: Option<super::events::DbusWatch>,
+}
+
+impl VolumeDomainState {
+    fn state(&mut self) -> &mut VolumeStateInner {
+        self.inner
+            .get_or_insert_with(|| VolumeStateInner::new(Box::new(SystemVolumeProvider)))
+    }
 }
 
 /// Readiness tested from a request argument shaped like an endpoint.
@@ -238,7 +327,30 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
-pub struct VolumeDomain;
+#[derive(Default)]
+pub struct VolumeDomain {
+    state: VolumeDomainState,
+}
+
+#[allow(non_upper_case_globals)]
+pub const VolumeDomain: VolumeDomain = VolumeDomain {
+    state: VolumeDomainState {
+        inner: None,
+        events: None,
+    },
+};
+
+impl VolumeDomain {
+    /// Build a domain backed by an explicit provider.
+    pub fn with_provider(provider: Box<dyn VolumeProvider>) -> Self {
+        Self {
+            state: VolumeDomainState {
+                inner: Some(VolumeStateInner::new(provider)),
+                events: None,
+            },
+        }
+    }
+}
 
 impl Domain for VolumeDomain {
     fn name(&self) -> &'static str {
@@ -250,9 +362,26 @@ impl Domain for VolumeDomain {
     }
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
-        let probe = volume_probe();
+        if self.state.events.is_none() {
+            self.state.events = super::events::spawn_pactl_watch("volumeState", |line| {
+                volume_event_is_relevant(line).then(|| json!({"event": [true]}))
+            });
+        }
+        let changed = !self
+            .state
+            .events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
+            .is_empty();
+        let inner = self.state.state();
+        let probe = Arc::clone(&inner.probe);
+        if changed {
+            probe.request_now();
+        }
         let mut events = Vec::new();
-        if probe.take_completed()
+        if !inner.pending_writes.load(Ordering::SeqCst)
+            && probe.take_completed()
             && let Some(value) = probe.cached()
         {
             events.push(DomainEvent::new("volumeState", value));
@@ -273,19 +402,22 @@ impl Domain for VolumeDomain {
                 {
                     return Err(bad_arg("poll interval must be a number"));
                 }
-                Ok(volume_probe()
+                Ok(self
+                    .state
+                    .state()
+                    .probe
                     .get(Duration::from_millis(200))
                     .unwrap_or_else(|| no_sink_state().to_json()))
             }
             "setVolume" => {
                 if let Some(pct) = args.first().and_then(Value::as_f64) {
-                    set_volume_value(pct);
+                    self.state.state().submit(VolumeWriteAction::Level(pct));
                 }
                 Ok(Value::Null)
             }
             "setMuted" => {
                 if let Some(muted) = args.first().and_then(Value::as_bool) {
-                    set_muted_value(muted);
+                    self.state.state().submit(VolumeWriteAction::Muted(muted));
                 }
                 Ok(Value::Null)
             }
@@ -501,5 +633,180 @@ mod tests {
             domain.call("nope", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+    struct FakeVolumeProvider {
+        state: Arc<Mutex<VolumeState>>,
+    }
+
+    impl VolumeProvider for FakeVolumeProvider {
+        fn read(&mut self) -> VolumeState {
+            self.state.lock().unwrap().clone()
+        }
+        fn set_level(&mut self, pct: f64) {
+            let mut state = self.state.lock().unwrap();
+            state.volume = pct.round();
+            if pct > 0.0 {
+                state.muted = false;
+            }
+        }
+        fn set_muted(&mut self, muted: bool) {
+            self.state.lock().unwrap().muted = muted;
+        }
+    }
+
+    fn state_at(volume: f64, muted: bool) -> VolumeState {
+        VolumeState {
+            available: true,
+            volume,
+            muted,
+            kind: SpeakerKind::Speaker,
+        }
+    }
+
+    #[test]
+    fn pactl_event_parser_selects_sink_server_and_card_changes() {
+        assert!(volume_event_is_relevant("Event 'change' on sink #58\n"));
+        assert!(volume_event_is_relevant("Event 'new' on sink #59"));
+        assert!(volume_event_is_relevant("Event 'remove' on sink #59"));
+        assert!(volume_event_is_relevant("Event 'change' on server #1"));
+        assert!(volume_event_is_relevant("Event 'change' on card #0"));
+        assert!(!volume_event_is_relevant(
+            "Event 'change' on sink-input #12"
+        ));
+        assert!(!volume_event_is_relevant("Event 'change' on client #4"));
+        assert!(!volume_event_is_relevant("random line"));
+    }
+
+    #[test]
+    fn scripted_watcher_event_refreshes_volume_without_poll() {
+        let shared = Arc::new(Mutex::new(state_at(20.0, false)));
+        let mut domain = VolumeDomain::with_provider(Box::new(FakeVolumeProvider {
+            state: Arc::clone(&shared),
+        }));
+        domain.state.events = Some(
+            crate::domains::events::spawn_test_filtered_watch(
+                "sleep 0.08; printf \"Event 'change' on sink #1\\nEvent 'change' on server #1\\n\"",
+                "volumeState",
+                |line| volume_event_is_relevant(line).then(|| json!({"event": [true]})),
+            )
+            .expect("fake pactl watch spawns"),
+        );
+        let _ = domain.call("volumeState", &[]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut seen = Vec::new();
+        while !seen
+            .iter()
+            .any(|event: &DomainEvent| event.value["volume"] == 45)
+            && std::time::Instant::now() < deadline
+        {
+            if !seen
+                .iter()
+                .any(|event: &DomainEvent| event.value["volume"] == 20)
+            {
+                for event in domain.take_events() {
+                    if event.value["volume"] == 20 {
+                        seen.push(event);
+                    }
+                }
+            } else {
+                shared.lock().unwrap().volume = 45.0;
+                for event in domain.take_events() {
+                    seen.push(event);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            seen.iter().any(|event| event.value["volume"] == 45),
+            "watcher event did not refresh volumeState: {seen:?}"
+        );
+    }
+
+    struct GatedVolumeProvider {
+        state: Arc<Mutex<VolumeState>>,
+        started: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        release: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        first: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl VolumeProvider for GatedVolumeProvider {
+        fn read(&mut self) -> VolumeState {
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(sender) = self.started.lock().unwrap().as_ref() {
+                    let _ = sender.send(());
+                }
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2));
+            }
+            self.state.lock().unwrap().clone()
+        }
+        fn set_level(&mut self, pct: f64) {
+            let mut state = self.state.lock().unwrap();
+            state.volume = pct.round();
+        }
+        fn set_muted(&mut self, muted: bool) {
+            self.state.lock().unwrap().muted = muted;
+        }
+    }
+
+    #[test]
+    fn own_write_discards_stale_inflight_probe_and_publishes_fresh_value() {
+        let shared = Arc::new(Mutex::new(state_at(20.0, false)));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut domain = VolumeDomain::with_provider(Box::new(GatedVolumeProvider {
+            state: Arc::clone(&shared),
+            started: Arc::new(Mutex::new(Some(started_tx))),
+            release: Arc::new(Mutex::new(release_rx)),
+            first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+        let _ = domain.call("volumeState", &[]);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first probe started");
+        let _ = domain.call("setVolume", &[json!(50)]);
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|event: &DomainEvent| event.value["volume"] == 50)
+            && std::time::Instant::now() < deadline
+        {
+            events.extend(domain.take_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            events.iter().any(|event| event.value["volume"] == 50),
+            "fresh own-write value not published: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| event.value["volume"] == 20),
+            "stale in-flight probe was published: {events:?}"
+        );
+    }
+    #[test]
+    fn rapid_coalesced_writes_clear_pending_and_publish_final_level() {
+        let shared = Arc::new(Mutex::new(state_at(20.0, false)));
+        let mut domain = VolumeDomain::with_provider(Box::new(FakeVolumeProvider {
+            state: Arc::clone(&shared),
+        }));
+        for value in [10, 20, 30, 40] {
+            domain.call("setVolume", &[json!(value)]).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut final_seen = false;
+        while !final_seen && std::time::Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "volumeState" && event.value["volume"] == 40 {
+                    final_seen = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(final_seen, "coalesced writes left a stale pending guard");
     }
 }

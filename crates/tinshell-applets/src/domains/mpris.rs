@@ -1,6 +1,6 @@
 //! MPRIS player state and transport actions.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
@@ -170,18 +170,101 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
-fn mpris_probe() -> &'static AsyncProbe<Value> {
-    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        AsyncProbe::new("mpris-probe", || {
-            let players = read_players();
-            let state = state_from_players(&players, now_us());
-            json!({"event": [state.to_json()]})
-        })
-    })
+/// Match rules for the session-bus MPRIS signal watch.
+pub fn mpris_monitor_rules() -> Vec<String> {
+    vec![
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'".to_string(),
+        "type='signal',path='/org/mpris/MediaPlayer2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'".to_string(),
+        "type='signal',path='/org/mpris/MediaPlayer2',interface='org.mpris.MediaPlayer2.Player',member='Seeked'".to_string(),
+    ]
 }
 
-pub struct MprisDomain;
+/// Member name from one decoded `dbus-monitor` signal header line.
+pub fn mpris_signal_member(line: &str) -> Option<String> {
+    let line = line.trim();
+    if !line.starts_with("signal ") {
+        return None;
+    }
+    let (_, rest) = line.split_once("member=")?;
+    let member = rest.split_whitespace().next()?;
+    matches!(member, "NameOwnerChanged" | "PropertiesChanged" | "Seeked")
+        .then(|| member.to_string())
+}
+
+/// Operations against MPRIS players behind the mpris domain.
+pub trait MprisProvider: Send {
+    fn read_players(&mut self) -> Vec<PlayerEntry>;
+    fn transport(&mut self, command: &str);
+}
+
+/// Default provider calling `playerctl`.
+pub struct SystemMprisProvider;
+
+impl MprisProvider for SystemMprisProvider {
+    fn read_players(&mut self) -> Vec<PlayerEntry> {
+        read_players()
+    }
+
+    fn transport(&mut self, command: &str) {
+        let _ = run_bounded("playerctl", &[command], 1000);
+    }
+}
+
+struct MprisInner {
+    provider: Arc<Mutex<Box<dyn MprisProvider>>>,
+    probe: AsyncProbe<Value>,
+}
+
+impl MprisInner {
+    fn new(provider: Box<dyn MprisProvider>) -> Self {
+        let provider: Arc<Mutex<Box<dyn MprisProvider>>> = Arc::new(Mutex::new(provider));
+        let probe_provider = Arc::clone(&provider);
+        let probe = AsyncProbe::new("mpris-probe", move || {
+            let players = probe_provider.lock().unwrap().read_players();
+            let state = state_from_players(&players, now_us());
+            json!({"event": [state.to_json()]})
+        });
+        Self { provider, probe }
+    }
+}
+
+#[derive(Default)]
+struct MprisDomainState {
+    inner: Option<MprisInner>,
+    events: Option<super::events::DbusWatch>,
+}
+
+impl MprisDomainState {
+    fn state(&mut self) -> &mut MprisInner {
+        self.inner
+            .get_or_insert_with(|| MprisInner::new(Box::new(SystemMprisProvider)))
+    }
+}
+
+#[derive(Default)]
+pub struct MprisDomain {
+    state: MprisDomainState,
+}
+
+#[allow(non_upper_case_globals)]
+pub const MprisDomain: MprisDomain = MprisDomain {
+    state: MprisDomainState {
+        inner: None,
+        events: None,
+    },
+};
+
+impl MprisDomain {
+    /// Build a domain backed by an explicit provider.
+    pub fn with_provider(provider: Box<dyn MprisProvider>) -> Self {
+        Self {
+            state: MprisDomainState {
+                inner: Some(MprisInner::new(provider)),
+                events: None,
+            },
+        }
+    }
+}
 
 impl Domain for MprisDomain {
     fn name(&self) -> &'static str {
@@ -193,7 +276,24 @@ impl Domain for MprisDomain {
     }
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
-        let probe = mpris_probe();
+        if self.state.events.is_none() {
+            self.state.events = super::events::spawn_session_dbus_watch(
+                &mpris_monitor_rules(),
+                "mprisState",
+                |line| mpris_signal_member(line).map(|_| json!({"event": [true]})),
+            );
+        }
+        let triggered = !self
+            .state
+            .events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
+            .is_empty();
+        let probe = &self.state.state().probe;
+        if triggered {
+            probe.request_now();
+        }
         let mut events = Vec::new();
         if probe.take_completed()
             && let Some(value) = probe.cached()
@@ -212,7 +312,10 @@ impl Domain for MprisDomain {
                 if args.first().is_some_and(|value| !value.is_null()) {
                     return Err(bad_arg("mprisState takes no arguments"));
                 }
-                Ok(mpris_probe()
+                Ok(self
+                    .state
+                    .state()
+                    .probe
                     .get(Duration::from_millis(200))
                     .unwrap_or_else(|| {
                         let state = no_player_state(now_us());
@@ -224,7 +327,11 @@ impl Domain for MprisDomain {
                     return Err(bad_arg("transport action takes no arguments"));
                 }
                 let command = command_name(member);
-                let _ = run_bounded("playerctl", &[command], 1000);
+                let inner = self.state.state();
+                if let Ok(mut provider) = inner.provider.lock() {
+                    provider.transport(command);
+                }
+                inner.probe.request_now();
                 Ok(Value::Null)
             }
             _ => unreachable!(),
@@ -322,5 +429,89 @@ mod tests {
         );
         assert_eq!(command_name("playPause"), "play-pause");
         assert_eq!(command_name("previous"), "previous");
+    }
+    struct FakeMprisProvider {
+        players: std::sync::Arc<std::sync::Mutex<Vec<PlayerEntry>>>,
+    }
+
+    impl MprisProvider for FakeMprisProvider {
+        fn read_players(&mut self) -> Vec<PlayerEntry> {
+            self.players.lock().unwrap().clone()
+        }
+        fn transport(&mut self, _command: &str) {}
+    }
+
+    #[test]
+    fn monitor_parser_accepts_mpris_signals_and_ignores_bodies() {
+        let owner = "signal time=1 sender=org.freedesktop.DBus -> destination=:1 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameOwnerChanged";
+        assert_eq!(
+            mpris_signal_member(owner).as_deref(),
+            Some("NameOwnerChanged")
+        );
+        let props = "signal time=2 sender=:1.2 -> destination=:1.5 serial=2 path=/org/mpris/MediaPlayer2; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged";
+        assert_eq!(
+            mpris_signal_member(props).as_deref(),
+            Some("PropertiesChanged")
+        );
+        let seeked = "signal time=3 sender=:1.2 -> destination=:1.5 serial=3 path=/org/mpris/MediaPlayer2; interface=org.mpris.MediaPlayer2.Player; member=Seeked";
+        assert_eq!(mpris_signal_member(seeked).as_deref(), Some("Seeked"));
+        assert!(mpris_signal_member("   string \"org.mpris.MediaPlayer2.spotify\"").is_none());
+        assert!(
+            mpris_signal_member(
+                "signal time=4 sender=org.freedesktop.DBus -> destination=:1 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired"
+            )
+            .is_none()
+        );
+        let rules = mpris_monitor_rules();
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].contains("NameOwnerChanged"));
+        assert!(rules[1].contains("PropertiesChanged"));
+        assert!(rules[2].contains("Seeked"));
+    }
+
+    #[test]
+    fn scripted_dbus_signal_refreshes_mpris_state_and_reports_no_player() {
+        let players = std::sync::Arc::new(std::sync::Mutex::new(vec![entry("spotify", false, 1)]));
+        let mut domain = MprisDomain::with_provider(Box::new(FakeMprisProvider {
+            players: std::sync::Arc::clone(&players),
+        }));
+        domain.state.events = Some(
+            super::super::events::spawn_test_filtered_watch(
+                "sleep 0.06; printf 'signal time=1 sender=org.freedesktop.DBus -> destination=:1 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameOwnerChanged\\n'; sleep 0.15; printf 'signal time=2 sender=org.freedesktop.DBus -> destination=:1 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameOwnerChanged\\n'",
+                "mprisState",
+                |line| mpris_signal_member(line).map(|_| json!({"event": [true]})),
+            )
+            .expect("fake dbus monitor spawns"),
+        );
+        let _ = domain.call("mprisState", &[]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|event: &DomainEvent| event.value["event"][0]["player"] == "spotify")
+            && std::time::Instant::now() < deadline
+        {
+            events.extend(domain.take_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            events.iter().any(|event| {
+                event.value["event"][0]["player"] == "spotify"
+                    && event.value["event"][0]["playing"] == false
+            }),
+            "initial mpris state missing: {events:?}"
+        );
+        *players.lock().unwrap() = Vec::new();
+        let mut no_player = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !no_player && std::time::Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.value["event"][0]["noPlayer"] == true {
+                    no_player = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(no_player, "no-player state was not published");
     }
 }

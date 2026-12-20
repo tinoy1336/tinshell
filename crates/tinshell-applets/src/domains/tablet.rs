@@ -6,11 +6,12 @@
 //! screen landscape-upright). When the accelerometer is untrusted the watchdog
 //! falls back to the raw switch so exit is always possible.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,7 @@ pub struct TabletWatchdog {
     state: WatchdogState,
     pending_enter_since: Option<Instant>,
     last_notified: Option<bool>,
+    pending_edges: Vec<bool>,
 }
 
 impl TabletWatchdog {
@@ -135,6 +137,7 @@ impl TabletWatchdog {
             state: WatchdogState::default(),
             pending_enter_since: None,
             last_notified: None,
+            pending_edges: Vec::new(),
         }
     }
 
@@ -167,12 +170,34 @@ impl TabletWatchdog {
 
     pub fn set_override_at(&mut self, mode: TabletOverride, now: Instant) -> Option<bool> {
         self.state.override_mode = mode;
+        if mode != TabletOverride::Auto {
+            self.pending_enter_since = None;
+            let current = self.effective_tablet();
+            if self.last_notified == Some(current) {
+                return None;
+            }
+            self.last_notified = Some(current);
+            self.pending_edges.push(current);
+            return Some(current);
+        }
         self.commit(now)
     }
 
     /// Commit a pending enter once the debounce deadline has passed.
     pub fn tick(&mut self, now: Instant) -> Option<bool> {
         self.commit(now)
+    }
+
+    /// Instant when a pending enter debounce becomes committable.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending_enter_since
+            .filter(|_| self.effective_tablet() && self.last_notified != Some(true))
+            .map(|since| since + TABLET_DEBOUNCE)
+    }
+
+    /// Take committed notification edges since the last drain.
+    pub fn take_edges(&mut self) -> Vec<bool> {
+        std::mem::take(&mut self.pending_edges)
     }
 
     fn latch(&mut self) {
@@ -205,10 +230,12 @@ impl TabletWatchdog {
             }
             self.pending_enter_since = None;
             self.last_notified = Some(true);
+            self.pending_edges.push(true);
             return Some(true);
         }
         self.pending_enter_since = None;
         self.last_notified = Some(false);
+        self.pending_edges.push(false);
         Some(false)
     }
 
@@ -351,103 +378,188 @@ fn helper_spawning_enabled() -> bool {
     !cfg!(test) && std::env::var("TINSHELL_DEV").ok().as_deref() != Some("1")
 }
 
-struct HelperHandle {
-    stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
+/// Subscription to the process-wide tablet helper. Dropping the last
+/// subscription stops the helper child.
+pub struct TabletSubscription {
+    id: u64,
+}
+
+struct HubState {
+    next: u64,
+    subscribers: BTreeMap<u64, mpsc::Sender<HelperReading>>,
+    stop: Option<Arc<AtomicBool>>,
+    child: Option<Arc<Mutex<Option<Child>>>>,
     join: Option<JoinHandle<()>>,
 }
 
-impl Drop for HelperHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut child) = self.child.lock()
-            && let Some(child) = child.as_mut()
-        {
-            let _ = child.kill();
+fn hub() -> &'static Mutex<HubState> {
+    static HUB: OnceLock<Mutex<HubState>> = OnceLock::new();
+    HUB.get_or_init(|| {
+        Mutex::new(HubState {
+            next: 1,
+            subscribers: BTreeMap::new(),
+            stop: None,
+            child: None,
+            join: None,
+        })
+    })
+}
+
+impl HubState {
+    fn start_helper(&mut self) {
+        if self.stop.is_some() || !helper_spawning_enabled() {
+            return;
         }
-        if let Some(join) = self.join.take() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let thread_stop = Arc::clone(&stop);
+        let thread_child = Arc::clone(&child_slot);
+        let join = std::thread::Builder::new()
+            .name("tinshell-tablet-helper".to_string())
+            .spawn(move || {
+                let event_device = find_event_device();
+                let device = event_device.clone().unwrap_or_else(read_switch_device);
+                let accel = read_accel_device();
+                let poll = event_device.is_none();
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let mut command = Command::new("python3");
+                    command
+                        .arg("-u")
+                        .arg("-c")
+                        .arg(HELPER_PY)
+                        .arg(&device)
+                        .arg(if poll {
+                            format!("poll:{:.2}", HELPER_POLL_MS as f64 / 1000.0)
+                        } else {
+                            String::new()
+                        })
+                        .arg(&accel)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    let Ok(mut child) = command.spawn() else {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    };
+                    let stdout = child.stdout.take();
+                    if let Ok(mut slot) = thread_child.lock() {
+                        *slot = Some(child);
+                    }
+                    if let Some(stdout) = stdout {
+                        use std::io::{BufRead, BufReader};
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            if thread_stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let Some(reading) = parse_helper_line(&line) else {
+                                continue;
+                            };
+                            if let Ok(mut hub) = hub().lock() {
+                                hub.subscribers
+                                    .retain(|_, sender| sender.send(reading).is_ok());
+                            }
+                        }
+                    }
+                    if let Ok(mut slot) = thread_child.lock()
+                        && let Some(mut child) = slot.take()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    for _ in 0..4 {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .ok();
+        self.stop = Some(stop);
+        self.child = Some(child_slot);
+        self.join = join;
+    }
+}
+
+/// Subscribe to shared sensor readings. One helper child serves every
+/// subscriber in the process.
+pub fn subscribe_tablet_helper(
+    mut on_reading: impl FnMut(HelperReading) + Send + 'static,
+) -> TabletSubscription {
+    let (sender, receiver) = mpsc::channel::<HelperReading>();
+    std::thread::Builder::new()
+        .name("tinshell-tablet-dispatch".to_string())
+        .spawn(move || {
+            while let Ok(reading) = receiver.recv() {
+                on_reading(reading);
+            }
+        })
+        .ok();
+    let mut hub = hub().lock().unwrap();
+    let id = hub.next;
+    hub.next += 1;
+    hub.subscribers.insert(id, sender);
+    hub.start_helper();
+    TabletSubscription { id }
+}
+
+impl Drop for TabletSubscription {
+    fn drop(&mut self) {
+        let join = if let Ok(mut hub) = hub().lock() {
+            hub.subscribers.remove(&self.id);
+            if hub.subscribers.is_empty() {
+                if let Some(stop) = hub.stop.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                if let Some(child) = hub.child.take()
+                    && let Ok(mut slot) = child.lock()
+                    && let Some(child) = slot.as_mut()
+                {
+                    let _ = child.kill();
+                }
+                hub.join.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(join) = join {
             let _ = join.join();
         }
     }
 }
 
-fn spawn_helper(
-    device: String,
-    accel: String,
-    poll: bool,
-    shared: Arc<Mutex<TabletWatchdog>>,
-) -> HelperHandle {
-    let stop = Arc::new(AtomicBool::new(false));
-    let child_slot = Arc::new(Mutex::new(None));
-    if !helper_spawning_enabled() {
-        return HelperHandle {
-            stop,
-            child: child_slot,
-            join: None,
-        };
+struct DebounceTicker {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DebounceTicker {
+    fn spawn(watchdog: Arc<Mutex<TabletWatchdog>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let join = std::thread::Builder::new()
+            .name("tinshell-tablet-debounce".to_string())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if let Ok(mut watchdog) = watchdog.lock() {
+                        let _ = watchdog.tick(Instant::now());
+                    }
+                }
+            })
+            .ok();
+        Self { stop, join }
     }
-    let thread_stop = stop.clone();
-    let thread_child = child_slot.clone();
-    let join = std::thread::Builder::new()
-        .name("tinshell-tablet-helper".to_string())
-        .spawn(move || {
-            while !thread_stop.load(Ordering::SeqCst) {
-                let mut command = Command::new("python3");
-                command
-                    .arg("-u")
-                    .arg("-c")
-                    .arg(HELPER_PY)
-                    .arg(&device)
-                    .arg(if poll {
-                        format!("poll:{:.2}", HELPER_POLL_MS as f64 / 1000.0)
-                    } else {
-                        String::new()
-                    })
-                    .arg(&accel)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                let Ok(mut child) = command.stdout(Stdio::piped()).spawn() else {
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                };
-                let stdout = child.stdout.take();
-                if let Ok(mut slot) = thread_child.lock() {
-                    *slot = Some(child);
-                }
-                if let Some(stdout) = stdout {
-                    use std::io::{BufRead, BufReader};
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        if thread_stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        if let Some(reading) = parse_helper_line(&line)
-                            && let Ok(mut watchdog) = shared.lock()
-                        {
-                            let now = Instant::now();
-                            watchdog.apply_reading(reading, now);
-                        }
-                    }
-                }
-                if let Ok(mut slot) = thread_child.lock()
-                    && let Some(mut child) = slot.take()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                for _ in 0..4 {
-                    if thread_stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
-        })
-        .ok();
-    HelperHandle {
-        stop,
-        child: child_slot,
-        join,
+}
+
+impl Drop for DebounceTicker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -455,7 +567,8 @@ struct TabletState {
     watchdog: Arc<Mutex<TabletWatchdog>>,
     started: bool,
     last_published: bool,
-    helper: Option<HelperHandle>,
+    helper: Option<TabletSubscription>,
+    ticker: Option<DebounceTicker>,
 }
 
 impl Default for TabletState {
@@ -465,6 +578,7 @@ impl Default for TabletState {
             started: false,
             last_published: false,
             helper: None,
+            ticker: None,
         }
     }
 }
@@ -486,6 +600,7 @@ impl TabletDomain {
                 started: false,
                 last_published: initial,
                 helper: None,
+                ticker: None,
             }),
         }
     }
@@ -511,19 +626,27 @@ impl Domain for TabletDomain {
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
         let state = self.state();
-        let current = state
+        let now = Instant::now();
+        let edges = state
             .watchdog
             .lock()
-            .map(|watchdog| watchdog.effective_tablet())
-            .unwrap_or(false);
-        if current == state.last_published {
-            return Vec::new();
+            .map(|mut watchdog| {
+                let _ = watchdog.tick(now);
+                watchdog.take_edges()
+            })
+            .unwrap_or_default();
+        let mut events = Vec::new();
+        for current in edges {
+            if current == state.last_published {
+                continue;
+            }
+            state.last_published = current;
+            events.push(DomainEvent::new(
+                "onTabletChange",
+                serde_json::json!({"event": [current]}),
+            ));
         }
-        state.last_published = current;
-        vec![DomainEvent::new(
-            "onTabletChange",
-            serde_json::json!({"event": [current]}),
-        )]
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -542,13 +665,13 @@ impl Domain for TabletDomain {
                 if !state.started {
                     state.started = true;
                     if helper_spawning_enabled() {
-                        let device = read_switch_device();
-                        let accel = read_accel_device();
                         let shared = Arc::clone(&state.watchdog);
-                        state.helper = Some(match find_event_device() {
-                            Some(event_device) => spawn_helper(event_device, accel, false, shared),
-                            None => spawn_helper(device, accel, true, shared),
-                        });
+                        state.helper = Some(subscribe_tablet_helper(move |reading| {
+                            if let Ok(mut watchdog) = shared.lock() {
+                                let _ = watchdog.apply_reading(reading, Instant::now());
+                            }
+                        }));
+                        state.ticker = Some(DebounceTicker::spawn(Arc::clone(&state.watchdog)));
                     }
                 }
                 Ok(Value::Null)
@@ -573,7 +696,7 @@ impl Domain for TabletDomain {
                         kind: AppletErrorKind::CallFailed,
                         message: "tablet watchdog lock poisoned".to_string(),
                     })?
-                    .set_override(mode);
+                    .set_override_at(mode, Instant::now());
                 Ok(Value::Null)
             }
             "tabletInfo" => {
@@ -798,5 +921,64 @@ mod tests {
             .unwrap();
         let events = domain.take_events();
         assert_eq!(events[0].value, serde_json::json!({"event": [false]}));
+    }
+    #[test]
+    fn debounce_tick_in_take_events_commits_trusted_fold_without_second_reading() {
+        let mut domain =
+            TabletDomain::with_watchdog(TabletWatchdog::new(TabletFallback::SwitchOnly));
+        let past = Instant::now() - Duration::from_secs(1);
+        domain
+            .state()
+            .watchdog
+            .lock()
+            .unwrap()
+            .apply_reading(reading(true, true, true, false), past);
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "onTabletChange");
+        assert_eq!(events[0].value, serde_json::json!({"event": [true]}));
+        assert!(domain.take_events().is_empty());
+        // Unfold exits immediately.
+        domain
+            .state()
+            .watchdog
+            .lock()
+            .unwrap()
+            .apply_reading(reading(false, true, false, true), Instant::now());
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, serde_json::json!({"event": [false]}));
+    }
+
+    #[test]
+    fn fresh_fold_waits_for_the_debounce_deadline_before_emitting() {
+        let mut domain =
+            TabletDomain::with_watchdog(TabletWatchdog::new(TabletFallback::SwitchOnly));
+        domain
+            .state()
+            .watchdog
+            .lock()
+            .unwrap()
+            .apply_reading(reading(true, true, true, false), Instant::now());
+        assert!(domain.take_events().is_empty());
+        {
+            let state = domain.state();
+            let mut watchdog = state.watchdog.lock().unwrap();
+            let deadline = watchdog.next_deadline().expect("debounce deadline");
+            let _ = watchdog.tick(deadline);
+        }
+        let events = domain.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].value, serde_json::json!({"event": [true]}));
+    }
+    #[test]
+    fn shared_helper_hub_refcounts_subscribers() {
+        let first = subscribe_tablet_helper(|_| {});
+        let second = subscribe_tablet_helper(|_| {});
+        assert_eq!(hub().lock().unwrap().subscribers.len(), 2);
+        drop(first);
+        assert_eq!(hub().lock().unwrap().subscribers.len(), 1);
+        drop(second);
+        assert!(hub().lock().unwrap().subscribers.is_empty());
     }
 }

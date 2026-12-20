@@ -1,12 +1,7 @@
 //! Tablet-mode watchdog and helper ingestion.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 
 /// Debounce before reporting entering tablet mode.
 pub const TABLET_DEBOUNCE_MS: u64 = 500;
@@ -255,89 +250,6 @@ fn parse_flag_token(token: &str, prefix: &str) -> Option<bool> {
     }
 }
 
-/// Python helper source with the accelerometer device substituted.
-pub fn helper_py(accel_device: &str) -> String {
-    const TEMPLATE: &str = r#"import fcntl, os, struct, sys, math, time
-fd = None
-sw = 0
-try:
-    fd = os.open(sys.argv[1], os.O_RDONLY)
-    buf = fcntl.ioctl(fd, 0x8010451b, b"\0"*16)
-    sw = 1 if struct.unpack("I", buf[:4])[0] & 0x2 else 0
-except OSError:
-    pass
-def rd(a):
-    try:
-        return int(open("/sys/bus/iio/devices/${accelDevice}/in_accel_%s_raw" % a).read())
-    except (OSError, ValueError):
-        return 0
-def read_sw():
-    global sw
-    if fd is None:
-        return
-    try:
-        b = fcntl.ioctl(fd, 0x8010451b, b"\0"*16)
-        sw = 1 if struct.unpack("I", b[:4])[0] & 0x2 else 0
-    except OSError:
-        pass
-def state():
-    x, y, z = rd("x"), rd("y"), rd("z")
-    mag = math.sqrt(x*x + y*y + z*z)
-    trust = 1 if 40 < mag < 260 else 0
-    tilted = 1 if (trust and abs(z)/mag > 0.5) else 0
-    lu = 1 if (trust and abs(y)/mag > 0.7 and abs(z)/mag < 0.5) else 0
-    return "SW:%d TRUST:%d TILT:%d LU:%d" % (sw, trust, tilted, lu)
-def emit():
-    try:
-        print(state(), flush=True)
-    except (BrokenPipeError, OSError):
-        raise SystemExit
-if len(sys.argv) > 2 and sys.argv[2].startswith("poll"):
-    interval = 0.5
-    if ":" in sys.argv[2]:
-        try:
-            interval = float(sys.argv[2].split(":", 1)[1])
-        except ValueError:
-            pass
-    if fd is None:
-        raise SystemExit
-    interval = max(interval, 0.05)
-    last = None
-    while True:
-        read_sw()
-        s = state()
-        if s != last:
-            last = s
-            emit()
-        time.sleep(interval)
-emit()
-while fd is not None:
-    data = os.read(fd, 24)
-    if len(data) < 24:
-        break
-    etype, ecode, evalue = struct.unpack_from("HHi", data, 16)
-    if etype == 0x03 and ecode == 0x05:
-        sw = evalue
-        emit()
-"#;
-    TEMPLATE.replace("${accelDevice}", accel_device)
-}
-
-/// Python helper arguments. `poll_ms` selects poll mode and its interval.
-pub fn helper_argv(device: &str, accel_device: &str, poll_ms: Option<u64>) -> Vec<String> {
-    let mut argv = vec![
-        "python3".to_string(),
-        "-u".to_string(),
-        "-c".to_string(),
-        helper_py(accel_device),
-        device.to_string(),
-    ];
-    if let Some(poll_ms) = poll_ms {
-        argv.push(format!("poll:{:.2}", poll_ms as f64 / 1000.0));
-    }
-    argv
-}
-
 /// Parse `/proc/bus/input/devices` text for the Asus switch event node.
 pub fn probe_switch_device_from(text: &str) -> String {
     for block in text.split("\n\n") {
@@ -405,100 +317,6 @@ pub fn find_accel_device() -> String {
     find_accel_device_in(Path::new("/sys/bus/iio/devices"))
 }
 
-/// Handle to a running helper child.
-pub struct HelperStream {
-    stopped: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl HelperStream {
-    /// Kill the helper and stop line delivery.
-    pub fn stop(mut self) {
-        self.stop_inner();
-    }
-
-    fn stop_inner(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-
-impl Drop for HelperStream {
-    fn drop(&mut self) {
-        self.stop_inner();
-    }
-}
-
-/// Spawn a helper process and deliver trimmed output lines to `on_line`.
-/// A child that exits is respawned after one second until the handle stops.
-pub fn spawn_helper_stream(
-    argv: &[String],
-    on_line: impl Fn(String) + Send + 'static,
-) -> std::io::Result<HelperStream> {
-    let argv = argv.to_vec();
-    let stopped = Arc::new(AtomicBool::new(false));
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let stopped_thread = Arc::clone(&stopped);
-    let child_thread = Arc::clone(&child_slot);
-    let reader = thread::spawn(move || {
-        while !stopped_thread.load(Ordering::SeqCst) {
-            if argv.is_empty() {
-                break;
-            }
-            let mut command = Command::new(&argv[0]);
-            command
-                .args(&argv[1..])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            if let Ok(mut child) = command.spawn() {
-                let Some(stdout) = child.stdout.take() else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                };
-                if let Ok(mut guard) = child_thread.lock() {
-                    *guard = Some(child);
-                }
-                for line in BufReader::new(stdout).lines() {
-                    if stopped_thread.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    match line {
-                        Ok(text) => on_line(text.trim().to_string()),
-                        Err(_) => break,
-                    }
-                }
-                if let Ok(mut guard) = child_thread.lock()
-                    && let Some(mut child) = guard.take()
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-            let mut waited = 0;
-            while waited < 1000 && !stopped_thread.load(Ordering::SeqCst) {
-                thread::sleep(std::time::Duration::from_millis(50));
-                waited += 50;
-            }
-        }
-    });
-    Ok(HelperStream {
-        stopped,
-        child: child_slot,
-        reader: Some(reader),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,19 +382,6 @@ mod tests {
     }
 
     #[test]
-    fn helper_argv_embeds_accel_and_poll_interval() {
-        let argv = helper_argv("/dev/input/event7", "iio:device2", Some(500));
-        assert_eq!(argv[0], "python3");
-        assert_eq!(argv[1], "-u");
-        assert_eq!(argv[2], "-c");
-        assert!(argv[3].contains("/sys/bus/iio/devices/iio:device2/in_accel_%s_raw"));
-        assert_eq!(argv[4], "/dev/input/event7");
-        assert_eq!(argv[5], "poll:0.50");
-        let event_mode = helper_argv("/dev/input/event15", "iio:device2", None);
-        assert_eq!(event_mode.len(), 5);
-    }
-
-    #[test]
     fn watchdog_latches_enter_debounces_and_exits_immediately() {
         let mut wd = TabletWatchdog::new(TabletFallback::NeverEnter);
         let (events, listener) = log();
@@ -620,16 +425,6 @@ mod tests {
         switch_only.tick(500);
         switch_only.apply_state(600, false, false, false, false);
         assert!(!switch_only.effective_tablet());
-    }
-
-    #[test]
-    fn dropping_the_helper_stream_stops_the_reader_and_child() {
-        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 2".to_string()];
-        let stream = spawn_helper_stream(&argv, |_| {}).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        let started = std::time::Instant::now();
-        drop(stream);
-        assert!(started.elapsed() < std::time::Duration::from_millis(800));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::DomainEvent;
 use super::workspaces::event_workspace_id;
@@ -17,11 +17,12 @@ pub fn watchers_enabled() -> bool {
     !cfg!(test) && std::env::var("TINSHELL_DEV").ok().as_deref() != Some("1")
 }
 
-/// One D-Bus signal watcher backed by `gdbus monitor`.
+/// One line-oriented OS watcher delivering parsed domain events.
 pub struct DbusWatch {
     receiver: Receiver<DomainEvent>,
     stop: Arc<AtomicBool>,
-    child: Child,
+    child: Option<Child>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DbusWatch {
@@ -37,8 +38,13 @@ impl DbusWatch {
 impl Drop for DbusWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -53,10 +59,126 @@ pub fn spawn_dbus_watch(destination: &str, member: &'static str) -> Option<DbusW
     if !watchers_enabled() {
         return None;
     }
-    spawn_command_watch(dbus_monitor_command(destination), member)
+    spawn_command_watch(dbus_monitor_command(destination), member, |_| {
+        Some(json!({"event": [true]}))
+    })
 }
 
-fn spawn_command_watch(mut command: Command, member: &'static str) -> Option<DbusWatch> {
+/// Watch `pactl subscribe` events and forward parsed lines.
+pub fn spawn_pactl_watch(
+    member: &'static str,
+    parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+) -> Option<DbusWatch> {
+    if !watchers_enabled() {
+        return None;
+    }
+    let mut command = Command::new("pactl");
+    command.arg("subscribe");
+    spawn_command_watch(command, member, parser)
+}
+
+/// Watch kernel backlight uevents and forward parsed lines.
+pub fn spawn_udev_backlight_watch(
+    member: &'static str,
+    parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+) -> Option<DbusWatch> {
+    if !watchers_enabled() {
+        return None;
+    }
+    let mut command = Command::new("udevadm");
+    command.args(["monitor", "--kernel", "--subsystem-match=backlight"]);
+    spawn_command_watch(command, member, parser)
+}
+
+/// Watch session-bus signals matching `rules` with `dbus-monitor`.
+pub fn spawn_session_dbus_watch(
+    rules: &[String],
+    member: &'static str,
+    parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+) -> Option<DbusWatch> {
+    if !watchers_enabled() {
+        return None;
+    }
+    let mut command = Command::new("dbus-monitor");
+    command.arg("--session");
+    for rule in rules {
+        command.arg(rule);
+    }
+    spawn_command_watch(command, member, parser)
+}
+
+/// Watch one file for settled changes: after the signature stops changing for
+/// `settle`, `reader` runs and its value is forwarded.
+pub fn spawn_file_watch(
+    path: std::path::PathBuf,
+    member: &'static str,
+    settle: Duration,
+    reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
+) -> Option<DbusWatch> {
+    if !watchers_enabled() {
+        return None;
+    }
+    spawn_file_watch_inner(path, member, settle, reader)
+}
+
+type FileSignature = (u64, i64, i64);
+type PendingFileWrite = (Option<FileSignature>, std::time::Instant);
+
+fn file_signature(path: &std::path::Path) -> Option<FileSignature> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.mtime(), metadata.mtime_nsec()))
+}
+
+fn spawn_file_watch_inner(
+    path: std::path::PathBuf,
+    member: &'static str,
+    settle: Duration,
+    reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
+) -> Option<DbusWatch> {
+    let (sender, receiver) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let join = std::thread::Builder::new()
+        .name(format!("tinshell-{member}-watch"))
+        .spawn(move || {
+            let mut settled = file_signature(&path);
+            let mut pending: Option<PendingFileWrite> = None;
+            while !thread_stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(25));
+                let current = file_signature(&path);
+                match &pending {
+                    Some((signature, deadline)) if *signature == current => {
+                        if std::time::Instant::now() >= *deadline {
+                            pending = None;
+                            settled = current;
+                            let value = reader(&path);
+                            if sender.send(DomainEvent::new(member, value)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ if settled != current => {
+                        pending = Some((current, std::time::Instant::now() + settle));
+                    }
+                    _ => pending = None,
+                }
+            }
+        })
+        .ok()?;
+    Some(DbusWatch {
+        receiver,
+        stop,
+        child: None,
+        join: Some(join),
+    })
+}
+
+fn spawn_command_watch(
+    mut command: Command,
+    member: &'static str,
+    mut parse: impl FnMut(&str) -> Option<Value> + Send + 'static,
+) -> Option<DbusWatch> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -67,7 +189,7 @@ fn spawn_command_watch(mut command: Command, member: &'static str) -> Option<Dbu
     let (sender, receiver) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
-    std::thread::Builder::new()
+    let join = std::thread::Builder::new()
         .name(format!("tinshell-{member}-watch"))
         .spawn(move || {
             let reader = BufReader::new(stdout);
@@ -81,10 +203,10 @@ fn spawn_command_watch(mut command: Command, member: &'static str) -> Option<Dbu
                 if line.trim().is_empty() {
                     continue;
                 }
-                if sender
-                    .send(DomainEvent::new(member, json!({"event": [true]})))
-                    .is_err()
-                {
+                let Some(value) = parse(&line) else {
+                    continue;
+                };
+                if sender.send(DomainEvent::new(member, value)).is_err() {
                     break;
                 }
             }
@@ -93,15 +215,35 @@ fn spawn_command_watch(mut command: Command, member: &'static str) -> Option<Dbu
     Some(DbusWatch {
         receiver,
         stop,
-        child,
+        child: Some(child),
+        join: Some(join),
     })
 }
 
 #[cfg(test)]
 pub(crate) fn spawn_test_watch(script: &str, member: &'static str) -> Option<DbusWatch> {
+    spawn_test_filtered_watch(script, member, |_| Some(json!({"event": [true]})))
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_filtered_watch(
+    script: &str,
+    member: &'static str,
+    parser: impl FnMut(&str) -> Option<Value> + Send + 'static,
+) -> Option<DbusWatch> {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
-    spawn_command_watch(command, member)
+    spawn_command_watch(command, member, parser)
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_file_watch(
+    path: std::path::PathBuf,
+    member: &'static str,
+    settle: Duration,
+    reader: impl Fn(&std::path::Path) -> Value + Send + 'static,
+) -> Option<DbusWatch> {
+    spawn_file_watch_inner(path, member, settle, reader)
 }
 
 /// One Hyprland socket2 workspace event watcher.
@@ -132,13 +274,19 @@ fn workspace_socket_path() -> Option<std::path::PathBuf> {
     Some(runtime.join("hypr").join(signature).join(".socket2.sock"))
 }
 
-/// Parse one socket2 line into a workspace event when it names one.
+/// Parse one socket2 line into a workspace event. Relevant lines without a
+/// numeric id carry a null id so consumers fall back to a fresh state fetch.
 pub fn workspace_event_from_line(line: &str) -> Option<DomainEvent> {
-    let id = event_workspace_id(line)??;
-    Some(DomainEvent::new(
-        "onWorkspaceEvents",
-        json!({"event": [id]}),
-    ))
+    match event_workspace_id(line)? {
+        Some(id) => Some(DomainEvent::new(
+            "onWorkspaceEvents",
+            json!({"event": [id]}),
+        )),
+        None => Some(DomainEvent::new(
+            "onWorkspaceEvents",
+            json!({"event": [null]}),
+        )),
+    }
 }
 
 /// Watch Hyprland's socket2 stream and reconnect with capped backoff.
@@ -194,15 +342,52 @@ pub fn spawn_workspace_watch() -> Option<WorkspaceWatch> {
 }
 
 #[cfg(test)]
+pub(crate) fn spawn_test_workspace_watch(script: &str) -> Option<WorkspaceWatch> {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("sh");
+    command.args(["-c", script]);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if thread_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(event) = workspace_event_from_line(&line)
+                && sender.send(event).is_err()
+            {
+                break;
+            }
+        }
+        let _ = child.wait();
+    });
+    Some(WorkspaceWatch { receiver, stop })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn workspace_event_lines_carry_only_named_workspace_ids() {
+    fn workspace_event_lines_keep_numeric_ids_and_null_fallback_markers() {
         let event = workspace_event_from_line("workspace>>7\n").expect("workspace event");
         assert_eq!(event.member, "onWorkspaceEvents");
         assert_eq!(event.value, json!({"event": [7]}));
-        assert!(workspace_event_from_line("workspace>>name").is_none());
+        let named = workspace_event_from_line("workspace>>special").expect("fallback event");
+        assert_eq!(named.value, json!({"event": [null]}));
+        let reload = workspace_event_from_line("configreload>>").expect("config reload event");
+        assert_eq!(reload.value, json!({"event": [null]}));
+        let mon = workspace_event_from_line("focusedmon>>DP-1,name").expect("focusedmon event");
+        assert_eq!(mon.value, json!({"event": [null]}));
         assert!(workspace_event_from_line("activewindow>>kitty").is_none());
     }
 
@@ -253,5 +438,43 @@ mod tests {
             spawn_dbus_watch("org.freedesktop.UPower.PowerProfiles", "onProfileChanged").is_none()
         );
         assert!(spawn_workspace_watch().is_none());
+        assert!(
+            spawn_file_watch(
+                std::path::PathBuf::from("/tmp/never-watched"),
+                "demo",
+                Duration::from_millis(10),
+                |_| json!(null)
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn filtered_test_watch_parses_lines_and_skips_unmatched_ones() {
+        let watch = spawn_test_filtered_watch("printf 'skip\\nkeep=7\\n'", "demoMember", |line| {
+            line.strip_prefix("keep=")
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .map(|id| json!({"event": [id]}))
+        })
+        .expect("filtered test watch spawns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events.extend(watch.drain());
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "demoMember");
+        assert_eq!(events[0].value, json!({"event": [7]}));
+    }
+
+    #[test]
+    fn workspace_fallback_lines_emit_null_markers() {
+        let event = workspace_event_from_line("workspace>>special").expect("fallback");
+        assert_eq!(event.value, json!({"event": [null]}));
+        let reload = workspace_event_from_line("configreload>>").expect("reload");
+        assert_eq!(reload.value, json!({"event": [null]}));
+        assert!(workspace_event_from_line("activewindow>>kitty").is_none());
     }
 }

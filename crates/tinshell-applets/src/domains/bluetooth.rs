@@ -4,18 +4,22 @@
 //! is persisted in the `bluetooth` state store and re-applied when the applet
 //! starts. Device enumeration lists the same rows in the same menu order.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 use tinshell_paths::{Paths, SystemEnv};
+use tinshell_services::dbus::{
+    DbusValue, HEADER_DESTINATION, HEADER_INTERFACE, HEADER_MEMBER, HEADER_PATH, HEADER_SENDER,
+    Message, SessionBus, TYPE_METHOD_CALL,
+};
 use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
-use super::probe::AsyncProbe;
 use super::{Domain, DomainEvent, unknown};
 
 pub const BLUEZ: &str = "org.bluez";
@@ -261,37 +265,6 @@ pub fn devices_from_objects(objects: &Value) -> Vec<BluetoothDevice> {
 /// exported D-Bus object and is left to a host that owns one.
 pub struct SystemBluetoothProvider;
 
-fn bluetooth_status_probe() -> &'static AsyncProbe<Value> {
-    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        AsyncProbe::new("bluetooth-status-probe", || {
-            let mut provider = SystemBluetoothProvider;
-            let status = if provider.is_enabled() {
-                BluetoothStatus {
-                    enabled: true,
-                    connected: provider.any_connected(),
-                }
-            } else {
-                BluetoothStatus {
-                    enabled: false,
-                    connected: false,
-                }
-            };
-            to_value(status, "bluetoothStatus").unwrap_or(Value::Null)
-        })
-    })
-}
-
-fn bluetooth_discovering_probe() -> &'static AsyncProbe<bool> {
-    static PROBE: OnceLock<AsyncProbe<bool>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        AsyncProbe::new("bluetooth-discovering-probe", || {
-            let mut provider = SystemBluetoothProvider;
-            provider.adapter_discovering()
-        })
-    })
-}
-
 impl BluetoothProvider for SystemBluetoothProvider {
     fn adapter_exists(&mut self) -> bool {
         let objects = managed_objects();
@@ -400,6 +373,247 @@ fn bluez_call(path: &str, iface: &str, method: &str, args: &[&str]) -> Bluetooth
     }
 }
 
+/// One incoming BlueZ agent method call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentCall {
+    pub member: String,
+    pub values: Vec<DbusValue>,
+}
+
+/// Transport behind the BlueZ Agent1 object.
+pub trait AgentLink: Send {
+    fn call(
+        &mut self,
+        member: &str,
+        signature: &str,
+        values: &[DbusValue],
+    ) -> Result<Vec<DbusValue>, String>;
+    fn read_call(&mut self, timeout: Duration) -> Result<Option<AgentCall>, String>;
+    fn reply(
+        &mut self,
+        call: &AgentCall,
+        signature: &str,
+        values: &[DbusValue],
+    ) -> Result<(), String>;
+}
+
+/// Reply for one Agent1 method under the NoInputNoOutput capability.
+pub fn agent_reply(member: &str) -> Result<(&'static str, Vec<DbusValue>), String> {
+    match member {
+        "RequestPinCode" => Ok(("s", vec![DbusValue::String("0000".to_string())])),
+        "RequestPasskey" => Ok(("u", vec![DbusValue::UInt32(0)])),
+        "Release"
+        | "Cancel"
+        | "DisplayPinCode"
+        | "DisplayPasskey"
+        | "RequestConfirmation"
+        | "RequestAuthorization"
+        | "AuthorizeService" => Ok(("", Vec::new())),
+        other => Err(format!("unknown agent method {other}")),
+    }
+}
+
+struct AgentCallEnvelope {
+    reply_serial: u32,
+    sender: String,
+}
+
+/// System-bus link variant retaining call metadata for method returns.
+pub struct SystemAgentBus {
+    bus: SessionBus,
+    pending: Option<AgentCallEnvelope>,
+}
+
+impl SystemAgentBus {
+    pub fn connect() -> Result<Self, String> {
+        let bus = SessionBus::connect_system().map_err(|error| error.to_string())?;
+        Ok(Self { bus, pending: None })
+    }
+}
+
+impl AgentLink for SystemAgentBus {
+    fn call(
+        &mut self,
+        member: &str,
+        signature: &str,
+        values: &[DbusValue],
+    ) -> Result<Vec<DbusValue>, String> {
+        let serial = self.bus.allocate_serial();
+        let message = Message::method_call(
+            serial,
+            BLUEZ,
+            BLUEZ_ROOT,
+            AGENT_MANAGER,
+            member,
+            signature,
+            values,
+        )
+        .map_err(|error| error.to_string())?;
+        self.bus.set_read_timeout(Duration::from_millis(500));
+        let reply = self.bus.call(&message).map_err(|error| error.to_string())?;
+        reply.body_values().map_err(|error| error.to_string())
+    }
+
+    fn read_call(&mut self, timeout: Duration) -> Result<Option<AgentCall>, String> {
+        self.bus.set_read_timeout(timeout);
+        let Some(message) = self.bus.read_message().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        if message.msg_type != TYPE_METHOD_CALL {
+            return Ok(None);
+        }
+        let path = message.header_string(HEADER_PATH).unwrap_or("");
+        let interface = message.header_string(HEADER_INTERFACE).unwrap_or("");
+        if path != AGENT_PATH || interface != "org.bluez.Agent1" {
+            return Ok(None);
+        }
+        let member = message
+            .header_string(HEADER_MEMBER)
+            .unwrap_or("")
+            .to_string();
+        let values = message.body_values().map_err(|error| error.to_string())?;
+        let sender = message
+            .header_string(HEADER_SENDER)
+            .unwrap_or("")
+            .to_string();
+        self.pending = Some(AgentCallEnvelope {
+            reply_serial: message.serial,
+            sender,
+        });
+        Ok(Some(AgentCall { member, values }))
+    }
+
+    fn reply(
+        &mut self,
+        call: &AgentCall,
+        signature: &str,
+        values: &[DbusValue],
+    ) -> Result<(), String> {
+        let Some(envelope) = self.pending.take() else {
+            return Ok(());
+        };
+        let _ = call;
+        let serial = self.bus.allocate_serial();
+        let mut message = Message::method_return(serial, envelope.reply_serial, signature, values)
+            .map_err(|error| error.to_string())?;
+        if !envelope.sender.is_empty() {
+            message = message.set_header(
+                HEADER_DESTINATION,
+                DbusValue::String(envelope.sender.clone()),
+            );
+        }
+        self.bus
+            .write_message(&message)
+            .map_err(|error| error.to_string())
+    }
+}
+
+enum AgentCommand {
+    Register,
+    Unregister,
+    Shutdown,
+}
+
+/// Background worker serving BlueZ AgentManager registration and callbacks.
+pub struct BlueZAgent {
+    sender: Sender<AgentCommand>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BlueZAgent {
+    pub fn spawn(link: Box<dyn AgentLink>) -> Self {
+        Self::spawn_lazy(move || Ok(link))
+    }
+
+    pub fn spawn_system() -> Self {
+        Self::spawn_lazy(|| {
+            SystemAgentBus::connect().map(|bus| Box::new(bus) as Box<dyn AgentLink>)
+        })
+    }
+
+    fn spawn_lazy(
+        build: impl FnOnce() -> Result<Box<dyn AgentLink>, String> + Send + 'static,
+    ) -> Self {
+        let (sender, receiver) = channel();
+        let join = std::thread::Builder::new()
+            .name("tinshell-bluez-agent".to_string())
+            .spawn(move || {
+                let mut builder = Some(build);
+                let mut link: Option<Box<dyn AgentLink>> = None;
+                loop {
+                    match receiver.try_recv() {
+                        Ok(AgentCommand::Register) => {
+                            if link.is_none()
+                                && let Some(build) = builder.take()
+                            {
+                                link = build().ok();
+                            }
+                            if let Some(link) = link.as_mut() {
+                                let _ = link.call(
+                                    "RegisterAgent",
+                                    "os",
+                                    &[
+                                        DbusValue::ObjectPath(AGENT_PATH.to_string()),
+                                        DbusValue::String(AGENT_CAPABILITY.to_string()),
+                                    ],
+                                );
+                                let _ = link.call(
+                                    "RequestDefaultAgent",
+                                    "o",
+                                    &[DbusValue::ObjectPath(AGENT_PATH.to_string())],
+                                );
+                            }
+                        }
+                        Ok(AgentCommand::Unregister) => {
+                            if let Some(link) = link.as_mut() {
+                                let _ = link.call(
+                                    "UnregisterAgent",
+                                    "o",
+                                    &[DbusValue::ObjectPath(AGENT_PATH.to_string())],
+                                );
+                            }
+                        }
+                        Ok(AgentCommand::Shutdown) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                    if let Some(link) = link.as_mut() {
+                        match link.read_call(Duration::from_millis(25)) {
+                            Ok(Some(call)) => {
+                                if let Ok((signature, values)) = agent_reply(&call.member) {
+                                    let _ = link.reply(&call, signature, &values);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+            })
+            .ok();
+        Self { sender, join }
+    }
+
+    pub fn register(&self) {
+        let _ = self.sender.send(AgentCommand::Register);
+    }
+
+    pub fn unregister(&self) {
+        let _ = self.sender.send(AgentCommand::Unregister);
+    }
+}
+
+impl Drop for BlueZAgent {
+    fn drop(&mut self) {
+        let _ = self.sender.send(AgentCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 struct BluetoothState {
     provider: Box<dyn BluetoothProvider>,
     store: StateStore,
@@ -407,10 +621,6 @@ struct BluetoothState {
 }
 
 impl BluetoothState {
-    fn enabled_value(&self) -> Option<bool> {
-        self.store.get(STORE_KEY).and_then(Value::as_bool)
-    }
-
     fn status(&mut self) -> BluetoothStatus {
         if !self.provider.is_enabled() {
             return BluetoothStatus {
@@ -424,18 +634,18 @@ impl BluetoothState {
             connected,
         }
     }
+}
 
-    fn dump_store(&self) -> String {
-        let value = match self.store.get(STORE_KEY) {
-            Some(Value::Bool(value)) => format!("{value}"),
-            Some(other) => other.to_string(),
-            None => "(unset)".to_string(),
-        };
-        format!(
-            "state.json: {}\nversion: 1\n{STORE_KEY}={value}",
-            self.store.path().display()
-        )
-    }
+fn dump_store(store: &StateStore) -> String {
+    let value = match store.get(STORE_KEY) {
+        Some(Value::Bool(value)) => format!("{value}"),
+        Some(other) => other.to_string(),
+        None => "(unset)".to_string(),
+    };
+    format!(
+        "state.json: {}\nversion: 1\n{STORE_KEY}={value}",
+        store.path().display()
+    )
 }
 
 fn default_store() -> StateStore {
@@ -454,9 +664,161 @@ fn store_at(path: PathBuf) -> StateStore {
     )
 }
 
+enum BtJob {
+    Status,
+    List,
+    Discovering,
+    AdapterExists,
+    SetEnabled(bool),
+    StartDiscovery,
+    StopDiscovery,
+    Connect(String),
+    Disconnect(String),
+    Remove(String),
+    Pair(String),
+}
+
+enum BtDone {
+    Status(BluetoothStatus),
+    Devices(Vec<BluetoothDevice>),
+    Discovering(bool),
+    AdapterExists(bool),
+    Action(BluetoothActionResult),
+    None,
+}
+
+struct BtJobResult {
+    op: &'static str,
+    done: BtDone,
+}
+
+struct BackgroundBluetooth {
+    sender: Sender<BtJob>,
+    receiver: Receiver<BtJobResult>,
+    pending: BTreeSet<&'static str>,
+    status: BluetoothStatus,
+    devices: Vec<BluetoothDevice>,
+    discovering: bool,
+    adapter_exists: bool,
+    store: StateStore,
+    agent: Option<BlueZAgent>,
+    agent_registered: bool,
+}
+
+fn agent_live() -> bool {
+    !cfg!(test) && std::env::var("TINSHELL_DEV").ok().as_deref() != Some("1")
+}
+
+impl BackgroundBluetooth {
+    fn new(provider: Box<dyn BluetoothProvider>, store: StateStore) -> Self {
+        let (job_tx, job_rx) = channel::<BtJob>();
+        let (done_tx, done_rx) = channel::<BtJobResult>();
+        let mut provider = provider;
+        std::thread::Builder::new()
+            .name("tinshell-bluetooth-worker".to_string())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    let (op, done) = match job {
+                        BtJob::Status => {
+                            let status = if provider.is_enabled() {
+                                BluetoothStatus {
+                                    enabled: true,
+                                    connected: provider.any_connected(),
+                                }
+                            } else {
+                                BluetoothStatus {
+                                    enabled: false,
+                                    connected: false,
+                                }
+                            };
+                            ("status", BtDone::Status(status))
+                        }
+                        BtJob::List => ("list", BtDone::Devices(provider.list_devices())),
+                        BtJob::Discovering => (
+                            "discovering",
+                            BtDone::Discovering(provider.adapter_discovering()),
+                        ),
+                        BtJob::AdapterExists => (
+                            "adapterExists",
+                            BtDone::AdapterExists(provider.adapter_exists()),
+                        ),
+                        BtJob::SetEnabled(on) => {
+                            provider.set_enabled(on);
+                            ("setEnabled", BtDone::None)
+                        }
+                        BtJob::StartDiscovery => {
+                            ("startDiscovery", BtDone::Action(provider.start_discovery()))
+                        }
+                        BtJob::StopDiscovery => {
+                            ("stopDiscovery", BtDone::Action(provider.stop_discovery()))
+                        }
+                        BtJob::Connect(path) => (
+                            "connectDevice",
+                            BtDone::Action(provider.connect_device(&path)),
+                        ),
+                        BtJob::Disconnect(path) => (
+                            "disconnectDevice",
+                            BtDone::Action(provider.disconnect_device(&path)),
+                        ),
+                        BtJob::Remove(path) => (
+                            "removeDevice",
+                            BtDone::Action(provider.remove_device(&path)),
+                        ),
+                        BtJob::Pair(path) => {
+                            ("pairDevice", BtDone::Action(provider.pair_device(&path)))
+                        }
+                    };
+                    if done_tx.send(BtJobResult { op, done }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            sender: job_tx,
+            receiver: done_rx,
+            pending: BTreeSet::new(),
+            status: BluetoothStatus {
+                enabled: false,
+                connected: false,
+            },
+            devices: Vec::new(),
+            discovering: false,
+            adapter_exists: true,
+            store,
+            agent: None,
+            agent_registered: false,
+        }
+    }
+
+    fn queue(&mut self, op: &'static str, job: BtJob) {
+        if self.pending.insert(op) {
+            let _ = self.sender.send(job);
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.queue("status", BtJob::Status);
+        self.queue("discovering", BtJob::Discovering);
+        self.queue("list", BtJob::List);
+    }
+
+    fn ensure_agent(&mut self) -> Option<&BlueZAgent> {
+        if self.agent.is_none() && agent_live() {
+            self.agent = Some(BlueZAgent::spawn_system());
+        }
+        self.agent.as_ref()
+    }
+}
+
+enum BluetoothInner {
+    Inline(BluetoothState),
+    Background(BackgroundBluetooth),
+}
+
 #[derive(Default)]
 pub struct BluetoothDomain {
-    inner: Option<BluetoothState>,
+    inner: Option<BluetoothInner>,
     events: Option<super::events::DbusWatch>,
 }
 
@@ -469,21 +831,65 @@ pub const BluetoothDomain: BluetoothDomain = BluetoothDomain {
 impl BluetoothDomain {
     pub fn with_provider(provider: Box<dyn BluetoothProvider>, store_path: PathBuf) -> Self {
         Self {
-            inner: Some(BluetoothState {
+            inner: Some(BluetoothInner::Inline(BluetoothState {
                 provider,
                 store: store_at(store_path),
                 agent_registered: false,
-            }),
+            })),
             events: None,
         }
     }
 
-    fn state(&mut self) -> &mut BluetoothState {
-        self.inner.get_or_insert_with(|| BluetoothState {
-            provider: Box::new(SystemBluetoothProvider),
-            store: default_store(),
-            agent_registered: false,
-        })
+    /// Build a domain whose provider calls run on a background worker.
+    pub fn with_background_provider(
+        provider: Box<dyn BluetoothProvider>,
+        store_path: PathBuf,
+    ) -> Self {
+        Self {
+            inner: Some(BluetoothInner::Background(BackgroundBluetooth::new(
+                provider,
+                store_at(store_path),
+            ))),
+            events: None,
+        }
+    }
+
+    fn inline(&mut self) -> Option<&mut BluetoothState> {
+        match &mut self.inner {
+            Some(BluetoothInner::Inline(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn background(&mut self) -> &mut BackgroundBluetooth {
+        if !matches!(self.inner, Some(BluetoothInner::Background(_))) {
+            let (provider, store): (Box<dyn BluetoothProvider>, StateStore) =
+                match self.inner.take() {
+                    Some(BluetoothInner::Inline(state)) => (state.provider, state.store),
+                    _ => (Box::new(SystemBluetoothProvider), default_store()),
+                };
+            self.inner = Some(BluetoothInner::Background(BackgroundBluetooth::new(
+                provider, store,
+            )));
+        }
+        match self.inner.as_mut() {
+            Some(BluetoothInner::Background(background)) => background,
+            _ => unreachable!("background state was just installed"),
+        }
+    }
+
+    fn store_mut(&mut self) -> &mut StateStore {
+        if self.inline().is_some() {
+            return &mut self.inline().unwrap().store;
+        }
+        &mut self.background().store
+    }
+
+    fn dump_store(&mut self) -> String {
+        if self.inline().is_some() {
+            return dump_store(&self.inline().unwrap().store);
+        }
+        dump_store(&self.background().store)
     }
 }
 
@@ -544,17 +950,65 @@ impl Domain for BluetoothDomain {
             .as_ref()
             .map(super::events::DbusWatch::drain)
             .unwrap_or_default();
-        let status = bluetooth_status_probe();
-        if status.take_completed()
-            && let Some(value) = status.cached()
+        if !events.is_empty()
+            && let Some(BluetoothInner::Background(background)) = &mut self.inner
         {
-            events.push(DomainEvent::new("bluetoothStatus", value));
+            background.refresh();
         }
-        let discovering = bluetooth_discovering_probe();
-        if discovering.take_completed()
-            && let Some(value) = discovering.cached()
-        {
-            events.push(DomainEvent::new("adapterDiscovering", Value::Bool(value)));
+        let mut done = Vec::new();
+        if let Some(BluetoothInner::Background(background)) = &mut self.inner {
+            while let Ok(result) = background.receiver.try_recv() {
+                done.push(result);
+            }
+        }
+        for result in done {
+            let Some(BluetoothInner::Background(background)) = &mut self.inner else {
+                break;
+            };
+            let op = result.op;
+            background.pending.remove(op);
+            match result.done {
+                BtDone::Status(status) => {
+                    background.status = status.clone();
+                    events.push(DomainEvent::new(
+                        "bluetoothStatus",
+                        to_value(status, "bluetoothStatus").unwrap_or(Value::Null),
+                    ));
+                }
+                BtDone::Devices(devices) => {
+                    background.devices = devices.clone();
+                    events.push(DomainEvent::new(
+                        "listBluetoothDevices",
+                        to_value(devices, "listBluetoothDevices").unwrap_or(Value::Null),
+                    ));
+                }
+                BtDone::Discovering(discovering) => {
+                    background.discovering = discovering;
+                    events.push(DomainEvent::new(
+                        "adapterDiscovering",
+                        Value::Bool(discovering),
+                    ));
+                }
+                BtDone::AdapterExists(exists) => {
+                    background.adapter_exists = exists;
+                    events.push(DomainEvent::new("adapterExists", Value::Bool(exists)));
+                }
+                BtDone::Action(result) => {
+                    let mut value = to_value(result, "bluetoothActionResult")
+                        .unwrap_or_else(|_| json!({"ok": false}));
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("action".to_string(), Value::String(op.to_string()));
+                    }
+                    events.push(DomainEvent::new("bluetoothActionResult", value));
+                    background.refresh();
+                }
+                BtDone::None => {
+                    if op == "setEnabled" {
+                        background.queue("adapterExists", BtJob::AdapterExists);
+                        background.refresh();
+                    }
+                }
+            }
         }
         events
     }
@@ -562,16 +1016,20 @@ impl Domain for BluetoothDomain {
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         match member {
             "bluetoothEnabledStore.path" => {
-                let path = self.state().store.path().to_string_lossy().to_string();
+                let path = if let Some(state) = self.inline() {
+                    state.store.path().to_string_lossy().to_string()
+                } else {
+                    self.background().store.path().to_string_lossy().to_string()
+                };
                 Ok(Value::String(path))
             }
             "bluetoothEnabledStore.get" => {
                 let key = string_arg(args, 0, "key")?;
-                let state = self.state();
                 let value = if key == STORE_KEY {
-                    state
-                        .enabled_value()
-                        .map(Value::Bool)
+                    self.store_mut()
+                        .get(STORE_KEY)
+                        .filter(|value| value.is_boolean())
+                        .cloned()
                         .unwrap_or(Value::Null)
                 } else {
                     Value::Null
@@ -587,15 +1045,22 @@ impl Domain for BluetoothDomain {
                         message: "bluetoothEnabledStore.set expects key and value".to_string(),
                     });
                 };
-                let accepted = self.state().store.set(&key, value);
+                let accepted = self.store_mut().set(&key, value);
                 Ok(Value::Bool(accepted))
             }
             "bluetoothEnabledStore.reload" => {
-                self.state().store.reload();
+                self.store_mut().reload();
                 Ok(Value::Null)
             }
-            "bluetoothEnabledStore.dump" => Ok(Value::String(self.state().dump_store())),
-            "isBluetoothEnabled" => Ok(Value::Bool(self.state().provider.is_enabled())),
+            "bluetoothEnabledStore.dump" => Ok(Value::String(self.dump_store())),
+            "isBluetoothEnabled" => {
+                if let Some(state) = self.inline() {
+                    return Ok(Value::Bool(state.provider.is_enabled()));
+                }
+                let background = self.background();
+                background.queue("status", BtJob::Status);
+                Ok(Value::Bool(background.status.enabled))
+            }
             "setBluetoothEnabled" => {
                 let Some(on) = args.first().and_then(Value::as_bool) else {
                     return Err(AppletError {
@@ -603,87 +1068,138 @@ impl Domain for BluetoothDomain {
                         message: "setBluetoothEnabled expects a boolean".to_string(),
                     });
                 };
-                self.state().provider.set_enabled(on);
+                if let Some(state) = self.inline() {
+                    state.provider.set_enabled(on);
+                } else {
+                    self.background().queue("setEnabled", BtJob::SetEnabled(on));
+                }
                 Ok(Value::Null)
             }
             "bluetoothStatus" => {
-                if self.inner.is_some() {
-                    let status = self.state().status();
+                if let Some(state) = self.inline() {
+                    let status = state.status();
                     return to_value(status, member);
                 }
-                Ok(bluetooth_status_probe()
-                    .get(Duration::from_millis(200))
-                    .unwrap_or_else(|| {
-                        to_value(
-                            BluetoothStatus {
-                                enabled: false,
-                                connected: false,
-                            },
-                            member,
-                        )
-                        .unwrap_or(Value::Null)
-                    }))
+                let background = self.background();
+                background.queue("status", BtJob::Status);
+                Ok(to_value(background.status.clone(), member).unwrap_or(Value::Null))
             }
             "subscribeBluetoothStatus" => Err(AppletError {
                 kind: AppletErrorKind::NoSample,
                 message: "bluetooth subscribeBluetoothStatus is a stream member".to_string(),
             }),
-            "adapterExists" => Ok(Value::Bool(self.state().provider.adapter_exists())),
+            "adapterExists" => {
+                if let Some(state) = self.inline() {
+                    return Ok(Value::Bool(state.provider.adapter_exists()));
+                }
+                let background = self.background();
+                background.queue("adapterExists", BtJob::AdapterExists);
+                Ok(Value::Bool(background.adapter_exists))
+            }
             "listBluetoothDevices" => {
-                let devices = self.state().provider.list_devices();
-                to_value(devices, member)
+                if let Some(state) = self.inline() {
+                    let devices = state.provider.list_devices();
+                    return to_value(devices, member);
+                }
+                let background = self.background();
+                background.queue("list", BtJob::List);
+                to_value(background.devices.clone(), member)
             }
             "adapterDiscovering" => {
-                if self.inner.is_some() {
-                    return Ok(Value::Bool(self.state().provider.adapter_discovering()));
+                if let Some(state) = self.inline() {
+                    return Ok(Value::Bool(state.provider.adapter_discovering()));
                 }
-                Ok(Value::Bool(
-                    bluetooth_discovering_probe()
-                        .get(Duration::from_millis(200))
-                        .unwrap_or(false),
-                ))
+                let background = self.background();
+                background.queue("discovering", BtJob::Discovering);
+                Ok(Value::Bool(background.discovering))
             }
             "startDiscovery" => {
-                let result = self.state().provider.start_discovery();
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.start_discovery();
+                    return to_value(result, member);
+                }
+                self.background()
+                    .queue("startDiscovery", BtJob::StartDiscovery);
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "stopDiscovery" => {
-                let result = self.state().provider.stop_discovery();
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.stop_discovery();
+                    return to_value(result, member);
+                }
+                self.background()
+                    .queue("stopDiscovery", BtJob::StopDiscovery);
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "connectDevice" => {
                 let path = string_arg(args, 0, "path")?;
-                let result = self.state().provider.connect_device(&path);
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.connect_device(&path);
+                    return to_value(result, member);
+                }
+                self.background()
+                    .queue("connectDevice", BtJob::Connect(path));
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "disconnectDevice" => {
                 let path = string_arg(args, 0, "path")?;
-                let result = self.state().provider.disconnect_device(&path);
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.disconnect_device(&path);
+                    return to_value(result, member);
+                }
+                self.background()
+                    .queue("disconnectDevice", BtJob::Disconnect(path));
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "removeDevice" => {
                 let path = string_arg(args, 0, "path")?;
-                let result = self.state().provider.remove_device(&path);
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.remove_device(&path);
+                    return to_value(result, member);
+                }
+                self.background().queue("removeDevice", BtJob::Remove(path));
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "pairDevice" => {
                 let path = string_arg(args, 0, "path")?;
-                let result = self.state().provider.pair_device(&path);
-                to_value(result, member)
+                if let Some(state) = self.inline() {
+                    let result = state.provider.pair_device(&path);
+                    return to_value(result, member);
+                }
+                self.background().queue("pairDevice", BtJob::Pair(path));
+                Ok(json!({"ok": true, "pending": true, "action": member}))
             }
             "registerAgent" => {
-                let state = self.state();
-                if !state.agent_registered {
-                    state.agent_registered = true;
-                    state.provider.register_agent();
+                if let Some(state) = self.inline() {
+                    if !state.agent_registered {
+                        state.agent_registered = true;
+                        state.provider.register_agent();
+                    }
+                    return Ok(Value::Null);
+                }
+                let background = self.background();
+                if !background.agent_registered {
+                    background.agent_registered = true;
+                    if let Some(agent) = background.ensure_agent() {
+                        agent.register();
+                    }
                 }
                 Ok(Value::Null)
             }
             "unregisterAgent" => {
-                let state = self.state();
-                if state.agent_registered {
-                    state.agent_registered = false;
-                    state.provider.unregister_agent();
+                if let Some(state) = self.inline() {
+                    if state.agent_registered {
+                        state.agent_registered = false;
+                        state.provider.unregister_agent();
+                    }
+                    return Ok(Value::Null);
+                }
+                let background = self.background();
+                if background.agent_registered {
+                    background.agent_registered = false;
+                    if let Some(agent) = background.agent.as_ref() {
+                        agent.unregister();
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -975,5 +1491,329 @@ mod tests {
             AppletErrorKind::UnknownPath
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    type AgentReplies = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<DbusValue>)>>>;
+
+    struct FakeAgentLink {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        incoming: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<AgentCall>>>,
+        replies: AgentReplies,
+    }
+
+    impl AgentLink for FakeAgentLink {
+        fn call(
+            &mut self,
+            member: &str,
+            _signature: &str,
+            _values: &[DbusValue],
+        ) -> Result<Vec<DbusValue>, String> {
+            self.calls.lock().unwrap().push(member.to_string());
+            Ok(Vec::new())
+        }
+        fn read_call(&mut self, _timeout: Duration) -> Result<Option<AgentCall>, String> {
+            let next = self.incoming.lock().unwrap().pop_front();
+            if next.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(next)
+        }
+        fn reply(
+            &mut self,
+            call: &AgentCall,
+            signature: &str,
+            values: &[DbusValue],
+        ) -> Result<(), String> {
+            let _ = call;
+            self.replies
+                .lock()
+                .unwrap()
+                .push((signature.to_string(), values.to_vec()));
+            Ok(())
+        }
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool, label: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn agent_worker_registers_default_agent_and_answers_callbacks() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let incoming =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = BlueZAgent::spawn(Box::new(FakeAgentLink {
+            calls: std::sync::Arc::clone(&calls),
+            incoming: std::sync::Arc::clone(&incoming),
+            replies: std::sync::Arc::clone(&replies),
+        }));
+        agent.register();
+        wait_until(
+            || {
+                let calls = calls.lock().unwrap();
+                calls.iter().any(|call| call == "RegisterAgent")
+                    && calls.iter().any(|call| call == "RequestDefaultAgent")
+            },
+            "register calls",
+        );
+        incoming.lock().unwrap().push_back(AgentCall {
+            member: "RequestConfirmation".to_string(),
+            values: vec![],
+        });
+        wait_until(|| replies.lock().unwrap().len() == 1, "confirmation reply");
+        assert_eq!(replies.lock().unwrap()[0], (String::new(), Vec::new()));
+        incoming.lock().unwrap().push_back(AgentCall {
+            member: "RequestPinCode".to_string(),
+            values: vec![],
+        });
+        wait_until(|| replies.lock().unwrap().len() == 2, "pin reply");
+        assert_eq!(
+            replies.lock().unwrap()[1],
+            ("s".to_string(), vec![DbusValue::String("0000".to_string())])
+        );
+        incoming.lock().unwrap().push_back(AgentCall {
+            member: "RequestPasskey".to_string(),
+            values: vec![],
+        });
+        wait_until(|| replies.lock().unwrap().len() == 3, "passkey reply");
+        assert_eq!(
+            replies.lock().unwrap()[2],
+            ("u".to_string(), vec![DbusValue::UInt32(0)])
+        );
+        assert_eq!(agent_reply("Release").unwrap(), ("", Vec::new()));
+        assert!(agent_reply("Bogus").is_err());
+        agent.unregister();
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call == "UnregisterAgent")
+            },
+            "unregister call",
+        );
+    }
+
+    struct BlockingBluetooth {
+        status: std::sync::Arc<std::sync::Mutex<BluetoothStatus>>,
+        devices: Vec<BluetoothDevice>,
+        list_started: std::sync::mpsc::Sender<()>,
+        list_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl BluetoothProvider for BlockingBluetooth {
+        fn adapter_exists(&mut self) -> bool {
+            true
+        }
+        fn is_enabled(&mut self) -> bool {
+            self.status.lock().unwrap().enabled
+        }
+        fn set_enabled(&mut self, _on: bool) {}
+        fn any_connected(&mut self) -> bool {
+            self.status.lock().unwrap().connected
+        }
+        fn list_devices(&mut self) -> Vec<BluetoothDevice> {
+            let _ = self.list_started.send(());
+            let _ = self
+                .list_release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2));
+            self.devices.clone()
+        }
+        fn adapter_discovering(&mut self) -> bool {
+            false
+        }
+        fn start_discovery(&mut self) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn stop_discovery(&mut self) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn connect_device(&mut self, _path: &str) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn disconnect_device(&mut self, _path: &str) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn remove_device(&mut self, _path: &str) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn pair_device(&mut self, _path: &str) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
+        fn register_agent(&mut self) {}
+        fn unregister_agent(&mut self) {}
+    }
+
+    fn test_store_path(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-bt-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("state.json")
+    }
+
+    #[test]
+    fn blocking_provider_work_runs_off_caller_path_and_emits_events() {
+        use std::time::{Duration, Instant};
+        let path = test_store_path("bg");
+        let store_dir = path.parent().unwrap().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut domain = BluetoothDomain::with_background_provider(
+            Box::new(BlockingBluetooth {
+                status: std::sync::Arc::new(std::sync::Mutex::new(BluetoothStatus {
+                    enabled: true,
+                    connected: false,
+                })),
+                devices: vec![device("Headphones", true, true)],
+                list_started: started_tx,
+                list_release: std::sync::Mutex::new(release_rx),
+            }),
+            path,
+        );
+        let began = Instant::now();
+        assert_eq!(domain.call("listBluetoothDevices", &[]).unwrap(), json!([]));
+        assert!(
+            began.elapsed() < Duration::from_millis(150),
+            "listBluetoothDevices blocked caller for {:?}",
+            began.elapsed()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("list worker started");
+        let began = Instant::now();
+        let connect = domain
+            .call("connectDevice", &[json!("/org/bluez/hci0/dev_Headphones")])
+            .unwrap();
+        assert_eq!(connect["pending"], true);
+        assert!(began.elapsed() < Duration::from_millis(150));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|event: &DomainEvent| event.member == "bluetoothActionResult")
+            && Instant::now() < deadline
+        {
+            events.extend(domain.take_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            events.iter().any(|event| {
+                event.member == "listBluetoothDevices"
+                    && event.value[0]["name"] == "Headphones"
+                    && event.value[0]["connected"] == true
+            }),
+            "device list event missing: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.member == "bluetoothActionResult"
+                    && event.value["action"] == "connectDevice"
+                    && event.value["ok"] == true
+            }),
+            "action result event missing: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn scripted_bluez_signal_refreshes_background_status() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let path = test_store_path("signal");
+        let store_dir = path.parent().unwrap().to_path_buf();
+        let status = Arc::new(Mutex::new(BluetoothStatus {
+            enabled: true,
+            connected: false,
+        }));
+        struct StaticBluetooth(Arc<Mutex<BluetoothStatus>>);
+        impl BluetoothProvider for StaticBluetooth {
+            fn adapter_exists(&mut self) -> bool {
+                true
+            }
+            fn is_enabled(&mut self) -> bool {
+                self.0.lock().unwrap().enabled
+            }
+            fn set_enabled(&mut self, _on: bool) {}
+            fn any_connected(&mut self) -> bool {
+                self.0.lock().unwrap().connected
+            }
+            fn list_devices(&mut self) -> Vec<BluetoothDevice> {
+                Vec::new()
+            }
+            fn adapter_discovering(&mut self) -> bool {
+                false
+            }
+            fn start_discovery(&mut self) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn stop_discovery(&mut self) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn connect_device(&mut self, _path: &str) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn disconnect_device(&mut self, _path: &str) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn remove_device(&mut self, _path: &str) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn pair_device(&mut self, _path: &str) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
+            fn register_agent(&mut self) {}
+            fn unregister_agent(&mut self) {}
+        }
+        let mut domain = BluetoothDomain::with_background_provider(
+            Box::new(StaticBluetooth(Arc::clone(&status))),
+            path,
+        );
+        domain.events = Some(
+            super::super::events::spawn_test_watch(
+                "sleep 0.15; printf 'signal\\n'",
+                "subscribeBluetoothStatus",
+            )
+            .expect("fake bluez watch spawns"),
+        );
+        let _ = domain.call("bluetoothStatus", &[]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_initial = false;
+        while !saw_initial && Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "bluetoothStatus" && event.value["enabled"] == true {
+                    saw_initial = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_initial, "initial bluetooth status event missing");
+        status.lock().unwrap().connected = true;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_connected = false;
+        while !saw_connected && Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "bluetoothStatus" && event.value["connected"] == true {
+                    saw_connected = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_connected, "bluez signal did not refresh status");
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 }

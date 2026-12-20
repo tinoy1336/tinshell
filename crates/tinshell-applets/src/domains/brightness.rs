@@ -1,13 +1,13 @@
 //! Screen backlight domain.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::commit::LatestCommit;
 use super::fs::{list_dir_entries, read_file_trimmed, run_bounded};
-use super::{Domain, unknown};
+use super::{Domain, DomainEvent, unknown};
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const PLACEHOLDER_SCREEN: u8 = 100;
@@ -78,10 +78,6 @@ pub fn read_screen_in(root: &str) -> f64 {
     screen
 }
 
-fn read_screen() -> f64 {
-    read_screen_in(BACKLIGHT_ROOT)
-}
-
 fn bad_arg(message: &str) -> AppletError {
     AppletError {
         kind: AppletErrorKind::BadArg,
@@ -106,13 +102,10 @@ fn write_via_logind(device: &BrightnessDevice, raw: u32) {
     let _ = run_bounded("busctl", &args, 1000);
 }
 
-fn brightness_commit() -> &'static LatestCommit<f64> {
-    static COMMIT: OnceLock<LatestCommit<f64>> = OnceLock::new();
-    COMMIT.get_or_init(|| {
-        LatestCommit::new("brightness-commit", |pct| {
-            apply_screen_brightness_in(BACKLIGHT_ROOT, pct, write_via_logind);
-        })
-    })
+fn seed_last(last: &Mutex<Option<f64>>, value: f64) {
+    if let Ok(mut slot) = last.lock() {
+        *slot = Some(value);
+    }
 }
 
 fn apply_screen_brightness_in(root: &str, pct: f64, mut write: impl FnMut(&BrightnessDevice, u32)) {
@@ -131,14 +124,107 @@ pub fn set_screen_brightness_in(root: &str, pct: f64) {
     apply_screen_brightness_in(root, pct, write_via_logind);
 }
 
-fn set_screen_brightness(pct: f64) {
-    if !pct.is_finite() {
-        return;
-    }
-    brightness_commit().submit(pct);
+/// True for kernel backlight uevent lines emitted by `udevadm monitor`.
+pub fn brightness_event_is_relevant(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("KERNEL[") && line.contains("backlight")
 }
 
-pub struct BrightnessDomain;
+struct BrightnessInner {
+    root: String,
+    last: Arc<Mutex<Option<f64>>>,
+    commit: LatestCommit<f64>,
+}
+
+impl BrightnessInner {
+    fn new(
+        root: String,
+        last: Option<f64>,
+        mut write: impl FnMut(&BrightnessDevice, u32) + Send + 'static,
+    ) -> Self {
+        let last = Arc::new(Mutex::new(last));
+        let commit_root = root.clone();
+        let commit_last = Arc::clone(&last);
+        let commit = LatestCommit::new("brightness-commit", move |pct: f64| {
+            let clamped = pct.clamp(0.0, 100.0);
+            apply_screen_brightness_in(&commit_root, clamped, |device, raw| write(device, raw));
+            seed_last(&commit_last, clamped.round());
+        });
+        Self { root, last, commit }
+    }
+
+    fn read(&self) -> f64 {
+        read_screen_in(&self.root)
+    }
+
+    fn observe(&self, screen: f64) -> Option<f64> {
+        let mut slot = self.last.lock().ok()?;
+        if *slot == Some(screen) {
+            return None;
+        }
+        *slot = Some(screen);
+        Some(screen)
+    }
+}
+
+#[derive(Default)]
+struct BrightnessDomainState {
+    inner: Option<BrightnessInner>,
+    events: Option<super::events::DbusWatch>,
+}
+
+impl BrightnessDomainState {
+    fn state(&mut self) -> &mut BrightnessInner {
+        self.inner.get_or_insert_with(|| {
+            let initial = read_screen_in(BACKLIGHT_ROOT);
+            BrightnessInner::new(BACKLIGHT_ROOT.to_string(), Some(initial), write_via_logind)
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct BrightnessDomain {
+    state: BrightnessDomainState,
+}
+
+#[allow(non_upper_case_globals)]
+pub const BrightnessDomain: BrightnessDomain = BrightnessDomain {
+    state: BrightnessDomainState {
+        inner: None,
+        events: None,
+    },
+};
+
+impl BrightnessDomain {
+    /// Build a domain reading devices under an explicit backlight root.
+    pub fn with_root(root: &str) -> Self {
+        let initial = read_screen_in(root);
+        Self {
+            state: BrightnessDomainState {
+                inner: Some(BrightnessInner::new(
+                    root.to_string(),
+                    Some(initial),
+                    write_via_logind,
+                )),
+                events: None,
+            },
+        }
+    }
+
+    /// Build a domain with an explicit backlight root and writer for tests.
+    pub fn with_root_writer(
+        root: &str,
+        write: impl FnMut(&BrightnessDevice, u32) + Send + 'static,
+    ) -> Self {
+        let initial = read_screen_in(root);
+        Self {
+            state: BrightnessDomainState {
+                inner: Some(BrightnessInner::new(root.to_string(), Some(initial), write)),
+                events: None,
+            },
+        }
+    }
+}
 
 impl Domain for BrightnessDomain {
     fn name(&self) -> &'static str {
@@ -149,12 +235,47 @@ impl Domain for BrightnessDomain {
         &["brightnessState", "setScreenBrightness"]
     }
 
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        if self.state.events.is_none() {
+            self.state.events =
+                super::events::spawn_udev_backlight_watch("brightnessState", |line| {
+                    brightness_event_is_relevant(line).then(|| json!({"event": [true]}))
+                });
+        }
+        let changed = !self
+            .state
+            .events
+            .as_ref()
+            .map(super::events::DbusWatch::drain)
+            .unwrap_or_default()
+            .is_empty();
+        if !changed {
+            return Vec::new();
+        }
+        let state = self.state.state();
+        let screen = state.read();
+        state
+            .observe(screen)
+            .map(|screen| {
+                vec![DomainEvent::new(
+                    "brightnessState",
+                    json!({"screen": screen}),
+                )]
+            })
+            .unwrap_or_default()
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("brightness", member);
         }
         match member {
-            "brightnessState" => Ok(json!({"screen": read_screen()})),
+            "brightnessState" => {
+                let state = self.state.state();
+                let screen = state.read();
+                state.observe(screen);
+                Ok(json!({"screen": screen}))
+            }
             "setScreenBrightness" => {
                 let pct = args
                     .first()
@@ -163,7 +284,7 @@ impl Domain for BrightnessDomain {
                 if !pct.is_finite() {
                     return Err(bad_arg("brightness must be finite"));
                 }
-                set_screen_brightness(pct);
+                self.state.state().commit.submit(pct);
                 Ok(Value::Null)
             }
             _ => unreachable!(),
@@ -348,5 +469,100 @@ mod tests {
             domain.call("nope", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
         );
+    }
+    #[test]
+    fn backlight_uevent_parser_accepts_kernel_backlight_lines() {
+        assert!(brightness_event_is_relevant(
+            "KERNEL[123.4] change /devices/pci0000/backlight/intel_backlight (backlight)"
+        ));
+        assert!(brightness_event_is_relevant(
+            "KERNEL[9.1] add /devices/platform/backlight/acpi_video0 (backlight)"
+        ));
+        assert!(!brightness_event_is_relevant(
+            "UDEV  [123.4] change /devices/x/backlight/intel_backlight (backlight)"
+        ));
+        assert!(!brightness_event_is_relevant(
+            "KERNEL[123.4] change /devices/x/drm/card0 (drm)"
+        ));
+        assert!(!brightness_event_is_relevant(""));
+    }
+
+    #[test]
+    fn scripted_uevent_event_pushes_fresh_brightness_state() {
+        let root = fixture_root();
+        let dev = root.join("intel_backlight");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("max_brightness"), "200").unwrap();
+        fs::write(dev.join("brightness"), "50").unwrap();
+        let root_text = root.to_str().unwrap().to_string();
+        let mut domain = BrightnessDomain::with_root(&root_text);
+        domain.state.events = Some(
+            super::super::events::spawn_test_filtered_watch(
+                "sleep 0.06; printf 'KERNEL[1] change /devices/x/backlight/intel_backlight (backlight)\\n'",
+                "brightnessState",
+                |line| brightness_event_is_relevant(line).then(|| json!({"event": [true]})),
+            )
+            .expect("fake udev watch spawns"),
+        );
+        fs::write(dev.join("brightness"), "100").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && std::time::Instant::now() < deadline {
+            events.extend(domain.take_events());
+            if events.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].member, "brightnessState");
+        assert_eq!(events[0].value, json!({"screen": 50.0}));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn own_write_seeds_reading_and_suppresses_duplicate_watch_event() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = fixture_root();
+        let dev = root.join("intel_backlight");
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("max_brightness"), "200").unwrap();
+        fs::write(dev.join("brightness"), "50").unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_for_writer = Arc::clone(&writes);
+        let writer_dev = dev.clone();
+        let root_text = root.to_str().unwrap().to_string();
+        let mut domain = BrightnessDomain::with_root_writer(&root_text, move |_, raw| {
+            fs::write(writer_dev.join("brightness"), raw.to_string()).unwrap();
+            writes_for_writer.fetch_add(1, Ordering::SeqCst);
+        });
+        domain.state.events = Some(
+            super::super::events::spawn_test_filtered_watch(
+                "sleep 0.15; printf 'KERNEL[1] change /devices/x/backlight/intel_backlight (backlight)\\n'",
+                "brightnessState",
+                |line| brightness_event_is_relevant(line).then(|| json!({"event": [true]})),
+            )
+            .expect("fake udev watch spawns"),
+        );
+        domain.call("setScreenBrightness", &[json!(45)]).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while writes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let mut duplicate = Vec::new();
+        while std::time::Instant::now() < deadline && duplicate.is_empty() {
+            duplicate.extend(domain.take_events());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            duplicate.is_empty(),
+            "own write should suppress the duplicate watcher event: {duplicate:?}"
+        );
+        assert_eq!(
+            domain.call("brightnessState", &[]).unwrap(),
+            json!({"screen": 45.0})
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

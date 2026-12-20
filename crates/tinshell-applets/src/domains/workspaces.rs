@@ -171,7 +171,18 @@ impl Domain for WorkspacesDomain {
             .as_ref()
             .map(super::events::WorkspaceWatch::drain)
             .unwrap_or_default();
+        let fallback = events.iter().any(|event| {
+            event
+                .value
+                .get("event")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| items.first())
+                .is_none_or(serde_json::Value::is_null)
+        });
         let probe = workspace_probe();
+        if fallback {
+            probe.request_now();
+        }
         if probe.take_completed()
             && let Some(active) = probe.cached()
         {
@@ -322,6 +333,32 @@ mod tests {
         assert_eq!(
             domain.call("nope", &[]).unwrap_err().kind,
             AppletErrorKind::UnknownPath
+        );
+    }
+    #[test]
+    fn fallback_workspace_event_is_preserved_and_requests_a_probe() {
+        let watch = super::super::events::spawn_test_workspace_watch(
+            "printf 'workspace>>special\\nfocusedmon>>DP-1,name\\n'",
+        )
+        .expect("fake workspace watch spawns");
+        let mut domain = WorkspacesDomain::with_provider(Box::new(FakeWorkspaces {
+            active: 4,
+            jumps: Arc::new(Mutex::new(Vec::new())),
+        }));
+        domain.events = Some(watch);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.len() < 2 && std::time::Instant::now() < deadline {
+            events.extend(domain.take_events());
+            if events.len() < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(events.len() >= 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.value == json!({"event": [null]}))
         );
     }
 }

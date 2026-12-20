@@ -65,12 +65,20 @@ pub trait Domain {
 
 /// Members whose payload is a stream event instead of a pulled value.
 pub const PUSH_MEMBERS: &[&str] = &[
+    "battery chargeThresholdStore.changed",
+    "battery pluggedSinceStore.changed",
+    "bluetooth adapterExists",
+    "bluetooth bluetoothActionResult",
+    "bluetooth listBluetoothDevices",
+    "bluetooth subscribeBluetoothStatus",
     "mpris mprisState",
     "power-profile onProfileChanged",
     "power-supply-events onPowerSupplyEvent",
     "tablet onTabletChange",
+    "wifi savedSsidList",
+    "wifi scanWifiNetworks",
     "wifi subscribeWifiStatus",
-    "bluetooth subscribeBluetoothStatus",
+    "wifi wifiActionResult",
     "workspaces fetchWorkspaceState",
     "workspaces onWorkspaceEvents",
 ];
