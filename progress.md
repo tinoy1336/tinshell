@@ -87,6 +87,16 @@
   writing. Snapshot version 2 manifests record created parent directories and
   file and symlink mtimes; rollback restores metadata and removes empty created
   directories while keeping pre-existing directories and unrelated files.
+- Production migration installed v2 user and root configuration, greeter
+  payloads and Hyprland rule fragments with `--no-boot`; v2
+  `tinshell-shell.service` is active and enabled, greetd stays enabled and
+  active, boot assets are untouched and the compositor reload reports no config
+  errors. Notification and portal names and the polkit agent are registered,
+  the existing dock state, config and user data were read in place, and the v1
+  checkout remains untouched. Backups and rollback commands are recorded under
+  `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and `-root`,
+  with critical login files under
+  `$XDG_STATE_HOME/tinshell-v2/migration-backup-20261219-175641`.
 - `<instance> debug frames` has host IPC, `tinshell-ipc` client and
   `tinshell-app::frame_log` tests covering option parsing, reply fields,
   percentile and missed-deadline boundaries, stall detection, atomic TSV append,
@@ -104,9 +114,10 @@
   and lock, system-bus polkit registration and authentication, live synthetic
   pointer and keyboard delivery on the user session, and real production
   session lock or shell restart.
-- Host service installation, compositor reload and host switchover have not
-  run. The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that file
-  supplied for the root install check.
+- Real PAM password login and lock, system-bus polkit authentication, live
+  synthetic pointer and keyboard delivery, a production session lock and a
+  service-unit shell restart remain post-migration checks; boot splash install
+  was not run because `/efi/grub/bgrt-splash.bmp` is absent.
 - Distinct-resolution lock cards were not proven in the nested compositor
   because both outputs shared the same `WAYLAND-1` metadata.
 - External inputs absent on this host: the Unicode emoji source and CLDR
@@ -117,9 +128,9 @@
 
 Complete the remaining live checks when desktop access is available: real PAM
 password login and lock, system-bus polkit authentication, live synthetic
-pointer and keyboard delivery, a real production session lock, and full host
-installation, compositor reload and host switchover. Provide the external emoji
-source and boot splash frame asset before running those gates on the host.
+pointer and keyboard delivery, and a real production session lock and shell
+restart. Provide the external emoji source and boot splash frame asset before
+running those gates on the host.
 Rerun `scripts/build-all.sh` after any crate source change so the release stamp
 stays current. Keep the 156 non-captured rows classified by disposition and add
 production tests where a non-captured state has no reference.

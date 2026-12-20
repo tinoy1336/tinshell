@@ -76,10 +76,22 @@ Known gaps:
   over 3 s; cleanup left zero dev layers while the production shell stayed
   active.
 - Live checks not exercised: real PAM password authentication for greeter login
-  and lock, system-bus polkit registration and authentication, live synthetic
-  pointer and keyboard delivery on the user session (including notification
-  popup click dismissal and dock pointer or touch delivery through libinput),
-  and real production session lock or shell restart.
+  and lock, system-bus polkit authentication, live synthetic pointer and
+  keyboard delivery on the user session (including notification popup click
+  dismissal and dock pointer or touch delivery through libinput), real
+  production session lock and shell restart through the service unit.
+- Production migration on this host installed v2 user and root configuration,
+  greeter payloads and Hyprland rule fragments with `--no-boot`; v2
+  `tinshell-shell.service` is active and enabled, greetd remains enabled and
+  active, boot assets are untouched and the compositor reload reports no config
+  errors. Notification and portal names and the polkit agent are registered;
+  the existing dock state, config and user data were read in place. Backups are
+  under `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and
+  `...-root`, with a critical-file copy under
+  `$XDG_STATE_HOME/tinshell-v2/migration-backup-20261219-175641`; rollback uses
+  `switchover.sh rollback --backup-dir` for the user snapshot and
+  `switchover.sh rollback --root-only --backup-dir` as root for the root
+  snapshot. The v1 checkout remains untouched.
 - Isolated staging rehearsal passed user install, root install, greeter deploy,
   boot splash install, setup dry run and switchover apply and rollback with
   scratch HOME, sysroot and fake tool wrappers. Root install preflights the
@@ -88,9 +100,8 @@ Known gaps:
   and switchover preflights root install before taking a snapshot. Snapshot
   manifests record created parent directories and file and symlink mtimes;
   rollback removes empty created directories and restores file and symlink
-  metadata while keeping pre-existing directories and unrelated files. Host
-  service installation, compositor reload and host switchover have not run.
-  The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
+  metadata while keeping pre-existing directories and unrelated files. The
+  host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 455 source files
   (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`);
@@ -674,15 +685,19 @@ Install, deploy and switchover rules:
 - `switchover.sh` preflights root install after the optional build and before
   creating a snapshot or writing user files, so a refusal exits non-zero with
   no backup, home or sysroot writes. It snapshots installed user paths, and
-  root paths when `--user-only` is absent, before installing. Backups live
-  under `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>` with `manifest.json`
-  and file blobs. Version 2 manifests record entries, `created_dirs` (parent
-  directories absent at snapshot time) and `mtime_ns` for files and symlinks;
-  version 1 manifests remain accepted. Restore verifies every blob digest,
-  restores file content, mode and mtime and symlink target and mtime, and
-  removes empty created directories deepest-first while keeping pre-existing
-  directories, non-empty created directories and unrelated files. `--dry-run`
-  writes nothing.
+  root paths when `--user-only` is absent, before installing. `--user-only`
+  runs as the session user and `--root-only` runs as root; full apply without
+  `TINSHELL_SYSROOT` refuses before writes so user files are never installed as
+  root and root install never starts unprivileged. `--no-boot` forwards to
+  `install-root.sh` and omits boot splash target paths from the snapshot.
+  Backups live under `$XDG_STATE_HOME/tinshell-v2/switchover/<timestamp>` with
+  `manifest.json` and file blobs. Version 2 manifests record entries,
+  `created_dirs` (parent directories absent at snapshot time) and `mtime_ns`
+  for files and symlinks; version 1 manifests remain accepted. Restore verifies
+  every blob digest, restores file content, mode and mtime and symlink target
+  and mtime, and removes empty created directories deepest-first while keeping
+  pre-existing directories, non-empty created directories and unrelated files.
+  `--dry-run` writes nothing.
 - `TINSHELL_SYSROOT` prefixes machine paths in root install checks; it is for
   staging only.
 
