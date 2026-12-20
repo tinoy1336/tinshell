@@ -25,7 +25,11 @@ pub mod router;
 #[cfg(test)]
 mod test_support;
 
-pub use client::{ClientError, exchange, send_call, send_request};
+pub use client::{
+    ClientError, DEBUG_FRAMES_MAX_SECONDS, DEBUG_FRAMES_TIMEOUT, REQUEST_TIMEOUT, SOCKET_TIMEOUT,
+    exchange, is_debug_frames_request, send_call, send_request, send_request_with_timeout,
+    timeout_for_request,
+};
 pub use frame::{MAX_FRAME_BYTES, PROTOCOL_VERSION, read_frame, write_frame};
 pub use protocol::{
     Call, ErrorKind, Reply, Request, Response, exit_code_for_reply, validate_namespace,

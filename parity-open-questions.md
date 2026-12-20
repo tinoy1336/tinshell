@@ -11,17 +11,23 @@ No conflict remains between tinshell v1 documentation and code. All 369
 captured reference scenarios compare with zero differing pixels against
 `harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
 production-path oracle renderers and pixel tests and 8 are slice-crate
-previews. The workspace test suite passes 1618 tests across 81 suites, with 3
+previews. The workspace test suite passes 1621 tests across 81 suites, with 3
 harness crate tests. The 156 manifest rows without a reference image carry an
 explicit disposition: 21 `covered-by-feature-test`, 134 `non-v1-parity`, 1
 `v2-only` and 0 `remaining-live-only`, with per-row evidence in
 `harness/README.md` and `parity.md`. `<instance> debug frames` and the state
-`frame-runs.tsv` log have host IPC and `tinshell-app::frame_log` tests for
-option parsing, reply fields, percentile and missed-deadline boundaries, stall
-handling, atomic append and isolated development state paths. Release binaries
-and their source stamp are current over 455 source files
-(`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`), and palette carriers are current at revision 2575377. The
-rulings below stay as recorded.
+`frame-runs.tsv` log have host IPC, `tinshell-ipc` client and
+`tinshell-app::frame_log` tests for option parsing, reply fields, percentile
+and missed-deadline boundaries, stall handling, atomic append, isolated
+development state paths, 60 s cap timeout selection (75 s for `debug frames`
+requests, 30 s for ordinary requests) and bounded timeout failure. An isolated
+v2 dev dock on the real Hyprland session measured 56 frames over 1.0 s at 56.0
+fps through the route path, wrote the TSV header and row, measured 1.33% idle
+CPU over 3 s, and left zero dev layers while the production shell stayed
+active. Release binaries and their source stamp are current over 455 source
+files (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`), and
+palette carriers are current at revision 2575377. The rulings below stay as
+recorded.
 
 Resolved status and remaining open items:
 

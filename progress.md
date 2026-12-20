@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1618 tests across 81 suites, with 3 harness crate tests.
+  passes 1621 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -17,13 +17,17 @@
   caps at 60 s, forces repaints at the fastest output refresh during a bounded
   run, records presented frame timestamps, reports interval statistics and a
   stall guard, and appends one row atomically to `frame-runs.tsv` under the
-  configured state directory.
-- Release binaries and their source stamp are current; `scripts/check-builds.sh`
-  exits 0 after `scripts/build-all.sh`. `scripts/check-palette.sh` exits 0 with
-  carriers current at revision 2575377. `scripts/check-emoji.sh` exits 2 without
-  its external Unicode and CLDR sources. `scripts/check-boot-splash.sh` exits 1
-  on this host because `/efi/grub/bgrt-splash.bmp` is missing; a prepared
-  `TINSHELL_SYSROOT` staging root passes its checks.
+  configured state directory. Client timeout selection allows 75 s for `debug
+  frames` requests, matching the host deferred reply bound, while ordinary
+  requests keep the 30 s bound.
+- Release binaries and their source stamp are current
+  (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`, 455
+  source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
+  `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
+  `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
+  `scripts/check-boot-splash.sh` exits 1 on this host because
+  `/efi/grub/bgrt-splash.bmp` is missing; a prepared `TINSHELL_SYSROOT` staging
+  root passes its checks.
 
 ## Architecture
 
@@ -83,11 +87,16 @@
   writing. Snapshot version 2 manifests record created parent directories and
   file and symlink mtimes; rollback restores metadata and removes empty created
   directories while keeping pre-existing directories and unrelated files.
-- `<instance> debug frames` has host IPC and `tinshell-app::frame_log` tests
-  covering option parsing, reply fields, percentile and missed-deadline
-  boundaries, stall detection, atomic TSV append, local timestamps and isolated
-  development state paths. Live compositor frame cadence measurement was not
-  exercised in this pass.
+- `<instance> debug frames` has host IPC, `tinshell-ipc` client and
+  `tinshell-app::frame_log` tests covering option parsing, reply fields,
+  percentile and missed-deadline boundaries, stall detection, atomic TSV append,
+  local timestamps, isolated development state paths, 60 s cap timeout selection,
+  slow replies and bounded timeout failure. Live measurement on the real
+  Hyprland session through the isolated v2 dev dock route reported 56 frames over
+  1.0 s at 56.0 fps (mean 17.8 ms, p50 17.6 ms, p95 18.5 ms, worst 32.6 ms, best
+  16.1 ms, 1 missed 60 Hz deadline, 0 missed 30 Hz deadlines), wrote the TSV
+  header and row under the isolated state path, measured 1.33% idle CPU over
+  3 s, and left zero dev layers while the production shell stayed active.
 
 ## Remaining gaps
 

@@ -91,7 +91,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1618 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1621 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -104,7 +104,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`, 455
+  (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`, 455
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -122,8 +122,18 @@ Verification run results:
   replacement and the isolated development state path. `tinshell-app::frame_log`
   tests cover duration parsing, window label selection, percentile and missed
   deadline boundaries, cycle reporting, stall detection, local ISO timestamps,
-  report formatting and output refresh period. Live compositor frame cadence was
-  not measured in this pass.
+  report formatting and output refresh period. `tinshell-ipc` client tests cover
+  the 60 s cap timeout selection (`debug frames` requests use 75 s; ordinary
+  requests keep 30 s; host socket threads use the 75 s deferred reply bound),
+  slow replies within an injected timeout, and bounded timeout failure against a
+  stalled peer.
+- Isolated development debug frames measurement mapped the v2 dev dock on the
+  real Hyprland session, ran `<instance> debug frames 1` through the route path,
+  and reported 56 frames over 1.0 s at 56.0 fps (mean 17.8 ms, p50 17.6 ms, p95
+  18.5 ms, worst 32.6 ms, best 16.1 ms, 1 missed 60 Hz deadline, 0 missed 30 Hz
+  deadlines). The isolated state path received the TSV header and matching row,
+  idle CPU measured 1.33% over 3 s, cleanup left zero dev layers and the
+  production shell stayed active.
 
 Live validation and rehearsal evidence:
 
