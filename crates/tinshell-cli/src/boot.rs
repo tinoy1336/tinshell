@@ -1,5 +1,6 @@
 //! Boot orchestrator and fallback fleet.
 
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,10 @@ use crate::common::{
 
 /// Default probe window in seconds for a booting shell.
 pub const PROBE_WINDOW_S: u64 = 45;
+
+const ARTIFACT_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const WARM_TIMEOUT: Duration = Duration::from_secs(300);
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 fn usage() -> &'static str {
     "usage: tinshell-boot boot|fleet"
@@ -182,6 +187,61 @@ fn spawn_shell_foreground(host: &std::path::Path) -> Result<Child, String> {
         .map_err(|error| format!("shell spawn failed: {error}"))
 }
 
+fn artifacts_current(root: &Path) -> bool {
+    let script = root.join("scripts/check-builds.sh");
+    if !script.is_file() {
+        return false;
+    }
+    output_timeout(
+        script.to_string_lossy().as_ref(),
+        &["--quiet"],
+        ARTIFACT_CHECK_TIMEOUT,
+    )
+    .is_ok_and(|output| output.status.success())
+}
+
+fn warm_artifacts(host_program: &str) -> bool {
+    match output_timeout(host_program, &["warm", "--set", "shell"], WARM_TIMEOUT) {
+        Ok(output) if output.status.success() => true,
+        Ok(_) => {
+            log("build warm FAILED - fallback fleet uses existing binaries");
+            false
+        }
+        Err(error) => {
+            log(&format!("build warm failed: {error}"));
+            false
+        }
+    }
+}
+
+fn fallback_mode(build_ok: bool) -> &'static str {
+    if build_ok { "dispatch" } else { "perapp" }
+}
+
+fn run_boot_prelude(
+    current: bool,
+    warm: impl FnOnce() -> bool,
+    spawn: impl FnOnce() -> Result<Child, String>,
+) -> (Result<Child, String>, bool) {
+    let build_ok = if current {
+        log("artifacts current - skipping warm");
+        true
+    } else {
+        log("artifacts stale - warming");
+        warm()
+    };
+    (spawn(), build_ok)
+}
+
+fn prepare_boot(
+    root: &Path,
+    host_program: &str,
+    spawn: impl FnOnce() -> Result<Child, String>,
+) -> (Result<Child, String>, bool) {
+    let current = artifacts_current(root);
+    run_boot_prelude(current, || warm_artifacts(host_program), spawn)
+}
+
 fn cmd_boot() -> i32 {
     let paths = match Paths::from_env() {
         Ok(paths) => paths,
@@ -194,29 +254,15 @@ fn cmd_boot() -> i32 {
         eprintln!("tinshell-boot: tinshell-host binary missing");
         return 1;
     };
+    let tree = crate::common::tree_root();
     let program = host.to_string_lossy().into_owned();
-    let build_ok = match output_timeout(
-        &program,
-        &["warm", "--set", "shell"],
-        Duration::from_secs(300),
-    ) {
-        Ok(output) if output.status.success() => true,
-        Ok(_) => {
-            log("build warm FAILED - fallback fleet uses existing binaries");
-            false
-        }
-        Err(error) => {
-            log(&format!("build warm failed: {error}"));
-            false
-        }
-    };
+    let (spawned, build_ok) = prepare_boot(&tree, &program, || spawn_shell_foreground(&host));
 
-    let mut child = match spawn_shell_foreground(&host) {
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             eprintln!("tinshell-boot: {error}");
-            let mode = if build_ok { "dispatch" } else { "perapp" };
-            fleet_engage(&paths, mode);
+            fleet_engage(&paths, fallback_mode(build_ok));
             return 0;
         }
     };
@@ -230,7 +276,7 @@ fn cmd_boot() -> i32 {
             healthy = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(HEALTH_POLL_INTERVAL);
     }
     if healthy {
         match child.wait() {
@@ -243,7 +289,7 @@ fn cmd_boot() -> i32 {
     }
     let _ = child.kill();
     let _ = child.wait();
-    let mode = if build_ok { "dispatch" } else { "perapp" };
+    let mode = fallback_mode(build_ok);
     log(&format!(
         "shell failed to answer within the probe window - fallback fleet ({mode})"
     ));
@@ -255,6 +301,94 @@ fn cmd_boot() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    fn artifacts_fixture(name: &str, check_ok: bool) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("tinshell-boot-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let checker = if check_ok { "/bin/true" } else { "/bin/false" };
+        std::os::unix::fs::symlink(checker, scripts.join("check-builds.sh")).unwrap();
+        root
+    }
+
+    #[test]
+    fn artifacts_current_follows_check_builds_exit_status() {
+        let current = artifacts_fixture("current", true);
+        assert!(artifacts_current(&current));
+        let _ = fs::remove_dir_all(&current);
+        let stale = artifacts_fixture("stale", false);
+        assert!(!artifacts_current(&stale));
+        let _ = fs::remove_dir_all(&stale);
+        let missing = artifacts_fixture("missing-check", true);
+        fs::remove_file(missing.join("scripts/check-builds.sh")).unwrap();
+        assert!(!artifacts_current(&missing));
+        let _ = fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn current_artifacts_skip_warm_and_spawn() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (spawned, build_ok) = run_boot_prelude(
+            true,
+            || {
+                events.borrow_mut().push("warm");
+                true
+            },
+            || {
+                events.borrow_mut().push("spawn");
+                Err("spawn stopped by test".to_string())
+            },
+        );
+        assert!(spawned.is_err());
+        assert!(build_ok);
+        assert_eq!(*events.borrow(), vec!["spawn"]);
+    }
+
+    #[test]
+    fn stale_artifacts_warm_once_before_spawn() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (spawned, build_ok) = run_boot_prelude(
+            false,
+            || {
+                events.borrow_mut().push("warm");
+                true
+            },
+            || {
+                events.borrow_mut().push("spawn");
+                Err("spawn stopped by test".to_string())
+            },
+        );
+        assert!(spawned.is_err());
+        assert!(build_ok);
+        assert_eq!(*events.borrow(), vec!["warm", "spawn"]);
+    }
+
+    #[test]
+    fn warm_failure_keeps_existing_fallback_mode() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (spawned, build_ok) = run_boot_prelude(
+            false,
+            || {
+                events.borrow_mut().push("warm");
+                false
+            },
+            || {
+                events.borrow_mut().push("spawn");
+                Err("spawn stopped by test".to_string())
+            },
+        );
+        assert!(spawned.is_err());
+        assert!(!build_ok);
+        assert_eq!(*events.borrow(), vec!["warm", "spawn"]);
+        assert_eq!(fallback_mode(build_ok), "perapp");
+        assert_eq!(fallback_mode(true), "dispatch");
+    }
 
     #[test]
     fn probe_window_honours_positive_override_and_defaults_to_45() {

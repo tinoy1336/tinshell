@@ -130,6 +130,12 @@
   16.1 ms, 1 missed 60 Hz deadline, 0 missed 30 Hz deadlines), wrote the TSV
   header and row under the isolated state path, measured 1.33% idle CPU over
   3 s, and left zero dev layers while the production shell stayed active.
+- `tinshell-boot boot` checks the artifact stamp and required binaries through
+  `scripts/check-builds.sh` before warming. Current artifacts skip the warm
+  build and spawn the shell immediately; stale or missing artifacts run
+  `tinshell-host warm --set shell` first and keep the existing warm-failure
+  per-app fallback. `scripts/build-all.sh` serializes concurrent builds with a
+  lock at `target/.build-all.lock`.
 
 ## Remaining gaps
 

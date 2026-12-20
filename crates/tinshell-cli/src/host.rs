@@ -36,8 +36,9 @@ use tinshell_promptd::app::PromptdApp;
 use tinshell_services::systemd;
 
 use crate::common::{
-    ALL_APPS, CANONICAL_ORDER, LAZY_APPS, LONG_RUNNING_APPS, SESSION_ENV, apply_session_env,
-    bin_path, hosted_by, live_instances, status_timeout, unit_active_state, valid_instance_name,
+    ALL_APPS, CANONICAL_ORDER, LAZY_APPS, LONG_RUNNING_APPS, LiveInstance, SESSION_ENV,
+    apply_session_env, bin_path, hosted_by, live_instances, status_timeout, unit_active_state,
+    valid_instance_name,
 };
 
 /// Options for the `start` subcommand.
@@ -718,6 +719,49 @@ fn run_namespaces(instance: &str) -> i32 {
     }
 }
 
+const SYSTEMCTL_USER_RESTART: [&str; 2] = ["--user", "restart"];
+const RESTART_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn restart_targets(live: &[LiveInstance], requested: Option<&str>) -> Vec<String> {
+    match requested {
+        Some(name) => vec![name.to_string()],
+        None => {
+            if live.iter().any(|item| item.name == "shell") {
+                vec!["shell".to_string()]
+            } else {
+                live.iter().map(|item| item.name.clone()).collect()
+            }
+        }
+    }
+}
+
+fn restart_unit(target: &str) -> Result<(), String> {
+    let unit = systemd::unit_name(target);
+    match status_timeout(
+        "systemctl",
+        &[SYSTEMCTL_USER_RESTART[0], SYSTEMCTL_USER_RESTART[1], &unit],
+        RESTART_TIMEOUT,
+    ) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("exit code {}", status.code().unwrap_or(1))),
+        Err(error) => Err(error),
+    }
+}
+
+fn restart_units(targets: &[String], mut restart: impl FnMut(&str) -> Result<(), String>) -> i32 {
+    let mut rc = 0;
+    for target in targets {
+        match restart(target) {
+            Ok(()) => println!("tinshell-host: restarted {target}"),
+            Err(error) => {
+                eprintln!("tinshell-host: restart of {target} failed: {error}");
+                rc = 1;
+            }
+        }
+    }
+    rc
+}
+
 fn run_restart(instance: Option<&str>) -> i32 {
     let paths = match Paths::from_env() {
         Ok(paths) => paths,
@@ -726,46 +770,12 @@ fn run_restart(instance: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let targets: Vec<String> = match instance {
-        Some(name) => vec![name.to_string()],
-        None => {
-            let live = live_instances(&paths);
-            if live.iter().any(|item| item.name == "shell") {
-                vec!["shell".to_string()]
-            } else {
-                live.into_iter().map(|item| item.name).collect()
-            }
-        }
-    };
+    let targets = restart_targets(&live_instances(&paths), instance);
     if targets.is_empty() {
         eprintln!("tinshell-host: no live instance to restart");
         return 1;
     }
-    let mut rc = 0;
-    for target in targets {
-        let unit = systemd::unit_name(&target);
-        match status_timeout(
-            "systemctl",
-            &["--user", "restart", &unit],
-            Duration::from_secs(20),
-        ) {
-            Ok(status) if status.success() => {
-                println!("tinshell-host: restarted {target}");
-            }
-            Ok(status) => {
-                eprintln!(
-                    "tinshell-host: restart of {target} failed with exit code {}",
-                    status.code().unwrap_or(1)
-                );
-                rc = 1;
-            }
-            Err(error) => {
-                eprintln!("tinshell-host: restart of {target} failed: {error}");
-                rc = 1;
-            }
-        }
-    }
-    rc
+    restart_units(&targets, restart_unit)
 }
 
 type BoolCallback<A> = Box<dyn FnMut(&mut A) -> bool>;
@@ -2910,5 +2920,56 @@ mod tests {
         presenter.presented.clear();
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
         assert!(presenter.presented.is_empty());
+    }
+
+    #[test]
+    fn restart_targets_prefer_shell_and_keep_live_order() {
+        let shell = LiveInstance {
+            name: "shell".to_string(),
+            namespaces: vec!["dock".to_string()],
+        };
+        let dock = LiveInstance {
+            name: "dock".to_string(),
+            namespaces: vec!["dock".to_string()],
+        };
+        let live = vec![dock.clone(), shell];
+        assert_eq!(restart_targets(&live, None), vec!["shell".to_string()]);
+        assert_eq!(
+            restart_targets(&live, Some("dock")),
+            vec!["dock".to_string()]
+        );
+        let others = vec![
+            LiveInstance {
+                name: "alpha".to_string(),
+                namespaces: Vec::new(),
+            },
+            dock,
+        ];
+        assert_eq!(
+            restart_targets(&others, None),
+            vec!["alpha".to_string(), "dock".to_string()]
+        );
+    }
+
+    #[test]
+    fn restart_units_run_in_order_and_keep_going_after_failure() {
+        let targets = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut seen = Vec::new();
+        let rc = restart_units(&targets, |target| {
+            seen.push(target.to_string());
+            match target {
+                "b" => Err("systemctl: timed out".to_string()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(rc, 1);
+        assert_eq!(seen, vec!["a", "b", "c"]);
+        assert_eq!(restart_units(&targets, |_| Ok(())), 0);
+    }
+
+    #[test]
+    fn restart_uses_user_systemctl_restart_with_twenty_second_timeout() {
+        assert_eq!(SYSTEMCTL_USER_RESTART, ["--user", "restart"]);
+        assert_eq!(RESTART_TIMEOUT, Duration::from_secs(20));
     }
 }

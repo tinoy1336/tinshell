@@ -529,12 +529,14 @@ Instance rules:
   with `error:` exits 1; JSON envelopes pass through with exit 0.
 - `tinshell-mode shell` reports `shell up` only after the instance answers.
   Status lists every live host and loaded lazy app.
-- `tinshell-boot boot` warms the workspace artifacts, spawns the shell in the
-  foreground, probes the `dock` namespace for up to 45 s, waits on a healthy
-  child and propagates its exit code. An unhealthy child is killed, the fallback
-  fleet starts in per-app units and the command exits 0 so the unit becomes
-  inactive and can be started again. `tinshell-boot fleet` waits one probe
-  window before starting missing apps.
+- `tinshell-boot boot` checks the workspace artifacts and source stamp through
+  `scripts/check-builds.sh`. Current artifacts skip the warm build and spawn
+  the shell in the foreground immediately; stale or missing artifacts run
+  `tinshell-host warm --set shell` first. It then probes the `dock` namespace
+  for up to 45 s, waits on a healthy child and propagates its exit code. An
+  unhealthy child is killed, the fallback fleet starts in per-app units and the
+  command exits 0 so the unit becomes inactive and can be started again.
+  `tinshell-boot fleet` waits one probe window before starting missing apps.
 
 Service names:
 
@@ -1007,7 +1009,8 @@ bash scripts/check-builds.sh --dry-run
 bash scripts/check-palette.sh
 ```
 
-`scripts/build-all.sh` writes the release stamp and binary artifacts;
+`scripts/build-all.sh` takes an exclusive lock at `target/.build-all.lock`
+while building and writing the release stamp and binary artifacts;
 `scripts/check-builds.sh` without `--dry-run` requires that stamp to match the
 current sources. Run `scripts/build-all.sh` before installing. Release
 binaries are stale when their stamp no longer matches the tree.

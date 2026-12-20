@@ -32,6 +32,13 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 command -v cargo >/dev/null 2>&1 || die "cargo is required"
+command -v flock >/dev/null 2>&1 || die "flock is required"
+lock="${TINSHELL_BUILD_LOCK:-$root/target/.build-all.lock}"
+mkdir -p "$(dirname -- "$lock")"
+exec 9>"$lock"
+if ! flock -w 600 9; then
+  die "timed out waiting for build lock $lock"
+fi
 if [ "$quiet" -eq 1 ]; then
   cargo build --offline --workspace --release --quiet --manifest-path "$root/Cargo.toml"
 else
