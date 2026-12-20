@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1710 tests across 81 suites, with 3 harness crate tests.
+  passes 1783 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`8c52034d2d9f2109586ba04b635c2f769934230a123ae2cfe08a4950d57b3cc5`, 457
+  (`8f76c129ba1bdc1ffaadaae0b77c378e88baae9aa42ccad05e95ec397f04da6d`, 457
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1689
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1783
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -127,7 +127,15 @@
   writes the final value, overflow auto mode closes after leave grace, panel
   close animation and idle delay and re-arms collapse when a hidden applet
   panel closes, and periodic applet probes run on coalesced background workers
-  with cached values.
+  with cached values. Applet domain watchers publish volume, brightness, MPRIS,
+  tablet, workspace, Wi-Fi, Bluetooth, battery-store and screengrab events with
+  a backend wake flag shared with the host loop, and Wi-Fi and Bluetooth
+  mutation calls return pending immediately while final results arrive as
+  action-result events; greeter strip unwraps MPRIS envelopes and eases live
+  values; shared media preview state syncs across Files, Media and Portal
+  processes and windows; files monitors poll on a bounded interval and catch
+  in-place writes; notification, launcher and promptd animations run on frame
+  deadlines; portal chooser preview revisions enter the host fingerprint.
 - Live applet parity fixes have crate tests for sleep-inhibit intent persistence,
   mount restore, failed-acquire rollback and dropped-provider cleanup; wifi
   NetworkManager D-Bus watch and pushed-status updates without waiting for the

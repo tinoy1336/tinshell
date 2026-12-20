@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1689 tests across 81 suites, with 3 harness crate tests.
+passes 1783 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 457 source files
-  (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`);
+  (`8f76c129ba1bdc1ffaadaae0b77c378e88baae9aa42ccad05e95ec397f04da6d`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -769,6 +769,10 @@ Host and boot:
   bounded. Host socket threads apply the same reply-wait selection to deferred
   replies, so interactive promptd replies are not cut off. Idle redraw gating
   and idle CPU stay unchanged after the run.
+- Service poll hooks and the host service box request an immediate wake when a
+  domain watcher or worker queues events. The host loop keeps a 25 ms idle poll
+  cap, so queued events drain on the next loop turn and frame deadlines select
+  their own bounded wait.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 
@@ -806,7 +810,9 @@ Notifications:
   no-icon, desktop-entry, theme-icon, image, actions, wrapped-body,
   long-summary, wrapped-action and hover-close states.
   Non-blocking session-bus reads buffer partial messages across polls, and
-  method replies set the destination header.
+  method replies set the destination header. Popup enter and exit transitions
+  and exit collapse advance on frame deadlines, and the app exposes its next
+  deadline to the host loop.
 
 Promptd:
 
@@ -821,7 +827,8 @@ Promptd:
 - Dialog layout and rendered frames are cached by geometry and visual
   fingerprint. Deadlines request a redraw only while a visible dialog's visual
   state differs from the last render, not on 16 ms worker polls. Window event
-  timestamps extrapolate from the last service tick.
+  timestamps extrapolate from the last service tick. The validation spinner
+  rotates on frame deadlines.
 - Caller-provided `cacheValid` chooses cache mode; absent value uses local
   `sudo -n -v`. Cache mode hides password and commits directly. The final cache
   re-check locks the dialog and blocks Escape. Caller-provided approve payload
@@ -850,6 +857,9 @@ Portal:
   accept, navigation, path edit, name focus, modal buttons, listing scroll,
   preview divider drag, filter dropdown open and option select, and the
   preview-pane open button through `WindowApplication` and the host bridge.
+  External shared preview store writes mark open chooser windows dirty through
+  a per-window preview revision folded into the host fingerprint, and the
+  chooser syncs preview settings before render.
 
 Launcher:
 
@@ -859,7 +869,8 @@ Launcher:
 - Insertion tries copy first; an uncertain target check keeps synthetic
   keystrokes off; missing `wtype` and `ydotool` degrades to copy only; terminal
   paste uses Ctrl+Shift+V. Calc answer rules drop echoed and decomposed results.
-  Emoji recents and ranking use the persisted recency store.
+  Emoji recents and ranking use the persisted recency store. Card height easing,
+  wheel scroll easing and the busy spinner advance on frame deadlines.
 
 Notes, files, annotate and media:
 
@@ -868,9 +879,14 @@ Notes, files, annotate and media:
   basename; the restore rule is registered before map and session poll does not
   sample before restore applies.
 - Files: older async enumeration cannot overwrite a newer view; directory
-  monitors are cancelled on destroy; reveal selects after listing. `files
+  monitors are cancelled on destroy; reveal selects after listing. The monitor
+  polls on a bounded interval, snapshots directory and child metadata to catch
+  in-place writes and directory replacement, and stops when cancelled. `files
   config set view.showHidden` refuses; `files toggle-hidden` writes state and
   re-filters every open window.
+- Shared media preview state syncs across processes and windows through the
+  store watcher: external file writes update open Files, Media and Portal
+  windows, and divider drags in one window update sibling windows.
 - Media: `open` loads exactly the named file; `ring` is the only folder ring;
   refused targets build no window and add no queue entry. Window titles stay
   `media` or `media-N` matching the cascade rule; natural artwork size does not
@@ -892,8 +908,12 @@ Greeter:
   or session lock in preview.
 - Volume and power-supply events bind locally in the greeter strip. Volume
   reports no sink before login; session domains read the applets socket; logind
-  power actions call directly. Deploy seeds an absent greeter config and
-  preserves an existing file unless forced.
+  power actions call directly. The strip unwraps MPRIS event envelopes, hides
+  the media cell when no player is present, extrapolates progress while
+  playing, eases values and cell fades, and requests volume only on a five
+  second safety poll. Greeter clock ticks align to wall time and recover from
+  wall jumps. Deploy seeds an absent greeter config and preserves an existing
+  file unless forced.
 - Login success kills the greeter compositor tree in order so the last frame
   stays until the session paints.
 
@@ -918,13 +938,21 @@ Dock and applets:
   motion updates volume and brightness display and targets immediately while
   live backend writes are throttled to one pending value per key at 33 ms on a
   single background writer thread; rapid drags coalesce to the latest value
-  and release commits the final value last. Overflow auto mode closes after
-  leave grace, panel close animation and overflow idle delay, and closing a
-  hidden applet panel opened from an auto-revealed band re-arms that collapse
-  deadline. Periodic applet probes (volume, workspaces, MPRIS, TLP, power
+  and release commits the final value last. Slider release eases to the settled
+  value. Overflow auto mode closes after leave grace, panel close animation and
+  overflow idle delay, and closing a hidden applet panel opened from an
+  auto-revealed band re-arms that collapse deadline.
+- Applet domains publish updates through `Backend::poll_updates`: volume,
+  brightness, MPRIS, tablet, workspaces, Wi-Fi, Bluetooth, battery store and
+  screengrab watchers or background workers queue events and set the shared
+  wake flag. Periodic safety probes (volume, workspaces, MPRIS, TLP, power
   profile, Wi-Fi, Bluetooth) run on background worker threads with cached
   values, request coalescing and completion notification so host ticks do not
-  wait on subprocesses.
+  wait on subprocesses. Wi-Fi and Bluetooth mutation calls return pending
+  immediately and deliver final results through action-result events. BlueZ
+  agent registration and the Wi-Fi scan cache run on background workers.
+  Screengrab publishes recording and show-dock state, `startRecording` returns
+  a bool result, and dock reports start failure and restores its visibility.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires
@@ -942,7 +970,9 @@ Dock and applets:
   hardware sources include sysfs and proc for battery, CPU, RAM, temperature,
   brightness, uptime and GPU state; NetworkManager D-Bus, BlueZ D-Bus, UPower
   power profiles, TLP, logind inhibit and power actions, tablet helper reading
-  `EVIOCGSW`, and uevents for power supply and backlight.
+  `EVIOCGSW`, and uevents for power supply and backlight. Dock clock notch and
+  text cross-fades, record blinks in parked overflow and menu spinners run on
+  frame deadlines.
 - External tools used: `grim`, `slurp`, `wf-recorder`, `wl-paste`, `wl-copy`,
   `qalc`, `notify-send`, `hyprctl`, `systemctl`, `systemd-run`, `loginctl`,
   `brightnessctl`, `ydotool`, `wtype`, `yad`, `zenity`, `sudo`, `python3` and
@@ -959,6 +989,8 @@ Keyboard and installer:
 
 - `keyboard.enabled` defaults to false in config defaults and the keyboard gate
   starts disabled.
+- The keyboard app consumes the shared tablet helper stream and releases its
+  subscription when disabled.
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
 
