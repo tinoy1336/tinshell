@@ -1,5 +1,7 @@
 //! Promptd app state, deferred command replies and host loop hooks.
 
+use std::time::Instant;
+
 use cairo::ImageSurface;
 use tinshell_app::{
     AppEnv, AppError, CommandRegistry, CommandResponder, CommandResult, ConfigApp, Service,
@@ -49,6 +51,7 @@ pub struct PromptdApp {
     pub now_ms: u64,
     pub pending_reply: Option<PendingReply>,
     render_cache: Option<CachedFrame>,
+    tick_anchor: Option<(u64, Instant)>,
     #[cfg(test)]
     render_builds: u64,
 }
@@ -70,6 +73,7 @@ impl PromptdApp {
             now_ms: 0,
             pending_reply: None,
             render_cache: None,
+            tick_anchor: None,
             #[cfg(test)]
             render_builds: 0,
         })
@@ -159,6 +163,7 @@ impl PromptdApp {
     /// Advance dialog timers and reply when the dialog settles.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        self.tick_anchor = Some((now_ms, Instant::now()));
         self.backend.set_now_ms(now_ms);
         if let Err(error) = self.backend.tick(now_ms) {
             self.finish_pending(Err(error));
@@ -180,6 +185,14 @@ impl PromptdApp {
         self.backend.cancel();
         self.drain_backend();
     }
+}
+
+fn extrapolated_now_ms(anchor: Option<(u64, Instant)>, fallback: u64) -> u64 {
+    let Some((base, instant)) = anchor else {
+        return fallback;
+    };
+    let elapsed = instant.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    base.saturating_add(elapsed)
 }
 
 fn answer_reply(kind: DialogCommandKind, answer: PromptAnswer) -> Reply {
@@ -232,7 +245,7 @@ impl WindowApplication for PromptdApp {
         if key != "dialog" {
             return;
         }
-        let now_ms = self.now_ms;
+        let now_ms = extrapolated_now_ms(self.tick_anchor, self.now_ms);
         let _ = self.handle_window_event(event, now_ms);
     }
 
@@ -276,5 +289,18 @@ impl ConfigApp for PromptdApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_timestamp_extrapolates_from_the_last_tick_anchor() {
+        let anchor = Some((100, Instant::now() - std::time::Duration::from_secs(1)));
+        let now = extrapolated_now_ms(anchor, 999);
+        assert!(now >= 1_100, "extrapolated timestamp was {now}");
+        assert_eq!(extrapolated_now_ms(None, 999), 999);
     }
 }
