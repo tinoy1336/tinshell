@@ -1756,13 +1756,11 @@ sit under `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and
 `switchover.sh rollback --root-only --backup-dir` as root for the root one;
 the release binaries were rebuilt and `tinshell-shell.service` restarted onto
 them; the fast boot path skipped the warm build (`tinshell-boot: artifacts
-current - skipping warm`) and reached the first dock IPC pong in 886 ms. Live
+current - skipping warm`) with no error, panic, failed or protocol lines. Live
 probes answered `dock ping`, `promptd ping`, `notifications dnd get`,
-`clipboard debug`, `applets volume volumeState`, `applets brightness
-brightnessState` and dock debug reads with dock pill 114x140 at 1318,8, menu
-560x296 at 440,302 and corner 160x160 at 0,0 mapped, clean shell journal,
-idle CPU 3.5% and rchar 23.1 KB/s over 10 s, and direct socket p50 latency
-0.14-0.17 ms. Real PAM authentication for promptd approval, greeter login and
+`clipboard debug` and dock debug reads with dock pill 114x140 at 1318,8, menu
+560x296 at 440,302 and corner 160x160 at 0,0 mapped, idle CPU 4.00% and rchar
+23.93 KB/s over 5 s, and direct socket p50 latency 0.14-0.18 ms. Real PAM authentication for promptd approval, greeter login and
 lock, system-bus polkit authentication, the fresh pi session sudo approval
 dialog, live pointer/keyboard hand tests and real production session lock
 remain.

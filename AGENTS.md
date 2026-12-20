@@ -85,11 +85,11 @@ Known gaps:
   `notifications dnd get`, `clipboard debug`, `applets volume volumeState`,
   `applets brightness brightnessState` and
   `dock debug focus|live|region|state|gc|overflow` without protocol errors.
-  The restart reached the first dock IPC pong in 886 ms with the journal
-  logging `tinshell-boot: artifacts current - skipping warm`;
-  `check-builds.sh --quiet` took 0.06 s. Idle host CPU measured 3.5% and `/proc/<pid>/io`
-  rchar 23.1 KB/s over 10 s; direct socket p50 latency measured 0.14-0.17 ms
-  across dock, promptd, notifications and clipboard probes.
+  The restart exited 0 with `NRestarts=0` and `ExecMainStatus=0`; the journal
+  logged `tinshell-boot: artifacts current - skipping warm` with no error,
+  panic, failed or protocol lines. Idle host CPU measured 4.00% and
+  `/proc/<pid>/io` rchar 23.93 KB/s over 5 s; direct socket p50 latency measured
+  0.14-0.18 ms across dock, promptd, notifications and clipboard probes.
 - Live checks not exercised: real PAM password authentication for promptd
   approval, greeter login and lock, system-bus polkit authentication, a fresh
   pi session sudo approval dialog, live synthetic pointer and keyboard

@@ -169,12 +169,11 @@
   scale-2 geometry (pill 114x140 at 1318,8, menu 560x296 at 440,302, corner
   160x160 at 0,0), closed empty input regions, `dock debug overflow` clean idle
   state (`revealed=false`, `overflowPanel=false`, no open panels), clean shell
-  journal and crash log startup line only. The fast boot path skipped the warm
-  build (`tinshell-boot: artifacts current - skipping warm`) and reached the
-  first dock IPC pong in 886 ms; `check-builds.sh --quiet` took 0.06 s. Direct
-  socket p50 latency measured 0.14-0.17 ms across dock, promptd, notifications
-  and clipboard probes. Idle host CPU measured 3.5% and rchar 23.1 KB/s over
-  10 s with the pointer outside the dock. Remaining live hand tests: volume and
+  journal with no error, panic, failed or protocol lines. The fast boot path
+  skipped the warm build (`tinshell-boot: artifacts current - skipping warm`).
+  Direct socket p50 latency measured 0.14-0.18 ms across dock, promptd,
+  notifications and clipboard probes. Idle host CPU measured 4.00% and rchar
+  23.93 KB/s over 5 s. Remaining live hand tests: volume and
   brightness drag smoothness and progressive lag, overflow click/drag and
   hover-reveal auto collapse, A-to-B panel animations, notification popup
   visual spacing/icon/close and click dismissal, sudo approval dialog in a
