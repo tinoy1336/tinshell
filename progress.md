@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1689 tests across 81 suites, with 3 harness crate tests.
+  passes 1710 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`, 457
+  (`8c52034d2d9f2109586ba04b635c2f769934230a123ae2cfe08a4950d57b3cc5`, 457
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -128,6 +128,15 @@
   close animation and idle delay and re-arms collapse when a hidden applet
   panel closes, and periodic applet probes run on coalesced background workers
   with cached values.
+- Live applet parity fixes have crate tests for sleep-inhibit intent persistence,
+  mount restore, failed-acquire rollback and dropped-provider cleanup; wifi
+  NetworkManager D-Bus watch and pushed-status updates without waiting for the
+  30 s poll; value-tick walking, deadband, first-reading adoption, absent and
+  hidden readings and frame deadlines for performance temperature and battery
+  wattage; overflow mode-change frames for hide, show and auto with reveal
+  deferral; and move-mode drag, snap persistence, double-click restore, held
+  pointer timeout suspension and margin-only in-place layer updates that keep
+  the window and pointer route.
 - `<instance> debug frames` has host IPC, `tinshell-ipc` client and
   `tinshell-app::frame_log` tests covering option parsing, reply fields,
   percentile and missed-deadline boundaries, stall detection, atomic TSV append,
