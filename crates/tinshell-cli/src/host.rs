@@ -1078,11 +1078,13 @@ struct ActiveFrameRun {
 }
 
 impl ActiveFrameRun {
-    fn record_presented(&mut self, at: Instant, period: Duration) {
+    fn record_presented(&mut self, at: Instant, period: Duration, render_cost: Duration) {
         if let FrameRecord::Stalled(delta_us) = self.recorder.record(at) {
             self.stall_note = Some(frame_log::stall_note(delta_us));
         }
-        self.next_due = Some(at + period);
+        // Start the next repaint early enough that render time does not add to
+        // the display period once the instance keeps up.
+        self.next_due = Some(at + period.saturating_sub(render_cost));
     }
 }
 
@@ -1792,8 +1794,9 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
                 }
             } else {
                 let mut presented_here = Vec::new();
+                let render_started = Instant::now();
                 match bridge.present_dirty_with(runtime, &mut window_app, |id| {
-                    presented_here.push((id, Instant::now()));
+                    presented_here.push((id, render_started, Instant::now()));
                 }) {
                     Ok(_) => presented.extend(presented_here),
                     Err(error) => {
@@ -1806,13 +1809,14 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
     for app in removed {
         window_bridges.remove(&app);
     }
-    for (window, at) in presented {
+    for (window, render_started, at) in presented {
         for run in frame_runs
             .iter_mut()
             .filter(|run| run.target.window == window)
         {
             let period = run.frame_period.unwrap_or(period);
-            run.record_presented(at, period);
+            let render_cost = at.saturating_duration_since(render_started);
+            run.record_presented(at, period, render_cost);
         }
     }
 }

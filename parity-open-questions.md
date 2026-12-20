@@ -20,7 +20,7 @@ explicit disposition: 21 `covered-by-feature-test`, 134 `non-v1-parity`, 1
 option parsing, reply fields, percentile and missed-deadline boundaries, stall
 handling, atomic append and isolated development state paths. Release binaries
 and their source stamp are current over 455 source files
-(`ce0b8c176a1d588d1a8fdb562550f23a1dee03b6ab5b2ac3c28853307003d10c`), and palette carriers are current at revision 2575377. The
+(`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`), and palette carriers are current at revision 2575377. The
 rulings below stay as recorded.
 
 Resolved status and remaining open items:

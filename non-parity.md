@@ -62,7 +62,7 @@ capture limit in `harness/README.md`. The generator scripts and the Rust
 `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
 Palette carriers are current and `scripts/check-palette.sh` exits 0. Release
 binaries and their source stamp are current over 455 source files
-(`ce0b8c176a1d588d1a8fdb562550f23a1dee03b6ab5b2ac3c28853307003d10c`), so
+(`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`), so
 `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`, which must
 rerun after any crate source change. `scripts/check-emoji.sh` exits 2 without
 an external Unicode emoji source and `scripts/check-boot-splash.sh` exits 1
