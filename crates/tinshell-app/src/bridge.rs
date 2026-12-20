@@ -86,6 +86,15 @@ pub trait WindowPresenter {
     ) -> Result<(), HostError>;
     fn set_visible(&mut self, window: WindowId, visible: bool) -> Result<(), HostError>;
     fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError>;
+    /// Update an existing window in place when its role allows it. Returning
+    /// false asks the bridge to recreate the window from the new spec.
+    fn update_window_spec(
+        &mut self,
+        _window: WindowId,
+        _spec: &WindowSpec,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
     /// Drop the duplicate-frame check so the next present commits a buffer.
     fn force_next_frame(&mut self, _window: WindowId) -> Result<(), HostError> {
         Ok(())
@@ -131,6 +140,14 @@ impl WindowPresenter for Runtime {
 
     fn destroy_window(&mut self, window: WindowId) -> Result<(), HostError> {
         Runtime::destroy_window(self, window)
+    }
+
+    fn update_window_spec(
+        &mut self,
+        window: WindowId,
+        spec: &WindowSpec,
+    ) -> Result<bool, HostError> {
+        Runtime::update_window_spec(self, window, spec)
     }
 
     fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
@@ -367,17 +384,28 @@ impl WindowBridge {
             wanted.insert(binding.key.clone(), binding);
         }
 
-        let stale: Vec<WindowId> = self
-            .windows
-            .iter()
-            .filter(|(_, bound)| match wanted.get(&bound.key) {
-                Some(binding) => binding.spec != bound.spec,
-                None => true,
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let mut stale: Vec<WindowId> = Vec::new();
+        let mut updates: Vec<(WindowId, WindowSpec)> = Vec::new();
+        for (id, bound) in &self.windows {
+            match wanted.get(&bound.key) {
+                None => stale.push(*id),
+                Some(binding) if binding.spec != bound.spec => {
+                    updates.push((*id, binding.spec.clone()));
+                }
+                Some(_) => {}
+            }
+        }
         for id in stale {
             self.remove_window(presenter, id)?;
+        }
+        for (id, spec) in updates {
+            if presenter.update_window_spec(id, &spec)? {
+                if let Some(bound) = self.windows.get_mut(&id) {
+                    bound.spec = spec;
+                }
+            } else {
+                self.remove_window(presenter, id)?;
+            }
         }
 
         let mut outputs = presenter.outputs();
@@ -591,7 +619,8 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use tinshell_window::{
-        Anchors, Layer, LayerSurfaceSpec, SessionLockSpec, SurfaceDimension, WindowSizeRules,
+        Anchors, Layer, LayerSurfaceSpec, Margins, SessionLockSpec, SurfaceDimension,
+        WindowSizeRules,
     };
 
     struct FakePresenter {
@@ -603,6 +632,8 @@ mod tests {
         presented: Vec<(WindowId, i32, i32)>,
         destroyed: Vec<WindowId>,
         regions: Vec<(WindowId, InputRegion)>,
+        updated: Vec<(WindowId, WindowSpec)>,
+        accept_updates: bool,
         log: Rc<RefCell<Vec<String>>>,
     }
 
@@ -617,6 +648,8 @@ mod tests {
                 presented: Vec::new(),
                 destroyed: Vec::new(),
                 regions: Vec::new(),
+                updated: Vec::new(),
+                accept_updates: false,
                 log: Rc::new(RefCell::new(Vec::new())),
             }
         }
@@ -675,12 +708,25 @@ mod tests {
             self.log.borrow_mut().push(format!("destroy:{}", window.0));
             Ok(())
         }
+
+        fn update_window_spec(
+            &mut self,
+            window: WindowId,
+            spec: &WindowSpec,
+        ) -> Result<bool, HostError> {
+            if !self.accept_updates {
+                return Ok(false);
+            }
+            self.updated.push((window, spec.clone()));
+            Ok(true)
+        }
     }
 
     struct FakeApp {
         keys: Vec<String>,
         events: Vec<(String, String)>,
         rendered: Vec<(String, u32, u32, f64)>,
+        layer_margins: i32,
     }
 
     impl FakeApp {
@@ -689,6 +735,7 @@ mod tests {
                 keys: keys.iter().map(|key| (*key).to_string()).collect(),
                 events: Vec::new(),
                 rendered: Vec::new(),
+                layer_margins: 0,
             }
         }
     }
@@ -707,7 +754,8 @@ mod tests {
                         WindowSpec::layer(
                             LayerSurfaceSpec::new("test-layer", Layer::Overlay)
                                 .anchors(Anchors::TOP)
-                                .size(SurfaceDimension::Px(30), SurfaceDimension::Px(10)),
+                                .size(SurfaceDimension::Px(30), SurfaceDimension::Px(10))
+                                .margins(Margins::all(self.layer_margins)),
                         )
                     } else {
                         let _ = index;
@@ -1188,6 +1236,74 @@ mod tests {
         assert_eq!(app.rendered.len(), rendered + 1);
         assert_eq!(presenter.presented.len(), presented + 1);
         assert!(!bridge.has_dirty());
+    }
+
+    #[test]
+    fn margin_only_update_keeps_window_identity_and_pointer_route() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        assert_eq!(presenter.created.len(), 1);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+
+        app.layer_margins = 44;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1);
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(bridge.window_id("layer"), Some(id));
+        assert_eq!(presenter.updated.len(), 1);
+        assert_eq!(presenter.updated[0].0, id);
+        assert_eq!(
+            presenter.updated[0].1,
+            WindowSpec::layer(
+                LayerSurfaceSpec::new("test-layer", Layer::Overlay)
+                    .anchors(Anchors::TOP)
+                    .size(SurfaceDimension::Px(30), SurfaceDimension::Px(10))
+                    .margins(Margins::all(44))
+            )
+        );
+
+        assert!(
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Pointer {
+                        window: id,
+                        kind: PointerKind::Motion,
+                        source: crate::event::InputSource::Pointer,
+                        x: 8.0,
+                        y: 4.0,
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            app.events
+                .last()
+                .map(|(key, label)| (key.as_str(), label.as_str())),
+            Some(("layer", "pointer"))
+        );
+
+        presenter.accept_updates = false;
+        app.layer_margins = 60;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.destroyed, vec![id]);
+        assert_eq!(presenter.created.len(), 2);
+        assert_ne!(bridge.window_id("layer"), Some(id));
     }
 
     #[test]

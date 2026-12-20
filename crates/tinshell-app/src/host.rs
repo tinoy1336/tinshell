@@ -434,6 +434,50 @@ pub(crate) fn set_buffer_scale(
     Ok(())
 }
 
+fn layer_margin_only_update(
+    old: &tinshell_window::LayerSurfaceSpec,
+    new: &tinshell_window::LayerSurfaceSpec,
+) -> bool {
+    old.namespace == new.namespace
+        && old.layer == new.layer
+        && old.anchors == new.anchors
+        && old.exclusive_zone == new.exclusive_zone
+        && old.keyboard == new.keyboard
+        && old.width == new.width
+        && old.height == new.height
+}
+
+/// Apply margin-only changes to an existing layer surface in place.
+pub(crate) fn update_window_spec(
+    shared: &mut HostShared,
+    id: WindowId,
+    spec: &WindowSpec,
+) -> Result<bool, HostError> {
+    let Some(window) = shared.windows.get_mut(&id) else {
+        return Err(HostError::UnknownWindow(id));
+    };
+    let (WindowKind::Layer(new_layer), WindowKind::Layer(old_layer)) =
+        (&spec.kind, &window.spec.kind)
+    else {
+        return Ok(false);
+    };
+    if !layer_margin_only_update(old_layer, new_layer) {
+        return Ok(false);
+    }
+    let Some(layer_surface) = window.layer_surface.clone() else {
+        return Ok(false);
+    };
+    layer_surface.set_margin(
+        new_layer.margins.top,
+        new_layer.margins.right,
+        new_layer.margins.bottom,
+        new_layer.margins.left,
+    );
+    window.spec = spec.clone();
+    window.surface.commit();
+    Ok(true)
+}
+
 /// Change a window's layer-shell keyboard mode after map.
 pub(crate) fn set_keyboard_mode(
     shared: &mut HostShared,
@@ -1505,6 +1549,30 @@ mod tests {
         let mut shared = HostShared::default();
         let error = set_buffer_scale(&mut shared, WindowId(3), 2).unwrap_err();
         assert!(matches!(error, HostError::UnknownWindow(WindowId(3))));
+    }
+
+    #[test]
+    fn layer_margin_only_update_accepts_margin_changes_and_rejects_size_changes() {
+        let mut old =
+            tinshell_window::LayerSurfaceSpec::new("dock-pill", tinshell_window::Layer::Overlay)
+                .anchors(tinshell_window::Anchors::TOP)
+                .size(
+                    tinshell_window::SurfaceDimension::Px(34),
+                    tinshell_window::SurfaceDimension::Px(140),
+                );
+        old.margins = tinshell_window::Margins::all(8);
+        let mut moved = old.clone();
+        moved.margins = tinshell_window::Margins {
+            top: 40,
+            ..tinshell_window::Margins::all(8)
+        };
+        assert!(layer_margin_only_update(&old, &moved));
+        let mut resized = moved.clone();
+        resized.width = tinshell_window::SurfaceDimension::Px(68);
+        assert!(!layer_margin_only_update(&old, &resized));
+        let mut reanchored = moved.clone();
+        reanchored.anchors = tinshell_window::Anchors::BOTTOM;
+        assert!(!layer_margin_only_update(&old, &reanchored));
     }
 
     #[test]
