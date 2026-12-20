@@ -742,10 +742,13 @@ Host and boot:
   fps, mean, p50, p95, worst and best interval milliseconds, missed 60 Hz and
   30 Hz deadlines (strictly past 1.5 times the period), and a stall past
   1.5 s ends the run early. Rows append atomically under the configured state
-  directory. `tinshell-ipc` selects a 75 s client timeout for `debug frames`
-  requests up to the 60 s cap, ordinary requests keep 30 s, and host socket
-  threads use the 75 s deferred reply bound. Idle redraw gating and idle CPU
-  stay unchanged after the run.
+  directory. `tinshell-ipc` selects request timeouts by command: interactive
+  promptd commands `askpass`, `approve`, `input`, `confirm`, `choice` and `form`
+  wait for a reply or host disconnect with no read cap, `debug frames` gets
+  75 s for the 60 s cap, and ordinary requests keep 30 s. Socket writes stay
+  bounded. Host socket threads apply the same reply-wait selection to deferred
+  replies, so interactive promptd replies are not cut off. Idle redraw gating
+  and idle CPU stay unchanged after the run.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 

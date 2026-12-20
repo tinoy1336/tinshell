@@ -26,9 +26,10 @@ pub mod router;
 mod test_support;
 
 pub use client::{
-    ClientError, DEBUG_FRAMES_MAX_SECONDS, DEBUG_FRAMES_TIMEOUT, REQUEST_TIMEOUT, SOCKET_TIMEOUT,
-    exchange, is_debug_frames_request, send_call, send_request, send_request_with_timeout,
-    timeout_for_request,
+    ClientError, DEBUG_FRAMES_MAX_SECONDS, DEBUG_FRAMES_TIMEOUT, PROMPTD_INTERACTIVE_COMMANDS,
+    REQUEST_TIMEOUT, RequestTimeouts, SOCKET_TIMEOUT, exchange, is_debug_frames_request,
+    is_promptd_interactive_request, send_call, send_request, send_request_with_bounds,
+    send_request_with_timeout, timeout_for_request, timeout_for_request_with,
 };
 pub use frame::{MAX_FRAME_BYTES, PROTOCOL_VERSION, read_frame, write_frame};
 pub use protocol::{

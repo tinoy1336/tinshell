@@ -233,6 +233,9 @@ mkdir -p "$client_tmp"
 cat >"$client_tmp/route" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$PROMPTD_LOG"
+if [ -n "${FAKE_DELAY:-}" ]; then
+  sleep "$FAKE_DELAY"
+fi
 case "${1:-}:${2:-}" in
   promptd:ping) printf '%s\n' "${FAKE_PING:-pong}" ;;
   promptd:*) printf '%s\n' "${FAKE_REPLY:-reply}" ;;
@@ -240,6 +243,18 @@ esac
 exit "${FAKE_REPLY_RC:-0}"
 EOF
 chmod +x "$client_tmp/route"
+
+# Interactive promptd commands wait on the router and host bounds. A wrapper
+# that shells out to timeout would be caught by this guard.
+timeout_guard="$client_tmp/timeout-guard"
+mkdir -p "$timeout_guard"
+cat >"$timeout_guard/timeout" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TIMEOUT_GUARD_LOG"
+exit 99
+EOF
+chmod +x "$timeout_guard/timeout"
+export TIMEOUT_GUARD_LOG="$client_tmp/timeout-called"
 
 # The tree router is used even when an older installed router exists in HOME.
 tree_home="$tmp/tree-home"
@@ -287,6 +302,71 @@ out="$(printf 'SETDESC Pass\nGETPIN\nBYE\n' | FAKE_PING=pong FAKE_REPLY=secret \
   "$scripts/clients/pinentry-promptd.sh" 2>/dev/null | tr '\n' '|')"
 assert_contains "$out" "D secret|OK" "pinentry protocol"
 assert_contains "$(cat "$PROMPTD_LOG")" "promptd input " "pinentry input"
+
+# Every interactive command kind tokenizes its command and payload and waits
+# for a delayed router reply without a shell timeout wrapper.
+: >"$PROMPTD_LOG"
+rm -f "$TIMEOUT_GUARD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY='{"field1":"one","field2":"two"}' \
+  "$scripts/clients/prompt.sh" --form --title=Form --text=Body --field=First --field=Second)"
+assert_eq "one|two" "$out" "prompt form delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd form " "prompt form token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=two \
+  "$scripts/clients/prompt.sh" --list --title=Pick --text=Pick --column=Name one two)"
+assert_eq "two" "$out" "prompt choice delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd choice " "prompt choice token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=fixture-answer \
+  "$scripts/clients/zenity.sh" --entry --title=Entry --text=Body)"
+assert_eq "fixture-answer" "$out" "zenity input delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd input " "zenity input token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=two \
+  "$scripts/clients/zenity.sh" --list --title=Pick --column=Name one two)"
+assert_eq "two" "$out" "zenity choice delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd choice " "zenity choice token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY='{"field1":"one"}' \
+  "$scripts/clients/zenity.sh" --forms --title=Form --text=Body --add-entry=First)"
+assert_eq "one" "$out" "zenity form delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd form " "zenity form token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=ok \
+  "$scripts/clients/prompt.sh" --question --title=Ask --text=Sure)"
+assert_eq "" "$out" "prompt confirm delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd confirm " "prompt confirm token"
+: >"$PROMPTD_LOG"
+out="$(printf 'SETDESC Pass\nCONFIRM\nBYE\n' | PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 \
+  FAKE_PING=pong FAKE_REPLY=ok "$scripts/clients/pinentry-promptd.sh")"
+assert_eq "$(printf 'OK\nOK')" "$out" "pinentry confirm delayed reply"
+assert_contains "$(cat "$PROMPTD_LOG")" "promptd confirm " "pinentry confirm token"
+: >"$PROMPTD_LOG"
+out="$(printf 'SETDESC Message\nMESSAGE\nBYE\n' | PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 \
+  FAKE_PING=pong FAKE_REPLY=ok "$scripts/clients/pinentry-promptd.sh")"
+assert_eq "$(printf 'OK\nOK')" "$out" "pinentry message delayed reply"
+assert_contains "$(cat "$PROMPTD_LOG")" "promptd confirm " "pinentry message token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=fixture-answer \
+  "$scripts/clients/ssh-askpass-promptd.sh" 'SSH passphrase')"
+assert_eq "fixture-answer" "$out" "ssh askpass delayed reply"
+ssh_askpass_payload="$(printf '%s' 'SSH passphrase' | base64 -w0)"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" \
+  "promptd askpass $ssh_askpass_payload" "ssh askpass token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY=fixture-answer \
+  "$scripts/clients/sudo-approve-askpass.sh" '[sudo] password: ')"
+assert_eq "fixture-answer" "$out" "sudo askpass delayed reply"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" "promptd askpass " "sudo askpass token"
+: >"$PROMPTD_LOG"
+out="$(PATH="$timeout_guard:$PATH" FAKE_DELAY=0.15 FAKE_REPLY='{"approved":true}' \
+  bash -c 'source "$1"; promptd_request approve "{\"commands\":[]}"' _ \
+  "$scripts/clients/promptd-client.sh")"
+assert_eq '{"approved":true}' "$out" "promptd approve delayed reply"
+approve_payload="$(printf '%s' '{"commands":[]}' | base64 -w0)"
+assert_contains "$(sed -n '1p' "$PROMPTD_LOG")" \
+  "promptd approve $approve_payload" "promptd approve token"
+[ ! -e "$TIMEOUT_GUARD_LOG" ] || fail "promptd wrapper used timeout"
 
 # Dev isolation helper prints isolated variables.
 out="$("$scripts/dev-env.sh" --dir "$tmp/dev" --print)"
