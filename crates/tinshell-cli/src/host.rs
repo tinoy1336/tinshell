@@ -787,6 +787,7 @@ type RenderCallback<A> =
 type OutputCallback<A> = Box<dyn FnMut(&mut A, &OutputEvent)>;
 type DeadlineCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type FingerprintCallback<A> = Box<dyn Fn(&A) -> u64>;
+type WakePendingCallback<A> = Box<dyn Fn(&A) -> bool>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
 type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
@@ -805,6 +806,7 @@ struct HostServiceBox<A> {
     window_fingerprints: Option<WindowFingerprintsCallback<A>>,
     command: Option<CommandCallback<A>>,
     force_redraw: Option<ForceRedrawCallback<A>>,
+    wake_pending: Option<WakePendingCallback<A>>,
     last_fingerprint: Option<u64>,
     last_window_fingerprints: BTreeMap<String, u64>,
     dirty_windows: BTreeSet<String>,
@@ -828,6 +830,7 @@ impl<A: 'static> HostServiceBox<A> {
             window_fingerprints: None,
             command: None,
             force_redraw: None,
+            wake_pending: None,
             last_fingerprint: None,
             last_window_fingerprints: BTreeMap::new(),
             dirty_windows: BTreeSet::new(),
@@ -909,6 +912,11 @@ impl<A: 'static> HostServiceBox<A> {
 
     fn on_force_redraw(mut self, callback: impl Fn(&A) -> bool + 'static) -> Self {
         self.force_redraw = Some(Box::new(callback));
+        self
+    }
+
+    fn on_wake_pending(mut self, callback: impl Fn(&A) -> bool + 'static) -> Self {
+        self.wake_pending = Some(Box::new(callback));
         self
     }
 
@@ -1037,6 +1045,13 @@ impl<A: 'static> HostService for HostServiceBox<A> {
     }
 
     fn next_wake_ms(&self) -> Option<u64> {
+        if self
+            .wake_pending
+            .as_ref()
+            .is_some_and(|callback| callback(&self.service.state))
+        {
+            return Some(0);
+        }
         let deadline = self
             .deadline
             .as_ref()
@@ -1533,6 +1548,7 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.next_deadline_ms())
+                .on_wake_pending(|app: &DockApp| app.wake_pending())
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
                 .on_command(|app: &mut DockApp| app.mark_scene_dirty())
                 .on_quit(|app: &mut DockApp| app.quit_requested);
@@ -1553,6 +1569,8 @@ fn build_app_service(
             NotificationsApp::attach_service_hooks(&mut service);
             let boxed = HostServiceBox::new_windowed(service)
                 .on_fingerprint(notifications_fingerprint)
+                .on_deadline(|app: &NotificationsApp| app.next_deadline_ms())
+                .redraw_at_deadline()
                 .on_force_redraw(|app: &NotificationsApp| app.popups.visible);
             Ok(boxed.into_host())
         }
@@ -1586,9 +1604,8 @@ fn build_app_service(
         "portal" => {
             let app = PortalApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
-            let boxed = HostServiceBox::new_windowed(service).on_fingerprint(|app: &PortalApp| {
-                fingerprint_of(&(app.chooser_open, app.backend.active_handles()))
-            });
+            let boxed = HostServiceBox::new_windowed(service)
+                .on_fingerprint(|app: &PortalApp| app.host_fingerprint());
             Ok(boxed.into_host())
         }
         "polkit" => {
@@ -2390,6 +2407,22 @@ mod tests {
         boxed.poll();
         assert!(boxed.take_redraw());
         assert!(!boxed.take_redraw());
+    }
+
+    #[test]
+    fn host_service_wake_pending_requests_an_immediate_poll() {
+        struct WakeApp {
+            wake: bool,
+        }
+        let service = Service::new(
+            WakeApp { wake: false },
+            tinshell_app::CommandRegistry::new("wake"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new(service).on_wake_pending(|app: &WakeApp| app.wake);
+        assert!(boxed.next_wake_ms().is_none());
+        boxed.service.state.wake = true;
+        assert_eq!(boxed.next_wake_ms(), Some(0));
     }
 
     #[test]

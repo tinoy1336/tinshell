@@ -172,6 +172,42 @@ impl PortalApp {
         self.next_deadline_ms
     }
 
+    /// Preview-store revision for every active chooser handle.
+    pub fn preview_revisions(&self) -> Vec<(String, u64)> {
+        self.backend
+            .active_handles()
+            .into_iter()
+            .map(|handle| {
+                let revision = self
+                    .backend
+                    .window(&handle)
+                    .map(|window| window.preview_revision())
+                    .unwrap_or(0);
+                (handle, revision)
+            })
+            .collect()
+    }
+
+    /// Host fingerprint covering open handles and their preview-store revisions.
+    pub fn host_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.chooser_open.hash(&mut hasher);
+        for (handle, revision) in self.preview_revisions() {
+            handle.hash(&mut hasher);
+            revision.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn sync_preview_settings(&mut self) {
+        for handle in self.backend.active_handles() {
+            if let Some(window) = self.backend.window_mut(&handle) {
+                window.sync_preview_settings();
+            }
+        }
+    }
+
     fn schedule_next(&mut self) {
         let interval = if self.dbus.is_some() {
             self.poll_interval_ms
@@ -182,6 +218,7 @@ impl PortalApp {
     }
 
     fn poll_service(&mut self) {
+        self.sync_preview_settings();
         if self.dbus.is_none() && self.next_deadline_ms.is_some_and(|at| self.clock_ms >= at) {
             let _ = self.start_dbus();
             self.schedule_next();
@@ -191,6 +228,7 @@ impl PortalApp {
 
     fn tick_service(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
+        self.sync_preview_settings();
         if self.dbus.is_some() {
             self.next_deadline_ms = Some(now_ms + self.poll_interval_ms);
         } else if self.next_deadline_ms.is_none_or(|at| now_ms >= at) {
@@ -964,6 +1002,36 @@ mod tests {
                 .map(|window| window.preview_width()),
             Some(320.0)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_preview_write_changes_host_fingerprint_and_syncs_on_poll() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-preview-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, handle) = mount_request(&dir, "preview_sync", &BTreeMap::new());
+        let before = app.host_fingerprint();
+        let store_path = app.env.paths.state_file("media-preview", "state.json");
+        let mut external = tinshell_services::media_preview::PreviewStore::new(store_path);
+        external.set_width(360);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while app
+            .preview_revisions()
+            .first()
+            .is_none_or(|(_, revision)| *revision == 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = app.host_fingerprint();
+        assert_ne!(before, after);
+        app.poll_service();
+        let window = app.backend.window(&handle).unwrap();
+        assert_eq!(window.preview_settings.width, 360);
+        assert_eq!(window.preview_width(), 360.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
