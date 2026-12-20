@@ -45,23 +45,27 @@ fn row_natural_height(row: &LauncherRow, store: &ConfigStore) -> f64 {
     }
 }
 
+/// Natural card height for the current results.
+pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
+    if window.results.is_empty() {
+        return ENTRY_H;
+    }
+    let first = GAP + row_natural_height(&window.results[0], store);
+    let natural: f64 = window
+        .results
+        .iter()
+        .map(|row| GAP + row_natural_height(row, store))
+        .sum();
+    let cap = config::list_height(store) as f64 * first;
+    (ENTRY_H + natural.min(cap)).round().max(1.0)
+}
+
 /// Target layer surface for the launcher card: configured width and content height.
 /// The production renderer treats the configured surface as the full card.
 pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
     let width = config::card_width(store, monitor_width).round().max(1.0);
-    let height = if window.results.is_empty() {
-        ENTRY_H
-    } else {
-        let first = GAP + row_natural_height(&window.results[0], store);
-        let natural: f64 = window
-            .results
-            .iter()
-            .map(|row| GAP + row_natural_height(row, store))
-            .sum();
-        let cap = config::list_height(store) as f64 * first;
-        ENTRY_H + natural.min(cap)
-    };
-    (width as u32, height.round().max(1.0) as u32)
+    let height = target_height(window, store);
+    (width as u32, height as u32)
 }
 
 struct Scene {
@@ -319,11 +323,14 @@ fn fill_rounded(canvas: &Canvas, rect: Rect, radius: f64, colour: Paint) {
     canvas.fill_rounded_rect_masked(rect, CornerRadii::uniform(radius), colour);
 }
 
-fn draw_spinner(canvas: &Canvas, width: f64) {
+fn draw_spinner(canvas: &Canvas, width: f64, angle: f64) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.set_font_options(&cairo::FontOptions::new().expect("default font options"));
     cr.translate(width - 20.03, 18.34);
+    if angle.abs() > 0.005 {
+        cr.rotate(angle);
+    }
     cr.select_font_face(FAMILY, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     cr.set_font_size(16.0);
     let glyph = "\u{f0450}";
@@ -361,7 +368,7 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         x += metrics.logical_width;
     }
     if window.busy {
-        draw_spinner(canvas, width);
+        draw_spinner(canvas, width, window.spinner_angle());
     }
 }
 

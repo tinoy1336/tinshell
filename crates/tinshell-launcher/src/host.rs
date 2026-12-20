@@ -728,6 +728,145 @@ mod integration_tests {
     }
 
     #[test]
+    fn height_animation_steps_binding_and_deadline() {
+        use tinshell_app::WindowApplication;
+        use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};
+
+        let fixture = Fixture::new("height-anim");
+        let (mut app, _) = fixture.app("height-anim");
+        app.show();
+        app.tick(0);
+        let height_of = |app: &LauncherApp| {
+            let bindings = app.window_bindings();
+            let WindowKind::Layer(LayerSurfaceSpec {
+                height: SurfaceDimension::Px(height),
+                ..
+            }) = &bindings[0].spec.kind
+            else {
+                panic!("expected layer window");
+            };
+            *height
+        };
+        assert_eq!(height_of(&app), 36);
+        app.set_query("1 cup to ml");
+        assert_eq!(height_of(&app), 36, "binding starts at the current height");
+        assert_eq!(app.next_deadline_ms(), Some(16));
+        let mut heights = vec![height_of(&app)];
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            assert!(deadline > now);
+            now = deadline;
+            app.tick(now);
+            heights.push(height_of(&app));
+            assert!(heights.len() < 50, "height animation did not settle");
+        }
+        assert_eq!(now, 180);
+        assert!(heights.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!(heights.iter().any(|height| *height > 36 && *height < 84));
+        assert_eq!(*heights.last().unwrap(), 84);
+        assert_eq!(app.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn wheel_scroll_eases_offset_over_120ms_and_deadline() {
+        let fixture = Fixture::new("scroll-anim");
+        let (mut app, _) = fixture.app("scroll-anim");
+        app.config.set("listHeight", serde_json::json!(1)).unwrap();
+        app.show();
+        app.tick(0);
+        app.window.results = (0..6)
+            .map(|index| {
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Copy(format!("copy {index}")))
+            })
+            .collect();
+        app.window.selected = 0;
+        app.window.scroll_offset = 0.0;
+        app.window.scroll_target = Some(0.0);
+        assert!(
+            app.window
+                .apply_list_scroll(crate::scroll::ScrollUnit::Wheel, 1.0, &app.config)
+        );
+        assert_eq!(app.window.selected, 1);
+        assert_eq!(app.window.scroll_offset, 0.0);
+        assert_eq!(app.next_deadline_ms(), Some(16));
+        let mut offsets = vec![0.0];
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            assert!(deadline > now);
+            now = deadline;
+            app.tick(now);
+            offsets.push(app.window.scroll_offset);
+            assert!(offsets.len() < 20, "scroll animation did not settle");
+        }
+        assert_eq!(now, 120);
+        assert!(offsets.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!(offsets.iter().any(|offset| *offset > 0.0 && *offset < 1.0));
+        assert_eq!(*offsets.last().unwrap(), 1.0);
+        assert_eq!(app.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn busy_spinner_rotates_on_frame_deadline_and_eases_back() {
+        let fixture = Fixture::new("spinner-anim");
+        let (mut app, _) = fixture.app("spinner-anim");
+        app.show();
+        app.tick(0);
+        app.window.busy = true;
+        app.tick(0);
+        let before = app
+            .window
+            .render_png(
+                tinshell_ui::RenderTarget::new(456.0, 84.0, 1.0),
+                &app.config,
+            )
+            .unwrap();
+        assert_eq!(app.next_deadline_ms(), Some(16));
+        let mut angles = vec![app.window.spinner_angle()];
+        let mut now = 0;
+        for _ in 0..4 {
+            let deadline = app.next_deadline_ms().unwrap();
+            assert_eq!(deadline, now + 16);
+            now = deadline;
+            app.tick(now);
+            angles.push(app.window.spinner_angle());
+        }
+        assert!(angles.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(*angles.last().unwrap() > 0.0);
+        let after = app
+            .window
+            .render_png(
+                tinshell_ui::RenderTarget::new(456.0, 84.0, 1.0),
+                &app.config,
+            )
+            .unwrap();
+        assert_ne!(before, after, "rotated spinner must paint differently");
+
+        app.window.busy = false;
+        app.tick(now);
+        let ease_start = now;
+        let mut previous = app.window.spinner_angle();
+        assert!(previous > 0.0);
+        assert_eq!(app.next_deadline_ms(), Some(now + 16));
+        while let Some(deadline) = app.next_deadline_ms() {
+            assert!(deadline > now);
+            now = deadline;
+            app.tick(now);
+            let angle = app.window.spinner_angle();
+            assert!(angle <= previous + 1e-9);
+            previous = angle;
+            assert!(now <= ease_start + 250);
+        }
+        assert_eq!(now, ease_start + 250);
+        assert!(previous.abs() < 1e-9);
+        assert_eq!(app.next_deadline_ms(), None);
+    }
+
+    #[test]
     fn service_hooks_debounce_and_settle_async_query() {
         let python = std::process::Command::new("python3")
             .arg("--version")

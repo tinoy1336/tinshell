@@ -432,19 +432,26 @@ impl LauncherApp {
         Ok(service)
     }
 
-    /// Earliest debounce deadline for pending async query work.
+    /// Earliest debounce or window animation deadline in monotonic milliseconds.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        let work = self.window.combiner.pending_work()?;
-        if self.async_sequence == Some(work.sequence) {
-            Some(self.async_due_ms.unwrap_or(0))
-        } else {
-            Some(0)
+        let async_deadline = self.window.combiner.pending_work().map(|work| {
+            if self.async_sequence == Some(work.sequence) {
+                self.async_due_ms.unwrap_or(0)
+            } else {
+                0
+            }
+        });
+        let animation = self.window.next_animation_deadline_ms(self.host_now_ms);
+        match (async_deadline, animation) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
     /// Advance the async query debounce and settle due work.
     pub fn poll_async(&mut self, now_ms: u64) -> bool {
         self.host_now_ms = now_ms;
+        self.window.tick(now_ms);
         let Some(work) = self.window.combiner.pending_work().cloned() else {
             self.async_due_ms = None;
             self.async_sequence = None;
@@ -534,6 +541,7 @@ impl LauncherApp {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let eval = self.now_ms();
         let root = self.tree_root();
+        self.window.anim_clock_ms = self.host_now_ms;
         let ctx = Self::context_for(
             &self.config,
             &self.env,
@@ -556,6 +564,7 @@ impl LauncherApp {
     pub fn hide(&mut self) {
         self.flush_records();
         self.executor.reset_target();
+        self.window.anim_clock_ms = self.host_now_ms;
         self.window.hide();
     }
 
@@ -593,6 +602,7 @@ impl LauncherApp {
         let Some(work) = self.window.combiner.take_pending_work() else {
             return;
         };
+        self.window.anim_clock_ms = self.host_now_ms;
         self.window.busy = true;
         if let Some(query) = work.py_query.clone() {
             let timeout = config::calc_timeout_ms(&self.config);
@@ -741,6 +751,7 @@ impl LauncherApp {
     }
 
     pub fn debug_scroll(&mut self, unit: &str, dy: f64, target: &str) -> String {
+        self.window.anim_clock_ms = self.host_now_ms;
         self.window
             .debug_scroll(unit, dy, target, 2880.0, 1800.0, &self.config)
     }
@@ -879,8 +890,14 @@ impl WindowApplication for LauncherApp {
         if !self.window.visible {
             return Vec::new();
         }
-        let (width, height) =
+        let (width, natural_height) =
             crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
+        let animated = self.window.current_height();
+        let height = if animated > 0.0 {
+            animated.round().max(1.0) as u32
+        } else {
+            natural_height
+        };
         let spec = WindowSpec::layer(
             LayerSurfaceSpec::new(
                 self.env.identity.layer_namespace(LayerNamespace::Launcher),
@@ -913,8 +930,14 @@ impl WindowApplication for LauncherApp {
         let (width, height) = if width > 0 && height > 0 {
             (f64::from(width), f64::from(height))
         } else {
-            let (fallback_width, fallback_height) =
+            let (fallback_width, natural_height) =
                 crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
+            let animated = self.window.current_height();
+            let fallback_height = if animated > 0.0 {
+                animated.round().max(1.0) as u32
+            } else {
+                natural_height
+            };
             (f64::from(fallback_width), f64::from(fallback_height))
         };
         let target = RenderTarget::new(width.max(1.0), height.max(1.0), scale);

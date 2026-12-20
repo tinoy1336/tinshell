@@ -38,6 +38,193 @@ const EMOJI_CELL_HEIGHT: f64 = 42.0;
 const EMOJI_GAP: f64 = 4.0;
 const CARD_RADIUS: f64 = PANEL_RADIUS;
 
+/// Card height animation duration in milliseconds.
+pub const HEIGHT_ANIM_MS: u64 = 180;
+/// Wheel scroll easing duration in milliseconds.
+pub const SCROLL_ANIM_MS: u64 = 120;
+/// Animation frame interval in milliseconds.
+pub const FRAME_INTERVAL_MS: u64 = 16;
+/// One full spinner revolution in milliseconds.
+pub const SPIN_PERIOD_MS: u64 = 2500;
+/// Spinner upright ease-back duration in milliseconds.
+pub const SPIN_EASE_BACK_MS: u64 = 250;
+
+/// Cubic ease-in-out for the card height animation.
+pub fn ease_cubic_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Cubic ease-out for wheel scroll animation.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Card height at animation progress `t` from `from` to `to`.
+pub fn animated_height(from: f64, to: f64, t: f64) -> f64 {
+    (from + (to - from) * ease_cubic_in_out(t)).round()
+}
+
+fn frame_deadline(origin_ms: u64, now_ms: u64, end_ms: u64) -> Option<u64> {
+    if now_ms >= end_ms {
+        return None;
+    }
+    if now_ms < origin_ms {
+        return Some(origin_ms.min(end_ms));
+    }
+    let steps = now_ms.saturating_sub(origin_ms) / FRAME_INTERVAL_MS + 1;
+    Some(
+        origin_ms
+            .saturating_add(steps.saturating_mul(FRAME_INTERVAL_MS))
+            .min(end_ms),
+    )
+}
+
+/// Running card height transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeightAnimation {
+    pub from: f64,
+    pub to: f64,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Running wheel scroll transition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollAnimation {
+    pub from: f64,
+    pub to: f64,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Busy spinner phase.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpinMode {
+    Stopped,
+    Spinning { started_ms: u64, from: f64 },
+    Easing { started_ms: u64, from: f64 },
+}
+
+/// Rotating busy spinner state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpinnerState {
+    mode: SpinMode,
+    angle: f64,
+}
+
+impl Default for SpinnerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpinnerState {
+    pub fn new() -> Self {
+        Self {
+            mode: SpinMode::Stopped,
+            angle: 0.0,
+        }
+    }
+
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    pub fn mode(&self) -> SpinMode {
+        self.mode
+    }
+
+    pub fn reset(&mut self) {
+        self.mode = SpinMode::Stopped;
+        self.angle = 0.0;
+    }
+
+    /// Advance the phase for one clock tick with the current busy flag.
+    pub fn advance(&mut self, active: bool, now_ms: u64) -> bool {
+        let tau = std::f64::consts::TAU;
+        match self.mode {
+            SpinMode::Stopped => {
+                if active {
+                    self.mode = SpinMode::Spinning {
+                        started_ms: now_ms,
+                        from: self.angle,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            SpinMode::Spinning { started_ms, from } => {
+                let angle =
+                    from + (now_ms.saturating_sub(started_ms) as f64 / SPIN_PERIOD_MS as f64) * tau;
+                if active {
+                    self.angle = angle;
+                    true
+                } else {
+                    self.angle = angle;
+                    if angle.abs() < 0.005 {
+                        self.angle = 0.0;
+                        self.mode = SpinMode::Stopped;
+                    } else {
+                        self.mode = SpinMode::Easing {
+                            started_ms: now_ms,
+                            from: angle,
+                        };
+                    }
+                    true
+                }
+            }
+            SpinMode::Easing { started_ms, from } => {
+                let t = ((now_ms.saturating_sub(started_ms) as f64) / SPIN_EASE_BACK_MS as f64)
+                    .clamp(0.0, 1.0);
+                let angle = from * (1.0 - ease_out_cubic(t));
+                if active {
+                    self.angle = angle;
+                    self.mode = SpinMode::Spinning {
+                        started_ms: now_ms,
+                        from: angle,
+                    };
+                    true
+                } else {
+                    self.angle = angle;
+                    if t >= 1.0 {
+                        self.angle = 0.0;
+                        self.mode = SpinMode::Stopped;
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Next spinner frame or stop deadline in monotonic milliseconds.
+    pub fn next_deadline_ms(&self, now_ms: u64, active: bool) -> Option<u64> {
+        let aligned = match (active, self.mode) {
+            (true, SpinMode::Spinning { .. }) => true,
+            (true, SpinMode::Stopped | SpinMode::Easing { .. }) => false,
+            (false, SpinMode::Spinning { .. }) => false,
+            (false, SpinMode::Stopped | SpinMode::Easing { .. }) => true,
+        };
+        if !aligned {
+            return Some(now_ms);
+        }
+        match self.mode {
+            SpinMode::Stopped => None,
+            SpinMode::Spinning { .. } => Some(now_ms.saturating_add(FRAME_INTERVAL_MS)),
+            SpinMode::Easing { started_ms, .. } => frame_deadline(
+                started_ms,
+                now_ms,
+                started_ms.saturating_add(SPIN_EASE_BACK_MS),
+            ),
+        }
+    }
+}
+
 /// One activation result for the host to execute.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Activation {
@@ -105,6 +292,13 @@ pub struct LauncherWindow {
     pub results: Vec<LauncherRow>,
     pub selected: usize,
     pub scroll_offset: f64,
+    pub scroll_target: Option<f64>,
+    pub scroll_anim: Option<ScrollAnimation>,
+    pub height: f64,
+    pub height_initialized: bool,
+    pub height_anim: Option<HeightAnimation>,
+    pub spinner: SpinnerState,
+    pub anim_clock_ms: u64,
     pub emoji_selected: usize,
     pub emoji_scroll_row: usize,
     pub pending_glyphs: Vec<String>,
@@ -144,6 +338,13 @@ impl LauncherWindow {
             results: Vec::new(),
             selected: 0,
             scroll_offset: 0.0,
+            scroll_target: None,
+            scroll_anim: None,
+            height: 0.0,
+            height_initialized: false,
+            height_anim: None,
+            spinner: SpinnerState::new(),
+            anim_clock_ms: 0,
             emoji_selected: 0,
             emoji_scroll_row: 0,
             pending_glyphs: Vec::new(),
@@ -179,6 +380,12 @@ impl LauncherWindow {
         self.selected = 0;
         self.results.clear();
         self.scroll_offset = 0.0;
+        self.scroll_target = None;
+        self.scroll_anim = None;
+        self.height = 0.0;
+        self.height_initialized = false;
+        self.height_anim = None;
+        self.spinner.reset();
         self.busy = false;
         self.emoji_selected = 0;
         self.emoji_scroll_row = 0;
@@ -204,6 +411,13 @@ impl LauncherWindow {
         self.shift_held = false;
         self.ctrl_held = false;
         self.combiner.cancel();
+        self.busy = false;
+        self.spinner.reset();
+        self.scroll_anim = None;
+        self.scroll_target = None;
+        self.height_anim = None;
+        self.height_initialized = false;
+        self.height = 0.0;
         self.pending_glyphs.clear();
         self.selection_start = None;
         self.selection_end = None;
@@ -268,6 +482,7 @@ impl LauncherWindow {
             self.emoji_scroll_row = 0;
         }
         self.follow_selection_with_config(store);
+        self.retarget_height(store);
     }
 
     pub fn emoji_row_index(&self) -> Option<usize> {
@@ -346,13 +561,163 @@ impl LauncherWindow {
             return;
         }
         let viewport = self.viewport_row_count(store);
-        let target = offset_for_selection(
-            self.selected,
-            self.scroll_offset,
-            viewport,
-            self.results.len(),
-        );
+        let base = self.scroll_target.unwrap_or(self.scroll_offset);
+        let target = offset_for_selection(self.selected, base, viewport, self.results.len());
+        self.scroll_target = Some(target);
         self.scroll_offset = target;
+        self.scroll_anim = None;
+    }
+
+    fn follow_selection_animated(&mut self, store: &ConfigStore) {
+        if self.results.is_empty() {
+            return;
+        }
+        let viewport = self.viewport_row_count(store);
+        let base = self.scroll_target.unwrap_or(self.scroll_offset);
+        let target = offset_for_selection(self.selected, base, viewport, self.results.len());
+        self.scroll_target = Some(target);
+        let now = self.anim_clock_ms;
+        let from = self.scroll_position_at(now);
+        self.scroll_offset = from;
+        if (target - from).abs() < 0.001 {
+            self.scroll_offset = target;
+            self.scroll_anim = None;
+            return;
+        }
+        self.scroll_anim = Some(ScrollAnimation {
+            from,
+            to: target,
+            started_ms: now,
+            duration_ms: SCROLL_ANIM_MS,
+        });
+    }
+
+    fn scroll_position_at(&self, now_ms: u64) -> f64 {
+        let Some(anim) = self.scroll_anim else {
+            return self.scroll_offset;
+        };
+        let elapsed = now_ms.saturating_sub(anim.started_ms);
+        if elapsed >= anim.duration_ms {
+            return anim.to;
+        }
+        let t = elapsed as f64 / anim.duration_ms.max(1) as f64;
+        anim.from + (anim.to - anim.from) * ease_out_cubic(t)
+    }
+
+    fn advance_scroll(&mut self, now_ms: u64) {
+        let Some(anim) = self.scroll_anim else {
+            return;
+        };
+        let elapsed = now_ms.saturating_sub(anim.started_ms);
+        if elapsed >= anim.duration_ms {
+            self.scroll_offset = anim.to;
+            self.scroll_anim = None;
+        } else {
+            let t = elapsed as f64 / anim.duration_ms.max(1) as f64;
+            self.scroll_offset = anim.from + (anim.to - anim.from) * ease_out_cubic(t);
+        }
+    }
+
+    fn current_height_at(&self, now_ms: u64) -> f64 {
+        let Some(anim) = self.height_anim else {
+            return self.height;
+        };
+        let elapsed = now_ms.saturating_sub(anim.started_ms);
+        if elapsed >= anim.duration_ms {
+            return anim.to;
+        }
+        let t = elapsed as f64 / anim.duration_ms.max(1) as f64;
+        animated_height(anim.from, anim.to, t)
+    }
+
+    fn retarget_height(&mut self, store: &ConfigStore) {
+        let target = crate::v1_render::target_height(self, store);
+        let now = self.anim_clock_ms;
+        if !self.height_initialized || self.height <= 0.0 {
+            self.height = target;
+            self.height_initialized = true;
+            self.height_anim = None;
+            return;
+        }
+        let current = self.current_height_at(now);
+        if (target - current).abs() < 1.0 {
+            self.height = target;
+            self.height_anim = None;
+            return;
+        }
+        if self
+            .height_anim
+            .as_ref()
+            .is_some_and(|anim| (anim.to - target).abs() < 0.5)
+        {
+            self.height = current;
+            return;
+        }
+        self.height = current;
+        self.height_anim = Some(HeightAnimation {
+            from: current,
+            to: target,
+            started_ms: now,
+            duration_ms: HEIGHT_ANIM_MS,
+        });
+    }
+
+    fn advance_height(&mut self, now_ms: u64) {
+        let Some(anim) = self.height_anim else {
+            return;
+        };
+        let elapsed = now_ms.saturating_sub(anim.started_ms);
+        if elapsed >= anim.duration_ms {
+            self.height = anim.to;
+            self.height_anim = None;
+        } else {
+            let t = elapsed as f64 / anim.duration_ms.max(1) as f64;
+            self.height = animated_height(anim.from, anim.to, t);
+        }
+    }
+
+    /// Current animated card height for the live layer surface.
+    pub fn current_height(&self) -> f64 {
+        self.height
+    }
+
+    /// Current spinner rotation in radians.
+    pub fn spinner_angle(&self) -> f64 {
+        self.spinner.angle()
+    }
+
+    /// Advance all frame-driven window animations to `now_ms`.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.anim_clock_ms = now_ms;
+        self.advance_height(now_ms);
+        self.advance_scroll(now_ms);
+        self.spinner.advance(self.busy, now_ms);
+    }
+
+    /// Earliest animation deadline in monotonic milliseconds.
+    pub fn next_animation_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        let mut merge = |deadline: Option<u64>| {
+            if let Some(deadline) = deadline {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+        };
+        merge(self.height_anim.and_then(|anim| {
+            frame_deadline(
+                anim.started_ms,
+                now_ms,
+                anim.started_ms.saturating_add(anim.duration_ms),
+            )
+        }));
+        merge(self.scroll_anim.and_then(|anim| {
+            frame_deadline(
+                anim.started_ms,
+                now_ms,
+                anim.started_ms.saturating_add(anim.duration_ms),
+            )
+        }));
+        merge(self.spinner.next_deadline_ms(now_ms, self.busy));
+        next
     }
 
     pub fn emoji_grid_rows_for(&self, store: &ConfigStore) -> usize {
@@ -369,7 +734,7 @@ impl LauncherWindow {
                     return false;
                 }
                 self.selected = step_selection(self.selected, steps, self.results.len());
-                self.follow_selection_with_config(store);
+                self.follow_selection_animated(store);
                 true
             }
         }
@@ -772,6 +1137,17 @@ impl LauncherWindow {
             }
         }
         if self.busy {
+            let angle = self.spinner_angle();
+            let cr = canvas.context();
+            let rotated = angle.abs() > 0.005;
+            if rotated {
+                let cx = layout.spinner.x + layout.spinner.width / 2.0;
+                let cy = layout.spinner.y + layout.spinner.height / 2.0;
+                let _ = cr.save();
+                cr.translate(cx, cy);
+                cr.rotate(angle);
+                cr.translate(-cx, -cy);
+            }
             let _ = tinshell_ui::icon::draw_icon(
                 canvas,
                 layout.spinner.x + 8.0,
@@ -781,6 +1157,9 @@ impl LauncherWindow {
                 16.0,
                 style.accent,
             );
+            if rotated {
+                let _ = cr.restore();
+            }
         }
         let _ = store;
     }
@@ -1755,21 +2134,6 @@ fn preview_desc_style(style: &UiStyle, selected: bool, width: f64) -> TextStyle 
 
 /// Window within which a repeat press on the same row counts as a double-click.
 const CLICK_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
-
-/// Cubic ease-in-out for the card height animation.
-pub fn ease_cubic_in_out(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
-/// Card height at animation progress `t` from `from` to `to`.
-pub fn animated_height(from: f64, to: f64, t: f64) -> f64 {
-    (from + (to - from) * ease_cubic_in_out(t)).round()
-}
 
 /// Whether a result row belongs to the emoji section.
 pub fn is_emoji_row(row: &LauncherRow) -> bool {
