@@ -338,6 +338,9 @@ impl DockApp {
                 if role != Some(DockWindowRole::Pill) {
                     return Vec::new();
                 }
+                if self.handle_move_pointer(kind, *x, *y, now) {
+                    return Vec::new();
+                }
                 if self.handle_panel_pointer(kind, *x, *y, source, now) {
                     return Vec::new();
                 }
@@ -390,6 +393,9 @@ impl DockApp {
                     return Vec::new();
                 }
                 if role != Some(DockWindowRole::Pill) {
+                    return Vec::new();
+                }
+                if self.handle_move_touch(phase, *x, *y, now) {
                     return Vec::new();
                 }
                 if self.handle_panel_touch(phase, *x, *y, now) {
@@ -683,7 +689,7 @@ impl DockApp {
         self.row
             .set_applet_attention("screengrab", models.screengrab.attention);
         let now = self.host_now_ms as f64;
-        if self.row.is_revealing() {
+        if self.row.is_revealing() || self.row.is_animating() {
             self.router
                 .recompute_band(&self.row, &self.typed_config, now);
             Vec::new()
@@ -814,24 +820,27 @@ impl DockApp {
             }
             "overflow" => match step {
                 0 => {
-                    self.apply_overflow_mode(crate::state::OverflowMode::Hide);
-                    self.models.overflow.set_direct(0);
                     self.finalize_overflow_close(now);
+                    self.apply_overflow_mode_at(crate::state::OverflowMode::Hide, now_ms);
+                    self.models.overflow.set_direct(0);
                 }
                 1 => {
-                    self.apply_overflow_mode(crate::state::OverflowMode::Show);
-                    self.models.overflow.set_direct(1);
                     self.finalize_overflow_close(now);
+                    self.apply_overflow_mode_at(crate::state::OverflowMode::Show, now_ms);
+                    self.models.overflow.set_direct(1);
                 }
                 2 => {
-                    self.apply_overflow_mode(crate::state::OverflowMode::Auto);
-                    self.models.overflow.set_direct(2);
                     self.finalize_overflow_close(now);
+                    self.apply_overflow_mode_at(crate::state::OverflowMode::Auto, now_ms);
+                    self.models.overflow.set_direct(2);
                 }
                 3 => {
                     let config = self.typed_config.clone();
                     self.live.clear_panel("overflow", now, &config);
                     self.finalize_overflow_close(now);
+                    self.move_pointer_down = false;
+                    self.move_drag_origin = None;
+                    self.move_last_press_ms = None;
                     self.row.enter_move_mode(now_ms as f64);
                     self.router
                         .collapse_to_slot(&self.row, &self.typed_config, "overflow", now);
@@ -973,6 +982,100 @@ impl DockApp {
             && hovered >= model.rows.len()
         {
             self.menus.hovered_row = None;
+        }
+    }
+
+    fn handle_move_pointer(&mut self, kind: &PointerKind, x: f64, y: f64, now: f64) -> bool {
+        if !self.row.is_move_mode() {
+            return false;
+        }
+        match kind {
+            PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                let double = self
+                    .move_last_press_ms
+                    .is_some_and(|last| now - last >= 0.0 && now - last <= 400.0);
+                if double {
+                    self.move_last_press_ms = None;
+                    self.move_pointer_down = false;
+                    self.move_drag_origin = None;
+                    if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
+                        self.state.set_position(&position);
+                    }
+                    let action = self.row.commit_move();
+                    self.apply_row_action(action, now);
+                    self.sync_model_visibility();
+                    self.refresh_live_samples();
+                    return true;
+                }
+                self.move_last_press_ms = Some(now);
+                self.move_pointer_down = true;
+                self.move_drag_origin = Some((x, y));
+                self.row.begin_move_drag(false, now);
+                true
+            }
+            PointerKind::Motion => {
+                if self.move_pointer_down {
+                    let origin = self.move_drag_origin.unwrap_or((x, y));
+                    self.row.update_move_drag(x - origin.0, y - origin.1);
+                    if self.row.is_moving_drag() {
+                        // A real drag is not a double click, matching the v1
+                        // gesture click that resets its press counter on motion.
+                        self.move_last_press_ms = None;
+                    }
+                    self.refresh_live_samples();
+                }
+                true
+            }
+            PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                if self.move_pointer_down {
+                    self.move_pointer_down = false;
+                    self.move_drag_origin = None;
+                    if self.row.end_move_drag(now)
+                        && let Some(position) = self.row.move_snap_pos().map(ToString::to_string)
+                    {
+                        self.state.set_position(&position);
+                    }
+                    self.refresh_live_samples();
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn handle_move_touch(&mut self, phase: &TouchPhase, x: f64, y: f64, now: f64) -> bool {
+        if !self.row.is_move_mode() {
+            return false;
+        }
+        match phase {
+            TouchPhase::Down => {
+                self.move_last_press_ms = None;
+                self.move_pointer_down = true;
+                self.move_drag_origin = Some((x, y));
+                self.row.begin_move_drag(true, now);
+                true
+            }
+            TouchPhase::Motion => {
+                if self.move_pointer_down {
+                    let origin = self.move_drag_origin.unwrap_or((x, y));
+                    self.row.update_move_drag(x - origin.0, y - origin.1);
+                    self.refresh_live_samples();
+                }
+                true
+            }
+            TouchPhase::Up | TouchPhase::Cancel => {
+                if self.move_pointer_down {
+                    self.move_pointer_down = false;
+                    self.move_drag_origin = None;
+                    if self.row.end_move_drag(now)
+                        && let Some(position) = self.row.move_snap_pos().map(ToString::to_string)
+                    {
+                        self.state.set_position(&position);
+                    }
+                    self.refresh_live_samples();
+                }
+                true
+            }
         }
     }
 
@@ -1524,6 +1627,11 @@ impl DockApp {
         }
         self.sync_panel_growths();
         let config = self.typed_config.clone();
+        self.models.performance.visible = self
+            .row
+            .entry("performance")
+            .is_none_or(|entry| !entry.hidden);
+        self.models.battery.visible = self.row.entry("battery").is_none_or(|entry| !entry.hidden);
         let actions = self.models.tick(&mut self.backend, &config, now_ms);
         let actions_changed = !actions.is_empty();
         for action in actions {
@@ -1566,9 +1674,15 @@ impl DockApp {
                 if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
                     self.state.set_position(&position);
                 }
+                self.move_pointer_down = false;
+                self.move_drag_origin = None;
+                self.move_last_press_ms = None;
                 self.rebuild_row();
             }
             RowAction::ExitMoveMode => {
+                self.move_pointer_down = false;
+                self.move_drag_origin = None;
+                self.move_last_press_ms = None;
                 self.router.set_band_frozen(false);
                 self.router
                     .settle_band(&self.row, &self.typed_config, now_ms);
@@ -1796,6 +1910,254 @@ mod tests {
         let spec = app.layer_specs()[0].wire_size();
         let rendered = app.render_window("pill", spec.0, spec.1, 1.0).unwrap();
         assert_eq!((rendered.width() as u32, rendered.height() as u32), spec);
+    }
+
+    #[test]
+    fn mode_change_animation_updates_band_intermediate_frames_and_input() {
+        let mut app = app("mode-anim");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        let resting_start = app.router.band_start;
+        let resting_len = app.router.band_len;
+        let icon = app.typed_config.layout.icon_size;
+
+        app.apply_overflow_mode_at(OverflowMode::Show, 1_000);
+        assert!(app.row.is_animating());
+        assert!(app.router.band_len > resting_len);
+        assert!(app.router.band_start < resting_start);
+        let deadline = app.next_deadline_ms().expect("mode frame deadline");
+        assert!(deadline <= 1_020, "deadline {deadline}");
+        let volume = app.row.entry("volume").unwrap().clone();
+        assert!(!volume.hidden);
+        assert_eq!(volume.appear, 0.0);
+        app.tick(1_150);
+        let mid = app.row.entry("volume").unwrap().clone();
+        assert!(mid.appear > 0.0 && mid.appear < 1.0);
+        app.tick(1_500);
+        assert!(!app.row.is_animating());
+        let volume = app.row.entry("volume").unwrap().clone();
+        assert_eq!(volume.appear, 1.0);
+        assert!(
+            app.router
+                .hit(
+                    &app.row,
+                    &app.typed_config,
+                    volume.slot - app.router.band_start + icon / 2.0,
+                    icon / 2.0
+                )
+                .is_some()
+        );
+
+        app.apply_overflow_mode_at(OverflowMode::Hide, 2_000);
+        assert!(app.row.is_animating());
+        let wifi = app.row.entry("wifi").unwrap().clone();
+        assert!(!wifi.hidden && wifi.suppressed);
+        assert!(
+            app.router
+                .hit(
+                    &app.row,
+                    &app.typed_config,
+                    wifi.slot - app.router.band_start + icon / 2.0,
+                    icon / 2.0
+                )
+                .is_none()
+        );
+        app.tick(2_700);
+        assert!(!app.row.is_animating());
+        assert!(app.row.entry("wifi").unwrap().hidden);
+        assert_eq!(app.router.band_len, icon);
+        assert!(app.row.next_deadline_ms(2_700.0).is_none());
+    }
+
+    #[test]
+    fn move_mode_drag_snaps_persists_and_double_click_rebuilds() {
+        let mut app = app("move-drag");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        let icon = app.typed_config.layout.icon_size;
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        assert_eq!(app.layer_specs()[0].wire_size().0 as f64, icon);
+        let start_margins = app.layer_specs()[0].margins;
+        let x = icon / 2.0;
+        let y = icon / 2.0;
+
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_000,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, 1_050);
+        assert!(app.row.is_moving_drag());
+        assert_ne!(app.layer_specs()[0].margins, start_margins);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y - 700.0,
+            1_100,
+        );
+        let snap = app.row.move_snap_pos().expect("snap target").to_string();
+        assert_ne!(snap, "bottom-middle");
+        assert_eq!(app.state.position(), snap);
+        assert!(app.row.is_move_mode());
+        let fly_end = 1_100 + app.typed_config.timing.move_snap.ceil() as u64 + 5;
+        app.tick(fly_end);
+        assert!(app.row.is_move_mode());
+
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            2_000,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            2_050,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            2_100,
+        );
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, snap);
+        assert!(!app.move_pointer_down);
+        assert_eq!(app.state.position(), snap);
+        assert!(app.layer_specs()[0].wire_size().0 as f64 > icon);
+    }
+
+    #[test]
+    fn move_mode_double_click_cancels_and_timeout_rebuilds_at_committed_edge() {
+        let mut app = app("move-cancel");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        let icon = app.typed_config.layout.icon_size;
+        app.run_step_action("overflow", 3, 1_000);
+        let x = icon / 2.0;
+        let y = icon / 2.0;
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_000,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_050,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_100,
+        );
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, "bottom-middle");
+        assert_eq!(app.state.position(), "bottom-middle");
+        assert!(app.layer_specs()[0].wire_size().0 as f64 > icon);
+
+        app.run_step_action("overflow", 3, 2_000);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            2_000,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x, y - 700.0, 2_050);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y - 700.0,
+            2_100,
+        );
+        let snap = app.row.move_snap_pos().expect("snap target").to_string();
+        let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+        app.tick(2_100 + timeout + 1);
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, snap);
+        assert_eq!(app.state.position(), snap);
+    }
+
+    #[test]
+    fn move_mode_drag_clears_double_click_and_held_pointer_suspends_timeout() {
+        let mut app = app("move-grab");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        let icon = app.typed_config.layout.icon_size;
+        app.run_step_action("overflow", 3, 1_000);
+        let x = icon / 2.0;
+        let y = icon / 2.0;
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_000,
+        );
+        send_pointer(&mut app, PointerKind::Motion, x, y - 300.0, 1_040);
+        assert!(app.row.is_moving_drag());
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y - 300.0,
+            1_100,
+        );
+        let snap = app.row.move_snap_pos().expect("snap target").to_string();
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_150,
+        );
+        assert!(app.row.is_move_mode());
+        assert!(app.move_pointer_down);
+        let timeout = app.typed_config.timing.move_mode_timeout.ceil() as u64;
+        app.tick(1_150 + timeout + 500);
+        assert!(app.row.is_move_mode(), "held pointer suspends timeout");
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            6_000,
+        );
+        assert!(app.row.is_move_mode());
+        app.tick(6_000 + timeout + 1);
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, snap);
+        assert_eq!(app.state.position(), snap);
     }
 
     #[test]

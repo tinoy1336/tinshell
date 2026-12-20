@@ -36,7 +36,7 @@ use crate::region::CaptureAxes;
 use crate::render::AppletSample;
 use crate::row::DockRow;
 use crate::state::{DockState, OverflowMode};
-use crate::surface::{corner_layer_spec, dock_layer_spec, menu_layer_spec};
+use crate::surface::{corner_layer_spec, dock_layer_spec_for_row, menu_layer_spec};
 
 /// Open menu identity for the centred dock menu shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +156,9 @@ pub struct DockApp {
     pub screen_size: (f64, f64),
     pub fade: Fade,
     pub quit_requested: bool,
+    pub move_pointer_down: bool,
+    pub move_drag_origin: Option<(f64, f64)>,
+    pub move_last_press_ms: Option<f64>,
     pub clock_timeline: ClockTimeline,
     pub clock_deadline_ms: Option<u64>,
     pub host_now_ms: u64,
@@ -172,6 +175,15 @@ pub struct DockApp {
 
 impl DockApp {
     pub fn mount(env: AppEnv, args: &[String]) -> Result<Self, AppError> {
+        let backend = Backend::for_paths(&env.paths);
+        Self::mount_with_backend(env, args, backend)
+    }
+
+    pub(crate) fn mount_with_backend(
+        env: AppEnv,
+        args: &[String],
+        backend: Backend,
+    ) -> Result<Self, AppError> {
         if !args.is_empty() {
             return Err(AppError::Config(format!(
                 "dock accepts no startup arguments: {}",
@@ -208,7 +220,7 @@ impl DockApp {
             env,
             config,
             state,
-            backend: Backend::new(),
+            backend,
             typed_config,
             row,
             router,
@@ -233,6 +245,9 @@ impl DockApp {
             screen_size,
             fade: Fade::fade_in(0.0, 0.0, FADE_MS),
             quit_requested: false,
+            move_pointer_down: false,
+            move_drag_origin: None,
+            move_last_press_ms: None,
             clock_timeline: ClockTimeline::new(DialTime::fixed(0, 0, 0)),
             clock_deadline_ms: Some(0),
             host_now_ms: 0,
@@ -246,6 +261,9 @@ impl DockApp {
             output_origin: (0, 0),
             wl_copy_command: PathBuf::from("wl-copy"),
         };
+        // The inhibitor handle dies with the process, so re-apply the stored
+        // intent before the first model refresh reads the live state.
+        let _ = app.backend.call("power", "restoreInhibitState", &[]);
         for key in ["volume", "brightness"] {
             app.refresh_applet_backend(key, 0);
             let interval = poll_interval_ms(&app.typed_config, key).ceil().max(1.0) as u64;
@@ -275,10 +293,10 @@ impl DockApp {
     pub fn layer_specs(&self) -> Vec<LayerSurfaceSpec> {
         let panel_open = !self.row.panel_open_set().is_empty();
         vec![
-            dock_layer_spec(
+            dock_layer_spec_for_row(
                 &self.env.identity,
                 &self.typed_config,
-                self.row.geometry(),
+                &self.row,
                 self.router.band_start,
                 self.router.band_len,
                 panel_open,
@@ -580,13 +598,11 @@ impl DockApp {
                 return;
             }
             ("wifi", "wifiStatus") => {
-                self.models.refresh_group(
+                self.models.apply_wifi_status_update(
+                    &update.value,
                     &mut self.backend,
                     &config,
-                    "wifi",
                     now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
                 );
                 self.refresh_live_samples();
                 return;
@@ -1924,11 +1940,29 @@ impl DockApp {
         .filter(|_| self.row.entry(name).is_some())
     }
 
-    /// Apply the row's overflow mode and persist it.
+    /// Apply the row's overflow mode and persist it, settling immediately.
     pub fn apply_overflow_mode(&mut self, mode: crate::state::OverflowMode) {
-        self.row.set_mode(mode, 0.0);
+        let now = self.host_now_ms as f64;
+        self.row.set_mode(mode, now);
+        self.row.settle_animations();
         self.state.set_overflow_mode_value(mode);
-        let _ = self.router.settle_band(&self.row, &self.typed_config, 0.0);
+        let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+    }
+
+    /// Apply an overflow mode change with the animated transition.
+    pub fn apply_overflow_mode_at(&mut self, mode: crate::state::OverflowMode, now_ms: u64) {
+        let now = now_ms as f64;
+        self.row.set_mode(mode, now);
+        self.state.set_overflow_mode_value(mode);
+        if let Some((start, end)) = self.row.target_band(self.typed_config.layout.icon_size) {
+            self.router.provision_band(start, end, now);
+        }
+        if self.row.is_revealing() || self.row.is_animating() {
+            self.router
+                .recompute_band(&self.row, &self.typed_config, now);
+        } else {
+            let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+        }
     }
 
     /// Persist and apply a placement change.
@@ -2307,7 +2341,7 @@ mod tests {
     use tinshell_ipc::{Call, Reply, Request};
     use tinshell_paths::{MapEnv, Paths};
 
-    fn app(name: &str) -> DockApp {
+    fn test_env(name: &str) -> AppEnv {
         let dir = std::env::temp_dir().join(format!(
             "tinshell-dock-app-test-{}-{name}",
             std::process::id()
@@ -2334,14 +2368,404 @@ mod tests {
                 dir.join("crash.log").to_string_lossy(),
             );
         let paths = Paths::resolve(&env).unwrap();
-        DockApp::mount(
-            AppEnv {
-                identity: AppIdentity::development("dock", "dock"),
-                paths,
-            },
-            &[],
-        )
-        .unwrap()
+        AppEnv {
+            identity: AppIdentity::development("dock", "dock"),
+            paths,
+        }
+    }
+
+    fn app(name: &str) -> DockApp {
+        DockApp::mount(test_env(name), &[]).unwrap()
+    }
+
+    struct FakePowerProvider {
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tinshell_applets::domains::power::PowerProvider for FakePowerProvider {
+        fn acquire_inhibit(&mut self) -> Result<u32, String> {
+            self.log.lock().unwrap().push("acquire".to_string());
+            Ok(42)
+        }
+
+        fn release_inhibit(&mut self, handle: u32) {
+            self.log.lock().unwrap().push(format!("release={handle}"));
+        }
+
+        fn run_session_command(
+            &mut self,
+            action: tinshell_applets::domains::power::PowerAction,
+        ) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("session={action:?}"));
+            Ok(())
+        }
+
+        fn spawn_action(&mut self, action: tinshell_applets::domains::power::PowerAction) {
+            self.log.lock().unwrap().push(format!("spawn={action:?}"));
+        }
+    }
+
+    fn power_mount(
+        env: AppEnv,
+        state_path: &Path,
+        log: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> DockApp {
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(
+            tinshell_applets::domains::power::PowerDomain::with_provider(
+                Box::new(FakePowerProvider { log: log.clone() }),
+                state_path.to_path_buf(),
+            ),
+        ));
+        DockApp::mount_with_backend(env, &[], backend).unwrap()
+    }
+
+    #[test]
+    fn mount_restores_sleep_inhibit_and_toggles_persist_both_directions() {
+        use tinshell_applets::domains::power::STORE_KEY;
+
+        let env = test_env("lock-restore");
+        let state_path = env.paths.state_file("power", "state.json");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = power_mount(env.clone(), &state_path, &log);
+        let blocked = app.typed_config.appearance.icons.sleep_blocked.clone();
+        let allowed = app.typed_config.appearance.icons.sleep_allowed.clone();
+        assert!(!app.models.lock_session.inhibit);
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[0],
+            allowed
+        );
+        assert!(log.lock().unwrap().is_empty());
+
+        crate::applet_live::execute_step_action(
+            &mut app.backend,
+            &mut app.models,
+            &app.typed_config,
+            "lockSession",
+            0,
+            100,
+        );
+        app.refresh_live_samples();
+        assert!(app.models.lock_session.inhibit);
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[0],
+            blocked
+        );
+        let sample = app.samples.get("lockSession").unwrap();
+        match sample.visual.as_ref().expect("lockSession sample") {
+            crate::render::LiveVisual::Step(step) => {
+                assert_eq!(step.steps[0], blocked);
+                assert_eq!(
+                    step.icon,
+                    crate::live::StepIcon::LockSession { inhibit: true }
+                );
+            }
+            other => panic!("unexpected sample {other:?}"),
+        }
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(stored[STORE_KEY], Value::Bool(true));
+
+        app.refresh_all_models(200);
+        app.tick(300);
+        app.refresh_live_samples();
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+        drop(app);
+
+        let restored_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut restored = power_mount(env.clone(), &state_path, &restored_log);
+        assert!(restored.models.lock_session.inhibit);
+        assert_eq!(
+            restored
+                .models
+                .step_emojis("lockSession", &restored.typed_config)[0],
+            blocked
+        );
+        assert_eq!(restored_log.lock().unwrap().as_slice(), &["acquire"]);
+
+        crate::applet_live::execute_step_action(
+            &mut restored.backend,
+            &mut restored.models,
+            &restored.typed_config,
+            "lockSession",
+            0,
+            400,
+        );
+        restored.refresh_live_samples();
+        assert!(!restored.models.lock_session.inhibit);
+        assert_eq!(
+            restored
+                .models
+                .step_emojis("lockSession", &restored.typed_config)[0],
+            allowed
+        );
+        assert_eq!(
+            restored_log.lock().unwrap().as_slice(),
+            &["acquire", "release=42"]
+        );
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(stored[STORE_KEY], Value::Bool(false));
+        drop(restored);
+
+        let off_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let off = power_mount(env, &state_path, &off_log);
+        assert!(!off.models.lock_session.inhibit);
+        assert_eq!(
+            off.models.step_emojis("lockSession", &off.typed_config)[0],
+            allowed
+        );
+        assert!(off_log.lock().unwrap().is_empty());
+    }
+
+    struct FakeWifiDomain {
+        connected: std::sync::Arc<std::sync::Mutex<bool>>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<tinshell_applets::domains::DomainEvent>>>,
+        status_calls: std::sync::Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl tinshell_applets::domains::Domain for FakeWifiDomain {
+        fn name(&self) -> &'static str {
+            "wifi"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &["wifiStatus", "subscribeWifiStatus"]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "wifiStatus" => {
+                    *self.status_calls.lock().unwrap() += 1;
+                    Ok(serde_json::json!({
+                        "enabled": true,
+                        "connected": *self.connected.lock().unwrap(),
+                        "signal": 80,
+                        "connectivity": "full"
+                    }))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn take_events(&mut self) -> Vec<tinshell_applets::domains::DomainEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn wifi_watch_event_refreshes_the_live_model_without_waiting_for_the_poll() {
+        let env = test_env("wifi-event");
+        let connected = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(FakeWifiDomain {
+            connected: connected.clone(),
+            events: events.clone(),
+            status_calls: status_calls.clone(),
+        }));
+        let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        assert!(!app.models.wifi.connected);
+        assert_ne!(app.models.wifi.glyph_name(), "wifiConnectedGood");
+
+        *connected.lock().unwrap() = true;
+        events
+            .lock()
+            .unwrap()
+            .push(tinshell_applets::domains::DomainEvent::new(
+                "subscribeWifiStatus",
+                serde_json::json!({"event": [true]}),
+            ));
+        assert!(app.poll_backend(1_000));
+        assert!(app.models.wifi.connected);
+        assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
+        let sample = app.samples.get("wifi").unwrap();
+        match sample.visual.as_ref().expect("wifi sample") {
+            crate::render::LiveVisual::Step(step) => {
+                assert_eq!(step.key, "wifi");
+                assert!(step.steps.len() >= 2);
+            }
+            other => panic!("unexpected sample {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wifi_pushed_status_update_applies_without_another_backend_call() {
+        let env = test_env("wifi-pushed");
+        let connected = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status_calls = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(FakeWifiDomain {
+            connected: connected.clone(),
+            events: events.clone(),
+            status_calls: status_calls.clone(),
+        }));
+        let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        assert!(!app.models.wifi.connected);
+        let before = *status_calls.lock().unwrap();
+        events
+            .lock()
+            .unwrap()
+            .push(tinshell_applets::domains::DomainEvent::new(
+                "wifiStatus",
+                serde_json::json!({
+                    "enabled": true,
+                    "connected": true,
+                    "signal": 80,
+                    "connectivity": "full"
+                }),
+            ));
+        assert!(app.poll_backend(1_000));
+        assert_eq!(*status_calls.lock().unwrap(), before);
+        assert!(app.models.wifi.connected);
+        assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
+    }
+
+    struct FakeCpuDomain {
+        temperature: std::sync::Arc<std::sync::Mutex<f64>>,
+    }
+
+    impl tinshell_applets::domains::Domain for FakeCpuDomain {
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &["cpuUtilization", "ramUtilization", "cpuTemperature"]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "cpuTemperature" => Ok(Value::from(*self.temperature.lock().unwrap())),
+                _ => Ok(Value::from(25.0)),
+            }
+        }
+    }
+
+    #[test]
+    fn performance_temperature_readout_walks_on_frame_deadlines_without_snapping() {
+        let env = test_env("temp-tick");
+        let temperature = std::sync::Arc::new(std::sync::Mutex::new(40.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(FakeCpuDomain {
+            temperature: temperature.clone(),
+        }));
+        let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        assert_eq!(app.models.performance.temp_tick.value(), 40.0);
+        *temperature.lock().unwrap() = 70.0;
+        app.models.refresh_group(
+            &mut app.backend,
+            &app.typed_config,
+            "performance",
+            1_000,
+            None,
+            None,
+        );
+        assert_eq!(app.models.performance.temp, Some(70.0));
+        assert_eq!(app.models.performance.temp_tick.value(), 40.0);
+        let first_deadline = app
+            .models
+            .performance
+            .temp_tick
+            .next_deadline_ms()
+            .expect("temperature deadline");
+        assert!((first_deadline - 1_000.0 - 1000.0 / 60.0).abs() < 1e-3);
+        let mut frames = 0;
+        let mut intermediate = false;
+        while let Some(deadline) = app.models.performance.temp_tick.next_deadline_ms() {
+            app.tick(deadline.ceil() as u64);
+            let value = app.models.performance.temp_tick.value();
+            if value > 40.0 && value < 70.0 {
+                intermediate = true;
+            }
+            frames += 1;
+            assert!(frames < 500, "temperature walk did not settle");
+        }
+        assert!(intermediate);
+        assert_eq!(app.models.performance.temp_tick.value(), 70.0);
+    }
+
+    struct FakeBatteryDomain {
+        wattage: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for FakeBatteryDomain {
+        fn name(&self) -> &'static str {
+            "battery"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &["batteryState"]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "batteryState" => {
+                    let wattage = *self.wattage.lock().unwrap();
+                    Ok(serde_json::json!({
+                        "percentage": 80.0,
+                        "wattage": wattage,
+                        "status": "Discharging"
+                    }))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+
+    #[test]
+    fn battery_wattage_readout_walks_on_frame_deadlines_without_snapping() {
+        let env = test_env("watt-tick");
+        let wattage = std::sync::Arc::new(std::sync::Mutex::new(Some(-10.0)));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(FakeBatteryDomain {
+            wattage: wattage.clone(),
+        }));
+        let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.sync_model_visibility();
+        app.models.battery.visible = true;
+        assert_eq!(app.models.battery.wattage_tick.value(), 10.0);
+        *wattage.lock().unwrap() = Some(-16.0);
+        app.models.refresh_group(
+            &mut app.backend,
+            &app.typed_config,
+            "battery",
+            1_000,
+            None,
+            None,
+        );
+        assert_eq!(app.models.battery.wattage, Some(-16.0));
+        assert_eq!(app.models.battery.wattage_tick.value(), 10.0);
+        assert!(app.models.battery.wattage_tick.next_deadline_ms().is_some());
+        let mut frames = 0;
+        let mut intermediate = false;
+        while let Some(deadline) = app.models.battery.wattage_tick.next_deadline_ms() {
+            app.tick(deadline.ceil() as u64);
+            let value = app.models.battery.wattage_tick.value();
+            if value > 10.0 && value < 16.0 {
+                intermediate = true;
+            }
+            frames += 1;
+            assert!(frames < 500, "wattage walk did not settle");
+        }
+        assert!(intermediate);
+        assert_eq!(app.models.battery.wattage_tick.value(), 16.0);
     }
 
     #[test]
