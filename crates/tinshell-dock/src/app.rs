@@ -301,6 +301,11 @@ impl DockApp {
             app.backend_poll_deadlines.insert(key.to_string(), interval);
         }
         app.refresh_all_models(0);
+        let _ = app.backend.call(
+            "screengrab",
+            "syncShowDock",
+            &[Value::Bool(app.typed_config.screengrab.show_dock)],
+        );
         let _ = app.backend.call("tablet", "startTabletWatchdog", &[]);
         app.schedule_all_polls(0);
         app.seed_clock_lanes();
@@ -392,6 +397,11 @@ impl DockApp {
             .iter()
             .filter_map(|key| tinshell_applets::from_key(key))
             .collect();
+        let _ = self.backend.call(
+            "screengrab",
+            "syncShowDock",
+            &[Value::Bool(self.typed_config.screengrab.show_dock)],
+        );
         self.refresh_all_models(self.host_now_ms);
         self.sync_model_visibility();
         self.refresh_live_samples();
@@ -437,7 +447,15 @@ impl DockApp {
             self.backend_poll_deadlines
                 .insert(key, now_ms.saturating_add(interval));
         }
+        if changed && self.menus.open.is_some() {
+            self.sync_open_menu_panel();
+        }
         changed
+    }
+
+    /// True while a watcher or worker has queued domain events.
+    pub fn wake_pending(&self) -> bool {
+        self.backend.wake_pending()
     }
 
     pub fn refresh_all_models(&mut self, now_ms: u64) {
@@ -563,6 +581,29 @@ impl DockApp {
                 self.refresh_live_samples();
                 return;
             }
+            ("wifi", "scanWifiNetworks") => {
+                self.models.apply_wifi_networks(&update.value);
+                self.refresh_live_samples();
+                return;
+            }
+            ("wifi", "savedSsidList") => {
+                self.models.apply_wifi_saved(&update.value);
+                self.refresh_live_samples();
+                return;
+            }
+            ("wifi", "wifiActionResult") => {
+                self.models.apply_wifi_action_result(
+                    &update.value,
+                    &mut self.backend,
+                    &config,
+                    now_ms,
+                );
+                if self.menus.open == Some(MenuKind::Wifi) {
+                    self.models.refresh_wifi_menu(&mut self.backend);
+                }
+                self.refresh_live_samples();
+                return;
+            }
             ("bluetooth", "subscribeBluetoothStatus") => {
                 self.models.refresh_group(
                     &mut self.backend,
@@ -575,6 +616,50 @@ impl DockApp {
                 if self.menus.open == Some(MenuKind::Bluetooth) {
                     self.models.refresh_bluetooth_menu(&mut self.backend);
                 }
+                self.refresh_live_samples();
+                return;
+            }
+            ("bluetooth", "bluetoothStatus") => {
+                self.models
+                    .apply_bluetooth_status_update(&update.value, &config, now);
+                let _ = self.sync_model_visibility();
+                self.refresh_live_samples();
+                return;
+            }
+            ("bluetooth", "adapterDiscovering") => {
+                if let Some(discovering) = update.value.as_bool() {
+                    self.models
+                        .apply_bluetooth_discovering(discovering, &config, now);
+                    let _ = self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("bluetooth", "adapterExists") => {
+                if let Some(exists) = update.value.as_bool() {
+                    self.models.apply_bluetooth_adapter_exists(
+                        exists,
+                        &mut self.backend,
+                        &config,
+                        now,
+                    );
+                    let _ = self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("bluetooth", "listBluetoothDevices") => {
+                self.models.apply_bluetooth_devices(&update.value);
+                self.refresh_live_samples();
+                return;
+            }
+            ("bluetooth", "bluetoothActionResult") => {
+                self.models.apply_bluetooth_action_result(
+                    &update.value,
+                    &mut self.backend,
+                    &config,
+                    now,
+                );
                 self.refresh_live_samples();
                 return;
             }
@@ -617,14 +702,7 @@ impl DockApp {
                 return;
             }
             ("mpris", "mprisState") => {
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    "media",
-                    now_ms,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
+                self.models.apply_media_update(&update.value, &config, now);
                 self.refresh_live_samples();
                 return;
             }
@@ -635,18 +713,38 @@ impl DockApp {
                     &config,
                     now_ms,
                 );
+                let _ = self.sync_model_visibility();
                 self.refresh_live_samples();
                 return;
             }
-            ("bluetooth", "bluetoothStatus") | ("bluetooth", "adapterDiscovering") => {
+            ("battery", "chargeThresholdStore.changed")
+            | ("battery", "pluggedSinceStore.changed") => {
                 self.models.refresh_group(
                     &mut self.backend,
                     &config,
-                    "bluetooth",
+                    "battery",
                     now_ms,
                     self.live.panel.name.as_deref(),
                     None,
                 );
+                self.refresh_live_samples();
+                return;
+            }
+            ("screengrab", "recordingState") => {
+                let recording = update
+                    .value
+                    .get("recording")
+                    .and_then(Value::as_bool)
+                    .or_else(|| update.value.as_bool());
+                if let Some(recording) = recording {
+                    self.models.apply_recording_state(recording, now);
+                    let _ = self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("screengrab", "showDockState") => {
+                self.sync_capture_visibility(now);
                 self.refresh_live_samples();
                 return;
             }
@@ -1439,13 +1537,13 @@ impl DockApp {
         let now = now_ms as f64;
         match kind {
             MenuKind::Wifi => {
+                self.models.refresh_wifi_menu(&mut self.backend);
                 if self.models.wifi.enabled {
                     let _ = self.backend.call("wifi", "rescanWifi", &[]);
                     self.models.wifi.menu_scan = true;
                     self.models.wifi.scanning = true;
                     self.models.wifi.scan_deadline_ms = Some(now + 2800.0);
                 }
-                self.models.refresh_wifi_menu(&mut self.backend);
                 self.backend_poll_deadlines
                     .insert("wifiMenu".to_string(), 0);
             }
@@ -1477,6 +1575,9 @@ impl DockApp {
         }
         if was == Some(MenuKind::Wifi) {
             self.models.wifi.menu_scan = false;
+            self.models.wifi.scanning = false;
+            self.models.wifi.scan_deadline_ms = None;
+            self.models.wifi.step.set_spin(2, false, _now_ms as f64);
         }
         self.backend_poll_deadlines.remove("wifiMenu");
         self.backend_poll_deadlines.remove("bluetoothMenu");
@@ -1515,7 +1616,9 @@ impl DockApp {
         }
         match action {
             crate::menu::MenuAction::WifiClick { ssid, security } => {
-                if self.models.wifi.connecting.is_some() {
+                if self.models.wifi.connecting.is_some()
+                    || self.models.wifi.pending_action.is_some()
+                {
                     return;
                 }
                 if self.models.wifi.password_for.as_deref() == Some(ssid.as_str()) {
@@ -1525,12 +1628,24 @@ impl DockApp {
                     return;
                 }
                 self.models.wifi.connecting = Some(ssid.clone());
+                self.models.wifi.pending_action = Some("connect".to_string());
+                self.models.wifi.pending_ssid = Some(ssid.clone());
+                self.models.wifi.pending_security = security.clone();
+                self.models.wifi.pending_password = false;
                 self.models.wifi.menu_error = None;
                 let result = self.backend.call(
                     "wifi",
                     "connectWifi",
                     &[Value::String(ssid.clone()), Value::Null],
                 );
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.wifi.pending_action = None;
+                self.models.wifi.pending_ssid = None;
+                self.models.wifi.pending_security.clear();
                 self.models.wifi.connecting = None;
                 let (ok, error) = connect_result(result);
                 if ok {
@@ -1545,12 +1660,24 @@ impl DockApp {
                 }
             }
             crate::menu::MenuAction::WifiDisconnect => {
-                if self.models.wifi.connecting.is_some() {
+                if self.models.wifi.connecting.is_some()
+                    || self.models.wifi.pending_action.is_some()
+                {
                     return;
                 }
                 self.models.wifi.connecting = Some(String::new());
+                self.models.wifi.pending_action = Some("disconnect".to_string());
+                self.models.wifi.pending_ssid = None;
+                self.models.wifi.pending_security.clear();
+                self.models.wifi.pending_password = false;
                 self.models.wifi.menu_error = None;
                 let result = self.backend.call("wifi", "disconnectWifi", &[]);
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.wifi.pending_action = None;
                 self.models.wifi.connecting = None;
                 let (ok, error) = connect_result(result);
                 if ok {
@@ -1561,12 +1688,25 @@ impl DockApp {
                 }
             }
             crate::menu::MenuAction::WifiForget { ssid } => {
-                if self.models.wifi.connecting.is_some() {
+                if self.models.wifi.connecting.is_some()
+                    || self.models.wifi.pending_action.is_some()
+                {
                     return;
                 }
+                self.models.wifi.pending_action = Some("forget".to_string());
+                self.models.wifi.pending_ssid = Some(ssid.clone());
+                self.models.wifi.pending_security.clear();
+                self.models.wifi.pending_password = false;
                 let result = self
                     .backend
                     .call("wifi", "forgetWifiNetwork", &[Value::String(ssid)]);
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.wifi.pending_action = None;
+                self.models.wifi.pending_ssid = None;
                 let (ok, error) = connect_result(result);
                 if ok {
                     self.models.refresh_wifi_menu(&mut self.backend);
@@ -1576,13 +1716,19 @@ impl DockApp {
                 }
             }
             crate::menu::MenuAction::WifiSubmit { ssid } => {
-                if self.models.wifi.connecting.is_some() {
+                if self.models.wifi.connecting.is_some()
+                    || self.models.wifi.pending_action.is_some()
+                {
                     return;
                 }
                 let password = self.models.wifi.password_buffer.text().to_string();
                 self.models.wifi.password_buffer.set_text("");
                 self.models.wifi.password_visible = false;
                 self.models.wifi.connecting = Some(ssid.clone());
+                self.models.wifi.pending_action = Some("connect".to_string());
+                self.models.wifi.pending_ssid = Some(ssid.clone());
+                self.models.wifi.pending_security.clear();
+                self.models.wifi.pending_password = true;
                 self.models.wifi.password_for = None;
                 self.models.wifi.menu_error = None;
                 let result = self.backend.call(
@@ -1590,6 +1736,14 @@ impl DockApp {
                     "connectWifi",
                     &[Value::String(ssid), Value::String(password)],
                 );
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.wifi.pending_action = None;
+                self.models.wifi.pending_ssid = None;
+                self.models.wifi.pending_password = false;
                 self.models.wifi.connecting = None;
                 let (ok, error) = connect_result(result);
                 if ok {
@@ -1612,65 +1766,88 @@ impl DockApp {
                 connected,
                 paired,
             } => {
-                if self.models.bluetooth.busy_path.is_some() {
+                if self.models.bluetooth.busy_path.is_some()
+                    || self.models.bluetooth.pending_action.is_some()
+                {
                     return;
                 }
                 self.models.bluetooth.busy_path = Some(path.clone());
                 self.models.bluetooth.menu_error = None;
-                let ok = if connected {
-                    let result =
-                        self.backend
-                            .call("bluetooth", "disconnectDevice", &[Value::String(path)]);
-                    let (ok, error) = connect_result(result);
-                    if !ok {
-                        self.models.bluetooth.menu_error =
-                            Some(error.unwrap_or_else(|| "Disconnect failed".into()));
-                    }
-                    ok
+                let result = if connected {
+                    self.models.bluetooth.pending_action = Some("disconnectDevice".to_string());
+                    self.models.bluetooth.pending_path = Some(path.clone());
+                    self.models.bluetooth.pending_then_connect = false;
+                    self.backend.call(
+                        "bluetooth",
+                        "disconnectDevice",
+                        &[Value::String(path.clone())],
+                    )
                 } else if paired {
-                    let result =
+                    self.models.bluetooth.pending_action = Some("connectDevice".to_string());
+                    self.models.bluetooth.pending_path = Some(path.clone());
+                    self.models.bluetooth.pending_then_connect = false;
+                    self.backend
+                        .call("bluetooth", "connectDevice", &[Value::String(path.clone())])
+                } else {
+                    self.models.bluetooth.pending_action = Some("pairDevice".to_string());
+                    self.models.bluetooth.pending_path = Some(path.clone());
+                    self.models.bluetooth.pending_then_connect = true;
+                    self.backend
+                        .call("bluetooth", "pairDevice", &[Value::String(path.clone())])
+                };
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.bluetooth.pending_action = None;
+                self.models.bluetooth.pending_path = None;
+                self.models.bluetooth.pending_then_connect = false;
+                let (ok, error) = connect_result(result);
+                if ok && !connected && !paired {
+                    self.models.bluetooth.pending_action = Some("connectDevice".to_string());
+                    self.models.bluetooth.pending_path = Some(path.clone());
+                    let connect =
                         self.backend
                             .call("bluetooth", "connectDevice", &[Value::String(path)]);
-                    let (ok, error) = connect_result(result);
+                    if action_is_pending(&connect) {
+                        self.refresh_open_menu();
+                        self.refresh_live_samples();
+                        return;
+                    }
+                    self.models.bluetooth.pending_action = None;
+                    self.models.bluetooth.pending_path = None;
+                    let (ok, error) = connect_result(connect);
                     if !ok {
                         self.models.bluetooth.menu_error =
                             Some(error.unwrap_or_else(|| "Connection failed".into()));
                     }
-                    ok
-                } else {
-                    let pair = self.backend.call(
-                        "bluetooth",
-                        "pairDevice",
-                        &[Value::String(path.clone())],
-                    );
-                    let (ok, error) = connect_result(pair);
-                    if ok {
-                        let connect =
-                            self.backend
-                                .call("bluetooth", "connectDevice", &[Value::String(path)]);
-                        let (ok, error) = connect_result(connect);
-                        if !ok {
-                            self.models.bluetooth.menu_error =
-                                Some(error.unwrap_or_else(|| "Connection failed".into()));
-                        }
-                        ok
-                    } else {
-                        self.models.bluetooth.menu_error =
-                            Some(error.unwrap_or_else(|| "Connection failed".into()));
-                        false
-                    }
-                };
-                let _ = ok;
+                } else if !ok {
+                    self.models.bluetooth.menu_error =
+                        Some(error.unwrap_or_else(|| "Connection failed".into()));
+                }
                 self.models.bluetooth.busy_path = None;
                 self.models.refresh_bluetooth_menu(&mut self.backend);
             }
             crate::menu::MenuAction::BtForget { path } => {
-                if self.models.bluetooth.busy_path.is_some() {
+                if self.models.bluetooth.busy_path.is_some()
+                    || self.models.bluetooth.pending_action.is_some()
+                {
                     return;
                 }
+                self.models.bluetooth.pending_action = Some("removeDevice".to_string());
+                self.models.bluetooth.pending_path = Some(path.clone());
+                self.models.bluetooth.pending_then_connect = false;
                 let result = self
                     .backend
                     .call("bluetooth", "removeDevice", &[Value::String(path)]);
+                if action_is_pending(&result) {
+                    self.refresh_open_menu();
+                    self.refresh_live_samples();
+                    return;
+                }
+                self.models.bluetooth.pending_action = None;
+                self.models.bluetooth.pending_path = None;
                 let (ok, error) = connect_result(result);
                 if ok {
                     self.models.refresh_bluetooth_menu(&mut self.backend);
@@ -2090,19 +2267,16 @@ impl DockApp {
                 "startRecording",
                 &[geo_value, Value::String(pending.file.clone())],
             );
-            match result {
-                AppletEnvelope::Ok(_) => {
-                    self.models.screengrab.recording = true;
-                    self.models.screengrab.start_ms = Some(now);
-                    self.models.screengrab.hidden = false;
-                    self.models.screengrab.attention = true;
-                    self.spawn_capture_notice("Recording started", &pending.file, &[]);
-                }
-                AppletEnvelope::Error(_) => {
-                    self.capture_active = false;
-                    self.sync_capture_visibility(now);
-                    self.spawn_capture_notice("Recording failed", &pending.file, &[]);
-                }
+            if start_recording_succeeded(&result) {
+                self.models.screengrab.recording = true;
+                self.models.screengrab.start_ms = Some(now);
+                self.models.screengrab.hidden = false;
+                self.models.screengrab.attention = true;
+                self.spawn_capture_notice("Recording started", &pending.file, &[]);
+            } else {
+                self.capture_active = false;
+                self.sync_capture_visibility(now);
+                self.spawn_capture_notice("Recording failed", &pending.file, &[]);
             }
         } else {
             let ok = matches!(
@@ -2614,6 +2788,21 @@ pub(crate) fn connect_result(result: AppletEnvelope) -> (bool, Option<String>) {
             (ok, error)
         }
         AppletEnvelope::Error(error) => (false, Some(error.message)),
+    }
+}
+
+pub(crate) fn action_is_pending(result: &AppletEnvelope) -> bool {
+    matches!(result, AppletEnvelope::Ok(value) if value.get("pending").and_then(Value::as_bool) == Some(true))
+}
+
+pub(crate) fn start_recording_succeeded(result: &AppletEnvelope) -> bool {
+    match result {
+        AppletEnvelope::Ok(Value::Bool(ok)) => *ok,
+        AppletEnvelope::Ok(Value::Object(object)) => {
+            object.get("ok").and_then(Value::as_bool).unwrap_or(true)
+        }
+        AppletEnvelope::Ok(_) => true,
+        AppletEnvelope::Error(_) => false,
     }
 }
 
@@ -3304,7 +3493,12 @@ mod tests {
         ));
         app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !log.exists() || !payload.exists() {
+        while !log.exists()
+            || std::fs::metadata(&payload)
+                .map(|meta| meta.len())
+                .unwrap_or(0)
+                == 0
+        {
             assert!(std::time::Instant::now() < deadline, "wl-copy stub ran");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -3469,6 +3663,29 @@ mod tests {
         assert_eq!(app.models.workspaces.active, 7);
         assert!(app.models.wifi.enabled && app.models.wifi.connected);
         assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
+    }
+
+    #[test]
+    fn paused_media_idle_overflow_wakes_at_the_exact_threshold() {
+        let mut models = crate::applet_live::LiveModels::new();
+        models.media.no_player = false;
+        models.media.playing = false;
+        models.media.idle_overflowed = false;
+        models.media.hidden = false;
+        models.media.last_active_ms = Some(1_000.0);
+        let mut config = crate::config::DockConfig::default();
+        config.timing.media_idle_ms = 2_500.0;
+        let deadline = models
+            .next_deadline_ms(1_000.0, &config)
+            .expect("paused media idle deadline");
+        assert_eq!(deadline, 3_500.0);
+        let mut backend = Backend::empty();
+        models.tick(&mut backend, &config, 3_499);
+        assert!(!models.media.idle_overflowed);
+        assert!(!models.media.hidden);
+        models.tick(&mut backend, &config, 3_500);
+        assert!(models.media.idle_overflowed);
+        assert!(models.media.hidden);
     }
 
     #[test]
@@ -4019,6 +4236,627 @@ mod tests {
         assert!(
             !notify_log.exists(),
             "notify=false suppresses capture notices"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ScriptDomain {
+        name: &'static str,
+        members: &'static [&'static str],
+        values: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        events: std::sync::Arc<std::sync::Mutex<Vec<tinshell_applets::domains::DomainEvent>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for ScriptDomain {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn members(&self) -> &'static [&'static str] {
+            self.members
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            self.calls.lock().unwrap().push((
+                member.to_string(),
+                args.first().cloned().unwrap_or(Value::Null),
+            ));
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(member)
+                .cloned()
+                .unwrap_or(Value::Null))
+        }
+        fn take_events(&mut self) -> Vec<tinshell_applets::domains::DomainEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    struct ScriptBackend {
+        values: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        events: BTreeMap<
+            &'static str,
+            std::sync::Arc<std::sync::Mutex<Vec<tinshell_applets::domains::DomainEvent>>>,
+        >,
+    }
+
+    impl ScriptBackend {
+        fn new() -> Self {
+            Self {
+                values: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                events: BTreeMap::new(),
+            }
+        }
+        fn set(&self, member: &str, value: Value) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(member.to_string(), value);
+        }
+        fn calls_for(&self, member: &str) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(called, _)| called == member)
+                .count()
+        }
+        fn push(&self, domain: &'static str, member: &str, value: Value) {
+            self.events
+                .get(domain)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(tinshell_applets::domains::DomainEvent::new(member, value));
+        }
+        fn backend(&mut self, domains: &[(&'static str, &'static [&'static str])]) -> Backend {
+            let mut backend = Backend::empty();
+            for (name, members) in domains {
+                let events = self.events.entry(name).or_default().clone();
+                backend.register_domain(Box::new(ScriptDomain {
+                    name,
+                    members,
+                    values: self.values.clone(),
+                    calls: self.calls.clone(),
+                    events,
+                }));
+            }
+            backend
+        }
+    }
+
+    fn hold_all_poll_deadlines(app: &mut DockApp, deadline: u64) {
+        app.schedule_all_polls(0);
+        for value in app.backend_poll_deadlines.values_mut() {
+            *value = deadline;
+        }
+        for key in ["wifiMenu", "bluetoothMenu"] {
+            app.backend_poll_deadlines.insert(key.to_string(), deadline);
+        }
+    }
+
+    #[test]
+    fn wifi_menu_snapshot_and_events_apply_before_poll_deadline() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "wifiSnapshot",
+            serde_json::json!({
+                "status": {"enabled": true, "connected": false, "signal": 50, "connectivity": "full"},
+                "networks": [{"ssid": "Cached", "signal": 40, "security": "wpa", "inUse": false}],
+                "saved": ["Cached"],
+                "scanning": true,
+                "pendingAction": null
+            }),
+        );
+        script.set("scanWifiNetworks", serde_json::json!([]));
+        script.set("savedSsidList", serde_json::json!(["Cached"]));
+        script.set("netState", serde_json::json!({"downRing": 10, "upRing": 5}));
+        let mut app = app("wifi-events");
+        app.backend = script.backend(&[
+            (
+                "wifi",
+                &[
+                    "wifiSnapshot",
+                    "scanWifiNetworks",
+                    "savedSsidList",
+                    "wifiStatus",
+                ],
+            ),
+            ("network", &["netState"]),
+        ]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.refresh_wifi_menu(&mut app.backend);
+        assert!(app.models.wifi.enabled);
+        assert_eq!(app.models.wifi.networks.len(), 1);
+        assert_eq!(app.models.wifi.networks[0].ssid, "Cached");
+        assert_eq!(app.models.wifi.saved, vec!["Cached".to_string()]);
+        assert!(app.models.wifi.scanning);
+
+        script.push(
+            "wifi",
+            "scanWifiNetworks",
+            serde_json::json!([
+                {"ssid": "Fresh", "signal": 70, "security": "", "inUse": false}
+            ]),
+        );
+        script.push("wifi", "savedSsidList", serde_json::json!(["Fresh"]));
+        app.tick(1_000);
+        assert_eq!(app.models.wifi.networks[0].ssid, "Fresh");
+        assert_eq!(app.models.wifi.saved, vec!["Fresh".to_string()]);
+        assert!(!app.models.wifi.scanning);
+        assert!(app.models.wifi.scanned);
+
+        script.push(
+            "wifi",
+            "wifiStatus",
+            serde_json::json!({"enabled": false, "connected": false, "signal": 0, "connectivity": "none"}),
+        );
+        app.tick(2_000);
+        assert!(app.models.wifi.networks.is_empty());
+        assert!(app.models.wifi.saved.is_empty());
+        assert!(!app.models.wifi.scanned);
+        let rows = app.live_menu_model().unwrap().rows;
+        assert!(rows.iter().any(|row| matches!(
+            &row.kind,
+            crate::menu::RowKind::Info { text, .. } if text == "WiFi is off"
+        )));
+        let scans_before = script.calls_for("scanWifiNetworks");
+        script.set(
+            "wifiSnapshot",
+            serde_json::json!({
+                "status": {"enabled": false, "connected": false, "signal": 0, "connectivity": "none"},
+                "networks": [],
+                "saved": [],
+                "scanning": false,
+                "pendingAction": null
+            }),
+        );
+        app.models.refresh_wifi_menu(&mut app.backend);
+        assert_eq!(script.calls_for("scanWifiNetworks"), scans_before);
+    }
+
+    #[test]
+    fn wifi_pending_actions_resolve_from_action_result_events() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "wifiStatus",
+            serde_json::json!({"enabled": true, "connected": false, "signal": 60, "connectivity": "full"}),
+        );
+        script.set(
+            "connectWifi",
+            serde_json::json!({"ok": true, "pending": true, "action": "connectWifi"}),
+        );
+        script.set(
+            "disconnectWifi",
+            serde_json::json!({"ok": true, "pending": true, "action": "disconnectWifi"}),
+        );
+        script.set("netState", serde_json::json!({"downRing": 0, "upRing": 0}));
+        let mut app = app("wifi-pending");
+        app.backend = script.backend(&[
+            (
+                "wifi",
+                &[
+                    "wifiStatus",
+                    "connectWifi",
+                    "disconnectWifi",
+                    "wifiSnapshot",
+                    "scanWifiNetworks",
+                    "savedSsidList",
+                ],
+            ),
+            ("network", &["netState"]),
+        ]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        app.models.wifi.enabled = true;
+        app.apply_menu_action(
+            crate::menu::MenuAction::WifiClick {
+                ssid: "Cafe".to_string(),
+                security: "wpa".to_string(),
+            },
+            100,
+        );
+        assert_eq!(app.models.wifi.connecting.as_deref(), Some("Cafe"));
+        assert_eq!(app.models.wifi.pending_action.as_deref(), Some("connect"));
+        script.push(
+            "wifi",
+            "wifiActionResult",
+            serde_json::json!({"ok": false, "error": "needs password", "action": "connect"}),
+        );
+        app.tick(1_000);
+        assert!(app.models.wifi.connecting.is_none());
+        assert!(app.models.wifi.pending_action.is_none());
+        assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe"));
+
+        script.push(
+            "wifi",
+            "wifiStatus",
+            serde_json::json!({"enabled": true, "connected": true, "signal": 80, "connectivity": "full"}),
+        );
+        app.tick(1_500);
+        app.apply_menu_action(crate::menu::MenuAction::WifiDisconnect, 2_000);
+        assert_eq!(
+            app.models.wifi.pending_action.as_deref(),
+            Some("disconnect")
+        );
+        script.push(
+            "wifi",
+            "wifiActionResult",
+            serde_json::json!({"ok": false, "error": "busy", "action": "disconnect"}),
+        );
+        app.tick(3_000);
+        assert!(app.models.wifi.connecting.is_none());
+        assert!(app.models.wifi.pending_action.is_none());
+        assert_eq!(app.models.wifi.menu_error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn bluetooth_events_and_pending_actions_apply_before_poll_deadline() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        script.set("adapterExists", serde_json::json!(true));
+        script.set("adapterDiscovering", serde_json::json!(false));
+        script.set("isBluetoothEnabled", serde_json::json!(true));
+        script.set("bluetoothEnabledStore.get", serde_json::json!(true));
+        script.set("listBluetoothDevices", serde_json::json!([]));
+        script.set(
+            "connectDevice",
+            serde_json::json!({"ok": true, "pending": true, "action": "connectDevice"}),
+        );
+        script.set(
+            "pairDevice",
+            serde_json::json!({"ok": true, "pending": true, "action": "pairDevice"}),
+        );
+        script.set(
+            "removeDevice",
+            serde_json::json!({"ok": true, "pending": true, "action": "removeDevice"}),
+        );
+        let mut app = app("bt-events");
+        app.backend = script.backend(&[(
+            "bluetooth",
+            &[
+                "bluetoothStatus",
+                "adapterExists",
+                "adapterDiscovering",
+                "isBluetoothEnabled",
+                "bluetoothEnabledStore.get",
+                "setBluetoothEnabled",
+                "listBluetoothDevices",
+                "connectDevice",
+                "pairDevice",
+                "removeDevice",
+                "registerAgent",
+                "unregisterAgent",
+                "startDiscovery",
+                "stopDiscovery",
+            ],
+        )]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        app.models.bluetooth.enabled = true;
+        app.models.bluetooth.restore_settled = true;
+        script.push(
+            "bluetooth",
+            "listBluetoothDevices",
+            serde_json::json!([
+                {"path": "/dev/1", "name": "Headset", "icon": "audio", "connected": false, "paired": true, "trusted": false},
+                {"path": "/dev/2", "name": "Speaker", "icon": "audio", "connected": false, "paired": false, "trusted": false}
+            ]),
+        );
+        script.push("bluetooth", "adapterDiscovering", serde_json::json!(true));
+        app.tick(500);
+        assert_eq!(app.models.bluetooth.devices.len(), 2);
+        assert!(app.models.bluetooth.discovering);
+
+        app.apply_menu_action(
+            crate::menu::MenuAction::BtClick {
+                path: "/dev/1".to_string(),
+                connected: false,
+                paired: true,
+            },
+            600,
+        );
+        assert_eq!(app.models.bluetooth.busy_path.as_deref(), Some("/dev/1"));
+        assert_eq!(
+            app.models.bluetooth.pending_action.as_deref(),
+            Some("connectDevice")
+        );
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "connectDevice"}),
+        );
+        app.tick(1_000);
+        assert!(app.models.bluetooth.busy_path.is_none());
+        assert!(app.models.bluetooth.pending_action.is_none());
+
+        app.apply_menu_action(
+            crate::menu::MenuAction::BtClick {
+                path: "/dev/2".to_string(),
+                connected: false,
+                paired: false,
+            },
+            1_100,
+        );
+        assert_eq!(
+            app.models.bluetooth.pending_action.as_deref(),
+            Some("pairDevice")
+        );
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "pairDevice"}),
+        );
+        app.tick(1_500);
+        assert!(script.calls_for("connectDevice") >= 2);
+        assert_eq!(
+            app.models.bluetooth.pending_action.as_deref(),
+            Some("connectDevice")
+        );
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "connectDevice"}),
+        );
+        app.tick(2_000);
+        assert!(app.models.bluetooth.busy_path.is_none());
+        assert!(app.models.bluetooth.pending_action.is_none());
+
+        app.apply_menu_action(
+            crate::menu::MenuAction::BtForget {
+                path: "/dev/1".to_string(),
+            },
+            2_100,
+        );
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": false, "error": "remove denied", "action": "removeDevice"}),
+        );
+        app.tick(2_500);
+        assert!(app.models.bluetooth.pending_action.is_none());
+        assert_eq!(
+            app.models.bluetooth.menu_error.as_deref(),
+            Some("remove denied")
+        );
+
+        app.models.bluetooth.enabled = true;
+        app.menus.open = Some(MenuKind::Bluetooth);
+        app.prepare_menu(MenuKind::Bluetooth, 2_600);
+        assert!(script.calls_for("registerAgent") >= 1);
+        assert!(script.calls_for("startDiscovery") >= 1);
+        app.close_menu(2_700);
+        assert!(script.calls_for("unregisterAgent") >= 1);
+        assert!(script.calls_for("stopDiscovery") >= 1);
+
+        script.push("bluetooth", "adapterExists", serde_json::json!(false));
+        app.tick(3_000);
+        assert_eq!(app.models.bluetooth.adapter_exists, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        assert!(app.models.bluetooth.devices.is_empty());
+        assert!(app.models.bluetooth.hidden);
+
+        app.models.bluetooth.enabled = false;
+        app.models.bluetooth.restore_settled = false;
+        script.push("bluetooth", "adapterExists", serde_json::json!(true));
+        app.tick(3_500);
+        assert_eq!(app.models.bluetooth.adapter_exists, Some(true));
+        assert!(app.models.bluetooth.restore_settled);
+        assert!(script.calls_for("setBluetoothEnabled") >= 1);
+    }
+
+    #[test]
+    fn battery_store_events_refresh_cap_before_poll_deadline() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "batteryState",
+            serde_json::json!({"percentage": 80.0, "wattage": -4.0, "status": "Discharging"}),
+        );
+        script.set("chargeThresholdStore.get", serde_json::json!(80));
+        script.set("pluggedSinceStore.get", serde_json::json!(0));
+        script.set("readFileAsync", serde_json::json!("80"));
+        let mut app = app("battery-events");
+        app.backend = script.backend(&[
+            (
+                "battery",
+                &[
+                    "batteryState",
+                    "chargeThresholdStore.get",
+                    "pluggedSinceStore.get",
+                    "pluggedSinceStore.set",
+                ],
+            ),
+            ("fs", &["readFileAsync", "writeFileAsync"]),
+        ]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        script.set("chargeThresholdStore.get", serde_json::json!(70));
+        script.set("readFileAsync", serde_json::json!("70"));
+        script.push(
+            "battery",
+            "chargeThresholdStore.changed",
+            serde_json::json!({"key": "chargeThreshold", "value": 70}),
+        );
+        let state_before = script.calls_for("batteryState");
+        app.tick(1_000);
+        assert!(script.calls_for("batteryState") > state_before);
+        assert_eq!(app.models.battery.cap, Some(70.0));
+        assert!(app.models.battery.cap_verified);
+
+        script.set("pluggedSinceStore.get", serde_json::json!(1_234_567));
+        script.push(
+            "battery",
+            "pluggedSinceStore.changed",
+            serde_json::json!({"key": "pluggedSince", "value": 1_234_567}),
+        );
+        let state_before = script.calls_for("batteryState");
+        app.tick(2_000);
+        assert!(script.calls_for("batteryState") > state_before);
+    }
+
+    #[test]
+    fn volume_brightness_mpris_tablet_and_workspace_events_skip_backend_polls() {
+        let mut script = ScriptBackend::new();
+        let mut app = app("readout-events");
+        app.backend = script.backend(&[
+            ("volume", &["volumeState", "setVolume"]),
+            ("brightness", &["brightnessState", "setScreenBrightness"]),
+            ("mpris", &["mprisState"]),
+            ("tablet", &["onTabletChange"]),
+            ("workspaces", &["onWorkspaceEvents"]),
+        ]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        script.push(
+            "volume",
+            "volumeState",
+            serde_json::json!({"available": true, "volume": 65, "muted": false, "kind": "speaker"}),
+        );
+        script.push(
+            "brightness",
+            "brightnessState",
+            serde_json::json!({"screen": 42.0}),
+        );
+        script.push(
+            "mpris",
+            "mprisState",
+            serde_json::json!({"event": [{
+                "noPlayer": false,
+                "playing": true,
+                "player": "spotify",
+                "title": "Track",
+                "artist": "Artist",
+                "positionUs": 0,
+                "lengthUs": 1_000_000,
+                "sampledAtUs": 0
+            }]}),
+        );
+        script.push(
+            "tablet",
+            "onTabletChange",
+            serde_json::json!({"event": [true]}),
+        );
+        script.push(
+            "workspaces",
+            "onWorkspaceEvents",
+            serde_json::json!({"event": [7]}),
+        );
+        app.tick(1_000);
+        assert_eq!(
+            app.live.applet("volume").map(|applet| applet.reading),
+            Some(65.0)
+        );
+        assert_eq!(
+            app.live.applet("brightness").map(|applet| applet.reading),
+            Some(42.0)
+        );
+        assert_eq!(app.models.media.title, "Track");
+        assert!(app.models.media.playing);
+        assert!(app.models.tablet);
+        assert_eq!(app.models.workspaces.active, 7);
+        assert!(script.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn screengrab_recording_event_and_start_failure_notice_apply_before_poll() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-dock-capture-event-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notify_log = dir.join("notify.log");
+        let notify_stub = dir.join("notify-stub");
+        std::fs::write(
+            &notify_stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+                notify_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&notify_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut script = ScriptBackend::new();
+        script.set("resolveGeometry", serde_json::json!("0,0 10x10"));
+        script.set(
+            "renderCapturePath",
+            serde_json::json!("/tmp/tinshell-fail.mp4"),
+        );
+        script.set("startRecording", serde_json::json!(false));
+        script.set("isRecording", serde_json::json!(false));
+        let mut app = app("capture-events");
+        app.notify_command = notify_stub;
+        app.config
+            .set_live("screengrab.showDock", serde_json::json!(false));
+        app.sync_config();
+        app.backend = script.backend(&[
+            (
+                "screengrab",
+                &[
+                    "resolveGeometry",
+                    "startRecording",
+                    "isRecording",
+                    "syncShowDock",
+                ],
+            ),
+            ("screengrab-naming", &["renderCapturePath"]),
+        ]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        assert!(matches!(
+            app.run_capture("fullscreen", true, 0.0, false),
+            CaptureOutcome::Pending { video: true, .. }
+        ));
+        app.tick(80);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !notify_log.exists() {
+            assert!(std::time::Instant::now() < deadline, "failure notice ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let logged = std::fs::read_to_string(&notify_log).unwrap();
+        assert!(logged.contains("Recording failed"), "{logged}");
+        assert!(!app.models.screengrab.recording);
+        assert!(!app.capture_active);
+        assert!(app.row.is_dock_visible());
+
+        script.set("isRecording", serde_json::json!(true));
+        script.push(
+            "screengrab",
+            "recordingState",
+            serde_json::json!({"recording": true, "startUs": 12345}),
+        );
+        app.tick(1_000);
+        assert!(app.models.screengrab.recording);
+        assert!(app.models.screengrab.start_ms.is_some());
+        assert!(!app.models.screengrab.hidden);
+        assert!(app.models.screengrab.attention);
+
+        script.push(
+            "screengrab",
+            "recordingState",
+            serde_json::json!({"recording": false, "startUs": null}),
+        );
+        app.tick(2_000);
+        assert!(!app.models.screengrab.recording);
+        assert!(app.models.screengrab.start_ms.is_none());
+        assert!(app.models.screengrab.hidden);
+
+        script.calls.lock().unwrap().clear();
+        app.config
+            .set_live("screengrab.showDock", serde_json::json!(true));
+        app.sync_config();
+        assert!(
+            script.calls.lock().unwrap().iter().any(|(member, arg)| {
+                member == "syncShowDock" && arg == &serde_json::json!(true)
+            })
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

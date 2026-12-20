@@ -744,6 +744,10 @@ pub struct WifiLive {
     pub networks: Vec<crate::menu::WifiNet>,
     pub saved: Vec<String>,
     pub connecting: Option<String>,
+    pub pending_action: Option<String>,
+    pub pending_ssid: Option<String>,
+    pub pending_security: String,
+    pub pending_password: bool,
     pub password_for: Option<String>,
     pub password_buffer: TextBuffer,
     pub password_visible: bool,
@@ -771,6 +775,10 @@ impl Default for WifiLive {
             networks: Vec::new(),
             saved: Vec::new(),
             connecting: None,
+            pending_action: None,
+            pending_ssid: None,
+            pending_security: String::new(),
+            pending_password: false,
             password_for: None,
             password_buffer: TextBuffer::new(),
             password_visible: false,
@@ -837,8 +845,12 @@ pub struct BluetoothLive {
     pub step: StepLive,
     pub hidden: bool,
     pub restore_settled: bool,
+    pub adapter_exists: Option<bool>,
     pub devices: Vec<crate::menu::BtDevice>,
     pub busy_path: Option<String>,
+    pub pending_action: Option<String>,
+    pub pending_path: Option<String>,
+    pub pending_then_connect: bool,
     pub menu_error: Option<String>,
     pub we_started_discovery: bool,
 }
@@ -853,8 +865,12 @@ impl Default for BluetoothLive {
             step: StepLive::new(0),
             hidden: true,
             restore_settled: false,
+            adapter_exists: None,
             devices: Vec::new(),
             busy_path: None,
+            pending_action: None,
+            pending_path: None,
+            pending_then_connect: false,
             menu_error: None,
             we_started_discovery: false,
         }
@@ -1602,6 +1618,13 @@ impl LiveModels {
         if self.battery.plugged_idle {
             deadlines.push(Some(now + 1000.0));
         }
+        if !self.media.playing
+            && !self.media.no_player
+            && !self.media.idle_overflowed
+            && let Some(last) = self.media.last_active_ms
+        {
+            deadlines.push(Some(last + config.timing.media_idle_ms.max(0.0)));
+        }
         if self.screengrab.recording {
             deadlines.push(Some(now + 1000.0 / config.timing.framerate.max(1.0)));
         }
@@ -1930,6 +1953,11 @@ impl LiveModels {
         let Some(value) = call_ok(backend, "mpris", "mprisState", &[]) else {
             return;
         };
+        self.apply_media_update(&value, config, now);
+    }
+
+    /// Apply one MPRIS state value from a poll or pushed event.
+    pub fn apply_media_update(&mut self, value: &Value, _config: &DockConfig, now: f64) {
         let Some(state) = value
             .get("event")
             .and_then(Value::as_array)
@@ -1992,7 +2020,6 @@ impl LiveModels {
                 self.media.hidden = false;
             }
         }
-        let _ = config;
     }
 
     fn apply_wifi_status_fields(&mut self, value: &Value) {
@@ -2007,6 +2034,161 @@ impl LiveModels {
         }
         if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
             self.wifi.connectivity = connectivity.to_string();
+        }
+        if !self.wifi.enabled {
+            self.wifi.networks.clear();
+            self.wifi.saved.clear();
+            self.wifi.scanned = false;
+            self.wifi.scanning = false;
+            self.wifi.menu_scan = false;
+            self.wifi.scan_deadline_ms = None;
+            self.wifi.password_for = None;
+            self.wifi.password_buffer.set_text("");
+            self.wifi.password_visible = false;
+        }
+    }
+
+    fn parse_wifi_networks(items: Vec<Value>) -> Vec<crate::menu::WifiNet> {
+        items
+            .into_iter()
+            .filter_map(|item| {
+                Some(crate::menu::WifiNet {
+                    ssid: item.get("ssid")?.as_str()?.to_string(),
+                    signal: item.get("signal")?.as_i64()?,
+                    security: item
+                        .get("security")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    in_use: item.get("inUse").and_then(Value::as_bool).unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+
+    fn parse_saved_ssids(items: Vec<Value>) -> Vec<String> {
+        items
+            .into_iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn apply_wifi_networks_list(&mut self, networks: Vec<crate::menu::WifiNet>) {
+        self.wifi.networks = networks;
+        if let Some(ssid) = &self.wifi.password_for
+            && !self.wifi.networks.iter().any(|net| &net.ssid == ssid)
+        {
+            self.wifi.password_for = None;
+            self.wifi.password_buffer.set_text("");
+            self.wifi.password_visible = false;
+        }
+    }
+
+    /// Apply a pushed scan result and finish the scan indicator.
+    pub fn apply_wifi_networks(&mut self, value: &Value) {
+        let Some(items) = value.as_array().cloned() else {
+            return;
+        };
+        let networks = Self::parse_wifi_networks(items);
+        self.apply_wifi_networks_list(networks);
+        self.wifi.scanned = true;
+        self.wifi.scanning = false;
+        self.wifi.scan_deadline_ms = None;
+    }
+
+    /// Apply a pushed saved-network list.
+    pub fn apply_wifi_saved(&mut self, value: &Value) {
+        if let Some(items) = value.as_array().cloned() {
+            self.wifi.saved = Self::parse_saved_ssids(items);
+        }
+    }
+
+    /// Apply a completed Wi-Fi action result delivered as an event.
+    pub fn apply_wifi_action_result(
+        &mut self,
+        value: &Value,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now_ms: u64,
+    ) {
+        let action = value
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let pending_ssid = self.wifi.pending_ssid.take();
+        let pending_security = std::mem::take(&mut self.wifi.pending_security);
+        let pending_password = std::mem::take(&mut self.wifi.pending_password);
+        self.wifi.pending_action = None;
+        self.wifi.connecting = None;
+        if ok {
+            self.wifi.menu_error = None;
+            self.refresh_wifi(backend, config, now_ms as f64);
+            return;
+        }
+        if action == "connect"
+            && !pending_password
+            && !pending_security.is_empty()
+            && let Some(ssid) = pending_ssid
+            && !ssid.is_empty()
+        {
+            self.wifi.password_for = Some(ssid);
+            self.wifi.password_buffer.set_text("");
+            self.wifi.password_visible = false;
+            self.wifi.menu_error = None;
+            return;
+        }
+        let fallback = match action.as_str() {
+            "connect" => "Connection failed",
+            "disconnect" => "Disconnect failed",
+            "forget" => "Forget failed",
+            _ => "Wi-Fi action failed",
+        };
+        self.wifi.menu_error = Some(error.unwrap_or_else(|| fallback.to_string()));
+    }
+
+    fn apply_wifi_snapshot_fields(&mut self, value: &Value) {
+        if let Some(status) = value.get("status").filter(|status| status.is_object()) {
+            self.apply_wifi_status_fields(status);
+        } else {
+            self.apply_wifi_status_fields(value);
+        }
+        if !self.wifi.enabled {
+            return;
+        }
+        if let Some(networks) = value.get("networks").and_then(Value::as_array) {
+            let parsed = Self::parse_wifi_networks(networks.clone());
+            let scanning = value
+                .get("scanning")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !parsed.is_empty() {
+                self.apply_wifi_networks_list(parsed);
+                self.wifi.scanned = true;
+            } else if !scanning {
+                self.apply_wifi_networks_list(parsed);
+            }
+        }
+        if let Some(saved) = value.get("saved").and_then(Value::as_array) {
+            self.wifi.saved = Self::parse_saved_ssids(saved.clone());
+        }
+        if let Some(scanning) = value.get("scanning").and_then(Value::as_bool) {
+            self.wifi.scanning = scanning;
+            if scanning && self.wifi.networks.is_empty() {
+                self.wifi.scanned = false;
+            }
+        }
+        if let Some(pending) = value.get("pendingAction").and_then(Value::as_str) {
+            let pending = pending.strip_suffix("Wifi").unwrap_or(pending).to_string();
+            self.wifi.pending_action = Some(pending);
+            if self.wifi.connecting.is_none() {
+                self.wifi.connecting = Some(String::new());
+            }
         }
     }
 
@@ -2095,22 +2277,42 @@ impl LiveModels {
         if let Some(discovering) = call_bool(backend, "bluetooth", "adapterDiscovering", &[]) {
             self.bluetooth.discovering = discovering;
         }
+        let adapter_exists = match self.bluetooth.adapter_exists {
+            Some(exists) => Some(exists),
+            None => {
+                let exists = call_bool(backend, "bluetooth", "adapterExists", &[]);
+                self.bluetooth.adapter_exists = exists;
+                exists
+            }
+        };
         if !self.bluetooth.restore_settled {
             if let Some(enabled) = call_bool(
                 backend,
                 "bluetooth",
                 "bluetoothEnabledStore.get",
                 &[Value::String("bluetoothEnabled".to_string())],
-            ) && call_bool(backend, "bluetooth", "adapterExists", &[]).unwrap_or(false)
+            ) && adapter_exists.unwrap_or(false)
             {
                 if enabled != self.bluetooth.enabled {
                     let _ =
                         backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enabled)]);
                 }
                 self.bluetooth.restore_settled = true;
-            } else if call_bool(backend, "bluetooth", "adapterExists", &[]) == Some(false) {
+            } else if adapter_exists == Some(false) {
                 self.bluetooth.restore_settled = true;
             }
+        }
+        self.finish_bluetooth_refresh(config, now);
+    }
+
+    fn finish_bluetooth_refresh(&mut self, config: &DockConfig, now: f64) {
+        if !self.bluetooth.enabled {
+            self.bluetooth.devices.clear();
+            self.bluetooth.discovering = false;
+            self.bluetooth.busy_path = None;
+            self.bluetooth.pending_action = None;
+            self.bluetooth.pending_path = None;
+            self.bluetooth.pending_then_connect = false;
         }
         self.bluetooth.hidden = !self.bluetooth.enabled;
         self.bluetooth.step.start_external(
@@ -2131,54 +2333,184 @@ impl LiveModels {
             .set_spin(2, self.bluetooth.discovering, now);
     }
 
-    /// Refresh Wi-Fi menu data from the backend.
+    /// Apply a pushed Bluetooth status without another backend query.
+    pub fn apply_bluetooth_status_update(&mut self, value: &Value, config: &DockConfig, now: f64) {
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            self.bluetooth.enabled = enabled;
+        }
+        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+            self.bluetooth.connected = connected;
+        }
+        self.finish_bluetooth_refresh(config, now);
+    }
+
+    /// Apply a pushed Bluetooth device list.
+    pub fn apply_bluetooth_devices(&mut self, value: &Value) {
+        let Some(items) = value.as_array() else {
+            return;
+        };
+        if !self.bluetooth.enabled {
+            self.bluetooth.devices.clear();
+            return;
+        }
+        self.bluetooth.devices = items
+            .iter()
+            .filter_map(|item| {
+                Some(crate::menu::BtDevice {
+                    path: item.get("path")?.as_str()?.to_string(),
+                    name: item.get("name")?.as_str()?.to_string(),
+                    icon: item
+                        .get("icon")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    connected: item
+                        .get("connected")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    paired: item.get("paired").and_then(Value::as_bool).unwrap_or(false),
+                    trusted: item
+                        .get("trusted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect();
+    }
+
+    /// Apply a pushed adapter presence flag and update restore state.
+    pub fn apply_bluetooth_adapter_exists(
+        &mut self,
+        exists: bool,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now: f64,
+    ) {
+        self.bluetooth.adapter_exists = Some(exists);
+        if !exists {
+            self.bluetooth.restore_settled = true;
+            self.bluetooth.enabled = false;
+            self.bluetooth.connected = false;
+            self.finish_bluetooth_refresh(config, now);
+            return;
+        }
+        if !self.bluetooth.restore_settled
+            && let Some(enabled) = call_bool(
+                backend,
+                "bluetooth",
+                "bluetoothEnabledStore.get",
+                &[Value::String("bluetoothEnabled".to_string())],
+            )
+        {
+            if enabled != self.bluetooth.enabled {
+                let _ = backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enabled)]);
+            }
+            self.bluetooth.restore_settled = true;
+        }
+    }
+
+    /// Apply a pushed discovering flag.
+    pub fn apply_bluetooth_discovering(
+        &mut self,
+        discovering: bool,
+        config: &DockConfig,
+        now: f64,
+    ) {
+        self.bluetooth.discovering = discovering && self.bluetooth.enabled;
+        self.finish_bluetooth_refresh(config, now);
+    }
+
+    /// Apply a completed Bluetooth action result delivered as an event.
+    pub fn apply_bluetooth_action_result(
+        &mut self,
+        value: &Value,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now: f64,
+    ) {
+        let action = value
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let pending_path = self.bluetooth.pending_path.take();
+        let then_connect = std::mem::take(&mut self.bluetooth.pending_then_connect);
+        self.bluetooth.pending_action = None;
+        self.bluetooth.busy_path = None;
+        if ok && action == "pairDevice" && then_connect {
+            if let Some(path) = pending_path {
+                self.bluetooth.busy_path = Some(path.clone());
+                self.bluetooth.pending_action = Some("connectDevice".to_string());
+                self.bluetooth.pending_path = Some(path.clone());
+                let result = backend.call("bluetooth", "connectDevice", &[Value::String(path)]);
+                if !matches!(&result, AppletEnvelope::Ok(value) if value.get("pending").and_then(Value::as_bool) == Some(true))
+                {
+                    self.bluetooth.pending_action = None;
+                    self.bluetooth.busy_path = None;
+                    let (ok, error) = crate::app::connect_result(result);
+                    if !ok {
+                        self.bluetooth.menu_error =
+                            Some(error.unwrap_or_else(|| "Connection failed".into()));
+                    }
+                }
+            }
+        } else if ok {
+            self.bluetooth.menu_error = None;
+        } else {
+            let fallback = match action.as_str() {
+                "startDiscovery" | "stopDiscovery" => "Discovery failed",
+                "disconnectDevice" => "Disconnect failed",
+                "removeDevice" => "Forget failed",
+                "pairDevice" => "Pairing failed",
+                _ => "Connection failed",
+            };
+            self.bluetooth.menu_error = Some(error.unwrap_or_else(|| fallback.to_string()));
+        }
+        let _ = (config, now);
+    }
+
+    /// Refresh Wi-Fi menu data from cached snapshots and queued scans.
     pub fn refresh_wifi_menu(&mut self, backend: &mut Backend) {
-        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[]) {
-            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
-                self.wifi.enabled = enabled;
-            }
-            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
-                self.wifi.connected = connected;
-            }
+        let mut from_snapshot = false;
+        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiSnapshot", &[])
+            && value.is_object()
+            && (value.get("status").is_some() || value.get("networks").is_some())
+        {
+            self.apply_wifi_snapshot_fields(&value);
+            from_snapshot = true;
+        }
+        if !from_snapshot
+            && let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[])
+            && let Some(enabled) = value.get("enabled").and_then(Value::as_bool)
+        {
+            self.apply_wifi_status_fields(&value);
+            let _ = enabled;
         }
         if !self.wifi.enabled {
             self.wifi.networks.clear();
             self.wifi.saved.clear();
             return;
         }
+        let scanning_now = self.wifi.scanning;
         if let AppletEnvelope::Ok(Value::Array(items)) =
             backend.call("wifi", "scanWifiNetworks", &[])
         {
-            self.wifi.networks = items
-                .into_iter()
-                .filter_map(|item| {
-                    Some(crate::menu::WifiNet {
-                        ssid: item.get("ssid")?.as_str()?.to_string(),
-                        signal: item.get("signal")?.as_i64()?,
-                        security: item
-                            .get("security")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        in_use: item.get("inUse").and_then(Value::as_bool).unwrap_or(false),
-                    })
-                })
-                .collect();
-            self.wifi.scanned = true;
-            if let Some(ssid) = &self.wifi.password_for
-                && !self.wifi.networks.iter().any(|net| &net.ssid == ssid)
-            {
-                self.wifi.password_for = None;
-                self.wifi.password_buffer.set_text("");
-                self.wifi.password_visible = false;
+            let parsed = Self::parse_wifi_networks(items);
+            if !parsed.is_empty() || !scanning_now {
+                self.apply_wifi_networks_list(parsed.clone());
+                if !parsed.is_empty() {
+                    self.wifi.scanned = true;
+                }
             }
         }
         if let AppletEnvelope::Ok(Value::Array(items)) = backend.call("wifi", "savedSsidList", &[])
         {
-            self.wifi.saved = items
-                .into_iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect();
+            self.wifi.saved = Self::parse_saved_ssids(items);
         }
     }
 
@@ -2196,34 +2528,18 @@ impl LiveModels {
         if let AppletEnvelope::Ok(Value::Array(items)) =
             backend.call("bluetooth", "listBluetoothDevices", &[])
         {
-            self.bluetooth.devices = items
-                .into_iter()
-                .filter_map(|item| {
-                    Some(crate::menu::BtDevice {
-                        path: item.get("path")?.as_str()?.to_string(),
-                        name: item.get("name")?.as_str()?.to_string(),
-                        icon: item
-                            .get("icon")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        connected: item
-                            .get("connected")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        paired: item.get("paired").and_then(Value::as_bool).unwrap_or(false),
-                        trusted: item
-                            .get("trusted")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    })
-                })
-                .collect();
+            self.apply_bluetooth_devices(&Value::Array(items));
         }
     }
 
     fn refresh_screengrab(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         let recording = call_bool(backend, "screengrab", "isRecording", &[]).unwrap_or(false);
+        self.apply_recording_state(recording, now);
+        let _ = config;
+    }
+
+    /// Apply recording state from a pushed event or the safety poll.
+    pub fn apply_recording_state(&mut self, recording: bool, now: f64) {
         if recording && !self.screengrab.recording {
             self.screengrab.start_ms = Some(now);
         }
@@ -2233,7 +2549,6 @@ impl LiveModels {
         self.screengrab.recording = recording;
         self.screengrab.hidden = !recording;
         self.screengrab.attention = recording;
-        let _ = config;
     }
 
     /// True when a safety poll observed the recorder stop on its own.
