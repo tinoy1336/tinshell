@@ -1,5 +1,8 @@
 //! Deterministic layout and Cairo/Pango rendering for promptd dialogs.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use tinshell_draw::{
     Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
@@ -724,12 +727,113 @@ fn map_layout(content: &ContentLayout, state: &DialogState) -> DialogLayout {
     }
 }
 
-/// Build the layout for the current dialog state.
-pub fn dialog_layout(state: &DialogState) -> DialogLayout {
+fn dialog_kind_code(state: &DialogState) -> u8 {
+    match state.kind {
+        None => 0,
+        Some(DialogKind::Ask) => 1,
+        Some(DialogKind::Approve) => 2,
+        Some(DialogKind::Confirm) => 3,
+        Some(DialogKind::Choice) => 4,
+        Some(DialogKind::Form) => 5,
+    }
+}
+
+fn layout_fingerprint(state: &DialogState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    dialog_kind_code(state).hash(&mut hasher);
+    state.title.hash(&mut hasher);
+    state.body.hash(&mut hasher);
+    state.approve_error.hash(&mut hasher);
+    state
+        .note
+        .as_ref()
+        .map(|line| line.text.as_str())
+        .hash(&mut hasher);
+    state.commands.len().hash(&mut hasher);
+    for command in &state.commands {
+        command.command.hash(&mut hasher);
+        command.justification.hash(&mut hasher);
+    }
+    state.choice_options.hash(&mut hasher);
+    state.choice_selected.hash(&mut hasher);
+    state.choice_scroll.to_bits().hash(&mut hasher);
+    state.form_fields.len().hash(&mut hasher);
+    for field in &state.form_fields {
+        field.label.hash(&mut hasher);
+    }
+    state.entry_visible.hash(&mut hasher);
+    state.entry_masked.hash(&mut hasher);
+    state.eye_visible.hash(&mut hasher);
+    state.spinner_visible.hash(&mut hasher);
+    state.ok_label.hash(&mut hasher);
+    state.cancel_label.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Fingerprint of every dialog field that affects painted pixels.
+pub(crate) fn visual_fingerprint(state: &DialogState) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    layout_fingerprint(state).hash(&mut hasher);
+    state.visible.hash(&mut hasher);
+    state.note.as_ref().map(|line| line.warn).hash(&mut hasher);
+    state.entry.text().hash(&mut hasher);
+    state.entry_red_error.hash(&mut hasher);
+    state.placeholder.hash(&mut hasher);
+    state.validating.hash(&mut hasher);
+    state.locked.hash(&mut hasher);
+    state.hovered_action.hash(&mut hasher);
+    state.selection.hash(&mut hasher);
+    state.form_fields.len().hash(&mut hasher);
+    for field in &state.form_fields {
+        field.masked.hash(&mut hasher);
+        field.input.text().hash(&mut hasher);
+        field.selection.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LAYOUT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn layout_build_count() -> usize {
+    LAYOUT_BUILDS.with(std::cell::Cell::get)
+}
+
+fn calculate_dialog_layout(state: &DialogState) -> DialogLayout {
+    #[cfg(test)]
+    LAYOUT_BUILDS.with(|count| count.set(count.get() + 1));
     measure_canvas(|canvas| {
         let content = compute_content_layout(canvas, state);
         map_layout(&content, state)
     })
+}
+
+/// Build the layout for the current dialog state, reusing the last layout
+/// when no geometry-affecting field changed.
+pub fn dialog_layout(state: &DialogState) -> DialogLayout {
+    let fingerprint = layout_fingerprint(state);
+    if let Some((cached_fingerprint, cached)) = state.layout_cache.borrow().as_ref()
+        && *cached_fingerprint == fingerprint
+    {
+        return cached.clone();
+    }
+    let layout = calculate_dialog_layout(state);
+    *state.layout_cache.borrow_mut() = Some((fingerprint, layout.clone()));
+    layout
+}
+
+pub(crate) fn surface_from_frame(frame: &RenderedFrame) -> Result<cairo::ImageSurface, String> {
+    cairo::ImageSurface::create_for_data(
+        frame.data.clone(),
+        cairo::Format::ARgb32,
+        frame.width,
+        frame.height,
+        frame.stride,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn draw_label(
@@ -1638,6 +1742,63 @@ mod tests {
         let without_png = render_dialog_png(&without_error, 2.0).unwrap();
         assert_ne!(with_png, without_png);
         let _ = expect_png("promptd-approve-payload-error", &with_error);
+    }
+
+    #[test]
+    fn layout_cache_reuses_geometry_and_invalidates_on_content_changes() {
+        let mut state = approve_state(Some(false));
+        let before = layout_build_count();
+        let first = dialog_layout(&state);
+        assert_eq!(layout_build_count(), before + 1);
+        let fingerprint = layout_fingerprint(&state);
+        state.pointer_move(Point::new(5.0, 5.0));
+        state.insert_char('x');
+        assert_eq!(layout_fingerprint(&state), fingerprint);
+        assert_eq!(dialog_layout(&state), first);
+        assert_eq!(dialog_layout(&state), first);
+        assert_eq!(layout_build_count(), before + 1);
+        state.title = "A much longer approval title that changes the card width".into();
+        assert_ne!(layout_fingerprint(&state), fingerprint);
+        let changed = dialog_layout(&state);
+        assert_ne!(changed.width, first.width);
+        assert_eq!(layout_build_count(), before + 2);
+        let expected = calculate_dialog_layout(&state);
+        assert_eq!(changed, expected);
+    }
+
+    #[test]
+    fn cached_frame_surface_matches_direct_render_pixels() {
+        let state = approve_state(Some(false));
+        let frame = render_dialog_frame(&state, 2.0).unwrap();
+        let cached = surface_from_frame(&frame).unwrap();
+        let direct = render_dialog_surface(&state, 2.0).unwrap();
+        let mut cached_data = Vec::new();
+        cached
+            .with_data(|data| cached_data.extend_from_slice(data))
+            .unwrap();
+        let mut direct_data = Vec::new();
+        direct
+            .with_data(|data| direct_data.extend_from_slice(data))
+            .unwrap();
+        assert_eq!(cached_data, direct_data);
+        assert_eq!(cached_data, frame.data);
+    }
+
+    #[test]
+    fn visual_fingerprint_tracks_hover_and_entry_text() {
+        let mut state = approve_state(Some(false));
+        let base = visual_fingerprint(&state);
+        state.pointer_move(Point::new(5.0, 5.0));
+        assert_eq!(visual_fingerprint(&state), base);
+        state.insert_char('x');
+        assert_ne!(visual_fingerprint(&state), base);
+        let after_text = visual_fingerprint(&state);
+        let confirm = glyph_centre(&state, ID_CONFIRM).unwrap();
+        state.pointer_move(confirm);
+        assert_ne!(visual_fingerprint(&state), after_text);
+        let hovered = visual_fingerprint(&state);
+        state.pointer_move(confirm);
+        assert_eq!(visual_fingerprint(&state), hovered);
     }
 
     #[test]

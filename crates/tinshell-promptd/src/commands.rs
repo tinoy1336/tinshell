@@ -164,7 +164,9 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use tinshell_app::{AppEnv, AppIdentity, KeyModifiers, Service, WindowEvent, WindowId};
+    use tinshell_app::{
+        AppEnv, AppIdentity, KeyModifiers, Service, WindowApplication, WindowEvent, WindowId,
+    };
     use tinshell_ipc::{Call, Reply};
     use tinshell_paths::{MapEnv, Paths};
 
@@ -739,6 +741,55 @@ mod tests {
         );
         let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(response.reply, Reply::text("secret"));
+    }
+
+    #[test]
+    fn render_window_reuses_cached_frame_until_visual_state_changes() {
+        let (dir, env) = promptd_home();
+        let home = env.paths.home.clone();
+        let password_dir = dir.join("pw");
+        std::fs::create_dir_all(&password_dir).unwrap();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(LivePromptBackend::with_dispatcher(
+            DialogState::with_home(home),
+            Box::new(crate::worker::BackgroundDispatcher::new()),
+            password_dir,
+        ));
+        let payload = ApprovePayload {
+            title: None,
+            commands: vec![crate::dialog::ApproveCommand {
+                command: "echo ok".into(),
+                justification: None,
+            }],
+            justification: None,
+            error: None,
+            cache_valid: Some(false),
+        };
+        assert_eq!(app.backend.approve(payload).unwrap(), BackendStep::Pending);
+        let first = app.render_window("dialog", 0, 0, 1.0).unwrap();
+        assert_eq!(app.render_builds(), 1);
+        app.backend
+            .window_state_mut()
+            .unwrap()
+            .pointer_move(tinshell_draw::Point::new(5.0, 5.0));
+        let second = app.render_window("dialog", 0, 0, 1.0).unwrap();
+        assert_eq!(app.render_builds(), 1);
+        assert_eq!(
+            (first.width(), first.height()),
+            (second.width(), second.height())
+        );
+        let confirm = crate::render::glyph_centre(
+            app.backend.window_state().unwrap(),
+            crate::render::ID_CONFIRM,
+        )
+        .unwrap();
+        app.backend
+            .window_state_mut()
+            .unwrap()
+            .pointer_move(confirm);
+        let _ = app.render_window("dialog", 0, 0, 1.0).unwrap();
+        assert_eq!(app.render_builds(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

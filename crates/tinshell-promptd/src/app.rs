@@ -36,6 +36,11 @@ pub struct PendingReply {
     pub responder: CommandResponder,
 }
 
+struct CachedFrame {
+    key: (u64, u64),
+    frame: crate::render::RenderedFrame,
+}
+
 /// One promptd instance with its reused dialog frontend.
 pub struct PromptdApp {
     pub env: AppEnv,
@@ -43,6 +48,9 @@ pub struct PromptdApp {
     pub backend: Box<dyn PromptBackend>,
     pub now_ms: u64,
     pub pending_reply: Option<PendingReply>,
+    render_cache: Option<CachedFrame>,
+    #[cfg(test)]
+    render_builds: u64,
 }
 
 impl PromptdApp {
@@ -61,13 +69,22 @@ impl PromptdApp {
             backend: Box::new(backend),
             now_ms: 0,
             pending_reply: None,
+            render_cache: None,
+            #[cfg(test)]
+            render_builds: 0,
         })
     }
 
     /// Replace the dialog frontend.
     pub fn set_backend(&mut self, backend: impl PromptBackend + 'static) {
         self.pending_reply = None;
+        self.render_cache = None;
         self.backend = Box::new(backend);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_builds(&self) -> u64 {
+        self.render_builds
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -232,7 +249,23 @@ impl WindowApplication for PromptdApp {
         let Some(state) = self.backend.window_state() else {
             return Err("promptd dialog is not open".to_string());
         };
-        crate::render::render_dialog_surface(state, scale)
+        let key = (crate::render::visual_fingerprint(state), scale.to_bits());
+        if let Some(cache) = &self.render_cache
+            && cache.key == key
+        {
+            let surface = crate::render::surface_from_frame(&cache.frame)?;
+            self.backend.note_rendered();
+            return Ok(surface);
+        }
+        #[cfg(test)]
+        {
+            self.render_builds += 1;
+        }
+        let frame = crate::render::render_dialog_frame(state, scale)?;
+        let surface = crate::render::surface_from_frame(&frame)?;
+        self.render_cache = Some(CachedFrame { key, frame });
+        self.backend.note_rendered();
+        Ok(surface)
     }
 }
 

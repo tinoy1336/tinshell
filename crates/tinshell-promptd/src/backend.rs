@@ -53,6 +53,8 @@ pub trait PromptBackend {
         None
     }
 
+    fn note_rendered(&mut self) {}
+
     fn set_now_ms(&mut self, _now_ms: u64) {}
 
     fn handle_window_event(&mut self, _event: &WindowEvent, _now_ms: u64) -> bool {
@@ -161,6 +163,7 @@ pub struct LivePromptBackend {
     answer: Option<Result<PromptAnswer, PromptFailure>>,
     now_ms: u64,
     focused: bool,
+    rendered_fingerprint: Option<u64>,
 }
 
 impl LivePromptBackend {
@@ -182,6 +185,7 @@ impl LivePromptBackend {
             answer: None,
             now_ms: 0,
             focused: false,
+            rendered_fingerprint: None,
         }
     }
 
@@ -269,7 +273,19 @@ impl PromptBackend for LivePromptBackend {
     }
 
     fn next_deadline_ms(&self) -> Option<u64> {
-        self.controller.next_deadline_ms(self.now_ms)
+        let deadline = self.controller.next_deadline_ms(self.now_ms);
+        let state = self.controller.state();
+        if state.visible
+            && self.rendered_fingerprint != Some(crate::render::visual_fingerprint(state))
+        {
+            return Some(0);
+        }
+        deadline
+    }
+
+    fn note_rendered(&mut self) {
+        self.rendered_fingerprint =
+            Some(crate::render::visual_fingerprint(self.controller.state()));
     }
 
     fn set_now_ms(&mut self, now_ms: u64) {
@@ -376,13 +392,16 @@ mod tests {
     use crate::dialog::{ApproveCommand, ConfirmPayload, InputMode, PromptRequest};
     use crate::render::{ID_CONFIRM, glyph_centre};
     use crate::state::CacheProbePurpose;
-    use crate::system::ValidationResult;
-    use crate::worker::{WORKER_POLL_INTERVAL_MS, WorkerResult};
+    use crate::system::{
+        CACHE_PROBE_TIMEOUT_MS, VALIDATION_TIMEOUT_MS, ValidationResult, report_to_result,
+    };
+    use crate::worker::WorkerResult;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::os::unix::fs::PermissionsExt;
     use std::rc::Rc;
     use tinshell_app::{PointerKind, WindowEvent, WindowId};
+    use tinshell_services::pam::{PamOutcome, PamReport};
 
     #[derive(Default)]
     struct ManualJobs {
@@ -543,7 +562,7 @@ mod tests {
         assert_eq!(backend.approve(payload).unwrap(), BackendStep::Pending);
         let probe = jobs.borrow().probes[0];
         assert_eq!(probe.2, CacheProbePurpose::Initial);
-        assert_eq!(backend.next_deadline_ms(), Some(WORKER_POLL_INTERVAL_MS));
+        assert_eq!(backend.next_deadline_ms(), Some(CACHE_PROBE_TIMEOUT_MS));
         jobs.borrow_mut().results.push_back(WorkerResult::Probed {
             seq: probe.0,
             id: probe.1,
@@ -552,6 +571,7 @@ mod tests {
         });
         backend.tick(10).unwrap();
         assert!(backend.window_state().unwrap().cache_mode);
+        backend.note_rendered();
         assert_eq!(backend.next_deadline_ms(), Some(20_010));
         backend.tick(20_010).unwrap();
         let watch = jobs.borrow().probes[1];
@@ -569,6 +589,249 @@ mod tests {
             crate::system::CACHE_EXPIRED_NOTE
         );
         assert!(backend.window_state().unwrap().approve_error.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn approve_payload_without_cache() -> ApprovePayload {
+        ApprovePayload {
+            title: None,
+            commands: vec![ApproveCommand {
+                command: "echo ok".into(),
+                justification: None,
+            }],
+            justification: None,
+            error: None,
+            cache_valid: Some(false),
+        }
+    }
+
+    fn begin_approval(name: &str) -> (LivePromptBackend, PathBuf, Rc<RefCell<ManualJobs>>) {
+        let dir = temp_dir(name);
+        let (dispatcher, jobs) = ManualDispatcher::new();
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(dispatcher),
+            dir.clone(),
+        );
+        assert_eq!(
+            backend.approve(approve_payload_without_cache()).unwrap(),
+            BackendStep::Pending
+        );
+        for ch in "fixture-pass".chars() {
+            backend.window_state_mut().unwrap().insert_char(ch);
+        }
+        (backend, dir, jobs)
+    }
+
+    #[test]
+    fn auth_only_pam_success_approves_and_wrong_password_counts_attempts() {
+        let (mut backend, dir, jobs) = begin_approval("auth-only-success");
+        let enter = key(Some(0xff0d), Some("\r"));
+        assert!(backend.handle_window_event(&enter, 100));
+        let job = jobs.borrow().validations[0];
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: job.0,
+                id: job.1,
+                result: report_to_result(PamReport {
+                    outcome: PamOutcome::Success,
+                    code: 0,
+                    message: "Success".into(),
+                }),
+            });
+        backend.tick(110).unwrap();
+        let Some(Ok(PromptAnswer::Approved(ApproveResult::Approve {
+            password_file: Some(path),
+        }))) = backend.take_answer()
+        else {
+            panic!("auth-only success must approve");
+        };
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (mut backend, dir, jobs) = begin_approval("auth-only-wrong");
+        for attempt in 1..=3u32 {
+            let submit_time = 100 * u64::from(attempt);
+            backend.handle_window_event(&enter, submit_time);
+            let validations = jobs.borrow().validations.clone();
+            let job = *validations.last().unwrap();
+            jobs.borrow_mut()
+                .results
+                .push_back(WorkerResult::Validated {
+                    seq: job.0,
+                    id: job.1,
+                    result: report_to_result(PamReport {
+                        outcome: PamOutcome::AuthFailed,
+                        code: 7,
+                        message: "Authentication failure".into(),
+                    }),
+                });
+            backend.tick(submit_time + 10).unwrap();
+            if attempt < 3 {
+                let state = backend.window_state().unwrap();
+                assert_eq!(state.attempts, attempt);
+                assert!(state.entry_red_error);
+                assert_eq!(state.last_error.as_deref(), Some("Authentication failure"));
+                for ch in "fixture-pass".chars() {
+                    backend.window_state_mut().unwrap().insert_char(ch);
+                }
+            }
+        }
+        assert_eq!(
+            backend.take_answer(),
+            Some(Ok(PromptAnswer::Approved(ApproveResult::AuthFailed {
+                error: "Authentication failure".into(),
+                attempts: 3,
+            })))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_result_arriving_at_the_deadline_is_accepted() {
+        let (mut backend, dir, jobs) = begin_approval("deadline-boundary");
+        let enter = key(Some(0xff0d), Some("\r"));
+        let started = 100;
+        assert!(backend.handle_window_event(&enter, started));
+        backend
+            .tick(started + crate::system::VALIDATION_TIMEOUT_MS - 1)
+            .unwrap();
+        assert!(backend.window_state().unwrap().validating);
+        let job = jobs.borrow().validations[0];
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: job.0,
+                id: job.1,
+                result: ValidationResult::success(),
+            });
+        backend
+            .tick(started + crate::system::VALIDATION_TIMEOUT_MS)
+            .unwrap();
+        let Some(Ok(PromptAnswer::Approved(ApproveResult::Approve {
+            password_file: Some(path),
+        }))) = backend.take_answer()
+        else {
+            panic!("result queued at the deadline must approve");
+        };
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_validation_result_from_timed_out_attempt_is_ignored_after_retry() {
+        let (mut backend, dir, jobs) = begin_approval("stale-retry");
+        let enter = key(Some(0xff0d), Some("\r"));
+        assert!(backend.handle_window_event(&enter, 100));
+        let first = jobs.borrow().validations[0];
+        backend
+            .tick(100 + crate::system::VALIDATION_TIMEOUT_MS)
+            .unwrap();
+        assert_eq!(backend.window_state().unwrap().attempts, 1);
+        for ch in "fixture-pass".chars() {
+            backend.window_state_mut().unwrap().insert_char(ch);
+        }
+        assert!(backend.handle_window_event(&enter, 8_200));
+        let second = jobs.borrow().validations[1];
+        assert_ne!(first.0, second.0);
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: first.0,
+                id: first.1,
+                result: ValidationResult::success(),
+            });
+        backend.tick(8_210).unwrap();
+        assert_eq!(backend.take_answer(), None);
+        assert!(backend.window_state().unwrap().validating);
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: second.0,
+                id: second.1,
+                result: report_to_result(PamReport {
+                    outcome: PamOutcome::AuthFailed,
+                    code: 7,
+                    message: "Authentication failure".into(),
+                }),
+            });
+        backend.tick(8_220).unwrap();
+        assert_eq!(backend.window_state().unwrap().attempts, 2);
+        assert_eq!(backend.take_answer(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rapid_keys_and_pointer_actions_are_ignored_while_validating() {
+        let (mut backend, dir, jobs) = begin_approval("locked-input");
+        let enter = key(Some(0xff0d), Some("\r"));
+        assert!(backend.handle_window_event(&enter, 100));
+        let job = jobs.borrow().validations[0];
+        let before = backend.window_state().unwrap().entry.text().to_string();
+        for (index, event) in [
+            key(Some(u32::from('x')), Some("x")),
+            key(Some(0xff08), None),
+            key(Some(0xff51), None),
+            key(Some(0xff1b), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            backend.handle_window_event(&event, 110 + index as u64);
+        }
+        let confirm = glyph_centre(backend.window_state().unwrap(), ID_CONFIRM).unwrap();
+        backend.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: confirm.x,
+                y: confirm.y,
+            },
+            120,
+        );
+        let state = backend.window_state().unwrap();
+        assert_eq!(state.entry.text(), before);
+        assert!(state.validating);
+        assert!(state.locked);
+        assert_eq!(jobs.borrow().validations.len(), 1);
+        assert_eq!(backend.take_answer(), None);
+        jobs.borrow_mut()
+            .results
+            .push_back(WorkerResult::Validated {
+                seq: job.0,
+                id: job.1,
+                result: ValidationResult::failure("Authentication failure"),
+            });
+        backend.tick(130).unwrap();
+        let state = backend.window_state_mut().unwrap();
+        assert!(!state.validating);
+        assert!(!state.locked);
+        assert!(state.backspace());
+        assert!(state.insert_char('x'));
+        assert!(!state.entry_red_error);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deadline_requests_redraw_only_for_visual_changes_and_timeout() {
+        let (mut backend, dir, _jobs) = begin_approval("deadline-redraw");
+        backend.note_rendered();
+        assert_eq!(backend.next_deadline_ms(), None);
+        let enter = key(Some(0xff0d), Some("\r"));
+        assert!(backend.handle_window_event(&enter, 100));
+        assert_eq!(backend.next_deadline_ms(), Some(0));
+        backend.note_rendered();
+        assert_eq!(
+            backend.next_deadline_ms(),
+            Some(100 + VALIDATION_TIMEOUT_MS)
+        );
+        backend.tick(116).unwrap();
+        assert_eq!(
+            backend.next_deadline_ms(),
+            Some(100 + VALIDATION_TIMEOUT_MS)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -612,9 +875,11 @@ mod tests {
         assert!(state.validating);
         assert!(state.locked);
         assert!(state.spinner_visible);
+        assert_eq!(backend.next_deadline_ms(), Some(0));
+        backend.note_rendered();
         assert_eq!(
             backend.next_deadline_ms(),
-            Some(100 + WORKER_POLL_INTERVAL_MS)
+            Some(100 + VALIDATION_TIMEOUT_MS)
         );
         backend
             .tick(100 + crate::system::VALIDATION_TIMEOUT_MS)

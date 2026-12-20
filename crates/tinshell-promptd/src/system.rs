@@ -106,6 +106,9 @@ fn wait_child_status(mut child: Child, timeout: Duration) -> io::Result<i32> {
 }
 
 /// PAM validation against the `astal-auth` service for the current user.
+///
+/// The service defines no account stack, so validation stops at
+/// `pam_authenticate` like the v1 libastal-auth backend.
 #[derive(Debug, Clone, Default)]
 pub struct PamPasswordValidator {
     pub service: String,
@@ -132,7 +135,7 @@ impl PasswordValidator for PamPasswordValidator {
             .name("promptd-pam".to_string())
             .spawn(move || {
                 let credentials = PamCredentials { username, password };
-                let report = pam::authenticate_detailed(&service, &credentials);
+                let report = pam::authenticate_only_detailed(&service, &credentials);
                 let _ = sender.send(report);
             });
         if spawned.is_err() {
@@ -161,7 +164,7 @@ fn current_username() -> Option<String> {
         })
 }
 
-fn report_to_result(report: PamReport) -> ValidationResult {
+pub(crate) fn report_to_result(report: PamReport) -> ValidationResult {
     if report.outcome.is_success() {
         return ValidationResult::success();
     }

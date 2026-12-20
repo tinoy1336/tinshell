@@ -9,9 +9,6 @@ use crate::system::{
     PamPasswordValidator, PasswordValidator, SudoCommandProbe, SudoProbe, ValidationResult,
 };
 
-/// Poll interval while a system job is in flight, in milliseconds.
-pub const WORKER_POLL_INTERVAL_MS: u64 = 16;
-
 const WORKER_THREADS: usize = 2;
 
 /// One bounded system job queued for a worker thread.

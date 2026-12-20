@@ -1,8 +1,11 @@
 //! Dialog state machine and approval flow orchestration.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use tinshell_ui::{Key, Modifiers, TextInput};
+
+use crate::render::DialogLayout;
 
 use crate::dialog::{
     ApproveCommand, ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload,
@@ -13,7 +16,7 @@ use crate::system::{
     CACHE_EXPIRED_NOTE, CACHE_NOTE, CACHE_PROBE_TIMEOUT_MS, CACHE_WATCH_INTERVAL_MS,
     VALIDATION_TIMEOUT_ERROR, VALIDATION_TIMEOUT_MS, ValidationResult, write_password_file,
 };
-use crate::worker::{SystemDispatcher, WORKER_POLL_INTERVAL_MS, WorkerResult};
+use crate::worker::{SystemDispatcher, WorkerResult};
 
 /// Active dialog kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +212,7 @@ pub struct DialogState {
     cache_watch_deadline: Option<u64>,
     pending_probe: Option<CacheProbePurpose>,
     finishing: bool,
+    pub(crate) layout_cache: RefCell<Option<(u64, DialogLayout)>>,
 }
 
 impl Default for DialogState {
@@ -268,6 +272,7 @@ impl DialogState {
             cache_watch_deadline: None,
             pending_probe: None,
             finishing: false,
+            layout_cache: RefCell::new(None),
         }
     }
 
@@ -1146,7 +1151,6 @@ pub struct DialogController {
     outcome: Option<PromptOutcome>,
     next_seq: u64,
     pending_validation: Option<(u64, u64)>,
-    in_flight: usize,
 }
 
 impl DialogController {
@@ -1162,7 +1166,6 @@ impl DialogController {
             outcome: None,
             next_seq: 0,
             pending_validation: None,
-            in_flight: 0,
         }
     }
 
@@ -1214,14 +1217,12 @@ impl DialogController {
                 }
                 StateStep::ProbeCache { id, purpose } => {
                     let seq = self.next_seq();
-                    self.in_flight += 1;
                     self.dispatcher.probe_cache(seq, id, purpose);
                     return self.drain_ready(now_ms);
                 }
                 StateStep::ValidatePassword { id, password } => {
                     let seq = self.next_seq();
                     self.pending_validation = Some((seq, id));
-                    self.in_flight += 1;
                     self.dispatcher.validate_password(seq, id, password);
                     return self.drain_ready(now_ms);
                 }
@@ -1253,7 +1254,6 @@ impl DialogController {
                 return Ok(());
             }
             for result in results {
-                self.in_flight = self.in_flight.saturating_sub(1);
                 let step = match result {
                     WorkerResult::Probed {
                         id, purpose, valid, ..
@@ -1272,17 +1272,9 @@ impl DialogController {
         }
     }
 
-    /// Earliest dialog deadline, or the next worker poll while work is in flight.
-    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
-        let state_deadline = self.state.next_deadline_ms();
-        if self.in_flight == 0 {
-            return state_deadline;
-        }
-        let poll = now_ms.saturating_add(WORKER_POLL_INTERVAL_MS);
-        Some(match state_deadline {
-            Some(deadline) => deadline.min(poll),
-            None => poll,
-        })
+    /// Earliest dialog timer deadline.
+    pub fn next_deadline_ms(&self, _now_ms: u64) -> Option<u64> {
+        self.state.next_deadline_ms()
     }
 
     pub fn open_ask(&mut self, request: PromptRequest, now_ms: u64) -> Result<(), PromptFailure> {
