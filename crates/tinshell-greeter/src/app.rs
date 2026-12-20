@@ -65,6 +65,7 @@ pub struct GreeterApp {
     pub window_sizes: BTreeMap<String, (f64, f64)>,
     pub wallpaper_path: Option<std::path::PathBuf>,
     pub last_local_poll_ms: Option<u64>,
+    last_volume_request_ms: Option<u64>,
 }
 
 impl GreeterApp {
@@ -105,7 +106,13 @@ impl GreeterApp {
         let mut card =
             LoginCardState::from_settings(&settings, mode.is_lock(), &last_user, sessions);
         card.apply_settings(&settings);
-        let strip = StripHost::with_applets(&settings.dock_applets, settings.dock_margin_bottom);
+        let strip_config = dock_config
+            .as_ref()
+            .map(DockConfig::from_store)
+            .unwrap_or_default();
+        let mut strip =
+            StripHost::with_applets(&settings.dock_applets, settings.dock_margin_bottom);
+        strip.state.set_config(strip_config);
         let backend = local_backend(mode.is_lock());
         let session_socket =
             crate::strip::SessionSocketClient::new(env.paths.applets_socket.clone());
@@ -150,6 +157,7 @@ impl GreeterApp {
             window_sizes: BTreeMap::new(),
             wallpaper_path: None,
             last_local_poll_ms: None,
+            last_volume_request_ms: None,
         })
     }
 
@@ -173,9 +181,31 @@ impl GreeterApp {
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
             .with_poll(|app: &mut Self| app.poll_local_backend())
+            .with_deadline(|app: &Self| app.next_strip_deadline_ms())
             .with_tick(|app, now_ms| {
+                app.advance_strip(now_ms);
                 app.refresh_local_strip(now_ms);
             })
+    }
+
+    fn strip_config(&self) -> DockConfig {
+        self.dock_config
+            .as_ref()
+            .map(DockConfig::from_store)
+            .unwrap_or_default()
+    }
+
+    /// Advance strip fades, eased values and readout ticks.
+    pub fn advance_strip(&mut self, now_ms: u64) -> bool {
+        let config = self.strip_config();
+        self.strip.state.advance(now_ms, &config)
+    }
+
+    /// Next strip animation or media progress deadline.
+    pub fn next_strip_deadline_ms(&self) -> Option<u64> {
+        let config = self.strip_config();
+        let now = self.strip.state.now_ms();
+        self.strip.state.next_deadline_ms(now, &config)
     }
 
     pub fn dock_config(&self) -> Option<ConfigStore> {
@@ -617,7 +647,7 @@ impl GreeterApp {
     }
 
     /// Poll the local strip domains at most once per second and apply their
-    /// readings. Returns true when a poll ran.
+    /// readings. Session and probe events drive updates in between.
     pub fn refresh_local_strip(&mut self, now_ms: u64) -> bool {
         if let Some(last) = self.last_local_poll_ms
             && now_ms.saturating_sub(last) < 1000
@@ -625,6 +655,7 @@ impl GreeterApp {
             return false;
         }
         self.last_local_poll_ms = Some(now_ms);
+        self.strip.state.set_now_ms(now_ms);
         let battery_ready = crate::strip::battery_capacity_readable(Path::new(
             "/sys/class/power_supply/BAT0/capacity",
         ));
@@ -634,18 +665,28 @@ impl GreeterApp {
             Path::new("/proc/stat"),
             Path::new("/proc/meminfo"),
         );
-        let calls = [
-            ("battery", "batteryState", battery_ready),
-            ("brightness", "brightnessState", brightness_ready),
-            ("volume", "volumeState", true),
-            ("cpu", "cpuUtilization", performance_ready),
-            ("cpu", "ramUtilization", performance_ready),
-        ];
+        let mut calls = Vec::new();
+        if battery_ready {
+            calls.push(("battery", "batteryState"));
+        }
+        if brightness_ready {
+            calls.push(("brightness", "brightnessState"));
+        }
+        if performance_ready {
+            calls.push(("cpu", "cpuUtilization"));
+            calls.push(("cpu", "ramUtilization"));
+            calls.push(("cpu", "cpuTemperature"));
+            calls.push(("system", "systemTick"));
+        }
+        let volume_due = self
+            .last_volume_request_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= crate::strip::VOLUME_SAFETY_POLL_MS);
+        if volume_due {
+            self.last_volume_request_ms = Some(now_ms);
+            calls.push(("volume", "volumeState"));
+        }
         let mut results = Vec::with_capacity(calls.len());
-        for (domain, member, ready) in calls {
-            if !ready {
-                continue;
-            }
+        for (domain, member) in calls {
             let envelope = self.backend.call(domain, member, &[]);
             results.push((domain, member, envelope));
         }
@@ -666,30 +707,15 @@ impl GreeterApp {
     pub fn apply_strip_value(&mut self, domain: &str, member: &str, value: &Value) {
         match (domain, member) {
             ("battery", "batteryState") => {
-                let percent = value.get("percentage").and_then(Value::as_f64);
-                if let Some(percent) = percent {
-                    self.strip.state.set_sample(
-                        "battery",
-                        StripIconSample {
-                            available: true,
-                            percent: Some(percent),
-                            muted: false,
-                            glyph: None,
-                        },
-                    );
+                if let Some(percent) = value.get("percentage").and_then(Value::as_f64) {
+                    let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+                    let wattage = value.get("wattage").and_then(Value::as_f64);
+                    self.strip.state.set_battery_state(percent, status, wattage);
                 }
             }
             ("brightness", "brightnessState") => {
                 if let Some(screen) = value.get("screen").and_then(Value::as_f64) {
-                    self.strip.state.set_sample(
-                        "brightness",
-                        StripIconSample {
-                            available: true,
-                            percent: Some(screen),
-                            muted: false,
-                            glyph: None,
-                        },
-                    );
+                    self.strip.state.set_brightness_state(screen);
                 }
             }
             ("cpu", "cpuUtilization") => {
@@ -706,53 +732,47 @@ impl GreeterApp {
                 }
             }
             ("cpu" | "system", "ramUtilization") if value.as_f64().is_some() => {
+                if let Some(ram) = value.as_f64() {
+                    self.strip.state.set_performance_ram(ram);
+                }
                 self.strip.state.set_sample_ready("performance", true);
+            }
+            ("cpu", "cpuTemperature") => {
+                self.strip.state.set_performance_temp(value.as_f64());
+            }
+            ("system", "systemTick") => {
+                if let Some(status) = value.get("gpuStatus").and_then(Value::as_str) {
+                    let envelope = self.backend.call(
+                        "system",
+                        "gpuColour",
+                        &[Value::String(status.to_string())],
+                    );
+                    if let tinshell_ipc::applets::AppletEnvelope::Ok(Value::String(colour)) =
+                        envelope
+                    {
+                        self.strip.state.set_performance_gpu_colour(&colour);
+                    }
+                }
             }
             ("volume", "volumeState") => {
                 let available = value
                     .get("available")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let percent = value.get("volume").and_then(Value::as_f64);
+                let volume = value.get("volume").and_then(Value::as_f64).unwrap_or(0.0);
                 let muted = value.get("muted").and_then(Value::as_bool).unwrap_or(false);
-                self.strip.state.set_sample(
-                    "volume",
-                    StripIconSample {
-                        available,
-                        percent,
-                        muted,
-                        glyph: None,
-                    },
-                );
+                let kind = value
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("speaker");
+                self.strip
+                    .state
+                    .set_volume_state(available, volume, muted, kind);
             }
             ("mpris", "mprisState") => {
-                let no_player = value
-                    .get("no_player")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let playing = value
-                    .get("playing")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if no_player {
-                    self.strip.state.set_transport(true);
-                    self.strip.state.set_deactivated("media", true);
-                } else {
-                    self.strip.state.set_transport(true);
-                    self.strip.state.set_deactivated("media", false);
-                    self.strip.state.set_sample(
-                        "media",
-                        StripIconSample {
-                            available: true,
-                            percent: None,
-                            muted: false,
-                            glyph: Some(if playing {
-                                "pause".into()
-                            } else {
-                                "play".into()
-                            }),
-                        },
-                    );
+                let now_ms = self.strip.state.now_ms();
+                if let Some(media) = crate::strip::MediaStripState::from_envelope(value, now_ms) {
+                    self.strip.state.set_media_state(media);
                 }
             }
             _ => {}
@@ -999,7 +1019,8 @@ impl ConfigApp for GreeterApp {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use tinshell_app::AppIdentity;
     use tinshell_ipc::{Call, Reply, Request};
     use tinshell_paths::{MapEnv, Paths};
@@ -1688,16 +1709,72 @@ mod tests {
         app.apply_strip_value(
             "mpris",
             "mprisState",
-            &json!({"no_player": false, "playing": true}),
+            &json!({"event": [{
+                "noPlayer": false,
+                "playing": true,
+                "player": "spotify",
+                "title": "Track One",
+                "artist": "Artist",
+                "positionUs": 30_000_000,
+                "lengthUs": 100_000_000,
+                "sampledAtUs": 1
+            }]}),
         );
         let visible = app.strip.state.visible_names();
         assert!(visible.contains(&"media".to_string()));
         assert!(visible.contains(&"volume".to_string()));
-        app.apply_strip_value("mpris", "mprisState", &json!({"no_player": true}));
+        let media = app.strip.state.samples.get("media").unwrap();
+        assert!(media.available);
+        assert_eq!(media.glyph.as_deref(), Some("pause"));
+        assert_eq!(media.percent, Some(30.0));
+        assert_eq!(app.strip.state.media.player, "spotify");
+        assert_eq!(app.strip.state.media.title, "Track One");
+        assert!(app.strip.state.media.playing);
+        assert!(!app.strip.state.media.no_player);
+        let cells = app.strip.state.render_cells();
+        assert!(cells.iter().any(|cell| {
+            cell.name == "media"
+                && matches!(
+                    cell.visual,
+                    Some(tinshell_dock::render::LiveVisual::Step(ref step))
+                        if matches!(
+                            step.icon,
+                            tinshell_dock::live::StepIcon::Media { playing: true, .. }
+                        )
+                )
+        }));
+        app.apply_strip_value(
+            "mpris",
+            "mprisState",
+            &json!({"event": [{
+                "noPlayer": true,
+                "playing": false,
+                "player": "",
+                "title": "",
+                "artist": "",
+                "positionUs": 0,
+                "lengthUs": 0,
+                "sampledAtUs": 2
+            }]}),
+        );
         let visible = app.strip.state.visible_names();
         assert!(!visible.contains(&"media".to_string()));
         assert!(!visible.contains(&"volume".to_string()));
         assert!(visible.contains(&"power".to_string()));
+        assert!(app.strip.state.media.no_player);
+        assert_eq!(
+            app.strip
+                .state
+                .cells
+                .iter()
+                .find(|cell| cell.name == "media")
+                .map(|cell| cell.deactivated),
+            Some(true)
+        );
+        assert_eq!(
+            app.strip.state.samples.get("media").map(|s| s.available),
+            Some(false)
+        );
         app.apply_strip_value("volume", "volumeState", &json!({"available": false}));
         assert_eq!(
             app.strip.state.samples.get("volume").map(|s| s.available),
@@ -1708,6 +1785,177 @@ mod tests {
         assert!(app.refresh_local_strip(1_000));
         assert!(!app.refresh_local_strip(1_500));
         assert!(app.refresh_local_strip(2_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn poll_session_socket_unwraps_envelopes_for_no_player_and_playing() {
+        use std::os::unix::net::UnixListener;
+        use tinshell_ipc::applets::{AppletEnvelope, ClientFrame, ServerFrame};
+
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        let socket = dir.join("applets-test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let replies = [
+            json!({"event": [{
+                "noPlayer": true,
+                "playing": false,
+                "player": "",
+                "title": "",
+                "artist": "",
+                "positionUs": 0,
+                "lengthUs": 0,
+                "sampledAtUs": 1
+            }]}),
+            json!({"event": [{
+                "noPlayer": false,
+                "playing": true,
+                "player": "mpv",
+                "title": "Episode",
+                "artist": "Show",
+                "positionUs": 10_000_000,
+                "lengthUs": 40_000_000,
+                "sampledAtUs": 2
+            }]}),
+        ];
+        let server = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hello = tinshell_ipc::read_frame::<_, ClientFrame>(
+                    &mut stream,
+                    tinshell_ipc::MAX_FRAME_BYTES,
+                )
+                .unwrap();
+                let ClientFrame::Hello { id, proto } = hello else {
+                    panic!("expected hello");
+                };
+                tinshell_ipc::write_frame(
+                    &mut stream,
+                    &ServerFrame::Hello {
+                        id,
+                        proto,
+                        pid: 1,
+                        user: "greeter".into(),
+                        build: None,
+                    },
+                    tinshell_ipc::MAX_FRAME_BYTES,
+                )
+                .unwrap();
+                let request = tinshell_ipc::read_frame::<_, ClientFrame>(
+                    &mut stream,
+                    tinshell_ipc::MAX_FRAME_BYTES,
+                )
+                .unwrap();
+                let ClientFrame::Request {
+                    id, domain, member, ..
+                } = request
+                else {
+                    panic!("expected request");
+                };
+                assert_eq!((domain.as_str(), member.as_str()), ("mpris", "mprisState"));
+                tinshell_ipc::write_frame(
+                    &mut stream,
+                    &ServerFrame::Reply {
+                        id,
+                        envelope: AppletEnvelope::ok(reply),
+                    },
+                    tinshell_ipc::MAX_FRAME_BYTES,
+                )
+                .unwrap();
+            }
+        });
+        app.session_socket = crate::strip::SessionSocketClient::new(&socket)
+            .with_timeout(std::time::Duration::from_secs(3));
+
+        assert!(app.poll_session_socket());
+        assert!(app.strip.state.media.no_player);
+        assert!(
+            !app.strip
+                .state
+                .visible_names()
+                .contains(&"media".to_string())
+        );
+        assert!(
+            !app.strip
+                .state
+                .visible_names()
+                .contains(&"volume".to_string())
+        );
+        let media_cell = app
+            .strip
+            .state
+            .cells
+            .iter()
+            .find(|cell| cell.name == "media")
+            .unwrap();
+        assert!(media_cell.deactivated);
+
+        assert!(app.poll_session_socket());
+        assert!(!app.strip.state.media.no_player);
+        assert!(app.strip.state.media.playing);
+        assert_eq!(app.strip.state.media.player, "mpv");
+        assert_eq!(app.strip.state.media.title, "Episode");
+        let visible = app.strip.state.visible_names();
+        assert!(visible.contains(&"media".to_string()));
+        assert!(visible.contains(&"volume".to_string()));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn volume_probe_is_requested_only_as_a_safety_poll() {
+        use tinshell_applets::domains::Domain;
+
+        struct CountingVolume {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Domain for CountingVolume {
+            fn name(&self) -> &'static str {
+                "volume"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["volumeState"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[Value],
+            ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"available": true, "volume": 40, "muted": false, "kind": "speaker"}))
+            }
+        }
+
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app =
+            GreeterApp::mount_with_sessions(environment, RunMode::Lock, &[], vec![]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        app.backend.register_domain(Box::new(CountingVolume {
+            calls: Arc::clone(&calls),
+        }));
+        assert!(app.refresh_local_strip(1_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for now in [2_000, 3_000, 4_000, 5_000] {
+            assert!(app.refresh_local_strip(now));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        assert!(app.refresh_local_strip(6_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2039,21 +2287,33 @@ mod tests {
                 name: "battery".into(),
                 sample: sample(70.0),
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
             crate::render::StripRenderCell {
                 name: "performance".into(),
                 sample: sample(45.0),
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
             crate::render::StripRenderCell {
                 name: "volume".into(),
                 sample: sample(60.0),
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
             crate::render::StripRenderCell {
                 name: "brightness".into(),
                 sample: sample(80.0),
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
         ];
         let scene = crate::render::StripRenderScene {

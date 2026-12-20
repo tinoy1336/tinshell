@@ -17,14 +17,26 @@ use tinshell_applets::domains::power_profile::PowerProfileDomain;
 use tinshell_applets::domains::power_supply_events::PowerSupplyEventsDomain;
 use tinshell_applets::domains::system::SystemDomain;
 use tinshell_applets::domains::tlp::TlpDomain;
-use tinshell_applets::domains::volume::{VolumeDomain, no_sink_state};
+use tinshell_applets::domains::volume::{SpeakerKind, VolumeDomain, VolumeState, no_sink_state};
 use tinshell_applets::domains::{Domain, unknown};
+use tinshell_dock::config::DockConfig;
+use tinshell_dock::fade::Fade;
+use tinshell_dock::layout::dock_geometry;
+use tinshell_dock::live::{EasedValue, LiveApplet, StepIcon, ValueTick, frame_interval_ms};
+use tinshell_dock::render::{BatterySample, LiveVisual, StepSample};
 use tinshell_ipc::applets::{
     APPLETS_SOCKET_PROTO, AppletEnvelope, AppletError, ClientFrame, ServerFrame,
 };
 use tinshell_ipc::{read_frame, write_frame};
 
 use crate::render::StripRenderCell;
+
+/// Safety interval between volume probe requests; completed probe events drive
+/// the reading in between.
+pub const VOLUME_SAFETY_POLL_MS: u64 = 5_000;
+/// Redraw cadence of the media progress ring while a player is playing.
+pub const MEDIA_PROGRESS_TICK_MS: u64 = 50;
+const MAX_EASE_STEPS: usize = 64;
 
 /// Domains the greeter binds in process, before any user session exists.
 pub const LOCAL_DOMAINS: &[&str] = &[
@@ -66,6 +78,140 @@ pub struct StripIconSample {
     pub glyph: Option<String>,
 }
 
+/// Unwrapped MPRIS state carried by the strip model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaStripState {
+    pub no_player: bool,
+    pub playing: bool,
+    pub player: String,
+    pub title: String,
+    pub artist: String,
+    pub position_us: i64,
+    pub length_us: i64,
+    pub sampled_at_us: i64,
+    base_position_us: i64,
+    anchor_ms: u64,
+}
+
+impl Default for MediaStripState {
+    fn default() -> Self {
+        Self {
+            no_player: true,
+            playing: false,
+            player: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            position_us: 0,
+            length_us: 0,
+            sampled_at_us: 0,
+            base_position_us: 0,
+            anchor_ms: 0,
+        }
+    }
+}
+
+impl MediaStripState {
+    /// Parse one `mprisState` reply, unwrapping the `event` array when present.
+    pub fn from_envelope(value: &Value, now_ms: u64) -> Option<Self> {
+        let state = match value.get("event").and_then(Value::as_array) {
+            Some(events) => events.first()?.clone(),
+            None => value.clone(),
+        };
+        let object = state.as_object()?;
+        let no_player = object
+            .get("noPlayer")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let playing = object
+            .get("playing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let position_us = object
+            .get("positionUs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let length_us = object
+            .get("lengthUs")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        Some(Self {
+            no_player,
+            playing: !no_player && playing,
+            player: object
+                .get("player")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            title: object
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            artist: object
+                .get("artist")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            position_us,
+            length_us,
+            sampled_at_us: object
+                .get("sampledAtUs")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            base_position_us: position_us,
+            anchor_ms: now_ms,
+        })
+    }
+
+    /// Current playback progress 0..1, extrapolated while playing.
+    pub fn progress_at(&self, now_ms: u64) -> f64 {
+        if self.length_us <= 0 {
+            return 0.0;
+        }
+        let elapsed_us = now_ms
+            .saturating_sub(self.anchor_ms)
+            .min(i64::MAX as u64 / 1000) as i64
+            * 1000;
+        let position = if self.playing {
+            self.base_position_us.saturating_add(elapsed_us)
+        } else {
+            self.base_position_us
+        };
+        (position as f64 / self.length_us as f64).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BatteryMotion {
+    reading: f64,
+    eased: EasedValue,
+    next_ms: Option<u64>,
+    wattage: Option<f64>,
+    wattage_tick: ValueTick,
+}
+
+#[derive(Debug, Clone)]
+struct PerformanceMotion {
+    cpu_reading: f64,
+    ram_reading: f64,
+    cpu: EasedValue,
+    ram: EasedValue,
+    cpu_next: Option<u64>,
+    ram_next: Option<u64>,
+    temp: Option<f64>,
+    temp_tick: ValueTick,
+}
+
+#[derive(Debug, Clone)]
+enum CellMotion {
+    Volume(LiveApplet),
+    Brightness(LiveApplet),
+    Battery(BatteryMotion),
+    Performance(PerformanceMotion),
+}
+
 /// A logind call produced for one power action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogindCall {
@@ -74,12 +220,30 @@ pub struct LogindCall {
 }
 
 /// Strip cells and transport availability.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct StripState {
     pub applets: Vec<String>,
     pub cells: Vec<StripCell>,
     pub transport_up: bool,
     pub samples: BTreeMap<String, StripIconSample>,
+    pub media: MediaStripState,
+    now_ms: u64,
+    config: DockConfig,
+    volume_kind: String,
+    battery_status: String,
+    gpu_colour: String,
+    motions: BTreeMap<String, CellMotion>,
+    appears: BTreeMap<String, Fade>,
+}
+
+impl PartialEq for StripState {
+    fn eq(&self, other: &Self) -> bool {
+        self.applets == other.applets
+            && self.cells == other.cells
+            && self.transport_up == other.transport_up
+            && self.samples == other.samples
+            && self.media == other.media
+    }
 }
 
 /// Visibility and gate state for one hosted applet.
@@ -121,9 +285,30 @@ impl StripState {
             cells,
             transport_up: false,
             samples: BTreeMap::new(),
+            media: MediaStripState::default(),
+            now_ms: 0,
+            config: DockConfig::default(),
+            volume_kind: "speaker".to_string(),
+            battery_status: String::new(),
+            gpu_colour: "none".to_string(),
+            motions: BTreeMap::new(),
+            appears: BTreeMap::new(),
         };
         state.recompute();
+        state.appears.clear();
         state
+    }
+
+    pub fn set_config(&mut self, config: DockConfig) {
+        self.config = config;
+    }
+
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms
     }
 
     fn cell(&self, name: &str) -> Option<&StripCell> {
@@ -137,6 +322,11 @@ impl StripState {
     /// Recompute every derived cell visibility.
     pub fn recompute(&mut self) {
         let names: Vec<String> = self.cells.iter().map(|cell| cell.name.clone()).collect();
+        let previous: BTreeMap<String, bool> = self
+            .cells
+            .iter()
+            .map(|cell| (cell.name.clone(), cell.visible))
+            .collect();
         for name in &names {
             let Some(cell) = self.cell(name) else {
                 continue;
@@ -153,12 +343,127 @@ impl StripState {
             if let Some(cell) = self.cell_mut(name) {
                 cell.visible = visible;
             }
+            match (previous.get(name).copied().unwrap_or(false), visible) {
+                (false, true) => {
+                    self.appears.insert(
+                        name.clone(),
+                        Fade::fade_in(0.0, self.now_ms as f64, self.config.timing.fade_anim),
+                    );
+                }
+                (true, false) => {
+                    self.appears.remove(name);
+                }
+                _ => {}
+            }
         }
     }
 
     /// Store one sample and open that cell's gate when data is real.
     pub fn set_sample(&mut self, name: &str, sample: StripIconSample) {
         let usable = sample.available;
+        let now = self.now_ms;
+        let config = self.config.clone();
+        match name {
+            "volume" => {
+                let reading = sample.percent.unwrap_or(0.0);
+                let kind = self.volume_kind.clone();
+                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
+                    applet.apply_reading(
+                        reading,
+                        sample.muted,
+                        usable,
+                        &kind,
+                        now as f64,
+                        &config,
+                        false,
+                        false,
+                    );
+                } else {
+                    let state = VolumeState {
+                        available: usable,
+                        volume: reading,
+                        muted: sample.muted,
+                        kind: SpeakerKind::parse(&kind).unwrap_or(SpeakerKind::Speaker),
+                    };
+                    let applet = LiveApplet::from_volume(&state, now as f64, &config);
+                    self.motions
+                        .insert("volume".to_string(), CellMotion::Volume(applet));
+                }
+            }
+            "brightness" => {
+                let reading = sample.percent.unwrap_or(0.0);
+                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
+                    applet.apply_reading(
+                        reading, false, usable, "", now as f64, &config, false, false,
+                    );
+                } else {
+                    let applet = LiveApplet::from_brightness(reading, now as f64, &config);
+                    self.motions
+                        .insert("brightness".to_string(), CellMotion::Brightness(applet));
+                }
+            }
+            "battery" => {
+                let reading = sample.percent.unwrap_or(0.0);
+                if let Some(CellMotion::Battery(motion)) = self.motions.get_mut("battery") {
+                    update_eased_motion(
+                        &mut motion.eased,
+                        &mut motion.next_ms,
+                        &mut motion.reading,
+                        reading,
+                        now,
+                        &config,
+                    );
+                } else {
+                    let mut eased = EasedValue::new();
+                    eased.adopt(reading);
+                    self.motions.insert(
+                        "battery".to_string(),
+                        CellMotion::Battery(BatteryMotion {
+                            reading,
+                            eased,
+                            next_ms: None,
+                            wattage: None,
+                            wattage_tick: ValueTick::new(0.5),
+                        }),
+                    );
+                }
+            }
+            "performance" => {
+                let reading = sample.percent.unwrap_or(0.0);
+                match self.motions.get_mut("performance") {
+                    Some(CellMotion::Performance(motion)) => {
+                        update_eased_motion(
+                            &mut motion.cpu,
+                            &mut motion.cpu_next,
+                            &mut motion.cpu_reading,
+                            reading,
+                            now,
+                            &config,
+                        );
+                    }
+                    _ => {
+                        let mut cpu = EasedValue::new();
+                        cpu.adopt(reading);
+                        let mut ram = EasedValue::new();
+                        ram.adopt(0.0);
+                        self.motions.insert(
+                            "performance".to_string(),
+                            CellMotion::Performance(PerformanceMotion {
+                                cpu_reading: reading,
+                                ram_reading: 0.0,
+                                cpu,
+                                ram,
+                                cpu_next: None,
+                                ram_next: None,
+                                temp: None,
+                                temp_tick: ValueTick::new(1.0),
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
         self.samples.insert(name.to_string(), sample);
         let transport_up = self.transport_up;
         if let Some(cell) = self.cell_mut(name) {
@@ -166,6 +471,175 @@ impl StripState {
             cell.gate = usable && transport_ok;
         }
         self.recompute();
+    }
+
+    pub fn set_volume_state(&mut self, available: bool, volume: f64, muted: bool, kind: &str) {
+        self.volume_kind = kind.to_string();
+        let glyph = if muted {
+            "muted"
+        } else if volume <= 0.0 {
+            "silent"
+        } else {
+            "volume"
+        };
+        self.set_sample(
+            "volume",
+            StripIconSample {
+                available,
+                percent: Some(volume),
+                muted,
+                glyph: Some(glyph.to_string()),
+            },
+        );
+    }
+
+    pub fn set_brightness_state(&mut self, screen: f64) {
+        self.set_sample(
+            "brightness",
+            StripIconSample {
+                available: true,
+                percent: Some(screen),
+                muted: false,
+                glyph: None,
+            },
+        );
+    }
+
+    pub fn set_battery_state(&mut self, percentage: f64, status: &str, wattage: Option<f64>) {
+        self.battery_status = status.to_string();
+        self.set_sample(
+            "battery",
+            StripIconSample {
+                available: true,
+                percent: Some(percentage),
+                muted: false,
+                glyph: None,
+            },
+        );
+        let now = self.now_ms;
+        let config = self.config.clone();
+        if let Some(CellMotion::Battery(motion)) = self.motions.get_mut("battery") {
+            let changed = motion.wattage != wattage;
+            motion.wattage = wattage;
+            if changed {
+                motion
+                    .wattage_tick
+                    .update(wattage.map(f64::abs), true, now as f64, &config);
+            }
+        }
+    }
+
+    pub fn set_performance_ram(&mut self, ram: f64) {
+        let now = self.now_ms;
+        let config = self.config.clone();
+        if let Some(CellMotion::Performance(motion)) = self.motions.get_mut("performance") {
+            update_eased_motion(
+                &mut motion.ram,
+                &mut motion.ram_next,
+                &mut motion.ram_reading,
+                ram,
+                now,
+                &config,
+            );
+        } else {
+            let cpu_reading = self
+                .samples
+                .get("performance")
+                .and_then(|sample| sample.percent)
+                .unwrap_or(0.0);
+            let mut cpu = EasedValue::new();
+            cpu.adopt(cpu_reading);
+            let mut ram_eased = EasedValue::new();
+            ram_eased.adopt(ram);
+            self.motions.insert(
+                "performance".to_string(),
+                CellMotion::Performance(PerformanceMotion {
+                    cpu_reading,
+                    ram_reading: ram,
+                    cpu,
+                    ram: ram_eased,
+                    cpu_next: None,
+                    ram_next: None,
+                    temp: None,
+                    temp_tick: ValueTick::new(1.0),
+                }),
+            );
+        }
+    }
+
+    pub fn set_performance_temp(&mut self, temp: Option<f64>) {
+        let Some(temp) = temp.filter(|value| value.is_finite()) else {
+            return;
+        };
+        let now = self.now_ms;
+        let config = self.config.clone();
+        if let Some(CellMotion::Performance(motion)) = self.motions.get_mut("performance") {
+            motion.temp = Some(temp);
+            motion
+                .temp_tick
+                .update(Some(temp), true, now as f64, &config);
+            return;
+        }
+        let cpu_reading = self
+            .samples
+            .get("performance")
+            .and_then(|sample| sample.percent)
+            .unwrap_or(0.0);
+        let mut cpu = EasedValue::new();
+        cpu.adopt(cpu_reading);
+        let mut ram = EasedValue::new();
+        ram.adopt(0.0);
+        let mut temp_tick = ValueTick::new(1.0);
+        temp_tick.update(Some(temp), true, now as f64, &config);
+        self.motions.insert(
+            "performance".to_string(),
+            CellMotion::Performance(PerformanceMotion {
+                cpu_reading,
+                ram_reading: 0.0,
+                cpu,
+                ram,
+                cpu_next: None,
+                ram_next: None,
+                temp: Some(temp),
+                temp_tick,
+            }),
+        );
+    }
+
+    pub fn set_performance_gpu_colour(&mut self, colour: &str) {
+        self.gpu_colour = colour.to_string();
+    }
+
+    /// Apply one unwrapped MPRIS state to the media cell and playback model.
+    pub fn set_media_state(&mut self, media: MediaStripState) {
+        let no_player = media.no_player;
+        self.media = media;
+        self.set_transport(true);
+        if no_player {
+            self.set_deactivated("media", true);
+            self.set_sample(
+                "media",
+                StripIconSample {
+                    available: false,
+                    percent: None,
+                    muted: false,
+                    glyph: None,
+                },
+            );
+            return;
+        }
+        self.set_deactivated("media", false);
+        let progress = self.media.progress_at(self.now_ms);
+        let playing = self.media.playing;
+        self.set_sample(
+            "media",
+            StripIconSample {
+                available: true,
+                percent: Some(progress * 100.0),
+                muted: false,
+                glyph: Some(if playing { "pause" } else { "play" }.to_string()),
+            },
+        );
     }
 
     /// Mark a first-sample probe as answered without storing a value.
@@ -206,6 +680,97 @@ impl StripState {
         self.recompute();
     }
 
+    /// Advance eased values, fades and readout ticks to `now_ms`.
+    pub fn advance(&mut self, now_ms: u64, config: &DockConfig) -> bool {
+        self.now_ms = now_ms;
+        self.config = config.clone();
+        let now = now_ms as f64;
+        let mut changed = false;
+        for motion in self.motions.values_mut() {
+            match motion {
+                CellMotion::Volume(applet) | CellMotion::Brightness(applet) => {
+                    let moving = applet.eased.moving()
+                        || applet.ring_fade.is_animating()
+                        || applet.glyph_fade.is_animating();
+                    applet.advance(now, config, false, false, false);
+                    changed |= moving;
+                }
+                CellMotion::Battery(motion) => {
+                    changed |= advance_eased_motion(
+                        &mut motion.eased,
+                        &mut motion.next_ms,
+                        motion.reading,
+                        now,
+                        config,
+                    );
+                    motion
+                        .wattage_tick
+                        .update(motion.wattage.map(f64::abs), true, now, config);
+                    changed |= motion.wattage_tick.advance(now, config);
+                }
+                CellMotion::Performance(motion) => {
+                    changed |= advance_eased_motion(
+                        &mut motion.cpu,
+                        &mut motion.cpu_next,
+                        motion.cpu_reading,
+                        now,
+                        config,
+                    );
+                    changed |= advance_eased_motion(
+                        &mut motion.ram,
+                        &mut motion.ram_next,
+                        motion.ram_reading,
+                        now,
+                        config,
+                    );
+                    changed |= motion.temp_tick.advance(now, config);
+                }
+            }
+        }
+        for fade in self.appears.values() {
+            if !fade.is_done(now) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Earliest animation or progress deadline for the strip.
+    pub fn next_deadline_ms(&self, now_ms: u64, config: &DockConfig) -> Option<u64> {
+        let now = now_ms as f64;
+        let mut next: Option<u64> = None;
+        let mut push = |candidate: Option<f64>| {
+            let Some(value) = candidate.filter(|value| value.is_finite()) else {
+                return;
+            };
+            let ms = value.ceil().max(0.0) as u64;
+            next = Some(next.map_or(ms, |current| current.min(ms)));
+        };
+        for motion in self.motions.values() {
+            match motion {
+                CellMotion::Volume(applet) | CellMotion::Brightness(applet) => {
+                    push(applet.next_deadline_ms(now, config));
+                }
+                CellMotion::Battery(motion) => {
+                    push(motion.next_ms.map(|due| due as f64));
+                    push(motion.wattage_tick.next_deadline_ms());
+                }
+                CellMotion::Performance(motion) => {
+                    push(motion.cpu_next.map(|due| due as f64));
+                    push(motion.ram_next.map(|due| due as f64));
+                    push(motion.temp_tick.next_deadline_ms());
+                }
+            }
+        }
+        for fade in self.appears.values() {
+            push(fade.next_frame_ms(now, config.timing.framerate));
+        }
+        if !self.media.no_player && self.media.playing && self.media.length_us > 0 {
+            push(Some((now_ms + MEDIA_PROGRESS_TICK_MS) as f64));
+        }
+        next
+    }
+
     /// Visible applet names in configured order.
     pub fn visible_names(&self) -> Vec<String> {
         self.cells
@@ -217,15 +782,165 @@ impl StripState {
 
     /// Render cells for the strip painter.
     pub fn render_cells(&self) -> Vec<StripRenderCell> {
+        let geometry = dock_geometry("bottom-middle", &self.config.layout);
+        let icon_size = self.config.layout.icon_size;
         self.cells
             .iter()
-            .map(|cell| StripRenderCell {
-                name: cell.name.clone(),
-                sample: self.samples.get(&cell.name).cloned().unwrap_or_default(),
-                visible: cell.visible,
+            .map(|cell| {
+                let sample = self.samples.get(&cell.name).cloned().unwrap_or_default();
+                let mut visual = None;
+                let mut live = None;
+                match cell.name.as_str() {
+                    "volume" => {
+                        if let Some(CellMotion::Volume(applet)) = self.motions.get("volume") {
+                            live =
+                                Some(applet.sample(false, 0.0, icon_size, &self.config, &geometry));
+                        }
+                    }
+                    "brightness" => {
+                        if let Some(CellMotion::Brightness(applet)) = self.motions.get("brightness")
+                        {
+                            live =
+                                Some(applet.sample(false, 0.0, icon_size, &self.config, &geometry));
+                        }
+                    }
+                    "battery" => {
+                        if let Some(CellMotion::Battery(motion)) = self.motions.get("battery") {
+                            let value = motion.eased.value();
+                            visual = Some(LiveVisual::Battery(BatterySample {
+                                value,
+                                text_value: value,
+                                percentage: motion.reading,
+                                status: self.battery_status.clone(),
+                                wattage: motion.wattage,
+                                wattage_readout: motion
+                                    .wattage
+                                    .map(|_| motion.wattage_tick.value()),
+                                cap: None,
+                                counter: None,
+                                watt_colour: "none".to_string(),
+                                growth: 0.0,
+                                ring_fill: 1.0,
+                                level_fade: Vec::new(),
+                            }));
+                        }
+                    }
+                    "performance" => {
+                        if let Some(CellMotion::Performance(motion)) =
+                            self.motions.get("performance")
+                        {
+                            let temp = motion.temp.map(|_| motion.temp_tick.value());
+                            visual = Some(LiveVisual::Step(StepSample {
+                                key: "performance".to_string(),
+                                steps: Vec::new(),
+                                display: 0.0,
+                                growth: 0.0,
+                                ring_fill: 1.0,
+                                skip_step0: false,
+                                spin_index: None,
+                                spin_angle: 0.0,
+                                icon: StepIcon::Performance {
+                                    cpu: motion.cpu.value(),
+                                    ram: motion.ram.value(),
+                                    temp,
+                                    gpu_colour: self.gpu_colour.clone(),
+                                },
+                            }));
+                        }
+                    }
+                    "media" if !self.media.no_player && sample.available => {
+                        visual = Some(LiveVisual::Step(StepSample {
+                            key: "media".to_string(),
+                            steps: Vec::new(),
+                            display: 0.0,
+                            growth: 0.0,
+                            ring_fill: 1.0,
+                            skip_step0: false,
+                            spin_index: None,
+                            spin_angle: 0.0,
+                            icon: StepIcon::Media {
+                                progress: self.media.progress_at(self.now_ms),
+                                player: self.media.player.clone(),
+                                playing: self.media.playing,
+                            },
+                        }));
+                    }
+                    _ => {}
+                }
+                let appear = self
+                    .appears
+                    .get(&cell.name)
+                    .map(|fade| fade.sample(self.now_ms as f64))
+                    .unwrap_or(1.0);
+                StripRenderCell {
+                    name: cell.name.clone(),
+                    sample,
+                    visible: cell.visible,
+                    visual,
+                    live,
+                    appear,
+                }
             })
             .collect()
     }
+}
+
+fn update_eased_motion(
+    eased: &mut EasedValue,
+    next_ms: &mut Option<u64>,
+    reading_slot: &mut f64,
+    reading: f64,
+    now_ms: u64,
+    config: &DockConfig,
+) {
+    *reading_slot = reading;
+    if !eased.seeded() {
+        eased.adopt(reading);
+        *next_ms = None;
+        return;
+    }
+    if eased.behind(reading) {
+        if next_ms.is_none() {
+            let interval = frame_interval_ms(config.timing.framerate).unwrap_or(0.0);
+            if interval > 0.0 {
+                *next_ms = Some(now_ms + interval.ceil() as u64);
+            }
+        }
+    } else {
+        eased.advance(reading);
+        *next_ms = None;
+    }
+}
+
+fn advance_eased_motion(
+    eased: &mut EasedValue,
+    next_ms: &mut Option<u64>,
+    reading: f64,
+    now_ms: f64,
+    config: &DockConfig,
+) -> bool {
+    let Some(mut due) = *next_ms else {
+        return false;
+    };
+    let Some(interval) = frame_interval_ms(config.timing.framerate) else {
+        eased.adopt(reading);
+        *next_ms = None;
+        return true;
+    };
+    let mut moved = false;
+    let mut steps = 0usize;
+    while steps < MAX_EASE_STEPS && now_ms + 1e-6 >= due as f64 {
+        let moving = eased.advance(reading);
+        moved = true;
+        steps += 1;
+        if !moving {
+            *next_ms = None;
+            return moved;
+        }
+        due = due.saturating_add(interval.ceil().max(1.0) as u64);
+        *next_ms = Some(due);
+    }
+    moved
 }
 
 /// Greeter strip configuration and hosted applets.
@@ -786,7 +1501,16 @@ mod tests {
                         &mut stream,
                         &ServerFrame::Reply {
                             id,
-                            envelope: AppletEnvelope::ok(json!({"player": "mpv"})),
+                            envelope: AppletEnvelope::ok(json!({"event": [{
+                                "noPlayer": false,
+                                "playing": true,
+                                "player": "mpv",
+                                "title": "Track",
+                                "artist": "Artist",
+                                "positionUs": 0,
+                                "lengthUs": 1000,
+                                "sampledAtUs": 1
+                            }]})),
                         },
                         tinshell_ipc::MAX_FRAME_BYTES,
                     )
@@ -797,7 +1521,13 @@ mod tests {
         });
         let mut client = SessionSocketClient::new(&socket).with_timeout(Duration::from_secs(3));
         let envelope = probe_session_media(&mut client).unwrap();
-        assert_eq!(envelope, AppletEnvelope::ok(json!({"player": "mpv"})));
+        let value = match envelope {
+            AppletEnvelope::Ok(value) => value,
+            other => panic!("expected ok envelope, got {other:?}"),
+        };
+        let parsed = MediaStripState::from_envelope(&value, 0).unwrap();
+        assert_eq!(parsed.player, "mpv");
+        assert!(parsed.playing);
         server.join().unwrap();
     }
 
@@ -809,5 +1539,134 @@ mod tests {
             probe_session_media(&mut client),
             Err(StripSocketError::Io(_))
         ));
+    }
+
+    #[test]
+    fn media_state_parses_event_envelope_and_camel_case_keys() {
+        let playing = MediaStripState::from_envelope(
+            &json!({"event": [{
+                "noPlayer": false,
+                "playing": true,
+                "player": "spotify",
+                "title": "Song",
+                "artist": "Band",
+                "positionUs": 25_000_000,
+                "lengthUs": 100_000_000,
+                "sampledAtUs": 7
+            }]}),
+            1_000,
+        )
+        .unwrap();
+        assert!(!playing.no_player);
+        assert!(playing.playing);
+        assert_eq!(playing.player, "spotify");
+        assert_eq!(playing.title, "Song");
+        assert_eq!(playing.artist, "Band");
+        assert_eq!(playing.progress_at(1_000), 0.25);
+        assert!((playing.progress_at(1_100) - 0.251).abs() < 1e-9);
+
+        let none = MediaStripState::from_envelope(
+            &json!({"event": [{"noPlayer": true, "playing": false}]}),
+            1_000,
+        )
+        .unwrap();
+        assert!(none.no_player);
+        assert!(!none.playing);
+        assert!(MediaStripState::from_envelope(&json!({"event": []}), 1_000).is_none());
+    }
+
+    #[test]
+    fn strip_advances_eased_values_readout_tick_and_appear_fade() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["battery", "performance", "media", "volume", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+
+        state.set_battery_state(50.0, "Discharging", None);
+        let battery_value = |state: &StripState| {
+            state
+                .render_cells()
+                .into_iter()
+                .find(|cell| cell.name == "battery")
+                .and_then(|cell| match cell.visual {
+                    Some(LiveVisual::Battery(sample)) => Some(sample.value),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(battery_value(&state), 50.0);
+        state.set_now_ms(1_100);
+        state.set_battery_state(90.0, "Discharging", None);
+        state.advance(1_200, &config);
+        let mid = battery_value(&state);
+        assert!(mid > 50.0 && mid < 90.0, "eased value {mid}");
+        assert!(state.next_deadline_ms(1_116, &config).is_some());
+        for _ in 0..200 {
+            state.advance(state.now_ms() + 16, &config);
+        }
+        assert!((battery_value(&state) - 90.0).abs() < 1e-9);
+
+        state.set_performance_temp(Some(40.0));
+        state.set_now_ms(2_000);
+        state.set_performance_temp(Some(70.0));
+        state.advance(2_050, &config);
+        let temp = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "performance")
+            .and_then(|cell| match cell.visual {
+                Some(LiveVisual::Step(step)) => match step.icon {
+                    StepIcon::Performance { temp, .. } => temp,
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert!(temp > 40.0 && temp < 70.0, "ticked temp {temp}");
+
+        state.set_volume_state(true, 35.0, false, "speaker");
+        state.set_now_ms(3_000);
+        state.set_volume_state(true, 80.0, false, "speaker");
+        state.advance(3_050, &config);
+        let volume = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "volume")
+            .and_then(|cell| cell.live)
+            .unwrap();
+        assert!(volume.value > 35.0 && volume.value < 80.0);
+
+        let fresh_applets = vec!["battery".to_string(), "power".to_string()];
+        let mut fresh = StripState::new(&fresh_applets);
+        fresh.set_config(config.clone());
+        fresh.set_now_ms(4_000);
+        fresh.set_battery_state(60.0, "Charging", None);
+        let appear = fresh
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .map(|cell| cell.appear)
+            .unwrap();
+        assert!(appear < 1.0);
+        fresh.advance(4_100, &config);
+        let mid_appear = fresh
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .map(|cell| cell.appear)
+            .unwrap();
+        assert!(mid_appear > appear && mid_appear < 1.0);
+        fresh.advance(4_500, &config);
+        let settled = fresh
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .map(|cell| cell.appear)
+            .unwrap();
+        assert_eq!(settled, 1.0);
     }
 }

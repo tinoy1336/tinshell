@@ -8,7 +8,8 @@ use cairo::ImageSurface;
 use tinshell_dock::clock::{ClockState, DialTime};
 use tinshell_dock::config::DockConfig;
 use tinshell_dock::layout::dock_geometry;
-use tinshell_dock::render::{AppletSample, DockScene, SceneEntry, draw_scene};
+use tinshell_dock::live::LiveSample;
+use tinshell_dock::render::{AppletSample, DockScene, LiveVisual, SceneEntry, draw_scene};
 use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::image::{load_still, paint_image_region};
 use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiError, UiStyle, WidgetId};
@@ -89,6 +90,9 @@ pub struct StripRenderCell {
     pub name: String,
     pub sample: StripIconSample,
     pub visible: bool,
+    pub visual: Option<LiveVisual>,
+    pub live: Option<LiveSample>,
+    pub appear: f64,
 }
 
 /// Strip render input.
@@ -967,10 +971,18 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
             slot,
             hidden: false,
             suppressed: false,
-            appear: 1.0,
+            appear: cell.appear.clamp(0.0, 1.0),
             panel_open: false,
             panel_oh: icon_size,
         });
+        if let Some(visual) = &cell.visual {
+            samples.insert(cell.name.clone(), AppletSample::visual(visual.clone()));
+            continue;
+        }
+        if let Some(live) = &cell.live {
+            samples.insert(cell.name.clone(), AppletSample::live(live.clone()));
+            continue;
+        }
         if !cell.sample.available {
             continue;
         }
@@ -1237,6 +1249,9 @@ mod tests {
             name: name.to_string(),
             sample: StripIconSample::default(),
             visible: true,
+            visual: None,
+            live: None,
+            appear: 1.0,
         })
         .collect();
         StripRenderScene {
@@ -1447,6 +1462,9 @@ mod tests {
                     glyph: None,
                 },
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
             StripRenderCell {
                 name: "brightness".into(),
@@ -1457,6 +1475,9 @@ mod tests {
                     glyph: None,
                 },
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
             StripRenderCell {
                 name: "workspaces".into(),
@@ -1467,6 +1488,9 @@ mod tests {
                     glyph: None,
                 },
                 visible: true,
+                visual: None,
+                live: None,
+                appear: 1.0,
             },
         ];
         let scene = StripRenderScene {
