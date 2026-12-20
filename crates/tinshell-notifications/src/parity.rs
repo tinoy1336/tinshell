@@ -18,7 +18,7 @@ use tinshell_ui::{
 use crate::style::NotificationStyle;
 
 const FAMILY: &str = "JetBrainsMono Nerd Font";
-const DEFAULT_FONT_SIZE: f64 = 23893.0 / 1024.0;
+pub(crate) const DEFAULT_FONT_SIZE: f64 = 23893.0 / 1024.0;
 
 /// Captured notification window scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,8 +526,8 @@ pub(crate) struct CardSpec<'a> {
     pub(crate) close_rect: Rect,
     pub(crate) body: &'a str,
     pub(crate) body_rect: Rect,
-    pub(crate) action: Option<(Rect, &'a str)>,
-    pub(crate) action_hover: bool,
+    pub(crate) actions: Vec<(Rect, &'a str)>,
+    pub(crate) hovered_action: Option<usize>,
     pub(crate) app_label: &'a str,
     pub(crate) time_label: &'a str,
     pub(crate) image: Option<Rect>,
@@ -642,16 +642,16 @@ pub(crate) fn draw_card_layer(
         });
         let _ = cr.restore();
     }
-    if let Some((button, label)) = card.action {
-        let action_fill = if card.action_hover {
+    for (index, (button, label)) in card.actions.iter().enumerate() {
+        let action_fill = if card.hovered_action == Some(index) {
             style.hover_bg
         } else {
             style.action_bg
         };
-        rounded(canvas, button, 12.0, paint(style, action_fill));
+        rounded(canvas, *button, 12.0, paint(style, action_fill));
         draw_text(
             canvas,
-            button,
+            *button,
             label,
             DEFAULT_FONT_SIZE,
             ink,
@@ -676,8 +676,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
         close_rect: Rect::new(width - 28.0, y + 6.0, 22.0, 31.0),
         body: "The fixture build completed with zero errors.",
         body_rect: Rect::new(24.0, y + 47.0, 329.0, 35.0),
-        action: Some((Rect::new(20.0, y + 94.0, 114.0, 39.0), "Dismiss")),
-        action_hover: false,
+        actions: vec![(Rect::new(20.0, y + 94.0, 114.0, 39.0), "Dismiss")],
+        hovered_action: None,
         app_label: "Harness",
         time_label: "2 mins ago",
         image: None,
@@ -716,8 +716,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 close_rect: Rect::new(349.0, 6.0, 22.0, 31.0),
                 body: "A low priority fixture notice.",
                 body_rect: Rect::new(24.0, 47.0, 329.0, 18.0),
-                action: None,
-                action_hover: false,
+                actions: Vec::new(),
+                hovered_action: None,
                 app_label: "Harness",
                 time_label: "2 mins ago",
                 image: None,
@@ -727,7 +727,7 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
             360.0,
             155.0,
             vec![CardSpec {
-                action_hover: true,
+                hovered_action: Some(0),
                 app_label: "Harness",
                 time_label: "2 mins ago",
                 ..normal_card(0.0, 360.0)
@@ -750,8 +750,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 close_rect: Rect::new(332.0, 6.0, 22.0, 31.0),
                 body: "A critical fixture notice that stays until dismissed.",
                 body_rect: Rect::new(24.0, 47.0, 312.0, 35.0),
-                action: None,
-                action_hover: false,
+                actions: Vec::new(),
+                hovered_action: None,
                 app_label: "Harness",
                 time_label: "2 mins ago",
                 image: None,
@@ -774,8 +774,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 close_rect: Rect::new(392.0, 6.0, 22.0, 31.0),
                 body: "A critical fixture notice that stays until dismissed.",
                 body_rect: Rect::new(117.0, 47.0, 279.0, 35.0),
-                action: None,
-                action_hover: false,
+                actions: Vec::new(),
+                hovered_action: None,
                 app_label: "Harness",
                 time_label: "2 mins ago",
                 image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
@@ -798,8 +798,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                 close_rect: Rect::new(417.0, 6.0, 22.0, 31.0),
                 body: "The fixture build completed with zero errors.",
                 body_rect: Rect::new(117.0, 47.0, 304.0, 35.0),
-                action: Some((Rect::new(113.0, 94.0, 114.0, 39.0), "Dismiss")),
-                action_hover: false,
+                actions: vec![(Rect::new(113.0, 94.0, 114.0, 39.0), "Dismiss")],
+                hovered_action: None,
                 app_label: "Harness",
                 time_label: "2 mins ago",
                 image: Some(Rect::new(12.0, 6.0, 81.0, 54.0)),
@@ -827,8 +827,8 @@ fn popup_cards(scenario: NotificationScenario) -> (f64, f64, Vec<CardSpec<'stati
                     close_rect: Rect::new(349.0, 161.0, 22.0, 31.0),
                     body: "A low priority fixture notice.",
                     body_rect: Rect::new(24.0, 202.0, 329.0, 18.0),
-                    action: None,
-                    action_hover: false,
+                    actions: Vec::new(),
+                    hovered_action: None,
                     app_label: "Harness",
                     time_label: "2 mins ago",
                     image: None,

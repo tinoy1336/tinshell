@@ -7,14 +7,17 @@ use tinshell_ui::{
     Canvas, CornerRadii, HeadlessSurface, Paint, Rect, RenderTarget, TextStyleWeight, UiError,
 };
 
-use crate::card::{card_action_buttons, plain_body, relative_time};
+use crate::card::{CardLayout, card_action_buttons, relative_time};
 use crate::centre::{CentreHit, CentreState, compute_groups};
 use crate::notifd::NotificationEntry;
+use crate::paint::Rect2;
 use crate::parity::{
     BACKDROP_SNAPSHOT, BodyClip, CardSpec, centre_card, centre_group_header, clip_list_top,
     draw_card_layer, draw_centre_glyph, paint, render_scrolled_backdrop, rounded,
 };
-use crate::popups::{PopupSurfaceState, PopupTarget};
+use crate::popups::{
+    ExitingFrame, POPUP_IMAGE_BOX, PopupFrame, PopupSurfaceState, popup_display_body,
+};
 use crate::style::NotificationStyle;
 
 const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
@@ -35,36 +38,143 @@ pub(crate) fn centre_scale(scene_height: f64) -> (f64, f64) {
     )
 }
 
-fn popup_width(entry: &NotificationEntry, style: &NotificationStyle, has_image: bool) -> f64 {
-    if has_image {
-        if entry.is_critical() { 420.0 } else { 445.0 }
-    } else if entry.urgency == tinshell_services::Urgency::Low
-        && card_action_buttons(entry, true, style).is_empty()
-    {
-        377.0
-    } else {
-        360.0
-    }
+fn to_ui_rect(rect: Rect2) -> Rect {
+    Rect::new(rect.x, rect.y, rect.width, rect.height)
 }
 
-fn popup_height(entry: &NotificationEntry, style: &NotificationStyle, has_image: bool) -> f64 {
-    let _ = has_image;
-    if !card_action_buttons(entry, true, style).is_empty() {
-        147.0
-    } else if entry.is_critical() {
-        108.0
-    } else {
-        79.0
+#[allow(clippy::too_many_arguments)]
+fn paint_card_layout(
+    canvas: &Canvas,
+    layout: &CardLayout,
+    entry: &NotificationEntry,
+    style: &NotificationStyle,
+    now_sec: i64,
+    hovered_action: Option<usize>,
+    opacity: f64,
+    translate_y: f64,
+    clip: Option<Rect>,
+) {
+    if opacity <= 0.0 {
+        return;
     }
+    let body = popup_display_body(entry);
+    let time_text = relative_time(now_sec, entry.time);
+    let actions: Vec<(Rect, &str)> = layout
+        .actions
+        .iter()
+        .map(|action| (to_ui_rect(action.rect), action.button.label.as_str()))
+        .collect();
+    let image = layout.body_image.map(|_| {
+        Rect::new(
+            12.0,
+            layout.card.y + 6.0,
+            POPUP_IMAGE_BOX.0,
+            POPUP_IMAGE_BOX.1,
+        )
+    });
+    let spec = CardSpec {
+        y: layout.card.y,
+        width: layout.card.width,
+        height: layout.card.height,
+        critical: entry.is_critical(),
+        icon: entry.app_icon.as_str(),
+        icon_rect: to_ui_rect(layout.header_icon),
+        app_name: to_ui_rect(layout.app_name.unwrap_or(layout.header_icon)),
+        summary: entry.summary.as_str(),
+        summary_rect: to_ui_rect(layout.summary),
+        time_rect: to_ui_rect(layout.time),
+        close_rect: to_ui_rect(layout.close),
+        body: body.as_str(),
+        body_rect: to_ui_rect(layout.body),
+        actions,
+        hovered_action,
+        app_label: entry.app_label(),
+        time_label: time_text.as_str(),
+        image,
+    };
+    let image_path = if image.is_some() {
+        entry.image.as_deref().map(Path::new)
+    } else {
+        None
+    };
+    let cr = canvas.context();
+    let _ = cr.save();
+    if let Some(clip) = clip {
+        cr.rectangle(clip.x, clip.y, clip.width, clip.height);
+        cr.clip();
+    }
+    if translate_y != 0.0 {
+        cr.translate(0.0, translate_y);
+    }
+    if opacity < 0.999 {
+        canvas.paint_group(opacity, |group| {
+            draw_card_layer(group, style, &spec, image_path);
+        });
+    } else {
+        draw_card_layer(canvas, style, &spec, image_path);
+    }
+    let _ = cr.restore();
 }
 
-fn body_height(text: &str, width: f64) -> f64 {
-    let lines = crate::paint::wrap_text(text, 13.0, width);
-    if lines.len() <= 1 {
-        18.0
-    } else {
-        lines.len() as f64 * 18.0 - 1.0
+fn paint_exiting_card(
+    canvas: &Canvas,
+    exiting: &ExitingFrame,
+    style: &NotificationStyle,
+    now_sec: i64,
+    column_x: f64,
+) {
+    let layout = exiting.layout.clone().shifted(-column_x, 0.0);
+    let clip = Rect::new(
+        exiting.slot_rect.x - column_x,
+        exiting.slot_rect.y,
+        exiting.slot_rect.width,
+        exiting.slot_rect.height,
+    );
+    paint_card_layout(
+        canvas,
+        &layout,
+        &exiting.entry,
+        style,
+        now_sec,
+        None,
+        exiting.visual.opacity,
+        exiting.visual.translate_y,
+        Some(clip),
+    );
+}
+
+pub(crate) fn paint_popups_frame(
+    canvas: &Canvas,
+    frame: &PopupFrame,
+    style: &NotificationStyle,
+    now_ms: u64,
+) {
+    if !frame.visible {
+        return;
     }
+    let now_sec = now_ms.div_euclid(1000) as i64;
+    let column_x = frame.column.x;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(column_x, 0.0);
+    for card in &frame.cards {
+        let layout = card.layout.clone().shifted(-column_x, 0.0);
+        paint_card_layout(
+            canvas,
+            &layout,
+            &card.entry,
+            style,
+            now_sec,
+            card.visual.hovered_action,
+            card.visual.opacity * card.visual.swipe_fade,
+            0.0,
+            None,
+        );
+    }
+    for exiting in &frame.exiting {
+        paint_exiting_card(canvas, exiting, style, now_sec, column_x);
+    }
+    let _ = cr.restore();
 }
 
 pub(crate) fn paint_popups_with(
@@ -75,115 +185,8 @@ pub(crate) fn paint_popups_with(
     now_ms: u64,
     surface_width: f64,
 ) {
-    let cards = state.active_cards();
-    if cards.is_empty() {
-        return;
-    }
-    let now_sec = now_ms.div_euclid(1000) as i64;
-    let widths: Vec<f64> = cards
-        .iter()
-        .filter_map(|(id, _)| entries.iter().find(|entry| entry.id == *id))
-        .map(|entry| {
-            let has_image = entry.image.is_some() && state.image_sizes.contains_key(&entry.id);
-            popup_width(entry, style, has_image)
-        })
-        .collect();
-    let column_width = widths.iter().copied().fold(0.0f64, f64::max);
-    let column_x = ((surface_width - column_width) / 2.0).max(0.0).round();
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.translate(column_x, 0.0);
-    let mut y = 0.0;
-    for (id, created_ms) in cards {
-        let Some(entry) = entries.iter().find(|entry| entry.id == id) else {
-            continue;
-        };
-        let transition = style.transition_ms.max(0.0);
-        let elapsed = now_ms.saturating_sub(created_ms) as f64;
-        let t = if transition <= 0.0 {
-            1.0
-        } else {
-            (elapsed / transition).clamp(0.0, 1.0)
-        };
-        let alpha = 1.0 - (1.0 - t) * (1.0 - t);
-        let action_hover = matches!(
-            state.hovered,
-            Some(crate::popups::PopupHover {
-                card_id,
-                target: PopupTarget::Action(_),
-            }) if card_id == entry.id
-        );
-        let has_image = entry.image.is_some() && state.image_sizes.contains_key(&entry.id);
-        let height = popup_height(entry, style, has_image);
-        let shift = if has_image { 93.0 } else { 0.0 };
-        let buttons = card_action_buttons(entry, true, style);
-        let has_action = !buttons.is_empty();
-        let body_text = plain_body(&entry.body);
-        let body = if body_text.is_empty() {
-            entry.body.as_str()
-        } else {
-            body_text.as_str()
-        };
-        let body_width = if has_image {
-            column_width - 141.0
-        } else if has_action {
-            column_width - 31.0
-        } else {
-            column_width - 48.0
-        };
-        let action_rect = Rect::new(20.0 + shift, y + 94.0, 114.0, 39.0);
-        let time_text = relative_time(now_sec, entry.time);
-        let spec = CardSpec {
-            y,
-            width: column_width,
-            height,
-            critical: entry.is_critical(),
-            icon: entry.app_icon.as_str(),
-            icon_rect: Rect::new(20.0 + shift, y + 12.0, 18.0, 18.0),
-            app_name: Rect::new(46.0 + shift, y + 6.0, 51.0, 31.0),
-            summary: entry.summary.as_str(),
-            summary_rect: Rect::new(105.0 + shift, y + 6.0, column_width - 234.0 - shift, 31.0),
-            time_rect: Rect::new(column_width - 122.0, y + 6.0, 85.0, 31.0),
-            close_rect: Rect::new(column_width - 28.0, y + 6.0, 22.0, 31.0),
-            body: entry.body.as_str(),
-            body_rect: Rect::new(
-                24.0 + shift,
-                y + 47.0,
-                body_width,
-                body_height(body, body_width),
-            ),
-            action: buttons
-                .first()
-                .map(|button| (action_rect, button.label.as_str())),
-            action_hover,
-            app_label: entry.app_label(),
-            time_label: time_text.as_str(),
-            image: has_image.then(|| Rect::new(12.0, y + 6.0, 81.0, 54.0)),
-        };
-        if alpha <= 0.0 {
-            y += height + style.popup_spacing;
-            continue;
-        }
-        if alpha < 0.999 {
-            canvas.paint_group(alpha, |group| {
-                let image_path = if has_image {
-                    entry.image.as_deref().map(Path::new)
-                } else {
-                    None
-                };
-                draw_card_layer(group, style, &spec, image_path);
-            });
-        } else {
-            let image_path = if has_image {
-                entry.image.as_deref().map(Path::new)
-            } else {
-                None
-            };
-            draw_card_layer(canvas, style, &spec, image_path);
-        }
-        y += height + style.popup_spacing;
-    }
-    let _ = cr.restore();
+    let frame = state.frame(entries, style, now_ms, surface_width);
+    paint_popups_frame(canvas, &frame, style, now_ms);
 }
 
 #[allow(clippy::too_many_arguments)]

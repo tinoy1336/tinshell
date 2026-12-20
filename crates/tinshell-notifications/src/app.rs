@@ -1633,6 +1633,257 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    struct RecordingPresenter {
+        next: u32,
+        windows: std::collections::BTreeMap<
+            tinshell_app::WindowId,
+            (
+                tinshell_window::WindowSpec,
+                Option<tinshell_window::InputRegion>,
+            ),
+        >,
+        destroyed: Vec<tinshell_app::WindowId>,
+        presented: Vec<(tinshell_app::WindowId, u32, u32)>,
+    }
+
+    impl RecordingPresenter {
+        fn new() -> Self {
+            Self {
+                next: 0,
+                windows: std::collections::BTreeMap::new(),
+                destroyed: Vec::new(),
+                presented: Vec::new(),
+            }
+        }
+
+        fn layer_height(&self, id: tinshell_app::WindowId) -> u32 {
+            let spec = &self.windows[&id].0;
+            let tinshell_window::WindowKind::Layer(layer) = &spec.kind else {
+                panic!("expected layer window");
+            };
+            let SurfaceDimension::Px(height) = layer.height else {
+                panic!("expected explicit layer height");
+            };
+            height
+        }
+
+        fn configure_popups(
+            &mut self,
+            bridge: &mut tinshell_app::WindowBridge,
+            app: &mut NotificationsApp,
+            width: u32,
+        ) -> tinshell_app::WindowId {
+            let id = bridge.window_id("popups").expect("popup window");
+            let height = self.layer_height(id);
+            bridge
+                .handle_event(
+                    self,
+                    app,
+                    &WindowEvent::Configure {
+                        window: id,
+                        width,
+                        height,
+                    },
+                )
+                .unwrap();
+            bridge.present_dirty(self, app).unwrap();
+            id
+        }
+    }
+
+    impl tinshell_app::WindowPresenter for RecordingPresenter {
+        fn create_window(
+            &mut self,
+            spec: tinshell_window::WindowSpec,
+            _scale: i32,
+        ) -> Result<tinshell_app::WindowId, tinshell_app::HostError> {
+            self.next += 1;
+            let id = tinshell_app::WindowId(self.next);
+            self.windows.insert(id, (spec, None));
+            Ok(id)
+        }
+
+        fn present(
+            &mut self,
+            window: tinshell_app::WindowId,
+            surface: &ImageSurface,
+        ) -> Result<(), tinshell_app::HostError> {
+            self.presented.push((
+                window,
+                u32::try_from(surface.width()).unwrap(),
+                u32::try_from(surface.height()).unwrap(),
+            ));
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            window: tinshell_app::WindowId,
+            region: &tinshell_window::InputRegion,
+        ) -> Result<(), tinshell_app::HostError> {
+            let entry = self
+                .windows
+                .get_mut(&window)
+                .ok_or(tinshell_app::HostError::UnknownWindow(window))?;
+            entry.1 = Some(region.clone());
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: tinshell_app::WindowId,
+            _mode: KeyboardInteractivity,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_visible(
+            &mut self,
+            _window: tinshell_app::WindowId,
+            _visible: bool,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(
+            &mut self,
+            window: tinshell_app::WindowId,
+        ) -> Result<(), tinshell_app::HostError> {
+            self.windows
+                .remove(&window)
+                .ok_or(tinshell_app::HostError::UnknownWindow(window))?;
+            self.destroyed.push(window);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn popup_layer_stack_tracks_one_two_three_cards_and_removals_through_bridge() {
+        let (env, dir) = test_env("popup-bridge-stack");
+        let base = now_ms();
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
+        app.popup_surface_width = 1440.0;
+        app.popup_surface_height = 900.0;
+        let mut presenter = RecordingPresenter::new();
+        let mut bridge = tinshell_app::WindowBridge::new(1.0);
+        let spacing = app.style().popup_spacing;
+
+        let first =
+            app.accept_notification(NotificationInput::new("chat", "one", "one line"), base);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let first_window = presenter.configure_popups(&mut bridge, &mut app, 1440);
+        assert_eq!(presenter.layer_height(first_window), 87);
+        let region = presenter.windows[&first_window].1.clone().unwrap();
+        let rect = region.rects()[0];
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (540, 0, 360, 87));
+        assert_eq!(
+            presenter.presented.last().copied(),
+            Some((first_window, 1440, 87))
+        );
+
+        let mut action = NotificationInput::new("chat", "two", "line one\nline two");
+        action.actions.push(NotificationAction {
+            id: "open".into(),
+            label: "Open".into(),
+        });
+        let second = app.accept_notification(action, base + 1);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let second_window = bridge.window_id("popups").unwrap();
+        assert_ne!(second_window, first_window);
+        assert_eq!(presenter.destroyed, vec![first_window]);
+        assert_eq!(presenter.layer_height(second_window), 242);
+        presenter.configure_popups(&mut bridge, &mut app, 1440);
+        assert_eq!(
+            presenter.presented.last().copied(),
+            Some((second_window, 1440, 242))
+        );
+
+        let mut critical = NotificationInput::new(
+            "chat",
+            "three",
+            "A critical notice that stays until dismissed.",
+        );
+        critical
+            .hints
+            .insert("urgency".to_string(), HintValue::Byte(2));
+        critical.actions.push(NotificationAction {
+            id: "default".into(),
+            label: "Open settings".into(),
+        });
+        let third = app.accept_notification(critical, base + 2);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let third_window = bridge.window_id("popups").unwrap();
+        assert_ne!(third_window, second_window);
+        assert_eq!(presenter.layer_height(third_window), 358);
+        let region = presenter.windows[&third_window].1.clone().unwrap();
+        let rect = region.rects()[0];
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (540, 0, 360, 358)
+        );
+        presenter.configure_popups(&mut bridge, &mut app, 1440);
+        assert_eq!(
+            presenter.presented.last().copied(),
+            Some((third_window, 1440, 358))
+        );
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let frame = app
+            .popups
+            .frame(&entries, &app.style(), base as u64 + 1_000, 1440.0);
+        let heights: Vec<f64> = frame
+            .cards
+            .iter()
+            .map(|card| card.layout.card.height)
+            .collect();
+        assert_eq!(heights, vec![108.0, 147.0, 79.0]);
+        for index in 1..frame.cards.len() {
+            let previous = frame.cards[index - 1].layout.card;
+            let current = frame.cards[index].layout.card;
+            assert_eq!(current.y, previous.bottom() + spacing);
+        }
+
+        assert!(app.dismiss(second.id));
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(bridge.window_id("popups"), Some(third_window));
+        assert_eq!(presenter.layer_height(third_window), 358);
+        assert_eq!(app.popups.exiting_ids(), vec![second.id]);
+        app.popups.tick(u64::MAX);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let remaining_window = bridge.window_id("popups").unwrap();
+        assert_ne!(remaining_window, third_window);
+        assert_eq!(presenter.layer_height(remaining_window), 203);
+        presenter.configure_popups(&mut bridge, &mut app, 1440);
+        assert_eq!(
+            presenter.presented.last().copied(),
+            Some((remaining_window, 1440, 203))
+        );
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let frame = app
+            .popups
+            .frame(&entries, &app.style(), base as u64 + 2_000, 1440.0);
+        assert_eq!(frame.cards.len(), 2);
+        assert_eq!(frame.cards[0].layout.card.y, 0.0);
+        assert_eq!(
+            frame.cards[1].layout.card.y,
+            frame.cards[0].layout.card.bottom() + spacing
+        );
+        assert!(app.store.live_entry(first.id).is_some());
+        assert!(app.store.live_entry(third.id).is_some());
+
+        app.close_all();
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.layer_height(remaining_window), 203);
+        app.popups.tick(u64::MAX);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.window_id("popups").is_none());
+        assert!(presenter.destroyed.contains(&remaining_window));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn centre_touch_taps_controls_and_drags_the_history_list() {
         let (env, dir) = test_env("centre-touch");
