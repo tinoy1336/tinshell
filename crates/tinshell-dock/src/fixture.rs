@@ -401,6 +401,7 @@ fn sample_for(
                 percentage: state.percentage,
                 status: state.status.clone(),
                 wattage: state.wattage,
+                wattage_readout: state.wattage,
                 cap: Some(state.cap),
                 counter: state.counter.clone(),
                 watt_colour: "none".to_string(),

@@ -80,9 +80,177 @@ pub fn frame_deadline_ms(start_ms: f64, dur_ms: f64, now_ms: f64, framerate: f64
         return Some(end);
     };
     let elapsed = (now_ms - start_ms).max(0.0);
-    let steps = (elapsed / interval).floor() + 1.0;
+    let steps = (elapsed / interval + 1e-9).floor() + 1.0;
     let next = (start_ms + steps * interval).min(end);
     Some(if next <= now_ms { end } else { next })
+}
+
+/// Numeric readout tick: walks a readout from its previous value to the newest
+/// reading at the configured framerate and tick duration.
+#[derive(Debug, Clone)]
+pub struct ValueTick {
+    target: f64,
+    current: f64,
+    seeded: bool,
+    kicked: Option<f64>,
+    animating: bool,
+    visible: bool,
+    next_ms: Option<f64>,
+    deadband: f64,
+}
+
+fn value_tick_factor(tick_anim_ms: f64, framerate: f64) -> f64 {
+    if !tick_anim_ms.is_finite() || tick_anim_ms <= 0.0 {
+        return 1.0;
+    }
+    if !framerate.is_finite() || framerate <= 0.0 {
+        return 0.3;
+    }
+    if tick_anim_ms > 1.0 {
+        let frames = (tick_anim_ms * framerate) / 1000.0;
+        1.0 - 0.01_f64.powf(1.0 / frames)
+    } else {
+        tick_anim_ms
+    }
+}
+
+impl ValueTick {
+    pub fn new(deadband: f64) -> Self {
+        Self {
+            target: 0.0,
+            current: 0.0,
+            seeded: false,
+            kicked: None,
+            animating: false,
+            visible: true,
+            next_ms: None,
+            deadband,
+        }
+    }
+
+    pub fn value(&self) -> f64 {
+        if self.seeded {
+            self.current
+        } else {
+            self.target
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        if self.animating { self.next_ms } else { None }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        if !visible {
+            self.animating = false;
+            self.next_ms = None;
+        }
+    }
+
+    /// Feed one readout reading. A reading that is absent (None or non-finite)
+    /// leaves the target and painted value alone.
+    pub fn update(
+        &mut self,
+        reading: Option<f64>,
+        visible: bool,
+        now_ms: f64,
+        config: &DockConfig,
+    ) {
+        self.visible = visible;
+        if !visible {
+            self.animating = false;
+            self.next_ms = None;
+        }
+        let Some(reading) = reading.filter(|value| value.is_finite()) else {
+            return;
+        };
+        self.target = reading;
+        if !visible {
+            return;
+        }
+        if let Some(kicked) = self.kicked
+            && (reading - kicked).abs() <= self.deadband
+        {
+            return;
+        }
+        self.kicked = Some(reading);
+        if !config.timing.tick_anim.is_finite() || config.timing.tick_anim <= 0.0 {
+            self.seeded = true;
+            self.current = reading;
+            self.animating = false;
+            self.next_ms = None;
+            return;
+        }
+        if !self.seeded {
+            self.seeded = true;
+            self.current = reading;
+            self.animating = false;
+            self.next_ms = None;
+            return;
+        }
+        if (reading - self.current).abs() > self.deadband && !self.animating {
+            let interval = frame_interval_ms(config.timing.framerate).unwrap_or(0.0);
+            self.animating = true;
+            self.next_ms = Some(now_ms + interval);
+        }
+    }
+
+    /// Advance due frames up to `now_ms`. Returns true when the painted value
+    /// moved or settled on the target.
+    pub fn advance(&mut self, now_ms: f64, config: &DockConfig) -> bool {
+        if !self.animating {
+            self.next_ms = None;
+            return false;
+        }
+        if !self.visible {
+            self.animating = false;
+            self.next_ms = None;
+            return false;
+        }
+        if !config.timing.tick_anim.is_finite() || config.timing.tick_anim <= 0.0 {
+            self.current = self.target;
+            self.animating = false;
+            self.next_ms = None;
+            return true;
+        }
+        let Some(interval) = frame_interval_ms(config.timing.framerate) else {
+            self.current = self.target;
+            self.animating = false;
+            self.next_ms = None;
+            return true;
+        };
+        if interval <= 0.0 {
+            self.current = self.target;
+            self.animating = false;
+            self.next_ms = None;
+            return true;
+        }
+        let factor =
+            value_tick_factor(config.timing.tick_anim, config.timing.framerate).clamp(0.0, 1.0);
+        let mut due = self.next_ms.unwrap_or(now_ms + interval);
+        let mut steps = 0usize;
+        let mut moved = false;
+        while steps < MAX_EASED_FRAMES_PER_TICK && now_ms + 1e-6 >= due {
+            let diff = self.target - self.current;
+            if diff.abs() < 0.8 {
+                self.current = self.target;
+                self.animating = false;
+                self.next_ms = None;
+                return true;
+            }
+            self.current += diff * factor;
+            moved = true;
+            steps += 1;
+            due += interval;
+            self.next_ms = Some(due);
+        }
+        moved
+    }
 }
 
 /// Closed-state ring value smoother: 30% of the remaining distance per frame.
@@ -1138,6 +1306,107 @@ mod tests {
         assert_eq!(eased.value(), 40.0);
         assert!(!eased.behind(40.0));
         assert!(!eased.advance(f64::NAN));
+    }
+
+    #[test]
+    fn value_tick_walks_between_readings_at_framerate_and_settles() {
+        let config = DockConfig::default();
+        let mut tick = ValueTick::new(1.0);
+        tick.update(Some(60.0), true, 0.0, &config);
+        assert_eq!(tick.value(), 60.0);
+        assert!(!tick.is_animating());
+        assert!(tick.next_deadline_ms().is_none());
+
+        tick.update(Some(70.0), true, 100.0, &config);
+        assert!(tick.is_animating());
+        let deadline = tick.next_deadline_ms().expect("walk deadline");
+        assert!((deadline - (100.0 + 1000.0 / config.timing.framerate)).abs() < 1e-6);
+        let mut now = 100.0;
+        tick.advance(now, &config);
+        let mut previous = tick.value();
+        let mut saw_intermediate = false;
+        let mut frames = 0;
+        while let Some(next) = tick.next_deadline_ms() {
+            now = next;
+            let changed = tick.advance(now, &config);
+            if changed && tick.value() > previous && tick.value() < 70.0 {
+                saw_intermediate = true;
+            }
+            previous = tick.value();
+            frames += 1;
+            assert!(frames < 1_000, "walk did not settle");
+        }
+        assert!(saw_intermediate);
+        assert_eq!(tick.value(), 70.0);
+        assert!(!tick.is_animating());
+        assert!(tick.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn value_tick_deadband_absence_hidden_and_zero_duration() {
+        let config = DockConfig::default();
+        let mut tick = ValueTick::new(1.0);
+        tick.update(Some(50.0), true, 0.0, &config);
+        tick.update(Some(50.6), true, 0.0, &config);
+        assert!(!tick.is_animating());
+        tick.update(Some(52.6), true, 0.0, &config);
+        assert!(tick.is_animating());
+        let mut now = tick.next_deadline_ms().unwrap();
+        tick.advance(now, &config);
+        for _ in 1..5 {
+            now = tick.next_deadline_ms().unwrap();
+            tick.advance(now, &config);
+        }
+        let mid = tick.value();
+        assert!(mid > 50.0 && mid < 52.6);
+
+        tick.update(None, true, now, &config);
+        assert_eq!(tick.value(), mid);
+        tick.set_visible(false);
+        assert!(tick.next_deadline_ms().is_none());
+        let hidden = tick.value();
+        tick.advance(now + 1_000.0, &config);
+        assert_eq!(tick.value(), hidden);
+        tick.update(Some(90.0), false, now, &config);
+        assert!(tick.next_deadline_ms().is_none());
+        tick.update(Some(90.0), true, now, &config);
+        assert!(tick.is_animating());
+        for _ in 0..1_000 {
+            let Some(next) = tick.next_deadline_ms() else {
+                break;
+            };
+            now = next;
+            tick.advance(now, &config);
+        }
+        assert_eq!(tick.value(), 90.0);
+        assert!(!tick.is_animating());
+
+        let mut slow = DockConfig::default();
+        slow.timing.tick_anim = 600.0;
+        slow.timing.framerate = 30.0;
+        let mut timed = ValueTick::new(1.0);
+        timed.update(Some(10.0), true, 0.0, &slow);
+        timed.update(Some(20.0), true, 0.0, &slow);
+        assert_eq!(timed.next_deadline_ms(), Some(1000.0 / 30.0));
+        let mut frames = 0;
+        let mut now;
+        while let Some(next) = timed.next_deadline_ms() {
+            now = next;
+            timed.advance(now, &slow);
+            frames += 1;
+            assert!(frames < 500);
+        }
+        assert_eq!(timed.value(), 20.0);
+        assert!(frames > 1);
+
+        let mut snap = DockConfig::default();
+        snap.timing.tick_anim = 0.0;
+        let mut tick = ValueTick::new(1.0);
+        tick.update(Some(10.0), true, 0.0, &snap);
+        tick.update(Some(90.0), true, 0.0, &snap);
+        assert_eq!(tick.value(), 90.0);
+        assert!(!tick.is_animating());
+        assert!(tick.next_deadline_ms().is_none());
     }
 
     #[test]

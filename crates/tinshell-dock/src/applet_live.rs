@@ -14,7 +14,8 @@ use crate::config::{ConfigColour, DockConfig};
 use crate::input::PanelOrigin;
 use crate::layout::{Axis, DockGeometry};
 use crate::live::{
-    EasedValue, ElementFade, StepIcon, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
+    EasedValue, ElementFade, StepIcon, ValueTick, ease_quad_in_out, frame_deadline_ms,
+    frame_interval_ms,
 };
 use crate::panels::{icon_centre_y_to_value, value_to_icon_centre_y};
 
@@ -545,6 +546,7 @@ impl LiveCommitQueue {
 pub struct BatteryLive {
     pub percentage: f64,
     pub wattage: Option<f64>,
+    pub wattage_tick: ValueTick,
     pub status: String,
     pub cap: Option<f64>,
     pub cap_verified: bool,
@@ -556,6 +558,7 @@ pub struct BatteryLive {
     pub plugged_idle: bool,
     pub warned: bool,
     pub warned_loaded: bool,
+    pub visible: bool,
 }
 
 impl Default for BatteryLive {
@@ -563,6 +566,7 @@ impl Default for BatteryLive {
         Self {
             percentage: 100.0,
             wattage: None,
+            wattage_tick: ValueTick::new(1.0),
             status: "Unknown".to_string(),
             cap: None,
             cap_verified: false,
@@ -574,6 +578,7 @@ impl Default for BatteryLive {
             plugged_idle: false,
             warned: false,
             warned_loaded: false,
+            visible: true,
         }
     }
 }
@@ -600,44 +605,42 @@ pub struct PerformanceLive {
     pub cpu: f64,
     pub ram: f64,
     pub temp: Option<f64>,
+    pub temp_tick: ValueTick,
     pub gpu_colour: String,
     pub profile: String,
     pub auto_mode: bool,
     pub cpu_eased: EasedValue,
     pub ram_eased: EasedValue,
-    pub temp_eased: EasedValue,
     pub cpu_next_ms: Option<f64>,
     pub ram_next_ms: Option<f64>,
-    pub temp_next_ms: Option<f64>,
     pub step: StepLive,
     pub tlp_colour: String,
     pub profile_restored: bool,
+    pub visible: bool,
 }
 
 impl Default for PerformanceLive {
     fn default() -> Self {
         let mut cpu_eased = EasedValue::new();
         let mut ram_eased = EasedValue::new();
-        let mut temp_eased = EasedValue::new();
         cpu_eased.adopt(0.0);
         ram_eased.adopt(0.0);
-        temp_eased.adopt(0.0);
         Self {
             cpu: 0.0,
             ram: 0.0,
             temp: None,
+            temp_tick: ValueTick::new(1.0),
             gpu_colour: "none".to_string(),
             profile: "balanced".to_string(),
             auto_mode: false,
             cpu_eased,
             ram_eased,
-            temp_eased,
             cpu_next_ms: None,
             ram_next_ms: None,
-            temp_next_ms: None,
             step: StepLive::new(2),
             tlp_colour: "none".to_string(),
             profile_restored: false,
+            visible: true,
         }
     }
 }
@@ -1023,6 +1026,10 @@ impl LiveModels {
             percentage: self.battery.percentage,
             status: self.battery.status.clone(),
             wattage: self.battery.wattage,
+            wattage_readout: self
+                .battery
+                .wattage
+                .map(|_| self.battery.wattage_tick.value()),
             cap: if self.battery.cap_verified {
                 self.battery.cap
             } else {
@@ -1189,7 +1196,10 @@ impl LiveModels {
             "performance" => StepIcon::Performance {
                 cpu: self.performance.cpu_eased.value(),
                 ram: self.performance.ram_eased.value(),
-                temp: self.performance.temp,
+                temp: self
+                    .performance
+                    .temp
+                    .map(|_| self.performance.temp_tick.value()),
                 gpu_colour: self.performance.gpu_colour.clone(),
             },
             "media" => StepIcon::Media {
@@ -1435,12 +1445,6 @@ impl LiveModels {
                 &mut self.performance.ram_next_ms,
                 false,
             ),
-            (
-                &mut self.performance.temp_eased,
-                self.performance.temp.unwrap_or(0.0),
-                &mut self.performance.temp_next_ms,
-                false,
-            ),
         ] {
             let threshold = if target_field { 2.0 } else { 0.0 };
             if (reading - eased.value()).abs() <= threshold {
@@ -1457,11 +1461,12 @@ impl LiveModels {
                 }
             }
         }
-        if let Some(temp) = self.performance.temp
-            && !self.performance.temp_eased.seeded()
-        {
-            self.performance.temp_eased.adopt(temp);
-        }
+        self.performance
+            .temp_tick
+            .set_visible(self.performance.visible);
+        self.performance.temp_tick.advance(now, config);
+        self.battery.wattage_tick.set_visible(self.battery.visible);
+        self.battery.wattage_tick.advance(now, config);
         if let Some(value) = self.performance.profile_step() {
             self.performance
                 .step
@@ -1563,7 +1568,8 @@ impl LiveModels {
             self.media.progress_next_ms,
             self.performance.cpu_next_ms,
             self.performance.ram_next_ms,
-            self.performance.temp_next_ms,
+            self.performance.temp_tick.next_deadline_ms(),
+            self.battery.wattage_tick.next_deadline_ms(),
         ];
         for key in [
             "performance",
@@ -1699,12 +1705,12 @@ impl LiveModels {
                 call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
                     .unwrap_or_else(|| "none".to_string());
         }
-        if let Some(reading) = self.performance.temp
-            && !self.performance.temp_eased.seeded()
-        {
-            self.performance.temp_eased.adopt(reading);
-        }
-        let _ = (config, now);
+        self.performance.temp_tick.update(
+            self.performance.temp,
+            self.performance.visible,
+            now,
+            config,
+        );
     }
 
     fn refresh_battery(
@@ -1724,6 +1730,12 @@ impl LiveModels {
                 self.battery.status = status.to_string();
             }
         }
+        self.battery.wattage_tick.update(
+            self.battery.wattage.map(f64::abs),
+            self.battery.visible,
+            now,
+            config,
+        );
         let stored = match backend.call(
             "battery",
             "chargeThresholdStore.get",
@@ -1938,21 +1950,22 @@ impl LiveModels {
         let _ = config;
     }
 
-    fn refresh_wifi(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
-        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[]) {
-            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
-                self.wifi.enabled = enabled;
-            }
-            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
-                self.wifi.connected = connected;
-            }
-            if let Some(signal) = value.get("signal").and_then(Value::as_i64) {
-                self.wifi.signal = signal;
-            }
-            if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
-                self.wifi.connectivity = connectivity.to_string();
-            }
+    fn apply_wifi_status_fields(&mut self, value: &Value) {
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            self.wifi.enabled = enabled;
         }
+        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+            self.wifi.connected = connected;
+        }
+        if let Some(signal) = value.get("signal").and_then(Value::as_i64) {
+            self.wifi.signal = signal;
+        }
+        if let Some(connectivity) = value.get("connectivity").and_then(Value::as_str) {
+            self.wifi.connectivity = connectivity.to_string();
+        }
+    }
+
+    fn finish_wifi_refresh(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         self.wifi.hidden = !self.wifi.enabled;
         self.wifi.step.start_external(
             if self.wifi.enabled { 1 } else { 0 },
@@ -1985,6 +1998,26 @@ impl LiveModels {
         self.wifi
             .step
             .set_spin(2, self.wifi.scanning || self.wifi.menu_scan, now);
+    }
+
+    fn refresh_wifi(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        if let AppletEnvelope::Ok(value) = backend.call("wifi", "wifiStatus", &[]) {
+            self.apply_wifi_status_fields(&value);
+        }
+        self.finish_wifi_refresh(backend, config, now);
+    }
+
+    /// Apply a pushed wifiStatus value without another backend query.
+    pub fn apply_wifi_status_update(
+        &mut self,
+        value: &Value,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now_ms: u64,
+    ) {
+        self.now_ms = now_ms as f64;
+        self.apply_wifi_status_fields(value);
+        self.finish_wifi_refresh(backend, config, now_ms as f64);
     }
 
     fn refresh_bluetooth(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {

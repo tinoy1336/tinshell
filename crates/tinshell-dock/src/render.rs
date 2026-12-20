@@ -23,6 +23,7 @@ pub struct BatterySample {
     pub percentage: f64,
     pub status: String,
     pub wattage: Option<f64>,
+    pub wattage_readout: Option<f64>,
     pub cap: Option<f64>,
     pub counter: Option<String>,
     pub watt_colour: String,
@@ -747,7 +748,10 @@ fn draw_battery_icon(
                     config.appearance.icons.battery_idle.clone(),
                     config.fonts.icon_size,
                 ),
-                Some(watts) => (format!("{}W", watts.round()), config.fonts.label_size),
+                Some(watts) => (
+                    format!("{}W", sample.wattage_readout.unwrap_or(watts).round()),
+                    config.fonts.label_size,
+                ),
                 None => ("--W".to_string(), config.fonts.label_size),
             }
         };
