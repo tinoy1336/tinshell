@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1621 tests across 81 suites, with 3 harness crate tests.
+  passes 1668 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -21,7 +21,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`, 455
+  (`141e52f1f041e23369b1e9901ce92e438645b773d74e219032f399ff622377cc`, 456
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -97,6 +97,29 @@
   `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and `-root`,
   with critical login files under
   `$XDG_STATE_HOME/tinshell-v2/migration-backup-20261219-175641`.
+- Final validation after the recovered fixes passed: `cargo fmt --all --
+  --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo check
+  --offline --workspace --all-targets`, `cargo test --offline --workspace
+  --no-fail-fast` (1668 passed across 81 suites), harness tests (3 passed),
+  `harness/tests/pixel-oracle.sh` (369/369), `harness/tests/smoke.sh --v1-root
+  "$TINSHELL_V1_ROOT"` (SMOKE PASS), `scripts/check-scripts.sh` (60
+  scripts), `scripts/tests/run.sh` (19 tests), `scripts/check-paths.py` (0 hits
+  in 641 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
+  `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
+  `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
+  `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
+- Post-rebuild host behaviour: interactive promptd requests wait without a
+  read cap; PAM validation on `astal-auth` authenticates without the account
+  stage; promptd caches layout and rendered frames by visual fingerprint and
+  schedules redraws only for visual changes; notification popup cards stack by
+  rendered layout height; clipboard history and GIF/thumbnail work are cached
+  off the poll path and service hooks run once per loop; dock redraws use
+  painted-field per-window dirty keys, A-to-B panel transitions animate the
+  outgoing close, opening spans about 300 ms of frame-paced deadlines, overflow
+  pointer clicks and drags select steps, volume and brightness panels commit
+  drags, overflow auto mode closes after leave grace and idle delay, and
+  periodic applet probes run on coalesced background workers with cached
+  values.
 - `<instance> debug frames` has host IPC, `tinshell-ipc` client and
   `tinshell-app::frame_log` tests covering option parsing, reply fields,
   percentile and missed-deadline boundaries, stall detection, atomic TSV append,
@@ -110,14 +133,23 @@
 
 ## Remaining gaps
 
-- Live checks not exercised: real PAM password authentication for greeter login
-  and lock, system-bus polkit registration and authentication, live synthetic
-  pointer and keyboard delivery on the user session, and real production
-  session lock or shell restart.
+- The production shell service was restarted onto the rebuilt release binaries
+  and verified active/running with dock pill, menu and corner layers mapped,
+  closed empty input regions, clean shell journal, and direct socket p50
+  latency 0.11-0.16 ms across dock, promptd, notifications and clipboard probes.
+  Idle host CPU measured 3.6% and rchar 26 KB/s over 15 s (previously 13-17%
+  and 32 MB/s). Remaining live checks: real PAM password authentication for
+  promptd approval, greeter login and lock, system-bus polkit authentication,
+  live synthetic pointer and keyboard delivery on the user session, and real
+  production session lock.
 - Real PAM password login and lock, system-bus polkit authentication, live
-  synthetic pointer and keyboard delivery, a production session lock and a
-  service-unit shell restart remain post-migration checks; boot splash install
-  was not run because `/efi/grub/bgrt-splash.bmp` is absent.
+  synthetic pointer and keyboard delivery, and a production session lock
+  remain post-migration checks; boot splash install was not run because
+  `/efi/grub/bgrt-splash.bmp` is absent.
+- The host starts two tablet-helper Python pollers and `hypridle` logs
+  `applets.sock` connection warnings because `/run/tinshell/applets.sock` is
+  absent; both predate the shell restart and are recorded as residual host
+  state.
 - Distinct-resolution lock cards were not proven in the nested compositor
   because both outputs shared the same `WAYLAND-1` metadata.
 - External inputs absent on this host: the Unicode emoji source and CLDR
@@ -127,9 +159,9 @@
 ## Next work
 
 Complete the remaining live checks when desktop access is available: real PAM
-password login and lock, system-bus polkit authentication, live synthetic
-pointer and keyboard delivery, and a real production session lock and shell
-restart. Provide the external emoji source and boot splash frame asset before
+password login, lock and promptd approval, system-bus polkit authentication,
+live synthetic pointer and keyboard delivery, and a real production session
+lock. Provide the external emoji source and boot splash frame asset before
 running those gates on the host.
 Rerun `scripts/build-all.sh` after any crate source change so the release stamp
 stays current. Keep the 156 non-captured rows classified by disposition and add

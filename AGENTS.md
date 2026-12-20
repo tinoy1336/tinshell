@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1621 tests across 81 suites, with 3 harness crate tests.
+passes 1668 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -75,11 +75,20 @@ Known gaps:
   matching row under the isolated state directory, and measured 1.33% idle CPU
   over 3 s; cleanup left zero dev layers while the production shell stayed
   active.
-- Live checks not exercised: real PAM password authentication for greeter login
-  and lock, system-bus polkit authentication, live synthetic pointer and
-  keyboard delivery on the user session (including notification popup click
-  dismissal and dock pointer or touch delivery through libinput), real
-  production session lock and shell restart through the service unit.
+- The production `tinshell-shell.service` runs the rebuilt release binaries
+  from this tree. A service-unit restart brought the host up active with dock
+  pill, menu and corner layers mapped and closed empty input regions, and the
+  shell answered `dock ping`, `promptd ping`, `notifications dnd get`,
+  `clipboard debug` and `dock debug focus|live|region|state|gc` without
+  protocol errors. Idle host CPU measured 3.6% and `/proc/<pid>/io` rchar 26
+  KB/s over 15 s, down from 13-17% and 32 MB/s; direct socket p50 latency
+  measured 0.11-0.16 ms across dock, promptd, notifications and clipboard
+  probes, down from 2.5-8 ms.
+- Live checks not exercised: real PAM password authentication for promptd
+  approval, greeter login and lock, system-bus polkit authentication, live
+  synthetic pointer and keyboard delivery on the user session (including
+  notification popup click dismissal and dock pointer or touch delivery
+  through libinput), and real production session lock.
 - Production migration on this host installed v2 user and root configuration,
   greeter payloads and Hyprland rule fragments with `--no-boot`; v2
   `tinshell-shell.service` is active and enabled, greetd remains enabled and
@@ -103,8 +112,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 455 source files
-  (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`);
+- Release artifacts and their source stamp are current over 456 source files
+  (`141e52f1f041e23369b1e9901ce92e438645b773d74e219032f399ff622377cc`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -240,6 +249,7 @@ paths, names or machine state.
 - `CommandRegistry<S>` registers longest-prefix command routes with a function
   pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
+  Service poll hooks run once per service loop, not twice.
 - `register_config_commands` implements `config get|set|reload` and optional
   `config all` over `ConfigApp` using `coerce_array_aware_value`.
 - `lazy` owns the lazy app lifecycle: `LazyAppSpec` and `LazyHost` mount,
@@ -761,7 +771,9 @@ Clipboard:
   selection is dropped. Capture probes `wl-paste` with timeout, chooses flavour
   order GIF before PNG, and stores images and 96 px thumbnails. Development
   deployments disable live capture and selection writes before any tool
-  spawn.
+  spawn. The poll hook serves parsed history from cache and refreshes the
+  history file only on capture or store change; backfill and GIF thumbnail
+  work runs on bounded intervals, not every host wake.
 
 Notifications:
 
@@ -771,15 +783,25 @@ Notifications:
   process. Adding a notification updates only the new row and keeps other cards
   and textures stable. Unresolved entries persist and re-seed at shell start.
 - The popup layer uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit
-  computed content height. Non-blocking session-bus reads buffer partial
+  computed content height. Live popup cards stack by rendered layout height
+  rather than fixed per-kind heights, so wrapped or short bodies settle at
+  their painted extent. Non-blocking session-bus reads buffer partial
   messages across polls, and method replies set the destination header.
 
 Promptd:
 
 - Wrong password keeps the window open with a red mask; three attempts close it
   with `auth-failed` and the attempt count. Validation uses libpam on the
-  `astal-auth` service. A successful validation locks the window with a spinner
-  and resets state on next placement.
+  `astal-auth` service with authenticate-only flow (`pam_authenticate`, no
+  account stage), matching the auth-only stack; greetd login keeps its account
+  stage and the lock screen skips it for `astal-auth`. The 8 s validation
+  timeout stays, a result arriving at the deadline wins, and a late result from
+  a timed-out attempt is discarded after retry. A successful validation locks
+  the window with a spinner and resets state on next placement.
+- Dialog layout and rendered frames are cached by geometry and visual
+  fingerprint. Deadlines request a redraw only while a visible dialog's visual
+  state differs from the last render, not on 16 ms worker polls. Window event
+  timestamps extrapolate from the last service tick.
 - Caller-provided `cacheValid` chooses cache mode; absent value uses local
   `sudo -n -v`. Cache mode hides password and commits directly. The final cache
   re-check locks the dialog and blocks Escape. Caller-provided approve payload
@@ -867,7 +889,17 @@ Dock and applets:
   geometry follows the settled visible band so its configured size and
   committed buffer agree. Closed menu and corner layers carry explicit empty
   input regions. `dock debug focus` reports live mapped, focus and keymode
-  state.
+  state. Closed menu and corner layers are skipped by per-window dirty tracking;
+  fingerprints cover only painted fields of the pill, menu and corner. Opening a
+  second panel retires the first with its close animation and re-entry reopens
+  it; opening growth spans about 300 ms of frame-paced deadlines.
+- Overflow panels route clicks and drags to applet steps; volume and brightness
+  panels commit clicks and drags through their applet set commands. Overflow
+  auto mode closes after leave grace, panel close animation and overflow idle
+  delay. Periodic applet probes (volume, workspaces, MPRIS, TLP, power profile,
+  Wi-Fi, Bluetooth) run on background worker threads with cached values,
+  request coalescing and completion notification so host ticks do not wait on
+  subprocesses.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires
