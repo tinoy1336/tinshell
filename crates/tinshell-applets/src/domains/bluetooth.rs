@@ -5,6 +5,8 @@
 //! starts. Device enumeration lists the same rows in the same menu order.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +15,8 @@ use tinshell_paths::{Paths, SystemEnv};
 use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 pub const BLUEZ: &str = "org.bluez";
 pub const BLUEZ_ROOT: &str = "/org/bluez";
@@ -257,6 +260,37 @@ pub fn devices_from_objects(objects: &Value) -> Vec<BluetoothDevice> {
 /// Default provider backed by BlueZ over `busctl`. Agent registration needs an
 /// exported D-Bus object and is left to a host that owns one.
 pub struct SystemBluetoothProvider;
+
+fn bluetooth_status_probe() -> &'static AsyncProbe<Value> {
+    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("bluetooth-status-probe", || {
+            let mut provider = SystemBluetoothProvider;
+            let status = if provider.is_enabled() {
+                BluetoothStatus {
+                    enabled: true,
+                    connected: provider.any_connected(),
+                }
+            } else {
+                BluetoothStatus {
+                    enabled: false,
+                    connected: false,
+                }
+            };
+            to_value(status, "bluetoothStatus").unwrap_or(Value::Null)
+        })
+    })
+}
+
+fn bluetooth_discovering_probe() -> &'static AsyncProbe<bool> {
+    static PROBE: OnceLock<AsyncProbe<bool>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("bluetooth-discovering-probe", || {
+            let mut provider = SystemBluetoothProvider;
+            provider.adapter_discovering()
+        })
+    })
+}
 
 impl BluetoothProvider for SystemBluetoothProvider {
     fn adapter_exists(&mut self) -> bool {
@@ -505,10 +539,24 @@ impl Domain for BluetoothDomain {
         if self.events.is_none() {
             self.events = super::events::spawn_dbus_watch("org.bluez", "subscribeBluetoothStatus");
         }
-        self.events
+        let mut events = self
+            .events
             .as_ref()
             .map(super::events::DbusWatch::drain)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let status = bluetooth_status_probe();
+        if status.take_completed()
+            && let Some(value) = status.cached()
+        {
+            events.push(DomainEvent::new("bluetoothStatus", value));
+        }
+        let discovering = bluetooth_discovering_probe();
+        if discovering.take_completed()
+            && let Some(value) = discovering.cached()
+        {
+            events.push(DomainEvent::new("adapterDiscovering", Value::Bool(value)));
+        }
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -559,8 +607,22 @@ impl Domain for BluetoothDomain {
                 Ok(Value::Null)
             }
             "bluetoothStatus" => {
-                let status = self.state().status();
-                to_value(status, member)
+                if self.inner.is_some() {
+                    let status = self.state().status();
+                    return to_value(status, member);
+                }
+                Ok(bluetooth_status_probe()
+                    .get(Duration::from_millis(200))
+                    .unwrap_or_else(|| {
+                        to_value(
+                            BluetoothStatus {
+                                enabled: false,
+                                connected: false,
+                            },
+                            member,
+                        )
+                        .unwrap_or(Value::Null)
+                    }))
             }
             "subscribeBluetoothStatus" => Err(AppletError {
                 kind: AppletErrorKind::NoSample,
@@ -571,7 +633,16 @@ impl Domain for BluetoothDomain {
                 let devices = self.state().provider.list_devices();
                 to_value(devices, member)
             }
-            "adapterDiscovering" => Ok(Value::Bool(self.state().provider.adapter_discovering())),
+            "adapterDiscovering" => {
+                if self.inner.is_some() {
+                    return Ok(Value::Bool(self.state().provider.adapter_discovering()));
+                }
+                Ok(Value::Bool(
+                    bluetooth_discovering_probe()
+                        .get(Duration::from_millis(200))
+                        .unwrap_or(false),
+                ))
+            }
             "startDiscovery" => {
                 let result = self.state().provider.start_discovery();
                 to_value(result, member)

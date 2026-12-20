@@ -151,7 +151,9 @@ impl WindowApplication for DockApp {
         scale: f64,
     ) -> Result<ImageSurface, String> {
         if _key == "pill" {
-            self.refresh_live_samples();
+            if self.scene_dirty {
+                self.refresh_live_samples();
+            }
             let mut scene = crate::render::DockScene::from_row_in_band(
                 &self.typed_config,
                 &self.row,
@@ -268,6 +270,9 @@ impl DockApp {
     }
 
     pub fn handle_window_event(&mut self, event: &WindowEvent, now_ms: u64) -> Vec<RouteEvent> {
+        if !matches!(event, WindowEvent::Configure { .. }) {
+            self.scene_dirty = true;
+        }
         let now = now_ms as f64;
         self.host_now_ms = now_ms;
         match event {
@@ -458,15 +463,15 @@ impl DockApp {
         self.corner_cancel(now);
     }
 
-    fn poll_open_menu(&mut self, now_ms: u64) {
+    fn poll_open_menu(&mut self, now_ms: u64) -> bool {
         let (key, poll_key) = match self.menus.open {
             Some(crate::app::MenuKind::Wifi) => ("wifiMenu", "wifi"),
             Some(crate::app::MenuKind::Bluetooth) => ("bluetoothMenu", "bluetooth"),
-            _ => return,
+            _ => return false,
         };
         let deadline = self.backend_poll_deadlines.get(key).copied().unwrap_or(0);
         if now_ms < deadline {
-            return;
+            return false;
         }
         self.refresh_open_menu();
         let interval_ms = self
@@ -483,6 +488,7 @@ impl DockApp {
             .insert(key.to_string(), now_ms.saturating_add(interval_ms));
         self.sync_menu_panel();
         self.refresh_live_samples();
+        true
     }
 
     /// Apply routed row events to panel, reveal and clock state, returning the
@@ -557,8 +563,12 @@ impl DockApp {
                 }
                 return;
             }
+            let config = self.typed_config.clone();
             if self.panel_hub.is_open() {
-                self.close_open_panel(now_ms);
+                self.panel_hub.close_open_panel();
+                self.panel_auto_close
+                    .set_panel_state(false, PanelOrigin::Pointer, now_ms);
+                self.models.pointer_drag = None;
             }
             let mode_step = match self.row.mode() {
                 crate::state::OverflowMode::Hide => 0,
@@ -569,7 +579,6 @@ impl DockApp {
             self.row.set_overflow_panel_open(true, now_ms);
             self.row.set_panel_open("overflow", true);
             self.clock.panel_toggled = true;
-            let config = self.typed_config.clone();
             self.live.open_panel("overflow", origin, now_ms, &config);
             self.apply_panel_growth("overflow");
             if self.row.begin_reveal(now_ms)
@@ -598,15 +607,12 @@ impl DockApp {
             self.refresh_live_samples();
             return;
         }
-        if self.panel_hub.is_open() {
-            self.close_open_panel(now_ms);
-        }
         let _ = self.panel_hub.open_panel(name, origin);
         self.row.set_panel_open(name, true);
         let config = self.typed_config.clone();
         self.live.open_panel(name, origin, now_ms, &config);
         self.begin_model_panel(name);
-        self.apply_panel_growth(name);
+        self.sync_panel_growths();
         self.panel_auto_close.set_panel_state(true, origin, now_ms);
         self.router
             .recompute_band(&self.row, &self.typed_config, now_ms);
@@ -643,8 +649,21 @@ impl DockApp {
         Some(name)
     }
 
+    fn finish_retired_panel(&mut self, name: &str, now_ms: f64) {
+        let config = self.typed_config.clone();
+        self.live.clear_panel(name, now_ms, &config);
+        match name {
+            "battery" => self.models.battery.slider.on_panel_closed(),
+            "workspaces" => self.models.workspaces.slider.on_panel_closed(),
+            _ => {}
+        }
+        self.row.set_panel_open(name, false);
+        self.row.detach_panel(name);
+        self.refresh_live_samples();
+    }
+
     /// Apply live hide/deactivate/attention rules from the applet models.
-    pub fn sync_model_visibility(&mut self) {
+    pub fn sync_model_visibility(&mut self) -> Vec<RouteEvent> {
         let models = &self.models;
         if models.tablet_seeded {
             let deactivated = !models.tablet;
@@ -665,8 +684,9 @@ impl DockApp {
         if self.row.is_revealing() {
             self.router
                 .recompute_band(&self.row, &self.typed_config, now);
+            Vec::new()
         } else {
-            let _ = self.router.settle_band(&self.row, &self.typed_config, now);
+            self.router.settle_band(&self.row, &self.typed_config, now)
         }
     }
 
@@ -846,7 +866,10 @@ impl DockApp {
     }
 
     fn panel_open_at(&self, x: f64, y: f64) -> Option<String> {
-        let current = self.panel_hub.current()?.to_string();
+        let current = self.panel_hub.current().map(str::to_string).or_else(|| {
+            (self.row.is_overflow_panel_open() && self.live.panel_open("overflow"))
+                .then(|| "overflow".to_string())
+        })?;
         let (captured, hit) = self.router.capture_at(&self.row, &self.typed_config, x, y);
         (captured && hit.as_deref() == Some(current.as_str())).then_some(current)
     }
@@ -1031,6 +1054,16 @@ impl DockApp {
         let from_touch = source == InputSource::Touch;
         let origin = self.panel_hub.origin().unwrap_or(PanelOrigin::Pointer);
         let (anchor_value, anchor_centre, start_display) = match name {
+            "volume" | "brightness" => {
+                let applet = self.live.applet(name);
+                let target = applet.map(|applet| applet.target).unwrap_or(0.0);
+                let display = applet.map(|applet| applet.display).unwrap_or(0.0);
+                (
+                    target,
+                    crate::panels::value_to_icon_centre_y(&config, &geometry, target, 0.0, 100.0),
+                    display,
+                )
+            }
             "battery" => {
                 let slider = &self.models.battery.slider;
                 (
@@ -1100,6 +1133,17 @@ impl DockApp {
             pointer.dragging = true;
         }
         match drag.name.as_str() {
+            "volume" | "brightness" => {
+                let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
+                let raw =
+                    (drag.anchor_value + geometry.grow_dir as f64 * off / range).clamp(0.0, 100.0);
+                let target = raw.round().clamp(0.0, 100.0);
+                if let Some(applet) = self.live.applet_mut(&drag.name) {
+                    applet.display = raw;
+                    applet.target = target;
+                }
+                self.commit_live_continuous(&drag.name, target);
+            }
             "battery" => {
                 let range = (config.layout.pill_height - config.layout.icon_size).max(1.0) / 100.0;
                 let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
@@ -1135,6 +1179,25 @@ impl DockApp {
             return;
         };
         match drag.name.as_str() {
+            "volume" | "brightness" => {
+                let value = if drag.dragging {
+                    self.live
+                        .applet(&drag.name)
+                        .map(|applet| applet.target)
+                        .unwrap_or(drag.start_display)
+                } else {
+                    crate::panels::icon_centre_y_to_value(&config, &geometry, coord, 0.0, 100.0)
+                        .round()
+                        .clamp(0.0, 100.0)
+                };
+                if let Some(applet) = self.live.applet_mut(&drag.name) {
+                    applet.display = value;
+                    applet.target = value;
+                }
+                if !drag.dragging {
+                    self.commit_live_continuous(&drag.name, value);
+                }
+            }
             "battery" => {
                 let slider = &mut self.models.battery.slider;
                 if drag.dragging {
@@ -1210,6 +1273,32 @@ impl DockApp {
         }
     }
 
+    fn commit_live_continuous(&mut self, key: &str, value: f64) {
+        let value = value.clamp(0.0, 100.0);
+        match key {
+            "volume" => {
+                let _ = self
+                    .backend
+                    .call("volume", "setVolume", &[Value::from(value)]);
+                if let Some(applet) = self.live.applet_mut("volume") {
+                    applet.reading = value;
+                    if value > 0.0 {
+                        applet.muted = false;
+                    }
+                }
+            }
+            "brightness" => {
+                let _ =
+                    self.backend
+                        .call("brightness", "setScreenBrightness", &[Value::from(value)]);
+                if let Some(applet) = self.live.applet_mut("brightness") {
+                    applet.reading = value;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn commit_continuous_value(&mut self, key: &str, value: f64, now_ms: f64) {
         let config = self.typed_config.clone();
         match key {
@@ -1267,20 +1356,27 @@ impl DockApp {
         if let Some(deadline) = self.clock_deadline_ms {
             deadlines.push(deadline);
         }
-        if self.typed_config.appearance.clock.enabled
-            && let Some(deadline) = self.clock_timeline.next_deadline_ms()
-        {
-            deadlines.push(deadline);
+        if self.typed_config.appearance.clock.enabled {
+            if let Some(deadline) = self.clock_timeline.next_deadline_ms() {
+                deadlines.push(deadline);
+            }
+            if let Some(deadline) = self
+                .clock_timeline
+                .next_frame_ms(now, self.typed_config.timing.framerate)
+            {
+                deadlines.push(deadline.ceil().max(0.0) as u64);
+            }
         }
-        if let Some(deadline) = self.fade.deadline_ms()
-            && !self.fade.is_done(now)
+        if let Some(deadline) = self
+            .fade
+            .next_frame_ms(now, self.typed_config.timing.framerate)
         {
             deadlines.push(deadline.ceil().max(0.0) as u64);
         }
         for deadline in [
             self.router.next_deadline_ms(),
             self.panel_auto_close.deadline_ms(),
-            self.row.next_deadline_ms(),
+            self.row.next_deadline_ms(now),
             self.live.next_deadline_ms(now, &self.typed_config),
             self.models
                 .next_deadline_ms(self.host_now_ms as f64, &self.typed_config),
@@ -1323,6 +1419,10 @@ impl DockApp {
 
     /// Advance all dock timers for `now_ms`, optionally stamping `wall`.
     pub fn tick_with_clock(&mut self, now_ms: u64, wall: Option<DialTime>) {
+        let had_due_deadline = self
+            .next_deadline_ms()
+            .is_some_and(|deadline| now_ms >= deadline);
+        let clock_before = self.clock.clone();
         let now = now_ms as f64;
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
@@ -1347,26 +1447,28 @@ impl DockApp {
         }
         let routed = self.router.tick(&self.row, &self.typed_config, now);
         self.apply_route_events(routed, now);
-        self.poll_backend(now_ms);
-        self.poll_open_menu(now_ms);
+        let backend_changed = self.poll_backend(now_ms);
+        let menu_changed = self.poll_open_menu(now_ms);
         let live_tick = {
             let config = &self.typed_config;
             self.live.tick(now, config)
         };
-        if let Some(name) = live_tick.close_finished {
+        let live_closed = !live_tick.close_finished.is_empty();
+        for name in live_tick.close_finished {
             if name == "overflow" {
                 let config = self.typed_config.clone();
                 self.live.clear_panel("overflow", now, &config);
                 self.finalize_overflow_close(now);
             } else if self.panel_hub.current() == Some(name.as_str()) {
                 self.close_open_panel(now);
+            } else {
+                self.finish_retired_panel(&name, now);
             }
         }
-        if let Some(name) = self.live.panel.name.clone() {
-            self.apply_panel_growth(&name);
-        }
+        self.sync_panel_growths();
         let config = self.typed_config.clone();
         let actions = self.models.tick(&mut self.backend, &config, now_ms);
+        let actions_changed = !actions.is_empty();
         for action in actions {
             let StepAction::Select { key, step } = action;
             self.run_step_action(&key, step, now_ms);
@@ -1375,10 +1477,23 @@ impl DockApp {
             self.close_open_panel(now);
         }
         let action = self.row.tick(now);
+        let row_changed = !matches!(action, RowAction::None);
         self.apply_row_action(action, now);
         self.update_clock_readouts(now_ms);
-        self.sync_model_visibility();
-        self.refresh_live_samples();
+        let settled = self.sync_model_visibility();
+        self.apply_route_events(settled, now);
+        let clock_changed = clock_before != self.clock;
+        if had_due_deadline
+            || self.scene_dirty
+            || backend_changed
+            || menu_changed
+            || actions_changed
+            || live_closed
+            || row_changed
+            || clock_changed
+        {
+            self.refresh_live_samples();
+        }
     }
 
     fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {
@@ -1786,6 +1901,7 @@ mod tests {
 
     fn volume_app(name: &str) -> DockApp {
         let mut app = app(name);
+        app.backend = tinshell_applets::Backend::empty();
         app.apply_overflow_mode(OverflowMode::Show);
         app.register_window(WindowId(1), DockWindowRole::Pill);
         app.router.note_geometry_commit(-1000.0);
@@ -3235,5 +3351,525 @@ mod tests {
         assert_eq!(writes.lock().unwrap().as_slice(), ["balanced"]);
         models.refresh_group(&mut backend, &config, "performance", 2_000, None, None);
         assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn idle_ticks_keep_dock_fingerprints_and_samples_stable() {
+        let mut app = app("idle-fp");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.router.note_geometry_commit(-1000.0);
+        for _ in 0..64 {
+            app.tick(10_000);
+        }
+        assert!(
+            app.next_deadline_ms()
+                .is_none_or(|deadline| deadline > 10_000)
+        );
+        let before = app.scene_window_fingerprints();
+        let refreshes = app.sample_refresh_count;
+        for _ in 0..8 {
+            app.tick(10_000);
+        }
+        assert_eq!(app.sample_refresh_count, refreshes);
+        assert_eq!(app.scene_window_fingerprints(), before);
+    }
+
+    #[test]
+    fn hidden_applet_samples_and_unused_row_fields_do_not_change_fingerprint() {
+        let mut app = app("hidden-fp");
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        app.row.set_applet_hidden("volume", true);
+        app.refresh_live_samples();
+        let before = app.scene_window_fingerprints();
+        if let Some(volume) = app.samples.get_mut("volume") {
+            volume.percent = Some(11.0);
+            if let Some(live) = &mut volume.live {
+                live.value = 11.0;
+                live.muted = !live.muted;
+            }
+        }
+        app.row.entry_mut("volume").unwrap().region_oh += 24.0;
+        app.row.entry_mut("overflow").unwrap().region_oh += 12.0;
+        app.refresh_scene_fingerprints();
+        assert_eq!(app.scene_window_fingerprints(), before);
+    }
+
+    #[test]
+    fn hover_and_fade_changes_mark_only_pill_fingerprint() {
+        let mut app = app("pill-only");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.tick(100);
+        let before = app.scene_window_fingerprints();
+        app.clock.cursor_in_overflow = true;
+        app.mark_scene_dirty();
+        app.tick(110);
+        let hovered = app.scene_window_fingerprints();
+        assert_ne!(hovered[0].1, before[0].1);
+        assert_eq!(hovered[1], before[1]);
+        assert_eq!(hovered[2], before[2]);
+        app.fade_out(110.0);
+        app.tick(310);
+        let faded = app.scene_window_fingerprints();
+        assert_ne!(faded[0].1, hovered[0].1);
+        assert_eq!(faded[1], before[1]);
+        assert_eq!(faded[2], before[2]);
+    }
+
+    fn send_pointer(app: &mut DockApp, kind: PointerKind, x: f64, y: f64, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind,
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            now_ms,
+        );
+    }
+
+    fn continuous_point(app: &DockApp, name: &str, value: f64) -> (f64, f64) {
+        let (x, _) = point_for(app, name);
+        let y = crate::panels::value_to_icon_centre_y(
+            &app.typed_config,
+            app.row.geometry(),
+            value,
+            0.0,
+            100.0,
+        );
+        (x, y)
+    }
+
+    fn overflow_step_point(app: &DockApp, step: f64) -> (f64, f64) {
+        let count = app.models.step_emojis("overflow", &app.typed_config).len();
+        let (x, _) = point_for(app, "overflow");
+        let y = crate::applet_live::step_coord_for_value(
+            &app.typed_config,
+            app.row.geometry(),
+            step,
+            count,
+        );
+        (x, y)
+    }
+
+    struct ControlFake {
+        name: &'static str,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for ControlFake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn members(&self) -> &'static [&'static str] {
+            match self.name {
+                "volume" => &["setVolume", "setMuted", "volumeState"],
+                _ => &["setScreenBrightness", "brightnessState"],
+            }
+        }
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            self.calls.lock().unwrap().push(serde_json::json!({
+                "domain": self.name,
+                "member": member,
+                "args": args,
+            }));
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    fn control_backend(
+        calls: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> tinshell_applets::Backend {
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(ControlFake {
+            name: "volume",
+            calls: calls.clone(),
+        }));
+        backend.register_domain(Box::new(ControlFake {
+            name: "brightness",
+            calls: calls.clone(),
+        }));
+        backend
+    }
+
+    #[test]
+    fn overflow_click_and_drag_select_steps_without_closing_on_press() {
+        let mut app = volume_app("overflow-select");
+        app.backend = tinshell_applets::Backend::empty();
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        app.commit_position("top-right");
+        app.set_screen_size(1440.0, 900.0);
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1000);
+        let (ox, oy) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            ox,
+            oy,
+            1000,
+        );
+        assert!(app.row.is_overflow_panel_open());
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            ox,
+            oy,
+            1010,
+        );
+        assert!(app.row.is_overflow_panel_open());
+        app.tick(1300);
+        app.tick(1400);
+
+        let (dx, dy) = overflow_step_point(&app, 2.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            dx,
+            dy,
+            1500,
+        );
+        assert!(app.models.pointer_drag.is_some());
+        let (tx, ty) = overflow_step_point(&app, 1.0);
+        send_pointer(&mut app, PointerKind::Motion, tx, ty, 1510);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            tx,
+            ty,
+            1520,
+        );
+        assert!(app.row.is_overflow_panel_open());
+        assert_eq!(app.row.mode(), OverflowMode::Auto);
+        app.tick(2000);
+        assert_eq!(app.row.mode(), OverflowMode::Show);
+        assert!(!app.row.is_overflow_panel_open());
+
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        app.tick(3000);
+        let (ox, oy) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            ox,
+            oy,
+            3000,
+        );
+        assert!(app.row.is_overflow_panel_open());
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            ox,
+            oy,
+            3010,
+        );
+        app.tick(3300);
+        app.tick(3400);
+        let (cx, cy) = overflow_step_point(&app, 1.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            cx,
+            cy,
+            3500,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            cx,
+            cy,
+            3510,
+        );
+        assert!(app.row.is_overflow_panel_open());
+        app.tick(4000);
+        assert_eq!(app.row.mode(), OverflowMode::Show);
+        assert!(!app.row.is_overflow_panel_open());
+    }
+
+    #[test]
+    fn overflow_auto_mode_closes_after_leave_and_idle() {
+        let mut app = volume_app("overflow-auto-close");
+        app.backend = tinshell_applets::Backend::empty();
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.sync_model_visibility();
+        app.commit_position("top-right");
+        app.set_screen_size(1440.0, 900.0);
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "overflow", 1300);
+        app.tick(1600);
+        assert!(app.row.is_overflow_panel_open());
+        assert!(app.row.is_revealed());
+        pointer_leave(&mut app, 2000);
+        for step in 1..=80 {
+            app.tick(2000 + step * 100);
+        }
+        let dbg = format!(
+            "panel={:?} closing={} leave={:?} growth={} overflow_open={} revealed={} revealing={} keeper_cursor={:?} collapse={:?} hub={:?}",
+            app.live.panel.name,
+            app.live.panel.closing,
+            app.live.panel.leave_deadline_ms,
+            app.live.panel.growth,
+            app.row.is_overflow_panel_open(),
+            app.row.is_revealed(),
+            app.row.is_revealing(),
+            app.row.cursor_inside(),
+            app.row.next_deadline_ms(10000.0),
+            app.panel_hub.current(),
+        );
+        assert!(
+            !app.row.is_overflow_panel_open(),
+            "overflow panel stayed open: {dbg}"
+        );
+        assert!(!app.row.is_revealed(), "auto reveal stayed open");
+        assert!(app.panel_hub.current().is_none());
+    }
+
+    #[test]
+    fn volume_and_brightness_panels_click_and_drag_commit_values() {
+        let mut app = volume_app("volume-control");
+        set_volume(&mut app, 50.0, false, SpeakerKind::Speaker, 0.0);
+        app.apply_brightness_screen(50.0, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "volume", 1000);
+        app.tick(1300);
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = control_backend(&calls);
+
+        let (x, y) = continuous_point(&app, "volume", 80.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1400,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1410,
+        );
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        assert!(app.row.entry("volume").unwrap().panel_open);
+        let entries = calls.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|call| call["domain"] == "volume"
+                && call["member"] == "setVolume"
+                && call["args"][0] == 80.0),
+            "{entries:?}"
+        );
+        assert_eq!(app.live.applet("volume").unwrap().target, 80.0);
+
+        calls.lock().unwrap().clear();
+        let (sx, sy) = continuous_point(&app, "volume", 80.0);
+        let (ex, ey) = continuous_point(&app, "volume", 65.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            sx,
+            sy,
+            1500,
+        );
+        send_pointer(&mut app, PointerKind::Motion, ex, ey, 1510);
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            ex,
+            ey,
+            1520,
+        );
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        let entries = calls.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|call| call["domain"] == "volume"
+                && call["member"] == "setVolume"
+                && call["args"][0] == 65.0),
+            "{entries:?}"
+        );
+
+        pointer_leave(&mut app, 1600);
+        app.tick(2200);
+        app.tick(2600);
+        pointer_enter(&mut app, "brightness", 3000);
+        app.tick(3300);
+        assert_eq!(app.panel_hub.current(), Some("brightness"));
+        calls.lock().unwrap().clear();
+        let (x, y) = continuous_point(&app, "brightness", 72.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            3400,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            3410,
+        );
+        assert_eq!(app.panel_hub.current(), Some("brightness"));
+        let entries = calls.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|call| call["domain"] == "brightness"
+                && call["member"] == "setScreenBrightness"
+                && call["args"][0] == 72.0),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn hovering_from_one_applet_to_another_animates_the_previous_panel_closed() {
+        let mut app = volume_app("hover-switch");
+        set_volume(&mut app, 100.0, false, SpeakerKind::Speaker, 0.0);
+        app.apply_brightness_screen(80.0, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "volume", 1000);
+        app.tick(1150);
+        app.tick(1300);
+        assert_eq!(app.live.panel.name.as_deref(), Some("volume"));
+        assert_eq!(app.live.panel.growth, 1.0);
+
+        pointer_enter(&mut app, "brightness", 2000);
+        assert_eq!(app.panel_hub.current(), Some("brightness"));
+        assert_eq!(app.live.panel.name.as_deref(), Some("brightness"));
+        assert_eq!(app.live.panel.growth, 0.0);
+        assert!(app.live.closing_panels.contains_key("volume"));
+        assert_eq!(app.live.closing_panels["volume"].growth, 1.0);
+        assert!(app.row.entry("volume").unwrap().panel_open);
+        assert!(app.row.entry("brightness").unwrap().panel_open);
+        assert_eq!(app.row.entry("volume").unwrap().panel_oh, 140.0);
+        let volume = app.samples.get("volume").unwrap().live.clone().unwrap();
+        assert_eq!(volume.growth, 1.0);
+        assert!(
+            app.next_deadline_ms()
+                .is_some_and(|deadline| deadline <= 2017)
+        );
+
+        app.tick(2150);
+        let volume = app.samples.get("volume").unwrap().live.clone().unwrap();
+        let brightness = app.samples.get("brightness").unwrap().live.clone().unwrap();
+        assert!((volume.growth - 0.875).abs() < 0.001, "{}", volume.growth);
+        assert!(
+            (brightness.growth - 0.5).abs() < 0.001,
+            "{}",
+            brightness.growth
+        );
+        assert_eq!(app.row.entry("volume").unwrap().panel_oh, 127.0);
+        assert_eq!(app.row.entry("brightness").unwrap().panel_oh, 87.0);
+        assert!(app.row.entry("volume").unwrap().panel_open);
+
+        app.tick(2299);
+        assert!(app.live.closing_panels.contains_key("volume"));
+        app.tick(2300);
+        assert!(!app.live.closing_panels.contains_key("volume"));
+        assert!(!app.row.entry("volume").unwrap().panel_open);
+        assert_eq!(app.row.entry("volume").unwrap().panel_oh, 34.0);
+        assert_eq!(app.live.panel.name.as_deref(), Some("brightness"));
+        assert_eq!(app.live.panel.growth, 1.0);
+        assert_eq!(app.panel_hub.current(), Some("brightness"));
+    }
+
+    #[test]
+    fn reentering_a_retiring_panel_reopens_it_and_retires_the_other() {
+        let mut app = volume_app("hover-reentry");
+        set_volume(&mut app, 100.0, false, SpeakerKind::Speaker, 0.0);
+        app.apply_brightness_screen(80.0, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "volume", 1000);
+        app.tick(1300);
+        pointer_enter(&mut app, "brightness", 2000);
+        app.tick(2150);
+        assert!(app.live.closing_panels.contains_key("volume"));
+        pointer_enter(&mut app, "volume", 2150);
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        assert_eq!(app.live.panel.name.as_deref(), Some("volume"));
+        assert!(!app.live.panel.closing);
+        assert!((app.live.panel.growth - 0.875).abs() < 0.001);
+        assert!(app.live.closing_panels.contains_key("brightness"));
+        assert!(app.row.entry("brightness").unwrap().panel_open);
+        app.tick(2200);
+        assert_eq!(app.live.panel.growth, 1.0);
+        app.tick(2450);
+        assert!(!app.live.closing_panels.contains_key("brightness"));
+        assert!(!app.row.entry("brightness").unwrap().panel_open);
+        assert_eq!(app.live.panel.name.as_deref(), Some("volume"));
+    }
+
+    #[test]
+    fn opening_animation_steps_intermediate_frames_for_the_full_span() {
+        let mut app = volume_app("open-frames");
+        set_volume(&mut app, 100.0, false, SpeakerKind::Speaker, 0.0);
+        app.tick(1000);
+        pointer_enter(&mut app, "volume", 1000);
+        let mut now = 1000u64;
+        let mut frames = 0usize;
+        let mut intermediate = 0usize;
+        while now < 1400 {
+            let deadline = app.next_deadline_ms().expect("frame deadline");
+            assert!(
+                deadline <= now + 18,
+                "frame gap at {now}: deadline {deadline}"
+            );
+            now = deadline;
+            app.tick(now);
+            frames += 1;
+            let growth = app.live.panel.growth;
+            if growth > 0.0 && growth < 1.0 {
+                intermediate += 1;
+            }
+            if growth >= 1.0 {
+                break;
+            }
+        }
+        assert_eq!(app.live.panel.growth, 1.0);
+        assert!(
+            intermediate >= 10,
+            "only {intermediate} intermediate frames"
+        );
+        assert!((1299..=1301).contains(&now), "completed at {now}");
+        assert!(frames >= 16, "only {frames} frames");
+    }
+
+    #[test]
+    fn opening_and_closing_menu_changes_only_menu_fingerprint() {
+        let mut app = app("menu-only");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        for _ in 0..64 {
+            app.tick(100);
+        }
+        let closed = app.scene_window_fingerprints();
+        app.menus.open = Some(MenuKind::Wifi);
+        app.refresh_live_samples();
+        let open = app.scene_window_fingerprints();
+        assert_eq!(open[0], closed[0]);
+        assert_ne!(open[1].1, closed[1].1);
+        assert_eq!(open[2], closed[2]);
+        app.close_menu(100);
+        app.refresh_live_samples();
+        let closed_again = app.scene_window_fingerprints();
+        assert_eq!(closed_again, closed);
     }
 }

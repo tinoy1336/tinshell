@@ -816,7 +816,7 @@ pub enum PanelOpenOutcome {
 /// Outcome of one live timeline tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTick {
-    pub close_finished: Option<String>,
+    pub close_finished: Vec<String>,
 }
 
 /// Live applet state and the active panel animation.
@@ -824,6 +824,7 @@ pub struct LiveTick {
 pub struct LiveState {
     pub applets: BTreeMap<String, LiveApplet>,
     pub panel: PanelAnimation,
+    pub closing_panels: BTreeMap<String, PanelAnimation>,
 }
 
 impl LiveState {
@@ -865,6 +866,20 @@ impl LiveState {
             self.panel.cancel_leave();
             return PanelOpenOutcome::AlreadyOpen;
         }
+        if let Some(mut existing) = self.closing_panels.remove(name) {
+            self.retire_active_panel(now, config);
+            if origin == PanelOrigin::Touch {
+                existing.origin = PanelOrigin::Touch;
+            }
+            existing.leave_deadline_ms = None;
+            existing.reopen(now, config.timing.pill_anim.max(0.0));
+            self.panel = existing;
+            if let Some(applet) = self.applets.get_mut(name) {
+                applet.begin_open(now, config);
+            }
+            return PanelOpenOutcome::Reopened;
+        }
+        self.retire_active_panel(now, config);
         self.panel = PanelAnimation::new(name, origin, now, config.timing.pill_anim.max(0.0));
         if let Some(applet) = self.applets.get_mut(name) {
             applet.begin_open(now, config);
@@ -872,11 +887,48 @@ impl LiveState {
         PanelOpenOutcome::Opened
     }
 
+    fn retire_active_panel(&mut self, now_ms: f64, config: &DockConfig) -> Option<String> {
+        let mut current = std::mem::take(&mut self.panel);
+        let name = current.name.clone()?;
+        current.leave_deadline_ms = None;
+        if !current.closing {
+            current.start_close(now_ms, config.timing.pill_anim.max(0.0));
+        }
+        self.closing_panels.insert(name, current);
+        None
+    }
+
+    pub fn active_panel_name(&self) -> Option<String> {
+        self.panel.name.clone()
+    }
+
+    pub fn panel_growth(&self, name: &str) -> Option<f64> {
+        if self.panel.name.as_deref() == Some(name) {
+            return Some(self.panel.growth);
+        }
+        self.closing_panels.get(name).map(|panel| panel.growth)
+    }
+
+    pub fn panel_growths(&self) -> Vec<(String, f64)> {
+        let mut growths = Vec::new();
+        if let Some(name) = &self.panel.name {
+            growths.push((name.clone(), self.panel.growth));
+        }
+        for (name, panel) in &self.closing_panels {
+            growths.push((name.clone(), panel.growth));
+        }
+        growths
+    }
+
     pub fn clear_panel(&mut self, name: &str, now_ms: f64, config: &DockConfig) {
-        if self.panel.name.as_deref() != Some(name) {
+        let active_match = self.panel.name.as_deref() == Some(name);
+        let closing = self.closing_panels.remove(name);
+        if !active_match && closing.is_none() {
             return;
         }
-        self.panel = PanelAnimation::default();
+        if active_match {
+            self.panel = PanelAnimation::default();
+        }
         if let Some(applet) = self.applets.get_mut(name) {
             applet.on_panel_closed(now_ms, config);
         }
@@ -895,11 +947,12 @@ impl LiveState {
     }
 
     pub fn is_closing(&self, name: &str) -> bool {
-        self.panel.name.as_deref() == Some(name) && self.panel.closing
+        (self.panel.name.as_deref() == Some(name) && self.panel.closing)
+            || self.closing_panels.contains_key(name)
     }
 
     pub fn panel_open(&self, name: &str) -> bool {
-        self.panel.name.as_deref() == Some(name)
+        self.panel.name.as_deref() == Some(name) || self.closing_panels.contains_key(name)
     }
 
     pub fn close_finished(&mut self) -> Option<String> {
@@ -911,7 +964,7 @@ impl LiveState {
 
     pub fn tick(&mut self, now_ms: f64, config: &DockConfig) -> LiveTick {
         let now = now_ms;
-        let mut close_finished = None;
+        let mut close_finished = Vec::new();
         if self.panel.name.is_some() {
             if self
                 .panel
@@ -924,35 +977,60 @@ impl LiveState {
             }
             let finished = self.panel.advance(now);
             if (finished || !self.panel.is_animating()) && self.panel.closing {
-                let finished_name = self.panel.name.clone();
+                if let Some(finished_name) = self.panel.name.take() {
+                    if let Some(applet) = self.applets.get_mut(&finished_name) {
+                        applet.on_panel_closed(now, config);
+                    }
+                    close_finished.push(finished_name);
+                }
                 self.panel = PanelAnimation::default();
-                if let Some(key) = finished_name.as_deref()
-                    && let Some(applet) = self.applets.get_mut(key)
-                {
+            }
+        }
+        let closing_names: Vec<String> = self.closing_panels.keys().cloned().collect();
+        for key in closing_names {
+            let finished = self
+                .closing_panels
+                .get_mut(&key)
+                .is_some_and(|panel| panel.advance(now));
+            let idle = self
+                .closing_panels
+                .get(&key)
+                .is_some_and(|panel| !panel.is_animating());
+            if finished || idle {
+                self.closing_panels.remove(&key);
+                if let Some(applet) = self.applets.get_mut(&key) {
                     applet.on_panel_closed(now, config);
                 }
-                close_finished = finished_name;
+                close_finished.push(key);
             }
         }
         let panel_name = self.panel.name.clone();
         let panel_closing = self.panel.closing;
         for (name, applet) in &mut self.applets {
-            let open = panel_name.as_deref() == Some(name.as_str());
-            applet.advance(now, config, open, open && panel_closing);
+            let active = panel_name.as_deref() == Some(name.as_str());
+            let retiring = self.closing_panels.contains_key(name.as_str());
+            let open = active || retiring;
+            let closing = (active && panel_closing) || retiring;
+            applet.advance(now, config, open, closing);
         }
         LiveTick { close_finished }
     }
 
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
         let framerate = config.timing.framerate;
-        let panel = self.panel.next_deadline_ms(now_ms, framerate);
+        let mut deadlines = Vec::new();
+        deadlines.push(self.panel.next_deadline_ms(now_ms, framerate));
+        for panel in self.closing_panels.values() {
+            deadlines.push(panel.next_deadline_ms(now_ms, framerate));
+        }
         let applets: Vec<f64> = self
             .applets
             .values()
             .filter_map(|applet| applet.next_deadline_ms(now_ms, config))
             .collect();
-        panel
+        deadlines
             .into_iter()
+            .flatten()
             .chain(applets)
             .filter(|value| value.is_finite())
             .min_by(|a, b| a.total_cmp(b))

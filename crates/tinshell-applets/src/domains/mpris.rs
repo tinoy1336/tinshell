@@ -1,12 +1,14 @@
 //! MPRIS player state and transport actions.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 
@@ -168,6 +170,17 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
+fn mpris_probe() -> &'static AsyncProbe<Value> {
+    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("mpris-probe", || {
+            let players = read_players();
+            let state = state_from_players(&players, now_us());
+            json!({"event": [state.to_json()]})
+        })
+    })
+}
+
 pub struct MprisDomain;
 
 impl Domain for MprisDomain {
@@ -179,6 +192,17 @@ impl Domain for MprisDomain {
         &["mprisState", "playPause", "next", "previous"]
     }
 
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        let probe = mpris_probe();
+        let mut events = Vec::new();
+        if probe.take_completed()
+            && let Some(value) = probe.cached()
+        {
+            events.push(DomainEvent::new("mprisState", value));
+        }
+        events
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("mpris", member);
@@ -188,9 +212,12 @@ impl Domain for MprisDomain {
                 if args.first().is_some_and(|value| !value.is_null()) {
                     return Err(bad_arg("mprisState takes no arguments"));
                 }
-                let players = read_players();
-                let state = state_from_players(&players, now_us());
-                Ok(json!({"event": [state.to_json()]}))
+                Ok(mpris_probe()
+                    .get(Duration::from_millis(200))
+                    .unwrap_or_else(|| {
+                        let state = no_player_state(now_us());
+                        json!({"event": [state.to_json()]})
+                    }))
             }
             "playPause" | "next" | "previous" => {
                 if args.first().is_some_and(|value| !value.is_null()) {

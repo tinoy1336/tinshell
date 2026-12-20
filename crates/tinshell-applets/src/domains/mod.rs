@@ -19,6 +19,7 @@ pub mod notifications;
 pub mod power;
 pub mod power_profile;
 pub mod power_supply_events;
+pub mod probe;
 pub mod screengrab;
 pub mod screengrab_naming;
 pub mod system;

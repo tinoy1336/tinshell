@@ -6,12 +6,16 @@
 //! `focusedmon>>` and `configreload>>` lines; the line parser here is the
 //! shared shape clients match.
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 pub const RECONNECT_MS: u64 = 5_000;
 pub const RECONNECT_MAX_MS: u64 = 30_000;
@@ -87,6 +91,16 @@ pub trait WorkspaceProvider: Send {
 /// Default provider calling `hyprctl`.
 pub struct SystemWorkspaceProvider;
 
+fn workspace_probe() -> &'static AsyncProbe<i64> {
+    static PROBE: OnceLock<AsyncProbe<i64>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("workspaces-probe", || {
+            let mut provider = SystemWorkspaceProvider;
+            provider.fetch_active()
+        })
+    })
+}
+
 impl WorkspaceProvider for SystemWorkspaceProvider {
     fn fetch_active(&mut self) -> i64 {
         match run_bounded("hyprctl", &["-j", "activeworkspace"], 3000) {
@@ -152,16 +166,33 @@ impl Domain for WorkspacesDomain {
         if self.events.is_none() {
             self.events = super::events::spawn_workspace_watch();
         }
-        self.events
+        let mut events = self
+            .events
             .as_ref()
             .map(super::events::WorkspaceWatch::drain)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let probe = workspace_probe();
+        if probe.take_completed()
+            && let Some(active) = probe.cached()
+        {
+            events.push(DomainEvent::new(
+                "onWorkspaceEvents",
+                serde_json::json!({"event": [{"active": active}]}),
+            ));
+        }
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         match member {
             "fetchWorkspaceState" => {
-                let active = self.provider().fetch_active();
+                let active = if self.inner.is_some() {
+                    self.provider().fetch_active()
+                } else {
+                    workspace_probe()
+                        .get(Duration::from_millis(200))
+                        .unwrap_or(0)
+                };
                 Ok(serde_json::json!({"event": [{"active": active}]}))
             }
             "jumpToWorkspace" => {

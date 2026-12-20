@@ -144,6 +144,12 @@ pub struct DockApp {
     pub models: LiveModels,
     pub clock_lanes: ClockLaneState,
     pub scene_fingerprint: u64,
+    pub pill_fingerprint: u64,
+    pub menu_fingerprint: u64,
+    pub corner_fingerprint: u64,
+    pub scene_dirty: bool,
+    pub config_generation: u64,
+    pub(crate) sample_refresh_count: u64,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -214,6 +220,12 @@ impl DockApp {
             models: LiveModels::new(),
             clock_lanes: ClockLaneState::default(),
             scene_fingerprint: 0,
+            pill_fingerprint: 0,
+            menu_fingerprint: 0,
+            corner_fingerprint: 0,
+            scene_dirty: false,
+            config_generation: 0,
+            sample_refresh_count: 0,
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -297,11 +309,13 @@ impl DockApp {
     /// Restart the map fade-in from the current opacity.
     pub fn fade_in(&mut self, now_ms: f64) {
         self.fade = Fade::fade_in(self.fade.sample(now_ms), now_ms, FADE_MS);
+        self.scene_dirty = true;
     }
 
     /// Start the quit fade-out from the current opacity.
     pub fn fade_out(&mut self, now_ms: f64) {
         self.fade = Fade::fade_out(self.fade.sample(now_ms), now_ms, FADE_MS);
+        self.scene_dirty = true;
     }
 
     pub fn register_commands(&mut self) -> CommandRegistry<Self> {
@@ -314,6 +328,7 @@ impl DockApp {
     /// Re-read the typed config view after a live mutation and keep the row in
     /// step with it.
     pub fn sync_config(&mut self) {
+        self.config_generation = self.config_generation.wrapping_add(1);
         self.typed_config = DockConfig::from_store(&self.config);
         self.row.sync_config(self.typed_config.clone());
         self.panel_auto_close = PanelAutoClose::new(
@@ -332,8 +347,9 @@ impl DockApp {
     }
 
     /// Poll domain events and sample applets on their timers.
-    pub fn poll_backend(&mut self, now_ms: u64) {
+    pub fn poll_backend(&mut self, now_ms: u64) -> bool {
         let updates = self.backend.poll_updates();
+        let mut changed = !updates.is_empty();
         for update in updates {
             self.apply_backend_update(&update, now_ms);
         }
@@ -343,6 +359,7 @@ impl DockApp {
             .filter(|(_, deadline)| now_ms >= **deadline)
             .map(|(key, _)| key.clone())
             .collect();
+        changed |= !due.is_empty();
         for key in due {
             match key.as_str() {
                 "volume" | "brightness" => self.refresh_applet_backend(&key, now_ms),
@@ -369,6 +386,7 @@ impl DockApp {
             self.backend_poll_deadlines
                 .insert(key, now_ms.saturating_add(interval));
         }
+        changed
     }
 
     pub fn refresh_all_models(&mut self, now_ms: u64) {
@@ -547,6 +565,74 @@ impl DockApp {
                 }
                 return;
             }
+            ("mpris", "mprisState") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "media",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
+            ("wifi", "wifiStatus") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "wifi",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
+            ("bluetooth", "bluetoothStatus") | ("bluetooth", "adapterDiscovering") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "bluetooth",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
+            ("tlp", "tlpProfile") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "performance",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "battery",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
+            ("power-profile", "readProfile") => {
+                self.models.refresh_group(
+                    &mut self.backend,
+                    &config,
+                    "performance",
+                    now_ms,
+                    self.live.panel.name.as_deref(),
+                    None,
+                );
+                self.refresh_live_samples();
+                return;
+            }
             _ => {}
         }
         for applet in &mut self.mounted_applets {
@@ -616,23 +702,31 @@ impl DockApp {
 
     /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
+        self.sample_refresh_count = self.sample_refresh_count.wrapping_add(1);
         let config = self.typed_config.clone();
         let geometry = self.row.geometry().clone();
-        let panel_name = self.live.panel.name.clone();
-        let growth = self.live.panel.growth;
-        let oh = growth_oh(&config, growth);
         let now = self.current_host_now_ms();
+        let panel_growth_for = |key: &str| {
+            let row_open = self.row.entry(key).is_some_and(|entry| entry.panel_open);
+            if row_open {
+                self.live.panel_growth(key)
+            } else {
+                None
+            }
+        };
         let mut fresh = Vec::new();
         for (key, applet) in &self.live.applets {
-            let panel_open = panel_name.as_deref() == Some(key.as_str())
-                && self.row.entry(key).is_some_and(|entry| entry.panel_open);
+            let panel_growth = panel_growth_for(key.as_str());
+            let panel_open = panel_growth.is_some();
+            let growth = panel_growth.unwrap_or(0.0);
+            let oh = growth_oh(&config, growth);
             let sample = applet.sample(panel_open, growth, oh, &config, &geometry);
             fresh.push((key.clone(), AppletSample::live(sample)));
         }
         for key in self.row.applets() {
-            let panel_open = panel_name.as_deref() == Some(key.as_str())
-                && self.row.entry(key).is_some_and(|entry| entry.panel_open);
-            let panel_growth = if panel_open { growth } else { 0.0 };
+            let panel_growth = panel_growth_for(key.as_str());
+            let panel_open = panel_growth.is_some();
+            let panel_growth = panel_growth.unwrap_or(0.0);
             let sample = match key.as_str() {
                 "volume" | "brightness" => None,
                 "battery" => {
@@ -674,48 +768,118 @@ impl DockApp {
                 fresh.push((key.clone(), sample));
             }
         }
-        let overflow_open = panel_name.as_deref() == Some("overflow")
-            && self
-                .row
-                .entry("overflow")
-                .is_some_and(|entry| entry.panel_open);
+        let overflow_growth = panel_growth_for("overflow");
+        let overflow_open = overflow_growth.is_some();
         fresh.push((
             "overflow".to_string(),
             AppletSample::visual(crate::render::LiveVisual::Step(
-                self.overflow_sample(if overflow_open { growth } else { 0.0 }, overflow_open),
+                self.overflow_sample(overflow_growth.unwrap_or(0.0), overflow_open),
             )),
         ));
         for (key, sample) in fresh {
             self.samples.insert(key, sample);
         }
+        self.scene_dirty = false;
+        self.refresh_scene_fingerprints();
+    }
+
+    /// Mark painted state stale so the next tick refreshes samples and fingerprints.
+    pub fn mark_scene_dirty(&mut self) {
+        self.scene_dirty = true;
+    }
+
+    /// Recompute the per-window fingerprints from currently painted state.
+    pub fn refresh_scene_fingerprints(&mut self) {
+        let pill = self.pill_fingerprint();
+        let menu = self.menu_fingerprint();
+        let corner = CORNER_FINGERPRINT;
+        self.pill_fingerprint = pill;
+        self.menu_fingerprint = menu;
+        self.corner_fingerprint = corner;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}", self.samples).hash(&mut hasher);
+        pill.hash(&mut hasher);
+        menu.hash(&mut hasher);
+        corner.hash(&mut hasher);
+        self.scene_fingerprint = hasher.finish();
+    }
+
+    /// Fingerprints for the pill, menu and corner windows.
+    pub fn scene_window_fingerprints(&self) -> Vec<(&'static str, u64)> {
+        vec![
+            ("pill", self.pill_fingerprint),
+            ("menu", self.menu_fingerprint),
+            ("corner", self.corner_fingerprint),
+        ]
+    }
+
+    fn pill_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.config_generation.hash(&mut hasher);
+        let geometry = self.row.geometry();
+        geometry.position.hash(&mut hasher);
+        geometry.rotation.hash(&mut hasher);
+        geometry.grow_dir.hash(&mut hasher);
+        hash_axis(&mut hasher, geometry.row_axis);
+        hash_axis(&mut hasher, geometry.grow_axis);
+        hash_row_align(&mut hasher, geometry.row_align);
+        for value in [
+            geometry.margin.top,
+            geometry.margin.bottom,
+            geometry.margin.left,
+            geometry.margin.right,
+            self.router.band_start,
+            self.router.band_len,
+            self.row.overflow_caret_rot(),
+            self.opacity(self.host_now_ms as f64),
+        ] {
+            hash_f64(&mut hasher, value);
+        }
+        self.row.is_move_mode().hash(&mut hasher);
+        self.row.is_revealed().hash(&mut hasher);
+        self.live.panel.closing.hash(&mut hasher);
+        for (name, growth) in self.live.panel_growths() {
+            name.hash(&mut hasher);
+            hash_f64(&mut hasher, growth);
+        }
+        hash_clock_state(&mut hasher, &self.clock);
         for entry in self.row.entries() {
+            if entry.hidden {
+                continue;
+            }
             entry.name.hash(&mut hasher);
-            entry.slot.to_bits().hash(&mut hasher);
-            entry.hidden.hash(&mut hasher);
+            hash_f64(&mut hasher, entry.slot);
             entry.suppressed.hash(&mut hasher);
             entry.panel_open.hash(&mut hasher);
-            entry.panel_oh.to_bits().hash(&mut hasher);
-            entry.region_oh.to_bits().hash(&mut hasher);
-            entry.appear.to_bits().hash(&mut hasher);
+            hash_f64(&mut hasher, entry.panel_oh);
+            hash_f64(&mut hasher, entry.appear);
+            let painted = !entry.suppressed || entry.appear > 0.001;
+            match self.samples.get(&entry.name) {
+                Some(sample) if painted => {
+                    1u8.hash(&mut hasher);
+                    hash_applet_sample(&mut hasher, sample);
+                }
+                Some(_) => 1u8.hash(&mut hasher),
+                None => 0u8.hash(&mut hasher),
+            }
         }
-        self.menus.open.map(|kind| kind.label()).hash(&mut hasher);
-        self.clock.time.hh.hash(&mut hasher);
-        self.clock.time.mm.hash(&mut hasher);
-        self.clock.time.second.hash(&mut hasher);
-        if let Some((value, bands)) = &self.clock.notch {
-            value.to_bits().hash(&mut hasher);
-            bands.len().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn menu_fingerprint(&self) -> u64 {
+        let Some(kind) = self.menus.open else {
+            return MENU_CLOSED_FINGERPRINT;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        "open".hash(&mut hasher);
+        kind.label().hash(&mut hasher);
+        self.config_generation.hash(&mut hasher);
+        if kind != MenuKind::ScreengrabCapture {
+            hash_f64(&mut hasher, self.menus.scroll);
+            if let Some(model) = self.live_menu_model() {
+                model.painted_fingerprint().hash(&mut hasher);
+            }
         }
-        self.clock.fade.to_bits().hash(&mut hasher);
-        self.clock.readout.hash(&mut hasher);
-        self.clock.panel_toggled.hash(&mut hasher);
-        self.clock.cursor_in_overflow.hash(&mut hasher);
-        self.row.overflow_caret_rot().to_bits().hash(&mut hasher);
-        self.live.panel.growth.to_bits().hash(&mut hasher);
-        self.live.panel.closing.hash(&mut hasher);
-        self.scene_fingerprint = hasher.finish();
+        hasher.finish()
     }
 
     fn overflow_sample(&self, growth: f64, panel_open: bool) -> crate::render::StepSample {
@@ -1066,9 +1230,18 @@ impl DockApp {
     }
 
     pub fn apply_panel_growth(&mut self, name: &str) {
-        if self.live.panel.name.as_deref() == Some(name) {
-            let oh = growth_oh(&self.typed_config, self.live.panel.growth);
+        if let Some(growth) = self.live.panel_growth(name) {
+            let oh = growth_oh(&self.typed_config, growth);
             self.row.set_panel_oh(name, oh);
+        }
+    }
+
+    /// Apply every active and retiring panel growth to its row entry.
+    pub fn sync_panel_growths(&mut self) {
+        let config = &self.typed_config;
+        for (name, growth) in self.live.panel_growths() {
+            let oh = growth_oh(config, growth);
+            self.row.set_panel_oh(&name, oh);
         }
     }
 
@@ -1098,6 +1271,7 @@ impl DockApp {
 
     /// Prepare live menu data and poll timing after a menu opens.
     pub fn prepare_menu(&mut self, kind: MenuKind, now_ms: u64) {
+        self.scene_dirty = true;
         let now = now_ms as f64;
         match kind {
             MenuKind::Wifi => {
@@ -1128,6 +1302,7 @@ impl DockApp {
 
     /// Close the open menu and stop discovery the menu started.
     pub fn close_menu(&mut self, _now_ms: u64) {
+        self.scene_dirty = true;
         let was = self.menus.open;
         if was == Some(MenuKind::Bluetooth) {
             let _ = self.backend.call("bluetooth", "unregisterAgent", &[]);
@@ -1146,6 +1321,7 @@ impl DockApp {
 
     /// Update the input-region panel rect from the current menu model.
     pub fn sync_open_menu_panel(&mut self) {
+        self.scene_dirty = true;
         let Some(model) = self.live_menu_model() else {
             return;
         };
@@ -1853,6 +2029,241 @@ impl ConfigApp for DockApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+const MENU_CLOSED_FINGERPRINT: u64 = 0x6d65_6e75_2d63_6c6f;
+const CORNER_FINGERPRINT: u64 = 0x636f_726e_6572_0001;
+
+fn hash_f64<H: Hasher>(hasher: &mut H, value: f64) {
+    let bits = if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    };
+    bits.hash(hasher);
+}
+
+fn hash_option_f64<H: Hasher>(hasher: &mut H, value: Option<f64>) {
+    match value {
+        Some(value) => {
+            1u8.hash(hasher);
+            hash_f64(hasher, value);
+        }
+        None => 0u8.hash(hasher),
+    }
+}
+
+fn hash_colour<H: Hasher>(hasher: &mut H, colour: crate::config::ConfigColour) {
+    for channel in colour.rgb {
+        hash_f64(hasher, channel);
+    }
+    hash_f64(hasher, colour.alpha);
+}
+
+fn hash_paint<H: Hasher>(hasher: &mut H, paint: tinshell_draw::Paint) {
+    hash_f64(hasher, paint.r);
+    hash_f64(hasher, paint.g);
+    hash_f64(hasher, paint.b);
+    hash_f64(hasher, paint.a);
+}
+
+fn hash_axis<H: Hasher>(hasher: &mut H, axis: crate::layout::Axis) {
+    let tag = match axis {
+        crate::layout::Axis::X => 0u8,
+        crate::layout::Axis::Y => 1u8,
+    };
+    tag.hash(hasher);
+}
+
+fn hash_row_align<H: Hasher>(hasher: &mut H, align: crate::layout::RowAlign) {
+    let tag = match align {
+        crate::layout::RowAlign::Center => 0u8,
+        crate::layout::RowAlign::Start => 1u8,
+        crate::layout::RowAlign::End => 2u8,
+    };
+    tag.hash(hasher);
+}
+
+fn hash_clock_state<H: Hasher>(hasher: &mut H, clock: &ClockState) {
+    clock.time.second.hash(hasher);
+    hash_f64(hasher, clock.time.minute);
+    hash_f64(hasher, clock.time.hour);
+    clock.time.hh.hash(hasher);
+    clock.time.mm.hash(hasher);
+    hash_f64(hasher, clock.fade);
+    clock.cursor_in_overflow.hash(hasher);
+    clock.panel_toggled.hash(hasher);
+    clock.readout.hash(hasher);
+    match &clock.notch {
+        Some((value, bands)) => {
+            1u8.hash(hasher);
+            hash_f64(hasher, *value);
+            bands.len().hash(hasher);
+            for band in bands {
+                hash_f64(hasher, band.start);
+                hash_f64(hasher, band.end);
+                hash_colour(hasher, band.colour);
+            }
+        }
+        None => 0u8.hash(hasher),
+    }
+}
+
+fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
+    use crate::live::StepIcon;
+    match icon {
+        StepIcon::Performance {
+            cpu,
+            ram,
+            temp,
+            gpu_colour,
+        } => {
+            0u8.hash(hasher);
+            hash_f64(hasher, *cpu);
+            hash_f64(hasher, *ram);
+            hash_option_f64(hasher, *temp);
+            gpu_colour.hash(hasher);
+        }
+        StepIcon::Media {
+            progress,
+            player,
+            playing,
+        } => {
+            1u8.hash(hasher);
+            hash_f64(hasher, *progress);
+            player.hash(hasher);
+            playing.hash(hasher);
+        }
+        StepIcon::Wifi {
+            glyph,
+            down_ring,
+            up_ring,
+        } => {
+            2u8.hash(hasher);
+            glyph.hash(hasher);
+            hash_f64(hasher, *down_ring);
+            hash_f64(hasher, *up_ring);
+        }
+        StepIcon::Bluetooth { glyph } => {
+            3u8.hash(hasher);
+            glyph.hash(hasher);
+        }
+        StepIcon::Screengrab {
+            recording,
+            blink_ms,
+            elapsed,
+        } => {
+            4u8.hash(hasher);
+            recording.hash(hasher);
+            hash_f64(hasher, *blink_ms);
+            elapsed.hash(hasher);
+        }
+        StepIcon::Keyboard => 5u8.hash(hasher),
+        StepIcon::LockSession { inhibit } => {
+            6u8.hash(hasher);
+            inhibit.hash(hasher);
+        }
+        StepIcon::Power { uptime } => {
+            7u8.hash(hasher);
+            uptime.hash(hasher);
+        }
+        StepIcon::Overflow {
+            clock_fade,
+            caret_angle,
+            clock,
+        } => {
+            8u8.hash(hasher);
+            hash_f64(hasher, *clock_fade);
+            hash_f64(hasher, *caret_angle);
+            hash_clock_state(hasher, clock);
+        }
+        StepIcon::None => 9u8.hash(hasher),
+    }
+}
+
+fn hash_step_sample<H: Hasher>(hasher: &mut H, sample: &crate::render::StepSample) {
+    sample.key.hash(hasher);
+    sample.steps.hash(hasher);
+    hash_f64(hasher, sample.display);
+    hash_f64(hasher, sample.growth);
+    hash_f64(hasher, sample.ring_fill);
+    sample.skip_step0.hash(hasher);
+    sample.spin_index.hash(hasher);
+    hash_f64(hasher, sample.spin_angle);
+    hash_step_icon(hasher, &sample.icon);
+}
+
+fn hash_live_sample<H: Hasher>(hasher: &mut H, sample: &crate::live::LiveSample) {
+    hash_f64(hasher, sample.value);
+    hash_f64(hasher, sample.ring_fill);
+    hash_f64(hasher, sample.growth);
+    sample.available.hash(hasher);
+    sample.muted.hash(hasher);
+    sample.ring_layers.len().hash(hasher);
+    for (paint, alpha) in &sample.ring_layers {
+        hash_paint(hasher, *paint);
+        hash_f64(hasher, *alpha);
+    }
+    sample.glyph_layers.len().hash(hasher);
+    for (glyph, alpha) in &sample.glyph_layers {
+        glyph.hash(hasher);
+        hash_f64(hasher, *alpha);
+    }
+}
+
+fn hash_visual<H: Hasher>(hasher: &mut H, visual: &crate::render::LiveVisual) {
+    use crate::render::LiveVisual;
+    match visual {
+        LiveVisual::Battery(sample) => {
+            0u8.hash(hasher);
+            hash_f64(hasher, sample.value);
+            hash_f64(hasher, sample.text_value);
+            hash_f64(hasher, sample.percentage);
+            sample.status.hash(hasher);
+            hash_option_f64(hasher, sample.wattage);
+            hash_option_f64(hasher, sample.cap);
+            sample.counter.hash(hasher);
+            sample.watt_colour.hash(hasher);
+            hash_f64(hasher, sample.growth);
+            hash_f64(hasher, sample.ring_fill);
+            sample.level_fade.len().hash(hasher);
+            for (colour, alpha) in &sample.level_fade {
+                hash_colour(hasher, *colour);
+                hash_f64(hasher, *alpha);
+            }
+        }
+        LiveVisual::Workspaces(sample) => {
+            1u8.hash(hasher);
+            hash_f64(hasher, sample.value);
+            hash_f64(hasher, sample.text_value);
+            sample.workspace.hash(hasher);
+            hash_f64(hasher, sample.growth);
+            hash_f64(hasher, sample.ring_fill);
+        }
+        LiveVisual::Step(sample) => {
+            2u8.hash(hasher);
+            hash_step_sample(hasher, sample);
+        }
+    }
+}
+
+fn hash_applet_sample<H: Hasher>(hasher: &mut H, sample: &AppletSample) {
+    hash_option_f64(hasher, sample.percent);
+    sample.label.hash(hasher);
+    match &sample.live {
+        Some(live) => {
+            1u8.hash(hasher);
+            hash_live_sample(hasher, live);
+        }
+        None => 0u8.hash(hasher),
+    }
+    match &sample.visual {
+        Some(visual) => {
+            1u8.hash(hasher);
+            hash_visual(hasher, visual);
+        }
+        None => 0u8.hash(hasher),
     }
 }
 

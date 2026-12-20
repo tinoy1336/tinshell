@@ -3,12 +3,16 @@
 //! Status comes from NetworkManager D-Bus properties when available; menu
 //! operations drive `nmcli`. Parsers and error wording keep menus, probes and scripts on the same values.
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::{CommandOutput, run_bounded};
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -268,6 +272,17 @@ fn as_u64(value: &Value) -> Option<u64> {
 
 /// Default provider using NetworkManager over `busctl` and `nmcli`.
 pub struct SystemWifiProvider;
+
+fn wifi_status_probe() -> &'static AsyncProbe<Value> {
+    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("wifi-status-probe", || {
+            let mut provider = SystemWifiProvider;
+            let status = provider.status();
+            to_value(status, "wifiStatus").unwrap_or(Value::Null)
+        })
+    })
+}
 
 impl SystemWifiProvider {
     fn devices(&mut self) -> Vec<String> {
@@ -638,17 +653,32 @@ impl Domain for WifiDomain {
                 "subscribeWifiStatus",
             );
         }
-        self.events
+        let mut events = self
+            .events
             .as_ref()
             .map(super::events::DbusWatch::drain)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let probe = wifi_status_probe();
+        if probe.take_completed()
+            && let Some(value) = probe.cached()
+        {
+            events.push(DomainEvent::new("wifiStatus", value));
+        }
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         match member {
             "wifiStatus" => {
-                let status = self.provider().status();
-                to_value(status, member)
+                if self.inner.is_some() {
+                    let status = self.provider().status();
+                    return to_value(status, member);
+                }
+                Ok(wifi_status_probe()
+                    .get(Duration::from_millis(200))
+                    .unwrap_or_else(|| {
+                        to_value(WifiStatus::default(), member).unwrap_or(Value::Null)
+                    }))
             }
             "activeWifiSsid" => {
                 let ssid = self.provider().active_ssid();

@@ -1,11 +1,15 @@
 //! TLP profile fallback domain.
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
 use super::power_profile::{Profile, read_profile_value};
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 /// Parse `tlp-stat -s` output into a profile when a line names one.
 pub fn parse_tlp_stat(text: &str) -> Option<Profile> {
@@ -65,6 +69,11 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
+fn tlp_probe() -> &'static AsyncProbe<String> {
+    static PROBE: OnceLock<AsyncProbe<String>> = OnceLock::new();
+    PROBE.get_or_init(|| AsyncProbe::new("tlp-probe", || read_tlp_profile().as_str().to_string()))
+}
+
 pub struct TlpDomain;
 
 impl Domain for TlpDomain {
@@ -74,6 +83,17 @@ impl Domain for TlpDomain {
 
     fn members(&self) -> &'static [&'static str] {
         &["tlpProfile", "tlpProfileColour"]
+    }
+
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        let probe = tlp_probe();
+        let mut events = Vec::new();
+        if probe.take_completed()
+            && let Some(profile) = probe.cached()
+        {
+            events.push(DomainEvent::new("tlpProfile", json!(profile)));
+        }
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -88,7 +108,11 @@ impl Domain for TlpDomain {
                 {
                     return Err(bad_arg("poll interval must be a number"));
                 }
-                Ok(json!(read_tlp_profile().as_str()))
+                Ok(json!(
+                    tlp_probe()
+                        .get(Duration::from_millis(200))
+                        .unwrap_or_else(|| "balanced".to_string())
+                ))
             }
             "tlpProfileColour" => {
                 let profile = args

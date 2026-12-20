@@ -778,6 +778,8 @@ type OutputCallback<A> = Box<dyn FnMut(&mut A, &OutputEvent)>;
 type DeadlineCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type FingerprintCallback<A> = Box<dyn Fn(&A) -> u64>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
+type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
+type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
 
 struct HostServiceBox<A> {
     service: Service<A>,
@@ -790,8 +792,12 @@ struct HostServiceBox<A> {
     output: Option<OutputCallback<A>>,
     deadline: Option<DeadlineCallback<A>>,
     fingerprint: Option<FingerprintCallback<A>>,
+    window_fingerprints: Option<WindowFingerprintsCallback<A>>,
+    command: Option<CommandCallback<A>>,
     force_redraw: Option<ForceRedrawCallback<A>>,
     last_fingerprint: Option<u64>,
+    last_window_fingerprints: BTreeMap<String, u64>,
+    dirty_windows: BTreeSet<String>,
     redraw_on_deadline: bool,
     redraw_pending: bool,
 }
@@ -809,8 +815,12 @@ impl<A: 'static> HostServiceBox<A> {
             output: None,
             deadline: None,
             fingerprint: None,
+            window_fingerprints: None,
+            command: None,
             force_redraw: None,
             last_fingerprint: None,
+            last_window_fingerprints: BTreeMap::new(),
+            dirty_windows: BTreeSet::new(),
             redraw_on_deadline: false,
             redraw_pending: false,
         }
@@ -874,6 +884,19 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn on_window_fingerprints(
+        mut self,
+        callback: impl Fn(&A) -> Vec<(&'static str, u64)> + 'static,
+    ) -> Self {
+        self.window_fingerprints = Some(Box::new(callback));
+        self
+    }
+
+    fn on_command(mut self, callback: impl FnMut(&mut A) + 'static) -> Self {
+        self.command = Some(Box::new(callback));
+        self
+    }
+
     fn on_force_redraw(mut self, callback: impl Fn(&A) -> bool + 'static) -> Self {
         self.force_redraw = Some(Box::new(callback));
         self
@@ -907,6 +930,9 @@ trait HostService {
     fn take_redraw(&mut self) -> bool {
         false
     }
+    fn take_dirty_windows(&mut self) -> Option<Vec<String>> {
+        None
+    }
     fn next_wake_ms(&self) -> Option<u64> {
         None
     }
@@ -939,8 +965,13 @@ impl<A: 'static> HostService for HostServiceBox<A> {
     }
 
     fn serve(&mut self, request: Request, responder: CommandResponder) {
+        if let Some(callback) = &mut self.command {
+            callback(&mut self.service.state);
+        }
         self.service.serve_ipc(IpcRequest { request, responder });
-        self.redraw_pending = true;
+        if self.window_fingerprints.is_none() {
+            self.redraw_pending = true;
+        }
     }
 
     fn poll(&mut self) {
@@ -960,6 +991,19 @@ impl<A: 'static> HostService for HostServiceBox<A> {
                 self.redraw_pending = true;
             }
         }
+        let window_fingerprints = self
+            .window_fingerprints
+            .as_ref()
+            .map(|callback| callback(&self.service.state));
+        if let Some(current) = window_fingerprints {
+            for (key, fingerprint) in current {
+                if self.last_window_fingerprints.get(key) != Some(&fingerprint) {
+                    self.last_window_fingerprints
+                        .insert(key.to_string(), fingerprint);
+                    self.dirty_windows.insert(key.to_string());
+                }
+            }
+        }
         if self
             .force_redraw
             .as_ref()
@@ -971,6 +1015,15 @@ impl<A: 'static> HostService for HostServiceBox<A> {
 
     fn take_redraw(&mut self) -> bool {
         std::mem::replace(&mut self.redraw_pending, false)
+    }
+
+    fn take_dirty_windows(&mut self) -> Option<Vec<String>> {
+        self.window_fingerprints.as_ref()?;
+        Some(
+            std::mem::take(&mut self.dirty_windows)
+                .into_iter()
+                .collect(),
+        )
     }
 
     fn next_wake_ms(&self) -> Option<u64> {
@@ -1470,7 +1523,8 @@ fn build_app_service(
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.next_deadline_ms())
-                .on_fingerprint(|app: &DockApp| app.scene_fingerprint)
+                .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
+                .on_command(|app: &mut DockApp| app.mark_scene_dirty())
                 .on_quit(|app: &mut DockApp| app.quit_requested);
             Ok(boxed.into_host())
         }
@@ -1769,6 +1823,7 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
             removed.push(app.clone());
             continue;
         };
+        let dirty_windows = service.take_dirty_windows();
         let redraw = service.take_redraw();
         let mut window_app = ServiceWindowApp {
             service: service.as_mut(),
@@ -1776,7 +1831,13 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
         if let Err(error) = bridge.sync(runtime, &window_app) {
             eprintln!("tinshell-host: window sync failed for '{app}': {error}");
         }
-        if redraw {
+        if let Some(keys) = dirty_windows {
+            for key in keys {
+                if let Some(window) = bridge.window_id(&key) {
+                    bridge.mark_window_dirty(window);
+                }
+            }
+        } else if redraw {
             bridge.mark_all_dirty();
         }
         let tracked: Vec<WindowId> = frame_runs
@@ -2700,5 +2761,154 @@ mod tests {
             .collect();
         assert!(args.contains(&"internal-serve".to_string()));
         assert!(args.contains(&"a b.md".to_string()));
+    }
+
+    struct FingerprintWindows {
+        fingerprints: Vec<(&'static str, u64)>,
+    }
+
+    impl WindowApplication for FingerprintWindows {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            ["pill", "menu", "corner"]
+                .into_iter()
+                .map(|key| {
+                    let spec = tinshell_window::WindowSpec::layer(
+                        tinshell_window::LayerSurfaceSpec::new(key, tinshell_window::Layer::Bottom)
+                            .size(
+                                tinshell_window::SurfaceDimension::Px(120),
+                                tinshell_window::SurfaceDimension::Px(32),
+                            ),
+                    );
+                    WindowBinding::new(key, spec)
+                })
+                .collect()
+        }
+
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+        fn render_window(
+            &mut self,
+            _key: &str,
+            width: u32,
+            height: u32,
+            _scale: f64,
+        ) -> Result<ImageSurface, String> {
+            ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPresenter {
+        next: u32,
+        presented: Vec<WindowId>,
+    }
+
+    impl tinshell_app::WindowPresenter for RecordingPresenter {
+        fn create_window(
+            &mut self,
+            _spec: tinshell_window::WindowSpec,
+            _scale: i32,
+        ) -> Result<WindowId, tinshell_app::HostError> {
+            self.next += 1;
+            Ok(WindowId(self.next))
+        }
+
+        fn present(
+            &mut self,
+            window: WindowId,
+            _surface: &ImageSurface,
+        ) -> Result<(), tinshell_app::HostError> {
+            self.presented.push(window);
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            _window: WindowId,
+            _region: &tinshell_window::InputRegion,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: WindowId,
+            _mode: tinshell_window::KeyboardInteractivity,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_visible(
+            &mut self,
+            _window: WindowId,
+            _visible: bool,
+        ) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(&mut self, _window: WindowId) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn window_fingerprints_mark_only_changed_surfaces_for_render() {
+        let service = Service::new(
+            FingerprintWindows {
+                fingerprints: vec![("pill", 1), ("menu", 2), ("corner", 3)],
+            },
+            tinshell_app::CommandRegistry::new("demo"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new_windowed(service)
+            .on_window_fingerprints(|app: &FingerprintWindows| app.fingerprints.clone());
+        boxed.poll();
+        let mut initial = boxed.take_dirty_windows().unwrap();
+        initial.sort();
+        assert_eq!(initial, vec!["corner", "menu", "pill"]);
+        boxed.poll();
+        assert!(boxed.take_dirty_windows().unwrap().is_empty());
+
+        boxed.service.state.fingerprints[0].1 += 1;
+        boxed.poll();
+        assert_eq!(boxed.take_dirty_windows().unwrap(), vec!["pill"]);
+        boxed.poll();
+        assert!(boxed.take_dirty_windows().unwrap().is_empty());
+
+        boxed.service.state.fingerprints[1].1 += 1;
+        boxed.poll();
+        assert_eq!(boxed.take_dirty_windows().unwrap(), vec!["menu"]);
+
+        let mut app = FingerprintWindows {
+            fingerprints: vec![("pill", 1), ("menu", 2), ("corner", 3)],
+        };
+        let mut bridge = WindowBridge::new(1.0);
+        let mut presenter = RecordingPresenter::default();
+        bridge.sync(&mut presenter, &app).unwrap();
+        for key in ["pill", "menu", "corner"] {
+            let window = bridge.window_id(key).unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Configure {
+                        window,
+                        width: 120,
+                        height: 32,
+                    },
+                )
+                .unwrap();
+        }
+        bridge.present_dirty(&mut presenter, &mut app).unwrap();
+        assert_eq!(presenter.presented.len(), 3);
+        presenter.presented.clear();
+        let pill = bridge.window_id("pill").unwrap();
+        bridge.mark_window_dirty(pill);
+        bridge.present_dirty(&mut presenter, &mut app).unwrap();
+        assert_eq!(presenter.presented, vec![pill]);
+        presenter.presented.clear();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        assert!(presenter.presented.is_empty());
     }
 }

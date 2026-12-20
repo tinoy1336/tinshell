@@ -1,12 +1,20 @@
 //! Default audio sink level, mute state and device class.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
+
+fn volume_probe() -> &'static AsyncProbe<Value> {
+    static PROBE: OnceLock<AsyncProbe<Value>> = OnceLock::new();
+    PROBE.get_or_init(|| AsyncProbe::new("volume-probe", || read_sink().to_json()))
+}
 
 /// Output device class used for the applet ring colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +234,17 @@ impl Domain for VolumeDomain {
         &["sinkReady", "volumeState", "setVolume", "setMuted"]
     }
 
+    fn take_events(&mut self) -> Vec<DomainEvent> {
+        let probe = volume_probe();
+        let mut events = Vec::new();
+        if probe.take_completed()
+            && let Some(value) = probe.cached()
+        {
+            events.push(DomainEvent::new("volumeState", value));
+        }
+        events
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("volume", member);
@@ -239,7 +258,9 @@ impl Domain for VolumeDomain {
                 {
                     return Err(bad_arg("poll interval must be a number"));
                 }
-                Ok(read_sink().to_json())
+                Ok(volume_probe()
+                    .get(Duration::from_millis(200))
+                    .unwrap_or_else(|| no_sink_state().to_json()))
             }
             "setVolume" => {
                 if let Some(pct) = args.first().and_then(Value::as_f64) {
@@ -351,7 +372,12 @@ mod tests {
             Value::Null
         );
         assert_eq!(domain.call("setMuted", &[json!("x")]).unwrap(), Value::Null);
+        let started = std::time::Instant::now();
         let state = domain.call("volumeState", &[json!(30000)]).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "volumeState blocked the host loop"
+        );
         assert!(state.get("available").is_some());
         assert!(state.get("kind").is_some());
         assert_eq!(

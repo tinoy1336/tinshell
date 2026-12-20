@@ -304,6 +304,26 @@ impl ClockTimeline {
         self.reappear_at_ms.is_some()
     }
 
+    /// Next frame deadline for an active fade tween at the configured framerate.
+    pub fn next_frame_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        let tween = self.tween.as_ref()?;
+        if tween.dur_ms <= 0.0 {
+            return None;
+        }
+        let end = tween.start_ms + tween.dur_ms;
+        if now_ms >= end {
+            return None;
+        }
+        let interval = if framerate.is_finite() && framerate > 0.0 {
+            1000.0 / framerate
+        } else {
+            return Some(end);
+        };
+        let elapsed = (now_ms - tween.start_ms).max(0.0);
+        let steps = (elapsed / interval).floor() + 1.0;
+        Some((tween.start_ms + steps * interval).min(end))
+    }
+
     /// Earliest pending clock transition, in monotonic milliseconds.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         let tween_end = self

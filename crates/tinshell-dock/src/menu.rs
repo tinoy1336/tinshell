@@ -1,5 +1,7 @@
 //! Deterministic renders of the captured dock menu scenarios.
 
+use std::hash::{Hash, Hasher};
+
 use cairo::{FontSlant, FontWeight};
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextBuffer, UiError};
@@ -1082,6 +1084,108 @@ pub struct MenuBinding {
 pub(crate) struct MenuModel {
     pub(crate) rows: Vec<Row>,
     pub(crate) bindings: Vec<MenuBinding>,
+}
+
+impl MenuModel {
+    /// Hash only painted row fields; click bindings stay out.
+    pub(crate) fn painted_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.rows.len().hash(&mut hasher);
+        for row in &self.rows {
+            row.hovered.hash(&mut hasher);
+            hash_row_kind(&mut hasher, &row.kind);
+        }
+        hasher.finish()
+    }
+}
+
+fn hash_role<H: Hasher>(hasher: &mut H, role: Role) {
+    let tag = match role {
+        Role::Text => 0u8,
+        Role::Muted => 1u8,
+        Role::Accent => 2u8,
+        Role::Danger => 3u8,
+    };
+    tag.hash(hasher);
+}
+
+fn hash_status<H: Hasher>(hasher: &mut H, status: &Status) {
+    match status {
+        Status::None => 0u8.hash(hasher),
+        Status::Glyph(text) => {
+            1u8.hash(hasher);
+            text.hash(hasher);
+        }
+        Status::Label(text) => {
+            2u8.hash(hasher);
+            text.hash(hasher);
+        }
+    }
+}
+
+fn hash_row_kind<H: Hasher>(hasher: &mut H, kind: &RowKind) {
+    match kind {
+        RowKind::Menu {
+            emoji,
+            text,
+            status,
+            muted,
+            active,
+            action,
+            status_role,
+        } => {
+            0u8.hash(hasher);
+            emoji.hash(hasher);
+            text.hash(hasher);
+            hash_status(hasher, status);
+            muted.hash(hasher);
+            active.hash(hasher);
+            action.hash(hasher);
+            hash_role(hasher, *status_role);
+        }
+        RowKind::Info { text, role } => {
+            1u8.hash(hasher);
+            text.hash(hasher);
+            hash_role(hasher, *role);
+        }
+        RowKind::Spinner => 2u8.hash(hasher),
+        RowKind::Entry {
+            label,
+            label_is_emoji,
+            value,
+            placeholder,
+            hovered,
+            focused,
+            cursor,
+            selection,
+        } => {
+            3u8.hash(hasher);
+            label.hash(hasher);
+            label_is_emoji.hash(hasher);
+            value.hash(hasher);
+            placeholder.hash(hasher);
+            hovered.hash(hasher);
+            focused.hash(hasher);
+            cursor.hash(hasher);
+            selection.hash(hasher);
+        }
+        RowKind::PasswordEntry {
+            placeholder,
+            eye,
+            value,
+            focused,
+            visible,
+            cursor,
+        } => {
+            4u8.hash(hasher);
+            placeholder.hash(hasher);
+            eye.hash(hasher);
+            value.hash(hasher);
+            focused.hash(hasher);
+            visible.hash(hasher);
+            cursor.hash(hasher);
+        }
+    }
 }
 
 fn push_menu_row(

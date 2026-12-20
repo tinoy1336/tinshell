@@ -2,13 +2,16 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 use tinshell_state::{StateKey, StateStore};
 
 use super::fs::run_bounded;
-use super::{Domain, unknown};
+use super::probe::AsyncProbe;
+use super::{Domain, DomainEvent, unknown};
 
 const SERVICE: &str = "org.freedesktop.UPower.PowerProfiles";
 const PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
@@ -144,6 +147,15 @@ pub fn write_profile_value(profile: Profile) {
     let _ = run_bounded("busctl", &args, 1000);
 }
 
+fn profile_probe() -> &'static AsyncProbe<String> {
+    static PROBE: OnceLock<AsyncProbe<String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("power-profile-probe", || {
+            read_profile_value().as_str().to_string()
+        })
+    })
+}
+
 /// Stream member marker for profile changes.
 fn no_sample(member: &str) -> AppletError {
     AppletError {
@@ -190,10 +202,18 @@ impl Domain for PowerProfileDomain {
         if self.events.is_none() {
             self.events = super::events::spawn_dbus_watch(SERVICE, "onProfileChanged");
         }
-        self.events
+        let mut events = self
+            .events
             .as_ref()
             .map(super::events::DbusWatch::drain)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let probe = profile_probe();
+        if probe.take_completed()
+            && let Some(profile) = probe.cached()
+        {
+            events.push(DomainEvent::new("readProfile", json!(profile)));
+        }
+        events
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
@@ -228,13 +248,21 @@ impl Domain for PowerProfileDomain {
                 Ok(Value::Null)
             }
             "profileStore.dump" => Ok(json!(open_store().dump())),
-            "readProfile" => Ok(json!(read_profile_value().as_str())),
+            "readProfile" => Ok(json!(
+                profile_probe()
+                    .get(Duration::from_millis(200))
+                    .unwrap_or_else(|| "unknown".to_string())
+            )),
             "writeProfile" => {
                 let name = args
                     .first()
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad_arg("writeProfile expects a profile name"))?;
-                write_profile_value(profile_from_string(name));
+                let profile = profile_from_string(name);
+                write_profile_value(profile);
+                if profile != Profile::Unknown {
+                    profile_probe().set_cached(profile.as_str().to_string());
+                }
                 Ok(Value::Null)
             }
             "onProfileChanged" => Err(no_sample("onProfileChanged")),

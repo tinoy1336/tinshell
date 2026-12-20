@@ -1456,7 +1456,8 @@ impl DockRow {
     }
 
     /// Earliest pending row timer, in milliseconds.
-    pub fn next_deadline_ms(&self) -> Option<f64> {
+    pub fn next_deadline_ms(&self, now_ms: f64) -> Option<f64> {
+        let framerate = self.config.timing.framerate;
         let fly_end = self.fly_to.map(|_| self.fly_start_ms + self.fly_dur_ms);
         let anim_end = self
             .entry_anims
@@ -1464,12 +1465,33 @@ impl DockRow {
             .map(|anim| anim.start_ms + anim.slot_dur_ms.max(anim.appear_dur_ms))
             .min_by(|a, b| a.total_cmp(b));
         let caret_end = self.caret_anim.map(|anim| anim.start_ms + anim.dur_ms);
+        let fly_frame = self.fly_to.and_then(|_| {
+            crate::live::frame_deadline_ms(self.fly_start_ms, self.fly_dur_ms, now_ms, framerate)
+        });
+        let anim_frame = self
+            .entry_anims
+            .values()
+            .filter_map(|anim| {
+                crate::live::frame_deadline_ms(
+                    anim.start_ms,
+                    anim.slot_dur_ms.max(anim.appear_dur_ms),
+                    now_ms,
+                    framerate,
+                )
+            })
+            .min_by(|a, b| a.total_cmp(b));
+        let caret_frame = self.caret_anim.and_then(|anim| {
+            crate::live::frame_deadline_ms(anim.start_ms, anim.dur_ms, now_ms, framerate)
+        });
         [
             self.collapse_deadline_ms,
             self.move_exit_deadline_ms,
             fly_end,
             anim_end,
             caret_end,
+            fly_frame,
+            anim_frame,
+            caret_frame,
         ]
         .into_iter()
         .flatten()

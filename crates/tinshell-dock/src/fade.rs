@@ -67,6 +67,25 @@ impl Fade {
     pub fn deadline_ms(&self) -> Option<f64> {
         (!self.done).then_some(self.start_ms + self.duration_ms)
     }
+
+    /// Next frame deadline at the configured framerate, clamped to the fade end.
+    pub fn next_frame_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        if self.done || self.duration_ms <= 0.0 {
+            return None;
+        }
+        let end = self.start_ms + self.duration_ms;
+        if now_ms >= end {
+            return None;
+        }
+        let interval = if framerate.is_finite() && framerate > 0.0 {
+            1000.0 / framerate
+        } else {
+            return Some(end);
+        };
+        let elapsed = (now_ms - self.start_ms).max(0.0);
+        let steps = (elapsed / interval).floor() + 1.0;
+        Some((self.start_ms + steps * interval).min(end))
+    }
 }
 
 #[cfg(test)]
