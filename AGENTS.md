@@ -19,14 +19,16 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1618 tests across 81 suites, with 3 harness crate tests.
+passes 1621 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
-under `harness/expected/v1/` and 156 remain `scaffold` with no reference image.
-All 369 captured scenarios compare with zero differing pixels against their
-references through `harness/tests/pixel-oracle.sh`, which builds the release
-render binaries and `pixdiff`, renders each captured scenario under isolated
-HOME, XDG and font directories, and fails on any differing pixel, dimension
+under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
+`covered-by-feature-test`, 134 `non-v1-parity` and 1 `v2-only`, with 0
+`remaining-live-only`. All 369 captured scenarios compare with zero differing
+pixels against their references through `harness/tests/pixel-oracle.sh`, which
+builds the release render binaries and `pixdiff`, renders each captured
+scenario under isolated HOME, XDG and font directories, and fails on any
+differing pixel, dimension
 mismatch, missing image or renderer failure.
 
 Production-path pixel renderers and tests cover 361 of the 369 captured
@@ -42,15 +44,13 @@ glyphs use the pinned font instead of the system colour font.
 
 Known gaps:
 
-- 156 scaffold scenarios stay uncaptured because the reference build has no
-  such state, paints nothing, drives an undriven animation clock or needs live
-  hardware state. Each row and its reason are listed in `harness/README.md`,
-  grouped into rows with no v1 state, transparent input-only surfaces, separate
-  or live-hardware surfaces, GTK frame-clock timing limits and timing or
-  production-only states. Some scaffold states have production coverage without
-  a v1 reference, including greeter strip and preview fixture renders, dock
-  panel, menu and overflow states, annotate dialogs and simulated media
-  transport states.
+- 156 non-captured scenarios carry explicit dispositions in the manifest and
+  `harness/README.md`: 21 `covered-by-feature-test` rows have production v2
+  feature or render tests without a deterministic v1 capture, 134
+  `non-v1-parity` rows have no corresponding v1 state, surface or mode, and 1
+  `v2-only` row renders a v2-only greeter state. Per-row v1 evidence paths and
+  v2 production test references are listed in `harness/README.md` and
+  `parity.md`. No non-captured row claims a v1 pixel reference.
 - Isolated development instances with `TINSHELL_DEV=1`, isolated XDG and
   runtime directories, distinct `tinshell-v2-dev-*` namespaces and a private
   instance ran against the live Hyprland compositor without touching the
@@ -69,7 +69,12 @@ Known gaps:
   null-buffer commit, and added a second card when a headless output was
   hotplugged. The nested multi-output run reported both outputs with the same
   `WAYLAND-1` metadata, so distinct-resolution lock cards were not proven live;
-  output removal is covered by the private fake-Wayland tests.
+  output removal is covered by the private fake-Wayland tests. On an isolated
+  v2 dev dock, `<instance> debug frames 1` through the route path measured 56
+  frames over 1.0 s at 56.0 fps, appended the `frame-runs.tsv` header and
+  matching row under the isolated state directory, and measured 1.33% idle CPU
+  over 3 s; cleanup left zero dev layers while the production shell stayed
+  active.
 - Live checks not exercised: real PAM password authentication for greeter login
   and lock, system-bus polkit registration and authentication, live synthetic
   pointer and keyboard delivery on the user session (including notification
@@ -88,7 +93,7 @@ Known gaps:
   The host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 455 source files
-  (`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`);
+  (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -722,7 +727,10 @@ Host and boot:
   fps, mean, p50, p95, worst and best interval milliseconds, missed 60 Hz and
   30 Hz deadlines (strictly past 1.5 times the period), and a stall past
   1.5 s ends the run early. Rows append atomically under the configured state
-  directory. Idle redraw gating and idle CPU stay unchanged after the run.
+  directory. `tinshell-ipc` selects a 75 s client timeout for `debug frames`
+  requests up to the 60 s cap, ordinary requests keep 30 s, and host socket
+  threads use the 75 s deferred reply bound. Idle redraw gating and idle CPU
+  stay unchanged after the run.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits
   2, and an unknown app with no map entry exits 1 without spawning.
 
@@ -889,7 +897,8 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
 
 - `manifest/scenarios.json` holds 525 pinned scenarios: theme tokens, config
   fixtures, fonts, display scale and size, fixed clock, animation phase,
-  compositor inputs and base state. 369 are `captured` and 156 are `scaffold`.
+  compositor inputs and base state. 369 are `captured` and 156 carry
+  `covered-by-feature-test` (21), `non-v1-parity` (134) or `v2-only` (1).
 - `capture/capture-v1.sh` produces reference captures through the reference
   toolkit tree supplied with `--v1-root DIR` or `TINSHELL_V1_ROOT`. The path is
   never recorded in this repository. The reference tree is read only; bundles,

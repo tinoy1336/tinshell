@@ -38,7 +38,7 @@ configuration, state, data, runtime and cache directories.
 | Node-based dev harness: `apps/greeter/dev/*`, `greetd-dummy.py`, `preview.sh` Node assumptions, probe launch wrappers and test-only debug hooks | Rust test harness, fake greetd session server and the deterministic pixel comparison harness. The greeter keeps preview as a development mode accepting `1`, `login` and `lock`; the old harness mode is replaced | Greeter dev scripts, docs, test commands |
 | Applet request framing `base64(JSON)` tokens, `common/applets/backend-protocol.ts`, `socket-protocol.ts`, the `/run/tinshell/applets.sock` line protocol and transport module scan | New typed IPC messages and socket framing with both ends updated. No external software consumes the old line protocol. The socket path, directory mode 2750, group `tinshell-greeter`, socket mode 0660, envelope error categories, owner-only mutators and member access rules stay | Applets backend server, backend client, socket client, greeter strip, dock action code, transport and socket tests, docs |
 | AGS signal, timer, GLib/Gio asynchronous binding wrappers and Gnim cleanup helpers | Rust event-loop primitives chosen with the stack; behaviour such as timer clamping, main-context ordering, file monitors, cancellable async work and teardown order is preserved in Rust tests | Every app and shared module that uses timers, file monitors, subprocesses or signal subscriptions |
-| gjs `GdkFrameClock`-driven measurement in `common/host/frame-log.ts` (`after-paint` intervals and `gdk.get_fps`) | Host-side `<instance> debug frames [seconds] [window-label-prefix]` measurement in `tinshell-cli` and `tinshell-app::frame_log`; it forces repaints at the fastest output refresh while active, records presented frame timestamps, reports the same interval stats and missed deadlines, applies the 1.5 s stall guard and appends the same TSV row atomically under the configured state directory. The GDK own estimate line is omitted because the Rust host has no `GdkFrameClock`. | Host debug command docs, `frame-runs.tsv` consumers, tests and docs |
+| gjs `GdkFrameClock`-driven measurement in `common/host/frame-log.ts` (`after-paint` intervals and `gdk.get_fps`) | Host-side `<instance> debug frames [seconds] [window-label-prefix]` measurement in `tinshell-cli` and `tinshell-app::frame_log`; it forces repaints at the fastest output refresh while active, records presented frame timestamps, reports the same interval stats and missed deadlines, applies the 1.5 s stall guard and appends the same TSV row atomically under the configured state directory. `tinshell-ipc` selects a 75 s timeout for `debug frames` requests up to the 60 s cap while ordinary requests keep 30 s. The GDK own estimate line is omitted because the Rust host has no `GdkFrameClock`. | Host debug command docs, `frame-runs.tsv` consumers, tests and docs |
 | Live tinshell v1 paths, names and internal runtime files used by development runs (config, state, data, runtime directories, D-Bus names, layer namespaces, app ids, lazy loaded sets, restore claims, stamps, caches, IPC runtime files) | Development and test instances use isolated `XDG_*` directories or explicit `TINSHELL_*` path overrides, distinct IPC, D-Bus, layer namespace and app id names, and tinshell v2 internal files under distinct development names; only final switchover uses the installed paths and names | Development launcher, test harness, boot script, greeter deploy and contributor docs |
 
 ## Replacement status
@@ -47,7 +47,7 @@ All replacements above are present in the workspace: the Rust CLI binaries
 under `crates/tinshell-cli/src/bin/`, the launcher scripts under `scripts/`,
 the install and switchover scripts, the C boot splash sources under
 `scripts/boot-splash/`, and the deterministic pixel harness under `harness/`.
-The workspace test suite passes 1618 tests across 81 suites, with 3 harness
+The workspace test suite passes 1621 tests across 81 suites, with 3 harness
 crate tests. The 369 captured harness scenarios pass zero-diff pixel
 comparison through `harness/tests/pixel-oracle.sh`: 361 through production-path
 renderers and tests (dock, applets, menus and clocks 232 through production
@@ -57,12 +57,14 @@ pointer and chooser paths; annotate 11, clipboard 9, files 10, greeter 6,
 keyboard 7, media 4, notes 5, promptd 24 and polkit 3 through production draw
 paths) and 8 through the
 development slice crate (7 slice clocks and `files-card-default`). The other
-156 manifest rows remain scaffold and are classified by their reference or
-capture limit in `harness/README.md`. The generator scripts and the Rust
+156 manifest rows carry explicit dispositions: 21 `covered-by-feature-test`,
+134 `non-v1-parity`, 1 `v2-only` and 0 `remaining-live-only`, with per-row
+evidence in `harness/README.md` and `parity.md`. The generator scripts and the
+Rust
 `tinshell-rules`, `tinshell-palette` and `tinshell-emoji` binaries exist.
 Palette carriers are current and `scripts/check-palette.sh` exits 0. Release
 binaries and their source stamp are current over 455 source files
-(`6529fd286a71f485b6b7c0ad0e7a728a8ce9615dc7fa624ca3eb82243136c42b`), so
+(`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`), so
 `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`, which must
 rerun after any crate source change. `scripts/check-emoji.sh` exits 2 without
 an external Unicode emoji source and `scripts/check-boot-splash.sh` exits 1
