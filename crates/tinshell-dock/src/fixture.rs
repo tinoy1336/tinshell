@@ -338,6 +338,7 @@ fn step_icon(
                 clock_fade,
                 caret_angle,
                 clock,
+                recording_pulse: None,
             }
         }
         _ => StepIcon::None,

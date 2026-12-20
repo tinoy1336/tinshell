@@ -7,7 +7,7 @@ use cairo::{FillRule, FontSlant, FontWeight};
 use tinshell_draw::OverlapRing;
 use tinshell_draw::{Canvas, LineCapStyle, Paint, Rect};
 
-use crate::clock::{ClockState, draw_caret_glyph, draw_clock_face};
+use crate::clock::{ClockState, draw_clock_face};
 use crate::config::{ConfigColour, DockConfig};
 use crate::layout::{Axis, DockGeometry};
 use crate::panels::panel_pill_geometry;
@@ -514,6 +514,7 @@ pub fn draw_step_icon(
             clock_fade,
             caret_angle,
             clock,
+            recording_pulse,
         } => {
             draw_overflow_icon(
                 canvas,
@@ -525,6 +526,7 @@ pub fn draw_step_icon(
                 *clock_fade,
                 *caret_angle,
                 clock,
+                *recording_pulse,
             );
         }
         crate::live::StepIcon::None => {
@@ -593,14 +595,24 @@ pub fn draw_overflow_icon(
     clock_fade: f64,
     caret_angle: f64,
     clock: &ClockState,
+    recording_pulse: Option<f64>,
 ) {
     let rf = ring_fill.clamp(0.0, 1.0);
     let clock_on = config.appearance.clock.enabled && clock_fade > 0.001 && rf > 0.001;
     let caret_fade = if clock_on { 1.0 - clock_fade } else { 1.0 };
-    draw_caret_glyph(config, canvas, cx, cy, caret_angle, rf * caret_fade);
+    crate::clock::draw_caret_glyph_pulse(
+        config,
+        canvas,
+        cx,
+        cy,
+        caret_angle,
+        rf * caret_fade,
+        recording_pulse,
+    );
     if clock_on {
         let mut state = clock.clone();
         state.fade = clock_fade * rf * clock.fade;
+        state.recording_pulse = recording_pulse;
         draw_clock_face(config, canvas, cx, cy, size / 2.0, &state);
     }
 }

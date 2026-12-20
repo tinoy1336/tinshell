@@ -176,11 +176,12 @@ impl WindowApplication for DockApp {
             if let Some(model) = self.live_menu_model()
                 && !model.rows.is_empty()
             {
-                return crate::menu::render_menu_surface(
+                return crate::menu::render_menu_surface_rotated(
                     &self.typed_config,
                     &model.rows,
                     self.menus.scroll,
                     scale,
+                    model.spinner_angle,
                 )
                 .map_err(|error| error.to_string());
             }
@@ -794,6 +795,9 @@ impl DockApp {
                         self.models.screengrab.recording = false;
                         self.models.screengrab.start_ms = None;
                         self.models.screengrab.hidden = true;
+                        self.models.screengrab.attention = false;
+                        self.capture_active = false;
+                        self.sync_capture_visibility(now);
                     } else {
                         let opened = self.menus.toggle(
                             crate::app::MenuKind::ScreengrabCapture,
@@ -1305,9 +1309,16 @@ impl DockApp {
                         .round()
                         .clamp(0.0, 100.0)
                 };
+                let opening = self.live.panel_opening(&drag.name);
                 if let Some(applet) = self.live.applet_mut(&drag.name) {
-                    applet.display = value;
-                    applet.target = value;
+                    if drag.dragging {
+                        applet.target = value;
+                        applet.start_settle(now, &config, opening);
+                    } else {
+                        applet.display = value;
+                        applet.target = value;
+                        applet.start_settle(now, &config, false);
+                    }
                 }
                 if let Some(commit_value) =
                     self.live_commits
@@ -1317,9 +1328,10 @@ impl DockApp {
                 }
             }
             "battery" => {
+                let opening = self.live.panel_opening("battery");
                 let slider = &mut self.models.battery.slider;
                 if drag.dragging {
-                    slider.settle();
+                    slider.start_settle(now, &config, opening);
                 } else {
                     let value = crate::panels::icon_centre_y_to_value(
                         &config, &geometry, coord, 0.0, 100.0,
@@ -1330,9 +1342,10 @@ impl DockApp {
                 self.commit_continuous_value("battery", value, now);
             }
             "workspaces" => {
+                let opening = self.live.panel_opening("workspaces");
                 let slider = &mut self.models.workspaces.slider;
                 if drag.dragging {
-                    slider.settle();
+                    slider.start_settle(now, &config, opening);
                 } else {
                     let value = crate::panels::icon_centre_y_to_value(
                         &config, &geometry, coord, 0.0, 100.0,
@@ -1522,6 +1535,17 @@ impl DockApp {
             {
                 deadlines.push(deadline.ceil().max(0.0) as u64);
             }
+            for deadline in [
+                self.clock_notch_fade
+                    .next_frame_ms(now, self.typed_config.timing.framerate),
+                self.clock_text_fade
+                    .next_frame_ms(now, self.typed_config.timing.framerate),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                deadlines.push(deadline.ceil().max(0.0) as u64);
+            }
         }
         if let Some(deadline) = self
             .fade
@@ -1561,6 +1585,15 @@ impl DockApp {
         if let Some(deadline) = self.live_commits.next_deadline_ms() {
             deadlines.push(deadline);
         }
+        if let Some(pending) = &self.pending_capture {
+            deadlines.push(pending.due_ms);
+        }
+        if let Some(deadline) = self
+            .menu_spinner
+            .next_deadline_ms(now, self.typed_config.timing.framerate)
+        {
+            deadlines.push(deadline.ceil().max(0.0) as u64);
+        }
         deadlines.into_iter().min()
     }
 
@@ -1586,16 +1619,25 @@ impl DockApp {
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
         self.host_anchor_ms = now_ms;
+        let capture_changed = self.tick_pending_capture(now_ms);
         let live_commits_changed = self.flush_due_live_commits(now_ms);
         if self.typed_config.appearance.clock.enabled {
-            if self
+            let reappeared = self.clock_timeline.reappear_pending()
+                && self
+                    .clock_timeline
+                    .reappear_at_ms()
+                    .is_some_and(|at| now >= at);
+            let due_clock = self
                 .clock_deadline_ms
-                .is_some_and(|deadline| now_ms >= deadline)
-            {
+                .is_some_and(|deadline| now_ms >= deadline);
+            if due_clock {
                 self.clock_timeline
                     .stamp(wall.unwrap_or_else(wall_dial_time));
                 let interval = self.typed_config.timing.clock_tick_ms.max(1.0) as u64;
                 self.clock_deadline_ms = Some(now_ms.saturating_add(interval));
+            } else if reappeared {
+                self.clock_timeline
+                    .stamp(wall.unwrap_or_else(wall_dial_time));
             }
             let active = self.clock_is_active();
             let mut state = self.clock_timeline.advance(now, active, &self.typed_config);
@@ -1607,6 +1649,7 @@ impl DockApp {
         }
         let routed = self.router.tick(&self.row, &self.typed_config, now);
         self.apply_route_events(routed, now);
+        let recording_before = self.models.screengrab.recording;
         let backend_changed = self.poll_backend(now_ms);
         let menu_changed = self.poll_open_menu(now_ms);
         let live_tick = {
@@ -1627,6 +1670,15 @@ impl DockApp {
         }
         self.sync_panel_growths();
         let config = self.typed_config.clone();
+        if !self.live.panel_opening("battery") {
+            self.models.battery.slider.release_settle_hold(now, &config);
+        }
+        if !self.live.panel_opening("workspaces") {
+            self.models
+                .workspaces
+                .slider
+                .release_settle_hold(now, &config);
+        }
         self.models.performance.visible = self
             .row
             .entry("performance")
@@ -1637,6 +1689,11 @@ impl DockApp {
         for action in actions {
             let StepAction::Select { key, step } = action;
             self.run_step_action(&key, step, now_ms);
+        }
+        self.update_menu_spinner(now_ms);
+        if recording_before && !self.models.screengrab.recording && self.capture_active {
+            self.capture_active = false;
+            self.sync_capture_visibility(now);
         }
         if self.panel_auto_close.tick(now) && self.panel_hub.is_open() {
             self.close_open_panel(now);
@@ -1652,6 +1709,7 @@ impl DockApp {
             || self.scene_dirty
             || backend_changed
             || menu_changed
+            || capture_changed
             || live_commits_changed
             || actions_changed
             || live_closed
@@ -2237,10 +2295,12 @@ mod tests {
             10,
         );
         assert!(
-            routed
+            !routed
                 .iter()
-                .any(|event| matches!(event, RouteEvent::Enter(name) if name == "wifi"))
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
         );
+        assert_eq!(app.panel_hub.current(), None);
+        app.tick(70);
         assert_eq!(app.panel_hub.current(), Some("wifi"));
         assert!(app.row.entry("wifi").unwrap().panel_open);
         app.handle_window_event(
@@ -2342,6 +2402,7 @@ mod tests {
 
     fn pointer_enter(app: &mut DockApp, name: &str, now_ms: u64) {
         let (x, y) = point_for(app, name);
+        let entered_ms = now_ms.saturating_sub(crate::input::ENTER_OPEN_DELAY_MS as u64);
         app.handle_window_event(
             &WindowEvent::Pointer {
                 window: WindowId(1),
@@ -2350,8 +2411,9 @@ mod tests {
                 x,
                 y,
             },
-            now_ms,
+            entered_ms,
         );
+        app.tick(now_ms);
     }
 
     fn pointer_leave(app: &mut DockApp, now_ms: u64) {
@@ -2855,6 +2917,7 @@ mod tests {
             },
             2_000,
         );
+        app.tick_with_clock(2_060, Some(DialTime::fixed(8, 0, 0)));
         app.tick_with_clock(2_300, Some(DialTime::fixed(8, 0, 0)));
         let geometry = app.row.geometry().clone();
         let config = app.typed_config.clone();
@@ -2999,6 +3062,7 @@ mod tests {
             },
             0,
         );
+        app.tick(60);
         assert_eq!(app.panel_hub.current(), Some("wifi"));
         let mut service = app.service().unwrap();
         let _ = service.poll(Some(std::time::Duration::ZERO)).unwrap();
@@ -3545,6 +3609,7 @@ mod tests {
             300,
         );
         assert_eq!(app.typed_config.screengrab.capture_mode, "fullscreen");
+        app.tick(380);
         let recorded = calls.lock().unwrap().clone();
         assert!(recorded.iter().any(|call| {
             call["domain"] == "screengrab"
@@ -3776,6 +3841,7 @@ mod tests {
     #[test]
     fn idle_ticks_keep_dock_fingerprints_and_samples_stable() {
         let mut app = app("idle-fp");
+        app.backend = tinshell_applets::Backend::empty();
         app.set_screen_size(1440.0, 900.0);
         app.apply_overflow_mode(OverflowMode::Hide);
         app.commit_position("top-right");
@@ -4522,6 +4588,132 @@ mod tests {
         );
         assert!((1299..=1301).contains(&now), "completed at {now}");
         assert!(frames >= 16, "only {frames} frames");
+    }
+
+    #[test]
+    fn parked_overflow_recording_blink_pulses_the_caret() {
+        let mut app = app("parked-blink");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.models.screengrab.recording = true;
+        app.models.screengrab.attention = true;
+        app.models.screengrab.start_ms = Some(0.0);
+        app.host_now_ms = 300;
+        app.host_anchor_ms = 300;
+        app.refresh_live_samples();
+        let sample = app.samples.get("overflow").unwrap();
+        let Some(crate::render::LiveVisual::Step(step)) = &sample.visual else {
+            panic!("overflow step sample missing");
+        };
+        assert!(
+            matches!(step.icon, crate::live::StepIcon::Overflow { recording_pulse: Some(pulse), .. } if pulse > 0.0)
+        );
+
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.row.set_applet_hidden("screengrab", false);
+        app.row.cursor_enter("screengrab", 400.0);
+        app.refresh_live_samples();
+        let sample = app.samples.get("overflow").unwrap();
+        let Some(crate::render::LiveVisual::Step(step)) = &sample.visual else {
+            panic!("overflow step sample missing");
+        };
+        assert!(matches!(
+            step.icon,
+            crate::live::StepIcon::Overflow {
+                recording_pulse: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn capture_hides_dock_waits_eighty_ms_and_restores_on_early_recorder_exit() {
+        use std::sync::{Arc, Mutex};
+        struct ScreengrabDomain {
+            recording: Arc<Mutex<bool>>,
+        }
+        impl tinshell_applets::domains::Domain for ScreengrabDomain {
+            fn name(&self) -> &'static str {
+                "screengrab"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["isRecording", "startRecording", "stopRecording"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "isRecording" => Ok(serde_json::json!(*self.recording.lock().unwrap())),
+                    "startRecording" => {
+                        *self.recording.lock().unwrap() = true;
+                        Ok(serde_json::Value::Null)
+                    }
+                    "stopRecording" => {
+                        *self.recording.lock().unwrap() = false;
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        let mut app = app("capture-video");
+        app.config
+            .set_live("screengrab.showDock", serde_json::json!(false));
+        app.sync_config();
+        app.notify_command = std::path::PathBuf::from("/bin/true");
+        let recording = Arc::new(Mutex::new(false));
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(ScreengrabDomain {
+            recording: recording.clone(),
+        }));
+        app.backend = backend;
+        assert!(matches!(
+            app.run_capture("fullscreen", true, 0.0, false),
+            crate::app::CaptureOutcome::Pending { video: true, .. }
+        ));
+        assert!(!app.row.is_dock_visible());
+        app.tick(79);
+        assert!(
+            !*recording.lock().unwrap(),
+            "recorder waits for the hide settle"
+        );
+        app.tick(80);
+        assert!(*recording.lock().unwrap());
+        assert!(app.models.screengrab.recording);
+        assert!(
+            !app.row.is_dock_visible(),
+            "dock stays hidden while recording"
+        );
+        *recording.lock().unwrap() = false;
+        app.tick(600);
+        assert!(app.row.is_dock_visible(), "dead recorder restores the dock");
+        assert!(!app.models.screengrab.recording);
+    }
+
+    #[test]
+    fn menu_spinner_rotates_on_frame_deadlines_and_changes_menu_fingerprint() {
+        let mut app = app("menu-spin");
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.wifi.enabled = true;
+        app.models.wifi.connecting = Some("FixtureNet".to_string());
+        app.sync_open_menu_panel();
+        app.update_menu_spinner(0);
+        app.refresh_live_samples();
+        let start_angle = app.menu_spinner.angle();
+        let start_fp = app.menu_fingerprint;
+        assert!(start_angle > 0.0);
+        let deadline = app.next_deadline_ms().expect("spinner frame deadline");
+        assert!(deadline <= 17, "unexpected deadline {deadline}");
+        app.tick(16);
+        assert!(app.menu_spinner.angle() > start_angle);
+        assert_ne!(app.menu_fingerprint, start_fp);
+        app.models.wifi.connecting = None;
+        app.tick(32);
+        assert!(app.menu_spinner.is_active(), "ease-back still runs");
+        app.tick(400);
+        assert_eq!(app.menu_spinner.angle(), 0.0);
+        assert!(!app.menu_spinner.is_active());
     }
 
     #[test]

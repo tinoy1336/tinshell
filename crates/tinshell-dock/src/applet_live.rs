@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 use tinshell_applets::Backend;
+use tinshell_applets::applets::battery::ChargeCounter;
 use tinshell_applets::domains::battery::battery_ac_state;
 use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ui::TextBuffer;
@@ -14,8 +15,8 @@ use crate::config::{ConfigColour, DockConfig};
 use crate::input::PanelOrigin;
 use crate::layout::{Axis, DockGeometry};
 use crate::live::{
-    EasedValue, ElementFade, StepIcon, ValueTick, ease_quad_in_out, frame_deadline_ms,
-    frame_interval_ms,
+    EasedValue, ElementFade, ReleaseSettle, RingSmoother, SPIN_EASE_BACK_MS, SPIN_TURN_MS,
+    StepIcon, ValueTick, ease_out_cubic, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
 };
 use crate::panels::{icon_centre_y_to_value, value_to_icon_centre_y};
 
@@ -190,12 +191,12 @@ impl StepLive {
         if self.spinning {
             if self.spin_active {
                 let dt = ((now_ms - self.spin_last_ms) / 1000.0).max(0.0);
-                self.spin_angle += std::f64::consts::TAU * dt;
+                self.spin_angle += std::f64::consts::TAU * dt * 1000.0 / SPIN_TURN_MS;
                 self.spin_last_ms = now_ms;
             } else {
-                let t = ((now_ms - self.spin_ease_start_ms) / 250.0).clamp(0.0, 1.0);
+                let t = ((now_ms - self.spin_ease_start_ms) / SPIN_EASE_BACK_MS).clamp(0.0, 1.0);
                 self.spin_angle = self.spin_ease_from
-                    + (self.spin_ease_to - self.spin_ease_from) * ease_quad_in_out(t);
+                    + (self.spin_ease_to - self.spin_ease_from) * ease_out_cubic(t);
                 if t >= 1.0 {
                     self.spin_angle = 0.0;
                     self.spin_index = None;
@@ -217,7 +218,7 @@ impl StepLive {
             } else {
                 frame_deadline_ms(
                     self.spin_ease_start_ms,
-                    250.0,
+                    SPIN_EASE_BACK_MS,
                     now_ms,
                     config.timing.framerate,
                 )
@@ -248,6 +249,7 @@ pub struct ContinuousLive {
     pub eased: EasedValue,
     eased_next_ms: Option<f64>,
     external: Option<ExternalGlide>,
+    settle: ReleaseSettle,
     pub step: f64,
 }
 
@@ -263,6 +265,7 @@ impl ContinuousLive {
             eased,
             eased_next_ms: None,
             external: None,
+            settle: ReleaseSettle::new(),
             step,
         }
     }
@@ -281,6 +284,11 @@ impl ContinuousLive {
         panel_closing: bool,
     ) {
         self.advance_external(now_ms);
+        if self.settle.is_active() {
+            self.reading = reading;
+            self.target = (reading / self.step).round() * self.step;
+            return;
+        }
         let old = self.target;
         self.reading = reading;
         let target = (reading / self.step).round() * self.step;
@@ -329,17 +337,36 @@ impl ContinuousLive {
 
     pub fn begin_open(&mut self) {
         self.external = None;
+        self.settle.cancel();
         self.target = (self.reading / self.step).round() * self.step;
         self.display = self.target;
     }
 
     pub fn on_panel_closed(&mut self) {
         self.external = None;
+        self.settle.cancel();
         self.display = self.target;
     }
 
+    pub fn start_settle(&mut self, now_ms: f64, config: &DockConfig, defer: bool) {
+        self.external = None;
+        self.settle.start(now_ms, config, defer);
+    }
+
+    pub fn release_settle_hold(&mut self, now_ms: f64, config: &DockConfig) {
+        self.settle.release_hold(now_ms, config);
+    }
+
     pub fn tick(&mut self, now_ms: f64, config: &DockConfig) {
-        self.advance_external(now_ms);
+        if !self.settle.is_active() {
+            self.advance_external(now_ms);
+        }
+        if self
+            .settle
+            .tick(&mut self.display, self.target, now_ms, config)
+        {
+            self.external = None;
+        }
         let Some(mut due) = self.eased_next_ms else {
             return;
         };
@@ -370,7 +397,7 @@ impl ContinuousLive {
             .external
             .and_then(|glide| frame_deadline_ms(glide.start_ms, glide.dur_ms, now_ms, framerate));
         let eased = self.eased_next_ms;
-        [external, eased]
+        [external, eased, self.settle.next_deadline_ms()]
             .into_iter()
             .flatten()
             .min_by(|a, b| a.total_cmp(b))
@@ -400,6 +427,7 @@ impl ContinuousLive {
     pub fn settle(&mut self) {
         self.display = self.target;
         self.external = None;
+        self.settle.cancel();
     }
 }
 
@@ -554,7 +582,8 @@ pub struct BatteryLive {
     pub watt_colour: String,
     pub slider: ContinuousLive,
     pub level_fade: ElementFade<ConfigColour>,
-    pub plugged_since: Option<f64>,
+    pub charge_counter: ChargeCounter,
+    pub charge_loaded: bool,
     pub plugged_idle: bool,
     pub warned: bool,
     pub warned_loaded: bool,
@@ -574,7 +603,8 @@ impl Default for BatteryLive {
             watt_colour: "none".to_string(),
             slider: ContinuousLive::new(100.0, 5.0),
             level_fade: ElementFade::new(),
-            plugged_since: None,
+            charge_counter: ChargeCounter::new(0),
+            charge_loaded: false,
             plugged_idle: false,
             warned: false,
             warned_loaded: false,
@@ -609,10 +639,8 @@ pub struct PerformanceLive {
     pub gpu_colour: String,
     pub profile: String,
     pub auto_mode: bool,
-    pub cpu_eased: EasedValue,
-    pub ram_eased: EasedValue,
-    pub cpu_next_ms: Option<f64>,
-    pub ram_next_ms: Option<f64>,
+    pub cpu_smoother: RingSmoother,
+    pub ram_smoother: RingSmoother,
     pub step: StepLive,
     pub tlp_colour: String,
     pub profile_restored: bool,
@@ -621,10 +649,6 @@ pub struct PerformanceLive {
 
 impl Default for PerformanceLive {
     fn default() -> Self {
-        let mut cpu_eased = EasedValue::new();
-        let mut ram_eased = EasedValue::new();
-        cpu_eased.adopt(0.0);
-        ram_eased.adopt(0.0);
         Self {
             cpu: 0.0,
             ram: 0.0,
@@ -633,10 +657,8 @@ impl Default for PerformanceLive {
             gpu_colour: "none".to_string(),
             profile: "balanced".to_string(),
             auto_mode: false,
-            cpu_eased,
-            ram_eased,
-            cpu_next_ms: None,
-            ram_next_ms: None,
+            cpu_smoother: RingSmoother::new(),
+            ram_smoother: RingSmoother::new(),
             step: StepLive::new(2),
             tlp_colour: "none".to_string(),
             profile_restored: false,
@@ -711,14 +733,14 @@ pub struct WifiLive {
     pub connectivity: String,
     pub down_ring: f64,
     pub up_ring: f64,
+    pub down_smoother: RingSmoother,
+    pub up_smoother: RingSmoother,
     pub glyph_fade: ElementFade<String>,
     pub step: StepLive,
     pub scanning: bool,
     pub scan_deadline_ms: Option<f64>,
     pub hidden: bool,
     pub menu_scan: bool,
-    pub down_next_ms: Option<f64>,
-    pub up_next_ms: Option<f64>,
     pub networks: Vec<crate::menu::WifiNet>,
     pub saved: Vec<String>,
     pub connecting: Option<String>,
@@ -738,14 +760,14 @@ impl Default for WifiLive {
             connectivity: "none".to_string(),
             down_ring: 0.0,
             up_ring: 0.0,
+            down_smoother: RingSmoother::new(),
+            up_smoother: RingSmoother::new(),
             glyph_fade: ElementFade::new(),
             step: StepLive::new(0),
             scanning: false,
             scan_deadline_ms: None,
             hidden: true,
             menu_scan: false,
-            down_next_ms: None,
-            up_next_ms: None,
             networks: Vec::new(),
             saved: Vec::new(),
             connecting: None,
@@ -1194,8 +1216,8 @@ impl LiveModels {
     fn step_icon(&self, key: &str, _config: &DockConfig, now_ms: f64) -> StepIcon {
         match key {
             "performance" => StepIcon::Performance {
-                cpu: self.performance.cpu_eased.value(),
-                ram: self.performance.ram_eased.value(),
+                cpu: self.performance.cpu_smoother.value(),
+                ram: self.performance.ram_smoother.value(),
                 temp: self
                     .performance
                     .temp
@@ -1281,6 +1303,8 @@ impl LiveModels {
         self.now_ms = now;
         match group {
             "performance" => self.refresh_performance(backend, config, now),
+            "performance.profile" => self.refresh_performance_profile(backend, config, now),
+            "wifi.net" => self.refresh_wifi_net(backend, config, now),
             "battery" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
             "battery.cap" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
             "workspaces" => self.refresh_workspaces(backend, now),
@@ -1431,36 +1455,25 @@ impl LiveModels {
         self.now_ms = now;
         let mut actions = Vec::new();
 
-        // Performance eased values and readouts.
-        for (eased, reading, next, target_field) in [
-            (
-                &mut self.performance.cpu_eased,
-                self.performance.cpu,
-                &mut self.performance.cpu_next_ms,
-                true,
-            ),
-            (
-                &mut self.performance.ram_eased,
-                self.performance.ram,
-                &mut self.performance.ram_next_ms,
-                false,
-            ),
-        ] {
-            let threshold = if target_field { 2.0 } else { 0.0 };
-            if (reading - eased.value()).abs() <= threshold {
-                next.take();
-            } else if next.is_none() {
-                *next = frame_interval_ms(config.timing.framerate).map(|interval| now + interval);
-            } else if next.is_some_and(|deadline| now >= deadline) {
-                if eased.advance(reading) {
-                    if let Some(interval) = frame_interval_ms(config.timing.framerate) {
-                        *next = Some(now + interval);
-                    }
-                } else {
-                    next.take();
-                }
-            }
-        }
+        // Performance ring smoothers and readouts.
+        let performance_visible = self.performance.visible;
+        let cpu_duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
+        let ram_duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
+        self.performance
+            .cpu_smoother
+            .tick(now, config, cpu_duration, performance_visible);
+        self.performance
+            .ram_smoother
+            .tick(now, config, ram_duration, performance_visible);
+        let wifi_visible = !self.wifi.hidden;
+        self.wifi
+            .down_smoother
+            .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
+        self.wifi
+            .up_smoother
+            .tick(now, config, WIFI_RING_SMOOTH_MS, wifi_visible);
+        self.wifi.down_ring = self.wifi.down_smoother.value();
+        self.wifi.up_ring = self.wifi.up_smoother.value();
         self.performance
             .temp_tick
             .set_visible(self.performance.visible);
@@ -1498,10 +1511,8 @@ impl LiveModels {
         self.workspaces.slider.tick(now, config);
 
         // Battery charge counter and recording blink.
-        if self.battery.plugged_idle {
-            let secs = self.battery.plugged_since.unwrap_or(now / 1000.0);
-            let elapsed = (now / 1000.0 - secs).max(0.0) as i64;
-            self.battery.counter = Some(format_elapsed(elapsed));
+        if self.battery.charge_counter.active() {
+            self.battery.counter = Some(self.battery.charge_counter.text(wall_epoch_seconds()));
         } else {
             self.battery.counter = None;
         }
@@ -1566,8 +1577,10 @@ impl LiveModels {
                 .next_frame_ms(now, config.timing.framerate),
             self.wifi.scan_deadline_ms,
             self.media.progress_next_ms,
-            self.performance.cpu_next_ms,
-            self.performance.ram_next_ms,
+            self.performance.cpu_smoother.next_deadline_ms(),
+            self.performance.ram_smoother.next_deadline_ms(),
+            self.wifi.down_smoother.next_deadline_ms(),
+            self.wifi.up_smoother.next_deadline_ms(),
             self.performance.temp_tick.next_deadline_ms(),
             self.battery.wattage_tick.next_deadline_ms(),
         ];
@@ -1604,11 +1617,29 @@ impl LiveModels {
             && let Some(cpu) = value.as_f64()
         {
             self.performance.cpu = cpu;
+            let duration = config.timing.poll.get("cpu").copied().unwrap_or(3000.0);
+            self.performance.cpu_smoother.kick(
+                cpu,
+                now,
+                config,
+                duration,
+                RING_DEADBAND,
+                self.performance.visible,
+            );
         }
         if let AppletEnvelope::Ok(value) = backend.call("cpu", "ramUtilization", &[])
             && let Some(ram) = value.as_f64()
         {
             self.performance.ram = ram;
+            let duration = config.timing.poll.get("ram").copied().unwrap_or(5000.0);
+            self.performance.ram_smoother.kick(
+                ram,
+                now,
+                config,
+                duration,
+                RING_DEADBAND,
+                self.performance.visible,
+            );
         }
         self.performance.temp = match backend.call("cpu", "cpuTemperature", &[]) {
             AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
@@ -1625,6 +1656,21 @@ impl LiveModels {
             )
             .unwrap_or_else(|| "none".to_string());
         }
+        self.refresh_profile_fields(backend, config, now);
+        if let Some(tlp) = call_str(backend, "tlp", "tlpProfile", &[]) {
+            self.performance.tlp_colour =
+                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
+                    .unwrap_or_else(|| "none".to_string());
+        }
+        self.performance.temp_tick.update(
+            self.performance.temp,
+            self.performance.visible,
+            now,
+            config,
+        );
+    }
+
+    fn refresh_profile_fields(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         if let Some(profile) = call_str(backend, "power-profile", "readProfile", &[])
             && profile != "unknown"
         {
@@ -1700,17 +1746,15 @@ impl LiveModels {
                     .start_external(step, now, config.timing.external_change);
             }
         }
-        if let Some(tlp) = call_str(backend, "tlp", "tlpProfile", &[]) {
-            self.performance.tlp_colour =
-                call_str(backend, "tlp", "tlpProfileColour", &[Value::String(tlp)])
-                    .unwrap_or_else(|| "none".to_string());
-        }
-        self.performance.temp_tick.update(
-            self.performance.temp,
-            self.performance.visible,
-            now,
-            config,
-        );
+    }
+
+    fn refresh_performance_profile(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now: f64,
+    ) {
+        self.refresh_profile_fields(backend, config, now);
     }
 
     fn refresh_battery(
@@ -1783,32 +1827,33 @@ impl LiveModels {
             .apply(cap_value, now, config, open, closing);
         let ac = battery_ac_state(&self.battery.status);
         let idle = ac == Some("plugged");
-        if idle && !self.battery.plugged_idle {
-            let stored_since = match backend.call(
+        if !self.battery.charge_loaded {
+            let stored = match backend.call(
                 "battery",
                 "pluggedSinceStore.get",
                 &[Value::String("pluggedSince".to_string())],
             ) {
-                AppletEnvelope::Ok(Value::Number(number)) => number.as_f64(),
-                _ => None,
+                AppletEnvelope::Ok(Value::Number(number)) => {
+                    number.as_f64().unwrap_or(0.0).round() as i64
+                }
+                _ => 0,
             };
-            let since = stored_since.unwrap_or(now / 1000.0);
-            if stored_since.is_none() {
-                let _ = backend.call(
-                    "battery",
-                    "pluggedSinceStore.set",
-                    &[
-                        Value::String("pluggedSince".to_string()),
-                        Value::from(since.round() as i64),
-                    ],
-                );
-            }
-            self.battery.plugged_since = Some(since);
+            self.battery.charge_counter = ChargeCounter::new(stored);
+            self.battery.charge_loaded = true;
         }
-        if !idle {
-            self.battery.plugged_since = None;
-        }
-        self.battery.plugged_idle = idle;
+        let mut counter = self.battery.charge_counter.clone();
+        counter.observe(idle, wall_epoch_seconds(), &mut |value| {
+            let _ = backend.call(
+                "battery",
+                "pluggedSinceStore.set",
+                &[
+                    Value::String("pluggedSince".to_string()),
+                    Value::from(value),
+                ],
+            );
+        });
+        self.battery.charge_counter = counter;
+        self.battery.plugged_idle = self.battery.charge_counter.active();
         let level = crate::live_draw::battery_level_colour(
             config,
             self.battery.percentage,
@@ -1980,24 +2025,42 @@ impl LiveModels {
             config.timing.fade_easing,
         );
         self.wifi.glyph_fade.advance(now);
-        if let AppletEnvelope::Ok(value) = backend.call(
-            "network",
-            "netState",
-            &[serde_json::json!({
-                "floor": config.appearance.ring_colours.wifi_rate.get("floor").map(|c| c.alpha).unwrap_or(100000.0),
-                "windowSeconds": 30.0
-            })],
-        ) {
-            if let Some(down) = value.get("downRing").and_then(Value::as_f64) {
-                self.wifi.down_ring = down;
-            }
-            if let Some(up) = value.get("upRing").and_then(Value::as_f64) {
-                self.wifi.up_ring = up;
-            }
-        }
+        self.refresh_wifi_net(backend, config, now);
         self.wifi
             .step
             .set_spin(2, self.wifi.scanning || self.wifi.menu_scan, now);
+    }
+
+    fn refresh_wifi_net(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
+        let visible = !self.wifi.hidden;
+        let args = serde_json::json!({
+            "floor": config.appearance.wifi.floor,
+            "windowSeconds": config.appearance.wifi.window,
+        });
+        if let AppletEnvelope::Ok(value) = backend.call("network", "netState", &[args]) {
+            if let Some(down) = value.get("downRing").and_then(Value::as_f64) {
+                self.wifi.down_smoother.kick(
+                    down,
+                    now,
+                    config,
+                    WIFI_RING_SMOOTH_MS,
+                    RING_DEADBAND,
+                    visible,
+                );
+            }
+            if let Some(up) = value.get("upRing").and_then(Value::as_f64) {
+                self.wifi.up_smoother.kick(
+                    up,
+                    now,
+                    config,
+                    WIFI_RING_SMOOTH_MS,
+                    RING_DEADBAND,
+                    visible,
+                );
+            }
+            self.wifi.down_ring = self.wifi.down_smoother.value();
+            self.wifi.up_ring = self.wifi.up_smoother.value();
+        }
     }
 
     fn refresh_wifi(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
@@ -2171,6 +2234,12 @@ impl LiveModels {
         self.screengrab.hidden = !recording;
         self.screengrab.attention = recording;
         let _ = config;
+    }
+
+    /// True when a safety poll observed the recorder stop on its own.
+    pub fn screengrab_recording_ended(&self, backend: &mut Backend) -> bool {
+        let recording = call_bool(backend, "screengrab", "isRecording", &[]).unwrap_or(false);
+        self.screengrab.recording && !recording
     }
 
     fn refresh_power(&mut self, backend: &mut Backend, now: f64) {
@@ -2602,6 +2671,17 @@ pub fn panel_value_coord(geometry: &DockGeometry, x: f64, y: f64) -> f64 {
         Axis::Y => y,
         Axis::X => x,
     }
+}
+
+/// WiFi rate rings glide over this fixed span between 1.5 s net samples.
+pub const WIFI_RING_SMOOTH_MS: f64 = 500.0;
+const RING_DEADBAND: f64 = 2.0;
+
+fn wall_epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn step_value_from_coord(

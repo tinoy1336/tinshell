@@ -705,7 +705,8 @@ fn command_screengrab_capture(app: &mut DockApp, args: &[String]) -> Reply {
     let now = app.host_now_ms as f64;
     match app.run_capture(geometry.unwrap_or("select"), video, now, true) {
         crate::app::CaptureOutcome::Cancelled => Reply::text("cancelled"),
-        crate::app::CaptureOutcome::Saved { file, .. } => Reply::text(format!("saved: {file}")),
+        crate::app::CaptureOutcome::Pending { file, .. }
+        | crate::app::CaptureOutcome::Saved { file, .. } => Reply::text(format!("saved: {file}")),
         crate::app::CaptureOutcome::Failed { file } => {
             Reply::text(format!("error: capture failed: {file}"))
         }
@@ -748,12 +749,13 @@ impl DockApp {
             .clock
             .is_active(self.row.is_move_mode() || self.row.is_revealed());
         format!(
-            "clk active={active} move={} rev={} pill={} cur={} fade={:.2} reap=false mode={:?}",
+            "clk active={active} move={} rev={} pill={} cur={} fade={:.2} reap={} mode={:?}",
             self.row.is_move_mode(),
             self.row.is_revealed(),
             self.clock.panel_toggled,
             self.clock.cursor_in_overflow,
             self.clock.fade,
+            self.clock_timeline.reappear_pending(),
             self.typed_config.appearance.clock.mode
         )
     }
@@ -999,6 +1001,39 @@ mod tests {
     }
 
     #[test]
+    fn screen_capture_settles_visibility_and_schedules_backend() {
+        let (mut app, calls) = capture_app(Some("0,0 10x10"), true);
+        app.config.set_live("screengrab.showDock", json!(false));
+        app.sync_config();
+        assert_eq!(
+            invoke(
+                &mut app,
+                &["dock", "screengrab", "capture", "still", "fullscreen"]
+            ),
+            Reply::text("saved: /tmp/tinshell-capture-fixture.png")
+        );
+        assert!(!app.row.is_dock_visible());
+        assert!(app.capture_active);
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(member, _)| member == "takeStill")
+        );
+        app.tick(80);
+        assert!(app.row.is_dock_visible());
+        assert!(!app.capture_active);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(member, _)| member == "takeStill")
+        );
+    }
+
+    #[test]
     fn menu_commands_toggle_and_capture_respects_show_dock() {
         let mut app = app();
         assert_eq!(
@@ -1229,6 +1264,7 @@ mod tests {
             }));
         }
         app.backend = backend;
+        app.notify_command = std::path::PathBuf::from("/bin/true");
         (app, calls)
     }
 
@@ -1268,6 +1304,7 @@ mod tests {
             Reply::text("saved: /tmp/tinshell-capture-fixture.png")
         );
         assert_eq!(app.typed_config.screengrab.capture_mode, "window");
+        app.tick(1000);
         let recorded = calls.lock().unwrap().clone();
         assert!(recorded.iter().any(|(member, _)| member == "takeStill"));
         assert!(
@@ -1284,6 +1321,7 @@ mod tests {
             ),
             Reply::text("saved: /tmp/tinshell-capture-fixture.png")
         );
+        app.tick(80);
         assert!(app.models.screengrab.recording);
         assert!(
             calls
@@ -1299,8 +1337,35 @@ mod tests {
                 &mut app,
                 &["dock", "screengrab", "capture", "still", "fullscreen"]
             ),
-            Reply::text("error: capture failed: /tmp/tinshell-capture-fixture.png")
+            Reply::text("saved: /tmp/tinshell-capture-fixture.png")
         );
+        app.tick(1000);
+        assert!(!app.capture_active);
+    }
+
+    #[test]
+    fn clock_debug_reports_reappear_and_reappear_stamps_the_dial_time() {
+        let mut app = app();
+        app.apply_overflow_mode(crate::state::OverflowMode::Hide);
+        app.clock.cursor_in_overflow = true;
+        app.tick_with_clock(0, Some(crate::clock::DialTime::fixed(8, 0, 0)));
+        app.tick_with_clock(300, Some(crate::clock::DialTime::fixed(8, 0, 0)));
+        assert_eq!(app.clock.fade, 0.0);
+        app.clock.cursor_in_overflow = false;
+        app.tick_with_clock(400, Some(crate::clock::DialTime::fixed(8, 0, 0)));
+        let snapshot = app.clock_snapshot();
+        assert!(snapshot.contains("reap=true"), "{snapshot}");
+        app.clock_deadline_ms = Some(9_000);
+        let reappear_at = 400 + app.typed_config.appearance.clock.reappear_ms as u64;
+        app.tick_with_clock(reappear_at, Some(crate::clock::DialTime::fixed(9, 30, 45)));
+        assert_eq!(app.clock.time.second, 45);
+        assert!(app.clock.fade < 1.0);
+        assert!(app.clock_snapshot().contains("reap=false"));
+        app.tick_with_clock(
+            reappear_at + 300,
+            Some(crate::clock::DialTime::fixed(9, 30, 45)),
+        );
+        assert_eq!(app.clock.fade, 1.0);
     }
 
     #[test]

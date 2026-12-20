@@ -253,6 +253,9 @@ impl TouchDevices {
     }
 }
 
+/// Delay before a hover enter opens a panel; a press inside this window cancels it.
+pub const ENTER_OPEN_DELAY_MS: f64 = 60.0;
+
 /// Routed surface events the host forwards to applets and panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteEvent {
@@ -266,6 +269,15 @@ pub enum RouteEvent {
         from_touch: bool,
         origin: PanelOrigin,
     },
+}
+
+/// A hover enter waiting out the first-tap guard before it opens a panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingEnterOpen {
+    pub target: String,
+    pub x: f64,
+    pub y: f64,
+    pub deadline_ms: f64,
 }
 
 /// Router state for the dock's shared row surface.
@@ -287,6 +299,7 @@ pub struct SurfaceRouter {
     pub touch_press_at_ms: Option<f64>,
     pub now_ms: f64,
     pub focused: bool,
+    pub enter_open: Option<PendingEnterOpen>,
 }
 
 impl SurfaceRouter {
@@ -308,7 +321,21 @@ impl SurfaceRouter {
             touch_press_at_ms: None,
             now_ms: 0.0,
             focused: false,
+            enter_open: None,
         }
+    }
+
+    pub fn cancel_enter_open(&mut self) {
+        self.enter_open = None;
+    }
+
+    fn schedule_enter_open(&mut self, target: &str, x: f64, y: f64, now_ms: f64) {
+        self.enter_open = Some(PendingEnterOpen {
+            target: target.to_string(),
+            x,
+            y,
+            deadline_ms: now_ms + ENTER_OPEN_DELAY_MS,
+        });
     }
 
     /// Initialize the band from the row's displayed entries.
@@ -495,13 +522,14 @@ impl SurfaceRouter {
                     events.push(RouteEvent::Leave(old.clone()));
                     events.push(RouteEvent::HoverLeave(old));
                 }
+                self.cancel_enter_open();
                 self.hover_target = next.clone();
                 if let Some(name) = next {
                     if self.indicators_may_latch(config, px, py) {
                         events.push(RouteEvent::HoverEnter(name.clone()));
                     }
                     if self.hover_open_allowed(config, px, py, Some((px, py)), false) {
-                        events.push(RouteEvent::Enter(name));
+                        self.schedule_enter_open(&name, px, py, now_ms);
                     } else {
                         events.push(RouteEvent::Motion(name));
                     }
@@ -518,6 +546,7 @@ impl SurfaceRouter {
         name: &str,
         now_ms: f64,
     ) {
+        self.cancel_enter_open();
         if let Some(entry) = row.entry(name) {
             self.note_geometry_commit(now_ms);
             self.band_frozen = true;
@@ -531,6 +560,9 @@ impl SurfaceRouter {
 
     pub fn set_ghosted(&mut self, ghosted: bool, now_ms: f64) {
         self.ghosted = ghosted;
+        if ghosted {
+            self.cancel_enter_open();
+        }
         if ghosted {
             self.note_geometry_commit(now_ms);
         }
@@ -581,6 +613,7 @@ impl SurfaceRouter {
     }
 
     fn force_leave(&mut self) -> Vec<RouteEvent> {
+        self.cancel_enter_open();
         self.pending_open = None;
         self.last_pointer = None;
         let mut events = Vec::new();
@@ -622,7 +655,7 @@ impl SurfaceRouter {
                 events.push(RouteEvent::HoverEnter(target.clone()));
             }
             if allow_open {
-                events.push(RouteEvent::Enter(target));
+                self.schedule_enter_open(&target, x, y, now_ms);
             } else {
                 events.push(RouteEvent::Motion(target));
             }
@@ -658,10 +691,11 @@ impl SurfaceRouter {
             }
             self.hover_target = target.clone();
             self.pending_open = None;
+            self.cancel_enter_open();
             if let Some(name) = target {
                 events.push(RouteEvent::HoverEnter(name.clone()));
                 if self.hover_open_allowed(config, x, y, prev, from_touch) {
-                    events.push(RouteEvent::Enter(name));
+                    self.schedule_enter_open(&name, x, y, now_ms);
                 } else {
                     events.push(RouteEvent::Motion(name));
                 }
@@ -672,7 +706,7 @@ impl SurfaceRouter {
             {
                 self.pending_open = None;
                 events.push(RouteEvent::HoverEnter(name.clone()));
-                events.push(RouteEvent::Enter(name));
+                self.schedule_enter_open(&name, x, y, now_ms);
             } else {
                 events.push(RouteEvent::Motion(name));
             }
@@ -698,6 +732,7 @@ impl SurfaceRouter {
         now_ms: f64,
     ) -> Vec<RouteEvent> {
         self.now_ms = now_ms;
+        self.cancel_enter_open();
         if !self.in_bounds(row, config, x, y) {
             return Vec::new();
         }
@@ -753,6 +788,7 @@ impl SurfaceRouter {
         }
         self.hover_target = target.clone();
         self.pending_open = None;
+        self.cancel_enter_open();
         if let Some(name) = target {
             events.push(RouteEvent::HoverEnter(name.clone()));
             events.push(RouteEvent::Motion(name));
@@ -767,10 +803,24 @@ impl SurfaceRouter {
         self.hit(row, config, x, y).as_deref() == Some(name)
     }
 
-    /// Advance router time; hover opens emit no deferred events.
+    /// Advance router time and emit a deferred hover open once its guard elapsed.
     pub fn tick(&mut self, _row: &DockRow, _config: &DockConfig, now_ms: f64) -> Vec<RouteEvent> {
         self.now_ms = now_ms;
-        Vec::new()
+        let Some(pending) = self.enter_open.clone() else {
+            return Vec::new();
+        };
+        if now_ms + 1e-6 < pending.deadline_ms {
+            return Vec::new();
+        }
+        self.enter_open = None;
+        if self.hover_target.as_deref() == Some(pending.target.as_str())
+            && !self.touch_hover_blocked(now_ms)
+        {
+            let _ = (pending.x, pending.y);
+            vec![RouteEvent::Enter(pending.target)]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Record window focus state.
@@ -781,7 +831,7 @@ impl SurfaceRouter {
     }
 
     pub fn next_deadline_ms(&self) -> Option<f64> {
-        None
+        self.enter_open.as_ref().map(|pending| pending.deadline_ms)
     }
 
     pub fn route_state_debug(&self, row: &DockRow, config: &DockConfig) -> String {
@@ -964,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_hover_opens_immediately_and_press_opens_explicitly() {
+    fn pointer_hover_defers_open_by_sixty_ms_and_press_cancels_it() {
         let (config, row, mut router) = row_fixture();
         let icon_size = config.layout.icon_size;
         let slot = row.entry("wifi").unwrap().slot - router.band_start;
@@ -972,10 +1022,23 @@ mod tests {
         let y = config.layout.pill_height - icon_size / 2.0;
         let events = router.route_enter(&row, &config, x, y, InputSource::Pointer, 300.0);
         assert!(events.contains(&RouteEvent::HoverEnter("wifi".into())));
-        assert!(events.contains(&RouteEvent::Enter("wifi".into())));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
+        assert_eq!(router.next_deadline_ms(), Some(360.0));
+        assert!(router.tick(&row, &config, 359.0).is_empty());
+        let opened = router.tick(&row, &config, 360.0);
+        assert_eq!(opened, vec![RouteEvent::Enter("wifi".into())]);
         assert!(router.next_deadline_ms().is_none());
 
-        router.route_enter(&row, &config, x, y, InputSource::Pointer, 400.0);
+        let events = router.route_enter(&row, &config, x, y, InputSource::Pointer, 400.0);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
         let press = router.route_press(&row, &config, x, y, InputSource::Pointer, 410.0);
         assert_eq!(
             press,
@@ -986,6 +1049,62 @@ mod tests {
             }]
         );
         assert!(router.tick(&row, &config, 600.0).is_empty());
+        assert!(router.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn hover_enter_cancels_on_leave_and_target_change() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 300.0);
+        assert!(router.next_deadline_ms().is_some());
+        router.route_leave(InputSource::Pointer, 310.0);
+        assert!(router.tick(&row, &config, 400.0).is_empty());
+        assert!(router.next_deadline_ms().is_none());
+
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 500.0);
+        let other = row.entry("workspaces").unwrap().slot - router.band_start;
+        let next_x = other + icon_size / 2.0;
+        router.route_motion(&row, &config, next_x, y, InputSource::Pointer, 520.0);
+        assert!(
+            !router
+                .tick(&row, &config, 570.0)
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
+        let opened = router.tick(&row, &config, 580.0);
+        assert_eq!(opened, vec![RouteEvent::Enter("workspaces".into())]);
+        assert!(router.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn touch_first_tap_press_before_deferred_enter_never_opens() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let x = slot + icon_size / 2.0;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 300.0);
+        assert!(router.next_deadline_ms().is_some());
+        let press = router.route_press(&row, &config, x, y, InputSource::Touch, 310.0);
+        assert_eq!(
+            press,
+            vec![RouteEvent::PressOpen {
+                name: "wifi".into(),
+                from_touch: true,
+                origin: PanelOrigin::Touch
+            }]
+        );
+        let events = router.tick(&row, &config, 400.0);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
+        assert!(router.next_deadline_ms().is_none());
     }
 
     #[test]

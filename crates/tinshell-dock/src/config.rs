@@ -294,6 +294,13 @@ pub struct ClockConfig {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WifiConfig {
+    pub floor: f64,
+    pub window: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppearanceConfig {
     pub disc: ConfigColour,
     pub unfilled: ConfigColour,
@@ -312,6 +319,7 @@ pub struct AppearanceConfig {
     pub ring_colours: RingColours,
     pub step_colours: StepColours,
     pub thresholds: Thresholds,
+    pub wifi: WifiConfig,
     pub menu: MenuConfig,
     pub recording_colour: ConfigColour,
     pub clock: ClockConfig,

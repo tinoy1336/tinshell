@@ -218,6 +218,20 @@ fn draw_glyph_box(
     colour: ConfigColour,
     alpha: f64,
 ) {
+    draw_glyph_box_rotated(canvas, config, rect, text, size, colour, alpha, 0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_box_rotated(
+    canvas: &Canvas,
+    config: &DockConfig,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: ConfigColour,
+    alpha: f64,
+    angle: f64,
+) {
     let family = config.fonts.family.clone();
     draw_recorded(canvas, rect.x, rect.y, rect.width, rect.height, |cr| {
         cr.select_font_face(&family, FontSlant::Normal, FontWeight::Normal);
@@ -227,12 +241,19 @@ fn draw_glyph_box(
         };
         let w = rect.width.min(rect.height);
         let h = w;
+        let _ = cr.save();
+        if angle.abs() > 0.001 {
+            cr.translate(w / 2.0, h / 2.0);
+            cr.rotate(-angle);
+            cr.translate(-w / 2.0, -h / 2.0);
+        }
         cr.move_to(
             w / 2.0 - ext.width() / 2.0 - ext.x_bearing(),
             h / 2.0 - ext.height() / 2.0 - ext.y_bearing(),
         );
         cr.set_source_rgba(colour.rgb[0], colour.rgb[1], colour.rgb[2], alpha);
         let _ = cr.show_text(text);
+        let _ = cr.restore();
     });
 }
 
@@ -330,8 +351,10 @@ fn draw_menu_row(
     status_role: Role,
     row_hovered: bool,
     clip_runs: bool,
+    spinner_angle: f64,
 ) {
     let menu = &config.appearance.menu;
+    let spinner_glyph = &config.appearance.icons.menu_spinner;
     let text_colour = colour(config, if muted { Role::Muted } else { Role::Text });
     let glyph_size = menu.emoji_size;
     let content_left = row_rect.x + ROW_L;
@@ -344,7 +367,12 @@ fn draw_menu_row(
             glyph_size,
             glyph_size,
         );
-        draw_glyph_box(
+        let angle = if emoji == spinner_glyph {
+            spinner_angle
+        } else {
+            0.0
+        };
+        draw_glyph_box_rotated(
             canvas,
             config,
             box_rect,
@@ -356,6 +384,7 @@ fn draw_menu_row(
                 if muted { Role::Muted } else { Role::Text },
                 row_hovered,
             ),
+            angle,
         );
         cursor += glyph_size + 14.0;
     }
@@ -371,7 +400,12 @@ fn draw_menu_row(
                 status_box_width(),
                 glyph_size,
             );
-            draw_glyph_box(
+            let angle = if glyph == spinner_glyph {
+                spinner_angle
+            } else {
+                0.0
+            };
+            draw_glyph_box_rotated(
                 canvas,
                 config,
                 box_rect,
@@ -383,6 +417,7 @@ fn draw_menu_row(
                     if muted { Role::Muted } else { Role::Text },
                     row_hovered,
                 ),
+                angle,
             );
             right = box_rect.x;
         }
@@ -636,7 +671,14 @@ fn draw_password_entry_row(
     );
 }
 
-fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, clip_runs: bool) {
+fn draw_row(
+    canvas: &Canvas,
+    config: &DockConfig,
+    row_rect: Rect,
+    row: &Row,
+    clip_runs: bool,
+    spinner_angle: f64,
+) {
     let menu = &config.appearance.menu;
     match &row.kind {
         RowKind::Menu {
@@ -688,6 +730,7 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
                 *status_role,
                 row.hovered,
                 clip_runs,
+                spinner_angle,
             );
         }
         RowKind::Info { text, role } => {
@@ -704,7 +747,29 @@ fn draw_row(canvas: &Canvas, config: &DockConfig, row_rect: Rect, row: &Row, cli
                 clip_runs,
             );
         }
-        RowKind::Spinner => {}
+        RowKind::Spinner => {
+            if spinner_angle.abs() <= 0.001 {
+                return;
+            }
+            let glyph_size = 20.0;
+            let box_rect = Rect::new(
+                row_rect.x + ROW_L,
+                row_rect.y + (row_rect.height - glyph_size) / 2.0,
+                glyph_size,
+                glyph_size,
+            );
+            let text_colour = colour(config, Role::Text);
+            draw_glyph_box_rotated(
+                canvas,
+                config,
+                box_rect,
+                &config.appearance.icons.menu_spinner,
+                glyph_size,
+                text_colour,
+                text_colour.alpha.min(1.0),
+                spinner_angle,
+            );
+        }
         RowKind::Entry {
             label,
             label_is_emoji,
@@ -781,6 +846,31 @@ pub(crate) fn draw_shell_menu_content(
     scrollbar_range: (f64, f64),
     clip_runs: bool,
 ) {
+    draw_shell_menu_content_rotated(
+        canvas,
+        config,
+        rows,
+        panel,
+        scroll,
+        scrollbar,
+        scrollbar_range,
+        clip_runs,
+        0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_shell_menu_content_rotated(
+    canvas: &Canvas,
+    config: &DockConfig,
+    rows: &[Row],
+    panel: Rect,
+    scroll: f64,
+    scrollbar: bool,
+    scrollbar_range: (f64, f64),
+    clip_runs: bool,
+    spinner_angle: f64,
+) {
     let menu = &config.appearance.menu;
     fill_rounded(
         canvas,
@@ -801,7 +891,7 @@ pub(crate) fn draw_shell_menu_content(
             continue;
         }
         let row_rect = Rect::new(panel.x + MENU_PAD, y, row_width, ROW_HEIGHT);
-        draw_row(canvas, config, row_rect, row, clip_runs);
+        draw_row(canvas, config, row_rect, row, clip_runs, spinner_angle);
     }
     let _ = cr.restore();
     if scrollbar {
@@ -1084,6 +1174,7 @@ pub struct MenuBinding {
 pub(crate) struct MenuModel {
     pub(crate) rows: Vec<Row>,
     pub(crate) bindings: Vec<MenuBinding>,
+    pub(crate) spinner_angle: f64,
 }
 
 impl MenuModel {
@@ -1091,6 +1182,7 @@ impl MenuModel {
     pub(crate) fn painted_fingerprint(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.rows.len().hash(&mut hasher);
+        self.spinner_angle.to_bits().hash(&mut hasher);
         for row in &self.rows {
             row.hovered.hash(&mut hasher);
             hash_row_kind(&mut hasher, &row.kind);
@@ -1224,10 +1316,20 @@ pub(crate) fn wifi_menu_model(
     view: &WifiMenuView,
     hovered_row: Option<usize>,
 ) -> MenuModel {
+    wifi_menu_model_at(config, view, hovered_row, 0.0)
+}
+
+pub(crate) fn wifi_menu_model_at(
+    config: &DockConfig,
+    view: &WifiMenuView,
+    hovered_row: Option<usize>,
+    spinner_angle: f64,
+) -> MenuModel {
     let icons = &config.appearance.icons;
     let mut model = MenuModel {
         rows: Vec::new(),
         bindings: Vec::new(),
+        spinner_angle,
     };
     if let Some(error) = &view.error {
         push_menu_row(
@@ -1386,10 +1488,20 @@ pub(crate) fn bluetooth_menu_model(
     view: &BluetoothMenuView,
     hovered_row: Option<usize>,
 ) -> MenuModel {
+    bluetooth_menu_model_at(config, view, hovered_row, 0.0)
+}
+
+pub(crate) fn bluetooth_menu_model_at(
+    config: &DockConfig,
+    view: &BluetoothMenuView,
+    hovered_row: Option<usize>,
+    spinner_angle: f64,
+) -> MenuModel {
     let icons = &config.appearance.icons;
     let mut model = MenuModel {
         rows: Vec::new(),
         bindings: Vec::new(),
+        spinner_angle,
     };
     if !view.enabled {
         push_menu_row(
@@ -1515,6 +1627,7 @@ pub(crate) fn screengrab_settings_model(
     let mut model = MenuModel {
         rows: Vec::new(),
         bindings: Vec::new(),
+        spinner_angle: 0.0,
     };
     let on_off = |value: bool| if value { "On" } else { "Off" }.to_string();
     let entry_row = |label: &str,
@@ -1815,17 +1928,28 @@ fn scrollbar_range(config: &DockConfig, rows: usize) -> (bool, (f64, f64)) {
 }
 
 /// Render one live menu panel with scroll offset into a surface.
-pub(crate) fn render_menu_surface(
+pub(crate) fn render_menu_surface_rotated(
     config: &DockConfig,
     rows: &[Row],
     scroll: f64,
     scale: f64,
+    spinner_angle: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let panel = shell_menu_panel(config, rows)?;
     let (scrollbar, range) = scrollbar_range(config, rows.len());
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
-        draw_shell_menu_content(canvas, config, rows, panel, scroll, scrollbar, range, false);
+        draw_shell_menu_content_rotated(
+            canvas,
+            config,
+            rows,
+            panel,
+            scroll,
+            scrollbar,
+            range,
+            false,
+            spinner_angle,
+        );
     })
 }
 

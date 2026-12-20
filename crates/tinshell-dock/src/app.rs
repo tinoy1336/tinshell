@@ -23,14 +23,17 @@ use tinshell_ipc::applets::AppletEnvelope;
 use tinshell_ui::{Key as UiKey, Modifiers as UiModifiers};
 
 use crate::applet_live::{ClockLaneState, ClockTransient, LiveCommitQueue, LiveModels};
-use crate::clock::{ClockState, ClockTimeline, DialTime, NotchBand, ReadoutSource};
+use crate::clock::{
+    ClockState, ClockTimeline, DialTextIdentity, DialTextState, DialTime, NotchBand, NotchLayer,
+    NotchRunState, ReadoutSource, TextLayer,
+};
 use crate::commands;
 use crate::config::{self, ClockMode, DockConfig};
 use crate::fade::{FADE_MS, Fade};
 use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
-use crate::live::{LiveApplet, LiveState, growth_oh};
+use crate::live::{ElementFade, LiveApplet, LiveState, growth_oh};
 use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
@@ -121,8 +124,22 @@ impl MenuState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureOutcome {
     Cancelled,
+    Pending { file: String, video: bool },
     Saved { file: String, video: bool },
     Failed { file: String },
+}
+
+/// Delay the capture waits after hiding the dock so the compositor presents it.
+pub const CAPTURE_HIDE_SETTLE_MS: f64 = 80.0;
+
+#[derive(Debug, Clone)]
+pub struct PendingCapture {
+    pub video: bool,
+    pub geo: Option<String>,
+    pub file: String,
+    pub copy: bool,
+    pub due_ms: u64,
+    pub started_ms: f64,
 }
 
 /// One dock instance: config, runtime state, applet backend, row model and
@@ -144,6 +161,9 @@ pub struct DockApp {
     pub models: LiveModels,
     pub live_commits: LiveCommitQueue,
     pub clock_lanes: ClockLaneState,
+    pub clock_notch_fade: ElementFade<NotchRunState>,
+    pub clock_text_fade: ElementFade<DialTextState>,
+    pub menu_spinner: crate::live::SpinnerState,
     pub scene_fingerprint: u64,
     pub pill_fingerprint: u64,
     pub menu_fingerprint: u64,
@@ -170,6 +190,10 @@ pub struct DockApp {
     pub outputs: BTreeMap<OutputId, OutputInfo>,
     pub selected_output: Option<OutputId>,
     pub output_origin: (i32, i32),
+    pub pending_capture: Option<PendingCapture>,
+    pub capture_active: bool,
+    pub notify_command: PathBuf,
+    pub route_command: PathBuf,
     pub(crate) wl_copy_command: PathBuf,
 }
 
@@ -233,6 +257,9 @@ impl DockApp {
             models: LiveModels::new(),
             live_commits: LiveCommitQueue::default(),
             clock_lanes: ClockLaneState::default(),
+            clock_notch_fade: ElementFade::new(),
+            clock_text_fade: ElementFade::new(),
+            menu_spinner: crate::live::SpinnerState::new(),
             scene_fingerprint: 0,
             pill_fingerprint: 0,
             menu_fingerprint: 0,
@@ -259,6 +286,10 @@ impl DockApp {
             outputs: BTreeMap::new(),
             selected_output: None,
             output_origin: (0, 0),
+            pending_capture: None,
+            capture_active: false,
+            notify_command: PathBuf::from("notify-send"),
+            route_command: PathBuf::from("tinshell-route"),
             wl_copy_command: PathBuf::from("wl-copy"),
         };
         // The inhibitor handle dies with the process, so re-apply the stored
@@ -928,10 +959,30 @@ impl DockApp {
             0.0
         };
         let caret_angle = self.row.overflow_caret_rot();
+        let screengrab_parked = self.row.is_move_mode()
+            || !self.row.is_dock_visible()
+            || self
+                .row
+                .entry("screengrab")
+                .is_none_or(|entry| entry.hidden || entry.suppressed);
+        let recording_pulse = if self.models.screengrab.attention && screengrab_parked {
+            let period = config.timing.recording_blink.max(1.0);
+            let elapsed = self
+                .models
+                .screengrab
+                .start_ms
+                .map(|start| self.current_host_now_ms() as f64 - start)
+                .unwrap_or(0.0)
+                .max(0.0);
+            Some(0.5 + 0.5 * (std::f64::consts::TAU * elapsed / period).sin())
+        } else {
+            None
+        };
         let icon = crate::live::StepIcon::Overflow {
             clock_fade,
             caret_angle,
             clock: self.clock.clone(),
+            recording_pulse,
         };
         crate::render::StepSample {
             key: "overflow".to_string(),
@@ -1033,6 +1084,8 @@ impl DockApp {
         transient_live
             || self.clock_lanes.battery_smoother.moving()
             || self.clock_lanes.transient_smoother.moving()
+            || self.clock_notch_fade.is_animating()
+            || self.clock_text_fade.is_animating()
     }
 
     /// Compare readings against the dial lanes and arm transient readouts.
@@ -1156,8 +1209,40 @@ impl DockApp {
         state.panel_toggled = self.clock.panel_toggled;
         state.cursor_in_overflow = self.clock.cursor_in_overflow;
         state.notch = self.clock.notch.clone();
+        let identity = match self.clock_timeline.readout_source() {
+            Some(source) => DialTextIdentity::Readout(source),
+            None => DialTextIdentity::Time,
+        };
+        let lines = match state.readout.clone() {
+            Some(readout) => vec![readout],
+            None => match config.appearance.clock.digital_layout {
+                crate::config::ClockLayout::OneLine => {
+                    vec![format!("{}:{}", state.time.hh, state.time.mm)]
+                }
+                crate::config::ClockLayout::Stacked => {
+                    vec![state.time.hh.clone(), state.time.mm.clone()]
+                }
+            },
+        };
+        self.clock_text_fade.set_state(
+            DialTextState { lines, identity },
+            now,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.clock_text_fade.advance(now);
         self.clock = state;
         self.update_clock_dial(now);
+        self.clock.text_layers = Some(
+            self.clock_text_fade
+                .layers()
+                .into_iter()
+                .map(|(state, alpha)| TextLayer {
+                    lines: state.lines,
+                    alpha,
+                })
+                .collect(),
+        );
     }
 
     /// Publish the dial rim bands for the current mode and transient lane.
@@ -1166,6 +1251,7 @@ impl DockApp {
         let readout_mode = self.row.mode() != OverflowMode::Show;
         if !readout_mode {
             self.clock.notch = None;
+            self.clock.notch_layers = None;
             return;
         }
         let transient = self
@@ -1173,38 +1259,64 @@ impl DockApp {
             .transient
             .as_ref()
             .filter(|transient| now_ms <= transient.until_ms);
-        if let Some(transient) = transient {
+        let (value, bands) = if let Some(transient) = transient {
             let value = if self.clock_lanes.transient_smoother.seeded() {
                 self.clock_lanes.transient_smoother.value()
             } else {
                 transient.value
             };
-            self.clock.notch = Some((
+            (
                 value,
                 vec![NotchBand {
                     start: 0.0,
                     end: 100.0,
                     colour: transient.colour,
                 }],
-            ));
-            return;
-        }
-        let percentage = self.models.battery.percentage;
-        let value = if self.clock_lanes.battery_smoother.seeded() {
-            self.clock_lanes.battery_smoother.value()
+            )
         } else {
-            percentage
+            let percentage = self.models.battery.percentage;
+            let value = if self.clock_lanes.battery_smoother.seeded() {
+                self.clock_lanes.battery_smoother.value()
+            } else {
+                percentage
+            };
+            let cap = if self.models.battery.cap_verified {
+                self.models.battery.cap
+            } else {
+                None
+            };
+            let bands = crate::live_draw::battery_bands(
+                &config,
+                percentage,
+                &self.models.battery.status,
+                cap,
+            )
+            .into_iter()
+            .map(|(start, end, colour)| NotchBand { start, end, colour })
+            .collect();
+            (value, bands)
         };
-        let cap = if self.models.battery.cap_verified {
-            self.models.battery.cap
-        } else {
-            None
-        };
-        let bands =
-            crate::live_draw::battery_bands(&config, percentage, &self.models.battery.status, cap)
+        self.clock_notch_fade.set_state(
+            NotchRunState {
+                value,
+                bands: bands.clone(),
+            },
+            now_ms,
+            config.timing.fade_anim,
+            config.timing.fade_easing,
+        );
+        self.clock_notch_fade.advance(now_ms);
+        self.clock.notch_layers = Some(
+            self.clock_notch_fade
+                .layers()
                 .into_iter()
-                .map(|(start, end, colour)| NotchBand { start, end, colour })
-                .collect();
+                .map(|(run, alpha)| NotchLayer {
+                    value: run.value,
+                    bands: run.bands,
+                    alpha,
+                })
+                .collect(),
+        );
         self.clock.notch = Some((value, bands));
     }
 
@@ -1280,15 +1392,17 @@ impl DockApp {
     /// overlay and closed shell.
     pub(crate) fn live_menu_model(&self) -> Option<crate::menu::MenuModel> {
         match self.menus.open? {
-            MenuKind::Wifi => Some(crate::menu::wifi_menu_model(
+            MenuKind::Wifi => Some(crate::menu::wifi_menu_model_at(
                 &self.typed_config,
                 &self.models.wifi.menu_view(),
                 self.menus.hovered_row,
+                self.menu_spinner.angle(),
             )),
-            MenuKind::Bluetooth => Some(crate::menu::bluetooth_menu_model(
+            MenuKind::Bluetooth => Some(crate::menu::bluetooth_menu_model_at(
                 &self.typed_config,
                 &self.models.bluetooth.menu_view(),
                 self.menus.hovered_row,
+                self.menu_spinner.angle(),
             )),
             MenuKind::ScreengrabSettings => Some(crate::menu::screengrab_settings_model(
                 &self.typed_config,
@@ -1297,6 +1411,26 @@ impl DockApp {
             )),
             MenuKind::ScreengrabCapture => None,
         }
+    }
+
+    pub fn menu_spinner_active(&self) -> bool {
+        match self.menus.open {
+            Some(MenuKind::Wifi) => self.models.wifi.connecting.is_some(),
+            Some(MenuKind::Bluetooth) => {
+                self.models.bluetooth.busy_path.is_some()
+                    || (self.models.bluetooth.discovering
+                        && self.models.bluetooth.devices.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Advance the shared menu spinner angle and its active/idle state.
+    pub fn update_menu_spinner(&mut self, now_ms: u64) {
+        let now = now_ms as f64;
+        let active = self.menu_spinner_active();
+        self.menu_spinner.set_spinning(active, now);
+        self.menu_spinner.tick(now);
     }
 
     /// Prepare live menu data and poll timing after a menu opens.
@@ -1347,6 +1481,7 @@ impl DockApp {
         self.backend_poll_deadlines.remove("wifiMenu");
         self.backend_poll_deadlines.remove("bluetoothMenu");
         self.menus.close();
+        self.update_menu_spinner(_now_ms);
     }
 
     /// Update the input-region panel rect from the current menu model.
@@ -1799,6 +1934,7 @@ impl DockApp {
             AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
             _ => None,
         };
+        let mut window_fallback = false;
         if choice == "window" && geo.is_none() {
             geo = match self.backend.call(
                 "screengrab",
@@ -1808,6 +1944,7 @@ impl DockApp {
                 AppletEnvelope::Ok(Value::String(geo)) => Some(geo),
                 _ => None,
             };
+            window_fallback = true;
         }
         if choice == "select" && geo.is_none() {
             self.close_menu(self.host_now_ms);
@@ -1847,36 +1984,154 @@ impl DockApp {
                 format!("{dir}/capture-{stamp}.{ext}")
             }
         };
-        let geo_value = geo.map(Value::String).unwrap_or(Value::Null);
-        if video {
-            let _ = self.backend.call(
+        if window_fallback {
+            self.spawn_capture_notice(
+                "Screen capture",
+                "No focused window — captured the monitor",
+                &[],
+            );
+        }
+        self.close_menu(self.host_now_ms);
+        self.capture_active = true;
+        self.sync_capture_visibility(now);
+        let due_ms = self
+            .host_now_ms
+            .saturating_add(CAPTURE_HIDE_SETTLE_MS.ceil().max(0.0) as u64);
+        self.pending_capture = Some(PendingCapture {
+            video,
+            geo,
+            file: file.clone(),
+            copy: copy_to_clipboard,
+            due_ms,
+            started_ms: now,
+        });
+        CaptureOutcome::Pending { file, video }
+    }
+
+    pub(crate) fn sync_capture_visibility(&mut self, now_ms: f64) {
+        let visible = self.typed_config.screengrab.show_dock || !self.capture_active;
+        self.row.set_dock_visible(visible, now_ms);
+        self.router.set_ghosted(!visible, now_ms);
+        self.scene_dirty = true;
+        self.refresh_live_samples();
+    }
+
+    fn spawn_capture_notice(&self, summary: &str, body: &str, actions: &[(&str, &str)]) {
+        if !self.typed_config.screengrab.notify {
+            return;
+        }
+        let program = self.notify_command.clone();
+        let route = self.route_command.clone();
+        let summary = summary.to_string();
+        let body = body.to_string();
+        let actions: Vec<(String, String)> = actions
+            .iter()
+            .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
+            .collect();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(&program);
+            cmd.args(["-a", "ScreenGrab"]);
+            for (id, label) in &actions {
+                cmd.arg(format!("--action={id}={label}"));
+            }
+            cmd.arg(&summary).arg(&body);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let Ok(mut child) = cmd.spawn() else {
+                return;
+            };
+            if actions.is_empty() {
+                let _ = child.wait();
+                return;
+            }
+            let output = child.wait_with_output();
+            let action = output
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            let route_args: Option<Vec<String>> = match action.as_str() {
+                "annotate" => Some(vec![
+                    "annotate".to_string(),
+                    "open".to_string(),
+                    body.clone(),
+                ]),
+                "preview" => Some(vec!["media".to_string(), "new".to_string(), body.clone()]),
+                _ => None,
+            };
+            if let Some(args) = route_args {
+                let _ = Command::new(&route)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
+    }
+
+    pub(crate) fn tick_pending_capture(&mut self, now_ms: u64) -> bool {
+        let Some(pending) = self.pending_capture.clone() else {
+            return false;
+        };
+        if now_ms < pending.due_ms {
+            return false;
+        }
+        self.pending_capture = None;
+        let now = pending.started_ms;
+        let geo_value = pending
+            .geo
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        if pending.video {
+            let result = self.backend.call(
                 "screengrab",
                 "startRecording",
-                &[geo_value, Value::String(file.clone())],
+                &[geo_value, Value::String(pending.file.clone())],
             );
-            self.models.screengrab.recording = true;
-            self.models.screengrab.start_ms = Some(now);
-            self.models.screengrab.hidden = false;
-            self.close_menu(self.host_now_ms);
-            return CaptureOutcome::Saved { file, video: true };
-        }
-        let ok = matches!(
-            self.backend.call(
-                "screengrab",
-                "takeStill",
-                &[geo_value, Value::String(file.clone())],
-            ),
-            AppletEnvelope::Ok(Value::Bool(true))
-        );
-        self.close_menu(self.host_now_ms);
-        if ok {
-            if copy_to_clipboard {
-                self.copy_capture_to_clipboard(&file);
+            match result {
+                AppletEnvelope::Ok(_) => {
+                    self.models.screengrab.recording = true;
+                    self.models.screengrab.start_ms = Some(now);
+                    self.models.screengrab.hidden = false;
+                    self.models.screengrab.attention = true;
+                    self.spawn_capture_notice("Recording started", &pending.file, &[]);
+                }
+                AppletEnvelope::Error(_) => {
+                    self.capture_active = false;
+                    self.sync_capture_visibility(now);
+                    self.spawn_capture_notice("Recording failed", &pending.file, &[]);
+                }
             }
-            CaptureOutcome::Saved { file, video: false }
         } else {
-            CaptureOutcome::Failed { file }
+            let ok = matches!(
+                self.backend.call(
+                    "screengrab",
+                    "takeStill",
+                    &[geo_value, Value::String(pending.file.clone())],
+                ),
+                AppletEnvelope::Ok(Value::Bool(true))
+            );
+            self.capture_active = false;
+            self.sync_capture_visibility(now);
+            if ok {
+                if pending.copy {
+                    self.copy_capture_to_clipboard(&pending.file);
+                }
+                self.spawn_capture_notice(
+                    "Screenshot saved",
+                    &pending.file,
+                    &[("annotate", "Annotate"), ("preview", "Preview")],
+                );
+            } else {
+                self.spawn_capture_notice("Screenshot failed", "grim exited non-zero", &[]);
+            }
         }
+        self.scene_dirty = true;
+        self.sync_model_visibility();
+        self.refresh_live_samples();
+        true
     }
 
     fn copy_capture_to_clipboard(&self, file: &str) {
@@ -2156,6 +2411,34 @@ fn hash_clock_state<H: Hasher>(hasher: &mut H, clock: &ClockState) {
         }
         None => 0u8.hash(hasher),
     }
+    match &clock.notch_layers {
+        Some(layers) => {
+            1u8.hash(hasher);
+            layers.len().hash(hasher);
+            for layer in layers {
+                hash_f64(hasher, layer.value);
+                hash_f64(hasher, layer.alpha);
+                for band in &layer.bands {
+                    hash_f64(hasher, band.start);
+                    hash_f64(hasher, band.end);
+                    hash_colour(hasher, band.colour);
+                }
+            }
+        }
+        None => 0u8.hash(hasher),
+    }
+    match &clock.text_layers {
+        Some(layers) => {
+            1u8.hash(hasher);
+            layers.len().hash(hasher);
+            for layer in layers {
+                layer.lines.hash(hasher);
+                hash_f64(hasher, layer.alpha);
+            }
+        }
+        None => 0u8.hash(hasher),
+    }
+    hash_option_f64(hasher, clock.recording_pulse);
 }
 
 fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
@@ -2220,11 +2503,13 @@ fn hash_step_icon<H: Hasher>(hasher: &mut H, icon: &crate::live::StepIcon) {
             clock_fade,
             caret_angle,
             clock,
+            recording_pulse,
         } => {
             8u8.hash(hasher);
             hash_f64(hasher, *clock_fade);
             hash_f64(hasher, *caret_angle);
             hash_clock_state(hasher, clock);
+            hash_option_f64(hasher, *recording_pulse);
         }
         StepIcon::None => 9u8.hash(hasher),
     }
@@ -3002,6 +3287,7 @@ mod tests {
 
         let mut app = app("copy");
         app.wl_copy_command = stub.clone();
+        app.notify_command = std::path::PathBuf::from("/bin/true");
         let mut backend = Backend::empty();
         for name in ["screengrab", "screengrab-naming"] {
             backend.register_domain(Box::new(CopyDomain {
@@ -3014,8 +3300,9 @@ mod tests {
 
         assert!(matches!(
             app.run_capture("fullscreen", false, 0.0, true),
-            CaptureOutcome::Saved { video: false, .. }
+            CaptureOutcome::Pending { video: false, .. }
         ));
+        app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !log.exists() || !payload.exists() {
             assert!(std::time::Instant::now() < deadline, "wl-copy stub ran");
@@ -3030,15 +3317,17 @@ mod tests {
 
         assert!(matches!(
             app.run_capture("fullscreen", false, 0.0, false),
-            CaptureOutcome::Saved { video: false, .. }
+            CaptureOutcome::Pending { video: false, .. }
         ));
+        app.tick(200);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!log.exists());
 
         assert!(matches!(
             app.run_capture("fullscreen", true, 0.0, true),
-            CaptureOutcome::Saved { video: true, .. }
+            CaptureOutcome::Pending { video: true, .. }
         ));
+        app.tick(400);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!log.exists());
 
@@ -3053,8 +3342,9 @@ mod tests {
         app.backend = backend;
         assert!(matches!(
             app.run_capture("fullscreen", false, 0.0, true),
-            CaptureOutcome::Failed { .. }
+            CaptureOutcome::Pending { video: false, .. }
         ));
+        app.tick(600);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!log.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3179,5 +3469,557 @@ mod tests {
         assert_eq!(app.models.workspaces.active, 7);
         assert!(app.models.wifi.enabled && app.models.wifi.connected);
         assert_eq!(app.models.wifi.glyph_name(), "wifiConnectedStrong");
+    }
+
+    #[test]
+    fn wifi_net_arm_uses_configured_scale_and_glides_rings() {
+        use std::sync::{Arc, Mutex};
+        struct NetDomain {
+            calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+            down: Arc<Mutex<f64>>,
+            up: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for NetDomain {
+            fn name(&self) -> &'static str {
+                "network"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["netState"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                self.calls.lock().unwrap().push((
+                    member.to_string(),
+                    args.first().cloned().unwrap_or_default(),
+                ));
+                Ok(serde_json::json!({
+                    "downRing": *self.down.lock().unwrap(),
+                    "upRing": *self.up.lock().unwrap()
+                }))
+            }
+        }
+        struct WifiDomain {
+            calls: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        }
+        impl tinshell_applets::domains::Domain for WifiDomain {
+            fn name(&self) -> &'static str {
+                "wifi"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["wifiStatus"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((member.to_string(), serde_json::Value::Null));
+                Ok(serde_json::json!({
+                    "enabled": true, "connected": true, "signal": 80, "connectivity": "full"
+                }))
+            }
+        }
+        let mut app = app("wifi-net");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(Mutex::new(10.0));
+        let up = Arc::new(Mutex::new(20.0));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(NetDomain {
+            calls: calls.clone(),
+            down: down.clone(),
+            up: up.clone(),
+        }));
+        backend.register_domain(Box::new(WifiDomain {
+            calls: calls.clone(),
+        }));
+        app.backend = backend;
+        app.models.wifi.down_smoother = crate::live::RingSmoother::new();
+        app.models.wifi.up_smoother = crate::live::RingSmoother::new();
+        app.typed_config.appearance.wifi.floor = 1234.0;
+        app.typed_config.appearance.wifi.window = 12.0;
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "wifi", 0, None, None);
+        assert_eq!(app.models.wifi.down_ring, 10.0);
+        assert_eq!(app.models.wifi.up_ring, 20.0);
+        calls.lock().unwrap().clear();
+        *down.lock().unwrap() = 80.0;
+        *up.lock().unwrap() = 60.0;
+        app.models
+            .refresh_group(&mut app.backend, &config, "wifi.net", 1500, None, None);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "only network netState refreshes");
+        assert_eq!(recorded[0].0, "netState");
+        assert_eq!(recorded[0].1["floor"], serde_json::json!(1234.0));
+        assert_eq!(recorded[0].1["windowSeconds"], serde_json::json!(12.0));
+        assert!(app.models.wifi.down_smoother.is_running());
+        assert_eq!(app.models.wifi.down_smoother.value(), 10.0);
+        let mut intermediate = 0usize;
+        while let Some(next) = app.models.wifi.down_smoother.next_deadline_ms() {
+            app.models
+                .wifi
+                .down_smoother
+                .tick(next, &config, 500.0, true);
+            if app.models.wifi.down_smoother.value() > 10.0
+                && app.models.wifi.down_smoother.value() < 80.0
+            {
+                intermediate += 1;
+            }
+        }
+        assert!(intermediate >= 3);
+        assert_eq!(app.models.wifi.down_smoother.value(), 80.0);
+    }
+
+    #[test]
+    fn performance_rings_glide_with_deadband_and_profile_arm_switches() {
+        use std::sync::{Arc, Mutex};
+        struct CpuDomain {
+            cpu: Arc<Mutex<f64>>,
+            ram: Arc<Mutex<f64>>,
+        }
+        impl tinshell_applets::domains::Domain for CpuDomain {
+            fn name(&self) -> &'static str {
+                "cpu"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["cpuUtilization", "ramUtilization", "cpuTemperature"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "cpuUtilization" => Ok(serde_json::json!(*self.cpu.lock().unwrap())),
+                    "ramUtilization" => Ok(serde_json::json!(*self.ram.lock().unwrap())),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        struct ProfileDomain {
+            auto: bool,
+            writes: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl tinshell_applets::domains::Domain for ProfileDomain {
+            fn name(&self) -> &'static str {
+                "power-profile"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &[
+                    "readProfile",
+                    "profileStore.get",
+                    "profileStore.set",
+                    "writeProfile",
+                ]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "readProfile" => Ok(serde_json::json!("balanced")),
+                    "profileStore.get"
+                        if args.first().and_then(|v| v.as_str()) == Some("autoProfile") =>
+                    {
+                        Ok(serde_json::json!(self.auto))
+                    }
+                    "writeProfile" => {
+                        self.writes.lock().unwrap().push((
+                            member.to_string(),
+                            args.first()
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        ));
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        struct FsDomain;
+        impl tinshell_applets::domains::Domain for FsDomain {
+            fn name(&self) -> &'static str {
+                "fs"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["readFileAsync"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "readFileAsync" {
+                    return Ok(serde_json::json!("0"));
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let mut app = app("perf-smooth");
+        let cpu = Arc::new(Mutex::new(20.0));
+        let ram = Arc::new(Mutex::new(40.0));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(CpuDomain {
+            cpu: cpu.clone(),
+            ram: ram.clone(),
+        }));
+        backend.register_domain(Box::new(ProfileDomain {
+            auto: true,
+            writes: writes.clone(),
+        }));
+        backend.register_domain(Box::new(FsDomain));
+        app.backend = backend;
+        app.models.performance.visible = true;
+        app.models.performance.cpu_smoother = crate::live::RingSmoother::new();
+        app.models.performance.ram_smoother = crate::live::RingSmoother::new();
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "performance", 0, None, None);
+        assert_eq!(app.models.performance.cpu_smoother.value(), 20.0);
+        *cpu.lock().unwrap() = 60.0;
+        *ram.lock().unwrap() = 41.5;
+        app.models
+            .refresh_group(&mut app.backend, &config, "performance", 3000, None, None);
+        assert!(app.models.performance.cpu_smoother.is_running());
+        assert!(
+            !app.models.performance.ram_smoother.is_running(),
+            "RAM moves inside the 2.0 deadband"
+        );
+        let mut intermediate = 0usize;
+        while let Some(next) = app.models.performance.cpu_smoother.next_deadline_ms() {
+            app.models.performance.cpu_smoother.tick(
+                next,
+                &config,
+                config.timing.poll["cpu"],
+                true,
+            );
+            let value = app.models.performance.cpu_smoother.value();
+            if value > 20.0 && value < 60.0 {
+                intermediate += 1;
+            }
+        }
+        assert!(intermediate >= 5);
+        assert_eq!(app.models.performance.cpu_smoother.value(), 60.0);
+
+        app.models.performance.auto_mode = true;
+        app.models.performance.profile = "balanced".to_string();
+        app.models.refresh_group(
+            &mut app.backend,
+            &config,
+            "performance.profile",
+            4000,
+            None,
+            None,
+        );
+        assert!(
+            writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, profile)| profile == "power-saver"),
+            "auto profile switches on the 1 s arm"
+        );
+    }
+
+    #[test]
+    fn battery_charge_counter_writes_zero_and_resumes_stale_stamp_from_temp_file() {
+        use std::sync::{Arc, Mutex};
+        struct BatteryDomain {
+            path: std::path::PathBuf,
+            status: Arc<Mutex<String>>,
+        }
+        impl tinshell_applets::domains::Domain for BatteryDomain {
+            fn name(&self) -> &'static str {
+                "battery"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &[
+                    "batteryState",
+                    "chargeThresholdStore.get",
+                    "chargeThresholdStore.set",
+                    "pluggedSinceStore.get",
+                    "pluggedSinceStore.set",
+                ]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "batteryState" => Ok(serde_json::json!({
+                        "percentage": 80.0,
+                        "wattage": null,
+                        "status": self.status.lock().unwrap().clone()
+                    })),
+                    "pluggedSinceStore.get" => {
+                        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+                        let value = serde_json::from_str::<serde_json::Value>(&raw)
+                            .ok()
+                            .and_then(|doc| doc.get("pluggedSince").cloned())
+                            .unwrap_or(serde_json::Value::Null);
+                        Ok(value)
+                    }
+                    "pluggedSinceStore.set" => {
+                        let value = args.get(1).cloned().unwrap_or(serde_json::Value::Null);
+                        let doc = serde_json::json!({"version": 1, "pluggedSince": value});
+                        std::fs::write(&self.path, doc.to_string()).unwrap();
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-dock-machine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugged-since");
+        std::fs::write(
+            &path,
+            serde_json::json!({"version": 1, "pluggedSince": 1000000}).to_string(),
+        )
+        .unwrap();
+        let status = Arc::new(Mutex::new("Full".to_string()));
+        let mut app = app("battery-counter");
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(BatteryDomain {
+            path: path.clone(),
+            status: status.clone(),
+        }));
+        app.backend = backend;
+        app.models.battery.charge_loaded = false;
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "battery", 0, None, None);
+        assert!(app.models.battery.plugged_idle);
+        let stored = |path: &std::path::Path| -> f64 {
+            let raw = std::fs::read_to_string(path).unwrap();
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["pluggedSince"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(stored(&path), 1_000_000.0, "stale stamp resumed on entry");
+        *status.lock().unwrap() = "Discharging".to_string();
+        app.models
+            .refresh_group(&mut app.backend, &config, "battery", 1000, None, None);
+        assert!(
+            !app.models.battery.plugged_idle,
+            "status={} stored={} counter_active={}",
+            app.models.battery.status,
+            stored(&path),
+            app.models.battery.charge_counter.active()
+        );
+        assert_eq!(stored(&path), 0.0, "leaving plugged-idle clears the stamp");
+        *status.lock().unwrap() = "Full".to_string();
+        app.models
+            .refresh_group(&mut app.backend, &config, "battery", 2000, None, None);
+        assert!(app.models.battery.plugged_idle);
+        let restarted = stored(&path);
+        assert!(
+            restarted > 1_000_000_000.0,
+            "fresh start after clear: {restarted}"
+        );
+        app.models.tick(&mut app.backend, &config, 3000);
+        assert!(app.models.battery.counter.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_transients_follow_backend_events_and_cross_fade_notches_and_text() {
+        let mut app = app("clock-fades");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 40.0,
+                muted: false,
+                kind: SpeakerKind::Speaker,
+            },
+            0.0,
+        );
+        app.apply_brightness_screen(20.0, 0.0);
+        app.seed_clock_lanes();
+        app.update_clock_readouts(0);
+        let update = BackendUpdate {
+            domain: "volume".to_string(),
+            member: "volumeState".to_string(),
+            value: serde_json::json!({
+                "available": true,
+                "volume": 70.0,
+                "muted": false,
+                "kind": "speaker"
+            }),
+        };
+        app.apply_backend_update(&update, 500);
+        app.update_clock_readouts(500);
+        assert_eq!(app.clock.readout.as_deref(), Some("70"));
+        assert_eq!(
+            app.clock_lanes.transient.as_ref().map(|t| t.source),
+            Some(ReadoutSource::Volume)
+        );
+        app.apply_brightness_screen(20.0, 0.0);
+        app.update_clock_readouts(100);
+        app.apply_brightness_screen(60.0, 200.0);
+        app.update_clock_readouts(700);
+        let text_layers = app.clock.text_layers.as_ref().cloned().unwrap();
+        assert_eq!(text_layers.len(), 2, "volume -> brightness text cross-fade");
+        assert!(text_layers.iter().any(|layer| layer.alpha < 1.0));
+        let notch_layers = app.clock.notch_layers.as_ref().cloned().unwrap();
+        assert_eq!(notch_layers.len(), 2, "notch colour cross-fade");
+        assert!(notch_layers.iter().any(|layer| layer.alpha < 1.0));
+        app.update_clock_readouts(700.0 as u64 + 200);
+        assert_eq!(app.clock.text_layers.as_ref().unwrap().len(), 1);
+        assert_eq!(app.clock.notch_layers.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn capture_notices_honor_notify_and_wire_annotate_preview_actions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CaptureDomain {
+            still_ok: Arc<AtomicBool>,
+        }
+        impl tinshell_applets::domains::Domain for CaptureDomain {
+            fn name(&self) -> &'static str {
+                "screengrab"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &[
+                    "resolveGeometry",
+                    "takeStill",
+                    "startRecording",
+                    "stopRecording",
+                ]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "resolveGeometry" => Ok(serde_json::json!("0,0 10x10")),
+                    "takeStill" => Ok(serde_json::json!(self.still_ok.load(Ordering::SeqCst))),
+                    "startRecording" | "stopRecording" => Ok(serde_json::Value::Null),
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        struct NamingDomain;
+        impl tinshell_applets::domains::Domain for NamingDomain {
+            fn name(&self) -> &'static str {
+                "screengrab-naming"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["renderCapturePath"]
+            }
+            fn call(
+                &mut self,
+                _member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                Ok(serde_json::json!("/tmp/tinshell-notice-capture.png"))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tinshell-dock-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notify_log = dir.join("notify.log");
+        let route_log = dir.join("route.log");
+        let notify_stub = dir.join("notify-stub");
+        let route_stub = dir.join("route-stub");
+        std::fs::write(
+            &notify_stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\necho annotate\n",
+                notify_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &route_stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+                route_log.display()
+            ),
+        )
+        .unwrap();
+        for script in [&notify_stub, &route_stub] {
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let still_ok = Arc::new(AtomicBool::new(true));
+        let mut app = app("capture-notice");
+        app.notify_command = notify_stub;
+        app.route_command = route_stub;
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(CaptureDomain {
+            still_ok: still_ok.clone(),
+        }));
+        backend.register_domain(Box::new(NamingDomain));
+        app.backend = backend;
+        assert!(matches!(
+            app.run_capture("fullscreen", false, 0.0, false),
+            CaptureOutcome::Pending { .. }
+        ));
+        app.tick(80);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !route_log.exists() {
+            assert!(std::time::Instant::now() < deadline, "action route ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let notice = std::fs::read_to_string(&notify_log).unwrap();
+        assert!(notice.contains("Screenshot saved"), "{notice}");
+        assert!(notice.contains("--action=annotate=Annotate"), "{notice}");
+        assert!(notice.contains("--action=preview=Preview"), "{notice}");
+        assert!(
+            notice.contains("/tmp/tinshell-notice-capture.png"),
+            "{notice}"
+        );
+        let routed = std::fs::read_to_string(&route_log).unwrap();
+        assert_eq!(
+            routed.trim(),
+            "annotate open /tmp/tinshell-notice-capture.png"
+        );
+
+        still_ok.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&notify_log);
+        assert!(matches!(
+            app.run_capture("fullscreen", false, 100.0, false),
+            CaptureOutcome::Pending { .. }
+        ));
+        app.tick(180);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !notify_log.exists() {
+            assert!(std::time::Instant::now() < deadline, "failure notice ran");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let failed = std::fs::read_to_string(&notify_log).unwrap();
+        assert!(failed.contains("Screenshot failed"), "{failed}");
+
+        app.config
+            .set_live("screengrab.notify", serde_json::json!(false));
+        app.sync_config();
+        let _ = std::fs::remove_file(&notify_log);
+        assert!(matches!(
+            app.run_capture("fullscreen", true, 300.0, false),
+            CaptureOutcome::Pending { video: true, .. }
+        ));
+        app.tick(380);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !notify_log.exists(),
+            "notify=false suppresses capture notices"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

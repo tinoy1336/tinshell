@@ -15,6 +15,113 @@ use crate::input::PanelOrigin;
 use crate::layout::DockGeometry;
 use crate::panels::value_to_icon_centre_y;
 
+/// Fraction of the remaining distance one release-settle frame closes.
+pub const SETTLE_FACTOR: f64 = 0.4;
+/// Distance under which a release settle snaps to the quantized target.
+pub const SETTLE_EPSILON: f64 = 0.05;
+
+/// Per-frame glide from a dragged fractional display to its quantized target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReleaseSettle {
+    active: bool,
+    held: bool,
+    next_ms: Option<f64>,
+}
+
+impl ReleaseSettle {
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            held: false,
+            next_ms: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active || self.held
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        self.next_ms
+    }
+
+    pub fn start(&mut self, now_ms: f64, config: &DockConfig, defer: bool) {
+        self.active = !defer;
+        self.held = defer;
+        if defer {
+            self.next_ms = None;
+            return;
+        }
+        self.next_ms = frame_interval_ms(config.timing.framerate).map(|interval| now_ms + interval);
+        if self.next_ms.is_none() {
+            self.active = false;
+        }
+    }
+
+    pub fn release_hold(&mut self, now_ms: f64, config: &DockConfig) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        self.active = true;
+        self.next_ms = frame_interval_ms(config.timing.framerate).map(|interval| now_ms + interval);
+        if self.next_ms.is_none() {
+            self.active = false;
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.held = false;
+        self.next_ms = None;
+    }
+
+    /// Advance due frames. Returns true when the painted display moved or settled.
+    pub fn tick(
+        &mut self,
+        display: &mut f64,
+        target: f64,
+        now_ms: f64,
+        config: &DockConfig,
+    ) -> bool {
+        if !self.active {
+            return false;
+        }
+        let Some(interval) = frame_interval_ms(config.timing.framerate) else {
+            *display = target;
+            self.cancel();
+            return true;
+        };
+        let mut due = self.next_ms.unwrap_or(now_ms + interval);
+        let mut moved = false;
+        let mut steps = 0usize;
+        while steps < MAX_EASED_FRAMES_PER_TICK && now_ms + 1e-6 >= due {
+            let diff = target - *display;
+            if diff.abs() < SETTLE_EPSILON {
+                *display = target;
+                self.cancel();
+                return true;
+            }
+            *display += diff * SETTLE_FACTOR;
+            moved = true;
+            steps += 1;
+            due += interval;
+            self.next_ms = Some(due);
+        }
+        moved
+    }
+}
+
+impl Default for ReleaseSettle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Fraction of the remaining distance one closed ring frame closes.
 pub const EASE_FACTOR: f64 = 0.3;
 /// Distance under which an eased value snaps to its reading.
@@ -253,6 +360,240 @@ impl ValueTick {
     }
 }
 
+/// Shared spinner timing: one revolution every 2500 ms and a 250 ms upright ease-back.
+pub const SPIN_TURN_MS: f64 = 2500.0;
+pub const SPIN_EASE_BACK_MS: f64 = 250.0;
+
+/// Rotating spinner angle shared by menu connecting, scanning and busy rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpinnerState {
+    angle: f64,
+    spinning: bool,
+    easing: bool,
+    ease_from: f64,
+    ease_to: f64,
+    ease_start_ms: f64,
+    last_ms: f64,
+}
+
+impl SpinnerState {
+    pub fn new() -> Self {
+        Self {
+            angle: 0.0,
+            spinning: false,
+            easing: false,
+            ease_from: 0.0,
+            ease_to: 0.0,
+            ease_start_ms: 0.0,
+            last_ms: 0.0,
+        }
+    }
+
+    pub fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.spinning || self.easing
+    }
+
+    pub fn set_spinning(&mut self, on: bool, now_ms: f64) {
+        if on {
+            if !self.spinning {
+                if !self.last_ms.is_finite() || self.last_ms <= 0.0 {
+                    self.last_ms = now_ms;
+                }
+                if self.angle.abs() <= 0.001 {
+                    self.angle = 0.001;
+                }
+                self.spinning = true;
+                self.easing = false;
+            }
+            return;
+        }
+        if !self.spinning {
+            return;
+        }
+        self.spinning = false;
+        if self.angle.abs() <= 0.005 {
+            self.angle = 0.0;
+            self.easing = false;
+            return;
+        }
+        self.easing = true;
+        self.ease_from = self.angle;
+        self.ease_to = (self.angle / std::f64::consts::TAU).round() * std::f64::consts::TAU;
+        self.ease_start_ms = now_ms;
+    }
+
+    pub fn tick(&mut self, now_ms: f64) {
+        if self.spinning {
+            let dt = ((now_ms - self.last_ms) / 1000.0).max(0.0);
+            self.angle += std::f64::consts::TAU * dt * 1000.0 / SPIN_TURN_MS;
+            self.last_ms = now_ms;
+        } else if self.easing {
+            let t = ((now_ms - self.ease_start_ms) / SPIN_EASE_BACK_MS).clamp(0.0, 1.0);
+            self.angle = self.ease_from + (self.ease_to - self.ease_from) * ease_out_cubic(t);
+            if t >= 1.0 {
+                self.angle = 0.0;
+                self.easing = false;
+            }
+        }
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        if self.spinning {
+            frame_interval_ms(framerate).map(|interval| now_ms + interval)
+        } else if self.easing {
+            frame_deadline_ms(self.ease_start_ms, SPIN_EASE_BACK_MS, now_ms, framerate)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for SpinnerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Poll-duration ring smoother with a deadband and first-sample adoption.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingSmoother {
+    target: f64,
+    current: f64,
+    seeded: bool,
+    running: bool,
+    next_ms: Option<f64>,
+}
+
+impl RingSmoother {
+    pub fn new() -> Self {
+        Self {
+            target: 0.0,
+            current: 0.0,
+            seeded: false,
+            running: false,
+            next_ms: None,
+        }
+    }
+
+    pub fn value(&self) -> f64 {
+        if self.seeded {
+            self.current
+        } else {
+            self.target
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<f64> {
+        if self.running { self.next_ms } else { None }
+    }
+
+    pub fn kick(
+        &mut self,
+        target: f64,
+        now_ms: f64,
+        config: &DockConfig,
+        _duration_ms: f64,
+        deadband: f64,
+        visible: bool,
+    ) {
+        if !target.is_finite() {
+            return;
+        }
+        self.target = target;
+        if !visible {
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
+        if !self.seeded {
+            self.seeded = true;
+            self.current = target;
+            self.running = false;
+            self.next_ms = None;
+            return;
+        }
+        if (target - self.current).abs() > deadband && !self.running {
+            self.running = true;
+            self.next_ms =
+                frame_interval_ms(config.timing.framerate).map(|interval| now_ms + interval);
+            if self.next_ms.is_none() {
+                self.current = target;
+                self.running = false;
+            }
+        }
+    }
+
+    pub fn tick(
+        &mut self,
+        now_ms: f64,
+        config: &DockConfig,
+        duration_ms: f64,
+        visible: bool,
+    ) -> bool {
+        if !self.running {
+            self.next_ms = None;
+            return false;
+        }
+        if !visible {
+            self.running = false;
+            self.next_ms = None;
+            return false;
+        }
+        let Some(interval) = frame_interval_ms(config.timing.framerate) else {
+            self.current = self.target;
+            self.running = false;
+            self.next_ms = None;
+            return true;
+        };
+        let factor = smoother_factor(duration_ms, config.timing.framerate).clamp(0.0, 1.0);
+        let mut due = self.next_ms.unwrap_or(now_ms + interval);
+        let mut moved = false;
+        let mut steps = 0usize;
+        while steps < MAX_EASED_FRAMES_PER_TICK && now_ms + 1e-6 >= due {
+            let diff = self.target - self.current;
+            if diff.abs() < 0.8 {
+                self.current = self.target;
+                self.running = false;
+                self.next_ms = None;
+                return true;
+            }
+            self.current += diff * factor;
+            moved = true;
+            steps += 1;
+            due += interval;
+            self.next_ms = Some(due);
+        }
+        moved
+    }
+}
+
+impl Default for RingSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn smoother_factor(duration_ms: f64, framerate: f64) -> f64 {
+    if !duration_ms.is_finite() || duration_ms <= 0.0 {
+        return 0.3;
+    }
+    if duration_ms > 1.0 {
+        if !framerate.is_finite() || framerate <= 0.0 {
+            return 0.3;
+        }
+        return 1.0 - 0.01_f64.powf(1.0 / ((duration_ms * framerate) / 1000.0));
+    }
+    duration_ms
+}
+
 /// Closed-state ring value smoother: 30% of the remaining distance per frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EasedValue {
@@ -450,6 +791,7 @@ pub struct LiveApplet {
     pub display: f64,
     pub target: f64,
     external: Option<ExternalGlide>,
+    pub settle: ReleaseSettle,
     pub ring_fade: ElementFade<Paint>,
     pub glyph_fade: ElementFade<String>,
 }
@@ -499,6 +841,7 @@ pub enum StepIcon {
         clock_fade: f64,
         caret_angle: f64,
         clock: ClockState,
+        recording_pulse: Option<f64>,
     },
     None,
 }
@@ -553,10 +896,11 @@ impl LiveApplet {
             display: target,
             target,
             external: None,
+            settle: ReleaseSettle::new(),
             ring_fade: ElementFade::new(),
             glyph_fade: ElementFade::new(),
         };
-        applet.advance(now_ms, config, false, false);
+        applet.advance(now_ms, config, false, false, false);
         applet
     }
 
@@ -657,11 +1001,24 @@ impl LiveApplet {
         config: &DockConfig,
         panel_open: bool,
         panel_closing: bool,
+        panel_opening: bool,
     ) {
         if panel_closing {
             self.external = None;
+            self.settle.cancel();
         }
-        self.advance_external(now_ms);
+        if self.settle.is_held() && !panel_opening {
+            self.settle.release_hold(now_ms, config);
+        }
+        if !self.settle.is_active() {
+            self.advance_external(now_ms);
+        }
+        if self
+            .settle
+            .tick(&mut self.display, self.target, now_ms, config)
+        {
+            self.external = None;
+        }
         self.advance_eased(now_ms, config);
         let value = self.current_value(panel_open);
         let ring = self.ring_colour_state(config);
@@ -722,7 +1079,13 @@ impl LiveApplet {
             self.eased.advance(reading);
             self.eased_next_ms = None;
         }
-        self.advance(now_ms, config, panel_open, panel_closing);
+        self.advance(now_ms, config, panel_open, panel_closing, false);
+    }
+
+    /// Start the per-frame release glide toward the quantized target.
+    pub fn start_settle(&mut self, now_ms: f64, config: &DockConfig, defer: bool) {
+        self.external = None;
+        self.settle.start(now_ms, config, defer);
     }
 
     fn start_external(&mut self, now_ms: f64, dur_ms: f64) {
@@ -741,16 +1104,18 @@ impl LiveApplet {
     /// Opening a settled panel starts the icon at its value target.
     pub fn begin_open(&mut self, now_ms: f64, config: &DockConfig) {
         self.external = None;
+        self.settle.cancel();
         self.target = snap_value(&self.key, self.reading);
         self.display = self.target;
-        self.advance(now_ms, config, true, false);
+        self.advance(now_ms, config, true, false, false);
     }
 
     /// Closing finished; drop the panel-driven display state.
     pub fn on_panel_closed(&mut self, now_ms: f64, config: &DockConfig) {
         self.external = None;
+        self.settle.cancel();
         self.display = self.target;
-        self.advance(now_ms, config, false, false);
+        self.advance(now_ms, config, false, false, false);
     }
 
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
@@ -760,11 +1125,17 @@ impl LiveApplet {
             .and_then(|glide| frame_deadline_ms(glide.start_ms, glide.dur_ms, now_ms, framerate));
         let fade_ring = self.ring_fade.next_frame_ms(now_ms, framerate);
         let fade_glyph = self.glyph_fade.next_frame_ms(now_ms, framerate);
-        [external, self.eased_next_ms, fade_ring, fade_glyph]
-            .into_iter()
-            .flatten()
-            .filter(|value| value.is_finite())
-            .min_by(|a, b| a.total_cmp(b))
+        [
+            external,
+            self.eased_next_ms,
+            self.settle.next_deadline_ms(),
+            fade_ring,
+            fade_glyph,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| value.is_finite())
+        .min_by(|a, b| a.total_cmp(b))
     }
 
     pub fn sample(
@@ -1114,6 +1485,10 @@ impl LiveState {
         }
     }
 
+    pub fn panel_opening(&self, name: &str) -> bool {
+        self.panel.name.as_deref() == Some(name) && !self.panel.closing && self.panel.is_animating()
+    }
+
     pub fn is_closing(&self, name: &str) -> bool {
         (self.panel.name.as_deref() == Some(name) && self.panel.closing)
             || self.closing_panels.contains_key(name)
@@ -1174,12 +1549,14 @@ impl LiveState {
         }
         let panel_name = self.panel.name.clone();
         let panel_closing = self.panel.closing;
+        let panel_opening = !panel_closing && self.panel.is_animating();
         for (name, applet) in &mut self.applets {
             let active = panel_name.as_deref() == Some(name.as_str());
             let retiring = self.closing_panels.contains_key(name.as_str());
             let open = active || retiring;
             let closing = (active && panel_closing) || retiring;
-            applet.advance(now, config, open, closing);
+            let opening = active && panel_opening;
+            applet.advance(now, config, open, closing, opening);
         }
         LiveTick { close_finished }
     }
@@ -1470,6 +1847,88 @@ mod tests {
         assert!(panel.advance(2300.0));
         assert_eq!(panel.growth, 0.0);
         assert!(!panel.is_animating());
+    }
+
+    #[test]
+    fn release_settle_walks_forty_percent_per_frame_and_defers_while_opening() {
+        let config = DockConfig::default();
+        let mut applet = LiveApplet::new("volume", 50.0, false, true, "speaker", 0.0, &config);
+        applet.display = 57.4;
+        applet.target = 57.0;
+        applet.start_settle(0.0, &config, true);
+        applet.advance(16.0, &config, true, false, true);
+        assert_eq!(applet.display, 57.4, "held while the panel opens");
+        applet.advance(300.0, &config, true, false, false);
+        assert_eq!(applet.display, 57.4);
+        let mut now = 300.0;
+        let mut intermediate = 0usize;
+        let mut previous = applet.display;
+        while let Some(deadline) = applet.next_deadline_ms(now, &config) {
+            now = deadline;
+            applet.advance(now, &config, true, false, false);
+            assert!(applet.display <= previous + 1e-9);
+            if (applet.display - 57.0).abs() > 0.05 {
+                assert!(applet.display > 57.0);
+                intermediate += 1;
+            }
+            previous = applet.display;
+        }
+        assert!(intermediate >= 2, "only {intermediate} settle frames");
+        assert_eq!(applet.display, 57.0);
+    }
+
+    #[test]
+    fn ring_smoother_glides_over_poll_duration_with_deadband() {
+        let mut config = DockConfig::default();
+        config.timing.poll.insert("cpu".to_string(), 3000.0);
+        let mut smoother = RingSmoother::new();
+        smoother.kick(40.0, 0.0, &config, 3000.0, 2.0, true);
+        assert_eq!(smoother.value(), 40.0);
+        assert!(!smoother.is_running());
+        smoother.kick(41.5, 0.0, &config, 3000.0, 2.0, true);
+        assert!(!smoother.is_running(), "inside the 2.0 deadband");
+        smoother.kick(60.0, 100.0, &config, 3000.0, 2.0, true);
+        assert!(smoother.is_running());
+        let mut frames = 0usize;
+        let mut previous = smoother.value();
+        let mut intermediate = 0usize;
+        while let Some(next) = smoother.next_deadline_ms() {
+            smoother.tick(next, &config, 3000.0, true);
+            if smoother.value() < 60.0 && smoother.value() > previous {
+                intermediate += 1;
+            }
+            previous = smoother.value();
+            frames += 1;
+            assert!(frames < 1000);
+        }
+        assert!(intermediate >= 5);
+        assert_eq!(smoother.value(), 60.0);
+        assert!(frames > 30, "poll-duration glide took only {frames} frames");
+    }
+
+    #[test]
+    fn spinner_turns_every_2500ms_and_eases_back_over_250ms() {
+        let mut spinner = SpinnerState::new();
+        spinner.set_spinning(true, 0.0);
+        assert!(spinner.is_active());
+        assert_eq!(spinner.next_deadline_ms(0.0, 60.0), Some(1000.0 / 60.0));
+        spinner.tick(SPIN_TURN_MS);
+        let turned = spinner.angle();
+        assert!((turned - std::f64::consts::TAU).abs() < 1e-9 || turned > 0.0);
+        assert!(turned > 6.0);
+        spinner.set_spinning(false, SPIN_TURN_MS);
+        let start = spinner.angle();
+        spinner.tick(SPIN_TURN_MS + SPIN_EASE_BACK_MS / 2.0);
+        assert!(spinner.angle() != start);
+        assert!(spinner.is_active());
+        spinner.tick(SPIN_TURN_MS + SPIN_EASE_BACK_MS);
+        assert_eq!(spinner.angle(), 0.0);
+        assert!(!spinner.is_active());
+        assert!(
+            spinner
+                .next_deadline_ms(SPIN_TURN_MS + SPIN_EASE_BACK_MS, 60.0)
+                .is_none()
+        );
     }
 
     #[test]

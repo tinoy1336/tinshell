@@ -104,6 +104,54 @@ pub fn notch_slot_colour(
         .map(|band| band.colour)
 }
 
+/// One painted layer of the dial's notch run during a cross-fade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotchLayer {
+    pub value: f64,
+    pub bands: Vec<NotchBand>,
+    pub alpha: f64,
+}
+
+/// One painted layer of the dial's text line during a cross-fade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLayer {
+    pub lines: Vec<String>,
+    pub alpha: f64,
+}
+
+/// Identity of the dial's text line; digit changes within one source adopt at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialTextIdentity {
+    Time,
+    Readout(ReadoutSource),
+}
+
+/// Dial text state fed to the cross-fade element.
+#[derive(Debug, Clone)]
+pub struct DialTextState {
+    pub lines: Vec<String>,
+    pub identity: DialTextIdentity,
+}
+
+impl PartialEq for DialTextState {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+/// Dial notch run fed to the cross-fade element; band spans/colours are the identity.
+#[derive(Debug, Clone)]
+pub struct NotchRunState {
+    pub value: f64,
+    pub bands: Vec<NotchBand>,
+}
+
+impl PartialEq for NotchRunState {
+    fn eq(&self, other: &Self) -> bool {
+        self.bands == other.bands
+    }
+}
+
 /// Dial state for one dock render or host frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockState {
@@ -113,6 +161,9 @@ pub struct ClockState {
     pub panel_toggled: bool,
     pub readout: Option<String>,
     pub notch: Option<(f64, Vec<NotchBand>)>,
+    pub notch_layers: Option<Vec<NotchLayer>>,
+    pub text_layers: Option<Vec<TextLayer>>,
+    pub recording_pulse: Option<f64>,
 }
 
 impl ClockState {
@@ -124,6 +175,9 @@ impl ClockState {
             panel_toggled: false,
             readout: None,
             notch: None,
+            notch_layers: None,
+            text_layers: None,
+            recording_pulse: None,
         }
     }
 
@@ -302,6 +356,10 @@ impl ClockTimeline {
 
     pub fn reappear_pending(&self) -> bool {
         self.reappear_at_ms.is_some()
+    }
+
+    pub fn reappear_at_ms(&self) -> Option<f64> {
+        self.reappear_at_ms
     }
 
     /// Next frame deadline for an active fade tween at the configured framerate.
@@ -630,41 +688,82 @@ fn paint_tick_scale(
     let slots = ticks.len().max(1) as u32;
     let idle = clock.dot.scaled_alpha(fade);
     let geom = CLOCK_GEOMETRY;
-    for tick in ticks {
-        let angle = -PI / 2.0 + f64::from(tick.slot) * (TAU / f64::from(slots));
-        let colour = state
+    let layers: Vec<NotchLayer> = match &state.notch_layers {
+        Some(layers) if !layers.is_empty() => layers.clone(),
+        _ => state
             .notch
             .as_ref()
-            .and_then(|(value, bands)| notch_slot_colour(*value, slots, bands, tick.slot))
-            .map(|colour| colour.scaled_alpha(fade))
-            .unwrap_or(idle);
-        if tick.major {
-            draw_shadowed_notch(
-                config,
-                canvas,
-                cx,
-                cy,
-                angle,
-                r * geom.tick.r1,
-                r * geom.tick.r2,
-                r * geom.tick.t,
-                colour,
-                fade,
-            );
-        } else {
-            draw_shadowed_notch(
-                config,
-                canvas,
-                cx,
-                cy,
-                angle,
-                r * geom.minor.inset,
-                r * (geom.minor.inset + geom.minor.length),
-                r * geom.minor.t,
-                colour.with_alpha(colour.a * geom.minor.alpha),
-                fade,
-            );
+            .map(|(value, bands)| NotchLayer {
+                value: *value,
+                bands: bands.clone(),
+                alpha: 1.0,
+            })
+            .into_iter()
+            .collect(),
+    };
+    for tick in ticks {
+        let angle = -PI / 2.0 + f64::from(tick.slot) * (TAU / f64::from(slots));
+        if layers.len() <= 1 {
+            let colour = layers
+                .first()
+                .and_then(|layer| notch_slot_colour(layer.value, slots, &layer.bands, tick.slot))
+                .map(|colour| colour.scaled_alpha(fade * layers[0].alpha.clamp(0.0, 1.0)))
+                .unwrap_or(idle);
+            draw_ticks(config, canvas, cx, cy, r, angle, &tick, colour, fade, geom);
+            continue;
         }
+        draw_ticks(config, canvas, cx, cy, r, angle, &tick, idle, fade, geom);
+        for layer in &layers {
+            if let Some(colour) = notch_slot_colour(layer.value, slots, &layer.bands, tick.slot) {
+                let colour = colour.scaled_alpha(fade * layer.alpha.clamp(0.0, 1.0));
+                if colour.a <= 0.001 {
+                    continue;
+                }
+                draw_ticks(config, canvas, cx, cy, r, angle, &tick, colour, fade, geom);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ticks(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    angle: f64,
+    tick: &NotchTick,
+    colour: Paint,
+    fade: f64,
+    geom: ClockGeometry,
+) {
+    if tick.major {
+        draw_shadowed_notch(
+            config,
+            canvas,
+            cx,
+            cy,
+            angle,
+            r * geom.tick.r1,
+            r * geom.tick.r2,
+            r * geom.tick.t,
+            colour,
+            fade,
+        );
+    } else {
+        draw_shadowed_notch(
+            config,
+            canvas,
+            cx,
+            cy,
+            angle,
+            r * geom.minor.inset,
+            r * (geom.minor.inset + geom.minor.length),
+            r * geom.minor.t,
+            colour.with_alpha(colour.a * geom.minor.alpha),
+            fade,
+        );
     }
 }
 
@@ -735,14 +834,37 @@ fn paint_hands(
     );
 }
 
-fn paint_centre_dot(config: &DockConfig, canvas: &Canvas, cx: f64, cy: f64, r: f64, fade: f64) {
+fn centre_dot_colour(config: &DockConfig, state: &ClockState, fade: f64) -> Paint {
+    match state.recording_pulse {
+        Some(pulse) => {
+            let rc = config.appearance.recording_colour;
+            Paint::new(
+                rc.rgb[0],
+                rc.rgb[1],
+                rc.rgb[2],
+                config.appearance.clock.centre.alpha * fade * (0.3 + 0.7 * pulse.clamp(0.0, 1.0)),
+            )
+        }
+        None => config.appearance.clock.centre.scaled_alpha(fade),
+    }
+}
+
+fn paint_centre_dot(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    state: &ClockState,
+    fade: f64,
+) {
     draw_shadowed_dot(
         config,
         canvas,
         cx,
         cy,
         r * CLOCK_GEOMETRY.centre_dot,
-        config.appearance.clock.centre.scaled_alpha(fade),
+        centre_dot_colour(config, state, fade),
         fade,
     );
 }
@@ -768,30 +890,55 @@ fn paint_digital_text(
 ) {
     let fs = config.fonts.label_size;
     let line_height = fs;
-    let lines = text_lines(config, state);
-    let colour = config.appearance.clock.text.scaled_alpha(fade);
-    let shadow = Some((
-        shadow_paint(config, fade),
-        config.appearance.text_shadow.offset,
-    ));
-    for (index, line) in lines.iter().enumerate() {
-        let y = if lines.len() == 1 {
-            cy
-        } else if index == 0 {
-            cy - line_height * 0.55
-        } else {
-            cy + line_height * 0.55
+    let layers: Vec<TextLayer> = match &state.text_layers {
+        Some(layers) if !layers.is_empty() => layers.clone(),
+        _ => vec![TextLayer {
+            lines: text_lines(config, state),
+            alpha: 1.0,
+        }],
+    };
+    for layer in layers {
+        let alpha = fade * layer.alpha.clamp(0.0, 1.0);
+        if alpha <= 0.001 {
+            continue;
+        }
+        let colour = match state.recording_pulse {
+            Some(pulse) => {
+                let rc = config.appearance.recording_colour;
+                Paint::new(
+                    rc.rgb[0],
+                    rc.rgb[1],
+                    rc.rgb[2],
+                    config.appearance.clock.text.alpha
+                        * alpha
+                        * (0.3 + 0.7 * pulse.clamp(0.0, 1.0)),
+                )
+            }
+            None => config.appearance.clock.text.scaled_alpha(alpha),
         };
-        let _ = canvas.draw_glyph(
-            cx,
-            y,
-            line,
-            &config.fonts.family,
-            fs,
-            colour,
-            TextStyleWeight::Bold,
-            shadow,
-        );
+        let shadow = Some((
+            shadow_paint(config, alpha),
+            config.appearance.text_shadow.offset,
+        ));
+        for (index, line) in layer.lines.iter().enumerate() {
+            let y = if layer.lines.len() == 1 {
+                cy
+            } else if index == 0 {
+                cy - line_height * 0.55
+            } else {
+                cy + line_height * 0.55
+            };
+            let _ = canvas.draw_glyph(
+                cx,
+                y,
+                line,
+                &config.fonts.family,
+                fs,
+                colour,
+                TextStyleWeight::Bold,
+                shadow,
+            );
+        }
     }
 }
 
@@ -825,7 +972,22 @@ pub fn draw_clock_face(
         }
         ClockMode::Clean => {
             paint_rim_dots(config, canvas, cx, cy, r, fade);
-            paint_centre_dot(config, canvas, cx, cy, r, fade);
+            let centre = centre_dot_colour(config, state, fade);
+            let centre_paint = if state.recording_pulse.is_some() {
+                let rc = config.appearance.recording_colour;
+                Paint::new(rc.rgb[0], rc.rgb[1], rc.rgb[2], centre.a)
+            } else {
+                centre
+            };
+            draw_shadowed_dot(
+                config,
+                canvas,
+                cx,
+                cy,
+                r * CLEAN_GEOMETRY.centre_dot,
+                centre_paint,
+                fade,
+            );
             let geom = CLEAN_GEOMETRY;
             draw_shadowed_notch(
                 config,
@@ -854,7 +1016,7 @@ pub fn draw_clock_face(
         }
         ClockMode::Analogue => {
             paint_tick_scale(config, canvas, cx, cy, r, state, fade);
-            paint_centre_dot(config, canvas, cx, cy, r, fade);
+            paint_centre_dot(config, canvas, cx, cy, r, state, fade);
             paint_hands(config, canvas, cx, cy, r, &state.time, fade);
         }
     }
@@ -869,12 +1031,47 @@ pub fn draw_caret_glyph(
     angle: f64,
     fade: f64,
 ) {
+    draw_caret_glyph_pulse(config, canvas, cx, cy, angle, fade, None);
+}
+
+/// Draw the overflow caret, tinted and pulsed red while recording attention is active.
+pub fn draw_caret_glyph_pulse(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    angle: f64,
+    fade: f64,
+    recording_pulse: Option<f64>,
+) {
     let glyph = &config.appearance.icons.overflow;
     let size = config.fonts.icon_size;
     let family = &config.fonts.family;
     let offset = config.appearance.text_shadow.offset;
-    let shadow = shadow_paint(config, fade);
-    let colour = config.appearance.glyph_colour.scaled_alpha(fade);
+    let shadow = if recording_pulse.is_some() {
+        let rc = config.appearance.recording_colour;
+        Paint::new(
+            rc.rgb[0],
+            rc.rgb[1],
+            rc.rgb[2],
+            config.appearance.text_shadow.alpha * fade * 0.5,
+        )
+    } else {
+        shadow_paint(config, fade)
+    };
+    let colour = match recording_pulse {
+        Some(pulse) => {
+            let rc = config.appearance.recording_colour;
+            let gc = config.appearance.glyph_colour;
+            Paint::new(
+                rc.rgb[0],
+                rc.rgb[1],
+                rc.rgb[2],
+                gc.alpha * fade * (0.3 + 0.7 * pulse.clamp(0.0, 1.0)),
+            )
+        }
+        None => config.appearance.glyph_colour.scaled_alpha(fade),
+    };
     let cr = canvas.context();
     let _ = cr.save();
     cr.translate(cx + offset, cy + offset);
