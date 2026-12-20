@@ -1,13 +1,15 @@
 //! Captured notification fixture scenarios rendered through production popup
 //! and centre state.
 
+use std::collections::BTreeMap;
+
 use tinshell_config::ConfigStore;
 use tinshell_services::{NotificationAction, Urgency};
 
 use crate::centre::CentreState;
 use crate::config;
-use crate::notifd::NotificationEntry;
-use crate::popups::{PopupSurfaceState, PopupTarget};
+use crate::notifd::{HintValue, NotificationEntry, NotificationInput, NotificationStore};
+use crate::popups::{PopupHover, PopupSurfaceState, PopupTarget};
 use crate::style::NotificationStyle;
 
 pub const NOW_MS: u64 = 1_700_000_000_000;
@@ -132,6 +134,166 @@ fn centre_png(
 pub struct Scenario {
     pub name: &'static str,
     pub png: Vec<u8>,
+}
+
+fn live_samples() -> Vec<serde_json::Value> {
+    let path = format!(
+        "{}/../../harness/fixtures/notifications/samples.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(&path).expect("live notification samples fixture");
+    let document: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("live notification samples JSON");
+    document
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn live_input(sample: &serde_json::Value, image_path: Option<&str>) -> NotificationInput {
+    let text = |key: &str| {
+        sample
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let actions = sample
+        .get("actions")
+        .and_then(serde_json::Value::as_array)
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| {
+                    Some(NotificationAction {
+                        id: action.get("id")?.as_str()?.to_string(),
+                        label: action
+                            .get("label")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut hints = BTreeMap::new();
+    let urgency = match text("urgency").as_str() {
+        "low" => Some(0u8),
+        "critical" => Some(2u8),
+        _ => None,
+    };
+    if let Some(value) = urgency {
+        hints.insert("urgency".into(), HintValue::Byte(value));
+    }
+    let desktop = text("desktop_entry");
+    if !desktop.is_empty() {
+        hints.insert("desktop-entry".into(), HintValue::String(desktop));
+    }
+    if let Some(path) = image_path {
+        hints.insert("image-path".into(), HintValue::String(path.to_string()));
+    }
+    NotificationInput {
+        app_name: text("app_name"),
+        app_icon: text("app_icon"),
+        summary: text("summary"),
+        body: text("body"),
+        actions,
+        hints,
+        expire_timeout: -1,
+        ..NotificationInput::default()
+    }
+}
+
+/// Live popup states built through NotificationStore::accept, the same path
+/// the daemon uses before PopupSurfaceState renders them.
+pub fn live_scenarios() -> Vec<Scenario> {
+    let style = style();
+    let samples = live_samples();
+    let image = format!(
+        "{}/../../harness/fixtures/clipboard/fixture-image.png",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let definitions: [(&'static str, &str, Option<&str>, bool); 10] = [
+        (
+            "notifications-popup-live-no-icon",
+            "live-notify-send",
+            None,
+            false,
+        ),
+        ("notifications-popup-live-pi", "live-pi", None, false),
+        (
+            "notifications-popup-live-desktop-icon",
+            "live-desktop",
+            None,
+            false,
+        ),
+        (
+            "notifications-popup-live-app-icon",
+            "live-appicon",
+            None,
+            false,
+        ),
+        (
+            "notifications-popup-live-actions",
+            "live-actions",
+            None,
+            false,
+        ),
+        ("notifications-popup-live-long", "live-long", None, false),
+        ("notifications-popup-live-many", "live-many", None, false),
+        (
+            "notifications-popup-live-longsummary",
+            "live-longsummary",
+            None,
+            false,
+        ),
+        (
+            "notifications-popup-live-image",
+            "live-image",
+            Some(image.as_str()),
+            false,
+        ),
+        (
+            "notifications-popup-live-hover-close",
+            "live-notify-send",
+            None,
+            true,
+        ),
+    ];
+    definitions
+        .into_iter()
+        .map(|(name, sample_id, image_path, hover_close)| {
+            let sample = samples
+                .iter()
+                .find(|entry| {
+                    entry.get("id").and_then(serde_json::Value::as_str) == Some(sample_id)
+                })
+                .unwrap_or_else(|| panic!("missing live sample {sample_id}"));
+            let input = live_input(sample, image_path);
+            let mut store = NotificationStore::new();
+            store.accept(input, NOW_MS as i64 - 120_000, &style, false, false);
+            let entries: Vec<NotificationEntry> =
+                store.popup_entries().into_iter().cloned().collect();
+            let mut state = PopupSurfaceState::new();
+            state.resolve_images(&entries, &style);
+            state.reconcile(&entries, &style, NOW_MS - 200);
+            if hover_close && let Some(entry) = entries.first() {
+                state.hovered = Some(PopupHover {
+                    card_id: entry.id,
+                    target: PopupTarget::Close,
+                });
+            }
+            let frame = state.frame(&entries, &style, NOW_MS, 0.0);
+            let width = frame.column.width;
+            let height = f64::from(state.layer_surface_height(&entries, &style, NOW_MS, width));
+            let png = state
+                .render_png(&entries, &style, NOW_MS, 2.0, width, height)
+                .expect("live popup render");
+            Scenario { name, png }
+        })
+        .collect()
 }
 
 pub fn scenarios() -> Vec<Scenario> {

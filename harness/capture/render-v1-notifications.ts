@@ -98,6 +98,18 @@ if (scenario.startsWith("popup-") || entrance) {
   let entries: any[] = []
   let image = false
   if (scenario === "popup-low") entries = [buildNotification(sampleById("low"), 2)]
+  else if (scenario === "popup-live-no-icon") entries = [buildNotification(sampleById("live-notify-send"), 1)]
+  else if (scenario === "popup-live-pi") entries = [buildNotification(sampleById("live-pi"), 1)]
+  else if (scenario === "popup-live-desktop-icon") entries = [buildNotification(sampleById("live-desktop"), 1)]
+  else if (scenario === "popup-live-app-icon") entries = [buildNotification(sampleById("live-appicon"), 1)]
+  else if (scenario === "popup-live-actions") entries = [buildNotification(sampleById("live-actions"), 1)]
+  else if (scenario === "popup-live-long") entries = [buildNotification(sampleById("live-long"), 1)]
+  else if (scenario === "popup-live-many") entries = [buildNotification(sampleById("live-many"), 1)]
+  else if (scenario === "popup-live-longsummary") entries = [buildNotification(sampleById("live-longsummary"), 1)]
+  else if (scenario === "popup-live-image") {
+    entries = [buildNotification(sampleById("live-image"), 1)]
+    image = true
+  } else if (scenario === "popup-live-hover-close") entries = [buildNotification(sampleById("live-notify-send"), 1)]
   else if (scenario === "popup-normal" || entrance) {
     entries = [buildNotification(sampleById("normal"), 1)]
   }
@@ -248,6 +260,9 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
   for (const card of cards) card.opacity = 1
   if (scenario === "popup-actions-hover") {
     const button = findAll(win, (w) => w instanceof Gtk.Button && w.has_css_class("action"))[0]
+    if (button) button.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
+  } else if (scenario === "popup-live-hover-close") {
+    const button = findAll(win, (w) => w instanceof Gtk.Button && w.has_css_class("close"))[0]
     if (button) button.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
   } else if (scenario === "centre-row-hover") {
     if (rows[1]) rows[1].set_state_flags(Gtk.StateFlags.PRELIGHT, false)

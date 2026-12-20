@@ -3,33 +3,46 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, TextStyleWeight, UiError};
 
 use crate::card::{
-    ActionLayout, CardImageOptions, CardLayout, CardVariant, CardVisualState, card_action_buttons,
-    copy_code, plain_body, thumbnail_box,
+    ActionButton, ActionLayout, CardImageOptions, CardLayout, CardVariant, CardVisualState,
+    card_action_buttons, copy_code, plain_body, relative_time, thumbnail_box,
 };
 use crate::notifd::NotificationEntry;
-use crate::paint::{Rect2, measure_text_width, wrap_text};
+use crate::paint::{Rect2, measure_text_width_weight, measure_wrapped_height};
 use crate::parity::DEFAULT_FONT_SIZE;
 use crate::style::NotificationStyle;
 
 /// Top margin of the popup column.
 pub const POPUP_MARGIN_TOP: f64 = 0.0;
-/// Header row height inside a popup card.
-pub(crate) const POPUP_HEADER_HEIGHT: f64 = 31.0;
-/// Body text top offset from the card top.
-pub(crate) const POPUP_BODY_TOP: f64 = 47.0;
 /// Popup action button height.
 pub(crate) const POPUP_BUTTON_HEIGHT: f64 = 39.0;
-/// Horizontal space taken by the popup thumbnail and its gap.
-pub(crate) const POPUP_IMAGE_SHIFT: f64 = 93.0;
-/// Thumbnail box drawn in a popup card; kept fixed to the captured geometry.
-pub(crate) const POPUP_IMAGE_BOX: (f64, f64) = (81.0, 54.0);
 /// Extra time a collapsed slot stays before it is dropped.
 pub const COLLAPSE_LINGER_MS: u64 = 40;
 /// Minimum swipe threshold in logical pixels.
 pub const SWIPE_MIN_PX: f64 = 80.0;
+
+const POPUP_CARD_PAD_X: f64 = 12.0;
+const POPUP_CARD_PAD_Y: f64 = 6.0;
+const POPUP_HEAD_PAD_X: f64 = 8.0;
+const POPUP_HEAD_MARGIN_BOTTOM: f64 = 2.0;
+const POPUP_HEAD_GAP: f64 = 8.0;
+const POPUP_HEADER_ICON: f64 = 18.0;
+const POPUP_CLOSE_ALLOC_WIDTH: f64 = 8.0;
+const POPUP_HEADER_HEIGHT: f64 = 31.0;
+const POPUP_MAIN_TOP: f64 = 39.0;
+const POPUP_MAIN_PAD: f64 = 8.0;
+const POPUP_TEXT_PAD_X: f64 = 4.0;
+const POPUP_BODY_TOP: f64 = 47.0;
+const POPUP_THUMB_GAP: f64 = 12.0;
+const POPUP_ACTION_PAD_TOP: f64 = 4.0;
+const POPUP_ACTION_PAD_BOTTOM: f64 = 8.0;
+const POPUP_ACTION_PAD_X: f64 = 8.0;
+const POPUP_ACTION_GAP: f64 = 4.0;
+const POPUP_ACTION_BUTTON_PAD_X: f64 = 8.0;
+const POPUP_MAX_CHARS: usize = 30;
+const POPUP_MAX_ACTION_COLUMNS: usize = 7;
 
 /// One active popup card.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,21 +61,129 @@ pub struct ExitingCard {
     pub slot_height: f64,
 }
 
-/// Width of one popup card, preserving the captured v1 variants.
-pub(crate) fn popup_card_width(
+struct PopupButton {
+    button: ActionButton,
+    width: f64,
+}
+
+trait PopupButtonExt {
+    fn action_row_natural(&self) -> f64;
+    fn rows(&self, max_per_line: usize) -> Vec<Vec<usize>>;
+}
+
+impl PopupButtonExt for [PopupButton] {
+    fn action_row_natural(&self) -> f64 {
+        if self.is_empty() {
+            return POPUP_ACTION_PAD_X * 2.0;
+        }
+        let max_per_line = self.len().clamp(1, POPUP_MAX_ACTION_COLUMNS);
+        let mut widest = POPUP_ACTION_PAD_X * 2.0;
+        for chunk in self.chunks(max_per_line) {
+            let buttons: f64 = chunk.iter().map(|button| button.width).sum();
+            let gaps = chunk.len().saturating_sub(1) as f64 * POPUP_ACTION_GAP;
+            widest = widest.max(POPUP_ACTION_PAD_X * 2.0 + buttons + gaps);
+        }
+        widest
+    }
+
+    fn rows(&self, max_per_line: usize) -> Vec<Vec<usize>> {
+        let columns = max_per_line.clamp(1, POPUP_MAX_ACTION_COLUMNS);
+        self.iter()
+            .enumerate()
+            .fold(Vec::<Vec<usize>>::new(), |mut rows, (index, _)| {
+                if index % columns == 0 {
+                    rows.push(Vec::new());
+                }
+                if let Some(row) = rows.last_mut() {
+                    row.push(index);
+                }
+                rows
+            })
+    }
+}
+
+fn popup_text_width(text: &str, size: f64, weight: TextStyleWeight) -> f64 {
+    measure_text_width_weight(text, size, weight).ceil()
+}
+
+fn popup_max_chars_width(size: f64, weight: TextStyleWeight) -> f64 {
+    let marker = "M".repeat(POPUP_MAX_CHARS);
+    measure_text_width_weight(&marker, size, weight).ceil()
+}
+
+pub(crate) fn popup_app_name(entry: &NotificationEntry) -> String {
+    let app = entry.app_name.trim();
+    if !app.is_empty() {
+        return app.to_string();
+    }
+    entry
+        .desktop_entry
+        .as_deref()
+        .map(str::trim)
+        .filter(|desktop| !desktop.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn popup_summary_natural_width(entry: &NotificationEntry, style: &NotificationStyle) -> f64 {
+    if entry.summary.is_empty() {
+        return 0.0;
+    }
+    let natural = popup_text_width(
+        &entry.summary,
+        style.summary_font_size,
+        TextStyleWeight::Bold,
+    );
+    natural.min(popup_max_chars_width(
+        style.summary_font_size,
+        TextStyleWeight::Bold,
+    ))
+}
+
+fn popup_header_natural_width(
     entry: &NotificationEntry,
     style: &NotificationStyle,
-    has_image: bool,
+    now_sec: i64,
 ) -> f64 {
-    if has_image {
-        if entry.is_critical() { 420.0 } else { 445.0 }
-    } else if entry.urgency == tinshell_services::Urgency::Low
-        && card_action_buttons(entry, true, style).is_empty()
-    {
-        377.0
-    } else {
-        360.0
+    let app_name = popup_app_name(entry);
+    let mut widths = vec![POPUP_HEADER_ICON];
+    if !app_name.is_empty() {
+        widths.push(popup_text_width(&app_name, 12.0, TextStyleWeight::Normal));
     }
+    widths.push(popup_summary_natural_width(entry, style));
+    widths.push(popup_text_width(
+        &relative_time(now_sec, entry.time),
+        style.time_font_size,
+        TextStyleWeight::Normal,
+    ));
+    widths.push(POPUP_CLOSE_ALLOC_WIDTH);
+    let children: f64 = widths.iter().sum();
+    let gaps = widths.len().saturating_sub(1) as f64 * POPUP_HEAD_GAP;
+    POPUP_HEAD_PAD_X * 2.0 + children + gaps
+}
+
+fn popup_buttons(
+    entry: &NotificationEntry,
+    live: bool,
+    style: &NotificationStyle,
+) -> (Vec<PopupButton>, usize, bool) {
+    let buttons = card_action_buttons(entry, live, style);
+    let copy_slots = usize::from(copy_code(entry, style).is_some());
+    let action_slots = if live { entry.actions.len() } else { 0 } + copy_slots;
+    let has_action_row = !buttons.is_empty() || action_slots > 0;
+    let max_per_line = action_slots
+        .max(buttons.len())
+        .clamp(1, POPUP_MAX_ACTION_COLUMNS);
+    let measured = buttons
+        .into_iter()
+        .map(|button| {
+            let text =
+                measure_text_width_weight(&button.label, DEFAULT_FONT_SIZE, TextStyleWeight::Bold);
+            let width = (text + POPUP_ACTION_BUTTON_PAD_X * 2.0).ceil().max(24.0);
+            PopupButton { button, width }
+        })
+        .collect();
+    (measured, max_per_line, has_action_row)
 }
 
 /// Plain body used for both layout measurement and popup painting.
@@ -75,16 +196,48 @@ pub(crate) fn popup_display_body(entry: &NotificationEntry) -> String {
     }
 }
 
-fn popup_body_height(text: &str, style: &NotificationStyle, width: f64) -> f64 {
-    if text.trim().is_empty() {
-        return 0.0;
-    }
-    let lines = wrap_text(text, style.body_font_size, width).len();
-    if lines <= 1 {
-        18.0
+fn popup_card_natural_width(
+    entry: &NotificationEntry,
+    live: bool,
+    style: &NotificationStyle,
+    now_sec: i64,
+    options: CardImageOptions,
+) -> f64 {
+    let thumb = options
+        .popup_image_size
+        .filter(|_| entry.image.is_some())
+        .map(|(w, h)| thumbnail_box(w, h, style.thumbnail_size));
+    let head_natural = popup_header_natural_width(entry, style, now_sec);
+    let body_text = popup_display_body(entry);
+    let body_trimmed = body_text.trim();
+    let body_natural = if body_trimmed.is_empty() {
+        0.0
     } else {
-        lines as f64 * 18.0 - 1.0
-    }
+        popup_text_width(body_trimmed, style.body_font_size, TextStyleWeight::Normal).min(
+            popup_max_chars_width(style.body_font_size, TextStyleWeight::Normal),
+        )
+    };
+    let main_natural = POPUP_MAIN_PAD * 2.0 + POPUP_TEXT_PAD_X * 2.0 + body_natural;
+    let (buttons, _, has_action_row) = popup_buttons(entry, live, style);
+    let actions_natural = if has_action_row {
+        buttons.action_row_natural()
+    } else {
+        0.0
+    };
+    let content_natural = head_natural.max(main_natural).max(actions_natural);
+    let shift = thumb.map(|(w, _)| w + POPUP_THUMB_GAP).unwrap_or(0.0);
+    let row_natural = shift + content_natural;
+    (row_natural + POPUP_CARD_PAD_X * 2.0).max(style.popup_width)
+}
+
+/// Natural width of one popup card.
+pub(crate) fn popup_card_width(
+    entry: &NotificationEntry,
+    style: &NotificationStyle,
+    now_sec: i64,
+    options: CardImageOptions,
+) -> f64 {
+    popup_card_natural_width(entry, true, style, now_sec, options)
 }
 
 /// Lay out one popup card with v1 auto height: header, wrapped body, action
@@ -94,6 +247,7 @@ pub(crate) fn popup_card_layout(
     entry: &NotificationEntry,
     live: bool,
     style: &NotificationStyle,
+    now_sec: i64,
     column_width: f64,
     origin_x: f64,
     origin_y: f64,
@@ -104,94 +258,113 @@ pub(crate) fn popup_card_layout(
         .popup_image_size
         .filter(|_| entry.image.is_some())
         .map(|(w, h)| thumbnail_box(w, h, style.thumbnail_size));
-    let has_image = thumb.is_some();
-    let shift = if has_image { POPUP_IMAGE_SHIFT } else { 0.0 };
-    let header_x = origin_x + 12.0 + shift;
-    let header_width = (card_width - 24.0 - shift).max(1.0);
-    let head = Rect2::new(header_x, origin_y + 6.0, header_width, POPUP_HEADER_HEIGHT);
-    let header_icon = Rect2::new(origin_x + 20.0 + shift, origin_y + 12.0, 18.0, 18.0);
-    let app_name = Rect2::new(
-        origin_x + 46.0 + shift,
-        origin_y + 6.0,
-        51.0,
-        POPUP_HEADER_HEIGHT,
-    );
-    let summary = Rect2::new(
-        origin_x + 105.0 + shift,
-        origin_y + 6.0,
-        (card_width - 234.0 - shift).max(1.0),
-        POPUP_HEADER_HEIGHT,
-    );
-    let time = Rect2::new(
-        origin_x + card_width - 122.0,
-        origin_y + 6.0,
-        85.0,
-        POPUP_HEADER_HEIGHT,
-    );
-    let close = Rect2::new(origin_x + card_width - 28.0, origin_y + 6.0, 22.0, 31.0);
-    let body_width = (card_width - 48.0 - shift).max(1.0);
-    let body_text = popup_display_body(entry);
-    let body_height = popup_body_height(&body_text, style, body_width);
-    let body = Rect2::new(
-        origin_x + 24.0 + shift,
-        origin_y + POPUP_BODY_TOP,
-        body_width,
-        body_height,
+    let shift = thumb.map(|(w, _)| w + POPUP_THUMB_GAP).unwrap_or(0.0);
+    let row_width = (card_width - POPUP_CARD_PAD_X * 2.0).max(1.0);
+    let content_width = (row_width - shift).max(1.0);
+    let content_x = origin_x + POPUP_CARD_PAD_X + shift;
+    let head_x = content_x;
+    let head_y = origin_y + POPUP_CARD_PAD_Y;
+    let head = Rect2::new(head_x, head_y, content_width, POPUP_HEADER_HEIGHT);
+    let inner_x = content_x + POPUP_HEAD_PAD_X;
+    let header_icon = Rect2::new(
+        inner_x,
+        origin_y + 12.0,
+        POPUP_HEADER_ICON,
+        POPUP_HEADER_ICON,
     );
 
-    let buttons = card_action_buttons(entry, live, style);
-    let copy_slots = usize::from(copy_code(entry, style).is_some());
-    let action_slots = if live { entry.actions.len() } else { 0 } + copy_slots;
-    let has_action_row = !buttons.is_empty() || action_slots > 0;
-    let max_per_line = action_slots.max(buttons.len()).clamp(1, 7);
-    let row_inner_width = (card_width - 40.0 - shift).max(1.0);
-    let start_x = origin_x + 20.0 + shift;
-    let mut x = start_x;
-    let mut line_y = body.bottom() + 8.0 + 4.0;
-    let mut placed = 0usize;
-    let mut actions = Vec::new();
-    for button in buttons {
-        let natural = measure_text_width(&button.label, DEFAULT_FONT_SIZE) + 16.0;
-        let button_width = natural.ceil().max(24.0).min(row_inner_width);
-        if placed >= max_per_line
-            || (placed > 0 && x + button_width > start_x + row_inner_width + 0.01)
-        {
-            line_y += POPUP_BUTTON_HEIGHT + 4.0;
-            x = start_x;
-            placed = 0;
-        }
-        actions.push(ActionLayout {
-            button,
-            rect: Rect2::new(x, line_y, button_width, POPUP_BUTTON_HEIGHT),
-        });
-        x += button_width + 4.0;
-        placed += 1;
-    }
+    let app_label = popup_app_name(entry);
+    let mut cursor_x = inner_x + POPUP_HEADER_ICON + POPUP_HEAD_GAP;
+    let app_name = if app_label.is_empty() {
+        None
+    } else {
+        let width = popup_text_width(&app_label, 12.0, TextStyleWeight::Normal);
+        let rect = Rect2::new(cursor_x, head_y, width, POPUP_HEADER_HEIGHT);
+        cursor_x += width + POPUP_HEAD_GAP;
+        Some(rect)
+    };
+    let time_text = relative_time(now_sec, entry.time);
+    let time_width = popup_text_width(&time_text, style.time_font_size, TextStyleWeight::Normal);
+    let close_x = origin_x + card_width - 28.0;
+    let time_right = (origin_x + card_width - 28.0 - POPUP_HEAD_GAP).max(cursor_x);
+    let time_x = (time_right - time_width).max(cursor_x);
+    let time = Rect2::new(time_x, head_y, time_width, POPUP_HEADER_HEIGHT);
+    let summary_right = (time_x - POPUP_HEAD_GAP).max(cursor_x);
+    let summary = Rect2::new(
+        cursor_x,
+        head_y,
+        (summary_right - cursor_x).max(1.0),
+        POPUP_HEADER_HEIGHT,
+    );
+    let close = Rect2::new(close_x, origin_y + POPUP_CARD_PAD_Y, 22.0, 31.0);
+
+    let main_y = origin_y + POPUP_MAIN_TOP;
+    let body_width = (content_width - 24.0).max(1.0);
+    let body_text = popup_display_body(entry);
+    let body_trimmed = body_text.trim();
+    let body_height = if body_trimmed.is_empty() {
+        0.0
+    } else {
+        measure_wrapped_height(
+            body_trimmed,
+            style.body_font_size,
+            TextStyleWeight::Normal,
+            body_width,
+        )
+    };
+    let main_height = body_height + POPUP_MAIN_PAD * 2.0;
+    let body_x = origin_x + 24.0 + shift;
+    let body = Rect2::new(body_x, origin_y + POPUP_BODY_TOP, body_width, body_height);
+
+    let (buttons, max_per_line, has_action_row) = popup_buttons(entry, live, style);
+    let action_rows = buttons.rows(max_per_line);
     let action_row_height = if has_action_row {
-        let lines = if actions.is_empty() {
-            0
-        } else {
-            let first_y = actions[0].rect.y;
-            let last_y = actions.last().map(|a| a.rect.y).unwrap_or(first_y);
-            ((last_y - first_y) / (POPUP_BUTTON_HEIGHT + 4.0)).round() as usize + 1
-        };
-        4.0 + lines as f64 * POPUP_BUTTON_HEIGHT + lines.saturating_sub(1) as f64 * 4.0 + 8.0
+        let lines = action_rows.len() as f64;
+        POPUP_ACTION_PAD_TOP
+            + lines * POPUP_BUTTON_HEIGHT
+            + (lines - 1.0).max(0.0) * POPUP_ACTION_GAP
+            + POPUP_ACTION_PAD_BOTTOM
     } else {
         0.0
     };
-    let inner_height = 49.0 + body_height + action_row_height;
+    let actions_top = main_y + main_height;
+    let start_x = origin_x + POPUP_CARD_PAD_X + POPUP_ACTION_PAD_X + shift;
+    let mut actions = Vec::new();
+    for (line_index, row) in action_rows.iter().enumerate() {
+        let mut x = start_x;
+        let line_y = actions_top
+            + POPUP_ACTION_PAD_TOP
+            + line_index as f64 * (POPUP_BUTTON_HEIGHT + POPUP_ACTION_GAP);
+        for index in row {
+            let button = &buttons[*index];
+            actions.push(ActionLayout {
+                button: button.button.clone(),
+                rect: Rect2::new(x, line_y, button.width, POPUP_BUTTON_HEIGHT),
+            });
+            x += button.width + POPUP_ACTION_GAP;
+        }
+    }
+    let content_height =
+        POPUP_HEADER_HEIGHT + POPUP_HEAD_MARGIN_BOTTOM + main_height + action_row_height;
     let thumb_height = thumb.map(|(_, h)| h).unwrap_or(0.0);
-    let card_height = 12.0 + inner_height.max(thumb_height);
+    let row_height = content_height.max(thumb_height);
+    let card_height = POPUP_CARD_PAD_Y * 2.0 + row_height;
     let card = Rect2::new(origin_x, origin_y, card_width, card_height);
-    let body_row_height = inner_height.max(0.0);
-    let main = Rect2::new(header_x, origin_y + 39.0, header_width, body_row_height);
-    let body_image = thumb.map(|(w, h)| Rect2::new(origin_x + 12.0, origin_y + 6.0, w, h));
+    let main = Rect2::new(content_x, main_y, content_width, main_height);
+    let body_image = thumb.map(|(w, h)| {
+        Rect2::new(
+            origin_x + POPUP_CARD_PAD_X,
+            origin_y + POPUP_CARD_PAD_Y,
+            w,
+            h,
+        )
+    });
     CardLayout {
         entry_id: entry.id,
         card,
         head,
         header_icon,
-        app_name: Some(app_name),
+        app_name,
         summary,
         time,
         close,
@@ -337,22 +510,17 @@ impl PopupSurfaceState {
         }
     }
 
-    fn column_width(&self, entries: &[NotificationEntry], style: &NotificationStyle) -> f64 {
+    fn column_width(
+        &self,
+        entries: &[NotificationEntry],
+        style: &NotificationStyle,
+        now_sec: i64,
+    ) -> f64 {
         entries
             .iter()
-            .map(|entry| {
-                popup_card_width(
-                    entry,
-                    style,
-                    self.image_options(entry).popup_image_size.is_some(),
-                )
-            })
+            .map(|entry| popup_card_width(entry, style, now_sec, self.image_options(entry)))
             .chain(self.exiting.iter().map(|card| {
-                popup_card_width(
-                    &card.entry,
-                    style,
-                    self.image_options(&card.entry).popup_image_size.is_some(),
-                )
+                popup_card_width(&card.entry, style, now_sec, self.image_options(&card.entry))
             }))
             .fold(style.popup_width, f64::max)
     }
@@ -370,33 +538,20 @@ impl PopupSurfaceState {
             self.known.insert(entry.id, entry.clone());
         }
         let before: Vec<u32> = self.cards.iter().map(|card| card.id).collect();
+        let now_sec = now_ms.div_euclid(1000) as i64;
         let removal_width = entries
             .iter()
-            .map(|entry| {
-                popup_card_width(
-                    entry,
-                    style,
-                    self.image_options(entry).popup_image_size.is_some(),
-                )
-            })
+            .map(|entry| popup_card_width(entry, style, now_sec, self.image_options(entry)))
             .chain(
                 before
                     .iter()
                     .filter_map(|id| self.known.get(id))
                     .map(|entry| {
-                        popup_card_width(
-                            entry,
-                            style,
-                            self.image_options(entry).popup_image_size.is_some(),
-                        )
+                        popup_card_width(entry, style, now_sec, self.image_options(entry))
                     }),
             )
             .chain(self.exiting.iter().map(|card| {
-                popup_card_width(
-                    &card.entry,
-                    style,
-                    self.image_options(&card.entry).popup_image_size.is_some(),
-                )
+                popup_card_width(&card.entry, style, now_sec, self.image_options(&card.entry))
             }))
             .fold(style.popup_width, f64::max);
         let kept: Vec<PopupCardState> = self
@@ -414,6 +569,7 @@ impl PopupSurfaceState {
                     &entry,
                     true,
                     style,
+                    now_sec,
                     removal_width,
                     0.0,
                     0.0,
@@ -474,7 +630,8 @@ impl PopupSurfaceState {
         style: &NotificationStyle,
         now_ms: u64,
     ) {
-        let width = self.column_width(entries, style);
+        let now_sec = now_ms.div_euclid(1000) as i64;
+        let width = self.column_width(entries, style, now_sec);
         let mut height = 0.0;
         for card in &self.cards {
             if let Some(entry) = entries.iter().find(|entry| entry.id == card.id) {
@@ -482,6 +639,7 @@ impl PopupSurfaceState {
                     entry,
                     true,
                     style,
+                    now_sec,
                     width,
                     0.0,
                     0.0,
@@ -510,7 +668,8 @@ impl PopupSurfaceState {
         now_ms: u64,
         surface_width: f64,
     ) -> PopupFrame {
-        let width = self.column_width(entries, style);
+        let now_sec = now_ms.div_euclid(1000) as i64;
+        let width = self.column_width(entries, style, now_sec);
         let column_x = ((surface_width - width) / 2.0).max(0.0).round();
         let mut frame = PopupFrame {
             visible: self.visible,
@@ -525,6 +684,7 @@ impl PopupSurfaceState {
                 entry,
                 true,
                 style,
+                now_sec,
                 width,
                 column_x,
                 y,
@@ -577,6 +737,7 @@ impl PopupSurfaceState {
                 &card.entry,
                 true,
                 style,
+                now_sec,
                 width,
                 column_x,
                 y,
@@ -752,7 +913,7 @@ pub fn render_popup_card_phase(
 mod tests {
     use super::*;
     use crate::config;
-    use crate::notifd::HintValue;
+    use crate::notifd::{HintValue, NotificationInput, NotificationStore};
     use tinshell_config::ConfigStore;
     use tinshell_services::{NotificationAction, Urgency};
 
@@ -1010,7 +1171,7 @@ mod tests {
             .iter()
             .map(|card| card.layout.card.height)
             .collect();
-        assert_eq!(heights, vec![79.0, 114.0, 130.0]);
+        assert_eq!(heights, vec![79.0, 113.0, 130.0]);
         for index in 1..frame.cards.len() {
             let previous = frame.cards[index - 1].layout.card;
             let current = frame.cards[index].layout.card;
@@ -1073,6 +1234,171 @@ mod tests {
             let bottom = frame.cards[index].layout.card.bottom() as i32;
             let gap_y = bottom + (style.popup_spacing / 2.0) as i32;
             assert!(alpha_at(&png, column_x + 180, gap_y) < 100);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn live_entry(
+        style: &NotificationStyle,
+        app_name: &str,
+        app_icon: &str,
+        desktop_entry: Option<&str>,
+        summary: &str,
+        body: &str,
+        actions: Vec<NotificationAction>,
+        image: Option<&str>,
+    ) -> NotificationEntry {
+        let mut hints = std::collections::BTreeMap::new();
+        if let Some(desktop) = desktop_entry {
+            hints.insert(
+                "desktop-entry".into(),
+                HintValue::String(desktop.to_string()),
+            );
+        }
+        if let Some(path) = image {
+            hints.insert("image-path".into(), HintValue::String(path.to_string()));
+        }
+        let input = NotificationInput {
+            app_name: app_name.into(),
+            app_icon: app_icon.into(),
+            summary: summary.into(),
+            body: body.into(),
+            actions,
+            hints,
+            expire_timeout: -1,
+            ..NotificationInput::default()
+        };
+        let mut store = NotificationStore::new();
+        store.accept(input, 1_000_000 - 120_000, style, false, false);
+        store
+            .popup_entries()
+            .into_iter()
+            .next()
+            .cloned()
+            .expect("accepted live entry")
+    }
+
+    #[test]
+    fn live_notification_layout_matches_v1_metrics() {
+        let style = style();
+        let now_ms = 1_000_000;
+        let image = format!(
+            "{}/../../harness/fixtures/clipboard/fixture-image.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        type LiveCase<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            &'a str,
+            &'a str,
+            Vec<NotificationAction>,
+            Option<&'a str>,
+            (f64, f64),
+        );
+        let cases: [LiveCase; 5] = [
+            (
+                "notify-send",
+                "",
+                None,
+                "Pi",
+                "Hibernating the session to save power.",
+                Vec::new(),
+                None,
+                (360.0, 79.0),
+            ),
+            (
+                "notify-send",
+                "",
+                None,
+                "A long wrapped body",
+                "This notification carries a longer body that wraps across several lines in the popup card so we can check the dynamic height and the spacing below it.",
+                vec![NotificationAction {
+                    id: "open".into(),
+                    label: "Open details".into(),
+                }],
+                None,
+                (423.0, 181.0),
+            ),
+            (
+                "notify-send",
+                "",
+                None,
+                "Update available",
+                "A new version is ready to install.",
+                vec![
+                    NotificationAction {
+                        id: "default".into(),
+                        label: "Open".into(),
+                    },
+                    NotificationAction {
+                        id: "install".into(),
+                        label: "Install now".into(),
+                    },
+                    NotificationAction {
+                        id: "later".into(),
+                        label: "Later".into(),
+                    },
+                ],
+                None,
+                (398.0, 130.0),
+            ),
+            (
+                "Screenshot",
+                "",
+                None,
+                "Captured",
+                "Your screenshot was saved.",
+                Vec::new(),
+                Some(image.as_str()),
+                (417.0, 79.0),
+            ),
+            (
+                "Webmail",
+                "",
+                Some("firefox.desktop"),
+                "New message",
+                "A new message arrived in your inbox this morning.",
+                Vec::new(),
+                None,
+                (360.0, 96.0),
+            ),
+        ];
+        for (app, icon, desktop, summary, body, actions, image, (width, height)) in cases {
+            let entry = live_entry(&style, app, icon, desktop, summary, body, actions, image);
+            let mut state = PopupSurfaceState::new();
+            state.resolve_images(std::slice::from_ref(&entry), &style);
+            state.reconcile(std::slice::from_ref(&entry), &style, now_ms - 200);
+            let frame = state.frame(std::slice::from_ref(&entry), &style, now_ms, 800.0);
+            let layout = &frame.cards[0].layout;
+            assert_eq!(layout.card.width, width, "{summary}");
+            assert_eq!(layout.card.height, height, "{summary}");
+            assert_eq!(layout.close.width, 22.0);
+            assert_eq!(layout.close.height, 31.0);
+            if let Some(app_rect) = layout.app_name {
+                assert_eq!(layout.summary.x, app_rect.right() + 8.0);
+                assert!(app_rect.x >= layout.header_icon.right() + 8.0);
+            }
+            assert!(layout.summary.right() <= layout.time.x - 8.0 + 0.01);
+            assert_eq!(
+                f64::from(state.layer_surface_height(
+                    std::slice::from_ref(&entry),
+                    &style,
+                    now_ms,
+                    800.0
+                )),
+                height + style.popup_spacing
+            );
+            if let Some(rect) = layout.body_image {
+                assert_eq!((rect.width, rect.height), (81.0, 54.0));
+                assert_eq!(rect.x, layout.card.x + 12.0);
+            }
+            if entry.actions.len() > 1 {
+                assert_eq!(layout.actions[0].rect.width, 170.0);
+                assert_eq!(layout.actions[1].rect.width, 86.0);
+                assert_eq!(layout.actions[0].rect.x, layout.card.x + 20.0);
+                assert_eq!(layout.actions[1].rect.x, layout.card.x + 194.0);
+            }
         }
     }
 
@@ -1168,7 +1494,7 @@ mod tests {
         let style = style();
         let mut state = PopupSurfaceState::new();
         let mut noti = entry(1, "actions");
-        noti.actions = (0..4)
+        noti.actions = (0..8)
             .map(|index| tinshell_services::NotificationAction {
                 id: format!("action-{index}"),
                 label: format!("Action {index}"),
@@ -1176,16 +1502,20 @@ mod tests {
             .collect();
         let entries = vec![noti];
         state.reconcile(&entries, &style, 1_000);
-        let frame = state.frame(&entries, &style, 1_500, 800.0);
+        let frame = state.frame(&entries, &style, 1_500, 1440.0);
         let layout = &frame.cards[0].layout;
-        assert_eq!(layout.actions.len(), 4);
+        assert_eq!(layout.card.width, 960.0);
+        assert_eq!(layout.actions.len(), 8);
         let row_top = layout.actions[0].rect.y;
-        assert!(
+        assert_eq!(
             layout
                 .actions
                 .iter()
-                .any(|action| action.rect.y > row_top + 20.0)
+                .filter(|action| action.rect.y == row_top)
+                .count(),
+            7
         );
+        assert!(layout.actions[7].rect.y > row_top + 40.0);
         let max_bottom = layout
             .actions
             .iter()
@@ -1198,13 +1528,13 @@ mod tests {
                 &entries,
                 &style,
                 1_500,
-                800.0,
+                1440.0,
                 action.x + 2.0,
                 action.y + 2.0
             ),
             Some(PopupHover {
                 card_id: 1,
-                target: PopupTarget::Action(3)
+                target: PopupTarget::Action(7)
             })
         );
     }

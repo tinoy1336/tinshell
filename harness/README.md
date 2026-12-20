@@ -354,6 +354,15 @@ renderers, matching their production reference tests. The slice crate writes
 overwrite or claim the production `dock-*` reference names. The slice menu has
 no committed v1 reference.
 
+The notifications crate also commits ten live popup references under
+`harness/expected/v1/notifications-popup-live-*.png` for no-icon, desktop-entry,
+theme-icon, image, actions, wrapped-body, long-summary, wrapped-action and
+hover-close states. `fixture::live_scenarios` builds those entries through
+`NotificationStore::accept` and compares them with
+`production_renderer_matches_live_popup_references`; the same scenarios are
+captured from the v1 tree by `capture-v1.sh`. They are crate reference tests
+outside the manifest counts.
+
 The production dock, launcher and notifications renderers cover those captured
 families. Non-captured scenario dispositions are classified in the next section;
 live and staging verification, workspace test counts and the source stamp are

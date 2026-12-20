@@ -539,6 +539,44 @@ pub(crate) fn draw_card_layer(
     card: &CardSpec<'_>,
     image_path: Option<&Path>,
 ) {
+    let icon = match crate::svg_icon::lookup(card.icon, 18) {
+        Some(icon) => crate::svg_icon::HeaderIcon::Svg(icon),
+        None => crate::svg_icon::HeaderIcon::None,
+    };
+    draw_card_layer_with(canvas, style, card, image_path, &icon, false);
+}
+
+fn draw_text_fitted(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+) {
+    let natural = text_style(size, colour, weight);
+    let layout = canvas.pango_layout_logical(text, &natural);
+    if canvas.layout_metrics(&layout).logical_width <= rect.width + 1.0 {
+        draw_text(canvas, rect, text, size, colour, weight, 0.0);
+        return;
+    }
+    let mut fitted = natural;
+    fitted.wrap_width = Some(rect.width.max(1.0));
+    fitted.ellipsize = true;
+    let layout = canvas.pango_layout_logical(text, &fitted);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    canvas.draw_layout(rect.x, y, &layout);
+}
+
+pub(crate) fn draw_card_layer_with(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    card: &CardSpec<'_>,
+    image_path: Option<&Path>,
+    icon: &crate::svg_icon::HeaderIcon,
+    close_hovered: bool,
+) {
     let rect = Rect::new(0.0, card.y, card.width, card.height);
     if card.critical {
         crate::shadow::draw_critical_shadow(canvas, rect, 14.0, paint(style, style.accent));
@@ -555,28 +593,24 @@ pub(crate) fn draw_card_layer(
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
-    if let Some(icon) = crate::svg_icon::lookup(card.icon, 18) {
-        draw_icon_clipped(canvas, card.icon_rect, &icon, card.icon_rect.width / 2.0);
-    }
+    crate::svg_icon::draw_header_icon(canvas, card.icon_rect, icon);
     canvas.paint_group(0.75, |group| {
-        draw_text(
+        draw_text_fitted(
             group,
             card.app_name,
             card.app_label,
             12.0,
             app_ink,
             TextStyleWeight::Normal,
-            0.0,
         );
     });
-    draw_text(
+    draw_text_fitted(
         canvas,
         card.summary_rect,
         card.summary,
         14.0,
         ink,
         TextStyleWeight::Bold,
-        0.0,
     );
     draw_text(
         canvas,
@@ -587,13 +621,24 @@ pub(crate) fn draw_card_layer(
         TextStyleWeight::Normal,
         1.0,
     );
-    draw_ellipse(canvas, card.close_rect, paint(style, style.close_bg));
+    draw_ellipse(
+        canvas,
+        card.close_rect,
+        paint(
+            style,
+            if close_hovered {
+                style.close_bg_hover
+            } else {
+                style.close_bg
+            },
+        ),
+    );
     draw_text(
         canvas,
         card.close_rect,
         "✕",
         DEFAULT_FONT_SIZE,
-        muted,
+        if close_hovered { ink } else { muted },
         TextStyleWeight::Bold,
         0.5,
     );

@@ -1,7 +1,8 @@
 //! Geometry helpers and Cairo painting macros for headless renders.
 
 use tinshell_ui::{
-    HeadlessSurface, Paint as UiPaint, RenderTarget, TextStyle, UiStyle, measure_text,
+    HeadlessSurface, Paint as UiPaint, RenderTarget, TextStyle, TextStyleWeight, UiStyle,
+    measure_text,
 };
 
 use crate::style::Rgba;
@@ -81,6 +82,34 @@ pub fn measure_text_width(text: &str, size: f64) -> f64 {
         width = measure_text(canvas, text, &style).logical_width;
     });
     width
+}
+
+/// Measure one text run with an explicit weight.
+pub fn measure_text_width_weight(text: &str, size: f64, weight: TextStyleWeight) -> f64 {
+    let mut width = 0.0;
+    let target = RenderTarget::new(1.0, 1.0, 1.0);
+    let mut style = ui_text_style(size, Rgba::new(1.0, 1.0, 1.0, 1.0));
+    style.weight = weight;
+    let _ = HeadlessSurface::render(target, |canvas| {
+        let layout = canvas.pango_layout_logical(text, &style);
+        width = canvas.layout_metrics(&layout).logical_width;
+    });
+    width
+}
+
+/// Height of a wrapped text layout at `width` logical pixels.
+pub fn measure_wrapped_height(text: &str, size: f64, weight: TextStyleWeight, width: f64) -> f64 {
+    let mut height = 0.0;
+    let target = RenderTarget::new(1.0, 1.0, 1.0);
+    let mut style = ui_text_style(size, Rgba::new(1.0, 1.0, 1.0, 1.0));
+    style.weight = weight;
+    style.wrap_width = Some(width.max(1.0));
+    let _ = HeadlessSurface::render(target, |canvas| {
+        let layout = canvas.pango_layout_logical(text, &style);
+        let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+        height = f64::from(pixel_h);
+    });
+    height
 }
 
 /// Wrap `text` into lines no wider than `max_width`, preserving newlines.

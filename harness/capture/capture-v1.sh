@@ -54,6 +54,11 @@ keyboard-standard-shift keyboard-standard-caps keyboard-thumbs-shift
 keyboard-hover keyboard-pressed notifications-popup-entrance-t0ms
 notifications-popup-entrance-t80ms notifications-popup-entrance-t160ms
 notifications-popup-entrance-t240ms
+notifications-popup-live-no-icon notifications-popup-live-pi
+notifications-popup-live-desktop-icon notifications-popup-live-app-icon
+notifications-popup-live-actions notifications-popup-live-long
+notifications-popup-live-image notifications-popup-live-hover-close
+notifications-popup-live-many notifications-popup-live-longsummary
 "
 
 M3_SCENARIOS="
