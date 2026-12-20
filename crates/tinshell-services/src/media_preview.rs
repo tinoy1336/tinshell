@@ -5,9 +5,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tinshell_paths::Paths;
+
+/// How often each store checks the shared file for a foreign write.
+const WATCH_POLL_MS: u64 = 25;
 
 /// State store app id.
 pub const STATE_APP: &str = "media-preview";
@@ -74,36 +81,17 @@ impl PreviewSettings {
     }
 }
 
-/// Stored preview preference. Invalid values in the file are dropped on load.
-#[derive(Debug, Clone)]
-pub struct PreviewStore {
-    path: PathBuf,
+type PreviewListener = Arc<Mutex<dyn FnMut(PreviewSettings) + Send + 'static>>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StoredPreview {
     enabled: Option<bool>,
     mode: Option<PreviewMode>,
     width: Option<i64>,
 }
 
-impl PreviewStore {
-    pub fn for_paths(paths: &Paths) -> Self {
-        Self::new(paths.state_file(STATE_APP, STATE_FILE))
-    }
-
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        let mut store = Self {
-            path: path.into(),
-            enabled: None,
-            mode: None,
-            width: None,
-        };
-        store.load();
-        store
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn settings(&self) -> PreviewSettings {
+impl StoredPreview {
+    fn settings(self) -> PreviewSettings {
         PreviewSettings {
             enabled: self.enabled.unwrap_or(false),
             mode: self.mode.unwrap_or(PreviewMode::Pane),
@@ -111,32 +99,36 @@ impl PreviewStore {
         }
     }
 
-    pub fn reload(&mut self) {
-        self.enabled = None;
-        self.mode = None;
-        self.width = None;
-        self.load();
+    fn read(path: &Path) -> Self {
+        Self::try_read(path).unwrap_or_default()
     }
 
-    fn load(&mut self) {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return;
+    /// Read the file, skipping a partial write that is not valid JSON yet.
+    /// A missing file reads as the defaults.
+    fn try_read(path: &Path) -> Option<Self> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Some(Self::default());
         };
+        if raw.trim().is_empty() {
+            return None;
+        }
         let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) else {
-            return;
+            return None;
         };
-        self.enabled = parsed.get("enabled").and_then(Value::as_bool);
-        self.mode = parsed
-            .get("mode")
-            .and_then(Value::as_str)
-            .and_then(PreviewMode::parse);
-        self.width = parsed
-            .get("width")
-            .and_then(Value::as_i64)
-            .filter(|width| *width >= PREVIEW_MIN_WIDTH);
+        Some(Self {
+            enabled: parsed.get("enabled").and_then(Value::as_bool),
+            mode: parsed
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(PreviewMode::parse),
+            width: parsed
+                .get("width")
+                .and_then(Value::as_i64)
+                .filter(|width| *width >= PREVIEW_MIN_WIDTH),
+        })
     }
 
-    fn write(&self) -> bool {
+    fn write(self, path: &Path) -> bool {
         let mut object = Map::new();
         object.insert("version".to_string(), Value::from(VERSION));
         if let Some(enabled) = self.enabled {
@@ -152,22 +144,166 @@ impl PreviewStore {
             return false;
         };
         text.push('\n');
-        if let Some(parent) = self.path.parent()
+        if let Some(parent) = path.parent()
             && fs::create_dir_all(parent).is_err()
         {
             return false;
         }
-        let temp = self.path.with_extension("json.tmp");
+        let temp = path.with_extension("json.tmp");
         if fs::write(&temp, text.as_bytes()).is_err() {
             return false;
         }
-        fs::rename(&temp, &self.path).is_ok()
+        fs::rename(&temp, path).is_ok()
+    }
+}
+
+struct PreviewInner {
+    path: PathBuf,
+    stored: Mutex<StoredPreview>,
+    current: Mutex<PreviewSettings>,
+    listeners: Mutex<Vec<(u64, PreviewListener)>>,
+    next_listener: AtomicU64,
+    revision: AtomicU64,
+}
+
+impl PreviewInner {
+    fn emit(&self, next: PreviewSettings) {
+        {
+            let mut current = self.current.lock().unwrap();
+            if *current == next {
+                return;
+            }
+            *current = next;
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        let listeners: Vec<PreviewListener> = self
+            .listeners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, listener)| Arc::clone(listener))
+            .collect();
+        for listener in listeners {
+            let mut callback = listener.lock().unwrap();
+            callback(next);
+        }
+    }
+
+    fn poll_file(&self) {
+        let mut stored = self.stored.lock().unwrap();
+        let Some(disk) = StoredPreview::try_read(&self.path) else {
+            return;
+        };
+        if *stored != disk {
+            *stored = disk;
+        }
+        let next = stored.settings();
+        drop(stored);
+        self.emit(next);
+    }
+}
+
+/// Stored preview preference. Invalid values in the file are dropped on load.
+///
+/// A bounded watcher thread checks the shared file so a write from another
+/// process reaches subscribers without an explicit reload. Own writes emit
+/// once and leave the watcher with nothing new to report.
+#[derive(Clone)]
+pub struct PreviewStore {
+    inner: Arc<PreviewInner>,
+}
+
+impl std::fmt::Debug for PreviewStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewStore")
+            .field("path", &self.inner.path)
+            .field("settings", &self.settings())
+            .finish()
+    }
+}
+
+impl PreviewStore {
+    pub fn for_paths(paths: &Paths) -> Self {
+        Self::new(paths.state_file(STATE_APP, STATE_FILE))
+    }
+
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let stored = StoredPreview::read(&path);
+        let inner = Arc::new(PreviewInner {
+            path,
+            stored: Mutex::new(stored),
+            current: Mutex::new(stored.settings()),
+            listeners: Mutex::new(Vec::new()),
+            next_listener: AtomicU64::new(0),
+            revision: AtomicU64::new(0),
+        });
+        let weak = Arc::downgrade(&inner);
+        let _ = thread::Builder::new()
+            .name("tinshell-preview-watch".to_string())
+            .spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(WATCH_POLL_MS));
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    inner.poll_file();
+                }
+            });
+        Self { inner }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn settings(&self) -> PreviewSettings {
+        self.inner.stored.lock().unwrap().settings()
+    }
+
+    /// Register a listener for effective setting changes, local and foreign.
+    /// Returns the subscription id for [`PreviewStore::unsubscribe`].
+    pub fn subscribe(&self, listener: impl FnMut(PreviewSettings) + Send + 'static) -> u64 {
+        let id = self.inner.next_listener.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner
+            .listeners
+            .lock()
+            .unwrap()
+            .push((id, Arc::new(Mutex::new(listener))));
+        id
+    }
+
+    pub fn unsubscribe(&self, id: u64) -> bool {
+        let mut listeners = self.inner.listeners.lock().unwrap();
+        let before = listeners.len();
+        listeners.retain(|(candidate, _)| *candidate != id);
+        listeners.len() != before
+    }
+
+    /// Monotonic count of emitted setting changes.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn reload(&mut self) {
+        let settings = {
+            let mut stored = self.inner.stored.lock().unwrap();
+            *stored = StoredPreview::read(&self.inner.path);
+            stored.settings()
+        };
+        self.inner.emit(settings);
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> PreviewSettings {
-        self.enabled = Some(enabled);
-        let _ = self.write();
-        self.settings()
+        let settings = {
+            let mut stored = self.inner.stored.lock().unwrap();
+            stored.enabled = Some(enabled);
+            let settings = stored.settings();
+            let _ = stored.write(&self.inner.path);
+            settings
+        };
+        self.inner.emit(settings);
+        settings
     }
 
     pub fn toggle(&mut self) -> PreviewSettings {
@@ -175,15 +311,28 @@ impl PreviewStore {
     }
 
     pub fn set_mode(&mut self, mode: PreviewMode) -> PreviewSettings {
-        self.mode = Some(mode);
-        let _ = self.write();
-        self.settings()
+        let settings = {
+            let mut stored = self.inner.stored.lock().unwrap();
+            stored.mode = Some(mode);
+            let settings = stored.settings();
+            let _ = stored.write(&self.inner.path);
+            settings
+        };
+        self.inner.emit(settings);
+        settings
     }
 
     pub fn set_width(&mut self, width: i64) -> PreviewSettings {
         if width >= PREVIEW_MIN_WIDTH {
-            self.width = Some(width);
-            let _ = self.write();
+            let settings = {
+                let mut stored = self.inner.stored.lock().unwrap();
+                stored.width = Some(width);
+                let settings = stored.settings();
+                let _ = stored.write(&self.inner.path);
+                settings
+            };
+            self.inner.emit(settings);
+            return settings;
         }
         self.settings()
     }
@@ -268,6 +417,7 @@ pub fn divider_drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -277,6 +427,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn wait_until(mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        check()
     }
 
     #[test]
@@ -367,5 +528,86 @@ mod tests {
         assert!(!other.enabled);
         assert_eq!(store.settings().width, 260);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn two_stores_on_one_file_emit_foreign_and_own_changes_once() {
+        let dir = scratch("sync");
+        let path = dir.join("state.json");
+        let mut writer = PreviewStore::new(&path);
+        let reader = PreviewStore::new(&path);
+        let writer_events = Arc::new(Mutex::new(Vec::new()));
+        let reader_events = Arc::new(Mutex::new(Vec::new()));
+        let writer_sink = Arc::clone(&writer_events);
+        let reader_sink = Arc::clone(&reader_events);
+        writer.subscribe(move |settings| writer_sink.lock().unwrap().push(settings));
+        reader.subscribe(move |settings| reader_sink.lock().unwrap().push(settings));
+
+        writer.set_enabled(true);
+        writer.set_mode(PreviewMode::Full);
+        writer.set_width(340);
+        let expected = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Full,
+            width: 340,
+        };
+        assert!(wait_until(|| {
+            reader_events.lock().unwrap().last() == Some(&expected)
+        }));
+        assert_eq!(reader.settings(), expected);
+        assert_eq!(writer_events.lock().unwrap().last(), Some(&expected));
+        let reader_count = reader_events.lock().unwrap().len();
+        assert!(reader_count >= 1);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(writer_events.lock().unwrap().len(), 3);
+        assert_eq!(reader_events.lock().unwrap().len(), reader_count);
+
+        fs::write(
+            &path,
+            r#"{"version":1,"enabled":true,"mode":"pane","width":420}"#,
+        )
+        .unwrap();
+        let external = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 420,
+        };
+        assert!(wait_until(|| {
+            reader_events.lock().unwrap().last() == Some(&external)
+        }));
+        assert_eq!(reader.settings(), external);
+        assert!(wait_until(|| {
+            writer_events.lock().unwrap().last() == Some(&external)
+        }));
+        drop(writer);
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_emits_external_file_change() {
+        let dir = scratch("reload");
+        let path = dir.join("state.json");
+        let mut store = PreviewStore::new(&path);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        store.subscribe(move |settings| sink.lock().unwrap().push(settings));
+        fs::write(
+            &path,
+            r#"{"version":1,"enabled":true,"mode":"full","width":300}"#,
+        )
+        .unwrap();
+        store.reload();
+        let expected = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Full,
+            width: 300,
+        };
+        assert_eq!(store.settings(), expected);
+        assert_eq!(*events.lock().unwrap().last().unwrap(), expected);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(events.lock().unwrap().len(), 1);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

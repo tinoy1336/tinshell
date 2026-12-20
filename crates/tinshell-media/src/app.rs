@@ -208,6 +208,7 @@ impl MediaApp {
     pub fn render_fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.frame_counter.hash(&mut hasher);
+        self.preview.revision().hash(&mut hasher);
         for window in &self.windows {
             let state = &window.state;
             window.id.hash(&mut hasher);
@@ -2110,6 +2111,22 @@ mod tests {
             MediaWindowMode::Viewer
         );
         drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_preview_store_change_updates_settings_and_render_fingerprint() {
+        let dir = scratch("preview-sync");
+        let state = app(&dir);
+        let before = state.render_fingerprint();
+        let mut external = PreviewStore::for_paths(&state.env.paths);
+        external.set_width(340);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.preview_settings().width != 340 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state.preview_settings().width, 340);
+        assert_ne!(state.render_fingerprint(), before);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

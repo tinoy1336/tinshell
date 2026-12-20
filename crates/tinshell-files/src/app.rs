@@ -3,6 +3,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,7 @@ pub struct FilesApp {
     pub config: ConfigStore,
     pub state: FilesState,
     pub preview_store: PreviewStore,
+    preview_dirty: Arc<AtomicBool>,
     pub registry: BrowserRegistry,
     pub hub: ListingHub,
     pub pending_prompts: Vec<PendingPrompt>,
@@ -78,11 +81,17 @@ impl FilesApp {
         let mut state = FilesState::for_paths(&env.paths);
         migrate_legacy_view_keys(&mut config, &mut state);
         let preview_store = PreviewStore::for_paths(&env.paths);
+        let preview_dirty = Arc::new(AtomicBool::new(false));
+        let dirty_flag = Arc::clone(&preview_dirty);
+        let _ = preview_store.subscribe(move |_| {
+            dirty_flag.store(true, Ordering::SeqCst);
+        });
         let mut app = Self {
             env,
             config,
             state,
             preview_store,
+            preview_dirty,
             registry: BrowserRegistry::new(),
             hub: ListingHub::new(),
             pending_prompts: Vec::new(),
@@ -245,6 +254,7 @@ impl FilesApp {
 
     /// Apply config, state and preview settings to every open window.
     pub fn refresh_all(&mut self) {
+        self.preview_dirty.store(false, Ordering::SeqCst);
         let policy = SortPolicy::from_store(&self.config);
         let show_hidden = self.show_hidden();
         let preview_settings = self.preview_store.settings();
@@ -252,6 +262,15 @@ impl FilesApp {
         for window in self.registry.windows_mut() {
             window.sync_live(policy, show_hidden, preview_settings, trash);
         }
+    }
+
+    /// Refresh every open window when the shared preview store changed.
+    pub fn sync_preview_from_store(&mut self) -> bool {
+        if !self.preview_dirty.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.refresh_all();
+        true
     }
 
     /// Toggle the hidden filter, persist it and re-filter every window.
@@ -289,6 +308,7 @@ impl FilesApp {
 
     /// Advance monitor and debounce state for every window.
     pub fn tick(&mut self, now_ms: u64) {
+        self.sync_preview_from_store();
         self.poll_listings();
         let count = self.registry.windows().len();
         for index in 0..count {
@@ -458,6 +478,7 @@ impl FilesApp {
         service.set_hooks(
             ServiceHooks::new()
                 .with_poll(|app: &mut Self| {
+                    app.sync_preview_from_store();
                     app.poll_listings();
                     app.process_prompts();
                 })
@@ -581,6 +602,9 @@ impl FilesApp {
         if outcome.folded {
             self.divider_dragging = false;
         }
+        // The width is shared state; every other open browser takes the new
+        // side-slot size in the same step as the dragged one.
+        self.refresh_all();
     }
 
     fn handle_pointer(&mut self, window_id: u64, kind: PointerKind, x: f64, y: f64) -> bool {
@@ -1344,6 +1368,68 @@ mod tests {
         );
         app.registry.get_mut(id).unwrap().debounce.schedule(1234);
         assert_eq!(app.next_deadline_ms(), Some(1234 + 300));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn divider_drag_updates_every_open_window_layout() {
+        let dir = scratch("preview-share");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), b"hello").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let first = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(
+            app.handle_control(first, BrowserControl::Preview),
+            ControlOutcome::Handled
+        );
+        let second = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert!(app.registry.get(second).unwrap().preview_session.enabled);
+        let before = app.registry.get(second).unwrap().preview.width;
+        let divider = app
+            .registry
+            .get(first)
+            .and_then(|window| crate::render::compute_layout(window).divider_x)
+            .unwrap();
+        app.handle_pointer(first, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
+        app.handle_pointer(first, PointerKind::Motion, divider - 60.0, 150.0);
+        app.handle_pointer(
+            first,
+            PointerKind::Release(POINTER_PRIMARY),
+            divider - 60.0,
+            150.0,
+        );
+        let first_width = app.registry.get(first).unwrap().preview.width;
+        assert_ne!(first_width, before);
+        let second_window = app.registry.get(second).unwrap();
+        assert_eq!(second_window.preview.width, first_width);
+        assert_eq!(second_window.preview_settings.width as f64, first_width);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_preview_store_write_reaches_open_window() {
+        let dir = scratch("preview-external");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("note.txt"), b"hello").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.handle_control(id, BrowserControl::Preview);
+        let mut external = PreviewStore::for_paths(&app.env.paths);
+        external.set_width(330);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            app.sync_preview_from_store();
+            if app.registry.get(id).unwrap().preview.width == 330.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.registry.get(id).unwrap().preview.width, 330.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -771,8 +771,29 @@ impl ChooserWindow {
         outcome.width
     }
 
+    /// Take the shared mode and width from the store and refresh the pane
+    /// item. Returns true when the stored settings changed.
+    pub fn sync_preview_settings(&mut self) -> bool {
+        let settings = self.preview_store.settings();
+        if self.preview_settings == settings {
+            return false;
+        }
+        self.preview_settings = settings;
+        if self.preview_session.enabled {
+            self.follow_current_item();
+        } else {
+            self.preview_path = None;
+        }
+        true
+    }
+
     pub fn preview_width(&self) -> f64 {
-        self.preview_settings.width.max(PREVIEW_MIN_WIDTH) as f64
+        self.preview_store.settings().width.max(PREVIEW_MIN_WIDTH) as f64
+    }
+
+    /// Shared preview-store change counter for host fingerprinting.
+    pub fn preview_revision(&self) -> u64 {
+        self.preview_store.revision()
     }
 
     pub fn status_text(&self) -> String {
@@ -1337,6 +1358,42 @@ mod tests {
         assert_eq!(win.divider_drag(90.0), 200.0);
         assert!(!win.preview_session.enabled);
         assert_eq!(win.preview_store.settings().width, 260);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_width_follows_external_store_writes_and_sibling_drags() {
+        let dir = temp_dir("preview-sync");
+        let paths = paths_for(&dir);
+        let home = paths.home.clone();
+        std::fs::write(home.join("a.txt"), b"a").unwrap();
+        let home_text = home.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home_text.clone());
+        let mut first = window(ChooserMode::OpenFile, options.clone(), &paths);
+        let mut second = window(ChooserMode::OpenFile, options, &paths);
+        first.toggle_preview();
+        second.toggle_preview();
+
+        let mut external = PreviewStore::new(paths.state_file("media-preview", "state.json"));
+        external.set_width(360);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while first.preview_width() != 360.0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(first.preview_width(), 360.0);
+        assert_eq!(second.preview_width(), 360.0);
+        assert!(first.sync_preview_settings());
+        assert_eq!(first.preview_settings.width, 360);
+
+        first.divider_drag(300.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while second.preview_width() != 300.0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(second.preview_width(), 300.0);
+        assert!(second.sync_preview_settings());
+        assert_eq!(second.preview_settings.width, 300);
         let _ = std::fs::remove_dir_all(dir);
     }
 
