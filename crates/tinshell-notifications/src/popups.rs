@@ -20,6 +20,8 @@ pub const POPUP_MARGIN_TOP: f64 = 0.0;
 pub(crate) const POPUP_BUTTON_HEIGHT: f64 = 39.0;
 /// Extra time a collapsed slot stays before it is dropped.
 pub const COLLAPSE_LINGER_MS: u64 = 40;
+/// Frame interval for popup entrance and exit transitions.
+pub const FRAME_INTERVAL_MS: u64 = 16;
 /// Minimum swipe threshold in logical pixels.
 pub const SWIPE_MIN_PX: f64 = 80.0;
 
@@ -43,6 +45,21 @@ const POPUP_ACTION_GAP: f64 = 4.0;
 const POPUP_ACTION_BUTTON_PAD_X: f64 = 8.0;
 const POPUP_MAX_CHARS: usize = 30;
 const POPUP_MAX_ACTION_COLUMNS: usize = 7;
+
+fn frame_deadline(origin_ms: u64, now_ms: u64, end_ms: u64) -> Option<u64> {
+    if now_ms >= end_ms {
+        return None;
+    }
+    if now_ms < origin_ms {
+        return Some(origin_ms.min(end_ms));
+    }
+    let steps = now_ms.saturating_sub(origin_ms) / FRAME_INTERVAL_MS + 1;
+    Some(
+        origin_ms
+            .saturating_add(steps.saturating_mul(FRAME_INTERVAL_MS))
+            .min(end_ms),
+    )
+}
 
 /// One active popup card.
 #[derive(Debug, Clone, PartialEq)]
@@ -604,6 +621,39 @@ impl PopupSurfaceState {
         self.sync_column(entries, style, now_ms);
     }
 
+    /// Earliest frame or drop deadline for active and exiting transitions.
+    pub fn next_animation_deadline_ms(
+        &self,
+        style: &NotificationStyle,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let transition_ms = style.transition_ms.max(0.0).round() as u64;
+        let mut next: Option<u64> = None;
+        let mut merge = |deadline: u64| {
+            next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+        };
+        if transition_ms > 0 {
+            for card in &self.cards {
+                let end = card.created_ms.saturating_add(transition_ms);
+                if let Some(deadline) = frame_deadline(card.created_ms, now_ms, end) {
+                    merge(deadline);
+                }
+            }
+        }
+        for card in &self.exiting {
+            let collapse_end = card.started_ms.saturating_add(card.duration_ms);
+            let drop_ms = collapse_end.saturating_add(COLLAPSE_LINGER_MS);
+            if let Some(deadline) = frame_deadline(card.started_ms, now_ms, collapse_end) {
+                merge(deadline);
+            } else if now_ms < drop_ms {
+                merge(drop_ms);
+            } else {
+                merge(now_ms);
+            }
+        }
+        next
+    }
+
     /// Drop collapses whose linger window has elapsed.
     pub fn tick(&mut self, now_ms: u64) {
         self.exiting.retain(|card| {
@@ -1005,6 +1055,86 @@ mod tests {
         assert!(state.visible);
         assert!(!state.exiting_ids().is_empty());
         state.tick(500);
+        assert!(!state.visible);
+    }
+
+    #[test]
+    fn frame_stepped_entrance_and_exit_follow_16ms_deadlines() {
+        let style = style();
+        let entry = entry(1, "one");
+        let mut state = PopupSurfaceState::new();
+        state.reconcile(std::slice::from_ref(&entry), &style, 1_000);
+        let mut now = 1_000;
+        let mut last_opacity = 0.0;
+        let mut steps = 0;
+        while let Some(deadline) = state.next_animation_deadline_ms(&style, now) {
+            assert!(
+                deadline > now,
+                "deadline {deadline} must advance past {now}"
+            );
+            assert!(deadline - now <= FRAME_INTERVAL_MS);
+            now = deadline;
+            let frame = state.frame(std::slice::from_ref(&entry), &style, now, 800.0);
+            let opacity = frame.cards[0].visual.opacity;
+            assert!(opacity > last_opacity, "opacity did not advance at {now}");
+            assert!(opacity <= 1.0);
+            last_opacity = opacity;
+            state.tick(now);
+            steps += 1;
+            assert!(steps < 100, "entrance transition did not settle");
+        }
+        assert_eq!(now, 1_200);
+        assert_eq!(last_opacity, 1.0);
+        assert_eq!(state.next_animation_deadline_ms(&style, now), None);
+
+        state.reconcile(&[], &style, 2_000);
+        assert_eq!(state.exiting_ids(), vec![1]);
+        let start = state.frame(&[], &style, 2_000, 800.0);
+        let start_height = start.exiting[0].slot_rect.height;
+        let mut last_height = start_height;
+        let mut last_opacity = start.exiting[0].visual.opacity;
+        let mut now = 2_000;
+        while let Some(deadline) = state.next_animation_deadline_ms(&style, now) {
+            assert!(deadline > now);
+            now = deadline;
+            if !state.exiting_ids().is_empty() {
+                let frame = state.frame(&[], &style, now, 800.0);
+                let exiting = &frame.exiting[0];
+                assert!(exiting.slot_rect.height <= last_height);
+                assert!(exiting.visual.opacity <= last_opacity);
+                last_height = exiting.slot_rect.height;
+                last_opacity = exiting.visual.opacity;
+            }
+            state.tick(now);
+        }
+        assert_eq!(
+            now,
+            2_000 + style.transition_ms.round() as u64 + COLLAPSE_LINGER_MS
+        );
+        assert!(state.exiting_ids().is_empty());
+        assert!(!state.visible);
+        assert_eq!(last_height, 0.0);
+        assert_eq!(last_opacity, 0.0);
+    }
+
+    #[test]
+    fn zero_duration_transition_drops_after_collapse_linger() {
+        let mut style = style();
+        style.transition_ms = 0.0;
+        let entry = entry(1, "one");
+        let mut state = PopupSurfaceState::new();
+        state.reconcile(std::slice::from_ref(&entry), &style, 1_000);
+        assert_eq!(state.next_animation_deadline_ms(&style, 1_000), None);
+        let frame = state.frame(std::slice::from_ref(&entry), &style, 1_000, 800.0);
+        assert_eq!(frame.cards[0].visual.opacity, 1.0);
+        state.reconcile(&[], &style, 2_000);
+        assert_eq!(state.exiting_ids(), vec![1]);
+        assert_eq!(
+            state.next_animation_deadline_ms(&style, 2_000),
+            Some(2_000 + COLLAPSE_LINGER_MS)
+        );
+        state.tick(2_000 + COLLAPSE_LINGER_MS);
+        assert!(state.exiting_ids().is_empty());
         assert!(!state.visible);
     }
 

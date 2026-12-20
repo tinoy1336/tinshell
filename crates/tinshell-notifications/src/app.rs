@@ -78,9 +78,18 @@ pub struct NotificationsApp {
     pub popups: PopupSurfaceState,
     pub popup_surface_width: f64,
     pub popup_surface_height: f64,
-    popup_press: Option<(u32, f64)>,
+    popup_press: Option<PopupsPress>,
     centre_touch: Option<CentreTouch>,
     daemon_bus: Option<SessionBus>,
+    wall_offset_ms: Option<i64>,
+}
+
+/// Primary-button press that becomes an action, close or swipe on release.
+#[derive(Debug, Clone, Copy)]
+struct PopupsPress {
+    card_id: u32,
+    target: PopupTarget,
+    origin_x: f64,
 }
 
 impl NotificationsApp {
@@ -197,6 +206,7 @@ impl NotificationsApp {
             popup_press: None,
             centre_touch: None,
             daemon_bus: None,
+            wall_offset_ms: None,
         })
     }
 
@@ -222,6 +232,7 @@ impl NotificationsApp {
             popup_press: None,
             centre_touch: None,
             daemon_bus: None,
+            wall_offset_ms: None,
         }
     }
 
@@ -286,11 +297,40 @@ impl NotificationsApp {
         self.store.next_expiry_ms()
     }
 
-    /// Attach daemon polling and popup expiry to a service loop. Expiry
-    /// deadlines use wall-clock milliseconds while the loop reports monotonic
-    /// milliseconds, so the hooks translate through the current offset.
+    /// Earliest popup transition frame or exit-drop deadline in wall milliseconds.
+    pub fn next_animation_deadline_ms(&self, wall_now_ms: u64) -> Option<u64> {
+        self.popups
+            .next_animation_deadline_ms(&self.style(), wall_now_ms)
+    }
+
+    /// Earliest expiry or popup frame deadline in wall milliseconds.
+    pub fn next_deadline_wall_ms_at(&self, wall_now_ms: u64) -> Option<u64> {
+        let expiry = self.next_expiry_ms();
+        let animation = self.next_animation_deadline_ms(wall_now_ms);
+        match (expiry, animation) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Earliest expiry or popup frame deadline at the current wall clock.
+    pub fn next_deadline_wall_ms(&self) -> Option<u64> {
+        self.next_deadline_wall_ms_at(now_ms().max(0) as u64)
+    }
+
+    /// Earliest app deadline in runtime monotonic milliseconds for host wakeups.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let offset = self.wall_offset_ms?;
+        self.next_deadline_wall_ms()
+            .map(|deadline| wall_deadline_to_monotonic(deadline, offset))
+    }
+
+    /// Attach daemon polling and popup timers to a service loop. Deadlines use
+    /// wall-clock milliseconds while the loop reports monotonic milliseconds,
+    /// so the hooks translate through the current offset.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
         let wall_offset_ms = now_ms() - service.runtime.now_ms() as i64;
+        service.state.wall_offset_ms = Some(wall_offset_ms);
         service.set_hooks(Self::service_hooks(wall_offset_ms));
     }
 
@@ -301,10 +341,11 @@ impl NotificationsApp {
                 let _ = app.poll_daemon(0);
             })
             .with_deadline(move |app| {
-                app.next_expiry_ms()
+                app.next_deadline_wall_ms()
                     .map(|deadline| wall_deadline_to_monotonic(deadline, wall_offset_ms))
             })
             .with_tick(move |app, now_ms| {
+                app.wall_offset_ms = Some(wall_offset_ms);
                 let wall_ms = monotonic_to_wall(now_ms, wall_offset_ms);
                 let _ = app.expire_due(wall_ms);
                 app.sync_popups(wall_ms);
@@ -895,10 +936,12 @@ impl NotificationsApp {
         self.popups.hovered =
             self.popups
                 .hit_test(&entries, &style, now, self.popup_surface_width, x, y);
-        if let Some((card_id, origin_x)) = self.popup_press {
-            let dx = x - origin_x;
+        if let Some(press) = self.popup_press
+            && press.target == PopupTarget::Card
+        {
+            let dx = x - press.origin_x;
             if dx.abs() >= POPUP_DRAG_START_PX {
-                self.popups.set_swipe(card_id, dx, &style);
+                self.popups.set_swipe(press.card_id, dx, &style);
             }
         }
     }
@@ -918,50 +961,57 @@ impl NotificationsApp {
             self.dismiss(hit.card_id);
             return;
         }
-        match hit.target {
-            PopupTarget::Close => {
-                self.dismiss(hit.card_id);
-            }
-            PopupTarget::Action(index) => {
-                let action_id = self
-                    .store
-                    .live_entry(hit.card_id)
-                    .and_then(|entry| entry.actions.get(index))
-                    .map(|action| action.id.clone());
-                if let Some(action_id) = action_id {
-                    self.invoke(hit.card_id, Some(&action_id));
-                }
-            }
-            PopupTarget::Card => {
-                self.popup_press = Some((hit.card_id, x));
-                self.popups.swipe = None;
-            }
-        }
+        self.popups.swipe = None;
+        self.popup_press = Some(PopupsPress {
+            card_id: hit.card_id,
+            target: hit.target,
+            origin_x: x,
+        });
     }
 
     fn popup_pointer_release(&mut self, x: f64, y: f64) {
         let style = self.style();
-        let Some((card_id, origin_x)) = self.popup_press.take() else {
+        let Some(press) = self.popup_press.take() else {
             return;
         };
         let swipe = self.popups.swipe.take();
         if let Some((swipe_id, dx)) = swipe {
-            if swipe_id == card_id && PopupSurfaceState::swipe_passes(dx, &style) {
-                self.dismiss(card_id);
+            if swipe_id == press.card_id && PopupSurfaceState::swipe_passes(dx, &style) {
+                self.dismiss(press.card_id);
             }
             return;
         }
-        if (x - origin_x).abs() < POPUP_DRAG_START_PX {
-            let now = now_ms().max(0) as u64;
-            let entries: Vec<NotificationEntry> =
-                self.store.popup_entries().into_iter().cloned().collect();
-            if let Some(hit) =
-                self.popups
-                    .hit_test(&entries, &style, now, self.popup_surface_width, x, y)
-                && hit.card_id == card_id
-                && hit.target == PopupTarget::Card
-            {
-                self.invoke(card_id, None);
+        if (x - press.origin_x).abs() >= POPUP_DRAG_START_PX {
+            return;
+        }
+        let now = now_ms().max(0) as u64;
+        let entries: Vec<NotificationEntry> =
+            self.store.popup_entries().into_iter().cloned().collect();
+        let Some(hit) = self
+            .popups
+            .hit_test(&entries, &style, now, self.popup_surface_width, x, y)
+        else {
+            return;
+        };
+        if hit.card_id != press.card_id || hit.target != press.target {
+            return;
+        }
+        match hit.target {
+            PopupTarget::Close => {
+                self.dismiss(press.card_id);
+            }
+            PopupTarget::Action(index) => {
+                let action_id = self
+                    .store
+                    .live_entry(press.card_id)
+                    .and_then(|entry| entry.actions.get(index))
+                    .map(|action| action.id.clone());
+                if let Some(action_id) = action_id {
+                    self.invoke(press.card_id, Some(&action_id));
+                }
+            }
+            PopupTarget::Card => {
+                self.invoke(press.card_id, None);
             }
         }
     }
@@ -1462,6 +1512,125 @@ mod tests {
             },
         );
         assert!(app.store.live_entry(third.id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn popup_action_point(app: &mut NotificationsApp) -> (f64, f64) {
+        let style = app.style();
+        let entries: Vec<NotificationEntry> =
+            app.store.popup_entries().into_iter().cloned().collect();
+        let now = now_ms().max(0) as u64;
+        let frame = app
+            .popups
+            .frame(&entries, &style, now, app.popup_surface_width);
+        let action = frame.cards[0].layout.actions[0].rect;
+        (
+            action.x + action.width / 2.0,
+            action.y + action.height / 2.0,
+        )
+    }
+
+    #[test]
+    fn popup_action_buttons_act_on_release_not_press() {
+        use tinshell_services::NotificationAction;
+        let (env, dir) = test_env("popup-action-release");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let mut input = NotificationInput::new("chat", "action", "body");
+        input.actions.push(NotificationAction {
+            id: "open".into(),
+            label: "Open".into(),
+        });
+        let accepted = app.accept_notification(input, 1_000);
+        let (x, y) = popup_action_point(&mut app);
+        let window = tinshell_app::WindowId(1);
+        let pointer = |kind: PointerKind, x: f64| WindowEvent::Pointer {
+            window,
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        };
+        app.window_event("popups", &pointer(PointerKind::Press(0x110), x));
+        assert!(
+            app.store.take_signals().is_empty(),
+            "press must not invoke an action"
+        );
+        assert!(app.store.live_entry(accepted.id).is_some());
+        app.window_event("popups", &pointer(PointerKind::Motion, x + 60.0));
+        app.window_event("popups", &pointer(PointerKind::Release(0x110), x + 60.0));
+        assert!(app.store.take_signals().is_empty());
+        assert!(app.store.live_entry(accepted.id).is_some());
+        app.window_event("popups", &pointer(PointerKind::Press(0x110), x));
+        app.window_event("popups", &pointer(PointerKind::Release(0x110), x));
+        let signals = app.store.take_signals();
+        assert!(signals.iter().any(|signal| matches!(
+            signal,
+            crate::notifd::DaemonSignal::ActionInvoked { id, action_key }
+                if *id == accepted.id && action_key == "open"
+        )));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn popup_animation_deadlines_combine_with_expiry_and_stop_when_settled() {
+        let (env, dir) = test_env("popup-deadlines");
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), 1_000)
+                .unwrap();
+        let mut critical = NotificationInput::new("chat", "sticky", "body");
+        critical
+            .hints
+            .insert("urgency".to_string(), HintValue::Byte(2));
+        app.accept_notification(critical, 1_000);
+        assert_eq!(app.next_deadline_wall_ms_at(1_000), Some(1_016));
+        assert_eq!(app.next_deadline_wall_ms_at(1_016), Some(1_032));
+        assert_eq!(app.next_deadline_wall_ms_at(1_200), None);
+        app.sync_popups(2_000);
+        app.store.dismiss(1);
+        app.sync_popups(2_000);
+        assert_eq!(app.next_deadline_wall_ms_at(2_000), Some(2_016));
+        assert_eq!(
+            app.next_deadline_wall_ms_at(2_200),
+            Some(2_200 + crate::popups::COLLAPSE_LINGER_MS)
+        );
+        let drop_ms = 2_000 + 200 + crate::popups::COLLAPSE_LINGER_MS as i64;
+        app.sync_popups(drop_ms);
+        assert_eq!(app.next_deadline_wall_ms_at(drop_ms as u64), None);
+        let low = NotificationInput::new("chat", "low", "body");
+        app.accept_notification(low, 5_000);
+        assert_eq!(app.next_deadline_wall_ms_at(5_000), Some(5_016));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_hooks_wake_for_popup_animation_frames() {
+        let (env, dir) = test_env("popup-hooks");
+        let base = now_ms();
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
+        let mut critical = NotificationInput::new("chat", "sticky", "body");
+        critical
+            .hints
+            .insert("urgency".to_string(), HintValue::Byte(2));
+        app.accept_notification(critical, base);
+        let registry = app.register_commands();
+        let mut service = Service::new(app, registry).unwrap();
+        NotificationsApp::attach_service_hooks(&mut service);
+        assert!(service.state.next_deadline_ms().is_some());
+        let started = std::time::Instant::now();
+        let _ = service
+            .poll(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(150),
+            "service did not wake on the popup frame deadline: {:?}",
+            started.elapsed()
+        );
+        let settled = base.max(0) as u64 + 200;
+        assert_eq!(service.state.next_deadline_wall_ms_at(settled), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
