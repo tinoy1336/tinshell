@@ -4,14 +4,16 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1668 tests across 81 suites, with 3 harness crate tests.
+  passes 1689 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
   `remaining-live-only`. All 369 captured scenarios compare with zero differing
   pixels through `harness/tests/pixel-oracle.sh`. Production-path renderers and
   tests cover 361 captured scenarios; the remaining 8 are `tinshell-slice`
-  previews (7 slice clocks and `files-card-default`).
+  previews (7 slice clocks and `files-card-default`). Ten live popup references
+  under `harness/expected/v1/notifications-popup-live-*.png` are crate
+  reference tests outside the manifest counts.
 - `<instance> debug frames [seconds] [window-label-prefix]` measures one
   configured window on demand through the host IPC path. It defaults to 5 s and
   caps at 60 s, forces repaints at the fastest output refresh during a bounded
@@ -21,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`141e52f1f041e23369b1e9901ce92e438645b773d74e219032f399ff622377cc`, 456
+  (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`, 457
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -97,29 +99,35 @@
   `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and `-root`,
   with critical login files under
   `$XDG_STATE_HOME/tinshell-v2/migration-backup-20261219-175641`.
-- Final validation after the recovered fixes passed: `cargo fmt --all --
-  --check`, `cargo clippy --offline --all-targets -- -D warnings`, `cargo check
-  --offline --workspace --all-targets`, `cargo test --offline --workspace
-  --no-fail-fast` (1668 passed across 81 suites), harness tests (3 passed),
-  `harness/tests/pixel-oracle.sh` (369/369), `harness/tests/smoke.sh --v1-root
-  "$TINSHELL_V1_ROOT"` (SMOKE PASS), `scripts/check-scripts.sh` (60
+- Final validation after the drag, fast-boot, notification and dock overflow
+  fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
+  --all-targets -- -D warnings`, `cargo check --offline --workspace
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1689
+  passed across 81 suites), harness tests (3 passed),
+  `harness/tests/pixel-oracle.sh` (369/369),
+  `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
+  `scripts/check-scripts.sh` (60
   scripts), `scripts/tests/run.sh` (19 tests), `scripts/check-paths.py` (0 hits
-  in 641 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
+  in 642 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
   `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
 - Post-rebuild host behaviour: interactive promptd requests wait without a
   read cap; PAM validation on `astal-auth` authenticates without the account
   stage; promptd caches layout and rendered frames by visual fingerprint and
-  schedules redraws only for visual changes; notification popup cards stack by
-  rendered layout height; clipboard history and GIF/thumbnail work are cached
-  off the poll path and service hooks run once per loop; dock redraws use
-  painted-field per-window dirty keys, A-to-B panel transitions animate the
-  outgoing close, opening spans about 300 ms of frame-paced deadlines, overflow
-  pointer clicks and drags select steps, volume and brightness panels commit
-  drags, overflow auto mode closes after leave grace and idle delay, and
-  periodic applet probes run on coalesced background workers with cached
-  values.
+  schedules redraws only for visual changes; notification live popups use v1
+  card geometry, measured wrapped layout, resolved header icons with fallback,
+  action rows and image thumbnails, with ten live popup references matching v1
+  pixels; clipboard history and GIF/thumbnail work are cached off the poll
+  path and service hooks run once per loop; dock redraws use painted-field
+  per-window dirty keys, A-to-B panel transitions animate the outgoing close,
+  opening spans about 300 ms of frame-paced deadlines, overflow pointer clicks
+  and drags select steps, volume and brightness pointer motion updates display
+  immediately while background writers coalesce commits at 33 ms and release
+  writes the final value, overflow auto mode closes after leave grace, panel
+  close animation and idle delay and re-arms collapse when a hidden applet
+  panel closes, and periodic applet probes run on coalesced background workers
+  with cached values.
 - `<instance> debug frames` has host IPC, `tinshell-ipc` client and
   `tinshell-app::frame_log` tests covering option parsing, reply fields,
   percentile and missed-deadline boundaries, stall detection, atomic TSV append,
@@ -140,14 +148,23 @@
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
-  and verified active/running with dock pill, menu and corner layers mapped,
-  closed empty input regions, clean shell journal, and direct socket p50
-  latency 0.11-0.16 ms across dock, promptd, notifications and clipboard probes.
-  Idle host CPU measured 3.6% and rchar 26 KB/s over 15 s (previously 13-17%
-  and 32 MB/s). Remaining live checks: real PAM password authentication for
-  promptd approval, greeter login and lock, system-bus polkit authentication,
-  live synthetic pointer and keyboard delivery on the user session, and real
-  production session lock.
+  and verified active/running with dock pill, menu and corner layers mapped at
+  scale-2 geometry (pill 114x140 at 1318,8, menu 560x296 at 440,302, corner
+  160x160 at 0,0), closed empty input regions, `dock debug overflow` clean idle
+  state (`revealed=false`, `overflowPanel=false`, no open panels), clean shell
+  journal and crash log startup line only. The fast boot path skipped the warm
+  build (`tinshell-boot: artifacts current - skipping warm`) and reached the
+  first dock IPC pong in 886 ms; `check-builds.sh --quiet` took 0.06 s. Direct
+  socket p50 latency measured 0.14-0.17 ms across dock, promptd, notifications
+  and clipboard probes. Idle host CPU measured 3.5% and rchar 23.1 KB/s over
+  10 s with the pointer outside the dock. Remaining live hand tests: volume and
+  brightness drag smoothness and progressive lag, overflow click/drag and
+  hover-reveal auto collapse, A-to-B panel animations, notification popup
+  visual spacing/icon/close and click dismissal, sudo approval dialog in a
+  fresh pi session, real PAM password authentication for promptd approval,
+  greeter login and lock, system-bus polkit authentication, live synthetic
+  pointer and keyboard delivery on the user session, and real production
+  session lock.
 - Real PAM password login and lock, system-bus polkit authentication, live
   synthetic pointer and keyboard delivery, and a production session lock
   remain post-migration checks; boot splash install was not run because
@@ -164,11 +181,13 @@
 
 ## Next work
 
-Complete the remaining live checks when desktop access is available: real PAM
-password login, lock and promptd approval, system-bus polkit authentication,
-live synthetic pointer and keyboard delivery, and a real production session
-lock. Provide the external emoji source and boot splash frame asset before
-running those gates on the host.
+Complete the remaining live hand tests when desktop access is available:
+volume and brightness drags, overflow click/drag and auto collapse, panel
+animations, notification popup visuals and click dismissal, sudo approval in a
+fresh pi session, real PAM password login, lock and promptd approval,
+system-bus polkit authentication, live synthetic pointer and keyboard delivery,
+and a real production session lock. Provide the external emoji source and boot
+splash frame asset before running those gates on the host.
 Rerun `scripts/build-all.sh` after any crate source change so the release stamp
 stays current. Keep the 156 non-captured rows classified by disposition and add
 production tests where a non-captured state has no reference.

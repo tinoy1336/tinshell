@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1668 tests across 81 suites, with 3 harness crate tests.
+passes 1689 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -34,13 +34,16 @@ mismatch, missing image or renderer failure.
 Production-path pixel renderers and tests cover 361 of the 369 captured
 scenarios: dock, applets, menus and clocks 232 through the production dock scene
 and menu painters; launcher 13 and notifications 26 through their production
-window, popup and centre renderers; portal 11 through production request,
+window, popup and centre renderers plus ten live popup references tested in
+the notifications crate; portal 11 through production request,
 pointer routing and chooser rendering; annotate 11, clipboard 9, files 10,
 greeter 6, keyboard 7, media 4, notes 5, promptd 24 and polkit 3 through
 production draw functions. The remaining 8 are previews from the development
 `tinshell-slice` crate: 7 slice-clock scenarios and `files-card-default`. Render binaries need `FONTCONFIG_FILE` set to
 `harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
-glyphs use the pinned font instead of the system colour font.
+glyphs use the pinned font instead of the system colour font. Ten live popup
+reference images under `harness/expected/v1/notifications-popup-live-*.png`
+are crate reference tests outside the manifest counts.
 
 Known gaps:
 
@@ -77,18 +80,23 @@ Known gaps:
   active.
 - The production `tinshell-shell.service` runs the rebuilt release binaries
   from this tree. A service-unit restart brought the host up active with dock
-  pill, menu and corner layers mapped and closed empty input regions, and the
-  shell answered `dock ping`, `promptd ping`, `notifications dnd get`,
-  `clipboard debug` and `dock debug focus|live|region|state|gc` without
-  protocol errors. Idle host CPU measured 3.6% and `/proc/<pid>/io` rchar 26
-  KB/s over 15 s, down from 13-17% and 32 MB/s; direct socket p50 latency
-  measured 0.11-0.16 ms across dock, promptd, notifications and clipboard
-  probes, down from 2.5-8 ms.
+  pill, menu and corner layers mapped at scale-2 geometry and closed empty
+  input regions, and the shell answered `dock ping`, `promptd ping`,
+  `notifications dnd get`, `clipboard debug`, `applets volume volumeState`,
+  `applets brightness brightnessState` and
+  `dock debug focus|live|region|state|gc|overflow` without protocol errors.
+  The restart reached the first dock IPC pong in 886 ms with the journal
+  logging `tinshell-boot: artifacts current - skipping warm`;
+  `check-builds.sh --quiet` took 0.06 s. Idle host CPU measured 3.5% and `/proc/<pid>/io`
+  rchar 23.1 KB/s over 10 s; direct socket p50 latency measured 0.14-0.17 ms
+  across dock, promptd, notifications and clipboard probes.
 - Live checks not exercised: real PAM password authentication for promptd
-  approval, greeter login and lock, system-bus polkit authentication, live
-  synthetic pointer and keyboard delivery on the user session (including
-  notification popup click dismissal and dock pointer or touch delivery
-  through libinput), and real production session lock.
+  approval, greeter login and lock, system-bus polkit authentication, a fresh
+  pi session sudo approval dialog, live synthetic pointer and keyboard
+  delivery on the user session (including volume and brightness drags, overflow
+  click/drag and auto-collapse, notification popup click dismissal and dock
+  pointer or touch delivery through libinput), and real production session
+  lock.
 - Production migration on this host installed v2 user and root configuration,
   greeter payloads and Hyprland rule fragments with `--no-boot`; v2
   `tinshell-shell.service` is active and enabled, greetd remains enabled and
@@ -112,8 +120,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 456 source files
-  (`141e52f1f041e23369b1e9901ce92e438645b773d74e219032f399ff622377cc`);
+- Release artifacts and their source stamp are current over 457 source files
+  (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -787,8 +795,18 @@ Notifications:
 - The popup layer uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit
   computed content height. Live popup cards stack by rendered layout height
   rather than fixed per-kind heights, so wrapped or short bodies settle at
-  their painted extent. Non-blocking session-bus reads buffer partial
-  messages across polls, and method replies set the destination header.
+  their painted extent. Live popup cards use v1 measurement: header at
+  `card+24`, body offset `+93` with a thumbnail or `+60` for text, close at
+  `width - 28`, wrapped Pango body height, action rows of up to seven columns at
+  39 px height with 4/8 px flow padding, and card height from rendered rows.
+  Header icons resolve `app_icon` then `desktop_entry` as files or theme icons,
+  with the missing-image fallback for unresolved names and the generic
+  executable fallback with no name; symbolic fallback renders in `#bebebe` and
+  raster icons clip to a circle. The ten live popup reference images cover
+  no-icon, desktop-entry, theme-icon, image, actions, wrapped-body,
+  long-summary, wrapped-action and hover-close states.
+  Non-blocking session-bus reads buffer partial messages across polls, and
+  method replies set the destination header.
 
 Promptd:
 
@@ -896,12 +914,17 @@ Dock and applets:
   second panel retires the first with its close animation and re-entry reopens
   it; opening growth spans about 300 ms of frame-paced deadlines.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
-  panels commit clicks and drags through their applet set commands. Overflow
-  auto mode closes after leave grace, panel close animation and overflow idle
-  delay. Periodic applet probes (volume, workspaces, MPRIS, TLP, power profile,
-  Wi-Fi, Bluetooth) run on background worker threads with cached values,
-  request coalescing and completion notification so host ticks do not wait on
-  subprocesses.
+  panels commit clicks and drags through their applet set commands. Pointer
+  motion updates volume and brightness display and targets immediately while
+  live backend writes are throttled to one pending value per key at 33 ms on a
+  single background writer thread; rapid drags coalesce to the latest value
+  and release commits the final value last. Overflow auto mode closes after
+  leave grace, panel close animation and overflow idle delay, and closing a
+  hidden applet panel opened from an auto-revealed band re-arms that collapse
+  deadline. Periodic applet probes (volume, workspaces, MPRIS, TLP, power
+  profile, Wi-Fi, Bluetooth) run on background worker threads with cached
+  values, request coalescing and completion notification so host ticks do not
+  wait on subprocesses.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires

@@ -91,7 +91,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1668 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1689 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -100,11 +100,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 641 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 642 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`141e52f1f041e23369b1e9901ce92e438645b773d74e219032f399ff622377cc`, 456
+  (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`, 457
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -557,8 +557,12 @@ Remaining live gaps:
 - Live synthetic pointer and keyboard delivery on the user session (including
   notification popup click dismissal and dock pointer or touch delivery
   through libinput) has not run; deterministic and fake-Wayland tests cover it.
-- Real production session lock or shell restart, full host service
-  installation, compositor reload and host switchover have not run.
+- Real production session lock has not run. Shell restart, host service
+  installation, compositor reload and host switchover have run on this host.
+- Live hand tests remain for volume and brightness drag smoothness and
+  progressive lag, overflow click/drag and hover-reveal auto collapse, A-to-B
+  panel animations, notification popup visuals and click dismissal, and the
+  sudo approval dialog in a fresh pi session.
 - Distinct-resolution lock cards were not proven in the nested compositor's
   indistinguishable multi-output metadata; output removal and live scale
   updates after removal are covered by fake-Wayland tests.
@@ -1751,12 +1755,17 @@ sit under `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and
 `-root` with `switchover.sh rollback --backup-dir` for the user snapshot and
 `switchover.sh rollback --root-only --backup-dir` as root for the root one;
 the release binaries were rebuilt and `tinshell-shell.service` restarted onto
-them; live probes answered `dock ping`, `promptd ping`, `notifications dnd get`,
-`clipboard debug` and dock debug reads with dock layers mapped at scale-2
-expected geometry, clean shell journal, idle CPU 3.6% and rchar 26 KB/s over
-15 s, and direct socket p50 latency 0.11-0.16 ms. Real PAM authentication for
-promptd approval, greeter login and lock, system-bus polkit authentication,
-live synthetic pointer/keyboard input and real production session lock remain.
+them; the fast boot path skipped the warm build (`tinshell-boot: artifacts
+current - skipping warm`) and reached the first dock IPC pong in 886 ms. Live
+probes answered `dock ping`, `promptd ping`, `notifications dnd get`,
+`clipboard debug`, `applets volume volumeState`, `applets brightness
+brightnessState` and dock debug reads with dock pill 114x140 at 1318,8, menu
+560x296 at 440,302 and corner 160x160 at 0,0 mapped, clean shell journal,
+idle CPU 3.5% and rchar 23.1 KB/s over 10 s, and direct socket p50 latency
+0.14-0.17 ms. Real PAM authentication for promptd approval, greeter login and
+lock, system-bus polkit authentication, the fresh pi session sudo approval
+dialog, live pointer/keyboard hand tests and real production session lock
+remain.
 
 | Area | Owned paths | Contract and tests | Status |
 | --- | --- | --- | --- |
@@ -1769,5 +1778,5 @@ live synthetic pointer/keyboard input and real production session lock remain.
 | Boot splash integration | `systemd/boot/**`, `scripts/boot-splash/**`, `scripts/check-boot-splash.sh`, `scripts/install-boot-splash.sh` | External asset checks, dracut module and unit deployment, ported C source and refresh script, source-directory contract. Tests: `test_scripts.sh` fake sysroot check, source presence check and C compile check; `check-scripts.sh` syntax and shellcheck. Refresh against boot images is not run by tests. | in-progress |
 | Deploy config and installers | `setup.sh`, `scripts/install-*.sh`, `scripts/lib/**` | Seed, payload and line rules; user and root installers; greeter stamp refusal and config seed; root preflight for greeter binary, stamp (exit 3) and PAM (exit 1) before any root write; dry-run reports missing prerequisites without writing; boot splash deploy; linger plan. Tests: `test_scripts.sh` deploy rules, template rendering, user install, greeter deploy and zero-write preflight refusals; setup dry-run writes nothing. | in-progress |
 | Switchover and development isolation | `scripts/switchover.sh`, `scripts/snapshot.py`, `scripts/dev-env.sh` | Root preflight before snapshot; snapshot and restore of files, symlinks, absent paths, created parent directories and file and symlink mtimes; digest check; dry-run writes nothing; `--user-only` and `--root-only` phases, `--no-boot` omits boot splash snapshot paths, full apply refuses root-owned user writes; clipboard development capture and write isolation; isolated XDG and names. Tests: `test_tools.py` snapshot v1 and v2 checks and `test_scripts.sh` dev-env, switchover plan, phase, no-boot, preflight and staging rollback checks. | in-progress |
-| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 641 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp (`141e52f1...`, 456 source files). | in-progress |
+| Verification gates | `scripts/build-all.sh`, `scripts/build_stamp.py`, `scripts/check-builds.sh`, `scripts/check-scripts.sh`, `scripts/check-paths.py` | Source fingerprint with changed, added and removed names; required binary check; script lint; local path detector and allowlist. Tests: `test_tools.py` path and stamp checks; `check-scripts.sh`; `check-builds.sh --dry-run`. `scripts/check-paths.py` reports 0 hits in 642 tracked text files; `scripts/check-hypr-rules.sh --target ...` renders 14 fragments; `scripts/build-all.sh` and `scripts/check-builds.sh` pass with current release binaries and source stamp (`b30d33fc...`, 457 source files). | in-progress |
 | Host bridge and palette write | `crates/tinshell-app/src/bridge.rs`, `crates/tinshell-cli/src/{host,greeter,palette}.rs`, `crates/tinshell-cli/assets/palette/**`, app window implementations across all app crates, `crates/tinshell-portal/src/pointer.rs` | Bridge tests `bridge::tests::sync_creates_dedupes_and_destroys_host_windows`, `events_route_by_key_and_present_only_configured_dirty_windows`, `close_event_destroys_the_window_and_unknown_events_are_ignored`, `input_region_is_applied_on_create_and_when_it_changes`, `output_event_reaches_app_and_marks_windows_dirty`; CLI tests `host_service_box_attaches_window_bindings_events_and_render`, `portal_window_routes_pointer_hover_selection_and_accept`, `portal_pointer_clicks_header_toggle_and_cancel_button`; portal crate tests `app::tests::pointer_filter_dropdown_opens_and_selects_option_through_bridge` and `app::tests::pointer_preview_open_button_accepts_selected_file_through_bridge`; palette tests `palette_write_renders_carriers_and_check_reads_them_back` and `palette_gate_maps_drift_and_render_failures_to_exit_codes`; unload tests `closing_the_last_window_signals_unload_and_windows_render` in files and media and `closing_the_last_editor_signals_unload_and_windows_render` in annotate; `dbus::tests::zero_read_timeout_returns_would_block_without_blocking`. Isolated fake-Wayland validation mapped dock, notifications, promptd and portal windows and delivered key and pointer events. Isolated dev instances on real Hyprland mapped dock layers and served live applet, hover, touch, menu, overflow and clock debug paths. Live verification also covered output scale buffers, dynamic output hotplug and per-output lock cards, notification D-Bus calls and popup mapping, dock geometry, input regions and focus state, clipboard development isolation, nested tool round trips and greeter preview. Gaps: live synthetic pointer and keyboard delivery, real PAM and system-bus polkit authentication, real production session lock, and distinct-resolution lock cards in indistinguishable nested multi-output metadata. The host presents only dirty windows and skips unchanged buffers. | in-progress |

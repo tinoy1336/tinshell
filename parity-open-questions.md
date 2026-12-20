@@ -11,7 +11,7 @@ No conflict remains between tinshell v1 documentation and code. All 369
 captured reference scenarios compare with zero differing pixels against
 `harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
 production-path oracle renderers and pixel tests and 8 are slice-crate
-previews. The workspace test suite passes 1621 tests across 81 suites, with 3
+previews. The workspace test suite passes 1689 tests across 81 suites, with 3
 harness crate tests. The 156 manifest rows without a reference image carry an
 explicit disposition: 21 `covered-by-feature-test`, 134 `non-v1-parity`, 1
 `v2-only` and 0 `remaining-live-only`, with per-row evidence in
@@ -24,8 +24,8 @@ requests, 30 s for ordinary requests) and bounded timeout failure. An isolated
 v2 dev dock on the real Hyprland session measured 56 frames over 1.0 s at 56.0
 fps through the route path, wrote the TSV header and row, measured 1.33% idle
 CPU over 3 s, and left zero dev layers while the production shell stayed
-active. Release binaries and their source stamp are current over 455 source
-files (`fa862a87633de56e172d16d71d2206e37d0ac11f71dc0d629d5c35f991290256`), and
+active. Release binaries and their source stamp are current over 457 source
+files (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`), and
 palette carriers are current at revision 2575377. The rulings below stay as
 recorded.
 
@@ -53,12 +53,13 @@ Resolved status and remaining open items:
   install, greeter deploy, boot splash install, setup dry-run, root install
   preflight and switchover apply and rollback.
 - Open gap: real PAM password authentication for greeter login and lock,
-  system-bus polkit registration and authentication, live synthetic pointer
-  and keyboard delivery on the user session, and real production session lock
-  or shell restart have not run.
-- Open gap: full host service installation, compositor reload and host
-  switchover have not run. The host has `/etc/pam.d/astal-auth`; a staging
-  sysroot needs that file supplied for the root install check.
+  system-bus polkit registration and authentication, the fresh pi session sudo
+  approval dialog, live pointer and keyboard hand tests on the user session and
+  real production session lock have not run.
+- Verified on this host: full host service installation, compositor reload,
+  host switchover and shell restart onto rebuilt release binaries. The host
+  has `/etc/pam.d/astal-auth`; a staging sysroot needs that file supplied for
+  the root install check.
 - Open gap: distinct-resolution lock cards were not proven in the nested
   compositor because it reported both outputs with the same `WAYLAND-1`
   metadata; output removal and live scale updates after removal have
