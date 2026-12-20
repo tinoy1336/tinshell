@@ -780,6 +780,9 @@ pub(crate) fn visual_fingerprint(state: &DialogState) -> u64 {
     state.entry_red_error.hash(&mut hasher);
     state.placeholder.hash(&mut hasher);
     state.validating.hash(&mut hasher);
+    if state.spinner_visible {
+        state.spinner_angle().to_bits().hash(&mut hasher);
+    }
     state.locked.hash(&mut hasher);
     state.hovered_action.hash(&mut hasher);
     state.selection.hash(&mut hasher);
@@ -1269,7 +1272,21 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         let rect = content(glyph.rect);
         let hovered = state.hovered_action == Some(glyph.id);
         if glyph.kind == GlyphKind::Spinner {
+            let angle = state.spinner_angle();
+            let cr = canvas.context();
+            let rotated = angle.abs() > 0.005;
+            if rotated {
+                let cx = rect.x + rect.width / 2.0;
+                let cy = rect.y + rect.height / 2.0;
+                let _ = cr.save();
+                cr.translate(cx, cy);
+                cr.rotate(angle);
+                cr.translate(-cx, -cy);
+            }
             draw_glyph(canvas, rect, glyph.kind, accent_paint(), false, false);
+            if rotated {
+                let _ = cr.restore();
+            }
         } else {
             draw_glyph(
                 canvas,
@@ -1782,6 +1799,20 @@ mod tests {
             .unwrap();
         assert_eq!(cached_data, direct_data);
         assert_eq!(cached_data, frame.data);
+    }
+
+    #[test]
+    fn validation_spinner_renders_at_distinct_phases() {
+        let mut state = validating_state();
+        let base = render_dialog_png(&state, 2.0).unwrap();
+        let base_fingerprint = visual_fingerprint(&state);
+        state.tick(16);
+        assert!(state.spinner_angle() > 0.0);
+        assert_ne!(visual_fingerprint(&state), base_fingerprint);
+        let rotated = render_dialog_png(&state, 2.0).unwrap();
+        assert_ne!(base, rotated, "rotating spinner must change the frame");
+        let same = render_dialog_png(&state, 2.0).unwrap();
+        assert_eq!(rotated, same, "a fixed phase renders deterministically");
     }
 
     #[test]

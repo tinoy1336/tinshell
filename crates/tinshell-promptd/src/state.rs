@@ -18,6 +18,139 @@ use crate::system::{
 };
 use crate::worker::{SystemDispatcher, WorkerResult};
 
+/// One full validation spinner revolution.
+pub const SPINNER_PERIOD_MS: u64 = 2500;
+/// Upright ease-back after the spinner stops.
+pub const SPINNER_EASE_BACK_MS: u64 = 250;
+/// Spinner frame interval.
+pub const SPINNER_FRAME_MS: u64 = 16;
+
+fn ease_out_cubic(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+fn spinner_frame_deadline(origin_ms: u64, now_ms: u64, end_ms: u64) -> Option<u64> {
+    if now_ms >= end_ms {
+        return None;
+    }
+    if now_ms < origin_ms {
+        return Some(origin_ms.min(end_ms));
+    }
+    let steps = now_ms.saturating_sub(origin_ms) / SPINNER_FRAME_MS + 1;
+    Some(
+        origin_ms
+            .saturating_add(steps.saturating_mul(SPINNER_FRAME_MS))
+            .min(end_ms),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpinnerMode {
+    Stopped,
+    Spinning { started_ms: u64, from: f64 },
+    Easing { started_ms: u64, from: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PromptSpinner {
+    mode: SpinnerMode,
+    angle: f64,
+}
+
+impl PromptSpinner {
+    fn new() -> Self {
+        Self {
+            mode: SpinnerMode::Stopped,
+            angle: 0.0,
+        }
+    }
+
+    fn angle(&self) -> f64 {
+        self.angle
+    }
+
+    fn reset(&mut self) {
+        self.mode = SpinnerMode::Stopped;
+        self.angle = 0.0;
+    }
+
+    fn advance(&mut self, active: bool, now_ms: u64) -> bool {
+        let tau = std::f64::consts::TAU;
+        match self.mode {
+            SpinnerMode::Stopped => {
+                if active {
+                    self.mode = SpinnerMode::Spinning {
+                        started_ms: now_ms,
+                        from: self.angle,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            SpinnerMode::Spinning { started_ms, from } => {
+                let angle = from
+                    + (now_ms.saturating_sub(started_ms) as f64 / SPINNER_PERIOD_MS as f64) * tau;
+                self.angle = angle;
+                if active {
+                    true
+                } else if angle.abs() < 0.005 {
+                    self.angle = 0.0;
+                    self.mode = SpinnerMode::Stopped;
+                    true
+                } else {
+                    self.mode = SpinnerMode::Easing {
+                        started_ms: now_ms,
+                        from: angle,
+                    };
+                    true
+                }
+            }
+            SpinnerMode::Easing { started_ms, from } => {
+                let t = ((now_ms.saturating_sub(started_ms) as f64) / SPINNER_EASE_BACK_MS as f64)
+                    .clamp(0.0, 1.0);
+                let angle = from * (1.0 - ease_out_cubic(t));
+                if active {
+                    self.angle = angle;
+                    self.mode = SpinnerMode::Spinning {
+                        started_ms: now_ms,
+                        from: angle,
+                    };
+                    true
+                } else {
+                    self.angle = angle;
+                    if t >= 1.0 {
+                        self.angle = 0.0;
+                        self.mode = SpinnerMode::Stopped;
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    fn next_deadline_ms(&self, now_ms: u64, active: bool) -> Option<u64> {
+        let aligned = match (active, self.mode) {
+            (true, SpinnerMode::Spinning { .. }) => true,
+            (true, SpinnerMode::Stopped | SpinnerMode::Easing { .. }) => false,
+            (false, SpinnerMode::Spinning { .. }) => false,
+            (false, SpinnerMode::Stopped | SpinnerMode::Easing { .. }) => true,
+        };
+        if !aligned {
+            return Some(now_ms);
+        }
+        match self.mode {
+            SpinnerMode::Stopped => None,
+            SpinnerMode::Spinning { .. } => Some(now_ms.saturating_add(SPINNER_FRAME_MS)),
+            SpinnerMode::Easing { started_ms, .. } => spinner_frame_deadline(
+                started_ms,
+                now_ms,
+                started_ms.saturating_add(SPINNER_EASE_BACK_MS),
+            ),
+        }
+    }
+}
+
 /// Active dialog kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
@@ -204,6 +337,7 @@ pub struct DialogState {
     pub selection: Option<(usize, usize)>,
     pub path_autofill: PathAutofill,
     pub home: PathBuf,
+    spinner: PromptSpinner,
     pending: Option<Pending>,
     reservation: Option<u64>,
     next_id: u64,
@@ -264,6 +398,7 @@ impl DialogState {
             selection: None,
             path_autofill,
             home,
+            spinner: PromptSpinner::new(),
             pending: None,
             reservation: None,
             next_id: 0,
@@ -324,16 +459,28 @@ impl DialogState {
         self.pending_probe
     }
 
-    /// Earliest active dialog timer, in milliseconds.
-    pub fn next_deadline_ms(&self) -> Option<u64> {
-        [
+    /// Current validation spinner rotation in radians.
+    pub fn spinner_angle(&self) -> f64 {
+        self.spinner.angle()
+    }
+
+    /// Earliest active dialog timer or spinner frame deadline.
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let timer = [
             self.validation_deadline,
             self.probe_deadline,
             self.cache_watch_deadline,
         ]
         .into_iter()
         .flatten()
-        .min()
+        .min();
+        let spinner = self
+            .spinner
+            .next_deadline_ms(now_ms, self.validating || self.spinner_visible);
+        match (timer, spinner) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn next_id(&mut self) -> u64 {
@@ -359,6 +506,7 @@ impl DialogState {
         self.cancel_label = None;
         self.validating = false;
         self.spinner_visible = false;
+        self.spinner.reset();
         self.locked = false;
         self.focus = FocusTarget::None;
         self.visible = false;
@@ -384,6 +532,7 @@ impl DialogState {
         self.visible = false;
         self.validating = false;
         self.spinner_visible = false;
+        self.spinner.reset();
         self.locked = false;
         self.approve_error = None;
         self.note = None;
@@ -571,6 +720,7 @@ impl DialogState {
         }
         self.validating = false;
         self.spinner_visible = false;
+        self.spinner.reset();
         self.locked = false;
     }
 
@@ -608,6 +758,7 @@ impl DialogState {
                 self.probe_deadline = None;
                 self.validating = false;
                 self.spinner_visible = false;
+                self.spinner.advance(false, now_ms);
                 self.locked = false;
                 if valid {
                     self.cache_watch_deadline = None;
@@ -650,6 +801,7 @@ impl DialogState {
         self.probe_deadline = None;
         self.validating = false;
         self.spinner_visible = false;
+        self.spinner.reset();
         self.locked = false;
         self.entry_visible = true;
         self.entry_masked = true;
@@ -932,6 +1084,7 @@ impl DialogState {
                     }
                     self.validating = true;
                     self.spinner_visible = true;
+                    self.spinner.advance(true, now_ms);
                     self.locked = true;
                     self.pending_probe = Some(CacheProbePurpose::Submit);
                     self.probe_deadline = Some(now_ms + CACHE_PROBE_TIMEOUT_MS);
@@ -946,6 +1099,7 @@ impl DialogState {
                 }
                 self.validating = true;
                 self.spinner_visible = true;
+                self.spinner.advance(true, now_ms);
                 self.locked = true;
                 self.validation_deadline = Some(now_ms + VALIDATION_TIMEOUT_MS);
                 StateStep::ValidatePassword {
@@ -978,7 +1132,7 @@ impl DialogState {
         &mut self,
         id: u64,
         result: ValidationResult,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> StateStep {
         if self.pending != Some(Pending::Approve { id })
             || !self.validating
@@ -989,6 +1143,7 @@ impl DialogState {
         self.validation_deadline = None;
         self.validating = false;
         self.spinner_visible = false;
+        self.spinner.advance(false, now_ms);
         self.locked = false;
         if result.ok {
             self.finishing = true;
@@ -1044,6 +1199,8 @@ impl DialogState {
 
     /// Advance time-based checks and timers.
     pub fn tick(&mut self, now_ms: u64) -> StateStep {
+        self.spinner
+            .advance(self.validating || self.spinner_visible, now_ms);
         if let Some(id) = self.reservation
             && self
                 .probe_deadline
@@ -1272,9 +1429,9 @@ impl DialogController {
         }
     }
 
-    /// Earliest dialog timer deadline.
-    pub fn next_deadline_ms(&self, _now_ms: u64) -> Option<u64> {
-        self.state.next_deadline_ms()
+    /// Earliest dialog timer or spinner frame deadline.
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.state.next_deadline_ms(now_ms)
     }
 
     pub fn open_ask(&mut self, request: PromptRequest, now_ms: u64) -> Result<(), PromptFailure> {
@@ -1807,6 +1964,43 @@ mod tests {
         assert!(state.entry_red_error);
         assert_eq!(state.attempts, 1);
         assert_eq!(state.last_error.as_deref(), Some(VALIDATION_TIMEOUT_ERROR));
+    }
+
+    #[test]
+    fn validation_spinner_rotates_on_frame_deadline_and_eases_to_stop() {
+        let mut state = DialogState::with_home(PathBuf::from("/tmp"));
+        state.open_approve(approve(Some(false)), 0).unwrap();
+        state.type_text("fixture-pass");
+        let step = state.submit(100);
+        let StateStep::ValidatePassword { id, .. } = step else {
+            panic!("expected validation step");
+        };
+        assert!(state.validating);
+        assert_eq!(state.next_deadline_ms(100), Some(116));
+        state.tick(116);
+        let first = state.spinner_angle();
+        assert!(first > 0.0);
+        assert_eq!(state.next_deadline_ms(116), Some(132));
+        state.tick(132);
+        let second = state.spinner_angle();
+        assert!(second > first);
+        let _ = state.finish_validation(id, ValidationResult::failure("denied"), 132);
+        assert!(!state.validating);
+        assert!(!state.spinner_visible);
+        let mut now = 132;
+        let mut previous = second;
+        while let Some(deadline) = state.next_deadline_ms(now) {
+            assert!(deadline > now);
+            now = deadline;
+            state.tick(now);
+            let angle = state.spinner_angle();
+            assert!(angle <= previous + 1e-9);
+            previous = angle;
+            assert!(now <= 132 + SPINNER_EASE_BACK_MS);
+        }
+        assert_eq!(now, 132 + SPINNER_EASE_BACK_MS);
+        assert!(previous.abs() < 1e-9);
+        assert_eq!(state.next_deadline_ms(now), None);
     }
 
     #[test]

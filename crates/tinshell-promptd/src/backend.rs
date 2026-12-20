@@ -392,9 +392,7 @@ mod tests {
     use crate::dialog::{ApproveCommand, ConfirmPayload, InputMode, PromptRequest};
     use crate::render::{ID_CONFIRM, glyph_centre};
     use crate::state::CacheProbePurpose;
-    use crate::system::{
-        CACHE_PROBE_TIMEOUT_MS, VALIDATION_TIMEOUT_MS, ValidationResult, report_to_result,
-    };
+    use crate::system::{CACHE_PROBE_TIMEOUT_MS, ValidationResult, report_to_result};
     use crate::worker::WorkerResult;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -823,15 +821,11 @@ mod tests {
         assert!(backend.handle_window_event(&enter, 100));
         assert_eq!(backend.next_deadline_ms(), Some(0));
         backend.note_rendered();
-        assert_eq!(
-            backend.next_deadline_ms(),
-            Some(100 + VALIDATION_TIMEOUT_MS)
-        );
+        assert_eq!(backend.next_deadline_ms(), Some(116));
         backend.tick(116).unwrap();
-        assert_eq!(
-            backend.next_deadline_ms(),
-            Some(100 + VALIDATION_TIMEOUT_MS)
-        );
+        assert_eq!(backend.next_deadline_ms(), Some(0));
+        backend.note_rendered();
+        assert_eq!(backend.next_deadline_ms(), Some(132));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -877,10 +871,7 @@ mod tests {
         assert!(state.spinner_visible);
         assert_eq!(backend.next_deadline_ms(), Some(0));
         backend.note_rendered();
-        assert_eq!(
-            backend.next_deadline_ms(),
-            Some(100 + VALIDATION_TIMEOUT_MS)
-        );
+        assert_eq!(backend.next_deadline_ms(), Some(116));
         backend
             .tick(100 + crate::system::VALIDATION_TIMEOUT_MS)
             .unwrap();
