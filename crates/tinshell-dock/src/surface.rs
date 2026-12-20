@@ -69,13 +69,65 @@ pub fn dock_layer_spec(
     band_len: f64,
     panel_open: bool,
 ) -> LayerSurfaceSpec {
+    dock_layer_spec_for_margins(
+        identity,
+        config,
+        geometry,
+        band_len,
+        panel_open,
+        dock_band_margins(geometry, band_start, band_len),
+    )
+}
+
+/// Layer shell descriptor for the dock pill, honoring move-mode free margins.
+pub fn dock_layer_spec_for_row(
+    identity: &AppIdentity,
+    config: &DockConfig,
+    row: &DockRow,
+    band_start: f64,
+    band_len: f64,
+    panel_open: bool,
+) -> LayerSurfaceSpec {
+    let geometry = row.geometry();
+    let margins = if row.is_move_mode() {
+        let mut margins = Margins {
+            top: geometry.margin.top.round() as i32,
+            bottom: geometry.margin.bottom.round() as i32,
+            left: geometry.margin.left.round() as i32,
+            right: geometry.margin.right.round() as i32,
+        };
+        let (x_value, y_value) = row.free_margins();
+        let (x_key, y_key) = row.free_margin_keys();
+        for (key, value) in [(x_key, x_value), (y_key, y_value)] {
+            let rounded = value.round() as i32;
+            match key {
+                "left" => margins.left = rounded,
+                "right" => margins.right = rounded,
+                "top" => margins.top = rounded,
+                _ => margins.bottom = rounded,
+            }
+        }
+        margins
+    } else {
+        dock_band_margins(geometry, band_start, band_len)
+    };
+    dock_layer_spec_for_margins(identity, config, geometry, band_len, panel_open, margins)
+}
+
+fn dock_layer_spec_for_margins(
+    identity: &AppIdentity,
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    band_len: f64,
+    panel_open: bool,
+    margins: Margins,
+) -> LayerSurfaceSpec {
     let pill_height = config.layout.pill_height.round().max(1.0) as u32;
     let row_len = row_len_floor(config, band_len) as u32;
     let (width, height) = match geometry.grow_axis {
         Axis::Y => (row_len, pill_height),
         Axis::X => (pill_height, row_len),
     };
-    let margins = dock_band_margins(geometry, band_start, band_len);
     LayerSurfaceSpec::new(
         identity.layer_namespace(LayerNamespace::DockPill),
         Layer::Overlay,
