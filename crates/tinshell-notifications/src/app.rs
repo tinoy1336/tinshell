@@ -325,30 +325,35 @@ impl NotificationsApp {
             .map(|deadline| wall_deadline_to_monotonic(deadline, offset))
     }
 
+    /// Run one service tick at an explicit runtime monotonic and wall clock.
+    /// The wall clock drives expiry because CLOCK_MONOTONIC pauses during
+    /// suspend while notification deadlines stay wall-clock timestamps.
+    pub fn service_tick_at(&mut self, runtime_now_ms: u64, wall_now_ms: i64) {
+        let runtime_ms = i64::try_from(runtime_now_ms).unwrap_or(i64::MAX);
+        self.wall_offset_ms = Some(wall_now_ms.saturating_sub(runtime_ms));
+        let _ = self.expire_due(wall_now_ms);
+        self.sync_popups(wall_now_ms);
+    }
+
     /// Attach daemon polling and popup timers to a service loop. Deadlines use
     /// wall-clock milliseconds while the loop reports monotonic milliseconds,
     /// so the hooks translate through the current offset.
     pub fn attach_service_hooks(service: &mut Service<Self>) {
         let wall_offset_ms = now_ms() - service.runtime.now_ms() as i64;
         service.state.wall_offset_ms = Some(wall_offset_ms);
-        service.set_hooks(Self::service_hooks(wall_offset_ms));
+        service.set_hooks(Self::service_hooks());
     }
 
-    /// Build the service hooks for a fixed wall-to-monotonic clock offset.
-    pub fn service_hooks(wall_offset_ms: i64) -> ServiceHooks<Self> {
+    /// Build the service hooks. Each tick refreshes the wall-to-monotonic offset
+    /// so host wake deadlines survive a monotonic pause across suspend.
+    pub fn service_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
             .with_poll(|app: &mut NotificationsApp| {
                 let _ = app.poll_daemon(0);
             })
-            .with_deadline(move |app| {
-                app.next_deadline_wall_ms()
-                    .map(|deadline| wall_deadline_to_monotonic(deadline, wall_offset_ms))
-            })
-            .with_tick(move |app, now_ms| {
-                app.wall_offset_ms = Some(wall_offset_ms);
-                let wall_ms = monotonic_to_wall(now_ms, wall_offset_ms);
-                let _ = app.expire_due(wall_ms);
-                app.sync_popups(wall_ms);
+            .with_deadline(|app| app.next_deadline_ms())
+            .with_tick(|app, runtime_now_ms| {
+                app.service_tick_at(runtime_now_ms, now_ms());
             })
     }
 
@@ -648,11 +653,6 @@ pub fn now_ms() -> i64 {
 fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {
     let mapped = i128::from(deadline_ms) - i128::from(wall_offset_ms);
     mapped.clamp(0, i128::from(u64::MAX)) as u64
-}
-
-fn monotonic_to_wall(now_ms: u64, wall_offset_ms: i64) -> i64 {
-    let mapped = i128::from(now_ms) + i128::from(wall_offset_ms);
-    mapped.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
@@ -1232,6 +1232,142 @@ mod tests {
         }
         assert!(service.state.store.live_entry(accepted.id).is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn urgency_input(summary: &str, urgency: u8) -> NotificationInput {
+        let mut input = NotificationInput::new("chat", summary, "body");
+        input
+            .hints
+            .insert("urgency".to_string(), HintValue::Byte(urgency));
+        input
+    }
+
+    #[test]
+    fn service_tick_at_expires_popups_by_tier_and_runs_exit_transitions() {
+        let (env, dir) = test_env("tick-tiers");
+        let base = 1_000_000;
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
+        let normal = app.accept_notification(urgency_input("normal", 1), base);
+        let low = app.accept_notification(urgency_input("low", 0), base);
+        let critical = app.accept_notification(urgency_input("critical", 2), base);
+        app.service_tick_at(100, base);
+        assert_eq!(
+            app.next_deadline_wall_ms_at(base as u64),
+            Some((base + 16) as u64)
+        );
+        app.service_tick_at(200, base + 240);
+        assert_eq!(
+            app.next_deadline_wall_ms_at((base + 240) as u64),
+            Some((base + 8_000) as u64)
+        );
+        app.service_tick_at(300, base + 7_999);
+        assert!(app.store.live_entry(low.id).is_some());
+        app.service_tick_at(400, base + 8_000);
+        assert!(app.store.live_entry(low.id).is_none());
+        assert_eq!(app.popups.exiting_ids(), vec![low.id]);
+        app.service_tick_at(500, base + 8_239);
+        assert_eq!(app.popups.exiting_ids(), vec![low.id]);
+        app.service_tick_at(600, base + 8_240);
+        assert!(app.popups.exiting_ids().is_empty());
+        assert!(app.store.live_entry(normal.id).is_some());
+        assert!(app.store.live_entry(critical.id).is_some());
+        app.service_tick_at(700, base + 14_999);
+        assert!(app.store.live_entry(normal.id).is_some());
+        app.service_tick_at(800, base + 15_000);
+        assert!(app.store.live_entry(normal.id).is_none());
+        app.service_tick_at(900, base + 15_240);
+        assert!(app.popups.exiting_ids().is_empty());
+        assert!(app.store.live_entry(critical.id).is_some());
+        assert!(app.store.popup_ids().contains(&critical.id));
+        assert_eq!(app.next_deadline_wall_ms_at((base + 15_240) as u64), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_tick_at_honours_dnd_centre_gate_and_replacement_timers() {
+        let (env, dir) = test_env("tick-gates");
+        let base = 2_000_000;
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
+        app.set_dnd(true);
+        let suppressed = app.accept_notification(urgency_input("dnd", 1), base);
+        assert!(!suppressed.popup_shown);
+        assert_eq!(app.store.expiry_deadline(suppressed.id), None);
+        let critical = app.accept_notification(urgency_input("critical", 2), base);
+        assert!(critical.popup_shown);
+        assert_eq!(app.store.expiry_deadline(critical.id), None);
+        app.service_tick_at(1_000, base + 60_000);
+        assert!(app.store.live_entry(suppressed.id).is_some());
+        assert!(app.store.live_entry(critical.id).is_some());
+        app.set_dnd(false);
+        app.centre_visible = true;
+        let centred = app.accept_notification(urgency_input("centre", 1), base + 60_000);
+        assert!(!centred.popup_shown);
+        assert_eq!(app.store.expiry_deadline(centred.id), None);
+        app.service_tick_at(1_500, base + 90_000);
+        assert!(app.store.live_entry(centred.id).is_some());
+        app.centre_visible = false;
+        let first = app.accept_notification(urgency_input("repeat", 1), base + 90_000);
+        app.service_tick_at(2_000, base + 100_000);
+        assert!(app.store.live_entry(first.id).is_some());
+        let mut repeat = urgency_input("repeat-updated", 1);
+        repeat.replaces_id = first.id;
+        let replaced = app.accept_notification(repeat, base + 100_000);
+        assert!(replaced.replaced);
+        assert_eq!(replaced.id, first.id);
+        assert_eq!(
+            app.store.expiry_deadline(first.id),
+            Some((base + 115_000) as u64)
+        );
+        app.service_tick_at(2_100, base + 114_999);
+        assert!(app.store.live_entry(first.id).is_some());
+        app.service_tick_at(2_200, base + 115_000);
+        assert!(app.store.live_entry(first.id).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_tick_at_survives_a_monotonic_pause_across_suspend() {
+        let (env, dir) = test_env("tick-suspend");
+        let base_wall = 1_800_000_000_000i64;
+        let base_runtime = 1_000u64;
+        let mut app = NotificationsApp::mount_with(
+            env,
+            &[],
+            Box::new(MemoryPersistence::default()),
+            base_wall,
+        )
+        .unwrap();
+        app.service_tick_at(base_runtime, base_wall);
+        let wall_after = base_wall + 3_600_000;
+        let runtime_after = base_runtime + 50;
+        let accepted = app.accept_notification(urgency_input("after-suspend", 1), wall_after);
+        assert_eq!(
+            app.store.expiry_deadline(accepted.id),
+            Some((wall_after + 15_000) as u64)
+        );
+        app.service_tick_at(runtime_after + 14_999, wall_after + 14_999);
+        assert!(app.store.live_entry(accepted.id).is_some());
+        app.service_tick_at(runtime_after + 15_000, wall_after + 15_000);
+        assert!(app.store.live_entry(accepted.id).is_none());
+        let offset = app.wall_offset_ms.unwrap();
+        assert_eq!(
+            offset,
+            wall_after + 15_000 - (runtime_after + 15_000) as i64
+        );
+        let second = app.accept_notification(urgency_input("next", 1), wall_after + 15_000);
+        assert_eq!(
+            app.store.expiry_deadline(second.id),
+            Some((wall_after + 30_000) as u64)
+        );
+        assert_eq!(
+            wall_deadline_to_monotonic((wall_after + 30_000) as u64, offset),
+            runtime_after + 30_000
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
