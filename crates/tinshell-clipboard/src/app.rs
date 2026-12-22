@@ -34,7 +34,7 @@ use crate::preview::PreviewHost;
 use crate::store::ClipboardStore;
 use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
-use crate::time::local_offset_seconds;
+use tinshell_app::localtime::local_offset_seconds;
 
 /// Poll interval for capture watcher lines and thumbnail backfill.
 const SERVICE_POLL_MS: u64 = 100;

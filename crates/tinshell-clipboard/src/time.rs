@@ -1,8 +1,8 @@
 //! Timestamp formatting for metadata lines and picker labels.
 
-use std::env;
-use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use tinshell_app::localtime::local_offset_seconds;
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
@@ -40,125 +40,6 @@ fn civil_from_epoch_ms(ts_ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
 pub fn format_iso(ts_ms: i64) -> String {
     let (year, month, day, hour, minute, second, millis) = civil_from_epoch_ms(ts_ms);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-/// Read an i32 big-endian at `offset`.
-fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(i32::from_be_bytes(slice.try_into().ok()?))
-}
-
-/// Read an i64 big-endian at `offset`.
-fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
-    let slice = bytes.get(offset..offset + 8)?;
-    Some(i64::from_be_bytes(slice.try_into().ok()?))
-}
-
-/// Read a u32 big-endian at `offset`.
-fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
-    Some(u32::from_be_bytes(slice.try_into().ok()?))
-}
-
-struct TzifBlock {
-    transitions: Vec<i64>,
-    indices: Vec<u8>,
-    offsets: Vec<i32>,
-    is_dst: Vec<u8>,
-}
-
-fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock, usize)> {
-    let header = bytes.get(start..start + 44)?;
-    if &header[0..4] != b"TZif" {
-        return None;
-    }
-    let isutcnt = read_be_u32(header, 20)? as usize;
-    let isstdcnt = read_be_u32(header, 24)? as usize;
-    let leapcnt = read_be_u32(header, 28)? as usize;
-    let timecnt = read_be_u32(header, 32)? as usize;
-    let typecnt = read_be_u32(header, 36)? as usize;
-    let charcnt = read_be_u32(header, 40)? as usize;
-
-    let mut cursor = start + 44;
-    let mut transitions = Vec::with_capacity(timecnt);
-    for _ in 0..timecnt {
-        let value = if wide {
-            read_be_i64(bytes, cursor)?
-        } else {
-            i64::from(read_be_i32(bytes, cursor)?)
-        };
-        transitions.push(value);
-        cursor += if wide { 8 } else { 4 };
-    }
-    let indices = bytes.get(cursor..cursor + timecnt)?.to_vec();
-    cursor += timecnt;
-    let mut offsets = Vec::with_capacity(typecnt);
-    let mut is_dst = Vec::with_capacity(typecnt);
-    for _ in 0..typecnt {
-        offsets.push(read_be_i32(bytes, cursor)?);
-        is_dst.push(*bytes.get(cursor + 4)?);
-        cursor += 6;
-    }
-    cursor += charcnt;
-    cursor += leapcnt * if wide { 12 } else { 8 };
-    cursor += isstdcnt + isutcnt;
-    Some((
-        TzifBlock {
-            transitions,
-            indices,
-            offsets,
-            is_dst,
-        },
-        cursor,
-    ))
-}
-
-fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
-    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
-        return None;
-    }
-    let version = bytes[4];
-    let (block, next) = if version == b'2' || version == b'3' {
-        let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
-        parse_tzif_block(bytes, after_v1, true)?
-    } else {
-        parse_tzif_block(bytes, 0, false)?
-    };
-    let _ = next;
-    if block.offsets.is_empty() {
-        return None;
-    }
-    let mut chosen = block.is_dst.iter().position(|flag| *flag == 0).unwrap_or(0);
-    for (index, transition) in block.transitions.iter().enumerate() {
-        if *transition <= epoch_secs {
-            if let Some(kind) = block.indices.get(index) {
-                chosen = usize::from(*kind);
-            }
-        } else {
-            break;
-        }
-    }
-    block.offsets.get(chosen).copied()
-}
-
-/// Local timezone offset in seconds at `epoch_secs`, read from the TZif file.
-/// Falls back to UTC when no zone file can be read.
-pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
-    let path = match env::var("TZ") {
-        Ok(value) if value.starts_with(':') => value[1..].to_string(),
-        Ok(value) if value.starts_with('/') => value,
-        Ok(value) if !value.is_empty() => {
-            if value == "UTC" || value == "GMT" {
-                return 0;
-            }
-            format!("/usr/share/zoneinfo/{value}")
-        }
-        _ => "/etc/localtime".to_string(),
-    };
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
-        .unwrap_or_default()
 }
 
 /// Picker timestamp with a supplied local offset in seconds. Today's rows
@@ -210,44 +91,5 @@ mod tests {
             format_picker_ts_with_offset(now - 86_400_000, now, 2 * 3600),
             "11/14 00:13"
         );
-    }
-
-    #[test]
-    fn synthetic_tzif_transition_selects_offset() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"TZif2");
-        bytes.extend_from_slice(&[0u8; 15]);
-        // counts: isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
-        for count in [0u32, 0, 0, 1, 2, 1] {
-            bytes.extend_from_slice(&count.to_be_bytes());
-        }
-        bytes.extend_from_slice(&0_i32.to_be_bytes());
-        bytes.push(1);
-        bytes.extend_from_slice(&0_i32.to_be_bytes());
-        bytes.push(0);
-        bytes.push(0);
-        bytes.extend_from_slice(&3600_i32.to_be_bytes());
-        bytes.push(1);
-        bytes.push(0);
-        bytes.push(b'U');
-        // Second 64-bit block header.
-        bytes.extend_from_slice(b"TZif2");
-        bytes.extend_from_slice(&[0u8; 15]);
-        for count in [0u32, 0, 0, 2, 2, 1] {
-            bytes.extend_from_slice(&count.to_be_bytes());
-        }
-        bytes.extend_from_slice(&0_i64.to_be_bytes());
-        bytes.extend_from_slice(&100_i64.to_be_bytes());
-        bytes.push(0);
-        bytes.push(1);
-        for (offset, dst) in [(0_i32, 0_u8), (3600_i32, 1_u8)] {
-            bytes.extend_from_slice(&offset.to_be_bytes());
-            bytes.push(dst);
-            bytes.push(0);
-        }
-        bytes.push(b'U');
-        assert_eq!(tzif_offset(&bytes, -5), Some(0));
-        assert_eq!(tzif_offset(&bytes, 50), Some(0));
-        assert_eq!(tzif_offset(&bytes, 150), Some(3600));
     }
 }

@@ -63,18 +63,19 @@ pub fn logical_output_size(info: &OutputInfo) -> Option<(f64, f64)> {
     Some((width as f64 / scale, height as f64 / scale))
 }
 
-/// Wall-clock reading from the system clock. The shared runtime has no local
-/// timezone helper, so the reading is UTC until one is provided.
+/// Wall-clock reading in the system's local timezone.
 pub fn wall_dial_time() -> DialTime {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
+        .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0);
-    let day = seconds % 86_400;
-    let hour = (day / 3_600) as u32;
-    let minute = ((day % 3_600) / 60) as u32;
-    let second = (day % 60) as u32;
-    DialTime::fixed(hour, minute, second)
+    wall_dial_time_at(seconds)
+}
+
+/// Local dial reading for an epoch second, using the system TZif offset.
+pub fn wall_dial_time_at(seconds: i64) -> DialTime {
+    let offset = i64::from(tinshell_app::localtime::local_offset_seconds(seconds));
+    DialTime::from_local_epoch(seconds, offset)
 }
 
 impl WindowApplication for DockApp {
@@ -2438,6 +2439,16 @@ mod tests {
             0,
         );
         assert_eq!(app.screen_size, (900.0, 1440.0));
+    }
+
+    #[test]
+    fn wall_dial_time_applies_the_system_offset() {
+        let seconds = 1_767_268_800; // 2026-01-01 12:00:00 UTC
+        let offset = i64::from(tinshell_app::localtime::local_offset_seconds(seconds));
+        assert_eq!(
+            wall_dial_time_at(seconds),
+            DialTime::from_local_epoch(seconds, offset)
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod host;
 pub mod identity;
 pub mod ipc;
 pub mod lazy;
+pub mod localtime;
 pub mod runtime;
 pub mod service;
 pub mod timers;

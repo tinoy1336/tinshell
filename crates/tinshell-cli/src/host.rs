@@ -1336,7 +1336,7 @@ fn finish_frame_run(state: &HostState, run: &ActiveFrameRun, finished_at: Instan
     };
     let now_ms = tinshell_clipboard::time::now_ms();
     let epoch_secs = now_ms.div_euclid(1000);
-    let offset_secs = tinshell_clipboard::time::local_offset_seconds(epoch_secs);
+    let offset_secs = tinshell_app::localtime::local_offset_seconds(epoch_secs);
     let ts_iso = frame_log::format_iso_local(epoch_secs, offset_secs);
     let row = frame_log::format_row(&ts_iso, &run.target.label, run.seconds, &stats);
     let path = frame_log::results_path(&state.paths);

@@ -30,6 +30,16 @@ impl DialTime {
             mm: format!("{minute:02}"),
         }
     }
+
+    /// Dial reading for an epoch second in an explicit local offset.
+    pub fn from_local_epoch(epoch: i64, offset_seconds: i64) -> Self {
+        let local = epoch.saturating_add(offset_seconds);
+        let day = local.rem_euclid(86_400);
+        let hour = (day / 3_600) as u32;
+        let minute = ((day % 3_600) / 60) as u32;
+        let second = (day % 60) as u32;
+        Self::fixed(hour, minute, second)
+    }
 }
 
 pub fn second_hand_angle(time: &DialTime) -> f64 {
@@ -1169,6 +1179,30 @@ mod tests {
         assert!((time.minute - 30.25).abs() < 1e-12);
         assert!((time.hour - 1.504_166_666_666_666_6).abs() < 1e-12);
         assert!((second_hand_angle(&DialTime::fixed(0, 0, 15))).abs() < 1e-12);
+    }
+
+    #[test]
+    fn local_epoch_conversion_applies_timezone_offset() {
+        let utc_noon = 1_767_268_800; // 2026-01-01 12:00:00 UTC
+        let utc = DialTime::from_local_epoch(utc_noon, 0);
+        assert_eq!(
+            (utc.hh.as_str(), utc.mm.as_str(), utc.second),
+            ("12", "00", 0)
+        );
+        let mst = DialTime::from_local_epoch(utc_noon, -7 * 3_600);
+        assert_eq!(
+            (mst.hh.as_str(), mst.mm.as_str(), mst.second),
+            ("05", "00", 0)
+        );
+        let previous_day = DialTime::from_local_epoch(0, -3_600);
+        assert_eq!(
+            (
+                previous_day.hh.as_str(),
+                previous_day.mm.as_str(),
+                previous_day.second
+            ),
+            ("23", "00", 0)
+        );
     }
 
     #[test]
