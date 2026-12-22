@@ -1994,8 +1994,11 @@ mod tests {
         assert_eq!(volume.appear, 0.0);
         app.tick(1_150);
         let mid = app.row.entry("volume").unwrap().clone();
+        assert_eq!(mid.appear, 0.0);
+        app.tick(1_450);
+        let mid = app.row.entry("volume").unwrap().clone();
         assert!(mid.appear > 0.0 && mid.appear < 1.0);
-        app.tick(1_500);
+        app.tick(1_700);
         assert!(!app.row.is_animating());
         let volume = app.row.entry("volume").unwrap().clone();
         assert_eq!(volume.appear, 1.0);
@@ -2025,10 +2028,13 @@ mod tests {
                 .is_none()
         );
         app.tick(2_700);
+        assert!(app.row.is_animating());
+        assert!(app.row.entry("wifi").unwrap().hidden);
+        app.tick(3_000);
         assert!(!app.row.is_animating());
         assert!(app.row.entry("wifi").unwrap().hidden);
         assert_eq!(app.router.band_len, icon);
-        assert!(app.row.next_deadline_ms(2_700.0).is_none());
+        assert!(app.row.next_deadline_ms(3_000.0).is_none());
     }
 
     #[test]
@@ -4737,5 +4743,164 @@ mod tests {
         app.refresh_live_samples();
         let closed_again = app.scene_window_fingerprints();
         assert_eq!(closed_again, closed);
+    }
+
+    fn assert_pill_frame_opaque(app: &mut DockApp, label: &str) -> (u32, u32) {
+        let spec = app.layer_specs()[0].clone();
+        let (width, height) = spec.wire_size();
+        let mut surface = app.render_window("pill", width, height, 1.0).unwrap();
+        assert_eq!(
+            (surface.width() as u32, surface.height() as u32),
+            (width, height),
+            "{label}: frame size must match the layer spec"
+        );
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let mut painted = 0u64;
+        let mut max_alpha = 0u8;
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let alpha = data[y * stride + x * 4 + 3];
+                max_alpha = max_alpha.max(alpha);
+                if alpha > 0 {
+                    painted += 1;
+                }
+            }
+        }
+        let band = app.router.band_len.max(app.typed_config.layout.icon_size);
+        assert!(max_alpha >= 200, "{label}: blank dock frame");
+        assert!(
+            painted as f64 >= band * 2.0,
+            "{label}: painted={painted} max_alpha={max_alpha} band={band}"
+        );
+        (width, height)
+    }
+
+    #[test]
+    fn panel_open_and_close_frames_stay_opaque_with_keyboard_toggled_in_place() {
+        let mut app = volume_app("panel-frames");
+        set_volume(&mut app, 72.0, false, SpeakerKind::Speaker, 1_000.0);
+        app.tick(1_000);
+        let resting_spec = app.layer_specs()[0].clone();
+        assert_eq!(
+            resting_spec.keyboard,
+            tinshell_window::KeyboardInteractivity::None
+        );
+
+        pointer_enter(&mut app, "volume", 1_000);
+        assert_eq!(app.panel_hub.current(), Some("volume"));
+        assert_eq!(
+            app.layer_specs()[0].keyboard,
+            tinshell_window::KeyboardInteractivity::OnDemand
+        );
+        let mut seen_on_demand = false;
+        let mut seen_none_back = false;
+        let mut t = 1_000u64;
+        for _ in 0..25 {
+            t += 16;
+            app.tick(t);
+            assert_pill_frame_opaque(&mut app, "opening");
+            let spec = app.layer_specs()[0].clone();
+            assert_eq!(spec.wire_size(), resting_spec.wire_size());
+            assert_eq!(spec.margins, resting_spec.margins);
+            assert_eq!(
+                spec.keyboard,
+                tinshell_window::KeyboardInteractivity::OnDemand
+            );
+            seen_on_demand = true;
+        }
+        assert!(!app.live.panel.is_animating());
+
+        let leave_ms = t + 100;
+        pointer_leave(&mut app, leave_ms);
+        for _ in 0..90 {
+            t += 16;
+            app.tick(t);
+            assert_pill_frame_opaque(&mut app, "closing");
+            let spec = app.layer_specs()[0].clone();
+            if app.panel_hub.is_open() {
+                assert_eq!(
+                    spec.keyboard,
+                    tinshell_window::KeyboardInteractivity::OnDemand
+                );
+                seen_on_demand = true;
+            } else {
+                assert_eq!(spec.keyboard, tinshell_window::KeyboardInteractivity::None);
+                seen_none_back = true;
+            }
+            if seen_none_back {
+                break;
+            }
+        }
+        assert!(seen_on_demand && seen_none_back);
+        assert!(app.panel_hub.current().is_none());
+        assert_eq!(app.layer_specs()[0].wire_size(), resting_spec.wire_size());
+        assert_eq!(app.layer_specs()[0].margins, resting_spec.margins);
+    }
+
+    #[test]
+    fn overflow_reveal_and_collapse_frames_stay_painted_across_band_resizes() {
+        let mut app = app("overflow-frames");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let resting_spec = app.layer_specs()[0].clone();
+        let (x, y) = applet_point(&app, "overflow");
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            1_000,
+        );
+        assert!(app.row.is_revealing());
+        assert!(
+            app.layer_specs()[0].wire_size() != resting_spec.wire_size()
+                || app.layer_specs()[0].margins != resting_spec.margins
+        );
+        let mut t = 1_000u64;
+        assert_pill_frame_opaque(&mut app, "reveal-start");
+        for _ in 0..35 {
+            t += 16;
+            app.tick(t);
+            assert_pill_frame_opaque(&mut app, "revealing");
+        }
+        assert!(!app.row.is_revealing());
+
+        app.finalize_overflow_close(t as f64);
+        t += app.typed_config.timing.overflow_idle.ceil() as u64 + 1;
+        app.tick(t);
+        assert_pill_frame_opaque(&mut app, "collapse-start");
+        let mut settled = false;
+        for _ in 0..90 {
+            t += 16;
+            app.tick(t);
+            assert_pill_frame_opaque(&mut app, "collapsing");
+            if !app.row.is_animating()
+                && !app.row.is_revealing()
+                && app.layer_specs()[0].wire_size() == resting_spec.wire_size()
+            {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "collapse must settle back to the resting band: spec={:?} resting={:?} anim={} rev={} revealed={} band={}",
+            app.layer_specs()[0].wire_size(),
+            resting_spec.wire_size(),
+            app.row.is_animating(),
+            app.row.is_revealing(),
+            app.row.is_revealed(),
+            app.router.band_len
+        );
     }
 }
