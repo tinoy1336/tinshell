@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1790 tests across 81 suites, with 3 harness crate tests.
+passes 1802 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -120,8 +120,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 457 source files
-  (`8b2376bd87a3c5b3acbe6bbdef0bad9f530c5020a8fe23d069c3542563e939b9`);
+- Release artifacts and their source stamp are current over 458 source files
+  (`1263351d5c932adf32fff6731b1c04d8a46a43b0a79e700feead788acca363e5`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.

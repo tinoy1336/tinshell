@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1790 tests across 81 suites, with 3 harness crate tests.
+  passes 1802 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`8b2376bd87a3c5b3acbe6bbdef0bad9f530c5020a8fe23d069c3542563e939b9`, 457
+  (`1263351d5c932adf32fff6731b1c04d8a46a43b0a79e700feead788acca363e5`, 458
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1790
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1802
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -112,6 +112,13 @@
   `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
+- Files and Portal visual parity fixes cover narrow-listing column sizing and
+  clipping with header labels, blank loading lists without focus rings, decoded
+  still previews hiding the open action, local-time listing and preview stamps,
+  Portal preview details with decoded stills, and Portal header column expansion
+  and sorting. Dock and app frame-boundary tests cover in-place layer size and
+  keyboard updates, region commits, and panel open and close frames that stay
+  opaque across the transition.
 - Launcher and host input fixes have crate tests for rewinding a keymap fd left
   at EOF, in-place layer size and keyboard updates without recreating the
   window, non-ASCII numeral literal guards, icon theme index caching and
