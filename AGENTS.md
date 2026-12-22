@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1857 tests across 81 suites, with 3 harness crate tests.
+passes 1878 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -120,8 +120,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 459 source files
-  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`);
+- Release artifacts and their source stamp are current over 460 source files
+  (`24cd086e3921b0c007a4cffa163c4d7131819a845049c4965f78509538547b38`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -970,9 +970,10 @@ Dock and applets:
   hardware sources include sysfs and proc for battery, CPU, RAM, temperature,
   brightness, uptime and GPU state; NetworkManager D-Bus, BlueZ D-Bus, UPower
   power profiles, TLP, logind inhibit and power actions, tablet helper reading
-  `EVIOCGSW`, and uevents for power supply and backlight. Dock clock notch and
-  text cross-fades, record blinks in parked overflow and menu spinners run on
-  frame deadlines.
+  `EVIOCGSW`, and uevents for power supply and backlight. The dock clock reads
+  local wall time from the system TZif offset (`tinshell-app::localtime`) and
+  renders 24-hour HH/MM digits with no date; notch and text cross-fades, record
+  blinks in parked overflow and menu spinners run on frame deadlines.
 - External tools used: `grim`, `slurp`, `wf-recorder`, `wl-paste`, `wl-copy`,
   `qalc`, `notify-send`, `hyprctl`, `systemctl`, `systemd-run`, `loginctl`,
   `brightnessctl`, `ydotool`, `wtype`, `yad`, `zenity`, `sudo`, `python3` and
@@ -1010,7 +1011,9 @@ thresholds. Model vision is debugging aid only and never pass/fail evidence.
   toolkit tree supplied with `--v1-root DIR` or `TINSHELL_V1_ROOT`. The path is
   never recorded in this repository. The reference tree is read only; bundles,
   XDG directories, HOME, caches and font caches stay in a temporary directory
-  removed on exit.
+  removed on exit. Live GTK window captures use the 96 dpi Wayland portal font
+  setting for notifications, clipboard, keyboard, promptd/polkit, portal, notes
+  and files.
 - `src/bin/pixdiff.rs` compares PNG, PPM, BMP, GIF or JPEG images and writes a
   diff PNG on failure.
 - `fixtures/` holds pinned configs, fonts, fontconfig, GTK settings, generated

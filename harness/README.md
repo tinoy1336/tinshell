@@ -164,7 +164,8 @@ captured scenario in the manifest is accepted as an argument.
   long scroll fixtures set the entry text and command-list adjustment; error
   states set the entry error class and warning note on the rendered widgets.
   Hover states send a motion enter to the primary action glyph's controller and
-  focus states call `grab_focus` on the entry.
+  focus states call `grab_focus` on the entry. Captures use the live 96 dpi
+  setting; the existing promptd and polkit references stay byte-identical.
 - `notifications-*` renders the old `NotificationCard` for popup states and the
   old `Centre` component for the centre states, with fixture history seeded into
   the notification state and a fixed clock. Popup and centre captures snapshot
@@ -212,13 +213,19 @@ captured scenario in the manifest is accepted as an argument.
   cancel-hover states drive the old listing model, path bar and button state.
   Row-hover sets `PRELIGHT` on the first listing row; the scrolled state uses the
   larger generated fixture folder and scrolls the listing adjustment to 200.
+  Captures snapshot the full v1 window at 96 dpi, so headers, places rail,
+  preview pane and action bar use the live inherited 13.333 px font.
 - `notes-*` mounts the old note window factory with generated text in an
   isolated XDG tree. Large, small and scrolled note states use the old config
-  and scroll adjustment.
+  and scroll adjustment. Captures snapshot the full v1 window at 96 dpi with
+  the live inherited 13.333 px text size and overlay scrollbar visible only on
+  the scrolled state.
 - `files-*` mounts the old browser window over a generated listing on a private
   64 MiB tmpfs at `/tmp/tinshell-harness-files` with fixed mtimes. Preview,
   hidden, selected, hover, path-edit, error and scrolled states use the old
-  window controls and state stores.
+  window controls and state stores. Captures snapshot the full v1 window at
+  96 dpi and pin the breadcrumb scroller at its start so short paths do not
+  race the old idle scroll.
 - `annotate-*` mounts the old editor window over the generated sample image in
   the isolated data directory. Tool states select the old header button and
   emit the canvas drag or click signal for a fixed fixture stroke.
@@ -283,9 +290,9 @@ Pinned capture inputs:
   lcddefault, rgba none, embeddedbitmap on, font cache under `XDG_CACHE_HOME`.
 - `fixtures/gtk-4.0/settings.ini`: dark theme, animations off, cursor blink
   off, Noto Sans 10, dpi 172032; copied into the temporary
-  `XDG_CONFIG_HOME`. Notification, clipboard and keyboard captures override the
-  fixture to 98304 (96 dpi) to match the Wayland settings portal that overrides
-  the host setting for live windows.
+  `XDG_CONFIG_HOME`. Notification, clipboard, keyboard, promptd/polkit, portal,
+  notes and files captures override the fixture to 98304 (96 dpi) to match the
+  Wayland settings portal that overrides the host setting for live windows.
 - `fixtures/config/<app>.json`: copies of the v1 shipped defaults for every app.
 - `fixtures/state/dock.json`: fixed dock state.
 - `fixtures/applications/*.desktop`: generated fixture desktop entries copied into
@@ -403,11 +410,11 @@ PASS differing_pixels=0 total_pixels=63840 dimensions=228x280
 PASS differing_pixels=0 total_pixels=211200 dimensions=640x330
 PASS differing_pixels=0 total_pixels=136864 dimensions=728x188
 PASS differing_pixels=0 total_pixels=183920 dimensions=836x220
-PASS differing_pixels=0 total_pixels=223200 dimensions=720x310
-PASS differing_pixels=0 total_pixels=832480 dimensions=968x860
-PASS differing_pixels=0 total_pixels=376000 dimensions=1000x376
-PASS differing_pixels=0 total_pixels=1324800 dimensions=2880x460
-PASS differing_pixels=0 total_pixels=477888 dimensions=912x524
+PASS differing_pixels=0 total_pixels=211680 dimensions=720x294
+PASS differing_pixels=0 total_pixels=824000 dimensions=1000x824
+PASS differing_pixels=0 total_pixels=409600 dimensions=1024x400
+PASS differing_pixels=0 total_pixels=1416960 dimensions=2880x492
+PASS differing_pixels=0 total_pixels=512928 dimensions=936x548
 PASS differing_pixels=0 total_pixels=1058400 dimensions=1260x840
 PASS differing_pixels=0 total_pixels=1058400 dimensions=1260x840
 PASS differing_pixels=0 total_pixels=250000 dimensions=500x500

@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1857 tests across 81 suites, with 3 harness crate tests.
+  passes 1878 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`, 459
+  (`24cd086e3921b0c007a4cffa163c4d7131819a845049c4965f78509538547b38`, 460
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,13 +102,13 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1857
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1878
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
   `scripts/check-scripts.sh` (60
   scripts), `scripts/tests/run.sh` (19 tests), `scripts/check-paths.py` (0 hits
-  in 644 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
+  in 645 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
   `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
@@ -119,6 +119,19 @@
   and sorting. Dock and app frame-boundary tests cover in-place layer size and
   keyboard updates, region commits, and panel open and close frames that stay
   opaque across the transition.
+- Live-equivalent 96 dpi capture now covers Files (10 references), Portal
+  (11 references), Notes (5 references) and promptd/polkit captures, matching
+  the Wayland settings portal font DPI. Files preview buttons measure 30 logical
+  px tall; Portal rows keep the two pixel right margin and clip the selected
+  name-entry top antialias row; Notes use the live inherited 13.333 px text
+  size. The 26 refreshed references and the unchanged promptd/polkit references
+  all match the production renderers with zero differing pixels across the 369
+  captured scenarios.
+- Dock clock reads local wall time from the system TZif offset through
+  `tinshell-app::localtime`, using 24-hour HH/MM digits with no date; the
+  shared helper also serves clipboard and frame-run timestamps. On this MST
+  host the clock now matches `date` instead of displaying UTC seven hours
+  ahead.
 - Media and Greeter visual parity fixes cover the v1 10 px white text-shadow on
   hovered viewer and transport footer labels, filename editor selection
   highlighting, focused caret, pointer and keyboard selection and horizontal
@@ -134,7 +147,7 @@
   debug geo, state, focus, menu, overflow and region requests answered, and the
   journal logged `tinshell-boot: artifacts current - skipping warm` with no
   error, panic, failed or protocol lines. A normal notification popup mapped
-  and cleared by 18 s, and `scripts/check-builds.sh` stayed current over 459
+  and cleared by 18 s, and `scripts/check-builds.sh` stayed current over 460
   source files.
 - Launcher and host input fixes have crate tests for rewinding a keymap fd left
   at EOF, in-place layer size and keyboard updates without recreating the

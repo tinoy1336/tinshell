@@ -46,8 +46,11 @@ release render binaries and `pixdiff`, renders all 369 captured scenarios in an
 isolated temporary directory with the pinned fontconfig and isolated XDG cache,
 and compares each output with `harness/expected/v1/`. The run reports
 `ORACLE PASS captured=369 passed=369 failed=0` with exact dimensions and zero
-differing pixels. The 156 non-captured rows have no v1 reference image and are
-classified explicitly below and in `harness/README.md`: 21
+differing pixels. Files (10), Portal (11) and Notes (5) references are
+live-equivalent full-window 96 dpi captures, and promptd/polkit captures run at
+96 dpi with unchanged reference pixels. The 156 non-captured rows have no v1
+reference image and are classified explicitly below and in `harness/README.md`:
+21
 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
 `remaining-live-only`.
 
@@ -91,7 +94,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1857 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1878 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -100,11 +103,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 644 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 645 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`, 459
+  (`24cd086e3921b0c007a4cffa163c4d7131819a845049c4965f78509538547b38`, 460
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -609,7 +612,7 @@ Remaining live gaps:
 | Dock pointer and touch | Geometric pointer router, device-based touch detection, touch-open origin, tablet auto-close timer, touch interaction span, release routing, no-hover behaviour, move mode drag increments. | in-progress |
 | Dock applet crossing | Birth intro alpha, declared element cross-fades, value tick for numeric readouts, shared drawing helpers, Cairo draw path. | done |
 | Dock overflow | Overflow dial and clock, auto, show and hide modes, reveal fan-out, overflow idle timer, move-mode entry, deactivated applet gate. | done |
-| Clock | Analogue, clean and digital modes; stacked and one-line digital layout; tick dials; transient volume and brightness readouts; battery idle readout; reappear and hold timings; clock text and colours. | done |
+| Clock | Analogue, clean and digital modes; stacked and one-line digital layout; tick dials; transient volume and brightness readouts; battery idle readout; reappear and hold timings; clock text and colours; local wall time from the system TZif offset in 24-hour HH/MM digits with no date. | done |
 | Applet: performance | CPU, RAM and temperature rings, auto profile, profile restore and TLP profile reading, uptime text, temperature colour policy, CPU and RAM thresholds. | in-progress |
 | Applet: battery | Charge percentage and ring, wattage readout, charging and plugged colour policy, charge limit segment, charge-threshold slider, sysfs drift heal, fully-charged counter, low-battery warning latch, plugged-since store. | in-progress |
 | Applet: media | MPRIS player and track readout, play/pause, previous and next controls, progress ring, player-colour selection, idle fallback and click-to-open. | in-progress |
