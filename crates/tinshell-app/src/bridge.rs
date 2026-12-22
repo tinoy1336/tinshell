@@ -727,6 +727,7 @@ mod tests {
         events: Vec<(String, String)>,
         rendered: Vec<(String, u32, u32, f64)>,
         layer_margins: i32,
+        layer_height: u32,
     }
 
     impl FakeApp {
@@ -736,6 +737,7 @@ mod tests {
                 events: Vec::new(),
                 rendered: Vec::new(),
                 layer_margins: 0,
+                layer_height: 10,
             }
         }
     }
@@ -754,7 +756,10 @@ mod tests {
                         WindowSpec::layer(
                             LayerSurfaceSpec::new("test-layer", Layer::Overlay)
                                 .anchors(Anchors::TOP)
-                                .size(SurfaceDimension::Px(30), SurfaceDimension::Px(10))
+                                .size(
+                                    SurfaceDimension::Px(30),
+                                    SurfaceDimension::Px(self.layer_height),
+                                )
                                 .margins(Margins::all(self.layer_margins)),
                         )
                     } else {
@@ -1304,6 +1309,50 @@ mod tests {
         assert_eq!(presenter.destroyed, vec![id]);
         assert_eq!(presenter.created.len(), 2);
         assert_ne!(bridge.window_id("layer"), Some(id));
+    }
+
+    #[test]
+    fn layer_resize_updates_in_place_and_presents_after_configure() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+
+        app.layer_height = 84;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1, "resize must keep the window id");
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(presenter.updated.len(), 1);
+        assert_eq!(presenter.updated[0].0, id);
+        assert_eq!(bridge.window_id("layer"), Some(id));
+
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 84,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented.last(), Some(&(id, 30, 84)));
     }
 
     #[test]

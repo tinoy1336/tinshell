@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +85,7 @@ struct HostWindow {
     buffer_released: Option<Arc<AtomicBool>>,
     retired_buffers: Vec<RetiredBuffer>,
     last_frame: Option<FrameSignature>,
+    size_pending: bool,
     shm_file: Option<File>,
     shm_path: Option<PathBuf>,
     buffer_generation: u64,
@@ -280,6 +281,7 @@ pub(crate) fn create_window(
         buffer_released: None,
         retired_buffers: Vec::new(),
         last_frame: None,
+        size_pending: false,
         shm_file: None,
         shm_path: None,
         buffer_generation: 0,
@@ -434,7 +436,7 @@ pub(crate) fn set_buffer_scale(
     Ok(())
 }
 
-fn layer_margin_only_update(
+fn layer_update_in_place(
     old: &tinshell_window::LayerSurfaceSpec,
     new: &tinshell_window::LayerSurfaceSpec,
 ) -> bool {
@@ -442,12 +444,10 @@ fn layer_margin_only_update(
         && old.layer == new.layer
         && old.anchors == new.anchors
         && old.exclusive_zone == new.exclusive_zone
-        && old.keyboard == new.keyboard
-        && old.width == new.width
-        && old.height == new.height
 }
 
-/// Apply margin-only changes to an existing layer surface in place.
+/// Apply size, margin and keyboard changes to an existing layer surface in
+/// place so the committed buffer stays mapped.
 pub(crate) fn update_window_spec(
     shared: &mut HostShared,
     id: WindowId,
@@ -461,18 +461,28 @@ pub(crate) fn update_window_spec(
     else {
         return Ok(false);
     };
-    if !layer_margin_only_update(old_layer, new_layer) {
+    if !layer_update_in_place(old_layer, new_layer) {
         return Ok(false);
     }
     let Some(layer_surface) = window.layer_surface.clone() else {
         return Ok(false);
     };
-    layer_surface.set_margin(
-        new_layer.margins.top,
-        new_layer.margins.right,
-        new_layer.margins.bottom,
-        new_layer.margins.left,
-    );
+    if old_layer.margins != new_layer.margins {
+        layer_surface.set_margin(
+            new_layer.margins.top,
+            new_layer.margins.right,
+            new_layer.margins.bottom,
+            new_layer.margins.left,
+        );
+    }
+    if old_layer.width != new_layer.width || old_layer.height != new_layer.height {
+        let (width, height) = new_layer.wire_size();
+        layer_surface.set_size(width, height);
+        window.size_pending = true;
+    }
+    if old_layer.keyboard != new_layer.keyboard {
+        layer_surface.set_keyboard_interactivity(new_layer.keyboard.to_wlr());
+    }
     window.spec = spec.clone();
     window.surface.commit();
     Ok(true)
@@ -484,14 +494,19 @@ pub(crate) fn set_keyboard_mode(
     id: WindowId,
     mode: KeyboardInteractivity,
 ) -> Result<(), HostError> {
-    let layer = shared
+    let window = shared
         .windows
-        .get(&id)
-        .ok_or(HostError::UnknownWindow(id))?
+        .get_mut(&id)
+        .ok_or(HostError::UnknownWindow(id))?;
+    let layer = window
         .layer_surface
         .clone()
         .ok_or_else(|| HostError::Protocol(format!("window {id:?} is not a layer window")))?;
     layer.set_keyboard_interactivity(mode.to_wlr());
+    if let WindowKind::Layer(spec) = &mut window.spec.kind {
+        spec.keyboard = mode;
+    }
+    window.surface.commit();
     Ok(())
 }
 
@@ -561,6 +576,9 @@ pub(crate) fn present(
             .ok_or(HostError::UnknownWindow(id))?;
         if !window.configured {
             return Err(HostError::NotConfigured(id));
+        }
+        if window.size_pending {
+            return Ok(());
         }
         if !window.visible {
             return Ok(());
@@ -903,6 +921,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, WindowId> for LoopData 
                     window.width = resolved_width;
                     window.height = resolved_height;
                     window.configured = true;
+                    window.size_pending = false;
                     (resolved_width, resolved_height)
                 };
                 state
@@ -1043,21 +1062,23 @@ fn modifier_masks(depressed: u32, latched: u32, locked: u32) -> KeyModifiers {
     }
 }
 
+fn read_keymap_bytes(mut file: File, size: u32) -> std::io::Result<Vec<u8>> {
+    // The compositor leaves the keymap fd offset at EOF, so rewind before read.
+    file.seek(SeekFrom::Start(0))?;
+    let limit = if size == 0 { u64::MAX } else { u64::from(size) };
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn update_keymap(shared: &mut HostShared, format: u32, fd: std::os::fd::OwnedFd, size: u32) {
     if format != 1 {
         return;
     }
-    let mut file = File::from(fd);
-    let mut text = String::new();
-    if size == 0 {
-        let _ = file.read_to_string(&mut text);
-    } else {
-        let mut bytes = vec![0u8; size as usize];
-        if file.read_exact(&mut bytes).is_err() {
-            return;
-        }
-        text = String::from_utf8_lossy(&bytes).to_string();
-    }
+    let Ok(bytes) = read_keymap_bytes(File::from(fd), size) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_end_matches('\0');
     let context = shared
         .xkb_context
@@ -1552,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn layer_margin_only_update_accepts_margin_changes_and_rejects_size_changes() {
+    fn layer_update_in_place_accepts_margin_size_and_keyboard_changes() {
         let mut old =
             tinshell_window::LayerSurfaceSpec::new("dock-pill", tinshell_window::Layer::Overlay)
                 .anchors(tinshell_window::Anchors::TOP)
@@ -1566,13 +1587,42 @@ mod tests {
             top: 40,
             ..tinshell_window::Margins::all(8)
         };
-        assert!(layer_margin_only_update(&old, &moved));
+        assert!(layer_update_in_place(&old, &moved));
         let mut resized = moved.clone();
         resized.width = tinshell_window::SurfaceDimension::Px(68);
-        assert!(!layer_margin_only_update(&old, &resized));
+        resized.height = tinshell_window::SurfaceDimension::Px(84);
+        resized.keyboard = KeyboardInteractivity::OnDemand;
+        assert!(layer_update_in_place(&old, &resized));
         let mut reanchored = moved.clone();
         reanchored.anchors = tinshell_window::Anchors::BOTTOM;
-        assert!(!layer_margin_only_update(&old, &reanchored));
+        assert!(!layer_update_in_place(&old, &reanchored));
+        let mut relayered = moved.clone();
+        relayered.layer = tinshell_window::Layer::Top;
+        assert!(!layer_update_in_place(&old, &relayered));
+        let mut renamed = moved.clone();
+        renamed.namespace = "other".to_string();
+        assert!(!layer_update_in_place(&old, &renamed));
+    }
+
+    #[test]
+    fn keymap_reader_rewinds_fd_at_eof_and_honors_size() {
+        use std::io::Seek;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "v2-keymap-test-{}-{}.xkb",
+            std::process::id(),
+            serial
+        ));
+        let bytes = b"xkb_keymap { }\n\0";
+        let mut file = create_shm_file(&path, bytes).unwrap();
+        let eof = file.stream_position().unwrap();
+        assert_eq!(eof, bytes.len() as u64);
+        let read = read_keymap_bytes(file, bytes.len() as u32).unwrap();
+        assert_eq!(read, bytes);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
