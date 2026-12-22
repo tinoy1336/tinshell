@@ -94,6 +94,7 @@ pub struct ChooserWindow {
     pub preview_path: Option<String>,
     pub preview: PortalPreview,
     pub scroll_offset: f64,
+    pub places_scroll: f64,
     back_stack: Vec<String>,
     fwd_stack: Vec<String>,
     pending_select: Option<String>,
@@ -198,6 +199,7 @@ impl ChooserWindow {
             preview_path: None,
             preview: PortalPreview::new(),
             scroll_offset: 0.0,
+            places_scroll: 0.0,
             back_stack: Vec::new(),
             fwd_stack: Vec::new(),
             pending_select,
@@ -748,6 +750,17 @@ impl ChooserWindow {
         changed
     }
 
+    /// Scroll the places rail by `dy` pixels, clamped to its rows.
+    pub fn scroll_places_by(&mut self, dy: f64) -> bool {
+        let layout = crate::render::ChooserLayout::compute(self);
+        let max = crate::render::places_max_scroll(self.places.len(), layout.places.height);
+        let current = self.places_scroll.clamp(0.0, max);
+        let next = (current + dy).clamp(0.0, max);
+        let changed = (next - current).abs() > f64::EPSILON;
+        self.places_scroll = next;
+        changed
+    }
+
     /// Focus the save name entry.
     pub fn focus_name(&mut self) {
         if self.is_save() {
@@ -1005,14 +1018,21 @@ impl ChooserWindow {
 }
 
 impl Modal {
-    /// Prompt text shown for this modal.
+    /// Main prompt text shown for this modal.
     pub fn message(&self) -> String {
         match self {
             Modal::Alert { message } => message.clone(),
-            Modal::ConfirmOverwrite { target, detail, .. } => format!(
-                "A file named \"{}\" already exists. {detail}",
-                basename(target)
-            ),
+            Modal::ConfirmOverwrite { target, .. } => {
+                format!("A file named \"{}\" already exists.", basename(target))
+            }
+        }
+    }
+
+    /// Secondary detail sentence shown below the prompt.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Modal::Alert { .. } => None,
+            Modal::ConfirmOverwrite { detail, .. } => Some(detail),
         }
     }
 }
@@ -1261,9 +1281,10 @@ mod tests {
         let mut second = window(ChooserMode::SaveFile, second_options, &paths);
         second.name_input.set_text("exists.txt");
         second.try_accept();
-        let message = second.modal.as_ref().unwrap().message();
+        let modal = second.modal.as_ref().unwrap();
+        let message = modal.message();
         assert!(message.contains("exists.txt"));
-        assert!(message.contains("replace it"));
+        assert_eq!(modal.detail(), Some("Do you want to replace it?"));
         second.modal_cancel();
         assert!(second.response().is_none());
         second.try_accept();
@@ -1286,9 +1307,10 @@ mod tests {
         let mut win = window(ChooserMode::SaveFiles, options, &paths);
         assert!(win.multi_select());
         win.try_accept();
-        let message = win.modal.as_ref().unwrap().message();
+        let modal = win.modal.as_ref().unwrap();
+        let message = modal.message();
         assert!(message.contains("one.txt"));
-        assert!(message.contains("replace"));
+        assert_eq!(modal.detail(), Some("Do you want to replace it?"));
         win.modal_ok();
         let response = win.response().unwrap();
         assert_eq!(response.code, 0);

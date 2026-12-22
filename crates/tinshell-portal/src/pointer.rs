@@ -9,7 +9,7 @@ use tinshell_ui::Modifiers;
 use crate::fs::SortKey;
 use crate::render::{
     ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
-    modal_button_boxes, preview_open_box,
+    modal_button_boxes, place_row_rect, places_max_scroll, preview_open_box,
 };
 use crate::window::ChooserWindow;
 
@@ -105,10 +105,14 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         }
         return ChooserHit::PathBar;
     }
-    for index in 0..window.places.len() {
-        let row = Rect::new(4.0, 49.0 + index as f64 * 48.0, 141.0, 39.0);
-        if inside(row, x, y) {
-            return ChooserHit::Place(index);
+    if inside(layout.places, x, y) {
+        let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
+        let scroll = window.places_scroll.clamp(0.0, max_scroll);
+        for index in 0..window.places.len() {
+            let row = place_row_rect(index, scroll);
+            if inside(row, x, y) && y >= layout.places.y && y < layout.places.bottom() {
+                return ChooserHit::Place(index);
+            }
         }
     }
     if let Some(pane) = layout.preview {
@@ -248,6 +252,9 @@ pub fn handle_pointer(
         }
         PointerKind::Axis { dy, .. } if *dy != 0.0 => {
             let layout = ChooserLayout::compute(window);
+            if inside(layout.places, *x, *y) {
+                return window.scroll_places_by(*dy * 3.0);
+            }
             if inside(layout.listing, *x, *y) {
                 return window.scroll_by(*dy * 3.0);
             }

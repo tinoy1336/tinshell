@@ -279,9 +279,15 @@ impl ChooserLayout {
             cancel_width,
             inner_action_height,
         );
+        let left_right_limit = cancel_button.x - 8.0;
+        let filter_natural = window
+            .active_filter_name()
+            .map(filter_natural_width);
+        let save_reserve = if window.is_save() { 176.0 + 8.0 } else { 0.0 };
+        let max_filter = (left_right_limit - 8.0 - 8.0 - save_reserve - 32.0).max(0.0);
         let mut cursor_x = 8.0;
-        let filter_dropdown = window.active_filter_name().map(|name| {
-            let width = (name.chars().count() as f64 * 14.0).ceil() + 38.0;
+        let filter_dropdown = filter_natural.map(|natural| {
+            let width = natural.min(max_filter);
             let rect = Rect::new(cursor_x, action_y, width, inner_action_height);
             cursor_x = rect.right() + 8.0;
             rect
@@ -399,6 +405,61 @@ fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
     drop(cr);
     drop(surface);
     width
+}
+
+fn action_text_style(weight: TextStyleWeight) -> tinshell_draw::TextStyle {
+    let mut style = UiStyle::builtin();
+    style.font_family = FONT_FAMILY.to_string();
+    style_text(
+        &style,
+        DEFAULT_FONT_SIZE,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        weight,
+    )
+}
+
+/// Dropdown width: natural bold label width plus the control's own padding
+/// and arrow slot.
+fn filter_natural_width(name: &str) -> f64 {
+    measure_text_width(name, &action_text_style(TextStyleWeight::Bold)) + 38.0
+}
+
+fn filter_popup_natural_width(name: &str) -> f64 {
+    measure_text_width(name, &action_text_style(TextStyleWeight::Normal)) + 28.0
+}
+
+/// Dropdown arrow rectangle measured from the control's own right edge.
+pub fn filter_arrow_rect(rect: Rect) -> Rect {
+    let mid = rect.y + rect.height / 2.0;
+    Rect::new(rect.right() - 21.0, mid - 2.0, 10.0, 5.0)
+}
+
+/// Places rail row stride and row height, matching the shared ListBox rail.
+pub const PLACE_ROW_STRIDE: f64 = 48.0;
+pub const PLACE_ROW_HEIGHT: f64 = 39.0;
+
+/// Full scrollable content height of the places rail.
+pub fn places_content_height(count: usize) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        1.0 + (count - 1) as f64 * PLACE_ROW_STRIDE + PLACE_ROW_HEIGHT
+    }
+}
+
+/// Maximum vertical scroll offset for the places rail at `rail_height`.
+pub fn places_max_scroll(count: usize, rail_height: f64) -> f64 {
+    (places_content_height(count) - rail_height.max(0.0)).max(0.0)
+}
+
+/// One places row rectangle at the given scroll offset.
+pub fn place_row_rect(index: usize, scroll: f64) -> Rect {
+    Rect::new(
+        4.0,
+        49.0 + index as f64 * PLACE_ROW_STRIDE - scroll,
+        141.0,
+        PLACE_ROW_HEIGHT,
+    )
 }
 
 const DEFAULT_FONT_SIZE: f64 = 23.333_333_333_333_332;
@@ -718,6 +779,73 @@ fn draw_glyph_button(
     let _ = style;
 }
 
+enum BreadcrumbKind {
+    Home,
+    Separator,
+    Segment {
+        label: String,
+        target: String,
+        current: bool,
+    },
+}
+
+struct BreadcrumbPlacement {
+    rect: Rect,
+    kind: BreadcrumbKind,
+}
+
+fn breadcrumb_placements(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    area: Rect,
+    style: &UiStyle,
+) -> Vec<BreadcrumbPlacement> {
+    let ink = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let label_style = style_text(style, PATH_FONT_SIZE, ink, TextStyleWeight::Bold);
+    let mut local: Vec<(f64, f64, BreadcrumbKind)> = Vec::new();
+    let mut x = 0.0;
+    local.push((x, 24.0, BreadcrumbKind::Home));
+    x += 24.0;
+    let parts: Vec<&str> = window
+        .display_path
+        .as_deref()
+        .unwrap_or(&window.path)
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut prefix = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        prefix.push('/');
+        prefix.push_str(part);
+        let sep_x = x + 2.0;
+        local.push((sep_x, 7.0, BreadcrumbKind::Separator));
+        x = sep_x + 7.0 + 2.0;
+        let label = canvas.pango_layout_logical(part, &label_style);
+        let width = canvas.layout_metrics(&label).logical_width.ceil();
+        let button_w = (width + 16.0).max(24.0);
+        local.push((
+            x,
+            button_w,
+            BreadcrumbKind::Segment {
+                label: (*part).to_string(),
+                target: prefix.clone(),
+                current: index + 1 == parts.len(),
+            },
+        ));
+        x += button_w;
+    }
+    let total = x;
+    let offset = (total - area.width).max(0.0);
+    let shift = area.x - offset;
+    local
+        .into_iter()
+        .map(|(x, width, kind)| BreadcrumbPlacement {
+            rect: Rect::new(shift + x, 6.0, width, 34.0),
+            kind,
+        })
+        .collect()
+}
+
 fn draw_path_bar(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -762,56 +890,50 @@ fn draw_path_bar(
         }
         return;
     }
-    let mut x = area.x;
-    let home = Rect::new(x, 6.0, 24.0, 34.0);
     let home_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-    let home_layout = canvas.pango_layout_logical(GLYPH_HOME, &home_style);
-    let (home_w, home_h) = canvas.layout_pixel_size(&home_layout);
-    let home_label = Rect::new(home.x + 8.0, 9.0, f64::from(home_w), 28.0);
-    let _ = home_h;
-    draw_text(
-        canvas,
-        home_label,
-        GLYPH_HOME,
-        &home_style,
-        TextAlign::Center,
-    );
-    x = home.right();
-    let parts: Vec<&str> = window
-        .display_path
-        .as_deref()
-        .unwrap_or(&window.path)
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
     let sep_style = style_text(style, 11.0, palette.dim, TextStyleWeight::Normal);
-    for (index, part) in parts.iter().enumerate() {
-        let sep = Rect::new(x + 2.0, 6.0, 7.0, 34.0);
-        draw_text(
-            canvas,
-            Rect::new(sep.x, sep.y, 7.0, 34.0),
-            GLYPH_CHEVRON,
-            &sep_style,
-            TextAlign::Center,
-        );
-        x = sep.right() + 2.0;
-        let colour = if index == parts.len() - 1 {
-            palette.accent
-        } else {
-            palette.ink
-        };
-        let label_style = style_text(style, PATH_FONT_SIZE, colour, TextStyleWeight::Bold);
-        let layout_obj = canvas.pango_layout_logical(part, &label_style);
-        let metrics = canvas.layout_metrics(&layout_obj);
-        let button_w = (metrics.logical_width.ceil() + 16.0).max(24.0);
-        let button = Rect::new(x, 6.0, button_w, 34.0);
-        let label = Rect::new(button.x + 8.0, 9.0, (button.width - 16.0).max(0.0), 28.0);
-        draw_text(canvas, label, part, &label_style, TextAlign::Left);
-        x = button.right();
-        if x > area.right() {
-            break;
+    let placements = breadcrumb_placements(canvas, window, area, style);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(area.x, area.y, area.width.max(0.0), area.height.max(0.0));
+    cr.clip();
+    for placement in placements {
+        match placement.kind {
+            BreadcrumbKind::Home => {
+                let home_layout = canvas.pango_layout_logical(GLYPH_HOME, &home_style);
+                let (home_w, _) = canvas.layout_pixel_size(&home_layout);
+                let home_label = Rect::new(placement.rect.x + 8.0, 9.0, f64::from(home_w), 28.0);
+                draw_text(
+                    canvas,
+                    home_label,
+                    GLYPH_HOME,
+                    &home_style,
+                    TextAlign::Center,
+                );
+            }
+            BreadcrumbKind::Separator => {
+                draw_text(
+                    canvas,
+                    Rect::new(placement.rect.x, placement.rect.y, 7.0, 34.0),
+                    GLYPH_CHEVRON,
+                    &sep_style,
+                    TextAlign::Center,
+                );
+            }
+            BreadcrumbKind::Segment { label, current, .. } => {
+                let colour = if current { palette.accent } else { palette.ink };
+                let label_style = style_text(style, PATH_FONT_SIZE, colour, TextStyleWeight::Bold);
+                let label_rect = Rect::new(
+                    placement.rect.x + 8.0,
+                    9.0,
+                    (placement.rect.width - 16.0).max(0.0),
+                    28.0,
+                );
+                draw_text(canvas, label_rect, &label, &label_style, TextAlign::Left);
+            }
         }
     }
+    let _ = cr.restore();
 }
 
 fn draw_places(
@@ -824,36 +946,52 @@ fn draw_places(
 ) {
     let rail = layout.places;
     canvas.fill_rect(Rect::new(149.0, rail.y, 1.0, rail.height), palette.hairline);
-    let icon_style = style_text(
-        style,
-        DEFAULT_FONT_SIZE,
-        palette.icon,
-        TextStyleWeight::Normal,
-    );
     let label_style = style_text(
         style,
         DEFAULT_FONT_SIZE,
         palette.ink,
         TextStyleWeight::Normal,
     );
+    let content = places_content_height(window.places.len());
+    let max_scroll = places_max_scroll(window.places.len(), rail.height);
+    let scroll = window.places_scroll.clamp(0.0, max_scroll);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(rail.x, rail.y, rail.width.max(0.0), rail.height.max(0.0));
+    cr.clip();
     for (index, place) in window.places.iter().enumerate() {
-        let y = 49.0 + index as f64 * 48.0;
-        let row = Rect::new(4.0, y, 141.0, 39.0);
+        let row = place_row_rect(index, scroll);
+        if row.bottom() < rail.y || row.y > rail.bottom() {
+            continue;
+        }
         if hover.place == Some(index) {
             canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
         }
         draw_centered_glyph(
             canvas,
-            20.0,
-            53.0 + index as f64 * 48.0,
+            row.x + 16.0,
+            row.y + 4.0,
             31.0,
             &place.glyph,
             DEFAULT_FONT_SIZE,
             palette.icon,
         );
-        let label = Rect::new(36.0, 53.0 + index as f64 * 48.0, 103.0, 31.0);
+        let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 31.0);
         draw_text(canvas, label, &place.label, &label_style, TextAlign::Left);
-        let _ = icon_style;
+    }
+    let _ = cr.restore();
+    if content > rail.height && max_scroll > 0.0 {
+        let track = Rect::new(rail.x + rail.width - 4.0, rail.y, 2.0, rail.height);
+        let length = (track.height * rail.height / content).floor().max(2.0);
+        let travel = (track.height - length.min(track.height)).max(0.0);
+        let offset = ((scroll / max_scroll) * travel).floor();
+        let thumb = Rect::new(
+            track.x,
+            track.y + offset,
+            track.width,
+            length.min(track.height),
+        );
+        draw_overlay_scrollbar(canvas, thumb, false);
     }
 }
 
@@ -1131,7 +1269,12 @@ fn draw_status(
         palette.muted,
         TextStyleWeight::Normal,
     );
-    let rect = Rect::new(10.0, layout.status.y + 4.0, 610.0, 16.0);
+    let rect = Rect::new(
+        10.0,
+        layout.status.y + 4.0,
+        (layout.surface.width - 20.0).max(0.0),
+        16.0,
+    );
     draw_text(
         canvas,
         rect,
@@ -1156,15 +1299,19 @@ fn draw_action_bar(
             canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
         }
         let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-        let label = Rect::new(rect.x + 8.0, action_y + 4.0, rect.width - 38.0, 31.0);
+        let label = Rect::new(
+            rect.x + 8.0,
+            action_y + 4.0,
+            (rect.width - 38.0).max(0.0),
+            31.0,
+        );
         draw_text(canvas, label, name, &text_style, TextAlign::Left);
-        let arrow_mid = rect.y + rect.height / 2.0;
-        let arrow_x = rect.x + 157.0;
+        let arrow = filter_arrow_rect(rect);
         fill_triangle(
             canvas,
-            Point::new(arrow_x, arrow_mid - 2.0),
-            Point::new(arrow_x + 10.0, arrow_mid - 2.0),
-            Point::new(arrow_x + 5.0, arrow_mid + 3.0),
+            Point::new(arrow.x, arrow.y),
+            Point::new(arrow.right(), arrow.y),
+            Point::new(arrow.x + arrow.width / 2.0, arrow.bottom()),
             palette.dim,
         );
     }
@@ -1252,11 +1399,6 @@ fn draw_action_bar(
         &accept_style,
         TextAlign::Center,
     );
-}
-
-fn action_button_width(label: &str) -> f64 {
-    let _ = label;
-    104.0
 }
 
 /// Geometry of the shared media pane inside the chooser preview slot.
@@ -1386,8 +1528,10 @@ pub fn filter_popup_rect(window: &ChooserWindow, layout: &ChooserLayout) -> Opti
         .options
         .filters
         .iter()
-        .map(|filter| (filter.name.chars().count() as f64 * 14.0).ceil() + 28.0)
+        .map(|filter| filter_popup_natural_width(&filter.name))
         .fold(trigger.width.max(120.0), f64::max);
+    let max_available = (layout.surface.right() - 8.0 - trigger.x).max(trigger.width);
+    let width = width.min(max_available);
     let height = count as f64 * 30.0 + 8.0;
     let bottom = trigger.y - 4.0;
     let top = (bottom - height).max(layout.header.bottom());
@@ -1649,6 +1793,149 @@ fn draw_preview(
     }
 }
 
+const MODAL_PAD_X: f64 = 20.0;
+const MODAL_PAD_Y: f64 = 18.0;
+const MODAL_GAP: f64 = 8.0;
+const MODAL_BUTTON_GAP: f64 = 18.0;
+const MODAL_BUTTON_HEIGHT: f64 = 32.0;
+const MODAL_BUTTON_PAD_X: f64 = 12.0;
+const MODAL_BUTTON_MIN_WIDTH: f64 = 64.0;
+const MODAL_MIN_WIDTH: f64 = 240.0;
+const MODAL_MAX_WIDTH: f64 = 420.0;
+const MODAL_MESSAGE_SIZE: f64 = 14.0;
+const MODAL_DETAIL_SIZE: f64 = 13.0;
+const MODAL_BUTTON_SIZE: f64 = 13.0;
+
+/// Geometry of one alert or overwrite dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalGeometry {
+    pub panel: Rect,
+    pub message: Rect,
+    pub detail: Option<Rect>,
+    pub primary: Rect,
+    pub secondary: Option<Rect>,
+}
+
+fn modal_style(size: f64, weight: TextStyleWeight) -> tinshell_draw::TextStyle {
+    let mut style = UiStyle::builtin();
+    style.font_family = FONT_FAMILY.to_string();
+    style_text(&style, size, Paint::new(1.0, 1.0, 1.0, 1.0), weight)
+}
+
+fn modal_text_width(text: &str, size: f64, weight: TextStyleWeight) -> f64 {
+    measure_text_width(text, &modal_style(size, weight))
+}
+
+fn modal_wrapped_height(text: &str, size: f64, weight: TextStyleWeight, width: f64) -> f64 {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let mut style = modal_style(size, weight);
+    style.wrap_width = Some(width.max(0.0));
+    let layout = canvas.pango_layout_logical(text, &style);
+    let (_, height) = canvas.layout_pixel_size(&layout);
+    drop(cr);
+    drop(surface);
+    f64::from(height)
+}
+
+fn modal_button_width(label: &str, weight: TextStyleWeight) -> f64 {
+    (modal_text_width(label, MODAL_BUTTON_SIZE, weight) + 2.0 * MODAL_BUTTON_PAD_X)
+        .max(MODAL_BUTTON_MIN_WIDTH)
+}
+
+/// Compute the wrapped alert panel and its natural-width buttons.
+pub fn modal_geometry(layout: &ChooserLayout, modal: &Modal) -> ModalGeometry {
+    let message = modal.message();
+    let detail = modal.detail();
+    let primary_label = match modal {
+        Modal::Alert { .. } => "OK",
+        Modal::ConfirmOverwrite { .. } => "Replace",
+    };
+    let primary_width = modal_button_width(primary_label, TextStyleWeight::SemiBold);
+    let secondary = matches!(modal, Modal::ConfirmOverwrite { .. })
+        .then(|| modal_button_width("Cancel", TextStyleWeight::Normal));
+    let message_natural = modal_text_width(&message, MODAL_MESSAGE_SIZE, TextStyleWeight::SemiBold);
+    let detail_natural = detail.map_or(0.0, |line| {
+        modal_text_width(line, MODAL_DETAIL_SIZE, TextStyleWeight::Normal)
+    });
+    let buttons_natural = primary_width + secondary.map_or(0.0, |width| MODAL_BUTTON_GAP + width);
+    let content_natural = message_natural.max(detail_natural).max(buttons_natural);
+    let max_panel = (layout.surface.width - 40.0).min(MODAL_MAX_WIDTH);
+    let panel_width = (content_natural + 2.0 * MODAL_PAD_X)
+        .max(MODAL_MIN_WIDTH)
+        .min(max_panel);
+    let content_width = (panel_width - 2.0 * MODAL_PAD_X).max(0.0);
+    let message_height = modal_wrapped_height(
+        &message,
+        MODAL_MESSAGE_SIZE,
+        TextStyleWeight::SemiBold,
+        content_width,
+    );
+    let detail_height = detail.map(|line| {
+        modal_wrapped_height(
+            line,
+            MODAL_DETAIL_SIZE,
+            TextStyleWeight::Normal,
+            content_width,
+        )
+    });
+    let detail_block = detail_height.map_or(0.0, |height| MODAL_GAP + height);
+    let panel_height =
+        2.0 * MODAL_PAD_Y + message_height + detail_block + MODAL_BUTTON_GAP + MODAL_BUTTON_HEIGHT;
+    let panel = Rect::new(
+        layout.surface.x + (layout.surface.width - panel_width) / 2.0,
+        layout.surface.y + (layout.surface.height - panel_height) / 2.0,
+        panel_width,
+        panel_height,
+    );
+    let message_rect = Rect::new(
+        panel.x + MODAL_PAD_X,
+        panel.y + MODAL_PAD_Y,
+        content_width,
+        message_height,
+    );
+    let detail_rect = detail_height.map(|height| {
+        Rect::new(
+            panel.x + MODAL_PAD_X,
+            message_rect.y + message_height + MODAL_GAP,
+            content_width,
+            height,
+        )
+    });
+    let button_y = panel.bottom() - MODAL_PAD_Y - MODAL_BUTTON_HEIGHT;
+    let primary = Rect::new(
+        panel.right() - MODAL_PAD_X - primary_width,
+        button_y,
+        primary_width,
+        MODAL_BUTTON_HEIGHT,
+    );
+    let secondary = secondary.map(|width| {
+        Rect::new(
+            primary.x - MODAL_BUTTON_GAP - width,
+            button_y,
+            width,
+            MODAL_BUTTON_HEIGHT,
+        )
+    });
+    ModalGeometry {
+        panel,
+        message: message_rect,
+        detail: detail_rect,
+        primary,
+        secondary,
+    }
+}
+
+fn draw_wrapped_text(canvas: &Canvas, rect: Rect, text: &str, style: &tinshell_draw::TextStyle) {
+    let mut wrapped = style.clone();
+    wrapped.wrap_width = Some(rect.width.max(0.0));
+    wrapped.ellipsize = false;
+    let layout = canvas.pango_layout_logical(text, &wrapped);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    canvas.draw_layout(rect.x, y, &layout);
+}
+
 fn draw_modal(
     canvas: &Canvas,
     layout: &ChooserLayout,
@@ -1658,35 +1945,31 @@ fn draw_modal(
     hover: &ChooserHover,
 ) {
     canvas.fill_rect(layout.surface, Paint::new(0.0, 0.0, 0.0, 0.35));
-    let width = (layout.surface.width - 60.0).clamp(240.0, 360.0);
-    let height = 120.0;
-    let panel = Rect::new(
-        layout.surface.x + (layout.surface.width - width) / 2.0,
-        layout.surface.y + (layout.surface.height - height) / 2.0,
-        width,
-        height,
-    );
+    let geometry = modal_geometry(layout, modal);
+    let panel = geometry.panel;
     canvas.fill_rounded_rect(panel, CornerRadii::uniform(12.0), palette.card_solid);
     canvas.stroke_rounded_rect(panel, CornerRadii::uniform(12.0), palette.hairline, 1.0);
-    let message_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
-    draw_text(
-        canvas,
-        Rect::new(panel.x + 14.0, panel.y + 14.0, panel.width - 28.0, 52.0),
-        &modal.message(),
-        &message_style,
-        TextAlign::Left,
+    let message_style = style_text(
+        style,
+        MODAL_MESSAGE_SIZE,
+        palette.ink,
+        TextStyleWeight::SemiBold,
     );
+    draw_wrapped_text(canvas, geometry.message, &modal.message(), &message_style);
+    if let (Some(rect), Some(detail)) = (geometry.detail, modal.detail()) {
+        let detail_style = style_text(
+            style,
+            MODAL_DETAIL_SIZE,
+            palette.muted,
+            TextStyleWeight::Normal,
+        );
+        draw_wrapped_text(canvas, rect, detail, &detail_style);
+    }
     let primary_label = match modal {
         Modal::Alert { .. } => "OK",
         Modal::ConfirmOverwrite { .. } => "Replace",
     };
-    let primary_width = action_button_width(primary_label);
-    let primary = Rect::new(
-        panel.right() - 14.0 - primary_width,
-        panel.bottom() - 14.0 - 28.0,
-        primary_width,
-        28.0,
-    );
+    let primary = geometry.primary;
     canvas.fill_rounded_rect(
         primary,
         CornerRadii::uniform(8.0),
@@ -1696,7 +1979,12 @@ fn draw_modal(
             palette.accent
         },
     );
-    let primary_style = style_text(style, 13.0, PRIMARY_INK, TextStyleWeight::SemiBold);
+    let primary_style = style_text(
+        style,
+        MODAL_BUTTON_SIZE,
+        PRIMARY_INK,
+        TextStyleWeight::SemiBold,
+    );
     draw_text(
         canvas,
         primary,
@@ -1704,51 +1992,24 @@ fn draw_modal(
         &primary_style,
         TextAlign::Center,
     );
-    if matches!(modal, Modal::ConfirmOverwrite { .. }) {
-        let cancel = Rect::new(
-            primary.x - 8.0 - action_button_width("Cancel"),
-            primary.y,
-            action_button_width("Cancel"),
-            28.0,
-        );
+    if let Some(cancel) = geometry.secondary {
         if hover.modal_secondary {
             canvas.fill_rounded_rect(cancel, CornerRadii::uniform(8.0), palette.hover);
         }
-        let cancel_style = style_text(style, 13.0, palette.ink, TextStyleWeight::Normal);
+        let cancel_style = style_text(
+            style,
+            MODAL_BUTTON_SIZE,
+            palette.ink,
+            TextStyleWeight::Normal,
+        );
         draw_text(canvas, cancel, "Cancel", &cancel_style, TextAlign::Center);
     }
 }
 
 /// Button rectangles for the active modal, matching `draw_modal` geometry.
 pub fn modal_button_boxes(layout: &ChooserLayout, modal: &Modal) -> (Rect, Option<Rect>) {
-    let width = (layout.surface.width - 60.0).clamp(240.0, 360.0);
-    let height = 120.0;
-    let panel = Rect::new(
-        layout.surface.x + (layout.surface.width - width) / 2.0,
-        layout.surface.y + (layout.surface.height - height) / 2.0,
-        width,
-        height,
-    );
-    let primary_label = match modal {
-        Modal::Alert { .. } => "OK",
-        Modal::ConfirmOverwrite { .. } => "Replace",
-    };
-    let primary_width = action_button_width(primary_label);
-    let primary = Rect::new(
-        panel.right() - 14.0 - primary_width,
-        panel.bottom() - 14.0 - 28.0,
-        primary_width,
-        28.0,
-    );
-    let secondary = matches!(modal, Modal::ConfirmOverwrite { .. }).then(|| {
-        Rect::new(
-            primary.x - 8.0 - action_button_width("Cancel"),
-            primary.y,
-            action_button_width("Cancel"),
-            28.0,
-        )
-    });
-    (primary, secondary)
+    let geometry = modal_geometry(layout, modal);
+    (geometry.primary, geometry.secondary)
 }
 
 /// Breadcrumb hit boxes in the same order and geometry as `draw_path_bar`.
@@ -1761,35 +2022,25 @@ pub fn breadcrumb_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(
         |canvas| {
             let mut ui_style = UiStyle::builtin();
             ui_style.font_family = FONT_FAMILY.to_string();
-            let mut result = vec![(Rect::new(area.x, 6.0, 24.0, 34.0), "/".to_string())];
-            let mut x = area.x + 24.0;
-            let parts: Vec<&str> = window
-                .display_path
-                .as_deref()
-                .unwrap_or(&window.path)
-                .split('/')
-                .filter(|part| !part.is_empty())
+            let result = breadcrumb_placements(canvas, window, area, &ui_style)
+                .into_iter()
+                .filter_map(|placement| {
+                    let target = match placement.kind {
+                        BreadcrumbKind::Home => "/".to_string(),
+                        BreadcrumbKind::Separator => return None,
+                        BreadcrumbKind::Segment { target, .. } => target,
+                    };
+                    let left = placement.rect.x.max(area.x);
+                    let right = placement.rect.right().min(area.right());
+                    if right <= left {
+                        return None;
+                    }
+                    Some((
+                        Rect::new(left, placement.rect.y, right - left, placement.rect.height),
+                        target,
+                    ))
+                })
                 .collect();
-            let ink = Paint::new(1.0, 1.0, 1.0, 1.0);
-            for (index, part) in parts.iter().enumerate() {
-                let sep = Rect::new(x + 2.0, 6.0, 7.0, 34.0);
-                x = sep.right() + 2.0;
-                let label_style = style_text(&ui_style, PATH_FONT_SIZE, ink, TextStyleWeight::Bold);
-                let layout_obj = canvas.pango_layout_logical(part, &label_style);
-                let metrics = canvas.layout_metrics(&layout_obj);
-                let button_w = (metrics.logical_width.ceil() + 16.0).max(24.0);
-                let button = Rect::new(x, 6.0, button_w, 34.0);
-                let mut target = String::new();
-                for segment in &parts[..=index] {
-                    target.push('/');
-                    target.push_str(segment);
-                }
-                result.push((button, target));
-                x = button.right();
-                if x > area.right() {
-                    break;
-                }
-            }
             *boxes.borrow_mut() = result;
         },
     );
@@ -1800,9 +2051,11 @@ pub fn breadcrumb_boxes(window: &ChooserWindow, layout: &ChooserLayout) -> Vec<(
 mod tests {
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
-    use crate::chooser::ChooserMode;
+    use crate::chooser::{ChooserMode, ChooserOptions, Filter};
     use crate::config::PortalSettings;
-    use crate::window::{ChooserWindow, Focus};
+    use crate::pointer::{ChooserHit, PortalPointerState, handle_pointer, hit_test};
+    use crate::window::{ChooserWindow, Focus, Modal, PendingAccept};
+    use tinshell_app::{InputSource, PointerKind, WindowEvent, WindowId};
     use tinshell_paths::{MapEnv, Paths};
     use tinshell_ui::HeadlessSurface;
 
@@ -2365,6 +2618,272 @@ mod tests {
         let modal = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
         let (_, _, _, scrim_alpha) = pixel(&modal, 10, 10);
         assert!(scrim_alpha > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn places_rail_clips_rows_and_scrolls_with_pointer_wheel() {
+        let (paths, dir, home) = fixture("places-overflow");
+        for name in [
+            "Desktop",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Videos",
+            "Public",
+            "Templates",
+        ] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        let mut window = window_for(&paths, &home);
+        assert!(
+            window.places.len() >= 6,
+            "fixture exposes a long places rail"
+        );
+        let layout = ChooserLayout::compute(&window);
+        let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
+        assert!(max_scroll > 0.0);
+        let top = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let saved_places = std::mem::take(&mut window.places);
+        let blank = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.places = saved_places;
+        assert_eq!(
+            pixel(&top, 50, (layout.action_bar.y + 8.0) as usize),
+            pixel(&blank, 50, (layout.action_bar.y + 8.0) as usize),
+            "rail rows never paint over the action bar"
+        );
+        assert_eq!(
+            pixel(&top, 50, (layout.status.y + 8.0) as usize),
+            pixel(&blank, 50, (layout.status.y + 8.0) as usize),
+            "rail rows never paint over the status line"
+        );
+        assert!(
+            !matches!(
+                hit_test(&window, false, 50.0, layout.action_bar.y + 12.0),
+                ChooserHit::Place(_)
+            ),
+            "off-rail rows are not hit targets"
+        );
+
+        let mut pointer = PortalPointerState::default();
+        let event = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Axis { dx: 0.0, dy: 100.0 },
+            source: InputSource::Pointer,
+            x: 40.0,
+            y: layout.places.y + 40.0,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &event));
+        assert_eq!(window.places_scroll, max_scroll);
+        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(top.1, scrolled.1);
+        let last = window.places.len() - 1;
+        let row = place_row_rect(last, window.places_scroll);
+        assert!(row.y >= layout.places.y && row.bottom() <= layout.places.bottom());
+        assert_eq!(
+            hit_test(&window, false, row.x + 20.0, row.y + 15.0),
+            ChooserHit::Place(last)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn modal_wraps_long_message_and_detail_with_natural_buttons() {
+        let (paths, dir, home) = fixture("modal-wrap");
+        let mut window = window_for(&paths, &home);
+        let layout = ChooserLayout::compute(&window);
+        let long_name = format!("{}.txt", "very-long-file-name-".repeat(8));
+        let alert = Modal::Alert {
+            message: "Please select a file.".to_string(),
+        };
+        let confirm = Modal::ConfirmOverwrite {
+            target: format!("/tmp/{long_name}"),
+            detail: "Do you want to replace it?".to_string(),
+            pending: PendingAccept::Save,
+        };
+        let long_detail = Modal::ConfirmOverwrite {
+            target: format!("/tmp/{long_name}"),
+            detail: "3 of the 4 files already exist because another application wrote them in this folder. Replace them?".to_string(),
+            pending: PendingAccept::SaveMany,
+        };
+        let alert_geo = modal_geometry(&layout, &alert);
+        let confirm_geo = modal_geometry(&layout, &confirm);
+        let long_geo = modal_geometry(&layout, &long_detail);
+        assert!(alert_geo.detail.is_none());
+        let detail = confirm_geo
+            .detail
+            .expect("overwrite detail line is laid out");
+        assert!(detail.y > confirm_geo.message.bottom());
+        assert!(confirm_geo.message.height > alert_geo.message.height);
+        assert!(confirm_geo.panel.height > alert_geo.panel.height);
+        assert!(confirm_geo.primary.width > alert_geo.primary.width);
+        assert!(
+            long_geo.detail.unwrap().height > detail.height,
+            "long detail wraps onto extra lines"
+        );
+        assert!(long_geo.panel.height > confirm_geo.panel.height);
+        assert!(long_geo.panel.x >= layout.surface.x);
+        assert!(long_geo.panel.right() <= layout.surface.right());
+        assert_eq!(
+            modal_button_boxes(&layout, &confirm),
+            (confirm_geo.primary, confirm_geo.secondary)
+        );
+
+        window.modal = Some(confirm.clone());
+        let short = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.modal = Some(long_detail);
+        let wrapped = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(short.1, wrapped.1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filter_dropdown_arrow_and_long_labels_stay_inside_the_action_bar() {
+        let (paths, dir, home) = fixture("filter-fit");
+        let folder = home.to_string_lossy().into_owned();
+        let long_name = "All world files with long filter name".to_string();
+        let options = |filters: Vec<Filter>, name: Option<&str>| {
+            let mut options = ChooserOptions::default();
+            options.current_folder = Some(folder.clone());
+            options.current_name = name.map(str::to_string);
+            options.filters = filters;
+            options
+        };
+        let filter = |name: &str| Filter {
+            name: name.to_string(),
+            rules: Vec::new(),
+        };
+
+        let short = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options(vec![filter("PNG"), filter("Text files")], None),
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let short_layout = ChooserLayout::compute(&short);
+        let short_rect = short_layout.filter_dropdown.unwrap();
+        let arrow = filter_arrow_rect(short_rect);
+        assert!(arrow.x >= short_rect.x);
+        assert!(arrow.right() <= short_rect.right());
+        assert!(arrow.x < short_rect.x + 157.0);
+        assert!(short_rect.width < filter_natural_width("Text files"));
+        let popup = filter_popup_rect(&short, &short_layout).unwrap();
+        assert!(popup.width >= short_rect.width);
+
+        let long = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options(vec![filter(&long_name), filter("Text files")], None),
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let long_layout = ChooserLayout::compute(&long);
+        let long_rect = long_layout.filter_dropdown.unwrap();
+        assert!(long_rect.right() <= long_layout.cancel_button.x - 8.0 - 32.0);
+        assert!(long_layout.preview_toggle.x >= long_rect.right() + 8.0);
+        assert!(long_layout.preview_toggle.right() < long_layout.cancel_button.x);
+        let long_popup = filter_popup_rect(&long, &long_layout).unwrap();
+        assert!(long_popup.width > long_rect.width);
+        assert!(long_popup.right() <= long_layout.surface.right() - 8.0 + 0.001);
+
+        let save = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options(vec![filter(&long_name)], Some("out.txt")),
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let save_layout = ChooserLayout::compute(&save);
+        let save_rect = save_layout.filter_dropdown.unwrap();
+        let entry = save_layout.name_entry.unwrap();
+        assert_eq!(entry.x, save_rect.right() + 8.0);
+        assert!(save_layout.preview_toggle.x >= entry.right() + 8.0);
+        assert!(save_layout.preview_toggle.right() < save_layout.cancel_button.x);
+
+        let short_px = render_pixels(&short, &ChooserHover::default(), 630.0, 420.0);
+        let long_px = render_pixels(&long, &ChooserHover::default(), 630.0, 420.0);
+        let save_px = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(short_px.1, long_px.1);
+        assert_ne!(long_px.1, save_px.1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deep_breadcrumbs_clip_to_path_slot_and_scroll_to_tail() {
+        let (paths, dir, home) = fixture("deep-path");
+        let deep = home.join("alpha/bravo/charlie/delta/echo/foxtrot/golf");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_text = deep.to_string_lossy().into_owned();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(deep_text.clone());
+        let mut window = ChooserWindow::new(
+            ChooserMode::OpenFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.display_path = None;
+        let layout = ChooserLayout::compute(&window);
+        let boxes = breadcrumb_boxes(&window, &layout);
+        assert!(!boxes.is_empty());
+        for (rect, _) in &boxes {
+            assert!(rect.x >= layout.path_area.x - 0.01);
+            assert!(rect.right() <= layout.path_area.right() + 0.01);
+        }
+        let (last, target) = boxes.last().unwrap();
+        assert_eq!(target, &deep_text);
+        assert!((last.right() - layout.path_area.right()).abs() < 0.01);
+        let deep_px = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+
+        window.show_dir(&home.to_string_lossy());
+        let short_px = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(deep_px.1, short_px.1);
+        for button in [layout.hidden_button, layout.reload_button] {
+            for y in (button.y as usize)..(button.bottom() as usize) {
+                for x in (button.x as usize)..(button.right() as usize) {
+                    assert_eq!(
+                        pixel(&deep_px, x, y),
+                        pixel(&short_px, x, y),
+                        "breadcrumbs never paint over header buttons at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_text_uses_the_full_surface_width() {
+        let (paths, dir, home) = fixture("status-wide");
+        let long_name = format!("{}.txt", "status-wide-selection-".repeat(9));
+        std::fs::write(home.join(&long_name), b"x").unwrap();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        let mut settings = PortalSettings::defaults();
+        settings.window.default_width = 900.0;
+        let mut window = ChooserWindow::new(ChooserMode::OpenFile, options, settings, &paths);
+        let index = window
+            .visible_entries()
+            .iter()
+            .position(|entry| entry.name == long_name)
+            .unwrap();
+        window.select_row(index, false, false);
+        let selected = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
+        window.cursor = None;
+        window.picked.clear();
+        let cleared = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
+        let layout = ChooserLayout::compute(&window);
+        let mut extends_past_610 = false;
+        for y in (layout.status.y as usize)..(layout.status.bottom() as usize) {
+            for x in 625..890 {
+                if pixel(&selected, x, y) != pixel(&cleared, x, y) {
+                    extends_past_610 = true;
+                    break;
+                }
+            }
+            if extends_past_610 {
+                break;
+            }
+        }
+        assert!(extends_past_610, "status text is not clipped at 610 px");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
