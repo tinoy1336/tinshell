@@ -800,7 +800,6 @@ fn draw_header(
             || window.header_state.hovered == Some(WidgetId(control.id()));
         let pressed = window.pressed_control == Some(control)
             || window.header_state.pressed == Some(WidgetId(control.id()));
-        let focused = window.header_state.focused == Some(WidgetId(control.id()));
         let fill = if pressed && enabled {
             Some(window.style.selection)
         } else if hovered && enabled {
@@ -810,14 +809,6 @@ fn draw_header(
         };
         if let Some(fill) = fill {
             canvas.fill_rounded_rect_masked(placement.rect, CornerRadii::uniform(8.0), fill);
-        }
-        if focused && enabled {
-            canvas.fill_gsk_border(
-                placement.rect,
-                CornerRadii::uniform(8.0),
-                1.5,
-                window.style.accent,
-            );
         }
         let glyph = control_glyph(window, control);
         if enabled {
@@ -988,6 +979,9 @@ fn draw_path_entry(
 
 fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &UiStyle) {
     if window.rows.is_empty() {
+        if window.loading {
+            return;
+        }
         let (empty_layout, metrics) = text_layout(
             canvas,
             ui_style,
@@ -1853,6 +1847,26 @@ mod tests {
         assert_eq!(full_layout.preview.as_ref().unwrap().pane, full_layout.body);
         let full_image = render_rgba(&full_window, 1.0);
         assert_eq!((full_image.0, full_image.1), (620, 390));
+    }
+
+    #[test]
+    fn loading_listing_is_blank_and_focused_header_draws_no_border() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let base = render_rgba(&window, 1.0);
+        window.header_state.focused = Some(WidgetId(BrowserControl::Reload.id()));
+        let focused = render_rgba(&window, 1.0);
+        assert_eq!(base.3, focused.3);
+
+        window.items.clear();
+        window.loading = false;
+        window.rerender();
+        let empty = render_rgba(&window, 1.0);
+        window.loading = true;
+        let loading = render_rgba(&window, 1.0);
+        assert_ne!(empty.3, loading.3);
+        let sample = pixel(&loading, 620 / 2, 45 + 319 / 2);
+        let background = pixel(&loading, 620 / 2, 45);
+        assert_eq!(sample, background);
     }
 
     #[test]
