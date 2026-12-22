@@ -12,7 +12,7 @@ pub const SCROLLBAR_WIDTH: f64 = 2.0;
 /// Scrollbar corner radius in logical pixels.
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
-pub const CARET_WIDTH: f64 = 2.0;
+pub const CARET_WIDTH: f64 = 1.0;
 /// GTK gtk-cursor-blink-time cycle length in milliseconds.
 pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
 /// Half-cycle delay before the initial fade-out begins.
@@ -30,6 +30,7 @@ pub struct NoteRenderInput {
     pub restoring: bool,
     pub pad_opacity: f64,
     pub scroll_offset: f64,
+    pub scroll_indicator_visible: bool,
     pub now_ms: u64,
     pub blink_origin_ms: u64,
     pub context_menu: Option<TextEditMenuState>,
@@ -45,6 +46,7 @@ impl NoteRenderInput {
             restoring: editor.is_restoring(),
             pad_opacity: editor.pad_opacity(now_ms),
             scroll_offset: editor.scroll_offset(),
+            scroll_indicator_visible: editor.scroll_indicator_visible(now_ms),
             now_ms,
             blink_origin_ms: editor.blink_origin_ms(),
             context_menu: editor.context_menu().cloned(),
@@ -107,6 +109,7 @@ pub struct NoteRenderGeometry {
     pub pad: Rect,
     pub viewport: Rect,
     pub scrollbar_track: Rect,
+    pub scrollbar_visible: bool,
     pub content_height: f64,
     pub max_scroll: f64,
     pub scroll: f64,
@@ -195,7 +198,7 @@ fn build_paragraphs(
             top,
             height,
         });
-        top += height.ceil();
+        top += height.round();
         if end == text.len() {
             break;
         }
@@ -212,6 +215,7 @@ fn selection_rects(
     paragraphs: &[Paragraph],
     text: &str,
     selection: Option<(usize, usize)>,
+    wrap_width: f64,
 ) -> Vec<Rect> {
     let Some((start_char, end_char)) = selection else {
         return Vec::new();
@@ -246,7 +250,10 @@ fn selection_rects(
             let start_pos = paragraph.layout.index_to_pos(part_start);
             let last_pos = paragraph.layout.index_to_pos(part_end - 1);
             let x_start = f64::from(start_pos.x()) / scale;
-            let x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
+            let mut x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
+            if seg_end > line_end {
+                x_end = x_end.max((wrap_width - 1.0).max(x_start));
+            }
             let y = paragraph.top + f64::from(start_pos.y()) / scale;
             let height = f64::from(start_pos.height()) / scale;
             let width = (x_end - x_start).max(0.0);
@@ -273,12 +280,7 @@ fn caret_rect(paragraphs: &[Paragraph], text: &str, cursor_char: usize, line_hei
     let x = f64::from(pos.x()) / scale;
     let y = paragraph.top + f64::from(pos.y()) / scale;
     let height = f64::from(pos.height()) / scale;
-    Rect::new(
-        x - CARET_WIDTH / 2.0,
-        y,
-        CARET_WIDTH,
-        line_height.max(height),
-    )
+    Rect::new(x, y, CARET_WIDTH, line_height.max(height))
 }
 
 fn metrics_with_canvas(
@@ -291,7 +293,7 @@ fn metrics_with_canvas(
     let caret_height = natural_line_height.ceil();
     let (paragraphs, content_height) =
         build_paragraphs(canvas, &input.text, style, wrap_width, natural_line_height);
-    let selection = selection_rects(&paragraphs, &input.text, input.selection);
+    let selection = selection_rects(&paragraphs, &input.text, input.selection, wrap_width);
     let has_selection = input.selection.is_some_and(|(start, end)| start < end);
     let caret = (input.focused && !has_selection)
         .then(|| caret_rect(&paragraphs, &input.text, input.cursor, caret_height));
@@ -315,6 +317,17 @@ fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
     let pad_rect = Rect::new(pad, pad, content_width, content_height);
     let viewport = Rect::new(pad, pad, content_width, content_height);
     (pad_rect, viewport)
+}
+
+/// Right-edge strip where the overlay scrollbar reacts to pointer hover.
+pub fn scrollbar_hit_rect(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    Rect::new(
+        (viewport.right() - 10.0).max(viewport.x),
+        viewport.y,
+        viewport.width.min(10.0),
+        viewport.height,
+    )
 }
 
 /// Map one window-local pointer point to a buffer character index.
@@ -416,11 +429,14 @@ pub fn note_geometry(
     } else {
         input.pad_opacity.clamp(0.0, 1.0)
     };
+    let scrollbar_visible =
+        input.scroll_indicator_visible && metrics.content_height > viewport.height;
     NoteRenderGeometry {
         card,
         pad: pad_rect,
         viewport,
         scrollbar_track,
+        scrollbar_visible,
         content_height: metrics.content_height,
         max_scroll,
         scroll,
@@ -436,7 +452,16 @@ pub fn note_geometry(
 }
 
 fn draw_selection(canvas: &Canvas, rect: Rect, colour: Paint) {
-    canvas.fill_rect(rect, colour);
+    // GTK snaps selection rectangles to whole logical pixels; snapping each
+    // line rect keeps wrapped lines meeting without a blended seam.
+    let x0 = rect.x.round();
+    let x1 = (rect.x + rect.width).round();
+    let y0 = rect.y.round();
+    let y1 = (rect.y + rect.height).round();
+    canvas.fill_rect(
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+        colour,
+    );
 }
 
 fn draw_caret(canvas: &Canvas, rect: Rect, style: &NotesStyle, opacity: f64) {
@@ -453,12 +478,12 @@ fn draw_caret(canvas: &Canvas, rect: Rect, style: &NotesStyle, opacity: f64) {
     let _ = cr.restore();
 }
 
-fn draw_scrollbar(canvas: &Canvas, geometry: &NoteRenderGeometry, style: &NotesStyle) {
-    if geometry.content_height <= geometry.viewport.height
+fn overlay_scrollbar_rects(geometry: &NoteRenderGeometry) -> Option<(Rect, Rect)> {
+    if !geometry.scrollbar_visible
         || geometry.viewport.height <= 0.0
         || geometry.scrollbar_track.width <= 0.0
     {
-        return;
+        return None;
     }
     let ratio = (geometry.viewport.height / geometry.content_height).clamp(0.0, 1.0);
     let height = (geometry.scrollbar_track.height * ratio)
@@ -480,29 +505,40 @@ fn draw_scrollbar(canvas: &Canvas, geometry: &NoteRenderGeometry, style: &NotesS
         (bottom - top).max(1.0),
     );
     let wash = Rect::new(
-        thumb.x + thumb.width / 2.0 - 4.0,
-        thumb.y + thumb.height / 2.0 - 6.0,
+        thumb.x - 3.0,
+        thumb.y + 5.0,
         8.0,
-        12.0,
+        (thumb.height - 10.0).max(0.0),
     );
+    Some((thumb, wash))
+}
+
+fn draw_scrollbar(canvas: &Canvas, geometry: &NoteRenderGeometry, style: &NotesStyle) {
+    let Some((thumb, wash)) = overlay_scrollbar_rects(geometry) else {
+        return;
+    };
     canvas.fill_rounded_rect(
         thumb,
         CornerRadii::uniform(SCROLLBAR_RADIUS),
         style.scrollbar_thumb,
     );
     canvas.fill_rect(wash, Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0));
+    let overlap_top = thumb.y.max(wash.y);
+    let overlap_bottom = (thumb.y + thumb.height).min(wash.y + wash.height);
     let overlap = Rect::new(
         thumb.x,
-        thumb.y.max(wash.y),
+        overlap_top,
         thumb.width,
-        (thumb.y + thumb.height).min(wash.y + wash.height) - thumb.y.max(wash.y),
+        (overlap_bottom - overlap_top).max(0.0),
     );
     let context = canvas.context();
     let _ = context.save();
     context.set_operator(cairo::Operator::Source);
     context.set_source_rgba(74.0 / 255.0, 74.0 / 255.0, 75.0 / 255.0, 173.0 / 255.0);
-    context.rectangle(overlap.x, overlap.y, overlap.width, overlap.height.max(0.0));
-    let _ = context.fill();
+    if overlap.width > 0.0 && overlap.height > 0.0 {
+        context.rectangle(overlap.x, overlap.y, overlap.width, overlap.height);
+        let _ = context.fill();
+    }
     let _ = context.restore();
 }
 
@@ -549,9 +585,6 @@ pub fn render_note(
         let _ = context.save();
         context.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
         context.clip();
-        for rect in &geometry.selection {
-            draw_selection(group, *rect, style.selection);
-        }
         let natural_line_height = line_height_for(group, style);
         let (paragraphs, _) = build_paragraphs(
             group,
@@ -566,6 +599,9 @@ pub fn render_note(
                 viewport.y + paragraph.top - scroll,
                 &paragraph.layout,
             );
+        }
+        for rect in &geometry.selection {
+            draw_selection(group, *rect, style.selection);
         }
         if let Some(caret) = geometry.caret {
             draw_caret(group, caret, style, geometry.caret_opacity);
@@ -645,6 +681,7 @@ mod tests {
             restoring: false,
             pad_opacity: 1.0,
             scroll_offset: 0.0,
+            scroll_indicator_visible: false,
             now_ms: 0,
             blink_origin_ms: 0,
             context_menu: None,
@@ -708,7 +745,7 @@ mod tests {
         assert_eq!(frost.colour, style.card);
         assert!(geometry.line_count >= 1);
         assert!(geometry.line_height > 0.0);
-        assert_eq!(geometry.caret.unwrap().x, 7.0);
+        assert_eq!(geometry.caret.unwrap().x, 8.0);
         assert_eq!(geometry.pad_opacity, 1.0);
     }
 
@@ -850,7 +887,7 @@ mod tests {
         let geometry = note_geometry(&style, &frame, 250.0, 250.0);
         assert_eq!(geometry.content_height, geometry.line_height);
         let caret = geometry.caret.unwrap();
-        assert_eq!(caret.x, 7.0);
+        assert_eq!(caret.x, 8.0);
         assert_eq!(caret.y, 8.0);
         assert!(caret.height > 0.0);
         assert_eq!(geometry.line_count, 1);
@@ -904,6 +941,37 @@ mod tests {
         revealed.pad_opacity = 1.0;
         let revealed_bytes = render_note_png(&style, &revealed, target).unwrap();
         assert_ne!(gated_bytes, revealed_bytes);
+    }
+
+    #[test]
+    fn overlay_scrollbar_is_hidden_at_rest_and_shows_with_gtk_wash_geometry() {
+        let style = style();
+        let long = "line\n".repeat(80);
+        let mut frame = input(&long);
+        let rest = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(rest.max_scroll > 0.0);
+        assert!(!rest.scrollbar_visible);
+        let plain = render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
+
+        frame.scroll_indicator_visible = true;
+        let shown = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(shown.scrollbar_visible);
+        let scrolled =
+            render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
+        assert_ne!(plain, scrolled);
+
+        let (thumb, wash) = overlay_scrollbar_rects(&shown).unwrap();
+        assert_eq!(thumb.x, 240.0);
+        assert_eq!(thumb.width, 2.0);
+        assert_eq!(wash.x, thumb.x - 3.0);
+        assert_eq!(wash.width, 8.0);
+        assert_eq!(wash.y, thumb.y + 5.0);
+        assert_eq!(wash.height, thumb.height - 10.0);
+        assert!(thumb.height >= 12.0);
+        assert_eq!(
+            plain,
+            render_note_png(&style, &input(&long), RenderTarget::new(250.0, 250.0, 2.0)).unwrap()
+        );
     }
 
     #[test]

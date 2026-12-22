@@ -3,8 +3,8 @@
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
-use tinshell_ui::UiStyle;
 use tinshell_ui::card::parse_colour;
+use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
 /// Compositor blur radius requested by the note card.
 pub const NOTE_BLUR_RADIUS: f64 = 20.0;
@@ -16,6 +16,8 @@ pub const NOTE_MIN_WIDTH: f64 = 220.0;
 pub const NOTE_MIN_HEIGHT: f64 = 160.0;
 /// Fade-in duration after a restored note is revealed.
 pub const NOTE_REVEAL_FADE_MS: f64 = 150.0;
+/// Overlay scrollbar visibility window after a scroll event.
+pub const SCROLLBAR_HIDE_DELAY_MS: u64 = 1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotesStyle {
@@ -40,7 +42,7 @@ impl Default for NotesStyle {
             selection: Paint::from_rgb8(138, 181, 247, 0.45),
             scrollbar_thumb: Paint::from_rgb8(255, 255, 255, 0.22),
             font_family: UiStyle::builtin().font_family,
-            font_size: 16.0,
+            font_size: LIVE_INHERITED_FONT_SIZE,
             padding: 8.0,
             panel_radius: NOTE_PANEL_RADIUS,
             blur: NOTE_BLUR_RADIUS,
@@ -71,10 +73,6 @@ impl NotesStyle {
             .get("appearance.selectionColour")
             .and_then(Value::as_str)
             .unwrap_or("rgba(138, 181, 247, 0.45)");
-        let font_size = store
-            .get("appearance.fontSize")
-            .and_then(Value::as_f64)
-            .unwrap_or(16.0);
         let padding = store
             .get("window.padding")
             .and_then(Value::as_f64)
@@ -85,7 +83,6 @@ impl NotesStyle {
             text: parse_colour(text_colour, 1.0).unwrap_or(fallback.text),
             caret: parse_colour(caret_colour, 1.0).unwrap_or(fallback.caret),
             selection: parse_colour(selection_colour, 0.45).unwrap_or(fallback.selection),
-            font_size,
             padding,
             ..fallback
         }
@@ -134,11 +131,26 @@ mod tests {
         let style = NotesStyle::from_store(&store);
         assert_eq!(style.text, Paint::from_rgb8(230, 230, 230, 1.0));
         assert_eq!(style.caret, Paint::from_rgb8(138, 181, 247, 1.0));
-        assert_eq!(style.font_size, 16.0);
+        assert_eq!(style.font_size, LIVE_INHERITED_FONT_SIZE);
         assert_eq!(style.padding, 8.0);
         assert!((style.card.a - 0.5).abs() < 1e-12);
         assert_eq!(style.panel_radius, 14.0);
         assert_eq!(style.blur, 20.0);
         assert_eq!(style.scrollbar_thumb, Paint::from_rgb8(255, 255, 255, 0.22));
+    }
+
+    #[test]
+    fn configured_font_size_does_not_change_live_inherited_text_size() {
+        let tmp =
+            std::env::temp_dir().join(format!("tinshell-notes-font-{}.json", std::process::id()));
+        std::fs::write(&tmp, r#"{"appearance":{"fontSize":28}}"#).unwrap();
+        let mut store = ConfigStore::new(&tmp, crate::config::schema(), crate::config::defaults());
+        store.reload().unwrap();
+        assert_eq!(store.get("appearance.fontSize"), Some(&Value::from(28)));
+        assert_eq!(
+            NotesStyle::from_store(&store).font_size,
+            LIVE_INHERITED_FONT_SIZE
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

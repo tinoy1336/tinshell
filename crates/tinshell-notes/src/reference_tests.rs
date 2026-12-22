@@ -146,6 +146,7 @@ fn captured_notes_scenarios_match_v1_reference_pixels_through_live_editors() {
         let mut editor = live_editor(&dir, &format!("{name}.md"), &contents);
         if scroll > 0.0 {
             editor.set_scroll_offset(scroll);
+            editor.mark_scroll_activity(0);
         }
         let target = RenderTarget::new(width, height, 2.0);
         let png = render_editor_png(&editor, &style, target, 0).unwrap();
@@ -153,6 +154,7 @@ fn captured_notes_scenarios_match_v1_reference_pixels_through_live_editors() {
     }
     let mut long = live_editor(&dir, "scroll-direct.md", &long_text());
     long.set_scroll_offset(240.0);
+    long.mark_scroll_activity(0);
     let target = RenderTarget::new(250.0, 250.0, 2.0);
     let input = NoteRenderInput::from_editor(&long, 0);
     let png = render_note_png(&style, &input, target).unwrap();

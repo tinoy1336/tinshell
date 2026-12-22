@@ -185,6 +185,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.blink_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.scroll_indicator_deadline(self.now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
         }
         for deadline in [
             self.session.poll_deadline(),
@@ -979,10 +982,11 @@ impl WindowApplication for NotesApp {
                             );
                             let geometry =
                                 crate::render::note_geometry(&style, &input, width, height);
-                            self.windows[index].editor.scroll_by(
+                            self.windows[index].editor.scroll_by_at(
                                 dy * 48.0,
                                 geometry.content_height,
                                 geometry.viewport.height,
+                                self.now,
                             );
                             return;
                         }
@@ -1009,12 +1013,21 @@ impl WindowApplication for NotesApp {
                             self.focus_note(path);
                             self.windows[index].editor.reset_blink(self.now);
                         }
-                        PointerKind::Motion if self.windows[index].editor.is_dragging_text() => {
+                        PointerKind::Motion | PointerKind::Enter => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
-                            self.windows[index]
-                                .editor
-                                .drag_select_to(&style, width, height, *x, *y);
-                            self.windows[index].editor.reset_blink(self.now);
+                            let hit = crate::render::scrollbar_hit_rect(&style, width, height);
+                            let hovered =
+                                *x >= hit.x && *x < hit.right() && *y >= hit.y && *y < hit.bottom();
+                            self.windows[index].editor.set_scrollbar_hovered(hovered);
+                            if self.windows[index].editor.is_dragging_text() {
+                                self.windows[index]
+                                    .editor
+                                    .drag_select_to(&style, width, height, *x, *y);
+                                self.windows[index].editor.reset_blink(self.now);
+                            }
+                        }
+                        PointerKind::Leave => {
+                            self.windows[index].editor.set_scrollbar_hovered(false);
                         }
                         PointerKind::Release(button) if *button == 0x110 => {
                             self.windows[index].editor.end_drag_select();
@@ -1027,10 +1040,11 @@ impl WindowApplication for NotesApp {
                             );
                             let geometry =
                                 crate::render::note_geometry(&style, &input, width, height);
-                            self.windows[index].editor.scroll_by(
+                            self.windows[index].editor.scroll_by_at(
                                 dy * 48.0,
                                 geometry.content_height,
                                 geometry.viewport.height,
+                                self.now,
                             );
                         }
                         _ => {}
@@ -1313,6 +1327,62 @@ mod tests {
                 .blink_deadline(10_200)
                 .is_none()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overlay_scrollbar_shows_on_scroll_and_hover_and_times_out() {
+        let dir = scratch("scrollbar");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let long = (0..40)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &long, 0);
+        let (width, height) = config::window_size(&app.config);
+        assert!(!app.editor_for(&path).unwrap().scroll_indicator_visible(0));
+
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Axis { dx: 0.0, dy: 48.0 },
+                width / 2.0,
+                height / 2.0,
+            ),
+        );
+        let editor = app.editor_for(&path).unwrap();
+        assert!(editor.scroll_offset() > 0.0);
+        assert!(editor.scroll_indicator_visible(0));
+        assert_eq!(editor.scroll_indicator_deadline(0), Some(1000));
+        app.tick(1000);
+        assert!(
+            !app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_visible(1000)
+        );
+
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Motion, width - 10.0, height / 2.0),
+        );
+        assert!(app.editor_for(&path).unwrap().scrollbar_hovered());
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_visible(1000)
+        );
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Motion, width / 2.0, height / 2.0),
+        );
+        assert!(!app.editor_for(&path).unwrap().scrollbar_hovered());
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Leave, width - 10.0, height / 2.0),
+        );
+        assert!(!app.editor_for(&path).unwrap().scrollbar_hovered());
         let _ = std::fs::remove_dir_all(dir);
     }
 

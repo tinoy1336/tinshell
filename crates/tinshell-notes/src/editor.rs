@@ -240,6 +240,8 @@ pub struct NoteEditor {
     debounce_ms: u64,
     named_path: Option<String>,
     scroll_offset: f64,
+    scroll_indicator_until_ms: Option<u64>,
+    scrollbar_hovered: bool,
     saving_token: Option<u64>,
     drag_anchor: Option<usize>,
     blink_origin_ms: u64,
@@ -292,6 +294,8 @@ impl NoteEditor {
             debounce_ms: config::save_debounce_ms(store),
             named_path,
             scroll_offset: 0.0,
+            scroll_indicator_until_ms: None,
+            scrollbar_hovered: false,
             saving_token: None,
             drag_anchor: None,
             blink_origin_ms: now_ms,
@@ -471,6 +475,54 @@ impl NoteEditor {
     pub fn scroll_by(&mut self, delta: f64, content_height: f64, viewport_height: f64) {
         let max = (content_height - viewport_height).max(0.0);
         self.scroll_offset = (self.scroll_offset + delta).clamp(0.0, max);
+    }
+
+    /// Scroll and show the overlay scrollbar for the GTK hide window.
+    pub fn scroll_by_at(
+        &mut self,
+        delta: f64,
+        content_height: f64,
+        viewport_height: f64,
+        now_ms: u64,
+    ) -> bool {
+        let before = self.scroll_offset;
+        self.scroll_by(delta, content_height, viewport_height);
+        let changed = (self.scroll_offset - before).abs() > f64::EPSILON;
+        if changed {
+            self.mark_scroll_activity(now_ms);
+        }
+        changed
+    }
+
+    /// Keep the overlay scrollbar visible until the hide delay elapses.
+    pub fn mark_scroll_activity(&mut self, now_ms: u64) {
+        self.scroll_indicator_until_ms =
+            Some(now_ms.saturating_add(crate::style::SCROLLBAR_HIDE_DELAY_MS));
+    }
+
+    pub fn set_scrollbar_hovered(&mut self, hovered: bool) {
+        self.scrollbar_hovered = hovered;
+    }
+
+    pub fn scrollbar_hovered(&self) -> bool {
+        self.scrollbar_hovered
+    }
+
+    /// True while the overlay scrollbar is shown by hover or recent scroll.
+    pub fn scroll_indicator_visible(&self, now_ms: u64) -> bool {
+        self.scrollbar_hovered
+            || self
+                .scroll_indicator_until_ms
+                .is_some_and(|until| now_ms < until)
+    }
+
+    /// Next deadline that hides a timed scrollbar indicator.
+    pub fn scroll_indicator_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.scrollbar_hovered {
+            return None;
+        }
+        self.scroll_indicator_until_ms
+            .filter(|until| *until > now_ms)
     }
 
     pub fn focus_text(&mut self) {
