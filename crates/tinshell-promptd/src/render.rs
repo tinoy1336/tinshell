@@ -786,10 +786,25 @@ pub(crate) fn visual_fingerprint(state: &DialogState) -> u64 {
     state.locked.hash(&mut hasher);
     state.hovered_action.hash(&mut hasher);
     state.selection.hash(&mut hasher);
+    state.entry.selection().hash(&mut hasher);
+    state
+        .context_menu
+        .as_ref()
+        .map(|menu| {
+            (
+                menu.anchor.x.to_bits(),
+                menu.anchor.y.to_bits(),
+                menu.hovered,
+                menu.pressed,
+                menu.capabilities,
+            )
+        })
+        .hash(&mut hasher);
     state.form_fields.len().hash(&mut hasher);
     for field in &state.form_fields {
         field.masked.hash(&mut hasher);
         field.input.text().hash(&mut hasher);
+        field.input.selection().hash(&mut hasher);
         field.selection.hash(&mut hasher);
     }
     hasher.finish()
@@ -1232,7 +1247,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             "",
             FORM_ENTRY_SIZE,
             ink_paint(),
-            state.form_fields[row.index].selection,
+            state.field_visual_selection(row.index),
         );
     }
 
@@ -1264,7 +1279,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             placeholder,
             ENTRY_SIZE,
             colour,
-            state.selection,
+            state.entry_selection(),
         );
     }
 
@@ -1314,6 +1329,9 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         );
     }
     let _ = cr.restore();
+    if let Some(menu) = crate::ui::dialog_context_menu(state, layout) {
+        menu.draw(canvas);
+    }
 }
 
 /// Render the current dialog state to an ARGB32 surface at `scale`.
@@ -1322,20 +1340,20 @@ pub fn render_dialog_surface(
     scale: f64,
 ) -> Result<cairo::ImageSurface, String> {
     let layout = dialog_layout(state);
-    HeadlessSurface::render(
-        RenderTarget::new(layout.width, layout.height, scale),
-        |canvas| draw_dialog(canvas, &layout, state),
-    )
+    let (width, height) = crate::ui::dialog_surface_size(state);
+    HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
+        draw_dialog(canvas, &layout, state)
+    })
     .map_err(|error| error.to_string())
 }
 
 /// Render the current dialog state to PNG bytes at `scale`.
 pub fn render_dialog_png(state: &DialogState, scale: f64) -> Result<Vec<u8>, String> {
     let layout = dialog_layout(state);
-    HeadlessSurface::render_png(
-        RenderTarget::new(layout.width, layout.height, scale),
-        |canvas| draw_dialog(canvas, &layout, state),
-    )
+    let (width, height) = crate::ui::dialog_surface_size(state);
+    HeadlessSurface::render_png(RenderTarget::new(width, height, scale), |canvas| {
+        draw_dialog(canvas, &layout, state)
+    })
     .map_err(|error| error.to_string())
 }
 
@@ -1352,10 +1370,10 @@ pub struct RenderedFrame {
 /// Render the dialog to raw ARGB32 pixels at `scale`.
 pub fn render_dialog_frame(state: &DialogState, scale: f64) -> Result<RenderedFrame, String> {
     let layout = dialog_layout(state);
-    let surface = HeadlessSurface::render(
-        RenderTarget::new(layout.width, layout.height, scale),
-        |canvas| draw_dialog(canvas, &layout, state),
-    )
+    let (width, height) = crate::ui::dialog_surface_size(state);
+    let surface = HeadlessSurface::render(RenderTarget::new(width, height, scale), |canvas| {
+        draw_dialog(canvas, &layout, state)
+    })
     .map_err(|error| error.to_string())?;
     let width = surface.width();
     let height = surface.height();
@@ -1853,5 +1871,37 @@ mod tests {
             .unwrap();
         let layout = dialog_layout(&state);
         assert!(layout.note.is_none());
+    }
+
+    #[test]
+    fn entry_context_menu_expands_the_surface_and_renders_tracked_hover() {
+        use tinshell_ui::{TextEditCapabilities, TextEditCommand, TextEditMenuState};
+        let mut state = ask_state(InputMode::Text, None);
+        state.type_text("alpha");
+        state.entry.select_all();
+        let layout = dialog_layout(&state);
+        let base = render_dialog_png(&state, 2.0).unwrap();
+        assert_eq!(
+            crate::ui::dialog_surface_size(&state),
+            (layout.width, layout.height)
+        );
+        let mut menu = TextEditMenuState::new(
+            Point::new(80.0, 60.0),
+            TextEditCapabilities::from_text(true, true, true, true),
+        );
+        menu.hovered = Some(TextEditCommand::Copy);
+        state.context_menu = Some(menu);
+        let (width, height) = crate::ui::dialog_surface_size(&state);
+        assert_eq!(width, layout.width);
+        assert!(height > layout.height, "menu extends below the dialog card");
+        let png = render_dialog_png(&state, 2.0).unwrap();
+        assert_ne!(base, png);
+        assert_eq!(png, render_dialog_png(&state, 2.0).unwrap());
+        let surface = render_dialog_surface(&state, 1.0).unwrap();
+        assert_eq!(surface.height() as f64, height.ceil());
+        let mut hovered = state.context_menu.clone().unwrap();
+        hovered.hovered = Some(TextEditCommand::Cut);
+        state.context_menu = Some(hovered);
+        assert_ne!(png, render_dialog_png(&state, 2.0).unwrap());
     }
 }

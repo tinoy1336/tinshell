@@ -343,7 +343,8 @@ impl PromptBackend for LivePromptBackend {
                 let point = Point::new(*x, *y);
                 match kind {
                     PointerKind::Enter | PointerKind::Motion => {
-                        self.controller.state_mut().pointer_move(point);
+                        let state = self.controller.state_mut();
+                        state.pointer_move(point);
                         true
                     }
                     PointerKind::Leave => {
@@ -354,6 +355,10 @@ impl PromptBackend for LivePromptBackend {
                         self.controller.state_mut().pointer_move(point);
                         let result = self.controller.click(point, now_ms);
                         self.record(result)
+                    }
+                    PointerKind::Press(button) if *button == 0x111 || *button == 3 => {
+                        self.controller.state_mut().pointer_move(point);
+                        self.controller.state_mut().secondary_click(point)
                     }
                     PointerKind::Axis { dy, .. } if *dy != 0.0 => {
                         self.controller.state_mut().pointer_move(point);

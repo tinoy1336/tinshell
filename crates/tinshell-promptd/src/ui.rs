@@ -1,13 +1,60 @@
 //! Pointer and scroll routing for prompt dialog frames.
 
-use tinshell_draw::Point;
-use tinshell_ui::HitMap;
+use tinshell_draw::{Paint, Point, Rect};
+use tinshell_ui::{HitMap, TextEditMenu, TextEditMenuTheme, UiStyle};
 
 use crate::render::{
     DialogLayout, ID_CANCEL, ID_CHOICE_BASE, ID_CONFIRM, ID_ENTRY, ID_EYE, ID_FIELD_BASE, ID_LIST,
     dialog_layout,
 };
 use crate::state::{DialogState, FocusTarget, StateStep};
+
+/// Popover menu tokens from apps/promptd/style.css.
+pub fn promptd_menu_theme() -> TextEditMenuTheme {
+    let style = UiStyle::builtin();
+    TextEditMenuTheme {
+        panel: Paint::from_rgb8(10, 12, 17, 0.5),
+        ink: Paint::from_rgb8(230, 230, 230, 1.0),
+        ink_disabled: style.ink_faint,
+        hover: Paint::from_rgb8(255, 255, 255, 0.06),
+        separator: Paint::from_rgb8(255, 255, 255, 0.06),
+        radius: 14.0,
+        item_radius: 8.0,
+        padding: 6.0,
+        item_pad_x: 14.0,
+        item_pad_y: 6.0,
+        item_margin_x: 4.0,
+        item_margin_y: 2.0,
+        sep_margin_x: 12.0,
+        sep_margin_y: 4.0,
+        font_family: style.font_family,
+        font_size: 12.0,
+        blur: 20.0,
+    }
+}
+
+/// Resolve the open context menu for one dialog frame. Promptd's popup can
+/// extend past the dialog card, so placement is clamped only by a large bound.
+pub fn dialog_context_menu(state: &DialogState, _layout: &DialogLayout) -> Option<TextEditMenu> {
+    state.context_menu.as_ref().map(|menu| {
+        TextEditMenu::layout(
+            menu,
+            Rect::new(0.0, 0.0, 4096.0, 4096.0),
+            promptd_menu_theme(),
+        )
+    })
+}
+
+/// Surface size including an open context menu that extends past the card.
+pub fn dialog_surface_size(state: &DialogState) -> (f64, f64) {
+    let layout = dialog_layout(state);
+    let Some(menu) = dialog_context_menu(state, &layout) else {
+        return (layout.width, layout.height);
+    };
+    let width = layout.width.max(menu.rect.right() + 2.0);
+    let height = layout.height.max(menu.rect.bottom() + 2.0);
+    (width, height)
+}
 
 impl DialogState {
     /// Current frame geometry.
@@ -23,6 +70,16 @@ impl DialogState {
     /// Update hover state for pointer motion.
     pub fn pointer_move(&mut self, point: Point) {
         if !self.visible {
+            self.hovered_action = None;
+            return;
+        }
+        if self.context_menu.is_some() {
+            let layout = self.layout();
+            let hovered =
+                dialog_context_menu(self, &layout).and_then(|menu| menu.command_at(point));
+            if let Some(menu) = self.context_menu.as_mut() {
+                menu.hovered = hovered;
+            }
             self.hovered_action = None;
             return;
         }
@@ -43,11 +100,58 @@ impl DialogState {
     /// Clear pointer hover state.
     pub fn pointer_leave(&mut self) {
         self.hovered_action = None;
+        if let Some(menu) = self.context_menu.as_mut() {
+            menu.hovered = None;
+        }
+    }
+
+    /// Open the edit menu on an entry or form field under a secondary click.
+    pub fn secondary_click(&mut self, point: Point) -> bool {
+        if !self.visible || self.validating || self.locked || self.is_finishing() {
+            return false;
+        }
+        let layout = self.layout();
+        if let Some(menu) = dialog_context_menu(self, &layout) {
+            if menu.contains(point) {
+                return false;
+            }
+            self.context_menu = None;
+        }
+        let Some(id) = layout.hit_map().hit(point) else {
+            return false;
+        };
+        if id.0 == ID_ENTRY {
+            self.focus = FocusTarget::Entry;
+        } else if (ID_FIELD_BASE..ID_FIELD_BASE + 1000).contains(&id.0) {
+            let index = (id.0 - ID_FIELD_BASE) as usize;
+            if index < self.form_fields.len() {
+                self.focus = FocusTarget::FormField(index);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        self.open_context_menu(point)
     }
 
     /// Route a click at a logical point.
     pub fn click(&mut self, point: Point, now_ms: u64) -> StateStep {
         if !self.visible || self.validating || self.locked {
+            return StateStep::None;
+        }
+        if self.context_menu.is_some() {
+            let layout = self.layout();
+            let menu = dialog_context_menu(self, &layout);
+            if let Some(command) = menu
+                .as_ref()
+                .filter(|menu| menu.contains(point))
+                .and_then(|menu| menu.command_at(point))
+            {
+                self.apply_context_command(command, now_ms);
+            } else if menu.as_ref().is_some_and(|menu| !menu.contains(point)) {
+                self.context_menu = None;
+            }
             return StateStep::None;
         }
         let layout = self.layout();
@@ -111,9 +215,97 @@ mod tests {
     use super::*;
     use crate::dialog::{ApproveCommand, ApprovePayload, ChoicePayload, PromptRequest};
     use crate::{render, state::DialogState};
+    use tinshell_ui::TextEditCommand;
+
+    struct FakeClipboard(std::rc::Rc<std::cell::RefCell<Option<String>>>);
+
+    impl tinshell_ui::TextClipboard for FakeClipboard {
+        fn read_text(&mut self) -> Option<String> {
+            self.0.borrow().clone()
+        }
+
+        fn write_text(&mut self, text: &str) {
+            *self.0.borrow_mut() = Some(text.to_string());
+        }
+    }
 
     fn fresh_state() -> DialogState {
         DialogState::with_home(std::path::PathBuf::from("/tmp"))
+    }
+
+    #[test]
+    fn edit_context_menu_lists_commands_and_edits_entry_and_fields() {
+        let mut state = fresh_state();
+        let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
+        state.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+        state
+            .open_ask(
+                PromptRequest {
+                    mode: crate::dialog::InputMode::Text,
+                    title: "Input".into(),
+                    body: None,
+                    placeholder: None,
+                },
+                0,
+            )
+            .unwrap();
+        state.type_text("alpha");
+        let entry = state.layout().entry.unwrap();
+        let point = Point::new(entry.x + entry.width / 2.0, entry.y + entry.height / 2.0);
+        assert!(state.secondary_click(point));
+        let layout = state.layout();
+        let menu = dialog_context_menu(&state, &layout).expect("menu");
+        assert_eq!(menu.rows.len(), 6);
+        assert!(!menu.rows[0].enabled);
+        assert!(!menu.rows[3].enabled);
+        assert!(menu.rows[5].enabled);
+        assert!(state.apply_context_command(TextEditCommand::SelectAll, 0));
+        assert_eq!(state.entry.selection(), Some((0, 5)));
+        assert!(state.secondary_click(point));
+        let layout = state.layout();
+        let menu = dialog_context_menu(&state, &layout).unwrap();
+        let row = menu
+            .rows
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.kind,
+                    tinshell_ui::TextEditRowKind::Command(TextEditCommand::Copy)
+                )
+            })
+            .unwrap();
+        let click = Point::new(row.hit.x + 6.0, row.hit.y + row.hit.height / 2.0);
+        state.pointer_move(click);
+        state.click(click, 0);
+        assert_eq!(clipboard.borrow().as_deref(), Some("alpha"));
+        assert!(state.context_menu.is_none());
+
+        assert!(state.secondary_click(point));
+        assert!(state.apply_context_command(TextEditCommand::Delete, 0));
+        assert_eq!(state.entry.text(), "");
+        assert!(state.secondary_click(point));
+        assert!(state.apply_context_command(TextEditCommand::Paste, 0));
+        assert_eq!(state.entry.text(), "alpha");
+
+        let mut form = fresh_state();
+        form.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+        form.open_form(
+            crate::dialog::FormPayload {
+                title: "Edit".into(),
+                body: None,
+                fields: vec![crate::dialog::FormField {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    masked: false,
+                }],
+            },
+            0,
+        )
+        .unwrap();
+        let field = form.layout().form_rows[0].field;
+        let field_point = Point::new(field.x + field.width / 2.0, field.y + field.height / 2.0);
+        assert!(form.secondary_click(field_point));
+        assert_eq!(form.context_menu.as_ref().unwrap().anchor, field_point);
     }
 
     #[test]

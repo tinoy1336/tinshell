@@ -3,7 +3,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use tinshell_ui::{Key, Modifiers, TextInput};
+use tinshell_ui::{
+    Key, Modifiers, SystemTextClipboard, TextClipboard, TextEditCapabilities, TextEditCommand,
+    TextEditMenuState, TextInput,
+};
 
 use crate::render::DialogLayout;
 
@@ -335,6 +338,8 @@ pub struct DialogState {
     pub last_error: Option<String>,
     pub hovered_action: Option<u64>,
     pub selection: Option<(usize, usize)>,
+    pub context_menu: Option<TextEditMenuState>,
+    pub clipboard: Box<dyn TextClipboard>,
     pub path_autofill: PathAutofill,
     pub home: PathBuf,
     spinner: PromptSpinner,
@@ -396,6 +401,8 @@ impl DialogState {
             last_error: None,
             hovered_action: None,
             selection: None,
+            context_menu: None,
+            clipboard: Box::new(SystemTextClipboard),
             path_autofill,
             home,
             spinner: PromptSpinner::new(),
@@ -441,6 +448,10 @@ impl DialogState {
 
     pub fn is_validating(&self) -> bool {
         self.validating
+    }
+
+    pub fn is_finishing(&self) -> bool {
+        self.finishing
     }
 
     pub fn cache_watch_deadline(&self) -> Option<u64> {
@@ -516,6 +527,7 @@ impl DialogState {
         self.last_error = None;
         self.hovered_action = None;
         self.selection = None;
+        self.context_menu = None;
         self.path_autofill.set_enabled(false);
         self.path_autofill.reset();
         self.validation_deadline = None;
@@ -552,6 +564,7 @@ impl DialogState {
         self.cache_trusted = false;
         self.selection = None;
         self.hovered_action = None;
+        self.context_menu = None;
         self.focus = FocusTarget::None;
     }
 
@@ -989,6 +1002,112 @@ impl DialogState {
         self.focus = FocusTarget::FormField(next);
     }
 
+    /// Replace the clipboard transport for edit menu tests.
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn TextClipboard>) {
+        self.clipboard = clipboard;
+    }
+
+    /// Current text input for a focus target, when editable.
+    fn focused_input(&self) -> Option<&TextInput> {
+        if self.validating || self.locked {
+            return None;
+        }
+        match self.focus {
+            FocusTarget::Entry if self.entry_visible => Some(&self.entry),
+            FocusTarget::FormField(index) => self.form_fields.get(index).map(|field| &field.input),
+            _ => None,
+        }
+    }
+
+    fn focused_input_mut(&mut self) -> Option<&mut TextInput> {
+        if self.validating || self.locked {
+            return None;
+        }
+        match self.focus {
+            FocusTarget::Entry if self.entry_visible => Some(&mut self.entry),
+            FocusTarget::FormField(index) => self
+                .form_fields
+                .get_mut(index)
+                .map(|field| &mut field.input),
+            _ => None,
+        }
+    }
+
+    /// Edit menu capabilities for the focused text input.
+    pub fn context_menu_capabilities(&self, can_paste: bool) -> Option<TextEditCapabilities> {
+        let input = self.focused_input()?;
+        Some(TextEditCapabilities::from_text(
+            input.selection().is_some(),
+            input.char_count() > 0,
+            true,
+            can_paste,
+        ))
+    }
+
+    /// Open the text edit context menu at a point for the focused entry.
+    pub fn open_context_menu(&mut self, point: tinshell_draw::Point) -> bool {
+        if !self.visible || self.validating || self.locked || self.finishing {
+            return false;
+        }
+        let Some(input) = self.focused_input() else {
+            return false;
+        };
+        if !matches!(self.focus, FocusTarget::Entry | FocusTarget::FormField(_)) {
+            return false;
+        }
+        let has_selection = input.selection().is_some();
+        let has_text = input.char_count() > 0;
+        let can_paste = self.clipboard.read_text().is_some();
+        let capabilities =
+            TextEditCapabilities::from_text(has_selection, has_text, true, can_paste);
+        self.context_menu = Some(TextEditMenuState::new(point, capabilities));
+        true
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    /// Apply one edit menu command to the focused input.
+    pub fn apply_context_command(&mut self, command: TextEditCommand, _now_ms: u64) -> bool {
+        let mut changed = false;
+        match command {
+            TextEditCommand::Copy => {
+                if let Some(text) = self.focused_input().and_then(TextInput::selected_text) {
+                    self.clipboard.write_text(&text);
+                }
+            }
+            TextEditCommand::Cut => {
+                if let Some(text) = self.focused_input().and_then(TextInput::selected_text) {
+                    self.clipboard.write_text(&text);
+                    changed = self.edit_text(TextInput::delete_selection);
+                }
+            }
+            TextEditCommand::Paste => {
+                if let Some(text) = self.clipboard.read_text()
+                    && !text.is_empty()
+                {
+                    changed = self.edit_text(|input| {
+                        input.insert_text(&text);
+                        true
+                    });
+                }
+            }
+            TextEditCommand::Delete => {
+                changed = self.edit_text(TextInput::delete_selection);
+            }
+            TextEditCommand::SelectAll => {
+                if let Some(input) = self.focused_input_mut() {
+                    let before = (input.cursor(), input.selection());
+                    input.select_all();
+                    changed = before != (input.cursor(), input.selection());
+                }
+            }
+        }
+        self.context_menu = None;
+        changed
+    }
+
     /// Route one key press through the dialog.
     pub fn key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> StateStep {
         if self.pending.is_none() || !self.visible || self.finishing {
@@ -996,6 +1115,49 @@ impl DialogState {
         }
         if self.validating || self.locked {
             return StateStep::None;
+        }
+        if self.context_menu.is_some() {
+            match key {
+                Key::Escape => {
+                    self.context_menu = None;
+                    return StateStep::None;
+                }
+                Key::Up | Key::Down | Key::Enter => {
+                    let hovered = self.context_menu.as_ref().and_then(|menu| menu.hovered);
+                    if key == Key::Enter {
+                        if let Some(command) = hovered {
+                            self.apply_context_command(command, now_ms);
+                        } else {
+                            self.context_menu = None;
+                        }
+                    } else if let Some(caps) = self.context_menu.as_ref().map(|m| m.capabilities) {
+                        let enabled: Vec<TextEditCommand> = TextEditCommand::ALL
+                            .into_iter()
+                            .filter(|command| caps.enabled(*command))
+                            .collect();
+                        if !enabled.is_empty() {
+                            let current =
+                                hovered.and_then(|item| enabled.iter().position(|c| *c == item));
+                            let next = match (key, current) {
+                                (Key::Down, Some(index)) => (index + 1) % enabled.len(),
+                                (Key::Down, None) => 0,
+                                (Key::Up, Some(index)) => {
+                                    (index + enabled.len() - 1) % enabled.len()
+                                }
+                                (Key::Up, None) => enabled.len() - 1,
+                                _ => 0,
+                            };
+                            if let Some(menu) = self.context_menu.as_mut() {
+                                menu.hovered = Some(enabled[next]);
+                            }
+                        }
+                    }
+                    return StateStep::None;
+                }
+                _ => {
+                    self.context_menu = None;
+                }
+            }
         }
         match key {
             Key::Escape => return self.cancel(now_ms),
@@ -1250,6 +1412,17 @@ impl DialogState {
             }
         }
         StateStep::None
+    }
+
+    /// Visual selection range for the entry, including the autofill suffix.
+    pub fn entry_selection(&self) -> Option<(usize, usize)> {
+        self.entry.selection().or(self.selection)
+    }
+
+    /// Visual selection range for one form field.
+    pub fn field_visual_selection(&self, index: usize) -> Option<(usize, usize)> {
+        let field = self.form_fields.get(index)?;
+        field.input.selection().or(field.selection)
     }
 
     pub fn entry_display(&self) -> String {
