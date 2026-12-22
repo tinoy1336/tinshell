@@ -229,6 +229,8 @@ impl WindowApplication for PromptdApp {
         let (width, height) = crate::ui::dialog_surface_size(state);
         let width = width.round().max(1.0) as u32;
         let height = height.round().max(1.0) as u32;
+        let layout = crate::render::dialog_layout(state);
+        let input_region = crate::ui::dialog_input_region(state, &layout);
         let spec = WindowSpec::layer(
             LayerSurfaceSpec::new(
                 self.env.identity.layer_namespace(LayerNamespace::Promptd),
@@ -238,7 +240,7 @@ impl WindowApplication for PromptdApp {
             .keyboard(KeyboardInteractivity::Exclusive)
             .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
         );
-        vec![WindowBinding::new("dialog", spec)]
+        vec![WindowBinding::new("dialog", spec).input_region(input_region)]
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {

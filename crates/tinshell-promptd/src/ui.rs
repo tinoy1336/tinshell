@@ -2,6 +2,7 @@
 
 use tinshell_draw::{Paint, Point, Rect};
 use tinshell_ui::{HitMap, TextEditMenu, TextEditMenuTheme, UiStyle};
+use tinshell_window::{InputRegion, RectI};
 
 use crate::render::{
     DialogLayout, ID_CANCEL, ID_CHOICE_BASE, ID_CONFIRM, ID_ENTRY, ID_EYE, ID_FIELD_BASE, ID_LIST,
@@ -43,6 +44,39 @@ pub fn dialog_context_menu(state: &DialogState, _layout: &DialogLayout) -> Optio
             promptd_menu_theme(),
         )
     })
+}
+
+/// Input region covering the card and its open context menu, excluding the
+/// transparent fringe of the expanded layer surface.
+pub fn dialog_input_region(state: &DialogState, layout: &DialogLayout) -> InputRegion {
+    let mut region = InputRegion::new();
+    region.add(RectI::new(
+        0,
+        0,
+        layout.width.ceil().max(1.0) as i32,
+        layout.height.ceil().max(1.0) as i32,
+    ));
+    if let Some(menu) = dialog_context_menu(state, layout) {
+        let rect = menu.rect;
+        region.add(RectI::new(
+            rect.x.floor() as i32,
+            rect.y.floor() as i32,
+            rect.width.ceil() as i32,
+            rect.height.ceil() as i32,
+        ));
+        let arrow_y = if menu.arrow.below {
+            rect.y - 6.0
+        } else {
+            rect.bottom()
+        };
+        region.add(RectI::new(
+            (menu.arrow.x - 6.0).floor() as i32,
+            arrow_y.floor() as i32,
+            12,
+            6,
+        ));
+    }
+    region
 }
 
 /// Surface size including an open context menu that extends past the card.
@@ -359,6 +393,48 @@ mod tests {
         let list = layout.list.unwrap();
         assert!(state.scroll(tinshell_draw::Point::new(list.x + 5.0, list.y + 5.0), 50.0));
         assert_eq!(state.choice_scroll, 50.0);
+    }
+
+    #[test]
+    fn input_region_covers_card_and_menu_without_transparent_fringe() {
+        use tinshell_ui::{TextEditCapabilities, TextEditMenuState};
+        let mut state = fresh_state();
+        state
+            .open_ask(
+                PromptRequest {
+                    mode: crate::dialog::InputMode::Text,
+                    title: "Input".into(),
+                    body: None,
+                    placeholder: None,
+                },
+                0,
+            )
+            .unwrap();
+        state.type_text("alpha");
+        state.entry.select_all();
+        let layout = state.layout();
+        let card_region = dialog_input_region(&state, &layout);
+        assert_eq!(card_region.rects().len(), 1);
+        assert!(card_region.contains(4, 4));
+        assert!(!card_region.contains(layout.width as i32 + 1, 4));
+
+        let anchor = Point::new(layout.width - 30.0, layout.height - 20.0);
+        state.context_menu = Some(TextEditMenuState::new(
+            anchor,
+            TextEditCapabilities::from_text(true, true, true, true),
+        ));
+        let layout = state.layout();
+        let (width, height) = dialog_surface_size(&state);
+        assert!(width > layout.width || height > layout.height);
+        let menu = dialog_context_menu(&state, &layout).unwrap();
+        let region = dialog_input_region(&state, &layout);
+        assert_eq!(region.rects().len(), 3);
+        assert!(region.contains(layout.width as i32 - 2, layout.height as i32 - 2));
+        assert!(region.contains(
+            (menu.rect.x + menu.rect.width / 2.0).round() as i32,
+            (menu.rect.y + menu.rect.height / 2.0).round() as i32
+        ));
+        assert!(!region.contains((width.ceil() as i32) - 1, (height.ceil() as i32) - 1));
     }
 
     #[test]
