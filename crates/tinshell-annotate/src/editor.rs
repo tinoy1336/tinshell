@@ -7,7 +7,7 @@ use serde_json::json;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
-use tinshell_ui::{Key, Modifiers, WidgetId};
+use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 
 use crate::canvas::{LoadedImage, fit_transform, window_to_image};
@@ -82,7 +82,17 @@ struct DragState {
 pub struct TextPopover {
     pub anchor: (f64, f64),
     pub img_pos: [f64; 2],
-    pub input: String,
+    pub input: TextInput,
+}
+
+impl TextPopover {
+    pub fn new(anchor: (f64, f64), img_pos: [f64; 2]) -> Self {
+        Self {
+            anchor,
+            img_pos,
+            input: TextInput::new(),
+        }
+    }
 }
 
 /// One editor window.
@@ -796,11 +806,7 @@ impl EditorWindow {
         };
         match self.mode {
             ToolMode::Text => {
-                self.text_popover = Some(TextPopover {
-                    anchor: (window_x, window_y),
-                    img_pos: point,
-                    input: String::new(),
-                });
+                self.text_popover = Some(TextPopover::new((window_x, window_y), point));
             }
             ToolMode::Freehand | ToolMode::Highlight => {
                 let line_width = AnnotateConfig::from_store(config).line_width;
@@ -819,21 +825,21 @@ impl EditorWindow {
     /// Push one character into the open text entry.
     pub fn text_push_char(&mut self, ch: char) {
         if let Some(popover) = &mut self.text_popover {
-            popover.input.push(ch);
+            popover.input.insert_char(ch);
         }
     }
 
     /// Push committed multi-character text into the open text entry.
     pub fn text_push_str(&mut self, text: &str) {
         if let Some(popover) = &mut self.text_popover {
-            popover.input.push_str(text);
+            popover.input.insert_text(text);
         }
     }
 
     /// Remove the last character from the open text entry.
     pub fn text_backspace(&mut self) {
         if let Some(popover) = &mut self.text_popover {
-            popover.input.pop();
+            popover.input.backspace();
         }
     }
 
@@ -842,7 +848,7 @@ impl EditorWindow {
         let Some(popover) = self.text_popover.take() else {
             return;
         };
-        let text = popover.input.trim().to_string();
+        let text = popover.input.text().trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -878,15 +884,12 @@ impl EditorWindow {
                     self.cancel_text();
                     return KeyCommand::None;
                 }
-                Key::Backspace => {
-                    self.text_backspace();
+                _ => {
+                    if let Some(popover) = &mut self.text_popover {
+                        popover.input.handle_key(&key, &modifiers);
+                    }
                     return KeyCommand::None;
                 }
-                Key::Character(ch) if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key => {
-                    self.text_push_char(ch);
-                    return KeyCommand::None;
-                }
-                _ => {}
             }
         }
         if key == Key::Escape {
@@ -1252,7 +1255,7 @@ mod tests {
         editor.text_push_char('!');
         editor.key_down(Key::Character('p'), Modifiers::default(), &mut config);
         assert_eq!(editor.mode, ToolMode::Text);
-        assert_eq!(editor.text_popover.as_ref().unwrap().input, "h!p");
+        assert_eq!(editor.text_popover.as_ref().unwrap().input.text(), "h!p");
         editor.key_down(Key::Enter, Modifiers::default(), &mut config);
         assert!(editor.text_popover.is_none());
         match editor.strokes.last().unwrap() {

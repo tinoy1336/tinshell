@@ -165,7 +165,13 @@ impl AnnotateApp {
             editor
                 .text_popover
                 .as_ref()
-                .map(|popover| popover.input.as_str())
+                .map(|popover| {
+                    (
+                        popover.input.text(),
+                        popover.input.cursor(),
+                        popover.input.selection(),
+                    )
+                })
                 .hash(&mut hasher);
             editor
                 .image
@@ -1318,6 +1324,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn surface_differs(left: &ImageSurface, right: &ImageSurface) -> bool {
+        if left.width() != right.width() || left.height() != right.height() {
+            return true;
+        }
+        let stride = left.stride() as usize;
+        let len = stride * left.height() as usize;
+        let mut differs = false;
+        let left_data = std::cell::RefCell::new(Vec::new());
+        let right_data = std::cell::RefCell::new(Vec::new());
+        let _ = left.with_data(|data| *left_data.borrow_mut() = data[..len].to_vec());
+        let _ = right.with_data(|data| *right_data.borrow_mut() = data[..len].to_vec());
+        differs |= *left_data.borrow() != *right_data.borrow();
+        differs
+    }
+
     fn dialog_click(app: &mut AnnotateApp, key: &str, x: f64, y: f64) {
         app.window_event(key, &pointer(PointerKind::Press(0x110), x, y));
         app.window_event(key, &pointer(PointerKind::Release(0x110), x, y));
@@ -1362,9 +1383,9 @@ mod tests {
         let dialog = &app.save_dialogs[0];
         assert_eq!(dialog.directory, images);
         assert_eq!(dialog.name.text(), "shot-annotated.png");
-        let surface = app.render_window(&key, 520, 380, 1.0).unwrap();
-        assert_eq!(surface.width(), 520);
-        assert_eq!(surface.height(), 380);
+        let surface = app.render_window(&key, 600, 420, 1.0).unwrap();
+        assert_eq!(surface.width(), 600);
+        assert_eq!(surface.height(), 420);
 
         let (row_x, row_y) = app.save_dialogs[0].row_point(0).unwrap();
         dialog_click(&mut app, &key, row_x, row_y);
@@ -1450,9 +1471,9 @@ mod tests {
                 .iter()
                 .any(|binding| binding.key == key)
         );
-        let surface = app.render_window(&key, 340, 210, 1.0).unwrap();
-        assert_eq!(surface.width(), 340);
-        assert_eq!(surface.height(), 210);
+        let surface = app.render_window(&key, 620, 420, 1.0).unwrap();
+        assert_eq!(surface.width(), 620);
+        assert_eq!(surface.height(), 420);
 
         app.colour_dialogs[0].input.clear();
         dialog_text(&mut app, &key, "#12");
@@ -1488,6 +1509,141 @@ mod tests {
         assert!(app.colour_dialogs.is_empty());
         assert_eq!(app.editor(id).unwrap().colour, "#12ab34");
         assert!(app.state.stored_colours().iter().any(|c| c == "#12ab34"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_as_toolkit_layout_exposes_places_breadcrumbs_columns_and_states() {
+        let dir = scratch("save-as-layout");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let images = dir.join("images");
+        let sub = images.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(images.join("readme.txt"), b"hello").unwrap();
+        let image = fixture(&images, "shot.png");
+        let id = app.open_resolved(&image);
+        assert!(app.open_save_as_dialog(id));
+        std::fs::create_dir_all(&app.save_dialogs[0].home).unwrap();
+        let key = format!("annotate-save-{id}");
+        let base = app.render_window(&key, 600, 420, 1.0).unwrap();
+        assert_eq!((base.width(), base.height()), (600, 420));
+
+        let (place_x, place_y) = app.save_dialogs[0].place_point(0).unwrap();
+        dialog_click(&mut app, &key, place_x, place_y);
+        assert_eq!(
+            app.save_dialogs[0].directory,
+            app.save_dialogs[0].home.clone()
+        );
+        let (breadcrumb_x, breadcrumb_y) = app.save_dialogs[0]
+            .breadcrumb_point(1)
+            .unwrap_or((300.0, 67.0));
+        dialog_click(&mut app, &key, breadcrumb_x, breadcrumb_y);
+
+        assert!(app.open_save_as_dialog(id));
+        let dialog = &app.save_dialogs[0];
+        assert_eq!(dialog.directory, images);
+        let (row_x, row_y) = dialog.row_point(0).unwrap();
+        dialog_click(&mut app, &key, row_x, row_y);
+        let selected = app.render_window(&key, 600, 420, 1.0).unwrap();
+        assert!(surface_differs(&base, &selected));
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xffff),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        app.save_dialogs[0].name.set_text("missing-dir/out.png");
+        let (up_x, up_y, save_x, save_y, _cancel_x, _cancel_y) =
+            app.save_dialogs[0].button_points();
+        let _ = (up_x, up_y);
+        dialog_click(&mut app, &key, save_x, save_y);
+        assert!(app.save_dialogs.is_empty());
+
+        assert!(app.open_save_as_dialog(id));
+        app.save_dialogs[0].name.set_text("");
+        let (_up_x, _up_y, save_x, save_y, _cancel_x, _cancel_y) =
+            app.save_dialogs[0].button_points();
+        dialog_click(&mut app, &key, save_x, save_y);
+        assert_eq!(
+            app.save_dialogs[0].error.as_deref(),
+            Some("enter a file name")
+        );
+        let errored = app.render_window(&key, 600, 420, 1.0).unwrap();
+        assert!(surface_differs(&base, &errored));
+        let (_up_x, _up_y, _save_x, _save_y, cancel_x, cancel_y) =
+            app.save_dialogs[0].button_points();
+        dialog_click(&mut app, &key, cancel_x, cancel_y);
+        assert!(app.save_dialogs.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_dialog_toolkit_plane_hue_palette_hex_and_error_states() {
+        let dir = scratch("colour-toolkit");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        assert!(app.open_colour_dialog(id));
+        let key = format!("annotate-colour-{id}");
+        let base = app.render_window(&key, 620, 420, 1.0).unwrap();
+        assert_eq!((base.width(), base.height()), (620, 420));
+
+        let (px, py) = app.colour_dialogs[0].plane_point();
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), px, py));
+        app.window_event(&key, &pointer(PointerKind::Motion, px + 40.0, py + 30.0));
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), px + 40.0, py - 20.0),
+        );
+        let after_plane = app.render_window(&key, 620, 420, 1.0).unwrap();
+        assert!(surface_differs(&base, &after_plane));
+        let plane_hex = app.colour_dialogs[0].input.text().to_string();
+        assert!(plane_hex.starts_with('#') && plane_hex.len() == 7);
+
+        if let Some((pal_x, pal_y)) = app.colour_dialogs[0].palette_point(8) {
+            dialog_click(&mut app, &key, pal_x, pal_y);
+            assert_ne!(app.colour_dialogs[0].input.text(), plane_hex);
+        }
+        let hue = crate::dialogs::colour_hue_rect_for_test(620.0, 420.0);
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Press(0x110), hue.x + 5.0, hue.y + 10.0),
+        );
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Motion, hue.x + 5.0, hue.y + hue.height - 5.0),
+        );
+        app.window_event(
+            &key,
+            &pointer(
+                PointerKind::Release(0x110),
+                hue.x + 5.0,
+                hue.y + hue.height - 5.0,
+            ),
+        );
+        let after_hue = app.render_window(&key, 620, 420, 1.0).unwrap();
+        assert!(surface_differs(&after_plane, &after_hue));
+
+        app.colour_dialogs[0].input.clear();
+        dialog_text(&mut app, &key, "nope");
+        let (select_x, select_y, _cancel_x, _cancel_y, _input_x, _input_y) =
+            app.colour_dialogs[0].button_points();
+        dialog_click(&mut app, &key, select_x, select_y);
+        assert_eq!(app.colour_dialogs[0].error.as_deref(), Some("use #rrggbb"));
+        let errored = app.render_window(&key, 620, 420, 1.0).unwrap();
+        assert!(surface_differs(&base, &errored));
+
+        app.colour_dialogs[0].input.set_text("#0f80ff");
+        let (select_x, select_y, _cancel_x, _cancel_y, _input_x, _input_y) =
+            app.colour_dialogs[0].button_points();
+        dialog_click(&mut app, &key, select_x, select_y);
+        assert!(app.colour_dialogs.is_empty());
+        assert_eq!(app.editor(id).unwrap().colour, "#0f80ff");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

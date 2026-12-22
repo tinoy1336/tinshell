@@ -155,6 +155,60 @@ fn paint_fitted_image(cr: &cairo::Context, surface: &ImageSurface, dest: Rect) {
     let _ = cr.restore();
 }
 
+fn rounded_path(cr: &cairo::Context, rect: Rect, radius: f64) {
+    let r = radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    let x = rect.x;
+    let y = rect.y;
+    let w = rect.width;
+    let h = rect.height;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+    cr.arc(
+        x + r,
+        y + h - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    );
+    cr.close_path();
+}
+
+/// Paint a `width` box-shadow-style ring flush inside a rounded box.
+pub fn paint_inset_ring(
+    canvas: &Canvas,
+    rect: Rect,
+    radius: f64,
+    width: f64,
+    colour: impl Into<tinshell_draw::Paint>,
+) {
+    let paint: tinshell_draw::Paint = colour.into();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.set_source_rgba(paint.r, paint.g, paint.b, paint.a);
+    rounded_path(cr, rect, radius);
+    rounded_path(
+        cr,
+        Rect::new(
+            rect.x + width,
+            rect.y + width,
+            (rect.width - 2.0 * width).max(0.0),
+            (rect.height - 2.0 * width).max(0.0),
+        ),
+        (radius - width).max(0.0),
+    );
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
 /// Draw a rounded swatch used by the toolbar well and colour chips.
 pub fn paint_swatch(canvas: &Canvas, rect: Rect, hex: &str) {
     let [r, g, b] = crate::tools::hex_to_rgb(hex);
@@ -302,5 +356,27 @@ mod tests {
         .unwrap();
         assert_eq!(pixel(&surface, 9, 9), (255, 128, 0, 255));
         assert_eq!(pixel(&surface, 0, 0).3, 0);
+    }
+
+    #[test]
+    fn inset_ring_is_flush_at_the_rounded_box_edge() {
+        let surface = HeadlessSurface::render(RenderTarget::new(20.0, 20.0, 1.0), |canvas| {
+            paint_inset_ring(
+                canvas,
+                Rect::new(0.0, 0.0, 20.0, 20.0),
+                6.0,
+                2.0,
+                Paint::from_rgb8(255, 255, 255, 1.0),
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            pixel(&surface, 0, 10).3,
+            255,
+            "outer edge flush with box edge"
+        );
+        assert_eq!(pixel(&surface, 1, 10).3, 255);
+        assert_eq!(pixel(&surface, 2, 10).3, 0, "ring is two pixels wide");
+        assert_eq!(pixel(&surface, 5, 10).3, 0);
     }
 }

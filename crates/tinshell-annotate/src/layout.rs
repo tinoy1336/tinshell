@@ -82,6 +82,8 @@ pub const CHIP_SWATCH: f64 = 16.0;
 pub const CHIP_GAP: f64 = 4.0;
 /// Colour well swatch size.
 pub const WELL_SWATCH: f64 = 18.0;
+/// Height of the custom colour card button inside the popover.
+pub const CUSTOM_BUTTON_HEIGHT: f64 = 34.0;
 
 /// Tool row scroll step for one wheel notch.
 pub const WHEEL_PAN_PX: f64 = 64.0;
@@ -451,7 +453,7 @@ pub fn layout_popovers(
                 0.0
             };
             let box_w = POPOVER_WIDTH + 2.0 * (POPOVER_PAD + POPOVER_BORDER);
-            let box_h = 2.0 * (POPOVER_PAD + POPOVER_BORDER) + chips + TRAILING_HEIGHT;
+            let box_h = 2.0 * (POPOVER_PAD + POPOVER_BORDER) + chips + CUSTOM_BUTTON_HEIGHT;
             place_popover(placement.rect, box_w, box_h, width, height)
         })
     } else {
@@ -541,7 +543,7 @@ pub fn hit_map(
         map.push(
             HitRegion::new(
                 ids::CUSTOM_COLOUR,
-                Rect::new(inner_x, custom_y, POPOVER_WIDTH, TRAILING_HEIGHT),
+                Rect::new(inner_x, custom_y, POPOVER_WIDTH, CUSTOM_BUTTON_HEIGHT),
             )
             .focusable(),
         );
@@ -630,7 +632,7 @@ mod tests {
         let pops = layout_popovers(630.0, 450.0, 0.0, true, 6, true, Some([100.0, 120.0]));
         let colour = pops.colour.unwrap();
         assert_eq!(colour.rect.width, 154.0);
-        assert_eq!(colour.rect.height, 81.0);
+        assert_eq!(colour.rect.height, 74.0);
         assert!(!colour.arrow_below);
         let width = pops.width.unwrap();
         assert_eq!(width.rect.width, 154.0);

@@ -6,13 +6,13 @@ use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight
 use tinshell_ui::card::{CARD_BTN_RADIUS, parse_colour};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextAlign, UiError, draw_text};
 
-use crate::canvas::{paint_swatch, render_canvas};
+use crate::canvas::{paint_inset_ring, paint_swatch, render_canvas};
 use crate::editor::EditorWindow;
 use crate::layout::{
-    CHIP_BOX, CHIP_GAP, CHIP_SWATCH, ControlKind, ControlPlacement, DENSE_PAD_X, DENSE_PAD_Y,
-    EditorLayout, GLYPH_SIZE, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD, POPOVER_RADIUS,
-    POPOVER_WIDTH, PRIMARY_GLYPH_SIZE, PRIMARY_PAD_X, PRIMARY_PAD_Y, PopoverBox, PopoverLayout,
-    STATUS_FONT_SIZE, STATUS_HEIGHT, STATUS_PAD_SIDE, TRAILING_HEIGHT, TRAILING_PAD_X,
+    CHIP_BOX, CHIP_GAP, CHIP_SWATCH, CUSTOM_BUTTON_HEIGHT, ControlKind, ControlPlacement,
+    DENSE_PAD_X, DENSE_PAD_Y, EditorLayout, GLYPH_SIZE, POPOVER_ARROW, POPOVER_BORDER, POPOVER_PAD,
+    POPOVER_RADIUS, POPOVER_WIDTH, PRIMARY_GLYPH_SIZE, PRIMARY_PAD_X, PRIMARY_PAD_Y, PopoverBox,
+    PopoverLayout, STATUS_FONT_SIZE, STATUS_HEIGHT, STATUS_PAD_SIDE, TRAILING_PAD_X,
     TRAILING_PAD_Y, WELL_SWATCH, ids, slider_x_for_width,
 };
 use crate::style::AnnotateStyle;
@@ -331,8 +331,6 @@ fn draw_status(
     );
     let mut style = TextStyle::new(STATUS_FONT_SIZE, palette.ink_muted);
     style.family = font_family.to_string();
-    style.wrap_width = Some(inner.width.max(0.0));
-    style.ellipsize = true;
     let layout = canvas.pango_layout_logical(&text, &style);
     let metrics = canvas.layout_metrics(&layout);
     let x = inner.x;
@@ -376,12 +374,7 @@ fn draw_popovers(
                 None
             };
             if let Some(ring) = ring {
-                canvas.stroke_rounded_rect(
-                    Rect::new(chip.x + 1.0, chip.y + 1.0, CHIP_BOX - 2.0, CHIP_BOX - 2.0),
-                    CornerRadii::uniform(5.0),
-                    ring,
-                    2.0,
-                );
+                paint_inset_ring(canvas, chip, 6.0, 2.0, ring);
             }
             paint_swatch(
                 canvas,
@@ -395,7 +388,7 @@ fn draw_popovers(
             } else {
                 0.0
             };
-        let custom = Rect::new(inner_x, custom_y, POPOVER_WIDTH, TRAILING_HEIGHT);
+        let custom = Rect::new(inner_x, custom_y, POPOVER_WIDTH, CUSTOM_BUTTON_HEIGHT);
         if editor.hovered == Some(ids::CUSTOM_COLOUR) || editor.pressed == Some(ids::CUSTOM_COLOUR)
         {
             canvas.fill_rounded_rect(custom, CornerRadii::uniform(CARD_BTN_RADIUS), palette.hover);
@@ -444,16 +437,89 @@ fn draw_popovers(
             180.0,
             24.0,
         );
-        let (label, colour) = match &editor.text_popover {
-            Some(popover) if !popover.input.is_empty() => (popover.input.as_str(), palette.ink),
-            _ => ("annotation text", palette.ink_muted),
-        };
-        let mut style = TextStyle::new(13.0, colour);
-        style.family = font_family.to_string();
-        let _ = draw_text(canvas, inner, label, &style, TextAlign::Left);
+        draw_text_popover(canvas, editor, inner, palette, font_family);
     }
     let _ = width;
     let _ = height;
+}
+
+fn draw_text_popover(
+    canvas: &Canvas,
+    editor: &EditorWindow,
+    inner: Rect,
+    palette: &Palette,
+    font_family: &str,
+) {
+    let Some(popover) = &editor.text_popover else {
+        return;
+    };
+    let raw = popover.input.text();
+    let placeholder = raw.is_empty();
+    let display = if placeholder {
+        "annotation text".to_string()
+    } else {
+        raw.to_string()
+    };
+    let mut style = TextStyle::new(
+        13.0,
+        if placeholder {
+            palette.ink_muted
+        } else {
+            palette.ink
+        },
+    );
+    style.family = font_family.to_string();
+    let layout = canvas.pango_layout_logical(&display, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let line_height = metrics.logical_height.ceil().max(13.0);
+    let y = inner.y + ((inner.height - line_height) / 2.0).floor();
+    let text_width = metrics.logical_width;
+    let cursor = popover.input.cursor().min(display.chars().count());
+    let measure_prefix = |count: usize| -> f64 {
+        if count == 0 {
+            0.0
+        } else {
+            let prefix: String = display.chars().take(count).collect();
+            let prefix_layout = canvas.pango_layout_logical(&prefix, &style);
+            canvas.layout_metrics(&prefix_layout).logical_width
+        }
+    };
+    let caret_offset = measure_prefix(cursor);
+    let max_scroll = (text_width + 2.0 - inner.width).max(0.0);
+    let scroll = if placeholder {
+        0.0
+    } else {
+        (caret_offset + 2.0 - inner.width).clamp(0.0, max_scroll)
+    };
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(inner.x, inner.y, inner.width, inner.height);
+    cr.clip();
+    if placeholder {
+        canvas.paint_group(0.7, |group| {
+            group.draw_layout(inner.x, y, &layout);
+        });
+    } else {
+        if let Some((start, end)) = popover.input.selection() {
+            let start_w = measure_prefix(start);
+            let end_w = measure_prefix(end);
+            canvas.fill_rect(
+                Rect::new(
+                    inner.x - scroll + start_w,
+                    y,
+                    (end_w - start_w).max(0.0),
+                    line_height,
+                ),
+                palette.selection,
+            );
+        }
+        canvas.draw_layout(inner.x - scroll, y, &layout);
+        canvas.fill_rect(
+            Rect::new(inner.x - scroll + caret_offset, y, 2.0, line_height),
+            palette.accent,
+        );
+    }
+    let _ = cr.restore();
 }
 
 fn draw_popover_box(canvas: &Canvas, box_: PopoverBox, palette: &Palette) {
@@ -499,6 +565,7 @@ mod tests {
     use crate::tools::{Stroke, ToolMode};
     use std::path::Path;
     use tinshell_ui::RenderTarget;
+    use tinshell_ui::{Key, Modifiers};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -638,6 +705,88 @@ mod tests {
         editor.text_push_char('x');
         let text_open = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
         assert_ne!(width_open, text_open);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_popover_scrolls_long_input_and_paints_caret_and_selection() {
+        let dir = scratch("text-popover");
+        let paths = env_paths(&dir);
+        let mut config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        let fixture = write_fixture(&dir);
+        editor.load(Some(&fixture));
+        editor.set_mode(ToolMode::Text);
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        editor.text_push_str("short");
+        let short = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        editor.text_popover.as_mut().unwrap().input.clear();
+        editor.text_push_str("this is a much longer annotation text that scrolls horizontally");
+        let long = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_ne!(short, long);
+        let popovers = editor.popover_layout(630.0, 450.0);
+        let text_box = popovers.text.unwrap();
+        let inner_y = text_box.rect.y + POPOVER_BORDER + POPOVER_PAD;
+        let right_x = (text_box.rect.x + POPOVER_BORDER + POPOVER_PAD + 180.0 - 1.0) as i32;
+        let surface = editor.render(630.0, 450.0, 1.0, &config).unwrap();
+        let mut caret_pixels = 0;
+        for y in inner_y as i32 + 2..inner_y as i32 + 20 {
+            let (r, _g, b, a) = pixel(&surface, right_x, y);
+            if a > 200 && b > 200 && r < 170 {
+                caret_pixels += 1;
+            }
+        }
+        assert!(
+            caret_pixels > 0,
+            "caret should sit at the right edge when scrolled"
+        );
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        editor.key_down(Key::Character('a'), ctrl, &mut config);
+        assert_eq!(
+            editor.text_popover.as_ref().unwrap().input.selection(),
+            Some((0, 63))
+        );
+        let selected = editor.render_png(630.0, 450.0, 1.0, &config).unwrap();
+        assert_ne!(long, selected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_status_error_is_not_ellipsized() {
+        let dir = scratch("status-no-ellipsis");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let prefix = "a".repeat(25);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.error = Some(format!("{prefix}bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        let first = editor.render_png(300.0, 360.0, 1.0, &config).unwrap();
+        editor.error = Some(format!("{prefix}cccccccccccccccccccccccccccccccccccc"));
+        let second = editor.render_png(300.0, 360.0, 1.0, &config).unwrap();
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn colour_popover_uses_card_button_custom_height() {
+        let dir = scratch("popover-height");
+        let paths = env_paths(&dir);
+        let config = crate::config::open(&paths);
+        let mut state = crate::state::AnnotateState::for_paths(&paths);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.colour_popover_open = true;
+        editor.recent_chips = vec!["#8ab5f7".into(); 6];
+        let with_chips = editor.popover_layout(630.0, 450.0).colour.unwrap();
+        assert_eq!(with_chips.rect.height, 74.0);
+        editor.recent_chips.clear();
+        let empty = editor.popover_layout(630.0, 450.0).colour.unwrap();
+        assert_eq!(empty.rect.height, 48.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
