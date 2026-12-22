@@ -23,6 +23,7 @@ pub mod scroll;
 pub mod style;
 pub mod text;
 pub mod text_buffer;
+pub mod text_edit_menu;
 pub mod text_input;
 
 pub use button::{Button, ButtonState};
@@ -50,6 +51,11 @@ pub use scroll::ScrollState;
 pub use style::UiStyle;
 pub use text::{TextAlign, draw_text, draw_text_centered, measure_text};
 pub use text_buffer::TextBuffer;
+pub use text_edit_menu::{
+    PRIMARY_POINTER_BUTTON, SECONDARY_POINTER_BUTTON, SystemTextClipboard, TextClipboard,
+    TextEditArrow, TextEditCapabilities, TextEditCommand, TextEditMenu, TextEditMenuState,
+    TextEditMenuTheme, TextEditRow, TextEditRowKind, is_secondary, is_secondary_button,
+};
 pub use text_input::TextInput;
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,

@@ -59,6 +59,20 @@ impl TextBuffer {
         self.cursor = self.char_count();
     }
 
+    /// Selected text in character order.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        let text: String = self.text.chars().skip(start).take(end - start).collect();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Cut the selection, returning the removed text.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        self.delete_selection();
+        Some(text)
+    }
+
     pub fn clear_selection(&mut self) {
         self.anchor = None;
     }

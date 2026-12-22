@@ -73,6 +73,42 @@ impl TextInput {
         self.cursor = self.char_count();
     }
 
+    /// Selected text in character order.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        let text: String = self.text.chars().skip(start).take(end - start).collect();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Insert existing text at the cursor, replacing any selection.
+    pub fn insert_text(&mut self, text: &str) {
+        if self.selection().is_some() {
+            self.delete_selection();
+        }
+        let index = self.byte_index(self.cursor);
+        self.text.insert_str(index, text);
+        self.cursor += text.chars().count();
+        self.anchor = None;
+    }
+
+    /// Cut the selection, returning the removed text.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        self.delete_selection();
+        Some(text)
+    }
+
+    pub fn set_cursor(&mut self, cursor: usize) {
+        self.cursor = cursor.min(self.char_count());
+        self.anchor = None;
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
+        let count = self.char_count();
+        self.anchor = Some(anchor.min(count));
+        self.cursor = cursor.min(count);
+    }
+
     pub fn clear_selection(&mut self) {
         self.anchor = None;
     }
@@ -180,11 +216,64 @@ impl TextInput {
         changed
     }
 
-    /// Apply one editing key. Returns true when the text or cursor changed.
-    pub fn handle_key(&mut self, key: &Key, modifiers: &Modifiers) -> bool {
-        if modifiers.ctrl || modifiers.alt || modifiers.super_key {
+    fn set_anchor(&mut self, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+    }
+
+    fn extend_left(&mut self, extend: bool) -> bool {
+        if let Some((start, _)) = self.selection()
+            && !extend
+        {
+            self.cursor = start;
+            self.anchor = None;
+            return true;
+        }
+        if self.cursor == 0 {
             return false;
         }
+        self.set_anchor(extend);
+        self.cursor -= 1;
+        true
+    }
+
+    fn extend_right(&mut self, extend: bool) -> bool {
+        if let Some((_, end)) = self.selection()
+            && !extend
+        {
+            self.cursor = end;
+            self.anchor = None;
+            return true;
+        }
+        if self.cursor >= self.char_count() {
+            return false;
+        }
+        self.set_anchor(extend);
+        self.cursor += 1;
+        true
+    }
+
+    /// Apply one editing key. Returns true when the text or cursor changed.
+    pub fn handle_key(&mut self, key: &Key, modifiers: &Modifiers) -> bool {
+        if modifiers.alt || modifiers.super_key {
+            return false;
+        }
+        if modifiers.ctrl {
+            return match key {
+                Key::Character('a') | Key::Character('A') => {
+                    let before = (self.cursor, self.anchor);
+                    self.select_all();
+                    before != (self.cursor, self.anchor)
+                }
+                _ => false,
+            };
+        }
+        let extend = modifiers.shift;
         match key {
             Key::Character(ch) if !ch.is_control() => {
                 self.insert_char(*ch);
@@ -192,10 +281,21 @@ impl TextInput {
             }
             Key::Backspace => self.backspace(),
             Key::Delete => self.delete(),
-            Key::Left => self.move_left(),
-            Key::Right => self.move_right(),
-            Key::Home => self.move_home(),
-            Key::End => self.move_end(),
+            Key::Left => self.extend_left(extend),
+            Key::Right => self.extend_right(extend),
+            Key::Home => {
+                let changed = self.cursor != 0;
+                self.set_anchor(extend);
+                self.cursor = 0;
+                changed
+            }
+            Key::End => {
+                let end = self.char_count();
+                let changed = self.cursor != end;
+                self.set_anchor(extend);
+                self.cursor = end;
+                changed
+            }
             _ => false,
         }
     }
