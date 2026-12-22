@@ -315,6 +315,8 @@ snapshot_portal() {
   local source="$2"
   local bundle="$3"
   reset_env
+  # Live Wayland GTK takes its font DPI from the settings portal (96 dpi).
+  sed -i "s/^gtk-xft-dpi=.*/gtk-xft-dpi=98304/" "$SCRATCH/config/gtk-4.0/settings.ini"
   bundle_renderer "$source" "$bundle"
   local raw="$SCRATCH/$scenario.bgra"
   local meta="$SCRATCH/$scenario.json"
@@ -384,6 +386,8 @@ snapshot_files() {
   local source="$2"
   local bundle="$3"
   reset_env
+  # Live Wayland GTK takes its font DPI from the settings portal (96 dpi).
+  sed -i "s/^gtk-xft-dpi=.*/gtk-xft-dpi=98304/" "$SCRATCH/config/gtk-4.0/settings.ini"
   bundle_renderer "$source" "$bundle"
   local raw="$SCRATCH/$scenario.bgra"
   local meta="$SCRATCH/$scenario.json"
@@ -560,7 +564,8 @@ for scenario in "${SCENARIOS[@]}"; do
       snapshot_broadway "$internal" \
         "$HARNESS/capture/render-v1-promptd.ts" \
         "$SCRATCH/render-v1-promptd.sh" \
-        "$scenario"
+        "$scenario" \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304
       ;;
     notifications-*)
       internal="${scenario#notifications-}"
@@ -619,6 +624,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$SCRATCH/render-v1-notes.sh" \
         "$scenario" \
         TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304 \
         TINSHELL_HOST_INSTANCE=shell \
         TINSHELL_SHELL=1
       ;;

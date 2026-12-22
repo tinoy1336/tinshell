@@ -42,7 +42,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all(&out)?;
     let style = NotesStyle {
-        font_size: 23.333333,
         text: Paint::from_rgb8(255, 255, 255, 1.0),
         caret: Paint::from_rgb8(255, 255, 255, 1.0),
         panel_radius: 0.0,

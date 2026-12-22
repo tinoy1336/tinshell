@@ -93,7 +93,6 @@ fn paths_at(dir: &Path) -> Paths {
 
 fn fixture_style() -> NotesStyle {
     NotesStyle {
-        font_size: 23.333333,
         text: Paint::from_rgb8(255, 255, 255, 1.0),
         caret: Paint::from_rgb8(255, 255, 255, 1.0),
         panel_radius: 0.0,

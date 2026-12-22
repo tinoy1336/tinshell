@@ -633,7 +633,14 @@ fn async_listing_discards_stale_results_and_reports_errors_and_monitor_reloads()
     assert!(app.wait_for_listings(Duration::from_secs(2)));
     let window = app.registry.get(id).unwrap();
     assert_eq!(window.rows.len(), 0);
-    assert_eq!(window.error.as_deref(), Some("No such file or directory"));
+    let expected: String = format!(
+        "Error opening directory '{}': No such file or directory",
+        missing.to_string_lossy()
+    )
+    .chars()
+    .take(140)
+    .collect();
+    assert_eq!(window.error.as_deref(), Some(expected.as_str()));
     assert_eq!(window.empty_text(), "cannot read this folder");
 
     app.open_path(Some(&work.to_string_lossy()));

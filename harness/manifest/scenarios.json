@@ -16104,7 +16104,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-listing.png",
-        "sha256": "73725efd09209a4938eaefa1543315be2d9943378c47746ff10e2caa2a7749d7",
+        "sha256": "8ef971445433d543fed17c371b297d5049aabaa04148f1b9b629bf3624028a2d",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16135,7 +16135,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-empty.png",
-        "sha256": "1463675dd1732325c83c809b6396ed327369caf332e42598f5e5b0e6e6580d3f",
+        "sha256": "dffeb83c2a3664e19bb1e8768d1e1a03453fe858fe91494ec6ab159bf274ac82",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16169,7 +16169,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-selected.png",
-        "sha256": "6b4bc1f162e9c3696d59ad7a69d83fe00a5cba1c43805f07919a646867671972",
+        "sha256": "91bd5cca2eead7a51c760ef9721a45233d1cadb47a7085788ce36458dc44a9d3",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16201,7 +16201,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-row-hover.png",
-        "sha256": "81f1b0f0526d48ea18319c77c1a7f2b30c2cb4230c6f72b2826bddc41c35fdbd",
+        "sha256": "131e6dad475277ea3be26eee4b77df5a63a79b7fe968aa097c2508c806cb8e0d",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16233,7 +16233,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-accept-enabled.png",
-        "sha256": "0668fba9a740015afab5d6e26b07a3d9d408b3a681d0e85d820bac1e74a8023d",
+        "sha256": "ea88769b5f6e8c8631d0e097a11058a8149b076d32c1cd412056c24073097714",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16266,7 +16266,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-accept-disabled.png",
-        "sha256": "e829c9f2252049038ee97e74cfb92276c36341f5790f6ab995dce59671e84e2b",
+        "sha256": "757a3135caf38dde54e45075b2e6189712dc354d2d2a0ea4553483cb773f2b86",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16298,7 +16298,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-cancel-hover.png",
-        "sha256": "3f88e619b2acb027bf1c62b7d69c8e0ebd671ea9c04aeaac6a1f097e2c08ac6a",
+        "sha256": "8557882abdab73552bcd2c5cdbbbc0bd9bcefcda47070bd023062359b8b04958",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16331,7 +16331,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-path-edit.png",
-        "sha256": "3bfb8bbab1934dd1a194f425cb5d1eb599f6e90f417271bf62c48efcca2971c0",
+        "sha256": "1f76ad6ee25eb7ea9f887368ee41f34ed679cb6612966fe2fcac73b4b0f14e7b",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16362,7 +16362,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-error.png",
-        "sha256": "abd20ca7a49354b3f0cc8031c9845cbd56e79e7d75d42cad69a9fa5ffc60b729",
+        "sha256": "7a08337aa46e30918525673cb8ee6358809a69294a5b09c11a16ea67e49d5567",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16397,7 +16397,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-scrolled.png",
-        "sha256": "95e979a2f7d5bf651372c6d481fe1b9d5e5e149b2550d64e32cac8bf9fd724fb",
+        "sha256": "f4fd8acc80386f7950a29007a2a933117dfcde102ae8c63c1a30bb420b528bdf",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16430,7 +16430,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/portal-save.png",
-        "sha256": "1adec7444b0d3948434b6a700f00da8278ebdf41187dc761c35a052ec9d74403",
+        "sha256": "50f47c97f0a36795e7195242d7b8beb9f16707923f7575b9ab9f8568cc27b8bb",
         "dimensions": "1260x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16461,7 +16461,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-empty.png",
-        "sha256": "0eaa6d631be9ffa7cb435d1b12f8d12e7706330acb2a315fdb1eb176f3104d50",
+        "sha256": "a646b13080af45f81cb8e052d5dd7746e3283444b7395619c834579b2d7cee69",
         "dimensions": "500x500",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16494,7 +16494,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-editing.png",
-        "sha256": "48cd651775e89f81d85c32f68b801e057b8ed36924f0fe6cea40a77f1be0d103",
+        "sha256": "3d698151835a31a88de246688ae6a82920fbde808994011251a43875e2f43dea",
         "dimensions": "500x500",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16651,7 +16651,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-window-small.png",
-        "sha256": "48cd651775e89f81d85c32f68b801e057b8ed36924f0fe6cea40a77f1be0d103",
+        "sha256": "3d698151835a31a88de246688ae6a82920fbde808994011251a43875e2f43dea",
         "dimensions": "500x500",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16683,7 +16683,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-window-large.png",
-        "sha256": "adb05aa6960a1a2356f4e5a8014e5fb853352db511a0667aac011c0e0320b461",
+        "sha256": "b4f15dc6c319bfb65fa7c65304123e4760bc7f8e20870507247fa81843f35471",
         "dimensions": "1040x840",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16719,7 +16719,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notes-scroll.png",
-        "sha256": "74111a55aa45293079f7ad74d430133ba728e3ae92ae81bc1b281f9d0b6b69c3",
+        "sha256": "61386a0e4a4aec6b1c50a40e8e8ee15ba5bdc8cf6dd790f9ad8db83241bb3d0f",
         "dimensions": "500x500",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16753,7 +16753,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-listing.png",
-        "sha256": "9e864ef2eb91bb8a196d98053f3bd24dac25467d84f46e7a2cf232b746bcd68c",
+        "sha256": "1bc219e400fb0dabf7a6e23dd99fde2f867c52ad708043d647db7ee85fd93696",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16787,7 +16787,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-empty.png",
-        "sha256": "3a42a57e6805bd74e1bb51c3547afa66eb42f64b27865cd19ab9aa27c7bffba4",
+        "sha256": "7c6d0cbf9cd4433dee855f5f74facf4b09524684f4371ee9c3dc9367696968d4",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16858,7 +16858,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-row-selected.png",
-        "sha256": "e4cc7e5b24561c5d81d0e520ea5d74a2f2e4dca795be60722153e91050eb63a6",
+        "sha256": "003840d668dc64de50ace8e267a8c826a6a5f1a99415f23fb5544eff2e3d97d7",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16893,7 +16893,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-row-hover.png",
-        "sha256": "9e864ef2eb91bb8a196d98053f3bd24dac25467d84f46e7a2cf232b746bcd68c",
+        "sha256": "1bc219e400fb0dabf7a6e23dd99fde2f867c52ad708043d647db7ee85fd93696",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16928,7 +16928,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-preview-side.png",
-        "sha256": "2c5223fd9994fc8fc175e13cbf23a6e34ad7a516a7f2730bc245185a677aadc5",
+        "sha256": "9027eb62e8914bcad5ecfb9ab728e8abf4dd2fea29dc5152233456700dd57326",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16963,7 +16963,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-preview-full.png",
-        "sha256": "5e4d1c13e80e74c9cc91879bbfa6527e4f0b27cc9a086c4a8b5b0599c2aa4137",
+        "sha256": "d038b19c7908edbc448824e332f7ecd0b58a7615bc18d9d4775767a8a463172d",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -16998,7 +16998,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-hidden-shown.png",
-        "sha256": "58664eb6907fd97e96163b47a4dc5774c3f6f1f7da3c288d05e206d5733dba56",
+        "sha256": "9c4aea059d8efc132298ac2bb7297923df44587d027eebb4d8cf951eec2c244d",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -17034,7 +17034,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-path-edit.png",
-        "sha256": "7e8f7a98f804a8f4d53a45b299284dd498d529ff22864220f4b2e6e00c0178a3",
+        "sha256": "4e9ac004385efa90e645e1f284c47be4e735df346ece332ac1af8f448111d440",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -17106,7 +17106,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/files-scrolled.png",
-        "sha256": "34838676aedc105d994a3921f2dac926f53580836fb43202c3c4e70c786427c4",
+        "sha256": "92cc704ed630999ed95e58732c7533657d81e32857a11891c6d4a08596f0200d",
         "dimensions": "1240x780",
         "status": "captured",
         "diff_tool": "pixdiff",

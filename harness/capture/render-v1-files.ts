@@ -114,13 +114,15 @@ async function warmSnapshot(): Promise<void> {
 
 await warmSnapshot()
 await delay(150)
+// Pin the breadcrumb scroller at its start; the v1 idle scroll races layout
+// and can leave the bar part-way scrolled on short paths.
 const pathScroller = findAll(
   win,
   (w) => w instanceof Gtk.ScrolledWindow && w.has_css_class("card-pathscroll"),
 )[0]
 const pathAdj = pathScroller?.get_hadjustment?.()
-if (pathAdj) pathAdj.set_value(pathAdj.get_upper())
-await delay(100)
+if (pathAdj) pathAdj.set_value(0)
+await delay(1200)
 
 if (scenario === "files-row-selected") {
   const view = findAll(win, (w) => w instanceof Gtk.ColumnView)[0]
