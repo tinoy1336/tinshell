@@ -1850,6 +1850,74 @@ mod tests {
     }
 
     #[test]
+    fn decoded_still_preview_hides_open_row_and_fills_the_viewport() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-files-render-still-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = HeadlessSurface::render_png(RenderTarget::new(40.0, 20.0, 1.0), |canvas| {
+            canvas.fill_rect(
+                Rect::new(0.0, 0.0, 40.0, 20.0),
+                Paint::new(0.8, 0.2, 0.2, 1.0),
+            );
+        })
+        .unwrap();
+        let image_path = dir.join("shot.png");
+        std::fs::write(&image_path, &png).unwrap();
+        let note_path = dir.join("note.txt");
+        std::fs::write(&note_path, b"hello").unwrap();
+        let mut options = sample_options();
+        options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 260,
+        };
+        let mut window = BrowserWindow::new(7, "/tmp/demo", options);
+        window.preview_session = PreviewSession { enabled: true };
+        let make = |name: &str, path: &std::path::Path, is_dir: bool, size: u64| -> DirEntry {
+            DirEntry {
+                name: name.into(),
+                display_name: name.into(),
+                path: path.to_string_lossy().into_owned(),
+                kind: if is_dir {
+                    crate::fs::EntryKind::Directory
+                } else {
+                    crate::fs::EntryKind::File
+                },
+                is_dir,
+                is_symlink: false,
+                is_executable: false,
+                hidden: false,
+                size,
+                modified_ms: 1_767_268_800_000,
+            }
+        };
+        window.items = vec![make("shot.png", &image_path, false, png.len() as u64)];
+        window.rerender();
+        assert!(matches!(
+            window.preview.content,
+            PreviewContent::Still { .. }
+        ));
+        let still_layout = compute_layout(&window);
+        let still_preview = still_layout.preview.as_ref().unwrap();
+        assert!(still_preview.open_button.is_none());
+        assert!(!window.preview.openable);
+        let still_view_height = still_preview.view.height;
+
+        window.items = vec![make("note.txt", &note_path, false, 5)];
+        window.rerender();
+        let plain_layout = compute_layout(&window);
+        let plain_preview = plain_layout.preview.as_ref().unwrap();
+        assert!(plain_preview.open_button.is_some());
+        assert!(plain_preview.view.height < still_view_height);
+        let image = render_rgba(&window, 1.0);
+        assert_eq!((image.0, image.1), (620, 390));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn loading_listing_is_blank_and_focused_header_draws_no_border() {
         let mut window = sample_window(false, 620.0, 390.0);
         let base = render_rgba(&window, 1.0);

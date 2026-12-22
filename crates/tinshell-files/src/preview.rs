@@ -171,6 +171,9 @@ impl PreviewView {
                     }
                     self.content = PreviewContent::Still { png, width, height };
                     self.details = file_details(&entry.path, kind, Some((width, height)));
+                    // A decoded still fills the pane's action slot, matching
+                    // the shared media pane that hides the open row.
+                    self.openable = false;
                     return;
                 }
                 Err(_) => {
@@ -503,6 +506,22 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "type" && row.value == "image/png")
         );
+        assert!(!view.openable, "decoded stills hide the open action");
+        let plain = DirEntry {
+            name: "note.txt".into(),
+            display_name: "note.txt".into(),
+            path: dir.join("note.txt").to_string_lossy().into_owned(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: 5,
+            modified_ms: 1000,
+        };
+        std::fs::write(&plain.path, b"hello").unwrap();
+        view.follow(Some(&plain));
+        assert!(view.openable, "plain files keep the open action");
         let video = file_details("/tmp/clip.mp4", MediaKind::Video, None);
         assert!(
             video
