@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
-use tinshell_ui::{Key, Modifiers, TextBuffer};
+use tinshell_ui::{Key, Modifiers, TextBuffer, TextEditMenu, TextEditMenuState};
 
 use crate::config;
 use crate::history::{
@@ -242,6 +242,8 @@ pub struct NoteEditor {
     scroll_offset: f64,
     saving_token: Option<u64>,
     drag_anchor: Option<usize>,
+    blink_origin_ms: u64,
+    context_menu: Option<TextEditMenuState>,
 }
 
 impl NoteEditor {
@@ -292,6 +294,8 @@ impl NoteEditor {
             scroll_offset: 0.0,
             saving_token: None,
             drag_anchor: None,
+            blink_origin_ms: now_ms,
+            context_menu: None,
         }
     }
 
@@ -339,6 +343,115 @@ impl NoteEditor {
         self.focused
     }
 
+    pub fn blink_origin_ms(&self) -> u64 {
+        self.blink_origin_ms
+    }
+
+    pub fn reset_blink(&mut self, now_ms: u64) {
+        self.blink_origin_ms = now_ms;
+    }
+
+    /// Earliest cursor-blink frame deadline while focused without selection.
+    pub fn blink_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.torn || !self.focused || self.restoring || self.buffer.selection().is_some() {
+            return None;
+        }
+        crate::render::caret_blink_next_deadline(now_ms, self.blink_origin_ms)
+    }
+
+    pub fn context_menu(&self) -> Option<&TextEditMenuState> {
+        self.context_menu.as_ref()
+    }
+
+    pub fn context_menu_mut(&mut self) -> Option<&mut TextEditMenuState> {
+        self.context_menu.as_mut()
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    /// Build the context menu geometry for the current window size.
+    pub fn context_menu_layout(
+        &self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> Option<TextEditMenu> {
+        self.context_menu.as_ref().map(|state| {
+            TextEditMenu::layout(
+                state,
+                tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                style.text_edit_menu_theme(),
+            )
+        })
+    }
+
+    /// Open the edit context menu at a pointer point.
+    pub fn open_context_menu(&mut self, width: f64, height: f64, x: f64, y: f64, can_paste: bool) {
+        if self.torn {
+            return;
+        }
+        let has_selection = self.buffer.selection().is_some();
+        let has_text = !self.buffer.text().is_empty();
+        let capabilities =
+            tinshell_ui::TextEditCapabilities::from_text(has_selection, has_text, true, can_paste);
+        let _ = (width, height);
+        self.context_menu = Some(TextEditMenuState::new(
+            tinshell_draw::Point::new(x, y),
+            capabilities,
+        ));
+    }
+
+    /// Selected text as a plain string.
+    pub fn selected_text(&self) -> Option<String> {
+        self.buffer.selected_text()
+    }
+
+    /// Cut the current selection and record the edit.
+    pub fn cut_selection(&mut self, now_ms: u64) -> Option<String> {
+        if self.torn {
+            return None;
+        }
+        let text = self.buffer.cut_selection()?;
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        Some(text)
+    }
+
+    /// Delete the current selection and record the edit.
+    pub fn delete_selection(&mut self, now_ms: u64) -> bool {
+        if self.torn || !self.buffer.delete_selection() {
+            return false;
+        }
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        true
+    }
+
+    /// Insert clipboard text at the caret and record the edit.
+    pub fn paste_text(&mut self, text: &str, now_ms: u64) -> bool {
+        if self.torn || text.is_empty() {
+            return false;
+        }
+        let before = self.buffer.text().to_string();
+        self.buffer.insert_str(text);
+        if self.buffer.text() == before {
+            return false;
+        }
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        true
+    }
+
+    /// Select the whole buffer.
+    pub fn select_all_text(&mut self) {
+        self.buffer.select_all();
+    }
+
     pub fn save_deadline(&self) -> Option<u64> {
         self.save_deadline
     }
@@ -362,6 +475,12 @@ impl NoteEditor {
 
     pub fn focus_text(&mut self) {
         self.focused = true;
+    }
+
+    /// Focus the text view and restart the cursor blink timer.
+    pub fn focus_text_at(&mut self, now_ms: u64) {
+        self.focused = true;
+        self.reset_blink(now_ms);
     }
 
     pub fn blur_text(&mut self) {
@@ -438,6 +557,7 @@ impl NoteEditor {
         }
         self.on_user_edit(now_ms);
         self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
         true
     }
 
@@ -587,6 +707,7 @@ impl NoteEditor {
                 _ => {}
             }
         }
+        self.reset_blink(now_ms);
         let before = self.buffer.text().to_string();
         let changed = self.buffer.handle_key(&key, &modifiers);
         if !changed {

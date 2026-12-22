@@ -2,7 +2,7 @@
 
 use cairo::ImageSurface;
 use tinshell_draw::{Canvas, CornerRadii, Frost, Paint, Rect, TextStyle, TextStyleWeight};
-use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, TextEditMenu, TextEditMenuState, UiError};
 
 use crate::editor::NoteEditor;
 use crate::style::NotesStyle;
@@ -13,6 +13,12 @@ pub const SCROLLBAR_WIDTH: f64 = 2.0;
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
 pub const CARET_WIDTH: f64 = 2.0;
+/// GTK gtk-cursor-blink-time cycle length in milliseconds.
+pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
+/// Half-cycle delay before the initial fade-out begins.
+pub const CARET_BLINK_HALF_MS: u64 = 600;
+/// GTK gtk-cursor-blink-timeout stop threshold in milliseconds.
+pub const CARET_BLINK_TIMEOUT_MS: u64 = 10_000;
 
 /// Text and interaction inputs for one rendered note frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +31,8 @@ pub struct NoteRenderInput {
     pub pad_opacity: f64,
     pub scroll_offset: f64,
     pub now_ms: u64,
+    pub blink_origin_ms: u64,
+    pub context_menu: Option<TextEditMenuState>,
 }
 
 impl NoteRenderInput {
@@ -38,8 +46,58 @@ impl NoteRenderInput {
             pad_opacity: editor.pad_opacity(now_ms),
             scroll_offset: editor.scroll_offset(),
             now_ms,
+            blink_origin_ms: editor.blink_origin_ms(),
+            context_menu: editor.context_menu().cloned(),
         }
     }
+}
+
+/// GTK cursor blink alpha for the current time and last interaction origin.
+pub fn caret_blink_alpha(now_ms: u64, origin_ms: u64) -> f64 {
+    let elapsed = now_ms.saturating_sub(origin_ms);
+    if elapsed > CARET_BLINK_TIMEOUT_MS {
+        return 1.0;
+    }
+    if elapsed < CARET_BLINK_HALF_MS {
+        return 1.0;
+    }
+    let phase = ((elapsed - CARET_BLINK_HALF_MS) % CARET_BLINK_CYCLE_MS) as f64
+        / CARET_BLINK_CYCLE_MS as f64;
+    if phase < 0.25 {
+        1.0
+    } else if phase < 0.5 {
+        1.0 - 4.0 * (phase - 0.25)
+    } else if phase < 0.75 {
+        0.0
+    } else {
+        4.0 * (phase - 0.75)
+    }
+}
+
+/// Next frame deadline for the cursor blink while a caret can blink.
+pub fn caret_blink_next_deadline(now_ms: u64, origin_ms: u64) -> Option<u64> {
+    let end = origin_ms.saturating_add(CARET_BLINK_TIMEOUT_MS);
+    if now_ms >= end {
+        return None;
+    }
+    let fade_start = origin_ms.saturating_add(CARET_BLINK_HALF_MS + 300);
+    if now_ms < origin_ms.saturating_add(CARET_BLINK_HALF_MS) {
+        return Some(fade_start.min(end));
+    }
+    let since_half = now_ms - origin_ms - CARET_BLINK_HALF_MS;
+    let cycles = since_half / CARET_BLINK_CYCLE_MS;
+    let base = origin_ms + CARET_BLINK_HALF_MS + cycles * CARET_BLINK_CYCLE_MS;
+    let phase = (now_ms - base) as f64 / CARET_BLINK_CYCLE_MS as f64;
+    let next = if phase < 0.25 {
+        base + CARET_BLINK_CYCLE_MS / 4
+    } else if phase < 0.5 {
+        now_ms.saturating_add(16)
+    } else if phase < 0.75 {
+        base + CARET_BLINK_CYCLE_MS * 3 / 4
+    } else {
+        now_ms.saturating_add(16)
+    };
+    Some(next.min(end))
 }
 
 /// Computed note window geometry in logical pixels.
@@ -58,6 +116,8 @@ pub struct NoteRenderGeometry {
     pub line_height: f64,
     pub frost: Option<Frost>,
     pub pad_opacity: f64,
+    pub caret_opacity: f64,
+    pub menu: Option<Rect>,
 }
 
 struct TextMetrics {
@@ -232,8 +292,8 @@ fn metrics_with_canvas(
     let (paragraphs, content_height) =
         build_paragraphs(canvas, &input.text, style, wrap_width, natural_line_height);
     let selection = selection_rects(&paragraphs, &input.text, input.selection);
-    let caret = input
-        .focused
+    let has_selection = input.selection.is_some_and(|(start, end)| start < end);
+    let caret = (input.focused && !has_selection)
         .then(|| caret_rect(&paragraphs, &input.text, input.cursor, caret_height));
     let line_count: usize = paragraphs
         .iter()
@@ -316,13 +376,31 @@ pub fn note_geometry(
             rect.height,
         )
     };
-    let caret = (!input.restoring && input.focused).then(|| {
+    let has_selection = input.selection.is_some_and(|(start, end)| start < end);
+    let caret_opacity = if input.restoring || has_selection {
+        0.0
+    } else {
+        caret_blink_alpha(input.now_ms, input.blink_origin_ms)
+    };
+    let caret = (!input.restoring && caret_opacity > 0.0).then(|| {
         transform(
             metrics
                 .caret
                 .unwrap_or(Rect::new(0.0, 0.0, CARET_WIDTH, metrics.line_height)),
         )
     });
+    let menu = if input.restoring {
+        None
+    } else {
+        input.context_menu.as_ref().map(|state| {
+            TextEditMenu::layout(
+                state,
+                Rect::new(0.0, 0.0, width, height),
+                style.text_edit_menu_theme(),
+            )
+            .rect
+        })
+    };
     let selection = if input.restoring {
         Vec::new()
     } else {
@@ -352,6 +430,8 @@ pub fn note_geometry(
         line_height: metrics.line_height,
         frost,
         pad_opacity,
+        caret_opacity,
+        menu,
     }
 }
 
@@ -359,8 +439,18 @@ fn draw_selection(canvas: &Canvas, rect: Rect, colour: Paint) {
     canvas.fill_rect(rect, colour);
 }
 
-fn draw_caret(canvas: &Canvas, rect: Rect, style: &NotesStyle) {
+fn draw_caret(canvas: &Canvas, rect: Rect, style: &NotesStyle, opacity: f64) {
+    if opacity >= 0.999 {
+        canvas.fill_rect(rect, style.caret);
+        return;
+    }
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.push_group();
     canvas.fill_rect(rect, style.caret);
+    let _ = cr.pop_group_to_source();
+    let _ = cr.paint_with_alpha(opacity.clamp(0.0, 1.0));
+    let _ = cr.restore();
 }
 
 fn draw_scrollbar(canvas: &Canvas, geometry: &NoteRenderGeometry, style: &NotesStyle) {
@@ -425,6 +515,17 @@ pub fn render_note(
     height: f64,
 ) -> NoteRenderGeometry {
     let geometry = note_geometry(style, input, width, height);
+    let menu_layout = if input.restoring {
+        None
+    } else {
+        input.context_menu.as_ref().map(|state| {
+            TextEditMenu::layout(
+                state,
+                Rect::new(0.0, 0.0, width, height),
+                style.text_edit_menu_theme(),
+            )
+        })
+    };
     if !input.restoring {
         canvas.fill_rounded_rect(
             geometry.card,
@@ -436,6 +537,9 @@ pub fn render_note(
         || geometry.viewport.width <= 0.0
         || geometry.viewport.height <= 0.0
     {
+        if let Some(menu) = &menu_layout {
+            menu.draw(canvas);
+        }
         return geometry;
     }
     let viewport = geometry.viewport;
@@ -464,7 +568,7 @@ pub fn render_note(
             );
         }
         if let Some(caret) = geometry.caret {
-            draw_caret(group, caret, style);
+            draw_caret(group, caret, style, geometry.caret_opacity);
         }
         let _ = context.restore();
         draw_scrollbar(group, &geometry, style);
@@ -473,6 +577,9 @@ pub fn render_note(
         draw_content(canvas);
     } else {
         canvas.paint_group(geometry.pad_opacity, draw_content);
+    }
+    if let Some(menu) = &menu_layout {
+        menu.draw(canvas);
     }
     geometry
 }
@@ -539,7 +646,50 @@ mod tests {
             pad_opacity: 1.0,
             scroll_offset: 0.0,
             now_ms: 0,
+            blink_origin_ms: 0,
+            context_menu: None,
         }
+    }
+
+    #[test]
+    fn caret_blink_follows_gtk_cycle_fade_and_stops_after_timeout() {
+        assert_eq!(caret_blink_alpha(0, 0), 1.0);
+        assert_eq!(caret_blink_alpha(899, 0), 1.0);
+        assert!((caret_blink_alpha(1050, 0) - 0.5).abs() < 1e-6);
+        assert_eq!(caret_blink_alpha(1200, 0), 0.0);
+        assert_eq!(caret_blink_alpha(1500, 0), 0.0);
+        assert!((caret_blink_alpha(1650, 0) - 0.5).abs() < 1e-6);
+        assert_eq!(caret_blink_alpha(1800, 0), 1.0);
+        assert_eq!(caret_blink_alpha(10_001, 0), 1.0);
+        assert_eq!(caret_blink_next_deadline(0, 0), Some(900));
+        assert_eq!(caret_blink_next_deadline(900, 0), Some(916));
+        assert_eq!(caret_blink_next_deadline(1200, 0), Some(1500));
+        assert_eq!(caret_blink_next_deadline(10_000, 0), None);
+    }
+
+    #[test]
+    fn selection_hides_caret_and_menu_geometry_draws_over_content() {
+        let style = style();
+        let mut frame = input("alpha beta");
+        frame.selection = Some((0, 5));
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(geometry.caret.is_none());
+        assert_eq!(geometry.caret_opacity, 0.0);
+        frame.selection = None;
+        frame.context_menu = Some(TextEditMenuState::new(
+            tinshell_draw::Point::new(40.0, 30.0),
+            tinshell_ui::TextEditCapabilities::from_text(true, true, true, true),
+        ));
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(geometry.menu.is_some());
+        let bytes = render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 1.0)).unwrap();
+        let plain = render_note_png(
+            &style,
+            &input("alpha beta"),
+            RenderTarget::new(250.0, 250.0, 1.0),
+        )
+        .unwrap();
+        assert_ne!(bytes, plain);
     }
 
     #[test]
@@ -598,12 +748,15 @@ mod tests {
         assert!(selection.x >= 8.0);
         assert!(selection.width > 0.0);
         assert!(selection.height > 0.0);
-        let caret = geometry.caret.unwrap();
+        assert!(geometry.caret.is_none());
+        frame.selection = None;
+        let caret = note_geometry(&style, &frame, 250.0, 250.0).caret.unwrap();
         assert!(caret.x > selection.x);
         assert_eq!(caret.width, CARET_WIDTH);
         frame.selection = Some((2, 16));
         let multiline = note_geometry(&style, &frame, 250.0, 250.0);
         assert_eq!(multiline.selection.len(), 2);
+        assert!(multiline.caret.is_none());
         frame.focused = false;
         let unfocused = note_geometry(&style, &frame, 250.0, 250.0);
         assert!(unfocused.caret.is_none());

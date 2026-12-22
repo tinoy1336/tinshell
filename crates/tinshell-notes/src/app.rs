@@ -10,7 +10,10 @@ use tinshell_app::{
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
-use tinshell_ui::{Key, Modifiers, RenderTarget};
+use tinshell_ui::{
+    Key, Modifiers, RenderTarget, SystemTextClipboard, TextClipboard, TextEditCommand,
+    is_secondary_button,
+};
 use tinshell_window::{WindowAppId, WindowSpec};
 
 use crate::commands;
@@ -57,6 +60,7 @@ pub struct NotesApp {
     pub cold_start: ColdStart,
     pub hypr: Box<dyn HyprlandBridge>,
     pub prompter: Box<dyn NotePrompter>,
+    pub clipboard: Box<dyn TextClipboard>,
     pub quit_when_empty: bool,
     pub quit_requested: bool,
     unload_requested: bool,
@@ -79,6 +83,7 @@ impl NotesApp {
             cold_start: ColdStart::new(),
             hypr: Box::new(SystemHyprland::default()),
             prompter: Box::new(prompter),
+            clipboard: Box::new(SystemTextClipboard),
             quit_when_empty: false,
             quit_requested: false,
             unload_requested: false,
@@ -135,6 +140,10 @@ impl NotesApp {
         self.prompter = prompter;
     }
 
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn TextClipboard>) {
+        self.clipboard = clipboard;
+    }
+
     pub fn app_id(&self) -> String {
         self.env.identity.app_id(WindowAppId::Notes)
     }
@@ -171,6 +180,9 @@ impl NotesApp {
         let mut next = self.cold_start.deadline();
         for window in &self.windows {
             if let Some(deadline) = window.editor.save_deadline() {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
+            if let Some(deadline) = window.editor.blink_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
@@ -338,8 +350,9 @@ impl NotesApp {
     }
 
     pub fn focus_note(&mut self, path: &str) {
+        let now = self.now;
         if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
-            window.editor.focus_text();
+            window.editor.focus_text_at(now);
         }
     }
 
@@ -533,6 +546,146 @@ impl NotesApp {
         self.session.debug_state()
     }
 
+    /// Apply one edit context-menu command to an open note.
+    pub fn invoke_context_command(
+        &mut self,
+        path: &str,
+        command: TextEditCommand,
+        now_ms: u64,
+    ) -> bool {
+        let Some(index) = self.window_index(path) else {
+            return false;
+        };
+        let mut changed = false;
+        let mut handled = false;
+        match command {
+            TextEditCommand::Cut => {
+                if let Some(text) = self.windows[index].editor.cut_selection(now_ms) {
+                    self.clipboard.write_text(&text);
+                    changed = true;
+                    handled = true;
+                }
+            }
+            TextEditCommand::Copy => {
+                if let Some(text) = self.windows[index].editor.selected_text() {
+                    self.clipboard.write_text(&text);
+                    handled = true;
+                }
+            }
+            TextEditCommand::Paste => {
+                if let Some(text) = self.clipboard.read_text() {
+                    changed = self.windows[index].editor.paste_text(&text, now_ms);
+                    handled = changed;
+                }
+            }
+            TextEditCommand::Delete => {
+                changed = self.windows[index].editor.delete_selection(now_ms);
+                handled = changed;
+            }
+            TextEditCommand::SelectAll => {
+                self.windows[index].editor.select_all_text();
+                handled = true;
+            }
+        }
+        self.windows[index].editor.close_context_menu();
+        if changed {
+            let title = self.windows[index].editor.title().to_string();
+            if self.windows[index].frame.title() != title {
+                self.windows[index].frame.set_title(title.clone());
+                self.session.update_title(path, &title);
+            }
+        }
+        handled
+    }
+
+    fn menu_command_at(&self, path: &str, x: f64, y: f64) -> Option<(TextEditCommand, bool)> {
+        let window = self.windows.iter().find(|window| window.path == path)?;
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let (width, height) = config::window_size(&self.config);
+        let menu = window.editor.context_menu_layout(&style, width, height)?;
+        let row = menu.row_at(tinshell_draw::Point::new(x, y))?;
+        Some((
+            row,
+            menu.command_at(tinshell_draw::Point::new(x, y)) == Some(row),
+        ))
+    }
+
+    fn menu_contains(&self, path: &str, x: f64, y: f64) -> bool {
+        let Some(window) = self.windows.iter().find(|window| window.path == path) else {
+            return false;
+        };
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let (width, height) = config::window_size(&self.config);
+        window
+            .editor
+            .context_menu_layout(&style, width, height)
+            .is_some_and(|menu| menu.contains(tinshell_draw::Point::new(x, y)))
+    }
+
+    fn context_menu_key(&mut self, path: &str, key: Key, now_ms: u64) -> Option<NoteKeyAction> {
+        let has_menu = self
+            .editor_for(path)
+            .is_some_and(|editor| editor.context_menu().is_some());
+        if !has_menu {
+            return None;
+        }
+        match key {
+            Key::Escape => {
+                self.editor_for_mut(path)?.close_context_menu();
+                Some(NoteKeyAction::Handled)
+            }
+            Key::Up | Key::Down => {
+                let style = crate::style::NotesStyle::from_store(&self.config);
+                let (width, height) = config::window_size(&self.config);
+                let editor = self.editor_for_mut(path)?;
+                let layout = editor.context_menu_layout(&style, width, height)?;
+                let enabled: Vec<TextEditCommand> = layout
+                    .rows
+                    .iter()
+                    .filter(|row| row.enabled)
+                    .filter_map(|row| match row.kind {
+                        tinshell_ui::TextEditRowKind::Command(command) => Some(command),
+                        tinshell_ui::TextEditRowKind::Separator => None,
+                    })
+                    .collect();
+                if enabled.is_empty() {
+                    return Some(NoteKeyAction::Handled);
+                }
+                let current = editor
+                    .context_menu()
+                    .and_then(|state| state.hovered)
+                    .and_then(|hovered| enabled.iter().position(|item| *item == hovered));
+                let next = match (key, current) {
+                    (Key::Down, Some(index)) => (index + 1) % enabled.len(),
+                    (Key::Down, None) => 0,
+                    (Key::Up, Some(index)) => (index + enabled.len() - 1) % enabled.len(),
+                    (Key::Up, None) => enabled.len() - 1,
+                    _ => 0,
+                };
+                if let Some(state) = editor.context_menu_mut() {
+                    state.hovered = Some(enabled[next]);
+                }
+                Some(NoteKeyAction::Handled)
+            }
+            Key::Enter => {
+                let command = self
+                    .editor_for(path)
+                    .and_then(|editor| editor.context_menu())
+                    .and_then(|state| state.hovered);
+                if let Some(command) = command {
+                    self.invoke_context_command(path, command, now_ms);
+                } else {
+                    self.editor_for_mut(path)?.close_context_menu();
+                }
+                Some(NoteKeyAction::Handled)
+            }
+            _ => {
+                self.editor_for_mut(path)?.close_context_menu();
+                None
+            }
+        }
+    }
+
     /// Route one key press into an open note and run its chord actions.
     pub fn handle_note_key(
         &mut self,
@@ -541,6 +694,9 @@ impl NotesApp {
         modifiers: Modifiers,
         now_ms: u64,
     ) -> NoteKeyAction {
+        if let Some(action) = self.context_menu_key(path, key, now_ms) {
+            return action;
+        }
         let Some(index) = self.window_index(path) else {
             return NoteKeyAction::Ignored;
         };
@@ -752,20 +908,113 @@ impl WindowApplication for NotesApp {
             }
             WindowEvent::Pointer { kind, x, y, .. } => {
                 let (width, height) = config::window_size(&self.config);
+                let menu_open = self
+                    .editor_for(path)
+                    .is_some_and(|editor| editor.context_menu().is_some());
+                if menu_open {
+                    match kind {
+                        PointerKind::Motion | PointerKind::Enter => {
+                            let style = crate::style::NotesStyle::from_store(&self.config);
+                            let Some(index) = self.window_index(path) else {
+                                return;
+                            };
+                            let hovered = self.windows[index]
+                                .editor
+                                .context_menu_layout(&style, width, height)
+                                .and_then(|menu| {
+                                    menu.command_at(tinshell_draw::Point::new(*x, *y))
+                                });
+                            if let Some(state) = self.windows[index].editor.context_menu_mut() {
+                                state.hovered = hovered;
+                            }
+                            return;
+                        }
+                        PointerKind::Press(button) if *button == 0x110 => {
+                            let inside = self.menu_contains(path, *x, *y);
+                            if !inside && let Some(index) = self.window_index(path) {
+                                self.windows[index].editor.close_context_menu();
+                            }
+                            if !inside {
+                                return;
+                            }
+                            let command = self.menu_command_at(path, *x, *y);
+                            if let Some(index) = self.window_index(path)
+                                && let Some(state) = self.windows[index].editor.context_menu_mut()
+                            {
+                                state.pressed = command
+                                    .and_then(|(command, enabled)| enabled.then_some(command));
+                                state.hovered = state.pressed;
+                            }
+                            return;
+                        }
+                        PointerKind::Release(button) if *button == 0x110 => {
+                            let command = self.menu_command_at(path, *x, *y);
+                            let pressed = self
+                                .editor_for(path)
+                                .and_then(|editor| editor.context_menu())
+                                .and_then(|state| state.pressed);
+                            let chosen = match (pressed, command) {
+                                (Some(pressed), Some((command, true))) if pressed == command => {
+                                    Some(command)
+                                }
+                                _ => None,
+                            };
+                            if let Some(command) = chosen {
+                                self.invoke_context_command(path, command, self.now);
+                            } else if let Some(index) = self.window_index(path)
+                                && let Some(state) = self.windows[index].editor.context_menu_mut()
+                            {
+                                state.pressed = None;
+                            }
+                            return;
+                        }
+                        PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+                            let style = crate::style::NotesStyle::from_store(&self.config);
+                            let Some(index) = self.window_index(path) else {
+                                return;
+                            };
+                            let input = crate::render::NoteRenderInput::from_editor(
+                                &self.windows[index].editor,
+                                self.now,
+                            );
+                            let geometry =
+                                crate::render::note_geometry(&style, &input, width, height);
+                            self.windows[index].editor.scroll_by(
+                                dy * 48.0,
+                                geometry.content_height,
+                                geometry.viewport.height,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(index) = self.window_index(path) {
                     match kind {
+                        PointerKind::Press(button) if is_secondary_button(*button) => {
+                            let can_paste = self.clipboard.read_text().is_some();
+                            self.windows[index]
+                                .editor
+                                .open_context_menu(width, height, *x, *y, can_paste);
+                        }
                         PointerKind::Press(button) if *button == 0x110 => {
+                            if self.windows[index].editor.context_menu().is_some() {
+                                self.windows[index].editor.close_context_menu();
+                                return;
+                            }
                             let style = crate::style::NotesStyle::from_store(&self.config);
                             self.windows[index]
                                 .editor
                                 .begin_drag_select(&style, width, height, *x, *y);
                             self.focus_note(path);
+                            self.windows[index].editor.reset_blink(self.now);
                         }
                         PointerKind::Motion if self.windows[index].editor.is_dragging_text() => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
                             self.windows[index]
                                 .editor
                                 .drag_select_to(&style, width, height, *x, *y);
+                            self.windows[index].editor.reset_blink(self.now);
                         }
                         PointerKind::Release(button) if *button == 0x110 => {
                             self.windows[index].editor.end_drag_select();
@@ -951,6 +1200,118 @@ mod tests {
         assert_eq!(
             app.editor_for(&path).unwrap().buffer().selection(),
             Some((3, 8))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct FakeClipboard(std::rc::Rc<std::cell::RefCell<Option<String>>>);
+
+    impl TextClipboard for FakeClipboard {
+        fn read_text(&mut self) -> Option<String> {
+            self.0.borrow().clone()
+        }
+
+        fn write_text(&mut self, text: &str) {
+            *self.0.borrow_mut() = Some(text.to_string());
+        }
+    }
+
+    #[test]
+    fn context_menu_opens_on_secondary_click_and_runs_clipboard_commands() {
+        let dir = scratch("menu");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
+        app.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "alpha beta", 1);
+        let (width, height) = config::window_size(&app.config);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let menu = app.windows[0]
+            .editor
+            .context_menu_layout(&style, width, height)
+            .expect("menu open");
+        assert_eq!(menu.rows.len(), 6);
+        assert!(!menu.rows[0].enabled);
+        assert!(menu.rows[2].enabled);
+        assert!(menu.rows[5].enabled);
+
+        let command = tinshell_ui::TextEditCommand::SelectAll;
+        let row = menu
+            .rows
+            .iter()
+            .find(
+                |row| matches!(row.kind, tinshell_ui::TextEditRowKind::Command(c) if c == command),
+            )
+            .unwrap();
+        let point = (row.hit.x + 4.0, row.hit.y + row.hit.height / 2.0);
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), point.0, point.1),
+        );
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Release(0x110), point.0, point.1),
+        );
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((0, 10))
+        );
+
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Copy, 2));
+        assert_eq!(clipboard.borrow().as_deref(), Some("alpha beta"));
+        assert!(app.editor_for(&path).unwrap().context_menu().is_none());
+
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Delete, 3));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "");
+
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 4));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "alpha beta");
+
+        *clipboard.borrow_mut() = None;
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        let menu = app.windows[0]
+            .editor
+            .context_menu_layout(&style, width, height)
+            .unwrap();
+        assert!(!menu.rows[2].enabled);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 1.0, 1.0));
+        assert!(app.editor_for(&path).unwrap().context_menu().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn caret_blink_schedules_frames_and_stops_with_selection_or_timeout() {
+        let dir = scratch("blink");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "abc", 0);
+        app.tick(100);
+        assert_eq!(
+            app.editor_for(&path).unwrap().blink_deadline(100),
+            Some(900)
+        );
+        app.editor_for_mut(&path).unwrap().buffer_mut().select_all();
+        assert!(app.editor_for(&path).unwrap().blink_deadline(100).is_none());
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .clear_selection();
+        assert_eq!(
+            app.editor_for(&path).unwrap().blink_deadline(100),
+            Some(900)
+        );
+        app.tick(10_200);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .blink_deadline(10_200)
+                .is_none()
         );
         let _ = std::fs::remove_dir_all(dir);
     }

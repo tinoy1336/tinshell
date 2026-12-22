@@ -24,6 +24,8 @@ fn input(text: &str, scroll_offset: f64) -> NoteRenderInput {
         pad_opacity: 1.0,
         scroll_offset,
         now_ms: 0,
+        blink_origin_ms: 0,
+        context_menu: None,
     }
 }
 
