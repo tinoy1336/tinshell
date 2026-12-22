@@ -542,6 +542,8 @@ impl LauncherApp {
         let eval = self.now_ms();
         let root = self.tree_root();
         self.window.anim_clock_ms = self.host_now_ms;
+        self.window
+            .set_card_width(crate::config::card_width(&self.config, self.monitor_width));
         let ctx = Self::context_for(
             &self.config,
             &self.env,
@@ -603,6 +605,8 @@ impl LauncherApp {
             return;
         };
         self.window.anim_clock_ms = self.host_now_ms;
+        self.window
+            .set_card_width(crate::config::card_width(&self.config, self.monitor_width));
         self.window.busy = true;
         if let Some(query) = work.py_query.clone() {
             let timeout = config::calc_timeout_ms(&self.config);
@@ -844,6 +848,8 @@ impl LauncherApp {
         }
         if matches!(outcome, crate::window::KeyOutcome::Hide) {
             self.flush_records();
+        } else {
+            self.window.reset_cursor_blink(self.host_now_ms);
         }
         self.persist_history();
         outcome

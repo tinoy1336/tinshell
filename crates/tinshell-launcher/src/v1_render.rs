@@ -5,6 +5,7 @@ use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight
 use tinshell_ui::geometry::Size;
 
 use crate::config;
+use crate::row_caps::{CAP_PX_DESC, CAP_PX_TITLE, ROW_CHROME, cap_chars, text_budget};
 use crate::types::{EmojiEntry, LauncherRow};
 use crate::window::{LauncherLayout, LauncherWindow, RowSlot};
 
@@ -22,49 +23,158 @@ const FAMILY: &str = "JetBrainsMono Nerd Font";
 const GAP: f64 = 6.0;
 const ENTRY_H: f64 = 36.0;
 const ROW_H: f64 = 42.0;
-const PREVIEW_H: f64 = 55.0;
+const PREVIEW_BASE_H: f64 = 29.0;
+const PREVIEW_LINE_H: f64 = 13.0;
+const PREVIEW_MAX_LINES: usize = 4;
+const PREVIEW_TEXT_INSET: f64 = 50.0;
+const PENDING_ROW_MARGIN: f64 = 6.0;
 const EMOJI_CELL_W: f64 = 144.0;
 const EMOJI_CELL_H: f64 = 136.0;
 const EMOJI_PITCH_X: f64 = 148.0;
 const EMOJI_PITCH_Y: f64 = 140.0;
 const EMOJI_SECTION_CHROME: f64 = 36.0;
 const EMOJI_ROW_UNIT: f64 = 46.0;
+const ENTRY_TEXT_X: f64 = 36.0;
+const ENTRY_CARET_Y: f64 = 7.0;
+const ENTRY_CARET_H: f64 = 21.0;
+const ENTRY_SELECTION_BG: Paint = Paint::new(53.0 / 255.0, 88.0 / 255.0, 132.0 / 255.0, 1.0);
+const ENTRY_SELECTION_FG: Paint = Paint::new(176.0 / 255.0, 200.0 / 255.0, 229.0 / 255.0, 1.0);
+const PRIME_REST_ALPHA: f64 = 0.6;
+
+fn wrapped_line_count(text: &str, size: f64, width: f64) -> usize {
+    let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
+        return 1;
+    };
+    let canvas = Canvas::new(&cr);
+    let mut style = style(size, INK_FAINT, TextStyleWeight::Normal);
+    style.wrap_width = Some(width.max(1.0));
+    let layout = canvas.pango_layout_logical(text, &style);
+    canvas.layout_line_widths(&layout).len().max(1)
+}
+
+fn preview_row_height(description: Option<&str>, row_width: f64) -> f64 {
+    let width = (row_width - PREVIEW_TEXT_INSET).max(1.0);
+    let lines = description
+        .filter(|text| !text.is_empty())
+        .map(|text| wrapped_line_count(text, 10.0, width).clamp(1, PREVIEW_MAX_LINES))
+        .unwrap_or(1);
+    PREVIEW_BASE_H + PREVIEW_LINE_H * lines as f64
+}
+
+fn capped_wrapped_text(canvas: &Canvas, text: &str, style: &TextStyle, max_lines: usize) -> String {
+    let full = canvas.pango_layout_logical(text, style);
+    if canvas.layout_line_widths(&full).len() <= max_lines {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let layout = canvas.pango_layout_logical(&candidate, style);
+        if canvas.layout_line_widths(&layout).len() <= max_lines {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
+fn label_cap_width(content_w: f64, px_per_char: f64, available_inset: f64) -> f64 {
+    let budget = text_budget(content_w + 12.0, ROW_CHROME);
+    let chars = cap_chars(budget, px_per_char) as f64;
+    let available = (content_w - available_inset).max(1.0);
+    (chars * px_per_char).round().min(available)
+}
+
+fn pending_label_height(glyphs: &[String], content_width: f64) -> f64 {
+    if glyphs.is_empty() {
+        return 0.0;
+    }
+    let Ok((_surface, cr)) = Canvas::new_surface(1, 1) else {
+        return 16.0;
+    };
+    let canvas = Canvas::new(&cr);
+    let text_w = (content_width - 28.0).max(1.0);
+    let cap = label_cap_width(content_width, CAP_PX_TITLE, 92.0).min(text_w);
+    let joined = glyphs.join("");
+    let label = format!("Pending ({}): {joined}", glyphs.len());
+    let mut style = style(
+        12.0,
+        Paint::new(1.0, 1.0, 1.0, 0.85),
+        TextStyleWeight::Normal,
+    );
+    style.ellipsize = true;
+    style.wrap_width = Some(cap);
+    let layout = canvas.pango_layout_logical(&label, &style);
+    canvas
+        .layout_metrics(&layout)
+        .logical_height
+        .ceil()
+        .max(16.0)
+}
+
+fn pending_row_height(glyphs: &[String], content_width: f64) -> f64 {
+    if glyphs.is_empty() {
+        return 0.0;
+    }
+    pending_label_height(glyphs, content_width) + PENDING_ROW_MARGIN
+}
 
 /// Natural height of one result row in the v1 card.
-fn row_natural_height(row: &LauncherRow, store: &ConfigStore) -> f64 {
+fn row_natural_height(
+    row: &LauncherRow,
+    store: &ConfigStore,
+    width: f64,
+    pending: &[String],
+) -> f64 {
     if !row.emoji_entries.is_empty() {
         let columns = config::emoji_columns(store).max(1);
         let rows = row.emoji_entries.len().div_ceil(columns);
         let visible = config::emoji_visible_rows(store).max(1);
         let grid = (rows as f64 * EMOJI_CELL_H).min(visible as f64 * EMOJI_ROW_UNIT);
-        EMOJI_SECTION_CHROME + grid
+        EMOJI_SECTION_CHROME + pending_row_height(pending, width) + grid
     } else if row.preview {
-        PREVIEW_H
+        preview_row_height(row.description.as_deref(), width)
     } else {
         ROW_H
     }
 }
 
-/// Natural card height for the current results.
-pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
+/// Natural card height for the current results at a known card width.
+pub fn target_height_for_width(window: &LauncherWindow, store: &ConfigStore, width: f64) -> f64 {
     if window.results.is_empty() {
         return ENTRY_H;
     }
-    let first = GAP + row_natural_height(&window.results[0], store);
+    let pending = window.pending_glyphs.as_slice();
+    let first = GAP + row_natural_height(&window.results[0], store, width, pending);
     let natural: f64 = window
         .results
         .iter()
-        .map(|row| GAP + row_natural_height(row, store))
+        .map(|row| GAP + row_natural_height(row, store, width, pending))
         .sum();
     let cap = config::list_height(store) as f64 * first;
     (ENTRY_H + natural.min(cap)).round().max(1.0)
+}
+
+/// Natural card height for the current results.
+pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
+    let width = window
+        .card_width_hint()
+        .unwrap_or_else(|| config::card_width(store, 1280.0));
+    target_height_for_width(window, store, width)
 }
 
 /// Target layer surface for the launcher card: configured width and content height.
 /// The production renderer treats the configured surface as the full card.
 pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
     let width = config::card_width(store, monitor_width).round().max(1.0);
-    let height = target_height(window, store);
+    let height = target_height_for_width(window, store, width);
     (width as u32, height as u32)
 }
 
@@ -118,6 +228,7 @@ fn natural_layout(
     let mut cursor = ENTRY_H;
     let columns = config::emoji_columns(store).max(1);
     let glyph_rows = window.emoji_scroll_row;
+    let pending_h = pending_row_height(&window.pending_glyphs, width);
     for (index, row) in window.results.iter().enumerate() {
         cursor += GAP;
         if !row.emoji_entries.is_empty() {
@@ -125,9 +236,9 @@ fn natural_layout(
             let rect = Rect::new(0.0, cursor, width, section_h);
             let scroller = Rect::new(
                 8.0,
-                cursor + 28.0,
+                cursor + 28.0 + pending_h,
                 (width - 16.0).max(0.0),
-                (section_h - 36.0).max(0.0),
+                (section_h - 36.0 - pending_h).max(0.0),
             );
             let total_rows = row.emoji_entries.len().div_ceil(columns);
             let max_rows = total_rows.min(5);
@@ -152,7 +263,7 @@ fn natural_layout(
             });
             cursor += section_h;
         } else {
-            let row_h = if row.preview { PREVIEW_H } else { ROW_H };
+            let row_h = row_natural_height(row, store, width, &[]);
             let rect = Rect::new(0.0, cursor, width, row_h);
             rows.push(NaturalRow {
                 index,
@@ -358,24 +469,68 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         0.5,
     );
     let text_style = style(16.0, INK, TextStyleWeight::Normal);
-    let mut x = 36.0;
-    for ch in window.input.text().chars() {
+    let chars: Vec<char> = window.input.text().chars().collect();
+    let mut advances = Vec::with_capacity(chars.len());
+    for ch in &chars {
         let glyph = ch.to_string();
         let layout = canvas.pango_layout_logical(&glyph, &text_style);
+        advances.push(canvas.layout_metrics(&layout).logical_width);
+    }
+    let selection = window.entry_selection();
+    if let Some((start, end)) = selection {
+        let start = start.min(chars.len());
+        let end = end.min(chars.len()).max(start);
+        let x0: f64 = advances[..start].iter().sum();
+        let x1: f64 = advances[..end].iter().sum();
+        if x1 > x0 {
+            canvas.fill_rect(
+                Rect::new(ENTRY_TEXT_X + x0, ENTRY_CARET_Y, x1 - x0, ENTRY_CARET_H),
+                ENTRY_SELECTION_BG,
+            );
+        }
+    }
+    let mut x = ENTRY_TEXT_X;
+    for (index, ch) in chars.iter().enumerate() {
+        let glyph = ch.to_string();
+        let selected = selection.is_some_and(|(start, end)| {
+            let start = start.min(chars.len());
+            let end = end.min(chars.len());
+            index >= start && index < end
+        });
+        let mut char_style = text_style.clone();
+        if selected {
+            char_style.colour = ENTRY_SELECTION_FG;
+        }
+        let layout = canvas.pango_layout_logical(&glyph, &char_style);
         let metrics = canvas.layout_metrics(&layout);
         let y = 6.0 + ((24.0 - metrics.logical_height) / 2.0).floor();
         canvas.draw_layout(x, y, &layout);
         x += metrics.logical_width;
+    }
+    if selection.is_none() && window.cursor_blink_visible() {
+        let prefix = window.input.cursor().min(chars.len());
+        let width_before: f64 = advances[..prefix].iter().sum();
+        canvas.fill_rect(
+            Rect::new(
+                ENTRY_TEXT_X + width_before,
+                ENTRY_CARET_Y,
+                1.0,
+                ENTRY_CARET_H,
+            ),
+            accent(store),
+        );
     }
     if window.busy {
         draw_spinner(canvas, width, window.spinner_angle());
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_preview_row(
     canvas: &Canvas,
     row_y: f64,
     content_w: f64,
+    row_h: f64,
     title: &str,
     description: &str,
     icon: Option<&str>,
@@ -383,26 +538,36 @@ fn draw_preview_row(
 ) {
     fill_rounded(
         canvas,
-        Rect::new(0.0, row_y, content_w, PREVIEW_H),
+        Rect::new(0.0, row_y, content_w, row_h),
         12.0,
         SELECTED,
     );
     if let Some(icon) = icon.and_then(|name| crate::svg_icon::lookup(name, 16)) {
-        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, row_y + 19.0, 16.0, 16.0), &icon);
+        let icon_y = row_y + ((row_h - 16.0) / 2.0).max(0.0).floor();
+        crate::svg_icon::draw_icon(canvas, Rect::new(12.0, icon_y, 16.0, 16.0), &icon);
     }
+    let text_w = (content_w - PREVIEW_TEXT_INSET).max(1.0);
+    let title_cap = label_cap_width(content_w, CAP_PX_TITLE, 50.0).min(text_w);
     draw_text_clipped(
         canvas,
-        Rect::new(38.0, row_y + 6.0, content_w - 50.0, 16.0),
+        Rect::new(38.0, row_y + 6.0, text_w, 16.0),
         title,
         12.0,
         INK_EMPHASIS,
         TextStyleWeight::Normal,
-        245.0,
+        title_cap,
     );
     let mut desc_style = style(10.0, DESC_SELECTED, TextStyleWeight::Normal);
-    desc_style.wrap_width = Some(245.0);
-    let layout = canvas.pango_layout_logical(description, &desc_style);
+    desc_style.wrap_width = Some(text_w);
+    let capped = capped_wrapped_text(canvas, description, &desc_style, PREVIEW_MAX_LINES);
+    let layout = canvas.pango_layout_logical(&capped, &desc_style);
+    let desc_h = (row_h - 22.0).max(1.0);
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(38.0, row_y + 22.0, text_w, desc_h);
+    cr.clip();
     canvas.draw_layout(38.0, row_y + 22.0, &layout);
+    let _ = cr.restore();
     let _ = store;
 }
 
@@ -416,6 +581,7 @@ fn draw_result_row(
     selected: bool,
     icon: Option<&str>,
     prime_run: bool,
+    prime_green: bool,
     store: &ConfigStore,
 ) {
     fill_rounded(
@@ -428,7 +594,11 @@ fn draw_result_row(
         crate::svg_icon::draw_icon(canvas, Rect::new(12.0, row_y + 13.0, 16.0, 16.0), &icon);
     }
     if prime_run {
-        let bytes = include_bytes!("../assets/prime-run.png");
+        let bytes: &[u8] = if prime_green {
+            include_bytes!("../assets/prime-run-green.png")
+        } else {
+            include_bytes!("../assets/prime-run.png")
+        };
         if let Ok(surface) = tinshell_ui::image::decode_still(bytes) {
             let dest = Rect::new((content_w - 34.0).max(0.0), row_y + 11.0, 16.0, 16.0);
             let mt = canvas.context().matrix();
@@ -444,7 +614,8 @@ fn draw_result_row(
             cr.rectangle(xmin, ymin, xmax - xmin, ymax - ymin);
             cr.set_matrix(mt);
             cr.clip();
-            canvas.paint_group(0.6, |group| {
+            let opacity = if prime_green { 1.0 } else { PRIME_REST_ALPHA };
+            canvas.paint_group(opacity, |group| {
                 tinshell_ui::image::paint_image(group, &surface, dest, 1.0);
             });
             let _ = cr.restore();
@@ -452,6 +623,8 @@ fn draw_result_row(
     }
     let title_colour = if selected { INK_EMPHASIS } else { INK_MUTED };
     let desc_colour = if selected { DESC_SELECTED } else { INK_FAINT };
+    let title_cap = label_cap_width(content_w, CAP_PX_TITLE, 92.0);
+    let desc_cap = label_cap_width(content_w, CAP_PX_DESC, 92.0);
     draw_text_clipped(
         canvas,
         Rect::new(38.0, row_y + 6.0, content_w - 50.0, 16.0),
@@ -459,7 +632,7 @@ fn draw_result_row(
         12.0,
         title_colour,
         TextStyleWeight::Normal,
-        188.0,
+        title_cap,
     );
     draw_text_clipped(
         canvas,
@@ -468,7 +641,7 @@ fn draw_result_row(
         10.0,
         desc_colour,
         TextStyleWeight::Normal,
-        192.0,
+        desc_cap,
     );
 }
 
@@ -483,6 +656,8 @@ fn draw_emoji_section(
     grid_selected: bool,
     selected_index: usize,
     scroll_row: usize,
+    hovered_emoji: Option<usize>,
+    pending_glyphs: &[String],
 ) {
     fill_rounded(
         canvas,
@@ -499,11 +674,37 @@ fn draw_emoji_section(
         TextStyleWeight::Normal,
         0.0,
     );
+    let pending_label_h = pending_label_height(pending_glyphs, section.width);
+    let pending_h = if pending_glyphs.is_empty() {
+        0.0
+    } else {
+        pending_label_h + PENDING_ROW_MARGIN
+    };
+    if !pending_glyphs.is_empty() {
+        let text_w = (section.width - 28.0).max(1.0);
+        let cap = label_cap_width(section.width, CAP_PX_TITLE, 92.0).min(text_w);
+        let glyphs = pending_glyphs.join("");
+        let label = format!("Pending ({}): {glyphs}", pending_glyphs.len());
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(section.x + 14.0, section.y + 28.0, text_w, pending_label_h);
+        cr.clip();
+        draw_text_clipped(
+            canvas,
+            Rect::new(section.x + 14.0, section.y + 28.0, text_w, pending_label_h),
+            &label,
+            12.0,
+            Paint::new(1.0, 1.0, 1.0, 0.85),
+            TextStyleWeight::Normal,
+            cap,
+        );
+        let _ = cr.restore();
+    }
     let scroller = Rect::new(
         section.x + 8.0,
-        section.y + 28.0,
+        section.y + 28.0 + pending_h,
         (section.width - 16.0).max(0.0),
-        (section.height - 36.0).max(0.0),
+        (section.height - 36.0 - pending_h).max(0.0),
     );
     let columns = config::emoji_columns(store).max(1);
     let cr = canvas.context();
@@ -525,6 +726,8 @@ fn draw_emoji_section(
             );
             if grid_selected && index == selected_index {
                 fill_rounded(canvas, button, 8.0, selection_cell(store));
+            } else if hovered_emoji == Some(index) {
+                fill_rounded(canvas, button, 8.0, wash(store));
             }
             let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
             draw_text(
@@ -567,10 +770,11 @@ pub fn paint(
         .min(window.results.len().max(1));
     let max_offset = window.results.len().saturating_sub(viewport) as f64;
     let offset = window.scroll_offset.clamp(0.0, max_offset);
+    let pending = window.pending_glyphs.as_slice();
     let pitch = window
         .results
         .first()
-        .map(|row| GAP + row_natural_height(row, store))
+        .map(|row| GAP + row_natural_height(row, store, width, pending))
         .unwrap_or(ROW_H + GAP);
     let shift = offset * pitch;
     let _ = cr.save();
@@ -595,18 +799,23 @@ pub fn paint(
                 selected && window.emoji_grid_active(),
                 window.emoji_selected,
                 window.emoji_scroll_row,
+                window.hovered_emoji,
+                &window.pending_glyphs,
             );
         } else if row.preview {
             draw_preview_row(
                 canvas,
                 row_y,
                 slot.rect.width,
+                slot.rect.height,
                 &row.title,
                 row.description.as_deref().unwrap_or(""),
                 row.icon.as_deref(),
                 store,
             );
         } else {
+            let prime_green =
+                (selected && window.ctrl_held) || window.hovered_prime == Some(slot.index);
             draw_result_row(
                 canvas,
                 row_y,
@@ -616,6 +825,7 @@ pub fn paint(
                 selected,
                 row.icon.as_deref(),
                 row.run_prime.is_some(),
+                prime_green,
                 store,
             );
         }
@@ -642,6 +852,37 @@ pub fn paint(
 mod tests {
     use super::*;
     use crate::fixture::{scenarios, store};
+    use crate::sources::emoji::search_entries;
+    use crate::types::{RowAction, RowCategory};
+    use crate::window::SpinnerState;
+    use tinshell_ui::RenderTarget;
+
+    fn test_window(input: &str) -> LauncherWindow {
+        let mut window = LauncherWindow::new();
+        window.visible = true;
+        window.focused = false;
+        window.show_cursor = false;
+        window.input.set_text(input);
+        window
+    }
+
+    fn test_row(title: &str, description: &str, prime: bool) -> LauncherRow {
+        let mut row = LauncherRow::new(title, title, RowCategory::App)
+            .description(description)
+            .icon("utilities-terminal")
+            .action(RowAction::Refuse);
+        if prime {
+            row.run_prime = Some(Box::new(RowAction::Refuse));
+        }
+        row
+    }
+
+    fn emoji_row(query: &str) -> LauncherRow {
+        let entries = search_entries(query, usize::MAX);
+        let mut row = LauncherRow::new(query, query, RowCategory::Emoji);
+        row.emoji_entries = entries;
+        row
+    }
 
     #[test]
     fn target_size_matches_the_captured_v1_sizes() {
@@ -787,5 +1028,173 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn entry_caret_blinks_and_selection_renders() {
+        let config = store();
+        let mut window = test_window("term");
+        window.focused = true;
+        window.show_cursor = true;
+        window.anim_clock_ms = 0;
+        window.reset_cursor_blink(0);
+        let target = RenderTarget::new(295.0, 36.0, 2.0);
+        let caret_on = window.render_png(target, &config).unwrap();
+        window.tick(600);
+        assert!(!window.cursor_blink_visible());
+        let caret_off = window.render_png(target, &config).unwrap();
+        assert_ne!(caret_on, caret_off);
+        window.tick(1200);
+        assert!(window.cursor_blink_visible());
+        let caret_again = window.render_png(target, &config).unwrap();
+        assert_eq!(caret_on, caret_again);
+
+        window.input.set_selection(0, 4);
+        assert_eq!(window.entry_selection(), Some((0, 4)));
+        let selected = window.render_png(target, &config).unwrap();
+        assert_ne!(selected, caret_off);
+        let (_, _, rgba) = decode(&selected);
+        let band = rgba
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] > 0 && pixel[0] > pixel[2] + 20)
+            .count();
+        assert!(band > 100, "selection band pixels: {band}");
+    }
+
+    #[test]
+    fn emoji_hover_draws_hover_cell_fill() {
+        let config = store();
+        let mut window = test_window(":face");
+        window.results = vec![emoji_row(":face")];
+        window.selected = 0;
+        let target = RenderTarget::new(1196.0, 262.0, 2.0);
+        let base = window.render_png(target, &config).unwrap();
+        window.hovered_emoji = Some(1);
+        let hover = window.render_png(target, &config).unwrap();
+        assert_ne!(base, hover);
+        let (ew, eh, ep) = decode(&base);
+        let (aw, ah, ap) = decode(&hover);
+        assert_eq!((ew, eh), (aw, ah));
+        let diff = ep
+            .chunks_exact(4)
+            .zip(ap.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff > 1000, "hover fill covers the emoji cell: {diff}");
+    }
+
+    #[test]
+    fn pending_buffer_grows_card_and_renders_label() {
+        let config = store();
+        let mut window = test_window(":face");
+        window.results = vec![emoji_row(":face")];
+        window.selected = 0;
+        let base_height = target_height_for_width(&window, &config, 1196.0);
+        window.pending_glyphs = vec!["a".into(), "b".into()];
+        let pending_height = target_height_for_width(&window, &config, 1196.0);
+        assert_eq!(pending_height, base_height + 22.0);
+        let target = RenderTarget::new(1196.0, pending_height, 2.0);
+        let base_target = RenderTarget::new(1196.0, base_height, 2.0);
+        let plain = window.render_png(base_target, &config).unwrap();
+        let pending = window.render_png(target, &config).unwrap();
+        assert_ne!(plain, pending);
+        assert_eq!(decode(&pending).1, (pending_height * 2.0) as i32);
+        window.pending_glyphs = vec!["\u{1f92e}".into(), "\u{1f61b}".into()];
+        let _ = target_height_for_width(&window, &config, 1196.0);
+    }
+
+    #[test]
+    fn long_result_rows_ellipsize_at_the_card_width() {
+        assert_eq!(label_cap_width(295.0, CAP_PX_TITLE, 92.0), 188.0);
+        assert_eq!(label_cap_width(295.0, CAP_PX_DESC, 92.0), 192.0);
+        assert!(label_cap_width(456.0, CAP_PX_TITLE, 92.0) > 300.0);
+        assert!(label_cap_width(456.0, CAP_PX_DESC, 92.0) > 300.0);
+        let config = store();
+        let title =
+            "A very long application title that should fill the whole row width before ellipsis";
+        let description = "A very long description string that continues across most of the launcher row width and should only ellipsize at the card edge";
+        let mut narrow = test_window("fixturelong");
+        narrow.results = vec![test_row(title, description, true)];
+        narrow.selected = 0;
+        let mut wide = test_window("fixturelong");
+        wide.results = vec![test_row(title, description, true)];
+        wide.selected = 0;
+        let narrow_png = narrow
+            .render_png(RenderTarget::new(295.0, 84.0, 2.0), &config)
+            .unwrap();
+        let wide_png = wide
+            .render_png(RenderTarget::new(456.0, 84.0, 2.0), &config)
+            .unwrap();
+        assert_ne!(narrow_png, wide_png);
+        assert_eq!(decode(&narrow_png).0, 590);
+        assert_eq!(decode(&wide_png).0, 912);
+        let (ew, _, ep) = decode(&narrow_png);
+        let (aw, _, ap) = decode(&wide_png);
+        let rightmost_ink = |width: i32, pixels: &[u8]| {
+            let mut right = 0;
+            for y in 20..130 {
+                for x in 60..width - 40 {
+                    let index = ((y * width + x) * 4) as usize;
+                    if pixels[index] > 120 && pixels[index + 1] > 120 {
+                        right = right.max(x);
+                    }
+                }
+            }
+            right
+        };
+        assert!(rightmost_ink(aw, &ap) > rightmost_ink(ew, &ep) + 80);
+    }
+
+    #[test]
+    fn preview_row_measures_wrapped_lines_and_caps_at_four() {
+        let short = "Tinshell is a fixture desktop shell used for deterministic harness captures.";
+        let long = "First line of a long preview description that should use the full card width and wrap across several lines until it fills the available height in the preview block rather than stopping at a narrow column half way across the card. Tinshell is a fixture desktop shell used for deterministic harness captures.";
+        let huge = format!("{long} {long} {long}");
+        assert_eq!(preview_row_height(Some(short), 295.0), 55.0);
+        assert_eq!(preview_row_height(Some(long), 295.0), 81.0);
+        assert_eq!(preview_row_height(Some(&huge), 295.0), 81.0);
+        let config = store();
+        let mut window = test_window("!w tinshell");
+        window.results = vec![test_row("Wikipedia: tinshell", long, false).preview()];
+        window.selected = 0;
+        assert_eq!(target_height_for_width(&window, &config, 295.0), 123.0);
+        let png = window
+            .render_png(RenderTarget::new(295.0, 123.0, 2.0), &config)
+            .unwrap();
+        let (width, height, _) = decode(&png);
+        assert_eq!((width, height), (590, 246));
+    }
+
+    #[test]
+    fn prime_glyph_switches_green_on_hover_or_ctrl() {
+        let config = store();
+        let mut window = test_window("term");
+        window.results = vec![test_row(
+            "Harness Terminal",
+            "Fixture terminal application",
+            true,
+        )];
+        window.selected = 0;
+        let target = RenderTarget::new(456.0, 84.0, 2.0);
+        let rest = window.render_png(target, &config).unwrap();
+        window.hovered_prime = Some(0);
+        let hovered = window.render_png(target, &config).unwrap();
+        assert_ne!(rest, hovered);
+        window.hovered_prime = None;
+        window.ctrl_held = true;
+        let ctrl = window.render_png(target, &config).unwrap();
+        assert_eq!(hovered, ctrl);
+    }
+
+    #[test]
+    fn spinner_stops_dead_upright_without_an_ease_deadline() {
+        let mut spinner = SpinnerState::new();
+        spinner.advance(true, 0);
+        spinner.advance(true, 1000);
+        assert!(spinner.angle() > 0.0);
+        assert_eq!(spinner.next_deadline_ms(1000, true), Some(1016));
+        spinner.advance(false, 1000);
+        assert_eq!(spinner.angle(), 0.0);
+        assert_eq!(spinner.next_deadline_ms(1000, false), None);
     }
 }

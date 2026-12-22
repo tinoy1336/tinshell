@@ -46,8 +46,8 @@ pub const SCROLL_ANIM_MS: u64 = 120;
 pub const FRAME_INTERVAL_MS: u64 = 16;
 /// One full spinner revolution in milliseconds.
 pub const SPIN_PERIOD_MS: u64 = 2500;
-/// Spinner upright ease-back duration in milliseconds.
-pub const SPIN_EASE_BACK_MS: u64 = 250;
+/// Caret blink half-cycle in milliseconds.
+pub const CURSOR_BLINK_MS: u64 = 600;
 
 /// Cubic ease-in-out for the card height animation.
 pub fn ease_cubic_in_out(t: f64) -> f64 {
@@ -107,7 +107,6 @@ pub struct ScrollAnimation {
 pub enum SpinMode {
     Stopped,
     Spinning { started_ms: u64, from: f64 },
-    Easing { started_ms: u64, from: f64 },
 }
 
 /// Rotating busy spinner state.
@@ -160,42 +159,13 @@ impl SpinnerState {
                 }
             }
             SpinMode::Spinning { started_ms, from } => {
-                let angle =
-                    from + (now_ms.saturating_sub(started_ms) as f64 / SPIN_PERIOD_MS as f64) * tau;
                 if active {
-                    self.angle = angle;
+                    self.angle = from
+                        + (now_ms.saturating_sub(started_ms) as f64 / SPIN_PERIOD_MS as f64) * tau;
                     true
                 } else {
-                    self.angle = angle;
-                    if angle.abs() < 0.005 {
-                        self.angle = 0.0;
-                        self.mode = SpinMode::Stopped;
-                    } else {
-                        self.mode = SpinMode::Easing {
-                            started_ms: now_ms,
-                            from: angle,
-                        };
-                    }
-                    true
-                }
-            }
-            SpinMode::Easing { started_ms, from } => {
-                let t = ((now_ms.saturating_sub(started_ms) as f64) / SPIN_EASE_BACK_MS as f64)
-                    .clamp(0.0, 1.0);
-                let angle = from * (1.0 - ease_out_cubic(t));
-                if active {
-                    self.angle = angle;
-                    self.mode = SpinMode::Spinning {
-                        started_ms: now_ms,
-                        from: angle,
-                    };
-                    true
-                } else {
-                    self.angle = angle;
-                    if t >= 1.0 {
-                        self.angle = 0.0;
-                        self.mode = SpinMode::Stopped;
-                    }
+                    self.angle = 0.0;
+                    self.mode = SpinMode::Stopped;
                     true
                 }
             }
@@ -204,23 +174,11 @@ impl SpinnerState {
 
     /// Next spinner frame or stop deadline in monotonic milliseconds.
     pub fn next_deadline_ms(&self, now_ms: u64, active: bool) -> Option<u64> {
-        let aligned = match (active, self.mode) {
-            (true, SpinMode::Spinning { .. }) => true,
-            (true, SpinMode::Stopped | SpinMode::Easing { .. }) => false,
-            (false, SpinMode::Spinning { .. }) => false,
-            (false, SpinMode::Stopped | SpinMode::Easing { .. }) => true,
-        };
-        if !aligned {
-            return Some(now_ms);
-        }
-        match self.mode {
-            SpinMode::Stopped => None,
-            SpinMode::Spinning { .. } => Some(now_ms.saturating_add(FRAME_INTERVAL_MS)),
-            SpinMode::Easing { started_ms, .. } => frame_deadline(
-                started_ms,
-                now_ms,
-                started_ms.saturating_add(SPIN_EASE_BACK_MS),
-            ),
+        match (active, self.mode) {
+            (true, SpinMode::Spinning { .. }) => Some(now_ms.saturating_add(FRAME_INTERVAL_MS)),
+            (true, SpinMode::Stopped) => Some(now_ms),
+            (false, SpinMode::Spinning { .. }) => Some(now_ms),
+            (false, SpinMode::Stopped) => None,
         }
     }
 }
@@ -321,6 +279,7 @@ pub struct LauncherWindow {
     pub pending_history: Vec<String>,
     last_click: Option<(usize, std::time::Instant)>,
     card_width_override: Option<f64>,
+    cursor_blink_origin_ms: u64,
 }
 
 impl Default for LauncherWindow {
@@ -367,12 +326,42 @@ impl LauncherWindow {
             pending_history: Vec::new(),
             last_click: None,
             card_width_override: None,
+            cursor_blink_origin_ms: 0,
         }
     }
 
     pub fn with_card_width(mut self, width: f64) -> Self {
         self.card_width_override = Some(width);
         self
+    }
+
+    pub fn set_card_width(&mut self, width: f64) {
+        self.card_width_override = Some(width);
+    }
+
+    pub fn card_width_hint(&self) -> Option<f64> {
+        self.card_width_override
+    }
+
+    /// Reset caret blink phase to visible at `now_ms`.
+    pub fn reset_cursor_blink(&mut self, now_ms: u64) {
+        self.cursor_blink_origin_ms = now_ms;
+    }
+
+    pub fn cursor_blink_visible(&self) -> bool {
+        if !(self.focused && self.show_cursor) {
+            return false;
+        }
+        let elapsed = self
+            .anim_clock_ms
+            .saturating_sub(self.cursor_blink_origin_ms);
+        (elapsed / CURSOR_BLINK_MS).is_multiple_of(2)
+    }
+
+    pub fn entry_selection(&self) -> Option<(usize, usize)> {
+        self.input
+            .selection()
+            .or_else(|| self.selection_range_chars())
     }
 
     pub fn show(&mut self, ctx: &SourceContext<'_>) {
@@ -396,6 +385,7 @@ impl LauncherWindow {
         self.selection_end = None;
         self.shift_held = false;
         self.ctrl_held = false;
+        self.cursor_blink_origin_ms = self.anim_clock_ms;
         if self.combiner.is_emoji_mode() {
             self.combiner.set_emoji_mode(false, ctx);
         }
@@ -717,6 +707,17 @@ impl LauncherWindow {
             )
         }));
         merge(self.spinner.next_deadline_ms(now_ms, self.busy));
+        if self.focused && self.show_cursor && self.entry_selection().is_none() {
+            let deadline = if now_ms < self.cursor_blink_origin_ms {
+                self.cursor_blink_origin_ms
+            } else {
+                let elapsed = now_ms.saturating_sub(self.cursor_blink_origin_ms);
+                let steps = elapsed / CURSOR_BLINK_MS + 1;
+                self.cursor_blink_origin_ms
+                    .saturating_add(steps.saturating_mul(CURSOR_BLINK_MS))
+            };
+            merge(Some(deadline));
+        }
         next
     }
 
@@ -2263,6 +2264,54 @@ mod tests {
         assert_eq!(window.pending_insertion.as_deref(), Some("😀"));
         assert!(!window.visible);
         assert_eq!(window.pending_records.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_a_and_shift_arrows_drive_entry_selection_and_caret_blink() {
+        let fixture = Fixture::new("window-selection");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results.clear();
+        window.selected = 0;
+        window.input.set_text("term");
+        assert_eq!(window.entry_selection(), None);
+        window.handle_key(
+            Key::Character('a'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            &ctx,
+        );
+        assert_eq!(window.entry_selection(), Some((0, 4)));
+        window.input.set_text("term");
+        window.results.clear();
+        window.selected = 0;
+        window.handle_key(
+            Key::Left,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            &ctx,
+        );
+        assert_eq!(window.entry_selection(), Some((3, 4)));
+        window.input.set_text("term");
+        window.height_anim = None;
+        window.scroll_anim = None;
+        window.spinner.reset();
+        window.focused = true;
+        window.show_cursor = true;
+        window.anim_clock_ms = 0;
+        window.reset_cursor_blink(0);
+        assert!(window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(0), Some(600));
+        window.tick(600);
+        assert!(!window.cursor_blink_visible());
+        assert_eq!(window.next_animation_deadline_ms(600), Some(1200));
+        window.tick(1200);
+        assert!(window.cursor_blink_visible());
     }
 
     #[test]

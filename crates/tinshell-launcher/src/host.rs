@@ -89,6 +89,9 @@ impl LauncherApp {
             }
             WindowEvent::Focus { focused, .. } => {
                 self.window.focused = *focused;
+                if *focused {
+                    self.window.reset_cursor_blink(self.host_now_ms);
+                }
                 if !*focused {
                     self.pressed_pointer = None;
                     self.window_context(|window, _| window.pointer_leave());
@@ -735,6 +738,7 @@ mod integration_tests {
         let fixture = Fixture::new("height-anim");
         let (mut app, _) = fixture.app("height-anim");
         app.show();
+        app.window.show_cursor = false;
         app.tick(0);
         let height_of = |app: &LauncherApp| {
             let bindings = app.window_bindings();
@@ -773,6 +777,7 @@ mod integration_tests {
         let (mut app, _) = fixture.app("scroll-anim");
         app.config.set("listHeight", serde_json::json!(1)).unwrap();
         app.show();
+        app.window.show_cursor = false;
         app.tick(0);
         app.window.results = (0..6)
             .map(|index| {
@@ -811,10 +816,11 @@ mod integration_tests {
     }
 
     #[test]
-    fn busy_spinner_rotates_on_frame_deadline_and_eases_back() {
+    fn busy_spinner_rotates_on_frame_deadline_and_stops_dead_upright() {
         let fixture = Fixture::new("spinner-anim");
         let (mut app, _) = fixture.app("spinner-anim");
         app.show();
+        app.window.show_cursor = false;
         app.tick(0);
         app.window.busy = true;
         app.tick(0);
@@ -848,22 +854,26 @@ mod integration_tests {
 
         app.window.busy = false;
         app.tick(now);
-        let ease_start = now;
-        let mut previous = app.window.spinner_angle();
-        assert!(previous > 0.0);
-        assert_eq!(app.next_deadline_ms(), Some(now + 16));
-        while let Some(deadline) = app.next_deadline_ms() {
-            assert!(deadline > now);
-            now = deadline;
-            app.tick(now);
-            let angle = app.window.spinner_angle();
-            assert!(angle <= previous + 1e-9);
-            previous = angle;
-            assert!(now <= ease_start + 250);
-        }
-        assert_eq!(now, ease_start + 250);
-        assert!(previous.abs() < 1e-9);
+        assert_eq!(app.window.spinner_angle(), 0.0);
         assert_eq!(app.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn caret_blink_deadline_toggles_while_focused_and_visible() {
+        let fixture = Fixture::new("caret-blink");
+        let (mut app, _) = fixture.app("caret-blink");
+        app.show();
+        app.window.focused = true;
+        app.window.show_cursor = true;
+        app.window.reset_cursor_blink(0);
+        app.tick(0);
+        assert!(app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(600));
+        app.tick(600);
+        assert!(!app.window.cursor_blink_visible());
+        assert_eq!(app.next_deadline_ms(), Some(1200));
+        app.tick(1200);
+        assert!(app.window.cursor_blink_visible());
     }
 
     #[test]
