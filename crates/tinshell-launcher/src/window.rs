@@ -2458,6 +2458,34 @@ mod tests {
     }
 
     #[test]
+    fn list_scroll_offset_shifts_painted_rows_within_the_viewport() {
+        let mut fixture = Fixture::new("window-render-scroll");
+        fixture
+            .config
+            .set("listHeight", serde_json::json!(3))
+            .unwrap();
+        let mut window = LauncherWindow::new();
+        window.visible = true;
+        window.results = (0..8).map(app_row).collect();
+        window.selected = 0;
+        window.scroll_offset = 0.0;
+        let target = RenderTarget::new(456.0, 180.0, 1.0);
+        let top = window.render_png(target, &fixture.config).unwrap();
+        window.scroll_offset = 2.0;
+        window.selected = 2;
+        let scrolled = window.render_png(target, &fixture.config).unwrap();
+        assert_ne!(top, scrolled, "scrolled rows must paint at shifted offsets");
+        window.scroll_offset = 5.0;
+        let bottom = window.render_png(target, &fixture.config).unwrap();
+        window.scroll_offset = 99.0;
+        assert_eq!(
+            bottom,
+            window.render_png(target, &fixture.config).unwrap(),
+            "scroll offset clamps to the list range"
+        );
+    }
+
+    #[test]
     fn rendered_history_and_busy_states_are_deterministic() {
         let fixture = Fixture::new("window-render-history");
         let mut window = LauncherWindow::new();

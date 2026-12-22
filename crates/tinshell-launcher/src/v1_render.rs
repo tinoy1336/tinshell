@@ -561,7 +561,26 @@ pub fn paint(
         PANEL,
     );
     draw_entry(canvas, &natural, window, store);
+    let list_top = ENTRY_H + GAP;
+    let viewport = config::list_height(store)
+        .max(1)
+        .min(window.results.len().max(1));
+    let max_offset = window.results.len().saturating_sub(viewport) as f64;
+    let offset = window.scroll_offset.clamp(0.0, max_offset);
+    let pitch = window
+        .results
+        .first()
+        .map(|row| GAP + row_natural_height(row, store))
+        .unwrap_or(ROW_H + GAP);
+    let shift = offset * pitch;
+    let _ = cr.save();
+    cr.rectangle(0.0, list_top, width, (height - list_top).max(0.0));
+    cr.clip();
     for slot in &natural.rows {
+        let row_y = slot.rect.y - shift;
+        if row_y >= height || row_y + slot.rect.height <= list_top {
+            continue;
+        }
         let row = &window.results[slot.index];
         let selected = slot.index == window.selected;
         if slot.emoji {
@@ -569,7 +588,7 @@ pub fn paint(
             draw_emoji_section(
                 canvas,
                 store,
-                slot.rect,
+                Rect::new(slot.rect.x, row_y, slot.rect.width, slot.rect.height),
                 &title,
                 &row.emoji_entries,
                 selected,
@@ -580,7 +599,7 @@ pub fn paint(
         } else if row.preview {
             draw_preview_row(
                 canvas,
-                slot.rect.y,
+                row_y,
                 slot.rect.width,
                 &row.title,
                 row.description.as_deref().unwrap_or(""),
@@ -590,7 +609,7 @@ pub fn paint(
         } else {
             draw_result_row(
                 canvas,
-                slot.rect.y,
+                row_y,
                 slot.rect.width,
                 &row.title,
                 row.description.as_deref().unwrap_or(""),
@@ -601,6 +620,7 @@ pub fn paint(
             );
         }
     }
+    let _ = cr.restore();
     if window.scroll_offset > 0.0 {
         let thumb_h = (height / 3.0).round();
         let thumb_y = (height * 0.467).round();
