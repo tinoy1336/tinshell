@@ -280,9 +280,7 @@ impl ChooserLayout {
             inner_action_height,
         );
         let left_right_limit = cancel_button.x - 8.0;
-        let filter_natural = window
-            .active_filter_name()
-            .map(filter_natural_width);
+        let filter_natural = window.active_filter_name().map(filter_natural_width);
         let save_reserve = if window.is_save() { 176.0 + 8.0 } else { 0.0 };
         let max_filter = (left_right_limit - 8.0 - 8.0 - save_reserve - 32.0).max(0.0);
         let mut cursor_x = 8.0;
