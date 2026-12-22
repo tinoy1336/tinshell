@@ -1867,7 +1867,7 @@ mod tests {
 
     #[test]
     fn long_entry_follows_cursor_and_keeps_tail_and_selection_visible() {
-        let long = "/home/tinoy/Projects/2026-annual-report-export/very-long-exported-filename-for-layout-checks.png";
+        let long = "/tmp/fixture/Projects/2026-annual-report-export/very-long-exported-filename-for-layout-checks.png";
         let mut state = ask_state(InputMode::Text, None);
         state.entry.set_text(long);
         state.focus = FocusTarget::Entry;
