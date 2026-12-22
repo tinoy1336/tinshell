@@ -14,6 +14,7 @@ use crate::fs::{
     DirEntry, Place, SortKey, SortOrder, absolute_path, basename, build_places, check_dir, dirname,
     guess_mime, join, list_dir, path_to_uri, sort_entries,
 };
+use crate::preview::PortalPreview;
 use tinshell_services::media_preview::{
     PREVIEW_MIN_WIDTH, PreviewSession, PreviewSettings, PreviewStore, divider_drag,
 };
@@ -91,6 +92,7 @@ pub struct ChooserWindow {
     pub active_filter: Option<usize>,
     pub modal: Option<Modal>,
     pub preview_path: Option<String>,
+    pub preview: PortalPreview,
     pub scroll_offset: f64,
     back_stack: Vec<String>,
     fwd_stack: Vec<String>,
@@ -194,6 +196,7 @@ impl ChooserWindow {
             active_filter,
             modal: None,
             preview_path: None,
+            preview: PortalPreview::new(),
             scroll_offset: 0.0,
             back_stack: Vec::new(),
             fwd_stack: Vec::new(),
@@ -329,6 +332,7 @@ impl ChooserWindow {
         }
         self.loading = false;
         self.apply_pending_select();
+        self.follow_current_item();
     }
 
     /// Synchronously list the current directory.
@@ -549,11 +553,19 @@ impl ChooserWindow {
 
     fn follow_current_item(&mut self) {
         if !self.preview_session.enabled {
-            self.preview_path = None;
+            self.clear_preview();
             return;
         }
         let path = self.current_item_path();
-        self.preview_path = path;
+        if path != self.preview_path {
+            self.preview_path = path.clone();
+            self.preview.follow(true, path.as_deref());
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview_path = None;
+        self.preview.clear();
     }
 
     pub fn save_target_path(&self) -> Option<String> {
@@ -708,7 +720,7 @@ impl ChooserWindow {
         }
         self.responded = Some(ChooserResponse { code, uris });
         self.modal = None;
-        self.preview_path = None;
+        self.clear_preview();
         self.destroyed = true;
         true
     }
@@ -764,7 +776,7 @@ impl ChooserWindow {
         );
         self.preview_settings = self.preview_store.settings();
         if outcome.folded {
-            self.preview_path = None;
+            self.clear_preview();
         } else {
             self.follow_current_item();
         }
@@ -782,7 +794,7 @@ impl ChooserWindow {
         if self.preview_session.enabled {
             self.follow_current_item();
         } else {
-            self.preview_path = None;
+            self.clear_preview();
         }
         true
     }

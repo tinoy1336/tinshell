@@ -3,11 +3,17 @@
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::UiStyle;
+use tinshell_ui::image::{decode_still, fit_rect, paint_image};
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
 
 use crate::config::PortalAppearance;
-use crate::fs::{SortKey, format_bytes_compact, format_date, glyph_for, listing_meta};
+use crate::fs::{SortKey, basename, glyph_for, listing_meta};
+use crate::preview::PreviewContent;
+pub use crate::preview::{
+    GLYPH_PREVIEW_AUDIO, GLYPH_PREVIEW_FILE, GLYPH_PREVIEW_FOLDER, GLYPH_PREVIEW_IMAGE,
+    GLYPH_PREVIEW_VIDEO,
+};
 use crate::window::{ChooserWindow, Modal};
 
 /// Card header height including its bottom hairline.
@@ -29,6 +35,12 @@ const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const COLUMN_TITLE_SPACING: f64 = 9.0;
 const SORT_ARROW_WIDTH: f64 = 10.0;
 const SORT_ARROW_HEIGHT: f64 = 5.0;
+const PREVIEW_ACTION_FONT_SIZE: f64 = 23.333_333_333_333_332;
+const PREVIEW_SPACING: f64 = 6.0;
+const PREVIEW_DETAILS_COLUMN_SPACING: f64 = 10.0;
+const PREVIEW_DETAILS_ROW_SPACING: f64 = 2.0;
+const PREVIEW_BUTTON_PAD_X: f64 = 10.0;
+const PREVIEW_BUTTON_PAD_Y: f64 = 3.0;
 /// Panel corner radius token.
 pub const PANEL_RADIUS: f64 = 14.0;
 
@@ -42,11 +54,6 @@ pub const GLYPH_HIDDEN_SHOW: &str = "\u{f178a}";
 pub const GLYPH_HIDDEN_HIDE: &str = "\u{f179e}";
 pub const GLYPH_HOME: &str = "\u{f02de}";
 pub const GLYPH_CHEVRON: &str = "\u{f0142}";
-pub const GLYPH_PREVIEW_FILE: &str = "\u{f0214}";
-pub const GLYPH_PREVIEW_IMAGE: &str = "\u{f021f}";
-pub const GLYPH_PREVIEW_VIDEO: &str = "\u{f022b}";
-pub const GLYPH_PREVIEW_AUDIO: &str = "\u{f0223}";
-pub const GLYPH_PREVIEW_FOLDER: &str = "\u{f024b}";
 
 const PRIMARY_INK: Paint = Paint::new(26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0);
 
@@ -389,7 +396,6 @@ fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
     let canvas = tinshell_draw::Canvas::new(&cr);
     let layout = canvas.pango_layout_logical(text, style);
     let width = canvas.layout_metrics(&layout).logical_width.ceil();
-    drop(canvas);
     drop(cr);
     drop(surface);
     width
@@ -1253,24 +1259,120 @@ fn action_button_width(label: &str) -> f64 {
     104.0
 }
 
+/// Geometry of the shared media pane inside the chooser preview slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewLayout {
+    pub pane: Rect,
+    pub view: Rect,
+    pub caption: Option<Rect>,
+    pub details: Option<Rect>,
+    pub open_button: Option<Rect>,
+}
+
+fn preview_style() -> UiStyle {
+    let mut style = UiStyle::builtin();
+    style.font_family = FONT_FAMILY.to_string();
+    style
+}
+
+fn preview_text_metrics(
+    style: &UiStyle,
+    size: f64,
+    text: &str,
+    weight: TextStyleWeight,
+) -> tinshell_draw::LayoutMetrics {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let text_style = style_text(style, size, Paint::new(1.0, 1.0, 1.0, 1.0), weight);
+    let layout = canvas.pango_layout_logical(text, &text_style);
+    let metrics = canvas.layout_metrics(&layout);
+    drop(cr);
+    drop(surface);
+    metrics
+}
+
+/// Compute media pane child rectangles inside `pane`.
+pub fn compute_preview_layout(window: &ChooserWindow, pane: Rect) -> PreviewLayout {
+    let style = preview_style();
+    let note_size = (window.settings.appearance.font_size - 3.0).max(10.0);
+    let row_metrics = preview_text_metrics(&style, note_size, "Ag", TextStyleWeight::Normal);
+    let caption_height = row_metrics.logical_height.ceil();
+    let details_height = if window.preview.details.is_empty() {
+        0.0
+    } else {
+        let rows = window.preview.details.len() as f64;
+        rows * caption_height + (rows - 1.0) * PREVIEW_DETAILS_ROW_SPACING
+    };
+    let (button_width, button_height) =
+        if window.preview.openable && window.preview.current_path.is_some() {
+            let metrics = preview_text_metrics(
+                &style,
+                PREVIEW_ACTION_FONT_SIZE,
+                "open",
+                TextStyleWeight::SemiBold,
+            );
+            (
+                metrics.logical_width.ceil() + 2.0 * PREVIEW_BUTTON_PAD_X,
+                metrics.logical_height.ceil() + 2.0 * PREVIEW_BUTTON_PAD_Y,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+    let mut child_heights = vec![0.0];
+    if caption_height > 0.0 {
+        child_heights.push(caption_height);
+    }
+    if details_height > 0.0 {
+        child_heights.push(details_height);
+    }
+    if button_height > 0.0 {
+        child_heights.push(button_height);
+    }
+    let gaps = (child_heights.len() as f64 - 1.0).max(0.0) * PREVIEW_SPACING;
+    let fixed: f64 = child_heights.iter().sum::<f64>() + gaps;
+    let view_height = (pane.height - fixed).max(0.0);
+    let view = Rect::new(pane.x, pane.y, pane.width, view_height);
+    let mut y = view.bottom();
+    if caption_height > 0.0 {
+        y += PREVIEW_SPACING;
+    }
+    let caption = (caption_height > 0.0).then(|| {
+        let rect = Rect::new(pane.x, y, pane.width, caption_height);
+        y += caption_height;
+        rect
+    });
+    if details_height > 0.0 {
+        y += PREVIEW_SPACING;
+    }
+    let details = (details_height > 0.0).then(|| {
+        let rect = Rect::new(pane.x, y, pane.width, details_height);
+        y += details_height;
+        rect
+    });
+    if button_height > 0.0 {
+        y += PREVIEW_SPACING;
+    }
+    let open_button = (button_height > 0.0).then(|| {
+        Rect::new(
+            pane.x + ((pane.width - button_width) / 2.0).floor(),
+            y,
+            button_width,
+            button_height,
+        )
+    });
+    PreviewLayout {
+        pane,
+        view,
+        caption,
+        details,
+        open_button,
+    }
+}
+
 /// Open-button hit box inside the preview pane, matching `draw_preview`.
 pub fn preview_open_box(window: &ChooserWindow, pane: Rect) -> Option<Rect> {
     window.preview_path.as_ref()?;
-    let inner = Rect::new(
-        pane.x + 10.0,
-        pane.y + 8.0,
-        (pane.width - 20.0).max(0.0),
-        (pane.height - 16.0).max(0.0),
-    );
-    if inner.height < 34.0 || inner.width < 84.0 {
-        return None;
-    }
-    Some(Rect::new(
-        inner.x + ((inner.width - 84.0) / 2.0).floor(),
-        inner.bottom() - 30.0,
-        84.0,
-        30.0,
-    ))
+    compute_preview_layout(window, pane).open_button
 }
 
 /// Popup panel for the open filter list.
@@ -1353,6 +1455,93 @@ fn draw_filter_popup(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_preview_placeholder(
+    canvas: &Canvas,
+    style: &UiStyle,
+    palette: ChooserPalette,
+    view: Rect,
+    glyph: &str,
+    note: &str,
+    note_size: f64,
+    icon_size: f64,
+) {
+    let glyph_size = icon_size * 2.0;
+    let glyph_style = style_text(
+        style,
+        glyph_size,
+        palette.ink.with_alpha(0.4),
+        TextStyleWeight::Normal,
+    );
+    let note_style = style_text(
+        style,
+        note_size,
+        palette.ink.with_alpha(0.5),
+        TextStyleWeight::Normal,
+    );
+    let glyph_metrics = preview_text_metrics(style, glyph_size, glyph, TextStyleWeight::Normal);
+    let note_metrics = preview_text_metrics(style, note_size, note, TextStyleWeight::Normal);
+    let glyph_h = glyph_metrics.logical_height.ceil();
+    let note_h = note_metrics.logical_height.ceil();
+    let total = glyph_h + 8.0 + note_h;
+    let top = view.y + ((view.height - total) / 2.0).floor();
+    draw_text(
+        canvas,
+        Rect::new(view.x, top, view.width, glyph_h),
+        glyph,
+        &glyph_style,
+        TextAlign::Center,
+    );
+    draw_text(
+        canvas,
+        Rect::new(view.x, top + glyph_h + 8.0, view.width, note_h),
+        note,
+        &note_style,
+        TextAlign::Center,
+    );
+}
+
+fn draw_preview_view(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    view: Rect,
+    style: &UiStyle,
+    palette: ChooserPalette,
+    note_size: f64,
+    icon_size: f64,
+) {
+    match &window.preview.content {
+        PreviewContent::Empty => draw_preview_placeholder(
+            canvas,
+            style,
+            palette,
+            view,
+            GLYPH_PREVIEW_FILE,
+            "nothing selected",
+            note_size,
+            icon_size,
+        ),
+        PreviewContent::Placeholder { glyph, note } => draw_preview_placeholder(
+            canvas, style, palette, view, glyph, note, note_size, icon_size,
+        ),
+        PreviewContent::Still { png, width, height } => {
+            if *width > 0
+                && *height > 0
+                && let Ok(surface) = decode_still(png)
+            {
+                let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
+                let top = Rect::new(
+                    fitted.x,
+                    view.y,
+                    fitted.width,
+                    fitted.height.min(view.height),
+                );
+                paint_image(canvas, &surface, top, 1.0);
+            }
+        }
+    }
+}
+
 fn draw_preview(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -1367,126 +1556,96 @@ fn draw_preview(
         palette.hairline,
     );
     let note_size = (body_size - 3.0).max(10.0);
-    let inner = Rect::new(
-        pane.x + 10.0,
-        pane.y + 8.0,
-        (pane.width - 20.0).max(0.0),
-        (pane.height - 16.0).max(0.0),
+    let preview = compute_preview_layout(window, pane);
+    draw_preview_view(
+        canvas,
+        window,
+        preview.view,
+        style,
+        palette,
+        note_size,
+        icon_size,
     );
-    let preview_height = (inner.height * 0.58).max(0.0);
-    let view = Rect::new(inner.x, inner.y, inner.width, preview_height);
-    let open_button = preview_open_box(window, pane);
-    let Some(path) = &window.preview_path else {
-        let glyph_style = style_text(style, note_size, palette.dim, TextStyleWeight::Normal);
-        let _ = glyph_style;
-        let _ = canvas.draw_glyph(
-            view.x + view.width / 2.0,
-            view.y + view.height / 2.0 - 8.0,
-            GLYPH_PREVIEW_FILE,
-            &style.font_family,
-            icon_size * 2.0,
-            palette.dim,
+    if let (Some(caption), Some(path)) = (&preview.caption, &window.preview.current_path) {
+        let caption_style = style_text(
+            style,
+            note_size,
+            palette.ink.with_alpha(0.65),
             TextStyleWeight::Normal,
-            None,
         );
-        let note_style = style_text(style, note_size, palette.muted, TextStyleWeight::Normal);
         draw_text(
             canvas,
-            Rect::new(view.x, view.y + view.height / 2.0 + 14.0, view.width, 18.0),
-            "nothing selected",
-            &note_style,
-            TextAlign::Center,
+            Rect::new(caption.x, caption.y, caption.width, caption.height),
+            &basename(path),
+            &caption_style,
+            TextAlign::Left,
         );
-        return;
-    };
-    let glyph = preview_glyph(path);
-    let _ = canvas.draw_glyph(
-        view.x + view.width / 2.0,
-        view.y + view.height / 2.0,
-        glyph,
-        &style.font_family,
-        icon_size * 2.0,
-        palette.dim,
-        TextStyleWeight::Normal,
-        None,
-    );
-    let name = crate::fs::basename(path);
-    let caption_style = style_text(style, note_size, palette.text, TextStyleWeight::Normal);
-    let caption_y = view.bottom() + 4.0;
-    draw_text(
-        canvas,
-        Rect::new(inner.x, caption_y, inner.width, 18.0),
-        &name,
-        &caption_style,
-        TextAlign::Left,
-    );
-    let mut y = caption_y + 22.0;
-    let label_style = style_text(style, note_size, palette.dim, TextStyleWeight::Normal);
-    let value_style = style_text(style, note_size, palette.icon, TextStyleWeight::Normal);
-    if let Ok(meta) = std::fs::metadata(path) {
-        let rows = vec![
-            ("size", format_bytes_compact(meta.len())),
-            (
-                "modified",
-                format_date(
-                    meta.modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_millis() as u64)
-                        .unwrap_or(0),
-                ),
-            ),
-            ("type", crate::fs::guess_mime(path)),
-        ];
-        for (label, value) in rows {
-            if y + 16.0 > inner.bottom() {
-                break;
-            }
-            if open_button.is_some_and(|button| y + 16.0 > button.y - 4.0) {
-                break;
-            }
+    }
+    if let Some(details) = &preview.details {
+        let row_metrics = preview_text_metrics(style, note_size, "Ag", TextStyleWeight::Normal);
+        let row_height = row_metrics.logical_height.ceil();
+        let label_width = window
+            .preview
+            .details
+            .iter()
+            .map(|row| {
+                preview_text_metrics(style, note_size, &row.label, TextStyleWeight::Normal)
+                    .logical_width
+                    .ceil()
+            })
+            .fold(0.0_f64, f64::max);
+        let value_x = details.x + label_width + PREVIEW_DETAILS_COLUMN_SPACING;
+        let value_width = (details.right() - value_x).max(0.0);
+        let label_style = style_text(
+            style,
+            note_size,
+            palette.ink.with_alpha(0.45),
+            TextStyleWeight::Normal,
+        );
+        let value_style = style_text(
+            style,
+            note_size,
+            palette.ink.with_alpha(0.75),
+            TextStyleWeight::Normal,
+        );
+        for (index, row) in window.preview.details.iter().enumerate() {
+            let y = details.y + index as f64 * (row_height + PREVIEW_DETAILS_ROW_SPACING);
             draw_text(
                 canvas,
-                Rect::new(inner.x, y, 70.0, 16.0),
-                label,
+                Rect::new(details.x, y, label_width, row_height),
+                &row.label,
                 &label_style,
                 TextAlign::Left,
             );
             draw_text(
                 canvas,
-                Rect::new(inner.x + 76.0, y, (inner.width - 76.0).max(0.0), 16.0),
-                &value,
+                Rect::new(value_x, y, value_width, row_height),
+                &row.value,
                 &value_style,
                 TextAlign::Left,
             );
-            y += 18.0;
         }
     }
-    if let Some(button) = open_button {
+    if let Some(button) = preview.open_button {
         canvas.fill_rounded_rect(button, CornerRadii::uniform(8.0), palette.accent);
-        let label_style = style_text(style, 13.0, PRIMARY_INK, TextStyleWeight::SemiBold);
+        let label_style = style_text(
+            style,
+            PREVIEW_ACTION_FONT_SIZE,
+            PRIMARY_INK,
+            TextStyleWeight::SemiBold,
+        );
         draw_text(
             canvas,
-            Rect::new(button.x, button.y + 4.0, button.width, 24.0),
+            Rect::new(
+                button.x + PREVIEW_BUTTON_PAD_X,
+                button.y + PREVIEW_BUTTON_PAD_Y,
+                (button.width - 2.0 * PREVIEW_BUTTON_PAD_X).max(0.0),
+                (button.height - 2.0 * PREVIEW_BUTTON_PAD_Y).max(0.0),
+            ),
             "open",
             &label_style,
             TextAlign::Center,
         );
-    }
-}
-
-fn preview_glyph(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    let ext = lower.rsplit_once('.').map(|(_, ext)| ext);
-    match ext {
-        Some(
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "tif" | "tiff" | "ico"
-            | "heic" | "avif" | "jxl",
-        ) => GLYPH_PREVIEW_IMAGE,
-        Some("mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" | "flv") => GLYPH_PREVIEW_VIDEO,
-        Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus") => GLYPH_PREVIEW_AUDIO,
-        _ if std::path::Path::new(path).is_dir() => GLYPH_PREVIEW_FOLDER,
-        _ => GLYPH_PREVIEW_FILE,
     }
 }
 
@@ -1793,6 +1952,172 @@ mod tests {
         assert!(!window.sort.ascending);
         let descending = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
         assert_ne!(modified.1, descending.1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_pane_takes_listing_space_across_modes_at_409() {
+        let (paths, dir, home) = fixture("preview409");
+        let png = tinshell_ui::HeadlessSurface::render_png(
+            tinshell_ui::RenderTarget::new(120.0, 80.0, 1.0),
+            |canvas| {
+                canvas.fill_rect(
+                    Rect::new(0.0, 0.0, 120.0, 80.0),
+                    Paint::new(0.2, 0.5, 0.8, 1.0),
+                );
+            },
+        )
+        .unwrap();
+        std::fs::write(home.join("photo.png"), png).unwrap();
+        let folder = home.to_string_lossy().into_owned();
+        let make = |mode: ChooserMode, options: crate::chooser::ChooserOptions| {
+            let mut window = ChooserWindow::new(mode, options, PortalSettings::defaults(), &paths);
+            window.preview_store.set_width(409);
+            window.preview_settings = window.preview_store.settings();
+            window.preview_session =
+                tinshell_services::media_preview::PreviewSession { enabled: true };
+            window
+        };
+        let base_options = || {
+            let mut options = crate::chooser::ChooserOptions::default();
+            options.current_folder = Some(folder.clone());
+            options
+        };
+        let index_of = |window: &ChooserWindow, name: &str| {
+            window
+                .visible_entries()
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap()
+        };
+
+        let mut open = make(ChooserMode::OpenFile, base_options());
+        let photo = index_of(&open, "photo.png");
+        open.select_row(photo, false, false);
+        assert!(matches!(
+            open.preview.content,
+            crate::preview::PreviewContent::Still {
+                width: 120,
+                height: 80,
+                ..
+            }
+        ));
+        assert!(!open.preview.openable);
+        assert!(
+            open.preview
+                .details
+                .iter()
+                .any(|row| row.label == "dimensions" && row.value == "120 × 80")
+        );
+        assert!(
+            open.preview
+                .details
+                .iter()
+                .any(|row| row.label == "modified")
+        );
+        let layout = ChooserLayout::compute(&open);
+        let pane = layout.preview.expect("preview pane visible");
+        assert_eq!(layout.listing.right(), pane.x - 1.0);
+        assert!(layout.listing.x + layout.listing.width <= pane.x);
+        assert!(layout.columns.name_column.width > 0.0);
+        assert!(preview_open_box(&open, pane).is_none());
+        let image = render_pixels(&open, &ChooserHover::default(), 630.0, 420.0);
+        let row = layout.row_rect(photo, 0.0);
+        let pane_x = (pane.x + pane.width - 4.0) as usize;
+        assert_eq!(
+            pixel(&image, pane_x, (row.y + row.height / 2.0) as usize),
+            pixel(&image, pane_x, (pane.y + 4.0) as usize),
+            "selection fill stays inside the listing"
+        );
+        let plain = index_of(&open, "alpha.txt");
+        open.select_row(plain, false, false);
+        assert!(open.preview.openable);
+        assert!(preview_open_box(&open, pane).is_some());
+        let folder_index = index_of(&open, "Documents");
+        open.select_row(folder_index, false, false);
+        assert!(matches!(
+            open.preview.content,
+            crate::preview::PreviewContent::Placeholder {
+                glyph: GLYPH_PREVIEW_FOLDER,
+                note: "folder"
+            }
+        ));
+        assert!(open.preview.openable);
+        let other = render_pixels(&open, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(image.1, other.1);
+
+        open.settings.window.default_width = 900.0;
+        open.select_row(photo, false, false);
+        let wide = ChooserLayout::compute(&open);
+        let wide_pane = wide.preview.unwrap();
+        assert_eq!(wide_pane.width, 409.0);
+        assert_eq!(wide.listing.right(), wide_pane.x - 1.0);
+        let wide_image = render_pixels(&open, &ChooserHover::default(), 900.0, 420.0);
+        assert_eq!(wide_image.1.len(), 900 * 420 * 4);
+
+        let mut save_options = base_options();
+        save_options.current_name = Some("photo.png".to_string());
+        let mut save = make(ChooserMode::SaveFile, save_options);
+        let photo_index = index_of(&save, "photo.png");
+        save.select_row(photo_index, false, false);
+        assert!(matches!(
+            save.preview.content,
+            crate::preview::PreviewContent::Still { .. }
+        ));
+        let save_layout = ChooserLayout::compute(&save);
+        assert_eq!(
+            save_layout.listing.right(),
+            save_layout.preview.unwrap().x - 1.0
+        );
+        let _ = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
+
+        let mut save_many_options = base_options();
+        save_many_options.current_name = Some("photo.png".to_string());
+        save_many_options.input_files = vec!["photo.png".to_string()];
+        let mut save_many = make(ChooserMode::SaveFiles, save_many_options);
+        let photo_index = index_of(&save_many, "photo.png");
+        save_many.select_row(photo_index, false, false);
+        assert!(matches!(
+            save_many.preview.content,
+            crate::preview::PreviewContent::Still { .. }
+        ));
+        let many_layout = ChooserLayout::compute(&save_many);
+        assert_eq!(
+            many_layout.listing.right(),
+            many_layout.preview.unwrap().x - 1.0
+        );
+        let _ = render_pixels(&save_many, &ChooserHover::default(), 630.0, 420.0);
+
+        let mut multi_options = base_options();
+        multi_options.multiple = true;
+        let mut multi = make(ChooserMode::OpenFile, multi_options);
+        let photo_index = index_of(&multi, "photo.png");
+        multi.select_row(photo_index, true, false);
+        assert!(matches!(
+            multi.preview.content,
+            crate::preview::PreviewContent::Still { .. }
+        ));
+        let multi_layout = ChooserLayout::compute(&multi);
+        assert_eq!(
+            multi_layout.listing.right(),
+            multi_layout.preview.unwrap().x - 1.0
+        );
+        let _ = render_pixels(&multi, &ChooserHover::default(), 630.0, 420.0);
+
+        let mut dir_options = base_options();
+        dir_options.directory = true;
+        let mut dir_window = make(ChooserMode::OpenFile, dir_options);
+        dir_window.select_row(0, false, false);
+        assert!(matches!(
+            dir_window.preview.content,
+            crate::preview::PreviewContent::Empty
+        ));
+        let dir_layout = ChooserLayout::compute(&dir_window);
+        assert_eq!(
+            dir_layout.listing.right(),
+            dir_layout.preview.unwrap().x - 1.0
+        );
+        let _ = render_pixels(&dir_window, &ChooserHover::default(), 630.0, 420.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
