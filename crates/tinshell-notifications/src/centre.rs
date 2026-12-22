@@ -130,6 +130,7 @@ pub struct CentreState {
     scale_y: f64,
     header_present: bool,
     list_clip_bottom: f64,
+    list_top_scene: f64,
     fixed_hits: Vec<HitRegion>,
     content_hits: Vec<HitRegion>,
     card_layouts: Vec<(u32, f64, f64)>,
@@ -164,6 +165,7 @@ impl CentreState {
             scale_y: 1.0,
             header_present: false,
             list_clip_bottom: 212.0,
+            list_top_scene: 60.0,
             fixed_hits: Vec::new(),
             content_hits: Vec::new(),
             card_layouts: Vec::new(),
@@ -226,19 +228,23 @@ impl CentreState {
         self.scale_x = sx;
         self.scale_y = sy;
         self.header_present = layout.header.is_some();
-        self.inhibitors_height = 0.0;
-        self.inhibitors_rect = None;
+        self.inhibitors_height = if layout.inhibitors > 0 { 52.0 } else { 0.0 };
+        self.inhibitors_rect = (layout.inhibitors > 0)
+            .then(|| Rect2::new(448.0 * sx, 20.0 * sy, 28.0 * sx, 28.0 * sy));
         self.applied_height = target_height.round();
         self.panel = Rect2::new(0.0, 0.0, target_width, target_height);
-        self.title_rect = Rect2::new(16.0 * sx, 20.0 * sy, 468.0 * sx, 28.0 * sy);
-        self.list_top = 60.0 * sy;
-        self.list_clip_bottom = if self.header_present {
-            (layout.scene_height - 8.0).max(60.0)
-        } else {
-            layout.scene_height.min(460.0)
-        };
-        let list_clip_height = (self.list_clip_bottom - 60.0).max(0.0);
-        self.viewport = Rect2::new(8.0 * sx, 60.0 * sy, 484.0 * sx, list_clip_height * sy);
+        let title_y = if layout.inhibitors > 0 { 72.0 } else { 20.0 };
+        self.title_rect = Rect2::new(16.0 * sx, title_y * sy, 468.0 * sx, 28.0 * sy);
+        self.list_top_scene = layout.list_top;
+        self.list_top = layout.list_top * sy;
+        self.list_clip_bottom = (layout.scene_height - 8.0).max(layout.list_top);
+        let list_clip_height = (self.list_clip_bottom - layout.list_top).max(0.0);
+        self.viewport = Rect2::new(
+            8.0 * sx,
+            layout.list_top * sy,
+            484.0 * sx,
+            list_clip_height * sy,
+        );
         let card_heights: Vec<f64> = layout.cards.iter().map(|card| card.height).collect();
         let total_cards: f64 = card_heights.iter().sum();
         let scene_content = if layout.cards.is_empty() {
@@ -247,7 +253,7 @@ impl CentreState {
             let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
             total_cards + gaps + 70.0
         };
-        let scene_page = (layout.scene_height - 68.0).max(1.0);
+        let scene_page = (layout.scene_height - layout.list_top - 8.0).max(1.0);
         self.list_natural = scene_content;
         self.list_alloc = list_clip_height * sy;
         self.scroller_cap = crate::v1_render::centre_target_size(600.0).1;
@@ -265,30 +271,30 @@ impl CentreState {
                 .map(|group| group.key.clone())
                 .unwrap_or_default();
             content_hits.push(HitRegion {
-                rect: Rect2::new(16.0, 60.0, 428.0, 42.0),
+                rect: Rect2::new(16.0, layout.list_top, 428.0, 48.0),
                 hit: CentreHit::GroupHeader(key.clone()),
             });
             content_hits.push(HitRegion {
-                rect: Rect2::new(444.0, 66.0, 28.0, 36.0),
+                rect: Rect2::new(444.0, layout.list_top + 6.0, 28.0, 36.0),
                 hit: CentreHit::GroupClear(key),
             });
         }
         for card in &layout.cards {
             let id = card.entry.id;
             let card_rect = Rect2::new(16.0, card.y, 468.0, card.height);
+            let row_height = card.height + if self.header_present { 4.0 } else { 8.0 };
             content_hits.push(HitRegion {
-                rect: card_rect,
+                rect: Rect2::new(16.0, card.y, 468.0, row_height),
                 hit: CentreHit::Row(id),
             });
             content_hits.push(HitRegion {
                 rect: card_rect,
                 hit: CentreHit::Card { id },
             });
-            if card.action {
-                let shift = if card.image.is_some() { 32.0 } else { 0.0 };
+            for (index, action) in card.actions.iter().enumerate() {
                 content_hits.push(HitRegion {
-                    rect: Rect2::new(36.0, card.y + 75.0 + shift, 114.0, 39.0),
-                    hit: CentreHit::Action { id, index: 0 },
+                    rect: action.rect,
+                    hit: CentreHit::Action { id, index },
                 });
             }
             content_hits.push(HitRegion {
@@ -297,16 +303,23 @@ impl CentreState {
             });
         }
         self.content_hits = content_hits;
-        self.fixed_hits = vec![
-            HitRegion {
-                rect: Rect2::new(420.0, 20.0, 28.0, 28.0),
-                hit: CentreHit::DndToggle,
-            },
-            HitRegion {
+        let title_glyph_y = if layout.inhibitors > 0 { 72.0 } else { 20.0 };
+        let mut fixed_hits = Vec::new();
+        if layout.inhibitors > 0 {
+            fixed_hits.push(HitRegion {
                 rect: Rect2::new(448.0, 20.0, 28.0, 28.0),
-                hit: CentreHit::ClearAll,
-            },
-        ];
+                hit: CentreHit::ClearInhibitors,
+            });
+        }
+        fixed_hits.push(HitRegion {
+            rect: Rect2::new(420.0, title_glyph_y, 28.0, 28.0),
+            hit: CentreHit::DndToggle,
+        });
+        fixed_hits.push(HitRegion {
+            rect: Rect2::new(448.0, title_glyph_y, 28.0, 28.0),
+            hit: CentreHit::ClearAll,
+        });
+        self.fixed_hits = fixed_hits;
     }
 
     /// Map one v1 scene point into surface coordinates.
@@ -433,7 +446,7 @@ impl CentreState {
         else {
             return;
         };
-        let visible_top = 60.0;
+        let visible_top = self.list_top_scene;
         let visible_bottom = self.list_clip_bottom;
         if visible_bottom <= visible_top {
             return;
@@ -561,7 +574,7 @@ impl CentreState {
         let (target_width, target_height) = crate::v1_render::centre_target_size(self.scene_height);
         let (min_width, min_height) = crate::v1_render::centre_target_size(style.centre_min_height);
         let (_, max_height) = crate::v1_render::centre_target_size(style.centre_max_height);
-        let scene_page = (self.scene_height - 68.0).max(1.0);
+        let scene_page = (self.scene_height - self.list_top_scene - 8.0).max(1.0);
         let scroller_height = self.list_natural.min(self.scroller_cap);
         let _ = min_width;
         format!(
@@ -821,39 +834,50 @@ mod tests {
             entry(3, "Mail", 1_500),
         ];
         centre.sync(&history, &style, 3_000, 2, false);
+        let rect = centre.inhibitors_rect.unwrap();
+        let (rx, ry) = centre.scene_point(448.0, 20.0);
+        assert_eq!((rect.x, rect.y), (rx, ry));
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(434.0, 34.0)),
-            CentreAction::ToggleDnd
+            (rect.width, rect.height),
+            (28.0 * rect.x / 448.0, 28.0 * rect.y / 20.0)
         );
         assert_eq!(
             click_scene(&mut centre, |c| c.scene_point(462.0, 34.0)),
+            CentreAction::ClearInhibitors
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(434.0, 86.0)),
+            CentreAction::ToggleDnd
+        );
+        assert_eq!(
+            click_scene(&mut centre, |c| c.scene_point(462.0, 86.0)),
             CentreAction::ClearAll
         );
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(100.0, 80.0)),
+            click_scene(&mut centre, |c| c.scene_point(100.0, 130.0)),
             CentreAction::ToggleGroup("chat".into())
         );
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(458.0, 80.0)),
+            click_scene(&mut centre, |c| c.scene_point(458.0, 130.0)),
             CentreAction::ClearGroup("chat".into())
         );
-        // Header is at scene y 60, cards start at 108; card 2 is the first.
+        // Inhibitors and title occupy 112; cards start below the 48px header.
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(100.0, 150.0)),
+            click_scene(&mut centre, |c| c.scene_point(100.0, 210.0)),
             CentreAction::InvokeDefault(2)
         );
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(80.0, 200.0)),
+            click_scene(&mut centre, |c| c.scene_point(80.0, 260.0)),
             CentreAction::Action { id: 2, index: 0 }
         );
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(467.0, 124.0)),
+            click_scene(&mut centre, |c| c.scene_point(467.0, 182.0)),
             CentreAction::Forget(2)
         );
-        let (x, y) = centre.scene_point(434.0, 34.0);
+        let (x, y) = centre.scene_point(434.0, 86.0);
         centre.hover_at(x, y);
         assert_eq!(centre.hovered_hit, Some(CentreHit::DndToggle));
-        let (x, y) = centre.scene_point(100.0, 150.0);
+        let (x, y) = centre.scene_point(100.0, 210.0);
         centre.hover_at(x, y);
         assert_eq!(centre.hovered_hit, Some(CentreHit::Card { id: 2 }));
     }
@@ -980,5 +1004,179 @@ mod tests {
             flat.render_png(&many, &style, 4_000, 1.0).unwrap()
         );
         assert!(flat.scroll.offset > 0.0);
+    }
+
+    #[test]
+    fn inhibitors_row_shifts_title_and_list_and_exposes_clear_control() {
+        let style = style();
+        let history = vec![entry(2, "Chat", 2_000), entry(1, "Chat", 1_000)];
+        let mut plain = CentreState::new(true);
+        plain.sync(&history, &style, 3_000, 0, false);
+        let mut inhibited = CentreState::new(true);
+        inhibited.sync(&history, &style, 3_000, 2, false);
+        assert_eq!(plain.inhibitors_height, 0.0);
+        assert_eq!(inhibited.inhibitors_height, 52.0);
+        assert_eq!(inhibited.scene_height, plain.scene_height + 52.0);
+        let rect = inhibited.inhibitors_rect.unwrap();
+        let (rx, ry) = inhibited.scene_point(448.0, 20.0);
+        assert!((rect.x - rx).abs() < 1e-9 && (rect.y - ry).abs() < 1e-9);
+        assert!((rect.width - 28.0 * rx / 448.0).abs() < 1e-6);
+        assert!((rect.height - 28.0 * ry / 20.0).abs() < 1e-6);
+        let (x, y) = inhibited.scene_point(462.0, 34.0);
+        assert_eq!(inhibited.click(x, y), CentreAction::ClearInhibitors);
+        let (x, y) = inhibited.scene_point(434.0, 86.0);
+        assert_eq!(inhibited.click(x, y), CentreAction::ToggleDnd);
+        let (x, y) = inhibited.scene_point(100.0, 130.0);
+        assert_eq!(
+            inhibited.click(x, y),
+            CentreAction::ToggleGroup("chat".into())
+        );
+        assert_ne!(
+            inhibited.render_png(&history, &style, 3_000, 1.0).unwrap(),
+            plain.render_png(&history, &style, 3_000, 1.0).unwrap()
+        );
+    }
+
+    #[test]
+    fn centre_cards_render_sender_actions_copy_code_and_wrapped_rows() {
+        let style = style();
+        let mut multi = entry(1, "Chat", 2_000);
+        multi.actions = vec![
+            NotificationAction {
+                id: "default".into(),
+                label: "Open".into(),
+            },
+            NotificationAction {
+                id: "reply".into(),
+                label: "Reply".into(),
+            },
+            NotificationAction {
+                id: "archive".into(),
+                label: "Archive".into(),
+            },
+        ];
+        let mut centre = CentreState::new(false);
+        centre.sync(&[multi.clone()], &style, 3_000, 0, false);
+        assert_eq!(centre.scene_height, 220.0);
+        let layout = crate::v1_render::centre_layout(&centre, &[multi.clone()], &style);
+        let card = &layout.cards[0];
+        assert_eq!(card.height, 128.0);
+        let labels: Vec<&str> = card
+            .actions
+            .iter()
+            .map(|a| a.button.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Reply", "Archive"]);
+        assert_eq!(card.actions[0].rect.x, 36.0);
+        assert_eq!(
+            card.actions[0].rect.width,
+            crate::card::action_button_width("Reply")
+        );
+        assert_eq!(
+            card.actions[1].rect.x,
+            card.actions[0].rect.right() + crate::card::ACTION_GAP
+        );
+        assert_eq!(
+            card.actions[1].rect.width,
+            crate::card::action_button_width("Archive")
+        );
+        let reply =
+            centre.scene_point(card.actions[0].rect.x + 10.0, card.actions[0].rect.y + 10.0);
+        assert_eq!(
+            centre.click(reply.0, reply.1),
+            CentreAction::Action { id: 1, index: 0 }
+        );
+        let archive =
+            centre.scene_point(card.actions[1].rect.x + 10.0, card.actions[1].rect.y + 10.0);
+        assert_eq!(
+            centre.click(archive.0, archive.1),
+            CentreAction::Action { id: 1, index: 1 }
+        );
+        assert_ne!(
+            centre
+                .render_png(&[multi.clone()], &style, 3_000, 1.0)
+                .unwrap(),
+            CentreState::new(false)
+                .render_png(&[entry(1, "Chat", 2_000)], &style, 3_000, 1.0)
+                .unwrap()
+        );
+
+        let mut code = entry(1, "Chat", 2_000);
+        code.app_name = "Firefox".into();
+        code.summary = "Sign-in code".into();
+        code.body = "Your code is 123456. Do not share it.".into();
+        code.actions = vec![NotificationAction {
+            id: "default".into(),
+            label: "Open".into(),
+        }];
+        centre.sync(&[code.clone()], &style, 3_000, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &[code], &style);
+        assert_eq!(layout.cards[0].actions.len(), 1);
+        assert_eq!(layout.cards[0].actions[0].button.label, "COPY \"123456\"");
+        assert_eq!(layout.cards[0].height, 128.0);
+
+        let mut nine = entry(1, "Chat", 2_000);
+        nine.actions = (1..=9)
+            .map(|i| NotificationAction {
+                id: format!("a{i}"),
+                label: format!("Action {i}"),
+            })
+            .collect();
+        centre.sync(&[nine.clone()], &style, 3_000, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &[nine.clone()], &style);
+        let card = &layout.cards[0];
+        assert_eq!(card.actions.len(), 9);
+        assert_eq!(card.height, 171.0);
+        assert_eq!(card.actions[7].rect.x, 36.0);
+        assert_eq!(card.actions[7].rect.y, card.actions[0].rect.y + 39.0 + 4.0);
+        let wrapped =
+            centre.scene_point(card.actions[7].rect.x + 10.0, card.actions[7].rect.y + 10.0);
+        assert_eq!(
+            centre.click(wrapped.0, wrapped.1),
+            CentreAction::Action { id: 1, index: 7 }
+        );
+    }
+
+    #[test]
+    fn centre_hover_targets_change_the_rendered_pixels() {
+        let style = style();
+        let history = vec![entry(2, "Chat", 2_000), entry(1, "Chat", 1_000)];
+        let mut centre = CentreState::new(true);
+        centre.sync(&history, &style, 3_000, 2, false);
+        let base = centre.render_png(&history, &style, 3_000, 1.0).unwrap();
+        let targets = [
+            CentreHit::DndToggle,
+            CentreHit::ClearAll,
+            CentreHit::ClearInhibitors,
+            CentreHit::GroupHeader("chat".into()),
+            CentreHit::GroupClear("chat".into()),
+            CentreHit::Row(2),
+            CentreHit::Action { id: 2, index: 0 },
+            CentreHit::Close(2),
+        ];
+        for target in targets {
+            centre.hovered_hit = Some(target.clone());
+            let hovered = centre.render_png(&history, &style, 3_000, 1.0).unwrap();
+            assert_ne!(hovered, base, "hover {target:?} changes pixels");
+        }
+    }
+
+    #[test]
+    fn configured_radius_rounds_centre_panel_and_cards() {
+        let base = style();
+        let mut defaults = config::defaults();
+        defaults["appearance"]["radius"] = serde_json::json!(18);
+        let rounded = NotificationStyle::from_config(&ConfigStore::new(
+            "/tmp/tinshell-centre-radius-test-never-written.json",
+            config::schema(),
+            defaults,
+        ));
+        assert_eq!(rounded.radius, 18.0);
+        let history = vec![entry(1, "Chat", 1_000)];
+        let mut centre = CentreState::new(false);
+        centre.sync(&history, &base, 2_000, 0, false);
+        let default_png = centre.render_png(&history, &base, 2_000, 1.0).unwrap();
+        let rounded_png = centre.render_png(&history, &rounded, 2_000, 1.0).unwrap();
+        assert_ne!(rounded_png, default_png);
     }
 }

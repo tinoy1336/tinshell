@@ -579,16 +579,16 @@ pub(crate) fn draw_card_layer_with(
 ) {
     let rect = Rect::new(0.0, card.y, card.width, card.height);
     if card.critical {
-        crate::shadow::draw_critical_shadow(canvas, rect, 14.0, paint(style, style.accent));
+        crate::shadow::draw_critical_shadow(canvas, rect, style.radius, paint(style, style.accent));
     } else {
-        crate::shadow::draw_card_shadow(canvas, rect, 14.0);
+        crate::shadow::draw_card_shadow(canvas, rect, style.radius);
     }
     let fill = if card.critical {
         paint(style, style.card_fill(true))
     } else {
         paint(style, style.card_fill(false))
     };
-    rounded(canvas, rect, 14.0, fill);
+    rounded(canvas, rect, style.radius, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
@@ -909,12 +909,24 @@ pub(crate) fn centre_group_header(
     name: &str,
     count: &str,
 ) {
+    centre_group_header_at(canvas, style, 60.0, name, count, false);
+}
+
+pub(crate) fn centre_group_header_at(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    y: f64,
+    name: &str,
+    count: &str,
+    clear_hovered: bool,
+) {
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
-    fill_group_icon(canvas, Rect::new(28.0, 66.0, 36.0, 36.0));
+    let row_y = y + 6.0;
+    fill_group_icon(canvas, Rect::new(28.0, row_y, 36.0, 36.0));
     draw_text(
         canvas,
-        Rect::new(72.0, 66.0, 320.0, 36.0),
+        Rect::new(72.0, row_y, 320.0, 36.0),
         name,
         DEFAULT_FONT_SIZE,
         ink,
@@ -923,7 +935,7 @@ pub(crate) fn centre_group_header(
     );
     draw_text(
         canvas,
-        Rect::new(400.0, 66.0, 14.0, 36.0),
+        Rect::new(400.0, row_y, 14.0, 36.0),
         count,
         DEFAULT_FONT_SIZE,
         muted,
@@ -932,24 +944,52 @@ pub(crate) fn centre_group_header(
     );
     draw_text(
         canvas,
-        Rect::new(422.0, 66.0, 14.0, 36.0),
+        Rect::new(422.0, row_y, 14.0, 36.0),
         "▾",
         DEFAULT_FONT_SIZE,
         muted,
         TextStyleWeight::Normal,
         0.5,
     );
+    let glyph_rect = Rect::new(444.0, row_y, 28.0, 36.0);
+    if clear_hovered {
+        draw_centre_glyph_hover(canvas, style, glyph_rect);
+    }
     draw_centre_glyph(
         canvas,
-        Rect::new(444.0, 66.0, 28.0, 36.0),
+        glyph_rect,
         "\u{f039f}",
-        muted,
+        if clear_hovered { ink } else { muted },
         16.0,
     );
 }
 
+/// Accent radial halo painted under a hovered centre glyph control.
+pub(crate) fn draw_centre_glyph_hover(canvas: &Canvas, style: &NotificationStyle, rect: Rect) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let radius = rect.width / 2.0;
+    let accent = style.accent;
+    let core = crate::style::CONTROL_GLOW_ALPHA;
+    let gradient = cairo::RadialGradient::new(cx, cy, 0.5, cx, cy, radius);
+    gradient.add_color_stop_rgba(0.0, accent.r, accent.g, accent.b, core);
+    gradient.add_color_stop_rgba(0.6, accent.r, accent.g, accent.b, core * 0.36);
+    gradient.add_color_stop_rgba(1.0, accent.r, accent.g, accent.b, 0.0);
+    let _ = cr.set_source(&gradient);
+    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+pub(crate) struct CentreActionButton<'a> {
+    pub(crate) rect: Rect,
+    pub(crate) label: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn centre_card(
+pub(crate) fn centre_card_with_actions(
     canvas: &Canvas,
     style: &NotificationStyle,
     y: f64,
@@ -960,23 +1000,21 @@ pub(crate) fn centre_card(
     body: &str,
     app_name: &str,
     time_label: &str,
-    action: bool,
     image: Option<&Path>,
     body_clip: BodyClip,
+    actions: &[CentreActionButton<'_>],
+    hovered_action: Option<usize>,
+    close_hovered: bool,
 ) {
-    let fill = if critical {
-        paint(style, style.card_fill(true).with_alpha(0.62))
-    } else {
-        Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5)
-    };
+    let fill = paint(style, style.card_fill(critical));
     let card = Rect::new(16.0, y, 468.0, height);
-    painted_backdrop_blur(canvas, card, 14.0);
+    painted_backdrop_blur(canvas, card, style.radius);
     if critical {
-        crate::shadow::draw_critical_shadow(canvas, card, 14.0, paint(style, style.accent));
+        crate::shadow::draw_critical_shadow(canvas, card, style.radius, paint(style, style.accent));
     } else {
-        crate::shadow::draw_card_shadow(canvas, card, 14.0);
+        crate::shadow::draw_card_shadow(canvas, card, style.radius);
     }
-    rounded_clipped(canvas, card, 14.0, fill);
+    rounded_clipped(canvas, card, style.radius, fill);
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
@@ -1031,14 +1069,21 @@ pub(crate) fn centre_card(
     draw_ellipse(
         canvas,
         Rect::new(456.0, head_y, 22.0, 31.0),
-        paint(style, style.close_bg),
+        paint(
+            style,
+            if close_hovered {
+                style.close_bg_hover
+            } else {
+                style.close_bg
+            },
+        ),
     );
     draw_text(
         canvas,
         Rect::new(456.0, head_y, 22.0, 31.0),
         "✕",
         DEFAULT_FONT_SIZE,
-        muted,
+        if close_hovered { ink } else { muted },
         TextStyleWeight::Bold,
         0.5,
     );
@@ -1074,18 +1119,17 @@ pub(crate) fn centre_card(
             }
         }
     });
-    if action {
-        let button = Rect::new(
-            36.0,
-            y + 75.0 + if image.is_some() { 32.0 } else { 0.0 },
-            114.0,
-            39.0,
-        );
-        rounded(canvas, button, 12.0, paint(style, style.action_bg));
+    for (index, action) in actions.iter().enumerate() {
+        let fill = if hovered_action == Some(index) {
+            style.hover_bg
+        } else {
+            style.action_bg
+        };
+        rounded(canvas, action.rect, 12.0, paint(style, fill));
         draw_text(
             canvas,
-            button,
-            "Dismiss",
+            action.rect,
+            action.label,
             DEFAULT_FONT_SIZE,
             ink,
             TextStyleWeight::Bold,
@@ -1094,9 +1138,44 @@ pub(crate) fn centre_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn centre_card(
+    canvas: &Canvas,
+    style: &NotificationStyle,
+    y: f64,
+    height: f64,
+    critical: bool,
+    icon: &str,
+    summary: &str,
+    body: &str,
+    app_name: &str,
+    time_label: &str,
+    action: bool,
+    image: Option<&Path>,
+    body_clip: BodyClip,
+) {
+    let dismiss = [CentreActionButton {
+        rect: Rect::new(
+            36.0,
+            y + 75.0 + if image.is_some() { 32.0 } else { 0.0 },
+            114.0,
+            39.0,
+        ),
+        label: "Dismiss",
+    }];
+    let actions: &[CentreActionButton<'_>] = if action { &dismiss } else { &[] };
+    centre_card_with_actions(
+        canvas, style, y, height, critical, icon, summary, body, app_name, time_label, image,
+        body_clip, actions, None, false,
+    );
+}
+
 // Draws the pre-scroll centre panel and header at one pixel per scene unit
 // for each card's backdrop blur node.
-pub(crate) fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cairo::ImageSurface> {
+pub(crate) fn render_scrolled_backdrop(
+    style: &NotificationStyle,
+    inhibitors_count: usize,
+) -> Option<cairo::ImageSurface> {
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 500, 600).ok()?;
     let cr = cairo::Context::new(&surface).ok()?;
     let canvas = Canvas::new(&cr);
@@ -1104,7 +1183,7 @@ pub(crate) fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cair
     let panel = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
     canvas.fill_rounded_rect_masked(
         Rect::new(0.0, 0.0, 500.0, 600.0),
-        CornerRadii::uniform(14.0),
+        CornerRadii::uniform(style.radius),
         panel,
     );
     let _ = cr.save();
@@ -1112,9 +1191,30 @@ pub(crate) fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cair
     cr.clip();
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
+    let title_y = if inhibitors_count > 0 {
+        draw_text(
+            &canvas,
+            Rect::new(24.0, 20.0, 400.0, 28.0),
+            &format!("Inhibitors {inhibitors_count}"),
+            14.0,
+            ink,
+            TextStyleWeight::Normal,
+            0.0,
+        );
+        draw_centre_glyph(
+            &canvas,
+            Rect::new(448.0, 20.0, 28.0, 28.0),
+            "\u{f039f}",
+            muted,
+            16.0,
+        );
+        72.0
+    } else {
+        20.0
+    };
     draw_text(
         &canvas,
-        Rect::new(24.0, 20.0, 110.0, 28.0),
+        Rect::new(24.0, title_y, 110.0, 28.0),
         "Notifications",
         14.0,
         ink,
@@ -1123,14 +1223,14 @@ pub(crate) fn render_scrolled_backdrop(style: &NotificationStyle) -> Option<cair
     );
     draw_centre_glyph(
         &canvas,
-        Rect::new(420.0, 20.0, 28.0, 28.0),
+        Rect::new(420.0, title_y, 28.0, 28.0),
         "\u{f009c}",
         muted,
         16.0,
     );
     draw_centre_glyph(
         &canvas,
-        Rect::new(448.0, 20.0, 28.0, 28.0),
+        Rect::new(448.0, title_y, 28.0, 28.0),
         "\u{f039f}",
         muted,
         16.0,
@@ -1201,7 +1301,7 @@ pub fn render_scenario(
                 let panel = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
                 canvas.fill_rounded_rect_masked(
                     Rect::new(0.0, 0.0, scene_w, scene_h),
-                    CornerRadii::uniform(14.0),
+                    CornerRadii::uniform(style.radius),
                     panel,
                 );
                 let _ = cr.save();
@@ -1329,7 +1429,7 @@ pub fn render_scenario(
                             );
                         }
                         NotificationScenario::CentreScrolled => {
-                            let snapshot = render_scrolled_backdrop(style);
+                            let snapshot = render_scrolled_backdrop(style, 0);
                             BACKDROP_SNAPSHOT
                                 .with(|slot| *slot.borrow_mut() = snapshot.map(Rc::new));
                             let _ = cr.save();

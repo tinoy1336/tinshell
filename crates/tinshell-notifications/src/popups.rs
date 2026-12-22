@@ -7,11 +7,10 @@ use tinshell_ui::{HeadlessSurface, RenderTarget, TextStyleWeight, UiError};
 
 use crate::card::{
     ActionButton, ActionLayout, CardImageOptions, CardLayout, CardVariant, CardVisualState,
-    card_action_buttons, copy_code, plain_body, relative_time, thumbnail_box,
+    action_button_width, card_action_buttons, copy_code, plain_body, relative_time, thumbnail_box,
 };
 use crate::notifd::NotificationEntry;
 use crate::paint::{Rect2, measure_text_width_weight, measure_wrapped_height};
-use crate::parity::DEFAULT_FONT_SIZE;
 use crate::style::NotificationStyle;
 
 /// Top margin of the popup column.
@@ -42,7 +41,6 @@ const POPUP_ACTION_PAD_TOP: f64 = 4.0;
 const POPUP_ACTION_PAD_BOTTOM: f64 = 8.0;
 const POPUP_ACTION_PAD_X: f64 = 8.0;
 const POPUP_ACTION_GAP: f64 = 4.0;
-const POPUP_ACTION_BUTTON_PAD_X: f64 = 8.0;
 const POPUP_MAX_CHARS: usize = 30;
 const POPUP_MAX_ACTION_COLUMNS: usize = 7;
 
@@ -194,9 +192,7 @@ fn popup_buttons(
     let measured = buttons
         .into_iter()
         .map(|button| {
-            let text =
-                measure_text_width_weight(&button.label, DEFAULT_FONT_SIZE, TextStyleWeight::Bold);
-            let width = (text + POPUP_ACTION_BUTTON_PAD_X * 2.0).ceil().max(24.0);
+            let width = action_button_width(&button.label);
             PopupButton { button, width }
         })
         .collect();

@@ -1,9 +1,9 @@
 //! Notification card layout, copy-code detection and Cairo painting.
 
-use tinshell_ui::{HeadlessSurface, RenderTarget, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, TextStyleWeight, UiError};
 
 use crate::notifd::NotificationEntry;
-use crate::paint::{Rect2, measure_text_width, wrap_text};
+use crate::paint::{Rect2, measure_text_width, measure_text_width_weight, wrap_text};
 use crate::style::NotificationStyle;
 
 /// Card geometry variant.
@@ -128,6 +128,9 @@ pub const ACTION_PAD_X: f64 = 8.0;
 pub const ACTION_GAP: f64 = 4.0;
 pub const ACTION_BUTTON_PAD_X: f64 = 8.0;
 pub const ACTION_BUTTON_PAD_Y: f64 = 4.0;
+pub const ACTION_BUTTON_HEIGHT: f64 = 39.0;
+pub const ACTION_BUTTON_MIN_WIDTH: f64 = 24.0;
+pub const ACTION_MAX_COLUMNS: usize = 7;
 pub const THUMB_MIN_HEIGHT: f64 = 16.0;
 pub const GROUP_HEADER_HEIGHT: f64 = 36.0;
 
@@ -387,6 +390,18 @@ pub fn card_action_buttons(
         }
     }
     buttons
+}
+
+/// Action button width measured at the inherited bold button font.
+pub(crate) fn action_button_width(label: &str) -> f64 {
+    let text = measure_text_width_weight(
+        label,
+        crate::parity::DEFAULT_FONT_SIZE,
+        TextStyleWeight::Bold,
+    );
+    (text + ACTION_BUTTON_PAD_X * 2.0)
+        .ceil()
+        .max(ACTION_BUTTON_MIN_WIDTH)
 }
 
 /// Lay out one card at `origin` with `width` logical pixels.

@@ -288,6 +288,18 @@ mod tests {
     }
 
     #[test]
+    fn configured_radius_overrides_the_default_card_corner_token() {
+        let mut defaults = crate::config::defaults();
+        defaults["appearance"]["radius"] = serde_json::json!(18);
+        let style = NotificationStyle::from_config(&ConfigStore::new(
+            "/tmp/finn-style-radius-test-never-written.json",
+            crate::config::schema(),
+            defaults,
+        ));
+        assert_eq!(style.radius, 18.0);
+    }
+
+    #[test]
     fn colour_parser_accepts_hex_rgb_and_rgba() {
         assert_eq!(
             parse_colour("#010203", 1.0),

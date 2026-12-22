@@ -512,10 +512,13 @@ pub fn scenarios() -> Vec<Scenario> {
     });
     let mut normal_restored = normal.clone();
     normal_restored.actions.clear();
+    normal_restored.live = false;
+    let mut critical_restored = critical.clone();
+    critical_restored.live = false;
     out.push(Scenario {
         name: "notifications-centre-persisted-restored",
         png: centre_png(
-            &[normal_restored, critical.clone()],
+            &[normal_restored, critical_restored],
             &style,
             now_sec,
             true,

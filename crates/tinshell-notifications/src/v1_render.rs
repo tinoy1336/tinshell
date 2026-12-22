@@ -7,13 +7,17 @@ use tinshell_ui::{
     Canvas, CornerRadii, HeadlessSurface, Paint, Rect, RenderTarget, TextStyleWeight, UiError,
 };
 
-use crate::card::{CardLayout, card_action_buttons, relative_time};
+use crate::card::{
+    ACTION_BUTTON_HEIGHT, ActionLayout, CardLayout, action_button_width, card_action_buttons,
+    copy_code, relative_time,
+};
 use crate::centre::{CentreHit, CentreState, compute_groups};
 use crate::notifd::NotificationEntry;
 use crate::paint::Rect2;
 use crate::parity::{
-    BACKDROP_SNAPSHOT, BodyClip, CardSpec, centre_card, centre_group_header, clip_list_top,
-    draw_card_layer_with, draw_centre_glyph, paint, render_scrolled_backdrop, rounded,
+    BACKDROP_SNAPSHOT, BodyClip, CardSpec, CentreActionButton, centre_card_with_actions,
+    centre_group_header_at, draw_card_layer_with, draw_centre_glyph, draw_centre_glyph_hover,
+    paint, render_scrolled_backdrop, rounded,
 };
 use crate::popups::{
     ExitingFrame, PopupFrame, PopupSurfaceState, popup_app_name, popup_display_body,
@@ -285,7 +289,7 @@ pub(crate) struct CentreCardItem {
     pub entry: NotificationEntry,
     pub y: f64,
     pub height: f64,
-    pub action: bool,
+    pub actions: Vec<ActionLayout>,
     pub image: Option<String>,
     pub body_clip: BodyClip,
 }
@@ -293,24 +297,109 @@ pub(crate) struct CentreCardItem {
 pub(crate) struct CentreLayout {
     pub cards: Vec<CentreCardItem>,
     pub header: Option<(String, String)>,
+    pub header_key: Option<String>,
+    pub inhibitors: usize,
+    pub list_top: f64,
     pub scene_height: f64,
 }
 
-fn centre_card_height(
+const CENTRE_CARD_PAD_Y: f64 = 6.0;
+const CENTRE_HEAD_H: f64 = 31.0;
+const CENTRE_HEAD_MARGIN: f64 = 2.0;
+const CENTRE_MAIN_PAD: f64 = 8.0;
+const CENTRE_BODY_H: f64 = 16.0;
+const CENTRE_IMAGE_SIZE: f64 = 48.0;
+const CENTRE_ACTION_PAD_TOP: f64 = 4.0;
+const CENTRE_ACTION_PAD_BOTTOM: f64 = 8.0;
+const CENTRE_ACTION_GAP: f64 = 4.0;
+const CENTRE_ACTION_LEFT: f64 = 36.0;
+const CENTRE_HEADER_H: f64 = 48.0;
+const CENTRE_TITLE_ROW: f64 = 52.0;
+const CENTRE_GROUP_CARD_GAP: f64 = 8.0;
+
+fn clamp_scene_height(style: &NotificationStyle, natural: f64) -> f64 {
+    let min = style.centre_min_height.max(1.0);
+    let max = style.centre_max_height.max(min);
+    natural.clamp(min, max)
+}
+
+fn centre_action_buttons(
     entry: &NotificationEntry,
     style: &NotificationStyle,
-    total_entries: usize,
-) -> f64 {
-    let has_action = !card_action_buttons(entry, true, style).is_empty();
-    if entry.image.is_some() {
-        160.0
-    } else if has_action {
-        128.0
-    } else if entry.is_critical() && total_entries >= 3 {
-        89.0
-    } else {
-        77.0
+) -> (Vec<crate::card::ActionButton>, bool, usize) {
+    let buttons = card_action_buttons(entry, entry.live, style);
+    let code_slots = usize::from(copy_code(entry, style).is_some());
+    let action_slots = if entry.live { entry.actions.len() } else { 0 } + code_slots;
+    let row_exists = code_slots > 0 || (entry.live && !entry.actions.is_empty());
+    let columns = action_slots.max(buttons.len()).clamp(1, 7);
+    (buttons, row_exists, columns)
+}
+
+fn centre_action_row_height(row_exists: bool, buttons: usize, columns: usize) -> f64 {
+    if !row_exists {
+        return 0.0;
     }
+    if buttons == 0 {
+        return CENTRE_ACTION_PAD_TOP + CENTRE_ACTION_PAD_BOTTOM;
+    }
+    let rows = buttons.div_ceil(columns.max(1)) as f64;
+    CENTRE_ACTION_PAD_TOP
+        + rows * ACTION_BUTTON_HEIGHT
+        + (rows - 1.0).max(0.0) * CENTRE_ACTION_GAP
+        + CENTRE_ACTION_PAD_BOTTOM
+}
+
+fn centre_card_height(entry: &NotificationEntry, style: &NotificationStyle) -> f64 {
+    let (buttons, row_exists, columns) = centre_action_buttons(entry, style);
+    let content = if entry.image.is_some() {
+        CENTRE_IMAGE_SIZE
+    } else {
+        CENTRE_BODY_H
+    };
+    let main_height = CENTRE_MAIN_PAD * 2.0 + content;
+    let actions = centre_action_row_height(row_exists, buttons.len(), columns);
+    CENTRE_CARD_PAD_Y * 2.0 + CENTRE_HEAD_H + CENTRE_HEAD_MARGIN + main_height + actions
+}
+
+fn place_centre_actions(
+    buttons: &[crate::card::ActionButton],
+    columns: usize,
+    card_y: f64,
+    has_image: bool,
+) -> Vec<ActionLayout> {
+    let main_height = CENTRE_MAIN_PAD * 2.0
+        + if has_image {
+            CENTRE_IMAGE_SIZE
+        } else {
+            CENTRE_BODY_H
+        };
+    let top = card_y
+        + CENTRE_CARD_PAD_Y
+        + CENTRE_HEAD_H
+        + CENTRE_HEAD_MARGIN
+        + main_height
+        + CENTRE_ACTION_PAD_TOP;
+    let mut out = Vec::new();
+    for (index, button) in buttons.iter().enumerate() {
+        let line = index / columns.max(1);
+        let row_start = line * columns.max(1);
+        let x = CENTRE_ACTION_LEFT
+            + buttons[row_start..index]
+                .iter()
+                .map(|button| action_button_width(&button.label) + CENTRE_ACTION_GAP)
+                .sum::<f64>();
+        let width = action_button_width(&button.label);
+        out.push(ActionLayout {
+            button: button.clone(),
+            rect: Rect2::new(
+                x,
+                top + line as f64 * (ACTION_BUTTON_HEIGHT + CENTRE_ACTION_GAP),
+                width,
+                ACTION_BUTTON_HEIGHT,
+            ),
+        });
+    }
+    out
 }
 
 pub(crate) fn centre_layout(
@@ -318,11 +407,22 @@ pub(crate) fn centre_layout(
     history: &[NotificationEntry],
     style: &NotificationStyle,
 ) -> CentreLayout {
+    let inhibitors = state.inhibitors_count;
+    let inhibitors_shift = if inhibitors > 0 {
+        CENTRE_TITLE_ROW
+    } else {
+        0.0
+    };
+    let list_top = 60.0 + inhibitors_shift;
     if history.is_empty() {
+        let natural = 8.0 + inhibitors_shift + CENTRE_TITLE_ROW + 16.0 + 8.0;
         return CentreLayout {
             cards: Vec::new(),
             header: None,
-            scene_height: 220.0,
+            header_key: None,
+            inhibitors,
+            list_top,
+            scene_height: clamp_scene_height(style, natural),
         };
     }
     let groups = compute_groups(history, state.grouping_on);
@@ -330,7 +430,12 @@ pub(crate) fn centre_layout(
     let grouped_header = state.grouping_on && total > 1;
     let mut cards = Vec::new();
     let mut header = None;
-    let mut y = if grouped_header { 108.0 } else { 60.0 };
+    let mut header_key = None;
+    let mut y = if grouped_header {
+        list_top + CENTRE_HEADER_H
+    } else {
+        list_top
+    };
     if grouped_header {
         let first = groups.first();
         let name = first
@@ -340,14 +445,20 @@ pub(crate) fn centre_layout(
             .map(|group| group.items.len().to_string())
             .unwrap_or_else(|| "0".to_string());
         header = Some((name, count));
+        header_key = first.map(|group| group.key.clone());
         let expanded = first.is_some_and(|group| {
             group.items.len() <= 1 || state.expanded_key.as_deref() == Some(group.key.as_str())
         });
         if !expanded {
+            let natural =
+                8.0 + inhibitors_shift + CENTRE_TITLE_ROW + CENTRE_HEADER_H + 8.0 + 8.0 + 8.0;
             return CentreLayout {
                 cards: Vec::new(),
                 header,
-                scene_height: 220.0,
+                header_key,
+                inhibitors,
+                list_top,
+                scene_height: clamp_scene_height(style, natural),
             };
         }
     }
@@ -364,8 +475,9 @@ pub(crate) fn centre_layout(
             entry.app_label() == list[0].app_label() && entry.summary == list[0].summary
         });
     for entry in list {
-        let height = centre_card_height(entry, style, total);
-        let has_action = !card_action_buttons(entry, true, style).is_empty();
+        let height = centre_card_height(entry, style);
+        let (buttons, _, columns) = centre_action_buttons(entry, style);
+        let actions = place_centre_actions(&buttons, columns, y, entry.image.is_some());
         let body_clip = if total == 1 && entry.image.is_some() {
             BodyClip::InkBox
         } else if total == 1 {
@@ -381,31 +493,98 @@ pub(crate) fn centre_layout(
             entry: entry.clone(),
             y,
             height,
-            action: has_action,
+            actions,
             image: entry.image.clone(),
             body_clip,
         });
-        y += height + 8.0;
+        y += height + CENTRE_GROUP_CARD_GAP;
     }
-    let last_bottom = cards.last().map(|card| card.y + card.height);
-    let scene_height = match last_bottom {
-        None => 220.0,
-        Some(bottom) => {
-            let pad = if grouped_header {
-                28.0
-            } else if total == 1 && history[0].image.is_some() {
-                24.0
-            } else {
-                28.0
-            };
-            (bottom + pad).clamp(220.0, 600.0)
-        }
+    let cards_total: f64 = cards.iter().map(|card| card.height).sum();
+    let list_box = if grouped_header {
+        let inner = cards_total + CENTRE_GROUP_CARD_GAP * cards.len() as f64 - CENTRE_ACTION_GAP;
+        CENTRE_HEADER_H + inner + 8.0
+    } else {
+        cards_total + 8.0 * cards.len() as f64
     };
+    let natural = 8.0 + inhibitors_shift + CENTRE_TITLE_ROW + (list_box + 8.0) + 8.0;
     CentreLayout {
         cards,
         header,
-        scene_height,
+        header_key,
+        inhibitors,
+        list_top,
+        scene_height: clamp_scene_height(style, natural),
     }
+}
+
+fn card_hover_state(state: &CentreState, id: u32) -> (bool, Option<usize>, bool) {
+    let row_hovered = matches!(
+        state.hovered_hit,
+        Some(CentreHit::Row(x))
+            | Some(CentreHit::Card { id: x })
+            | Some(CentreHit::Action { id: x, .. })
+            | Some(CentreHit::Close(x))
+            if x == id
+    );
+    let hovered_action = match state.hovered_hit {
+        Some(CentreHit::Action { id: x, index }) if x == id => Some(index),
+        _ => None,
+    };
+    let close_hovered = state.hovered_hit == Some(CentreHit::Close(id));
+    (row_hovered, hovered_action, close_hovered)
+}
+
+fn paint_centre_card(
+    canvas: &Canvas,
+    state: &CentreState,
+    style: &NotificationStyle,
+    now_sec: i64,
+    card: &CentreCardItem,
+    selected: bool,
+    grouped: bool,
+) {
+    let (row_hovered, hovered_action, close_hovered) = card_hover_state(state, card.entry.id);
+    let row_height = card.height + if grouped { 4.0 } else { 8.0 };
+    if selected {
+        rounded(
+            canvas,
+            Rect::new(16.0, card.y, 468.0, row_height),
+            style.radius,
+            paint(style, style.focus_bg),
+        );
+    } else if row_hovered {
+        rounded(
+            canvas,
+            Rect::new(16.0, card.y, 468.0, row_height),
+            style.radius,
+            paint(style, style.hover_bg),
+        );
+    }
+    let buttons: Vec<CentreActionButton<'_>> = card
+        .actions
+        .iter()
+        .map(|action| CentreActionButton {
+            rect: to_ui_rect(action.rect),
+            label: action.button.label.as_str(),
+        })
+        .collect();
+    centre_card_with_actions(
+        canvas,
+        style,
+        card.y,
+        card.height,
+        card.entry.is_critical(),
+        card.entry.app_icon.as_str(),
+        card.entry.summary.as_str(),
+        card.entry.body.as_str(),
+        card.entry.app_label(),
+        &relative_time(now_sec, card.entry.time),
+        card.image.as_deref().map(Path::new),
+        card.body_clip,
+        &buttons,
+        hovered_action,
+        close_hovered,
+    );
 }
 
 fn paint_centre_with(
@@ -424,7 +603,7 @@ fn paint_centre_with(
     cr.scale(sx, sy);
     canvas.fill_rounded_rect_masked(
         Rect::new(0.0, 0.0, CENTRE_SCENE_WIDTH, scene_height),
-        CornerRadii::uniform(14.0),
+        CornerRadii::uniform(style.radius),
         PANEL,
     );
     let _ = cr.save();
@@ -432,9 +611,33 @@ fn paint_centre_with(
     cr.clip();
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
+    if layout.inhibitors > 0 {
+        crate::parity::draw_text(
+            canvas,
+            Rect::new(24.0, 20.0, 400.0, 28.0),
+            &format!("Inhibitors {}", layout.inhibitors),
+            14.0,
+            ink,
+            TextStyleWeight::Normal,
+            0.0,
+        );
+        let inhibitors_hover = state.hovered_hit == Some(CentreHit::ClearInhibitors);
+        let rect = Rect::new(448.0, 20.0, 28.0, 28.0);
+        if inhibitors_hover {
+            draw_centre_glyph_hover(canvas, style, rect);
+        }
+        draw_centre_glyph(
+            canvas,
+            rect,
+            "\u{f039f}",
+            if inhibitors_hover { ink } else { muted },
+            16.0,
+        );
+    }
+    let title_y = if layout.inhibitors > 0 { 72.0 } else { 20.0 };
     crate::parity::draw_text(
         canvas,
-        Rect::new(24.0, 20.0, 110.0, 28.0),
+        Rect::new(24.0, title_y, 110.0, 28.0),
         "Notifications",
         14.0,
         ink,
@@ -442,35 +645,36 @@ fn paint_centre_with(
         0.0,
     );
     let dnd_glyph = if state.dnd { "\u{f009b}" } else { "\u{f009c}" };
-    let dnd_colour = if state.dnd {
+    let dnd_hover = state.hovered_hit == Some(CentreHit::DndToggle);
+    let dnd_rect = Rect::new(420.0, title_y, 28.0, 28.0);
+    if dnd_hover {
+        draw_centre_glyph_hover(canvas, style, dnd_rect);
+    }
+    let dnd_colour = if dnd_hover {
+        ink
+    } else if state.dnd {
         paint(style, style.accent)
     } else {
         muted
     };
+    draw_centre_glyph(canvas, dnd_rect, dnd_glyph, dnd_colour, 16.0);
+    let clear_hover = state.hovered_hit == Some(CentreHit::ClearAll);
+    let clear_rect = Rect::new(448.0, title_y, 28.0, 28.0);
+    if clear_hover {
+        draw_centre_glyph_hover(canvas, style, clear_rect);
+    }
     draw_centre_glyph(
         canvas,
-        Rect::new(420.0, 20.0, 28.0, 28.0),
-        dnd_glyph,
-        dnd_colour,
-        16.0,
-    );
-    let clear_colour = if state.hovered_hit == Some(CentreHit::ClearAll) {
-        ink
-    } else {
-        muted
-    };
-    draw_centre_glyph(
-        canvas,
-        Rect::new(448.0, 20.0, 28.0, 28.0),
+        clear_rect,
         "\u{f039f}",
-        clear_colour,
+        if clear_hover { ink } else { muted },
         16.0,
     );
     if history.is_empty() {
         canvas.paint_group(0.5, |group| {
             crate::parity::draw_text(
                 group,
-                Rect::new(138.0, 116.0, 224.0, 31.0),
+                Rect::new(138.0, layout.list_top + 56.0, 224.0, 31.0),
                 "No Notifications",
                 23893.0 / 1024.0,
                 muted,
@@ -479,76 +683,61 @@ fn paint_centre_with(
             );
         });
     } else if layout.header.is_none() {
-        clip_list_top(canvas, || {
-            for card in &layout.cards {
-                let selected = state.selected_id == Some(card.entry.id);
-                if selected {
-                    rounded(
-                        canvas,
-                        Rect::new(16.0, card.y, 468.0, card.height),
-                        14.0,
-                        paint(style, style.focus_bg),
-                    );
-                }
-                centre_card(
-                    canvas,
-                    style,
-                    card.y,
-                    card.height,
-                    card.entry.is_critical(),
-                    card.entry.app_icon.as_str(),
-                    card.entry.summary.as_str(),
-                    card.entry.body.as_str(),
-                    card.entry.app_label(),
-                    &relative_time(now_sec, card.entry.time),
-                    card.action,
-                    card.image.as_deref().map(Path::new),
-                    card.body_clip,
-                );
-            }
-        });
+        let _ = cr.save();
+        cr.rectangle(
+            0.0,
+            layout.list_top,
+            CENTRE_SCENE_WIDTH,
+            (scene_height - layout.list_top).max(0.0),
+        );
+        cr.clip();
+        for card in &layout.cards {
+            let selected = state.selected_id == Some(card.entry.id);
+            paint_centre_card(canvas, state, style, now_sec, card, selected, false);
+        }
+        let _ = cr.restore();
     } else {
         let scrolling = state.scroll.offset > 0.0;
         let snapshot = if scrolling && (scene_height - 600.0).abs() < 0.5 {
-            render_scrolled_backdrop(style).map(Rc::new)
+            render_scrolled_backdrop(style, layout.inhibitors).map(Rc::new)
         } else {
             None
         };
         BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot);
         if scrolling {
             let _ = cr.save();
-            cr.rectangle(8.0, 60.0, CENTRE_SCENE_WIDTH - 16.0, scene_height - 68.0);
+            cr.rectangle(
+                8.0,
+                layout.list_top,
+                CENTRE_SCENE_WIDTH - 16.0,
+                (scene_height - layout.list_top - 8.0).max(0.0),
+            );
             cr.clip();
             cr.translate(0.0, -state.scroll.offset);
         }
         if let Some((name, count)) = &layout.header {
-            centre_group_header(canvas, style, name, count);
+            let header_hovered = layout.header_key.as_deref().is_some_and(|key| {
+                matches!(
+                    &state.hovered_hit,
+                    Some(CentreHit::GroupHeader(k)) | Some(CentreHit::GroupClear(k)) if k == key
+                )
+            });
+            if header_hovered {
+                rounded(
+                    canvas,
+                    Rect::new(16.0, layout.list_top, 468.0, CENTRE_HEADER_H),
+                    12.0,
+                    paint(style, style.hover_bg),
+                );
+            }
+            let clear_hovered = layout.header_key.as_deref().is_some_and(
+                |key| matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if k == key),
+            );
+            centre_group_header_at(canvas, style, layout.list_top, name, count, clear_hovered);
         }
         for card in &layout.cards {
             let selected = state.selected_id == Some(card.entry.id) && !scrolling;
-            if selected {
-                rounded(
-                    canvas,
-                    Rect::new(16.0, card.y, 468.0, card.height),
-                    14.0,
-                    paint(style, style.focus_bg),
-                );
-            }
-            centre_card(
-                canvas,
-                style,
-                card.y,
-                card.height,
-                card.entry.is_critical(),
-                card.entry.app_icon.as_str(),
-                card.entry.summary.as_str(),
-                card.entry.body.as_str(),
-                card.entry.app_label(),
-                &relative_time(now_sec, card.entry.time),
-                card.action,
-                card.image.as_deref().map(Path::new),
-                card.body_clip,
-            );
+            paint_centre_card(canvas, state, style, now_sec, card, selected, true);
         }
         let mut clip_closed = false;
         if scrolling {
@@ -558,13 +747,13 @@ fn paint_centre_with(
         }
         BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
         if scrolling {
-            let page = scene_height - 68.0;
+            let page = scene_height - layout.list_top - 8.0;
             let total_cards_height: f64 = layout.cards.iter().map(|card| card.height).sum();
             let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
             let content = total_cards_height + gaps + 70.0;
             if content > page {
                 let thumb_h = (page * page / content).round();
-                let thumb_y: f64 = (60.0_f64
+                let thumb_y: f64 = (layout.list_top
                     + (state.scroll.offset / (content - page)) * (page - thumb_h))
                     .round();
                 crate::parity::rounded(
