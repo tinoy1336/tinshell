@@ -196,7 +196,7 @@ mod tests {
         bytes.extend_from_slice(&3600i32.to_be_bytes());
         bytes.extend_from_slice(&[0, 0]);
         let (block, _) = parse_tzif_block(&bytes, 0, false).unwrap();
-        let start = 44 + 1 * 4 + 1 + 2 * 6;
+        let start = 44 + 4 + 1 + 2 * 6;
         let (wide, _) = parse_tzif_block(&bytes, start, true).unwrap();
         assert_eq!(block.transitions, vec![0]);
         assert_eq!(wide.transitions, vec![0, 1000]);
