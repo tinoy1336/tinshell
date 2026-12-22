@@ -897,14 +897,13 @@ pub(crate) fn centre_group_header_at(
     let muted = paint(style, style.muted);
     let row_y = y + 6.0;
     fill_group_icon(canvas, Rect::new(28.0, row_y, 36.0, 36.0));
-    draw_text(
+    draw_text_fitted(
         canvas,
         Rect::new(72.0, row_y, 320.0, 36.0),
         name,
         DEFAULT_FONT_SIZE,
         ink,
         TextStyleWeight::Normal,
-        0.0,
     );
     let count_width = crate::paint::measure_text_width(count, DEFAULT_FONT_SIZE);
     let chevron_width = crate::paint::measure_text_width("▾", DEFAULT_FONT_SIZE);
@@ -965,6 +964,92 @@ pub(crate) struct CentreActionButton<'a> {
     pub(crate) label: &'a str,
 }
 
+/// Header geometry for one centre card at scene coordinates.
+pub(crate) struct CentreHeaderRects {
+    pub(crate) icon: Rect,
+    pub(crate) app_name: Rect,
+    pub(crate) summary: Rect,
+    pub(crate) time: Rect,
+    pub(crate) close: Rect,
+}
+
+const CENTRE_APP_FONT_SIZE: f64 = 12.0;
+const CENTRE_HEAD_TIME_RIGHT: f64 = 447.0;
+const CENTRE_HEAD_GAP: f64 = 8.0;
+const CENTRE_SUMMARY_MIN_WIDTH: f64 = 48.0;
+
+/// Allocate the centre card header like the v1 flex row, keeping the app name
+/// and summary bounded so neither paints over the other.
+pub(crate) fn centre_header_rects(y: f64, app_name: &str, time_label: &str) -> CentreHeaderRects {
+    let head_y = y + 6.0;
+    let icon = Rect::new(36.0, y + 8.0, 18.0, 18.0);
+    let close = Rect::new(456.0, head_y, 22.0, 22.0);
+    let time_width = crate::paint::measure_text_width(time_label, 14.0);
+    let time_x = (CENTRE_HEAD_TIME_RIGHT - time_width).round().max(62.0);
+    let time = Rect::new(time_x, head_y, time_width.ceil(), 22.0);
+    let summary_right = (time_x - CENTRE_HEAD_GAP).max(63.0);
+    let app_x = 62.0;
+    let label = app_name.trim();
+    let natural_app = if label.is_empty() {
+        0.0
+    } else {
+        crate::paint::measure_text_width(label, CENTRE_APP_FONT_SIZE).ceil()
+    };
+    let max_app = (summary_right - CENTRE_HEAD_GAP - app_x - CENTRE_SUMMARY_MIN_WIDTH).max(24.0);
+    let app_width = natural_app.min(max_app);
+    let app_rect = Rect::new(app_x, head_y, app_width, 22.0);
+    let summary_x = if label.is_empty() {
+        app_x
+    } else {
+        app_x + app_width + CENTRE_HEAD_GAP
+    };
+    let summary = Rect::new(
+        summary_x,
+        head_y,
+        (summary_right - summary_x).max(1.0),
+        22.0,
+    );
+    CentreHeaderRects {
+        icon,
+        app_name: app_rect,
+        summary,
+        time,
+        close,
+    }
+}
+
+fn draw_text_group_fitted(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+) {
+    let style = text_style(size, colour, weight);
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    if metrics.logical_width <= rect.width + 1.0 {
+        draw_text_group_clipped(canvas, rect, text, size, colour, weight);
+        return;
+    }
+    let mut fitted = style;
+    fitted.wrap_width = Some(rect.width.max(1.0));
+    fitted.ellipsize = true;
+    let layout = canvas.pango_layout_logical(text, &fitted);
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    canvas.draw_layout_clipped(
+        rect.x,
+        y,
+        rect.x,
+        rect.y,
+        rect.width.max(1.0),
+        rect.height,
+        &layout,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn centre_card_with_actions(
     canvas: &Canvas,
@@ -973,6 +1058,7 @@ pub(crate) fn centre_card_with_actions(
     height: f64,
     critical: bool,
     icon: &str,
+    desktop_entry: &str,
     summary: &str,
     body: &str,
     app_name: &str,
@@ -996,44 +1082,42 @@ pub(crate) fn centre_card_with_actions(
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
-    let head_y = y + 6.0;
-    let icon_y = y + 8.0;
-    if let Some(icon) = crate::svg_icon::lookup(icon, 18) {
-        let rect = Rect::new(36.0, icon_y, 18.0, 18.0);
-        draw_icon_clipped(canvas, rect, &icon, 9.0);
-    }
+    let header = centre_header_rects(y, app_name, time_label);
+    let skip_path = image.and_then(|path| path.to_str());
+    let header_icon = crate::svg_icon::resolve_header_icon(icon, desktop_entry, skip_path, 18);
+    crate::svg_icon::draw_header_icon(canvas, header.icon, &header_icon);
     canvas.paint_group(0.75, |group| {
-        let rect = Rect::new(62.0, head_y, 51.0, 22.0);
-        draw_text_group_clipped(
-            group,
-            rect,
-            app_name,
-            12.0,
-            app_ink,
-            TextStyleWeight::Normal,
-        );
+        if !app_name.trim().is_empty() {
+            draw_text_group_fitted(
+                group,
+                header.app_name,
+                app_name.trim(),
+                CENTRE_APP_FONT_SIZE,
+                app_ink,
+                TextStyleWeight::Normal,
+            );
+        }
     });
-    draw_text(
+    draw_text_fitted(
         canvas,
-        Rect::new(121.0, head_y, 234.0, 22.0),
+        header.summary,
         summary,
         14.0,
         ink,
         TextStyleWeight::Bold,
-        0.0,
     );
     draw_text(
         canvas,
-        Rect::new(362.0, head_y, 85.0, 22.0),
+        header.time,
         time_label,
         14.0,
         muted,
         TextStyleWeight::Normal,
-        1.0,
+        0.0,
     );
     draw_circle(
         canvas,
-        Rect::new(456.0, head_y, 22.0, 22.0),
+        header.close,
         paint(
             style,
             if close_hovered {
@@ -1045,14 +1129,18 @@ pub(crate) fn centre_card_with_actions(
     );
     draw_text(
         canvas,
-        Rect::new(456.0, head_y, 22.0, 22.0),
+        header.close,
         "✕",
         DEFAULT_FONT_SIZE,
         if close_hovered { ink } else { muted },
         TextStyleWeight::Bold,
         0.5,
     );
-    let shift = if image.is_some() { 60.0 } else { 0.0 };
+    let shift = if image.is_some() {
+        crate::card::CENTRE_IMAGE_TEXT_SHIFT
+    } else {
+        0.0
+    };
     if let Some(path) = image {
         let rect = Rect::new(36.0, y + 38.0, 48.0, 48.0);
         if let Ok(surface) = tinshell_ui::image::load_still_capped(path, 96, 96) {
@@ -1064,22 +1152,51 @@ pub(crate) fn centre_card_with_actions(
             let _ = cr.restore();
         }
     }
+    let lines = crate::card::centre_body_lines(body, image.is_some());
+    let line_h = 16.0;
+    let body_width = crate::card::CENTRE_BODY_WIDTH - shift;
+    let body_rect = Rect::new(
+        40.0 + shift,
+        y + 38.0,
+        body_width,
+        line_h * lines.len().max(1) as f64,
+    );
     canvas.paint_group(0.92, |group| {
-        let rect = Rect::new(40.0 + shift, y + 38.0, 420.0 - shift, 16.0);
-        match body_clip {
-            BodyClip::Never | BodyClip::Grouped => {
-                draw_text_group_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
+        if lines.len() <= 1 {
+            let rect = Rect::new(body_rect.x, body_rect.y, body_rect.width, line_h);
+            match body_clip {
+                BodyClip::Never | BodyClip::Grouped => draw_text_group_clipped(
+                    group,
+                    rect,
+                    body,
+                    12.0,
+                    body_ink,
+                    TextStyleWeight::Normal,
+                ),
+                BodyClip::Auto | BodyClip::InkBox => draw_text(
+                    group,
+                    rect,
+                    body,
+                    12.0,
+                    body_ink,
+                    TextStyleWeight::Normal,
+                    0.0,
+                ),
             }
-            BodyClip::Auto | BodyClip::InkBox => draw_text(
-                group,
-                rect,
-                body,
-                12.0,
-                body_ink,
-                TextStyleWeight::Normal,
-                0.0,
-            ),
+            return;
         }
+        let mut style = text_style(12.0, body_ink, TextStyleWeight::Normal);
+        style.wrap_width = Some(body_rect.width);
+        let layout = group.pango_layout_logical(crate::card::plain_body(body).trim(), &style);
+        group.draw_layout_clipped(
+            body_rect.x,
+            body_rect.y,
+            body_rect.x,
+            body_rect.y,
+            body_rect.width,
+            body_rect.height,
+            &layout,
+        );
     });
     for (index, action) in actions.iter().enumerate() {
         let fill = if hovered_action == Some(index) {
@@ -1127,7 +1244,7 @@ pub(crate) fn centre_card(
     }];
     let actions: &[CentreActionButton<'_>] = if action { &dismiss } else { &[] };
     centre_card_with_actions(
-        canvas, style, y, height, critical, icon, summary, body, app_name, time_label, image,
+        canvas, style, y, height, critical, icon, "", summary, body, app_name, time_label, image,
         body_clip, actions, None, false,
     );
 }

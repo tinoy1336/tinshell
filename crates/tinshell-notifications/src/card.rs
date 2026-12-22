@@ -139,6 +139,27 @@ pub fn line_height(size: f64) -> f64 {
     (size * 1.35).ceil()
 }
 
+/// Logical body text width inside one centre card.
+pub(crate) const CENTRE_BODY_WIDTH: f64 = 420.0;
+/// Horizontal reduction when the centre card carries sender artwork.
+pub(crate) const CENTRE_IMAGE_TEXT_SHIFT: f64 = 60.0;
+
+/// Wrapped centre body lines at the card text width.
+pub(crate) fn centre_body_lines(body: &str, has_image: bool) -> Vec<String> {
+    let width = CENTRE_BODY_WIDTH
+        - if has_image {
+            CENTRE_IMAGE_TEXT_SHIFT
+        } else {
+            0.0
+        };
+    let text = plain_body(body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    wrap_text(trimmed, 12.0, width.max(1.0))
+}
+
 /// Relative timestamp wording used by cards.
 pub fn relative_time(now_sec: i64, time_sec: i64) -> String {
     let diff = (now_sec - time_sec).max(0) as f64;

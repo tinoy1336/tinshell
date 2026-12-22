@@ -349,14 +349,20 @@ fn centre_action_row_height(row_exists: bool, buttons: usize, columns: usize) ->
         + CENTRE_ACTION_PAD_BOTTOM
 }
 
+fn centre_main_height(entry: &NotificationEntry) -> f64 {
+    let lines = crate::card::centre_body_lines(&entry.body, entry.image.is_some()).len() as f64;
+    let body_height = CENTRE_BODY_H * lines.max(1.0);
+    let content = if entry.image.is_some() {
+        CENTRE_IMAGE_SIZE.max(body_height)
+    } else {
+        body_height
+    };
+    CENTRE_MAIN_PAD * 2.0 + content
+}
+
 fn centre_card_height(entry: &NotificationEntry, style: &NotificationStyle) -> f64 {
     let (buttons, row_exists, columns) = centre_action_buttons(entry, style);
-    let content = if entry.image.is_some() {
-        CENTRE_IMAGE_SIZE
-    } else {
-        CENTRE_BODY_H
-    };
-    let main_height = CENTRE_MAIN_PAD * 2.0 + content;
+    let main_height = centre_main_height(entry);
     let actions = centre_action_row_height(row_exists, buttons.len(), columns);
     CENTRE_CARD_PAD_Y * 2.0 + CENTRE_HEAD_H + CENTRE_HEAD_MARGIN + main_height + actions
 }
@@ -365,14 +371,8 @@ fn place_centre_actions(
     buttons: &[crate::card::ActionButton],
     columns: usize,
     card_y: f64,
-    has_image: bool,
+    main_height: f64,
 ) -> Vec<ActionLayout> {
-    let main_height = CENTRE_MAIN_PAD * 2.0
-        + if has_image {
-            CENTRE_IMAGE_SIZE
-        } else {
-            CENTRE_BODY_H
-        };
     let top = card_y
         + CENTRE_CARD_PAD_Y
         + CENTRE_HEAD_H
@@ -477,7 +477,7 @@ pub(crate) fn centre_layout(
     for entry in list {
         let height = centre_card_height(entry, style);
         let (buttons, _, columns) = centre_action_buttons(entry, style);
-        let actions = place_centre_actions(&buttons, columns, y, entry.image.is_some());
+        let actions = place_centre_actions(&buttons, columns, y, centre_main_height(entry));
         let body_clip = if total == 1 && entry.image.is_some() {
             BodyClip::InkBox
         } else if total == 1 {
@@ -575,6 +575,7 @@ fn paint_centre_card(
         card.height,
         card.entry.is_critical(),
         card.entry.app_icon.as_str(),
+        card.entry.desktop_entry.as_deref().unwrap_or(""),
         card.entry.summary.as_str(),
         card.entry.body.as_str(),
         card.entry.app_label(),
@@ -816,7 +817,9 @@ pub fn render_centre_png(
 
 #[cfg(test)]
 mod tests {
+    use crate::centre::CentreState;
     use crate::fixture;
+    use crate::notifd::NotificationEntry;
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
         let surface =
@@ -901,6 +904,105 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    fn live_notify_send_centre_entries(now_ms: u64) -> Vec<NotificationEntry> {
+        let now_sec = now_ms.div_euclid(1000) as i64;
+        let make = |id: u32, summary: &str, body: &str| NotificationEntry {
+            id,
+            app_name: "notify-send".into(),
+            app_icon: String::new(),
+            desktop_entry: None,
+            summary: summary.into(),
+            body: body.into(),
+            urgency: tinshell_services::Urgency::Normal,
+            live: true,
+            time: now_sec - 660,
+            actions: Vec::new(),
+            hints: Default::default(),
+            image: None,
+            resident: false,
+            transient: false,
+            expire_timeout: -1,
+            sender: None,
+            category: None,
+            sound_name: None,
+            sound_file: None,
+            suppress_sound: false,
+            x: 0,
+            y: 0,
+        };
+        vec![
+            make(
+                1,
+                "Sasha launcher probe",
+                "Opening the launcher briefly to check the live 432x48 layer geometry.",
+            ),
+            make(
+                2,
+                "Sasha deploy check",
+                "Restarting the tinshell shell service to load the launcher geometry.",
+            ),
+        ]
+    }
+
+    #[test]
+    fn live_notify_send_group_wraps_body_and_separates_header_labels() {
+        let style = fixture::style();
+        let now_ms = 1_700_000_000_000u64;
+        let entries = live_notify_send_centre_entries(now_ms);
+        let mut centre = CentreState::new(true);
+        centre.sync(&entries, &style, now_ms.div_euclid(1000) as i64, 0, false);
+        assert_eq!((centre.panel.width, centre.panel.height), (484.0, 296.0));
+        assert_eq!(centre.card_layouts.len(), 2);
+        assert_eq!(centre.card_layouts[0].2, 84.0);
+        let png = centre
+            .render_png(&entries, &style, now_ms.div_euclid(1000) as i64, 2.0)
+            .unwrap();
+        let (width, height, _) = decode(&png);
+        assert_eq!((width, height), (968, 592));
+        let header = crate::parity::centre_header_rects(108.0, "notify-send", "11 mins ago");
+        assert_eq!(header.app_name.x, 62.0);
+        assert_eq!(
+            header.summary.x,
+            header.app_name.x + header.app_name.width + 8.0
+        );
+        assert_eq!(header.summary.x + header.summary.width, header.time.x - 8.0);
+        assert!(header.time.x + header.time.width <= header.close.x);
+    }
+
+    #[test]
+    fn long_app_and_summary_headers_stay_inside_their_rects() {
+        let header = crate::parity::centre_header_rects(
+            60.0,
+            "very-long-application-name-that-would-overlap-the-summary",
+            "11 mins ago",
+        );
+        assert!(header.app_name.width >= 24.0);
+        assert!(header.summary.width >= 47.9);
+        assert_eq!(
+            header.summary.x,
+            header.app_name.x + header.app_name.width + 8.0
+        );
+        assert_eq!(header.summary.x + header.summary.width, header.time.x - 8.0);
+        assert!(header.summary.x + header.summary.width <= header.time.x);
+        assert!(header.time.x + header.time.width <= header.close.x);
+
+        let style = fixture::style();
+        let now_ms = 1_700_000_000_000u64;
+        let now_sec = now_ms.div_euclid(1000) as i64;
+        let mut entry = live_notify_send_centre_entries(now_ms).remove(0);
+        entry.app_name = "very-long-application-name-that-would-overlap-the-summary".into();
+        entry.summary =
+            "This summary is long enough to need ellipsis inside the centre card header".into();
+        let entries = vec![entry];
+        let mut centre = CentreState::new(false);
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let first = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        let second = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        assert_eq!(first, second);
+        let (width, height, _) = decode(&first);
+        assert_eq!((width, height), (968, 408));
     }
 
     #[test]

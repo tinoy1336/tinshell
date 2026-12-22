@@ -133,7 +133,7 @@ pub struct CentreState {
     list_top_scene: f64,
     fixed_hits: Vec<HitRegion>,
     content_hits: Vec<HitRegion>,
-    card_layouts: Vec<(u32, f64, f64)>,
+    pub(crate) card_layouts: Vec<(u32, f64, f64)>,
     last_group_sizes: Vec<(String, usize)>,
 }
 
@@ -949,6 +949,29 @@ mod tests {
             scrolled.click(hx, hy),
             CentreAction::ToggleGroup("chat".into())
         );
+    }
+
+    #[test]
+    fn wrapped_body_cards_grow_height_and_keep_actions_inside_the_card() {
+        let style = style();
+        let mut one_line = entry(1, "notify-send", 1_000);
+        one_line.body = "Short body".into();
+        let mut wrapped = entry(1, "notify-send", 1_000);
+        wrapped.body =
+            "Opening the launcher briefly to check the live 432x48 layer geometry.".into();
+        let mut centre = CentreState::new(false);
+        centre.sync(&[one_line], &style, 2_000, 0, false);
+        let short_height = centre.card_layouts[0].2;
+        centre.sync(&[wrapped], &style, 2_000, 0, false);
+        let tall_height = centre.card_layouts[0].2;
+        assert_eq!(tall_height - short_height, 16.0);
+        let card_y = centre.card_layouts[0].1;
+        let action = centre
+            .content_hits
+            .iter()
+            .find(|region| matches!(region.hit, CentreHit::Action { index: 0, .. }))
+            .unwrap();
+        assert!(action.rect.bottom() <= card_y + tall_height);
     }
 
     #[test]
