@@ -1545,4 +1545,115 @@ mod tests {
         assert_ne!(digital, analogue);
         assert_ne!(analogue, clean);
     }
+
+    #[test]
+    fn mode_transition_frames_render_disjoint_boxes_and_settle_to_settled_pixels() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let icon = config.layout.icon_size;
+        let pill_height = config.layout.pill_height.round() as u32;
+        let pairs = [
+            (OverflowMode::Show, OverflowMode::Hide),
+            (OverflowMode::Hide, OverflowMode::Show),
+            (OverflowMode::Auto, OverflowMode::Show),
+            (OverflowMode::Show, OverflowMode::Auto),
+            (OverflowMode::Auto, OverflowMode::Hide),
+            (OverflowMode::Hide, OverflowMode::Auto),
+        ];
+        for (from, to) in pairs {
+            let mut row = DockRow::with_applets(
+                config.clone(),
+                config.applets.clone(),
+                "bottom-middle",
+                from,
+                1440.0,
+                900.0,
+            );
+            row.initial_layout();
+            row.settle_animations();
+            row.set_mode(to, 0.0);
+            let mut t = 0.0_f64;
+            loop {
+                row.tick(t);
+                let mut painted: Vec<&crate::row::RowEntry> = row
+                    .entries()
+                    .iter()
+                    .filter(|entry| !entry.hidden && entry.appear > 0.001)
+                    .collect();
+                painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+                for pair in painted.windows(2) {
+                    assert!(
+                        pair[1].slot >= pair[0].slot + icon - 0.5,
+                        "{from:?}->{to:?} t={t}: {} overlaps {}",
+                        pair[0].name,
+                        pair[1].name
+                    );
+                }
+                let min = painted
+                    .iter()
+                    .map(|entry| entry.slot)
+                    .fold(f64::INFINITY, f64::min);
+                let max = painted
+                    .iter()
+                    .map(|entry| entry.slot + icon)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let band_len = (max - min).max(icon).round();
+                let scene =
+                    DockScene::from_row_in_band(&config, &row, &clock, &samples, min, band_len);
+                let mut surface = render_scene_surface(&scene, 1.0).unwrap();
+                assert_eq!(surface.height() as u32, pill_height);
+                let stride = surface.stride() as usize;
+                let width = surface.width() as usize;
+                let data = surface.data().unwrap();
+                for entry in &painted {
+                    let x0 = (entry.slot - min).round() as i64;
+                    assert!(x0 >= 0, "{from:?}->{to:?} t={t}: {} clips left", entry.name);
+                    assert!(
+                        x0 + icon as i64 <= width as i64,
+                        "{from:?}->{to:?} t={t}: {} clips right at {x0} of {width}",
+                        entry.name
+                    );
+                    let y0 = if config.layout.pill_height > icon {
+                        (pill_height as f64 - icon).round() as usize
+                    } else {
+                        0
+                    };
+                    let mut alpha = 0u8;
+                    for y in y0..(y0 + icon as usize).min(pill_height as usize) {
+                        for x in x0 as usize..(x0 as usize + icon as usize).min(width) {
+                            alpha = alpha.max(data[y * stride + x * 4 + 3]);
+                        }
+                    }
+                    assert!(
+                        alpha > 0,
+                        "{from:?}->{to:?} t={t}: {} has no painted pixels",
+                        entry.name
+                    );
+                }
+                if !row.is_animating() {
+                    break;
+                }
+                t = row.next_deadline_ms(t).expect("transition frame deadline");
+                assert!(t <= 2_000.0);
+            }
+            let mut fresh = DockRow::with_applets(
+                config.clone(),
+                config.applets.clone(),
+                "bottom-middle",
+                to,
+                1440.0,
+                900.0,
+            );
+            fresh.initial_layout();
+            fresh.settle_animations();
+            let final_scene = DockScene::from_row(&config, &row, &clock, &samples);
+            let fresh_scene = DockScene::from_row(&config, &fresh, &clock, &samples);
+            assert_eq!(
+                render_scene_png(&final_scene, 1.0).unwrap(),
+                render_scene_png(&fresh_scene, 1.0).unwrap(),
+                "{from:?}->{to:?} final pixels must match the settled state"
+            );
+        }
+    }
 }
