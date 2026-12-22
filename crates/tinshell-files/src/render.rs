@@ -550,7 +550,19 @@ fn compute_columns(listing: Rect, visible: Vec<SortKey>) -> ColumnLayout {
     let has_size = visible.contains(&SortKey::Size);
     let modified_width = if has_modified { MODIFIED_COLUMN } else { 0.0 };
     let size_width = if has_size { SIZE_COLUMN } else { 0.0 };
-    let name_width = (listing.width - size_width - modified_width).max(0.0);
+    // The name column expands and never collapses below its header title;
+    // meta columns keep their natural widths and clip at the list edge.
+    let style = UiStyle::builtin();
+    let name_header_min = 2.0 * COLUMN_TITLE_PAD_X
+        + text_width(
+            &style,
+            HEADER_TITLE_FONT_SIZE,
+            "name",
+            TextStyleWeight::Bold,
+        )
+        + COLUMN_TITLE_SPACING
+        + COLUMN_INDICATOR_WIDTH;
+    let name_width = (listing.width - size_width - modified_width).max(name_header_min);
     let row_top = listing.y + COLUMN_HEADER_HEIGHT;
     let row_height = (listing.height - COLUMN_HEADER_HEIGHT).max(0.0);
     let size_column =
@@ -1048,14 +1060,27 @@ fn draw_column_titles(
     columns: &ColumnLayout,
     ui_style: &UiStyle,
 ) {
+    let header_cr = canvas.context();
+    let _ = header_cr.save();
+    header_cr.rectangle(
+        columns.header.x,
+        columns.header.y,
+        columns.header.width.max(0.0),
+        columns.header.height,
+    );
+    header_cr.clip();
     let draw_title = |cell: Rect, title: &str, first: bool, sorted: bool, _icon: &str| {
         let border = if first { 0.0 } else { CELL_BORDER_LEFT };
         let label = Rect::new(
             cell.x + border + COLUMN_TITLE_PAD_X,
             cell.y + COLUMN_TITLE_PAD_Y,
-            0.0,
+            (cell.width - border - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
             (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
         );
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
+        cr.clip();
         let (layout, metrics) = text_layout(
             canvas,
             ui_style,
@@ -1074,6 +1099,7 @@ fn draw_column_titles(
                 window.order.ascending,
             );
         }
+        let _ = cr.restore();
     };
     draw_title(
         columns.name_header,
@@ -1100,6 +1126,7 @@ fn draw_column_titles(
             "unsorted",
         );
     }
+    let _ = header_cr.restore();
 }
 
 fn draw_sort_indicator(canvas: &Canvas, rect: Rect, ascending: bool) {
@@ -1161,6 +1188,15 @@ fn draw_row_content(
         natural_width(&icon_metrics),
         content_height,
     );
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(
+        row.x,
+        row.y,
+        (columns.name_column.right() - row.x).max(0.0),
+        row.height.max(0.0),
+    );
+    cr.clip();
     if opacity < 1.0 {
         canvas.paint_group(opacity, |group| {
             draw_aligned(group, icon_rect, &icon_layout, &icon_metrics, 0.0, 0.5);
@@ -1195,6 +1231,7 @@ fn draw_row_content(
     } else {
         draw_aligned(canvas, name_box, &name_layout, &name_metrics, 0.0, 0.5);
     }
+    let _ = cr.restore();
     if let Some(size_col) = columns.size_column {
         let size_text = listing_size_text(entry);
         if !size_text.is_empty() {
@@ -1210,7 +1247,12 @@ fn draw_row_content(
             let cell_x = row.x + (size_col.x - columns.name_column.x);
             let cell_content_right = cell_x + size_col.width - CELL_PAD_X;
             let label = Rect::new(cell_content_right - w, content_y, w, content_height);
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
+            cr.clip();
             draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+            let _ = cr.restore();
         }
     }
     if let Some(modified_col) = columns.modified_column {
@@ -1228,7 +1270,17 @@ fn draw_row_content(
             let cell_x = row.x + (modified_col.x - columns.name_column.x);
             let cell_content_x = cell_x + CELL_BORDER_LEFT + CELL_PAD_X;
             let label = Rect::new(cell_content_x, content_y, w, content_height);
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(
+                cell_x,
+                row.y,
+                modified_col.width.max(0.0),
+                row.height.max(0.0),
+            );
+            cr.clip();
             draw_aligned(canvas, label, &layout, &metrics, 0.0, 0.5);
+            let _ = cr.restore();
         }
     }
 }
@@ -1801,6 +1853,68 @@ mod tests {
         assert_eq!(full_layout.preview.as_ref().unwrap().pane, full_layout.body);
         let full_image = render_rgba(&full_window, 1.0);
         assert_eq!((full_image.0, full_image.1), (620, 390));
+    }
+
+    #[test]
+    fn narrow_preview_columns_keep_a_name_column_and_clip_to_the_list() {
+        let mut options = sample_options();
+        options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 409,
+        };
+        let mut narrow = BrowserWindow::new(5, "/tmp/demo", options);
+        narrow.items = sample_entries();
+        narrow.preview_session = PreviewSession { enabled: true };
+        narrow.rerender();
+        let layout = compute_layout(&narrow);
+        let list = layout.list.unwrap();
+        assert_eq!(list.width, 193.0);
+        let columns = layout.columns.as_ref().unwrap();
+        assert!(columns.name_column.width > 0.0);
+        assert!(columns.name_header.width > 0.0);
+        assert_eq!(
+            columns.size_column.unwrap().x,
+            list.x + columns.name_column.width
+        );
+        assert_eq!(
+            columns.modified_column.unwrap().x,
+            list.x + columns.name_column.width + SIZE_COLUMN
+        );
+        assert_eq!(columns.name_column.right(), columns.size_column.unwrap().x);
+        assert_eq!(
+            columns.size_column.unwrap().right(),
+            columns.modified_column.unwrap().x
+        );
+        let narrow_image = render_rgba(&narrow, 1.0);
+        assert_eq!((narrow_image.0, narrow_image.1), (620, 390));
+
+        let mut min_options = sample_options();
+        min_options.width = 520.0;
+        min_options.height = 360.0;
+        min_options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 260,
+        };
+        let mut minimum = BrowserWindow::new(6, "/tmp/demo", min_options);
+        minimum.items = sample_entries();
+        minimum.preview_session = PreviewSession { enabled: true };
+        minimum.rerender();
+        let min_layout = compute_layout(&minimum);
+        assert_eq!(min_layout.surface, Rect::new(0.0, 0.0, 520.0, 360.0));
+        assert!(min_layout.list.unwrap().width > 0.0);
+        let min_columns = min_layout.columns.as_ref().unwrap();
+        assert!(min_columns.name_column.width > 0.0);
+        assert_eq!(
+            min_columns.name_column.right(),
+            min_columns.size_column.unwrap().x
+        );
+        let min_image = render_rgba(&minimum, 1.0);
+        assert_eq!((min_image.0, min_image.1), (520, 360));
+        let first = render_browser_png(&narrow, 2.0).unwrap();
+        let second = render_browser_png(&narrow, 2.0).unwrap();
+        assert_eq!(first, second);
     }
 
     #[test]
