@@ -3,6 +3,9 @@
 use tinshell_draw::Paint;
 use tinshell_theme::Theme;
 
+/// Inherited GTK 10 pt font at the live 96 dpi settings portal.
+pub const LIVE_INHERITED_FONT_SIZE: f64 = 13653.0 / 1024.0;
+
 /// Colours, radii and text sizes used by the shared widgets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiStyle {

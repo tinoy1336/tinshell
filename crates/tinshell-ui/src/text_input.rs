@@ -6,6 +6,15 @@ use crate::input::{Key, Modifiers};
 use crate::style::UiStyle;
 use crate::text::{TextAlign, draw_text, measure_text, style_text};
 
+/// Horizontal scroll offset for a single-line field that keeps the caret
+/// visible while pinning long text to its tail.
+pub fn entry_scroll_offset(total_width: f64, viewport_width: f64, cursor_x: f64) -> f64 {
+    if viewport_width <= 0.0 || total_width <= viewport_width {
+        return 0.0;
+    }
+    (cursor_x - viewport_width).clamp(0.0, total_width - viewport_width)
+}
+
 /// Single-line editable text field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextInput {
@@ -375,6 +384,16 @@ impl TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_scroll_offset_follows_cursor_and_pins_tail() {
+        assert_eq!(entry_scroll_offset(100.0, 200.0, 100.0), 0.0);
+        assert_eq!(entry_scroll_offset(500.0, 200.0, 0.0), 0.0);
+        assert_eq!(entry_scroll_offset(500.0, 200.0, 50.0), 0.0);
+        assert_eq!(entry_scroll_offset(500.0, 200.0, 320.0), 120.0);
+        assert_eq!(entry_scroll_offset(500.0, 200.0, 500.0), 300.0);
+        assert_eq!(entry_scroll_offset(500.0, 0.0, 500.0), 0.0);
+    }
 
     #[test]
     fn editing_handles_unicode_cursor_and_delete() {

@@ -48,7 +48,7 @@ pub use pangocairo;
 pub use popup::{PopupPlacement, PopupSide};
 pub use row::RowItem;
 pub use scroll::ScrollState;
-pub use style::UiStyle;
+pub use style::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 pub use text::{TextAlign, draw_text, draw_text_centered, measure_text};
 pub use text_buffer::TextBuffer;
 pub use text_edit_menu::{
@@ -56,7 +56,7 @@ pub use text_edit_menu::{
     TextEditArrow, TextEditCapabilities, TextEditCommand, TextEditMenu, TextEditMenuState,
     TextEditMenuTheme, TextEditRow, TextEditRowKind, is_secondary, is_secondary_button,
 };
-pub use text_input::TextInput;
+pub use text_input::{TextInput, entry_scroll_offset};
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
     OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight, blend_screen,
