@@ -8,8 +8,9 @@ use tinshell_ui::Modifiers;
 
 use crate::fs::SortKey;
 use crate::render::{
-    ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
-    modal_button_boxes, place_row_rect, places_max_scroll, preview_open_box,
+    COLUMN_HEADER_HEIGHT, ChooserHover, ChooserLayout, ROW_HEIGHT, breadcrumb_boxes,
+    filter_option_boxes, filter_popup_rect, modal_button_boxes, place_row_rect, places_max_scroll,
+    preview_open_box,
 };
 use crate::window::ChooserWindow;
 
@@ -139,16 +140,16 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         x,
         y,
     ) {
-        if y < layout.listing.y + 28.0 {
+        if y < layout.listing.y + COLUMN_HEADER_HEIGHT {
             for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
                 if inside(layout.columns.header_cell(key), x, y) {
                     return ChooserHit::Column(key);
                 }
             }
         }
-        if y >= layout.listing.y + 28.0 {
-            let offset = y - (layout.listing.y + 28.0) + window.scroll_offset;
-            let index = (offset / 46.0).floor();
+        if y >= layout.listing.y + COLUMN_HEADER_HEIGHT {
+            let offset = y - (layout.listing.y + COLUMN_HEADER_HEIGHT) + window.scroll_offset;
+            let index = (offset / ROW_HEIGHT).floor();
             if index >= 0.0 {
                 let index = index as usize;
                 let row = layout.row_rect(index, window.scroll_offset);

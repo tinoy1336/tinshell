@@ -2,10 +2,10 @@
 
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
-use tinshell_ui::UiStyle;
 use tinshell_ui::image::{decode_still, fit_rect, paint_image};
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
+use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
 
 use crate::config::PortalAppearance;
 use crate::fs::{SortKey, basename, glyph_for, listing_meta};
@@ -19,28 +19,39 @@ use crate::window::{ChooserWindow, Modal};
 /// Card header height including its bottom hairline.
 pub const HEADER_HEIGHT: f64 = 47.0;
 /// Status bar height.
-pub const STATUS_HEIGHT: f64 = 25.0;
+pub const STATUS_HEIGHT: f64 = 26.0;
 /// Separator and action bar height below the status bar.
 pub const ACTION_SEPARATOR_HEIGHT: f64 = 1.0;
-pub const ACTION_HEIGHT: f64 = 40.0;
+pub const ACTION_HEIGHT: f64 = 34.0;
+const ACTION_BAR_PAD_Y: f64 = 6.0;
+const ACTION_BAR_PAD_X: f64 = 8.0;
+const ACTION_BAR_GAP: f64 = 8.0;
+const ACTION_BAR_HEIGHT: f64 = ACTION_HEIGHT + 2.0 * ACTION_BAR_PAD_Y;
 /// Places rail width.
 pub const PLACES_WIDTH: f64 = 150.0;
 /// Listing row height.
-pub const ROW_HEIGHT: f64 = 34.0;
+pub const ROW_HEIGHT: f64 = 46.0;
 /// Listing column header height.
-pub const COLUMN_HEADER_HEIGHT: f64 = 32.0;
-const SIZE_COLUMN: f64 = 85.0;
-const MODIFIED_COLUMN: f64 = 135.0;
+pub const COLUMN_HEADER_HEIGHT: f64 = 20.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const COLUMN_TITLE_SPACING: f64 = 9.0;
+const HEADER_BUTTON_EXTRA: f64 = 34.0;
+const META_CELL_EXTRA: f64 = 13.0;
 const SORT_ARROW_WIDTH: f64 = 10.0;
 const SORT_ARROW_HEIGHT: f64 = 5.0;
-const PREVIEW_ACTION_FONT_SIZE: f64 = 23.333_333_333_333_332;
+const HEADER_BASELINE_NUDGE: f64 = 0.25;
+const ENTRY_FONT_SIZE: f64 = 16.0;
+const ENTRY_NATURAL_WIDTH: f64 = 168.0;
+const PREVIEW_ACTION_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
 const PREVIEW_SPACING: f64 = 6.0;
 const PREVIEW_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PREVIEW_DETAILS_ROW_SPACING: f64 = 2.0;
 const PREVIEW_BUTTON_PAD_X: f64 = 10.0;
 const PREVIEW_BUTTON_PAD_Y: f64 = 3.0;
+const PREVIEW_BUTTON_MIN_HEIGHT: f64 = 34.0;
+const PANED_HANDLE_STRIP: f64 = 9.0;
+pub const PLACE_ROW_STRIDE: f64 = 28.0;
+pub const PLACE_ROW_HEIGHT: f64 = 26.0;
 /// Panel corner radius token.
 pub const PANEL_RADIUS: f64 = 14.0;
 
@@ -222,6 +233,44 @@ impl ColumnLayout {
     }
 }
 
+fn meta_column_widths(rows: &[crate::fs::DirEntry], meta_size: f64) -> (f64, f64, f64) {
+    let style = preview_style();
+    let header = |title: &str| {
+        measure_text_width(
+            title,
+            &style_text(
+                &style,
+                HEADER_FONT_SIZE,
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+                TextStyleWeight::Bold,
+            ),
+        ) + HEADER_BUTTON_EXTRA
+    };
+    let name = header("name");
+    let meta_style = style_text(
+        &style,
+        meta_size,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        TextStyleWeight::Normal,
+    );
+    let mut size_cell = 0.0_f64;
+    let mut modified_cell = 0.0_f64;
+    for entry in rows {
+        let (size_text, date_text) = listing_meta(entry);
+        if !size_text.is_empty() {
+            size_cell =
+                size_cell.max(measure_text_width(&size_text, &meta_style) + META_CELL_EXTRA);
+        }
+        if !date_text.is_empty() {
+            modified_cell =
+                modified_cell.max(measure_text_width(&date_text, &meta_style) + META_CELL_EXTRA);
+        }
+    }
+    let size = header("size").max(size_cell);
+    let modified = header("modified").max(modified_cell);
+    (name, size, modified)
+}
+
 impl ChooserLayout {
     /// Compute layout for the current chooser state.
     pub fn compute(window: &ChooserWindow) -> Self {
@@ -236,68 +285,120 @@ impl ChooserLayout {
         let hidden_button = Rect::new(width - 75.0, 6.0, 32.0, 34.0);
         let reload_button = Rect::new(width - 41.0, 6.0, 32.0, 34.0);
         let path_area = Rect::new(110.0, 6.0, (width - 186.0).max(0.0), 34.0);
-        let has_filter = window.active_filter_name().is_some();
-        let inner_action_height = if has_filter { 39.0 } else { 37.0 };
-        let action_height = inner_action_height + 12.0;
-        let action_separator_y = height - action_height - 1.0;
-        let action_bar = Rect::new(0.0, action_separator_y + 1.0, width, action_height);
-        let status = Rect::new(0.0, action_separator_y - 26.0, width, 26.0);
-        let body = Rect::new(0.0, 47.0, width, (status.y - 47.0).max(0.0));
-        let places = Rect::new(0.0, 48.0, 150.0, (status.y - 48.0).max(0.0));
-        let preview = window
-            .preview_session
-            .enabled
-            .then(|| {
-                let pane_width = window
-                    .preview_width()
-                    .min((body.width - 150.0 - 120.0).max(0.0));
-                Some(Rect::new(
-                    width - 8.0 - pane_width,
+        let action_separator_y = height - ACTION_BAR_HEIGHT - ACTION_SEPARATOR_HEIGHT;
+        let action_bar = Rect::new(
+            0.0,
+            action_separator_y + ACTION_SEPARATOR_HEIGHT,
+            width,
+            ACTION_BAR_HEIGHT,
+        );
+        let status = Rect::new(
+            0.0,
+            action_separator_y - STATUS_HEIGHT,
+            width,
+            STATUS_HEIGHT,
+        );
+        let body = Rect::new(
+            0.0,
+            HEADER_HEIGHT,
+            width,
+            (status.y - HEADER_HEIGHT).max(0.0),
+        );
+        let places = Rect::new(
+            0.0,
+            HEADER_HEIGHT + 1.0,
+            PLACES_WIDTH,
+            (status.y - 48.0).max(0.0),
+        );
+        let rail_height = (status.y - 48.0).max(0.0);
+        let rows = window.visible_entries();
+        let (name_min, size_width, modified_width) =
+            meta_column_widths(&rows, window.settings.list_meta_size());
+        let list_min = name_min + size_width + modified_width;
+        let paned_total = (width - PLACES_WIDTH).max(0.0);
+        let (listing, preview) = if window.preview_session.enabled {
+            let stored = window.preview_width().max(0.0);
+            let min_position = list_min + PANED_HANDLE_STRIP;
+            let position = (paned_total - stored - PANED_HANDLE_STRIP)
+                .max(min_position)
+                .clamp(1.0, (paned_total - 1.0).max(1.0));
+            let list_width = (position - PANED_HANDLE_STRIP).max(0.0);
+            let listing = Rect::new(PLACES_WIDTH, 48.0, list_width, rail_height);
+            let outer_x = PLACES_WIDTH + position;
+            let pane = Rect::new(
+                outer_x + 1.0,
+                48.0,
+                (width - (outer_x + 1.0)).max(0.0),
+                rail_height,
+            );
+            (listing, Some(pane))
+        } else {
+            (
+                Rect::new(
+                    PLACES_WIDTH,
                     48.0,
-                    pane_width,
-                    (status.y - 48.0).max(0.0),
-                ))
-            })
-            .flatten();
-        let listing_right = preview.map_or(width - 8.0, |pane| pane.x - 1.0);
-        let listing_width = (listing_right - 150.0).max(0.0);
-        let listing = Rect::new(150.0, 48.0, listing_width, (status.y - 48.0).max(0.0));
-        let columns = compute_columns(listing);
-        let action_y = action_bar.y + 6.0;
+                    (width - PLACES_WIDTH - 8.0).max(0.0),
+                    rail_height,
+                ),
+                None,
+            )
+        };
+        let columns = compute_columns(listing, (name_min, size_width, modified_width));
+        let action_y = action_bar.y + ACTION_BAR_PAD_Y;
         let accept_label = window.accept_text();
-        let accept_width = (accept_label.chars().count() as f64 * 14.0).ceil() + 20.0;
+        let accept_width =
+            measure_text_width(&accept_label, &action_text_style(TextStyleWeight::SemiBold)) + 20.0;
         let accept_button = Rect::new(
-            width - 8.0 - accept_width,
+            width - ACTION_BAR_PAD_X - accept_width,
             action_y,
             accept_width,
-            inner_action_height,
+            ACTION_HEIGHT,
         );
-        let cancel_width = 84.0 + 20.0;
+        let cancel_width =
+            measure_text_width("Cancel", &action_text_style(TextStyleWeight::Bold)) + 20.0;
         let cancel_button = Rect::new(
-            accept_button.x - 8.0 - cancel_width,
+            accept_button.x - ACTION_BAR_GAP - cancel_width,
             action_y,
             cancel_width,
-            inner_action_height,
+            ACTION_HEIGHT,
         );
-        let left_right_limit = cancel_button.x - 8.0;
+        let content_left = ACTION_BAR_PAD_X;
+        let content_right = width - ACTION_BAR_PAD_X;
+        let content_width = (content_right - content_left).max(0.0);
+        let preview_width = 32.0;
+        let has_filter = window.active_filter_name().is_some();
+        let has_name = window.is_save();
+        let children = 4 + usize::from(has_filter) + usize::from(has_name);
+        let gaps = (children.saturating_sub(1)) as f64 * ACTION_BAR_GAP;
+        let fixed = preview_width + cancel_width + accept_width;
+        let entry_natural = if has_name { ENTRY_NATURAL_WIDTH } else { 0.0 };
         let filter_natural = window.active_filter_name().map(filter_natural_width);
-        let save_reserve = if window.is_save() { 176.0 + 8.0 } else { 0.0 };
-        let max_filter = (left_right_limit - 8.0 - 8.0 - save_reserve - 32.0).max(0.0);
-        let mut cursor_x = 8.0;
-        let filter_dropdown = filter_natural.map(|natural| {
-            let width = natural.min(max_filter);
-            let rect = Rect::new(cursor_x, action_y, width, inner_action_height);
-            cursor_x = rect.right() + 8.0;
+        let max_filter = if has_filter {
+            (content_width - gaps - fixed - entry_natural).max(0.0)
+        } else {
+            0.0
+        };
+        let filter_width = filter_natural.map(|natural| natural.min(max_filter));
+        let remaining =
+            (content_width - gaps - fixed - entry_natural - filter_width.unwrap_or(0.0)).max(0.0);
+        let (entry_width, _spacer_width) = if has_name {
+            let share = (remaining / 2.0).floor();
+            (entry_natural + share, share)
+        } else {
+            (0.0, remaining)
+        };
+        let mut cursor_x = content_left;
+        let filter_dropdown = filter_width.map(|width| {
+            let rect = Rect::new(cursor_x, action_y, width, ACTION_HEIGHT);
+            cursor_x = rect.right() + ACTION_BAR_GAP;
             rect
         });
-        let name_entry = if window.is_save() {
-            let rect = Rect::new(cursor_x, action_y, 176.0, inner_action_height);
-            cursor_x = rect.right() + 8.0;
-            Some(rect)
-        } else {
-            None
-        };
-        let preview_toggle = Rect::new(cursor_x, action_y, 32.0, inner_action_height);
+        let name_entry = has_name.then(|| {
+            let rect = Rect::new(cursor_x, action_y, entry_width, ACTION_HEIGHT);
+            cursor_x = rect.right() + ACTION_BAR_GAP;
+            rect
+        });
+        let preview_toggle = Rect::new(cursor_x, action_y, preview_width, ACTION_HEIGHT);
         Self {
             surface,
             header,
@@ -328,61 +429,53 @@ impl ChooserLayout {
     pub fn row_rect(&self, index: usize, scroll: f64) -> Rect {
         Rect::new(
             self.listing.x + 2.0,
-            self.listing.y + 28.0 + index as f64 * 46.0 - scroll,
-            (self.listing.width - 4.0).max(0.0),
-            46.0,
+            self.listing.y + COLUMN_HEADER_HEIGHT + index as f64 * ROW_HEIGHT - scroll,
+            self.listing.width.max(0.0),
+            ROW_HEIGHT,
         )
     }
 }
 
-fn compute_columns(listing: Rect) -> ColumnLayout {
-    let header = Rect::new(listing.x, listing.y, listing.width, 28.0);
-    let style = UiStyle::builtin();
-    let title_style = style_text(
-        &style,
-        HEADER_FONT_SIZE,
-        Paint::new(1.0, 1.0, 1.0, 1.0),
-        TextStyleWeight::Bold,
-    );
-    let name_title_width = measure_text_width("name", &title_style);
-    let name_min =
-        COLUMN_TITLE_PAD_X * 2.0 + name_title_width + COLUMN_TITLE_SPACING + SORT_ARROW_WIDTH;
-    let name_width = (listing.width - SIZE_COLUMN - MODIFIED_COLUMN).max(name_min);
+fn compute_columns(listing: Rect, widths: (f64, f64, f64)) -> ColumnLayout {
+    let header = Rect::new(listing.x, listing.y, listing.width, COLUMN_HEADER_HEIGHT);
+    let (name_min, size_width, modified_width) = widths;
+    let name_width = (listing.width - size_width - modified_width).max(name_min);
     let size_column = Rect::new(
         listing.x + name_width,
-        listing.y + 28.0,
-        SIZE_COLUMN,
-        (listing.height - 28.0).max(0.0),
+        listing.y + COLUMN_HEADER_HEIGHT,
+        size_width,
+        (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
     );
     let modified_column = Rect::new(
         size_column.right(),
-        listing.y + 28.0,
-        MODIFIED_COLUMN,
-        (listing.height - 28.0).max(0.0),
+        listing.y + COLUMN_HEADER_HEIGHT,
+        modified_width,
+        (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
     );
     let name_column = Rect::new(
         listing.x,
-        listing.y + 28.0,
+        listing.y + COLUMN_HEADER_HEIGHT,
         name_width,
-        (listing.height - 28.0).max(0.0),
+        (listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
     );
+    let title_pad = COLUMN_TITLE_PAD_X;
     let name_header = Rect::new(
-        listing.x + COLUMN_TITLE_PAD_X,
-        listing.y + 1.8,
-        (name_width - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
-        24.0,
+        listing.x + title_pad,
+        listing.y,
+        (name_width - 2.0 * title_pad).max(0.0),
+        COLUMN_HEADER_HEIGHT,
     );
     let size_header = Rect::new(
-        size_column.x + COLUMN_TITLE_PAD_X,
-        listing.y + 1.8,
-        (SIZE_COLUMN - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
-        24.0,
+        size_column.x + title_pad,
+        listing.y,
+        (size_width - 2.0 * title_pad).max(0.0),
+        COLUMN_HEADER_HEIGHT,
     );
     let modified_header = Rect::new(
-        modified_column.x + COLUMN_TITLE_PAD_X,
-        listing.y + 1.8,
-        (MODIFIED_COLUMN - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
-        24.0,
+        modified_column.x + title_pad,
+        listing.y,
+        (modified_width - 2.0 * title_pad).max(0.0),
+        COLUMN_HEADER_HEIGHT,
     );
     ColumnLayout {
         header,
@@ -432,17 +525,9 @@ pub fn filter_arrow_rect(rect: Rect) -> Rect {
     Rect::new(rect.right() - 21.0, mid - 2.0, 10.0, 5.0)
 }
 
-/// Places rail row stride and row height, matching the shared ListBox rail.
-pub const PLACE_ROW_STRIDE: f64 = 48.0;
-pub const PLACE_ROW_HEIGHT: f64 = 39.0;
-
 /// Full scrollable content height of the places rail.
 pub fn places_content_height(count: usize) -> f64 {
-    if count == 0 {
-        0.0
-    } else {
-        1.0 + (count - 1) as f64 * PLACE_ROW_STRIDE + PLACE_ROW_HEIGHT
-    }
+    count as f64 * PLACE_ROW_STRIDE
 }
 
 /// Maximum vertical scroll offset for the places rail at `rail_height`.
@@ -460,8 +545,8 @@ pub fn place_row_rect(index: usize, scroll: f64) -> Rect {
     )
 }
 
-const DEFAULT_FONT_SIZE: f64 = 23.333_333_333_333_332;
-const HEADER_FONT_SIZE: f64 = 21.0;
+const DEFAULT_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
+const HEADER_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
 const GLYPH_FONT_SIZE: f64 = 14.0;
 const PATH_FONT_SIZE: f64 = 13.0;
 const STATUS_FONT_SIZE: f64 = 12.0;
@@ -518,7 +603,7 @@ fn draw_text(
 }
 
 fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
-    let top = list.y + 28.0;
+    let top = list.y + COLUMN_HEADER_HEIGHT;
     let rect = Rect::new(list.x, top, list.width, 4.0);
     let cr = canvas.context();
     let _ = cr.save();
@@ -536,12 +621,17 @@ fn draw_undershoot_top(canvas: &Canvas, list: Rect) {
 }
 
 fn draw_list_scrollbar(canvas: &Canvas, list: Rect, rows: usize, scroll: f64) {
-    let viewport = (list.height - 28.0).max(0.0);
-    let content = rows as f64 * 46.0;
+    let viewport = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+    let content = rows as f64 * ROW_HEIGHT;
     if content <= viewport || viewport <= 0.0 {
         return;
     }
-    let track = Rect::new(list.x + list.width - 2.0, list.y + 28.0, 2.0, viewport);
+    let track = Rect::new(
+        list.x + list.width - 2.0,
+        list.y + COLUMN_HEADER_HEIGHT,
+        2.0,
+        viewport,
+    );
     let length = (track.height * viewport / content).floor().max(2.0);
     let max_offset = (content - viewport).max(1.0);
     let travel = (track.height - length).max(0.0);
@@ -565,24 +655,56 @@ fn draw_header_text(
     let metrics = canvas.layout_metrics(&layout);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let x = rect.x;
-    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
+    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor() - HEADER_BASELINE_NUDGE;
     let cr = canvas.context();
     let matrix = cr.matrix();
     let ink_right = matrix.xx() * (x + metrics.ink_x + metrics.ink_width) + matrix.x0();
-    let clip_right = ink_right.round();
+    let clip_right = ink_right.ceil();
     cr.push_group();
     canvas.draw_layout(x, y, &layout);
     let pattern = cr.pop_group().expect("group pattern");
     let _ = cr.save();
     cr.identity_matrix();
     cr.new_path();
-    cr.rectangle(0.0, 0.0, clip_right, 2000.0);
+    // Gtk clips the top antialias row above the 20 px column header label.
+    let clip_top = matrix.yy() * (rect.y + 4.5) + matrix.y0();
+    cr.rectangle(0.0, clip_top, clip_right, 2000.0);
     cr.clip();
     cr.set_matrix(matrix);
     let _ = cr.set_source(&pattern);
     let _ = cr.paint();
     let _ = cr.restore();
     metrics
+}
+
+fn draw_place_glyph(
+    canvas: &Canvas,
+    ink_left: f64,
+    label_y: f64,
+    label_h: f64,
+    glyph: &str,
+    size: f64,
+    colour: Paint,
+) {
+    let style = style_text(&UiStyle::builtin(), size, colour, TextStyleWeight::Bold);
+    let layout = canvas.pango_layout_logical(glyph, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let x = (ink_left - metrics.ink_x).round();
+    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
+    let y = label_y + ((label_h - f64::from(pixel_h)).max(0.0) / 2.0).floor();
+    if y.fract() == 0.0 {
+        canvas.draw_layout_clipped(
+            x,
+            y,
+            -1000.0,
+            y + metrics.ink_y + 0.05,
+            4000.0,
+            4000.0,
+            &layout,
+        );
+    } else {
+        canvas.draw_layout(x, y, &layout);
+    }
 }
 
 fn draw_centered_glyph(
@@ -609,7 +731,7 @@ fn draw_centered_glyph(
             x,
             y,
             -1000.0,
-            y + metrics.ink_y + 0.05,
+            y + metrics.ink_y + 0.15,
             4000.0,
             4000.0,
             &layout,
@@ -965,16 +1087,16 @@ fn draw_places(
         if hover.place == Some(index) {
             canvas.fill_rounded_rect(row, CornerRadii::uniform(8.0), palette.hover);
         }
-        draw_centered_glyph(
+        draw_place_glyph(
             canvas,
-            row.x + 16.0,
+            row.x + 11.0,
             row.y + 4.0,
-            31.0,
+            18.0,
             &place.glyph,
             DEFAULT_FONT_SIZE,
             palette.icon,
         );
-        let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 31.0);
+        let label = Rect::new(row.x + 32.0, row.y + 4.0, 103.0, 18.0);
         draw_text(canvas, label, &place.label, &label_style, TextAlign::Left);
     }
     let _ = cr.restore();
@@ -1067,9 +1189,9 @@ fn draw_listing(
     let scroll = window.scroll_offset;
     let viewport = Rect::new(
         layout.listing.x,
-        layout.listing.y + 28.0,
+        layout.listing.y + COLUMN_HEADER_HEIGHT,
         layout.listing.width,
-        (layout.listing.height - 28.0).max(0.0),
+        (layout.listing.height - COLUMN_HEADER_HEIGHT).max(0.0),
     );
     let cr = canvas.context();
     let _ = cr.save();
@@ -1151,7 +1273,7 @@ fn draw_listing(
         let name_rect = Rect::new(
             row.x + 30.0,
             row.y + 8.0,
-            (columns.name_column.width - 30.0).max(0.0),
+            (columns.name_column.right() - (row.x + 30.0) - 6.0).max(0.0),
             30.0,
         );
         let name_style = style_text(style, body_size, ink, TextStyleWeight::Normal);
@@ -1173,7 +1295,7 @@ fn draw_listing(
         let size_rect = Rect::new(
             row.x + column_name_width + 6.0,
             row.y + 8.0,
-            (SIZE_COLUMN - 12.0).max(0.0),
+            (columns.size_column.width - 12.0).max(0.0),
             30.0,
         );
         let _ = cr.save();
@@ -1183,9 +1305,9 @@ fn draw_listing(
         let _ = cr.restore();
         let modified_cell = columns.column(SortKey::Modified);
         let modified_rect = Rect::new(
-            row.x + column_name_width + SIZE_COLUMN + 7.0,
+            row.x + column_name_width + columns.size_column.width + 7.0,
             row.y + 8.0,
-            (MODIFIED_COLUMN - 12.0).max(0.0),
+            (columns.modified_column.width - 12.0).max(0.0),
             30.0,
         );
         let _ = cr.save();
@@ -1282,6 +1404,94 @@ fn draw_status(
     );
 }
 
+fn draw_name_entry(
+    canvas: &Canvas,
+    window: &ChooserWindow,
+    rect: Rect,
+    style: &mut UiStyle,
+    palette: ChooserPalette,
+) {
+    canvas.fill_gsk_border(rect, CornerRadii::uniform(8.0), 1.0, palette.dim);
+    let inner = Rect::new(
+        rect.x + 9.0,
+        rect.y,
+        (rect.width - 18.0).max(0.0),
+        rect.height,
+    );
+    let text = window.name_input.text();
+    let focused = window.focus == crate::window::Focus::Name;
+    if text.is_empty() {
+        let hint = style_text(
+            style,
+            ENTRY_FONT_SIZE,
+            palette.ink.with_alpha(0.55),
+            TextStyleWeight::Normal,
+        );
+        let hint_layout = canvas.pango_layout_logical("file name", &hint);
+        let hint_metrics = canvas.layout_metrics(&hint_layout);
+        let y = rect.y + ((rect.height - hint_metrics.logical_height.ceil()) * 0.5).floor();
+        if y.fract() == 0.0 {
+            canvas.draw_layout_clipped(
+                inner.x,
+                y,
+                -1000.0,
+                y + hint_metrics.ink_y + 0.2,
+                4000.0,
+                4000.0,
+                &hint_layout,
+            );
+        } else {
+            canvas.draw_layout(inner.x, y, &hint_layout);
+        }
+        if focused {
+            canvas.fill_rect(
+                Rect::new(inner.x, y, 1.0, hint_metrics.logical_height.ceil().max(1.0)),
+                palette.accent,
+            );
+        }
+        return;
+    }
+    let ink = style_text(style, ENTRY_FONT_SIZE, palette.ink, TextStyleWeight::Normal);
+    let layout_obj = canvas.pango_layout_logical(text, &ink);
+    let metrics = canvas.layout_metrics(&layout_obj);
+    let cursor = window.name_input.cursor();
+    let prefix: String = text.chars().take(cursor).collect();
+    let prefix_layout = canvas.pango_layout_logical(&prefix, &ink);
+    let cursor_x = canvas.layout_metrics(&prefix_layout).logical_width;
+    let total = metrics.logical_width;
+    let scroll = tinshell_ui::entry_scroll_offset(total, inner.width, cursor_x);
+    let line_height = metrics.logical_height.ceil().max(1.0);
+    let y = rect.y + ((rect.height - line_height) * 0.5).floor();
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.rectangle(inner.x, rect.y, inner.width, rect.height);
+    cr.clip();
+    canvas.draw_layout(inner.x - scroll, y, &layout_obj);
+    if focused && let Some((start, end)) = window.name_input.selection() {
+        let chars: Vec<char> = text.chars().collect();
+        let prefix_text: String = chars[..start.min(chars.len())].iter().collect();
+        let selected: String = chars[start.min(chars.len())..end.min(chars.len())]
+            .iter()
+            .collect();
+        let prefix_w = canvas
+            .layout_metrics(&canvas.pango_layout_logical(&prefix_text, &ink))
+            .logical_width;
+        let selected_w = canvas
+            .layout_metrics(&canvas.pango_layout_logical(&selected, &ink))
+            .logical_width;
+        let sel_x = (inner.x + prefix_w - scroll).floor();
+        canvas.fill_rect(
+            Rect::new(sel_x, y, selected_w.ceil(), (line_height - 1.0).max(1.0)),
+            palette.selection,
+        );
+    }
+    if focused && window.name_input.selection().is_none() {
+        let caret_x = (inner.x + cursor_x - scroll).floor();
+        canvas.fill_rect(Rect::new(caret_x, y, 1.0, line_height), palette.accent);
+    }
+    let _ = cr.restore();
+}
+
 fn draw_action_bar(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -1290,8 +1500,8 @@ fn draw_action_bar(
     palette: ChooserPalette,
     hover: &ChooserHover,
 ) {
-    let action_y = layout.action_bar.y + 6.0;
-    let button_h = layout.action_bar.height - 12.0;
+    let action_y = layout.action_bar.y + ACTION_BAR_PAD_Y;
+    let button_h = ACTION_HEIGHT;
     if let (Some(rect), Some(name)) = (layout.filter_dropdown, window.active_filter_name()) {
         if hover.filter {
             canvas.fill_rounded_rect(rect, CornerRadii::uniform(8.0), palette.hover);
@@ -1301,7 +1511,7 @@ fn draw_action_bar(
             rect.x + 8.0,
             action_y + 4.0,
             (rect.width - 38.0).max(0.0),
-            31.0,
+            26.0,
         );
         draw_text(canvas, label, name, &text_style, TextAlign::Left);
         let arrow = filter_arrow_rect(rect);
@@ -1314,31 +1524,7 @@ fn draw_action_bar(
         );
     }
     if let Some(rect) = layout.name_entry {
-        canvas.fill_gsk_border(rect, CornerRadii::uniform(8.0), 1.0, palette.dim);
-        let inner = Rect::new(rect.x + 9.0, rect.y + 4.0, rect.width - 18.0, 31.0);
-        let text = window.name_input.text();
-        if !text.is_empty() {
-            let selection = Rect::new(inner.x, rect.y + 8.0, inner.width, 21.0);
-            let ink = style_text(style, 16.0, palette.ink, TextStyleWeight::Normal);
-            let layout_obj = canvas.pango_layout_logical(text, &ink);
-            let metrics = canvas.layout_metrics(&layout_obj);
-            let target = if metrics.logical_width > inner.width {
-                (inner.right() - metrics.logical_width).round()
-            } else {
-                inner.x
-            };
-            let cr = canvas.context();
-            let _ = cr.save();
-            cr.rectangle(inner.x, inner.y, inner.width, inner.height);
-            cr.clip();
-            let y = (inner.y + (inner.height - metrics.logical_height) / 2.0 - 1.0).round();
-            canvas.draw_layout(target, y, &layout_obj);
-            let _ = cr.restore();
-            canvas.fill_rect(selection, palette.selection);
-        } else {
-            let hint = style_text(style, 16.0, palette.dim, TextStyleWeight::Normal);
-            draw_text(canvas, inner, "file name", &hint, TextAlign::Left);
-        }
+        draw_name_entry(canvas, window, rect, style, palette);
     }
     let preview_glyph = if window.preview_session.enabled {
         GLYPH_EYE
@@ -1362,11 +1548,9 @@ fn draw_action_bar(
     };
     canvas.fill_rounded_rect_masked(cancel_rect, CornerRadii::uniform(8.0), cancel_fill);
     let cancel_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
-    let button_label_y = action_y + (button_h - 31.0) / 2.0;
-    let cancel_label = Rect::new(cancel_rect.x + 10.0, button_label_y, 84.0, 31.0);
     draw_text(
         canvas,
-        cancel_label,
+        cancel_rect,
         "Cancel",
         &cancel_style,
         TextAlign::Center,
@@ -1384,15 +1568,9 @@ fn draw_action_bar(
     let colour = if enabled { PRIMARY_INK } else { palette.muted };
     let accept_style = style_text(style, DEFAULT_FONT_SIZE, colour, TextStyleWeight::SemiBold);
     let label = window.accept_text();
-    let accept_label = Rect::new(
-        accept_rect.x + 10.0,
-        button_label_y,
-        accept_rect.width - 20.0,
-        31.0,
-    );
     draw_text(
         canvas,
-        accept_label,
+        accept_rect,
         &label,
         &accept_style,
         TextAlign::Center,
@@ -1453,7 +1631,8 @@ pub fn compute_preview_layout(window: &ChooserWindow, pane: Rect) -> PreviewLayo
             );
             (
                 metrics.logical_width.ceil() + 2.0 * PREVIEW_BUTTON_PAD_X,
-                metrics.logical_height.ceil() + 2.0 * PREVIEW_BUTTON_PAD_Y,
+                (metrics.logical_height.ceil() + 2.0 * PREVIEW_BUTTON_PAD_Y)
+                    .max(PREVIEW_BUTTON_MIN_HEIGHT),
             )
         } else {
             (0.0, 0.0)
@@ -1673,15 +1852,37 @@ fn draw_preview_view(
             {
                 let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
                 let top = Rect::new(
-                    fitted.x,
+                    fitted.x.floor(),
                     view.y,
-                    fitted.width,
-                    fitted.height.min(view.height),
+                    fitted.width.round().max(1.0),
+                    fitted.height.round().min(view.height),
                 );
                 paint_image(canvas, &surface, top, 1.0);
             }
         }
     }
+}
+
+fn preview_detail_label_width(
+    style: &UiStyle,
+    note_size: f64,
+    details: &[crate::preview::DetailRow],
+) -> f64 {
+    let advance = (preview_text_metrics(style, note_size, "000000", TextStyleWeight::Normal)
+        .logical_width
+        .ceil()
+        / 6.0)
+        .ceil();
+    let cap = advance * 6.0;
+    details
+        .iter()
+        .map(|row| {
+            preview_text_metrics(style, note_size, &row.label, TextStyleWeight::Normal)
+                .logical_width
+                .ceil()
+                .min(cap)
+        })
+        .fold(0.0_f64, f64::max)
 }
 
 fn draw_preview(
@@ -1693,6 +1894,16 @@ fn draw_preview(
     body_size: f64,
     icon_size: f64,
 ) {
+    // Gtk.Paned paints its 9 px separator background behind the pane; the
+    // pane's left border and handle line layer over it.
+    canvas.fill_rect(
+        Rect::new(pane.x - 2.0, pane.y, 9.0, pane.height),
+        Paint::new(1.0, 1.0, 1.0, 0.08),
+    );
+    canvas.fill_rect(
+        Rect::new(pane.x - 2.0, pane.y, 1.0, pane.height),
+        Paint::new(1.0, 1.0, 1.0, 0.15),
+    );
     canvas.fill_rect(
         Rect::new(pane.x - 1.0, pane.y, 1.0, pane.height),
         palette.hairline,
@@ -1726,16 +1937,7 @@ fn draw_preview(
     if let Some(details) = &preview.details {
         let row_metrics = preview_text_metrics(style, note_size, "Ag", TextStyleWeight::Normal);
         let row_height = row_metrics.logical_height.ceil();
-        let label_width = window
-            .preview
-            .details
-            .iter()
-            .map(|row| {
-                preview_text_metrics(style, note_size, &row.label, TextStyleWeight::Normal)
-                    .logical_width
-                    .ceil()
-            })
-            .fold(0.0_f64, f64::max);
+        let label_width = preview_detail_label_width(style, note_size, &window.preview.details);
         let value_x = details.x + label_width + PREVIEW_DETAILS_COLUMN_SPACING;
         let value_width = (details.right() - value_x).max(0.0);
         let label_style = style_text(
@@ -1776,18 +1978,7 @@ fn draw_preview(
             PRIMARY_INK,
             TextStyleWeight::SemiBold,
         );
-        draw_text(
-            canvas,
-            Rect::new(
-                button.x + PREVIEW_BUTTON_PAD_X,
-                button.y + PREVIEW_BUTTON_PAD_Y,
-                (button.width - 2.0 * PREVIEW_BUTTON_PAD_X).max(0.0),
-                (button.height - 2.0 * PREVIEW_BUTTON_PAD_Y).max(0.0),
-            ),
-            "open",
-            &label_style,
-            TextAlign::Center,
-        );
+        draw_text(canvas, button, "open", &label_style, TextAlign::Center);
     }
 }
 
@@ -1802,7 +1993,7 @@ const MODAL_MIN_WIDTH: f64 = 240.0;
 const MODAL_MAX_WIDTH: f64 = 420.0;
 const MODAL_MESSAGE_SIZE: f64 = 14.0;
 const MODAL_DETAIL_SIZE: f64 = 13.0;
-const MODAL_BUTTON_SIZE: f64 = 13.0;
+const MODAL_BUTTON_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
 
 /// Geometry of one alert or overwrite dialog.
 #[derive(Debug, Clone, PartialEq)]
@@ -2143,20 +2334,22 @@ mod tests {
         assert_eq!(layout.surface, Rect::new(0.0, 0.0, 630.0, 420.0));
         assert_eq!(layout.header.height, 47.0);
         assert_eq!(layout.body.y, 47.0);
-        assert_eq!(layout.body.bottom() + 26.0 + 1.0 + 49.0, 420.0);
+        assert_eq!(layout.body.bottom() + 26.0 + 1.0 + 46.0, 420.0);
         assert_eq!(layout.status.height, 26.0);
-        assert_eq!(layout.action_bar.height, 49.0);
+        assert_eq!(layout.action_bar.height, 46.0);
         assert_eq!(layout.places.width, 150.0);
         assert!(layout.back_button.x < layout.forward_button.x);
         assert!(layout.forward_button.x < layout.up_button.x);
         assert!(layout.hidden_button.x < layout.reload_button.x);
         assert!(layout.cancel_button.right() < layout.accept_button.x);
         assert!(layout.preview.is_none());
-        assert_eq!(layout.columns.name_column.width, 252.0);
-        assert_eq!(layout.columns.size_header.width, 73.0);
-        assert_eq!(layout.columns.modified_header.width, 123.0);
+        assert_eq!(layout.columns.name_column.width, 317.0);
+        assert_eq!(layout.columns.size_column.width, 63.0);
+        assert_eq!(layout.columns.modified_column.width, 92.0);
+        assert_eq!(layout.columns.size_header.width, 51.0);
+        assert_eq!(layout.columns.modified_header.width, 80.0);
         let row = layout.row_rect(0, 0.0);
-        assert_eq!(row.y, layout.listing.y + 28.0);
+        assert_eq!(row.y, layout.listing.y + 20.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2166,11 +2359,11 @@ mod tests {
         let mut window = window_for(&paths, &home);
         window.settings.window.default_width = 900.0;
         let layout = ChooserLayout::compute(&window);
-        assert_eq!(layout.columns.size_column.width, 85.0);
-        assert_eq!(layout.columns.modified_column.width, 135.0);
+        assert_eq!(layout.columns.size_column.width, 63.0);
+        assert_eq!(layout.columns.modified_column.width, 92.0);
         assert_eq!(
             layout.columns.name_column.width,
-            900.0 - 8.0 - 150.0 - 220.0
+            900.0 - 8.0 - 150.0 - 63.0 - 92.0
         );
         assert_eq!(
             layout.columns.size_column.x,
@@ -2178,7 +2371,7 @@ mod tests {
         );
         assert_eq!(
             layout.columns.modified_column.x,
-            layout.columns.size_column.x + 85.0
+            layout.columns.size_column.x + 63.0
         );
         let base = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
         let header = layout.columns.header_cell(SortKey::Modified);
@@ -2268,7 +2461,13 @@ mod tests {
         );
         let layout = ChooserLayout::compute(&open);
         let pane = layout.preview.expect("preview pane visible");
-        assert_eq!(layout.listing.right(), pane.x - 1.0);
+        assert_eq!(pane, Rect::new(378.0, 48.0, 252.0, 299.0));
+        assert_eq!(layout.listing.width, 218.0);
+        assert_eq!(layout.listing.right(), pane.x - (PANED_HANDLE_STRIP + 1.0));
+        assert_eq!(
+            preview_detail_label_width(&preview_style(), 13.0, &open.preview.details),
+            48.0
+        );
         assert!(layout.listing.x + layout.listing.width <= pane.x);
         assert!(layout.columns.name_column.width > 0.0);
         assert!(preview_open_box(&open, pane).is_none());
@@ -2301,8 +2500,11 @@ mod tests {
         open.select_row(photo, false, false);
         let wide = ChooserLayout::compute(&open);
         let wide_pane = wide.preview.unwrap();
-        assert_eq!(wide_pane.width, 409.0);
-        assert_eq!(wide.listing.right(), wide_pane.x - 1.0);
+        assert_eq!(wide_pane.width, 417.0);
+        assert_eq!(
+            wide.listing.right(),
+            wide_pane.x - (PANED_HANDLE_STRIP + 1.0)
+        );
         let wide_image = render_pixels(&open, &ChooserHover::default(), 900.0, 420.0);
         assert_eq!(wide_image.1.len(), 900 * 420 * 4);
 
@@ -2318,7 +2520,7 @@ mod tests {
         let save_layout = ChooserLayout::compute(&save);
         assert_eq!(
             save_layout.listing.right(),
-            save_layout.preview.unwrap().x - 1.0
+            save_layout.preview.unwrap().x - (PANED_HANDLE_STRIP + 1.0)
         );
         let _ = render_pixels(&save, &ChooserHover::default(), 630.0, 420.0);
 
@@ -2335,7 +2537,7 @@ mod tests {
         let many_layout = ChooserLayout::compute(&save_many);
         assert_eq!(
             many_layout.listing.right(),
-            many_layout.preview.unwrap().x - 1.0
+            many_layout.preview.unwrap().x - (PANED_HANDLE_STRIP + 1.0)
         );
         let _ = render_pixels(&save_many, &ChooserHover::default(), 630.0, 420.0);
 
@@ -2351,7 +2553,7 @@ mod tests {
         let multi_layout = ChooserLayout::compute(&multi);
         assert_eq!(
             multi_layout.listing.right(),
-            multi_layout.preview.unwrap().x - 1.0
+            multi_layout.preview.unwrap().x - (PANED_HANDLE_STRIP + 1.0)
         );
         let _ = render_pixels(&multi, &ChooserHover::default(), 630.0, 420.0);
 
@@ -2366,7 +2568,7 @@ mod tests {
         let dir_layout = ChooserLayout::compute(&dir_window);
         assert_eq!(
             dir_layout.listing.right(),
-            dir_layout.preview.unwrap().x - 1.0
+            dir_layout.preview.unwrap().x - (PANED_HANDLE_STRIP + 1.0)
         );
         let _ = render_pixels(&dir_window, &ChooserHover::default(), 630.0, 420.0);
         let _ = std::fs::remove_dir_all(dir);
@@ -2417,7 +2619,7 @@ mod tests {
         let layout = ChooserLayout::compute(&window);
         let top = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         window.scroll_offset = 300.0;
-        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         let header_x = (layout.listing.x + 40.0) as usize;
         let header_y = (layout.header.y + 15.0) as usize;
         assert_eq!(
@@ -2596,7 +2798,7 @@ mod tests {
         window.toggle_preview();
         let layout = ChooserLayout::compute(&window);
         let pane = layout.preview.unwrap();
-        assert_eq!(pane.width, 260.0);
+        assert_eq!(pane.width, 252.0);
         assert!(layout.listing.width < 630.0 - 150.0);
         let _ = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
 
@@ -2634,6 +2836,7 @@ mod tests {
             std::fs::create_dir_all(home.join(name)).unwrap();
         }
         let mut window = window_for(&paths, &home);
+        window.settings.window.default_height = 360.0;
         assert!(
             window.places.len() >= 6,
             "fixture exposes a long places rail"
@@ -2641,9 +2844,9 @@ mod tests {
         let layout = ChooserLayout::compute(&window);
         let max_scroll = places_max_scroll(window.places.len(), layout.places.height);
         assert!(max_scroll > 0.0);
-        let top = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let top = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         let saved_places = std::mem::take(&mut window.places);
-        let blank = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let blank = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         window.places = saved_places;
         assert_eq!(
             pixel(&top, 50, (layout.action_bar.y + 8.0) as usize),
@@ -2673,7 +2876,7 @@ mod tests {
         };
         assert!(handle_pointer(&mut window, &mut pointer, &event));
         assert_eq!(window.places_scroll, max_scroll);
-        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         assert_ne!(top.1, scrolled.1);
         let last = window.places.len() - 1;
         let row = place_row_rect(last, window.places_scroll);
@@ -2780,7 +2983,8 @@ mod tests {
         assert!(long_layout.preview_toggle.x >= long_rect.right() + 8.0);
         assert!(long_layout.preview_toggle.right() < long_layout.cancel_button.x);
         let long_popup = filter_popup_rect(&long, &long_layout).unwrap();
-        assert!(long_popup.width > long_rect.width);
+        assert_eq!(long_rect.width, filter_natural_width(&long_name));
+        assert!(long_popup.width >= long_rect.width);
         assert!(long_popup.right() <= long_layout.surface.right() - 8.0 + 0.001);
 
         let save = ChooserWindow::new(
@@ -2882,6 +3086,114 @@ mod tests {
             }
         }
         assert!(extends_past_610, "status text is not clipped at 610 px");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn live_96dpi_places_chrome_and_save_entry_metrics() {
+        assert_eq!(DEFAULT_FONT_SIZE, LIVE_INHERITED_FONT_SIZE);
+        assert_eq!(HEADER_FONT_SIZE, LIVE_INHERITED_FONT_SIZE * 0.9);
+        let (paths, dir, home) = fixture("live-chrome");
+        for name in [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Videos",
+            "Public",
+            "Templates",
+        ] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        let bookmark_dir = home.join("BookmarkDir");
+        std::fs::create_dir_all(&bookmark_dir).unwrap();
+        let bookmarks = paths.config_home.join("gtk-3.0/bookmarks");
+        std::fs::create_dir_all(bookmarks.parent().unwrap()).unwrap();
+        std::fs::write(
+            &bookmarks,
+            format!("file://{} Bookmark\n", bookmark_dir.to_string_lossy()),
+        )
+        .unwrap();
+        let open = window_for(&paths, &home);
+        assert_eq!(open.places.len(), 10);
+        let layout = ChooserLayout::compute(&open);
+        assert_eq!(layout.body.y, 47.0);
+        assert_eq!(layout.body.height, 300.0);
+        assert_eq!(layout.status.height, 26.0);
+        assert_eq!(layout.action_bar.height, 46.0);
+        assert_eq!(layout.places.height, 299.0);
+        assert_eq!(places_content_height(10), 280.0);
+        assert_eq!(places_max_scroll(10, layout.places.height), 0.0);
+        let last_place = place_row_rect(9, 0.0);
+        assert!(last_place.bottom() <= layout.places.bottom());
+        assert_eq!(PLACE_ROW_STRIDE, 28.0);
+        assert_eq!(PLACE_ROW_HEIGHT, 26.0);
+        assert_eq!(layout.columns.header.height, 20.0);
+        assert_eq!(layout.row_rect(0, 0.0).y, layout.listing.y + 20.0);
+        assert_eq!(
+            (layout.accept_button.width, layout.accept_button.height),
+            (52.0, 34.0)
+        );
+        assert_eq!(
+            (layout.cancel_button.width, layout.cancel_button.height),
+            (68.0, 34.0)
+        );
+        assert_eq!(layout.preview_toggle.x, 8.0);
+        assert_eq!(
+            (layout.preview_toggle.width, layout.preview_toggle.height),
+            (32.0, 34.0)
+        );
+        assert_eq!(layout.accept_button.x, 570.0);
+        assert_eq!(layout.cancel_button.x, 494.0);
+
+        let mut save_options = crate::chooser::ChooserOptions::default();
+        save_options.current_folder = Some(home.to_string_lossy().into_owned());
+        save_options.input_files = vec!["fixture-output.txt".into()];
+        let save_files = ChooserWindow::new(
+            ChooserMode::SaveFiles,
+            save_options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let save_layout = ChooserLayout::compute(&save_files);
+        let entry = save_layout.name_entry.unwrap();
+        assert_eq!(entry, Rect::new(8.0, 380.0, 299.0, 34.0));
+        assert_eq!(save_layout.preview_toggle.x, 315.0);
+        assert_eq!(save_layout.cancel_button.x, 494.0);
+
+        let mut name_options = crate::chooser::ChooserOptions::default();
+        name_options.current_folder = Some(home.to_string_lossy().into_owned());
+        name_options.current_name = Some("new-output-document.txt".into());
+        let mut named = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            name_options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let name_layout = ChooserLayout::compute(&named);
+        let entry = name_layout.name_entry.unwrap();
+        assert_eq!(entry, Rect::new(8.0, 380.0, 299.0, 34.0));
+        assert_eq!(named.name_input.selection(), Some((0, 23)));
+        let selected = render_pixels(&named, &ChooserHover::default(), 630.0, 420.0);
+        let mut selected_max = 0u8;
+        for x in 20..245 {
+            for y in 385..405 {
+                selected_max = selected_max.max(pixel(&selected, x, y).0);
+            }
+        }
+        assert!(
+            selected_max <= 205,
+            "selection tints the selected save name like Gtk ({selected_max})"
+        );
+        named.name_input.clear_selection();
+        let plain = render_pixels(&named, &ChooserHover::default(), 630.0, 420.0);
+        let mut plain_max = 0u8;
+        for x in 20..245 {
+            for y in 385..405 {
+                plain_max = plain_max.max(pixel(&plain, x, y).0);
+            }
+        }
+        assert!(plain_max >= 225);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

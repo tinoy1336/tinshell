@@ -160,6 +160,8 @@ impl ChooserWindow {
                 .unwrap_or_default();
             if !initial.is_empty() {
                 name_input.set_text(initial);
+                // GtkEntry selects its contents when it receives focus on map.
+                name_input.select_all();
             }
         }
         let pending_select = options
@@ -741,8 +743,8 @@ impl ChooserWindow {
     /// Scroll the listing by `dy` pixels, clamped to the visible rows.
     pub fn scroll_by(&mut self, dy: f64) -> bool {
         let layout = crate::render::ChooserLayout::compute(self);
-        let viewport = (layout.listing.height - 28.0).max(0.0);
-        let content = self.visible_entries().len() as f64 * 46.0;
+        let viewport = (layout.listing.height - crate::render::COLUMN_HEADER_HEIGHT).max(0.0);
+        let content = self.visible_entries().len() as f64 * crate::render::ROW_HEIGHT;
         let max = (content - viewport).max(0.0);
         let next = (self.scroll_offset + dy).clamp(0.0, max);
         let changed = (next - self.scroll_offset).abs() > f64::EPSILON;
@@ -1445,6 +1447,13 @@ mod tests {
         );
         assert!(window.focus == Focus::Name);
         let before = window.name_input.text().to_string();
+        assert_eq!(
+            window.name_input.selection(),
+            Some((0, before.chars().count())),
+            "a save name starts selected like GtkEntry on focus"
+        );
+        window.name_input.clear_selection();
+        window.name_input.set_cursor(before.chars().count());
         assert!(window.insert_text("é"));
         assert_eq!(window.name_input.text(), format!("{before}é"));
         window.begin_path_edit();
