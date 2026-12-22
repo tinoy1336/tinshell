@@ -298,7 +298,7 @@ impl CentreState {
                 });
             }
             content_hits.push(HitRegion {
-                rect: Rect2::new(456.0, card.y + 6.0, 22.0, 31.0),
+                rect: Rect2::new(456.0, card.y + 6.0, 22.0, 22.0),
                 hit: CentreHit::Close(id),
             });
         }
@@ -834,6 +834,20 @@ mod tests {
             entry(3, "Mail", 1_500),
         ];
         centre.sync(&history, &style, 3_000, 2, false);
+        let close = centre
+            .content_hits
+            .iter()
+            .find(|region| matches!(region.hit, CentreHit::Close(2)))
+            .unwrap();
+        assert_eq!(
+            (
+                close.rect.x,
+                close.rect.y,
+                close.rect.width,
+                close.rect.height
+            ),
+            (456.0, 166.0, 22.0, 22.0)
+        );
         let rect = centre.inhibitors_rect.unwrap();
         let (rx, ry) = centre.scene_point(448.0, 20.0);
         assert_eq!((rect.x, rect.y), (rx, ry));
@@ -867,7 +881,7 @@ mod tests {
             CentreAction::InvokeDefault(2)
         );
         assert_eq!(
-            click_scene(&mut centre, |c| c.scene_point(80.0, 260.0)),
+            click_scene(&mut centre, |c| c.scene_point(50.0, 240.0)),
             CentreAction::Action { id: 2, index: 0 }
         );
         assert_eq!(
@@ -1060,7 +1074,7 @@ mod tests {
         assert_eq!(centre.scene_height, 220.0);
         let layout = crate::v1_render::centre_layout(&centre, &[multi.clone()], &style);
         let card = &layout.cards[0];
-        assert_eq!(card.height, 128.0);
+        assert_eq!(card.height, 112.0);
         let labels: Vec<&str> = card
             .actions
             .iter()
@@ -1113,7 +1127,7 @@ mod tests {
         let layout = crate::v1_render::centre_layout(&centre, &[code], &style);
         assert_eq!(layout.cards[0].actions.len(), 1);
         assert_eq!(layout.cards[0].actions[0].button.label, "COPY \"123456\"");
-        assert_eq!(layout.cards[0].height, 128.0);
+        assert_eq!(layout.cards[0].height, 112.0);
 
         let mut nine = entry(1, "Chat", 2_000);
         nine.actions = (1..=9)
@@ -1126,9 +1140,9 @@ mod tests {
         let layout = crate::v1_render::centre_layout(&centre, &[nine.clone()], &style);
         let card = &layout.cards[0];
         assert_eq!(card.actions.len(), 9);
-        assert_eq!(card.height, 171.0);
+        assert_eq!(card.height, 148.0);
         assert_eq!(card.actions[7].rect.x, 36.0);
-        assert_eq!(card.actions[7].rect.y, card.actions[0].rect.y + 39.0 + 4.0);
+        assert_eq!(card.actions[7].rect.y, card.actions[0].rect.y + 32.0 + 4.0);
         let wrapped =
             centre.scene_point(card.actions[7].rect.x + 10.0, card.actions[7].rect.y + 10.0);
         assert_eq!(

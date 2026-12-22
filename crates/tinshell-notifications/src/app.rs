@@ -2079,13 +2079,13 @@ mod tests {
             app.accept_notification(NotificationInput::new("chat", "one", "one line"), base);
         bridge.sync(&mut presenter, &app).unwrap();
         let first_window = presenter.configure_popups(&mut bridge, &mut app, 1440);
-        assert_eq!(presenter.layer_height(first_window), 87);
+        assert_eq!(presenter.layer_height(first_window), 78);
         let region = presenter.windows[&first_window].1.clone().unwrap();
         let rect = region.rects()[0];
-        assert_eq!((rect.x, rect.y, rect.width, rect.height), (540, 0, 360, 87));
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (540, 0, 360, 78));
         assert_eq!(
             presenter.presented.last().copied(),
-            Some((first_window, 1440, 87))
+            Some((first_window, 1440, 78))
         );
 
         let mut action = NotificationInput::new("chat", "two", "line one\nline two");
@@ -2098,11 +2098,11 @@ mod tests {
         let second_window = bridge.window_id("popups").unwrap();
         assert_ne!(second_window, first_window);
         assert_eq!(presenter.destroyed, vec![first_window]);
-        assert_eq!(presenter.layer_height(second_window), 242);
+        assert_eq!(presenter.layer_height(second_window), 217);
         presenter.configure_popups(&mut bridge, &mut app, 1440);
         assert_eq!(
             presenter.presented.last().copied(),
-            Some((second_window, 1440, 242))
+            Some((second_window, 1440, 217))
         );
 
         let mut critical = NotificationInput::new(
@@ -2121,17 +2121,17 @@ mod tests {
         bridge.sync(&mut presenter, &app).unwrap();
         let third_window = bridge.window_id("popups").unwrap();
         assert_ne!(third_window, second_window);
-        assert_eq!(presenter.layer_height(third_window), 358);
+        assert_eq!(presenter.layer_height(third_window), 324);
         let region = presenter.windows[&third_window].1.clone().unwrap();
         let rect = region.rects()[0];
         assert_eq!(
             (rect.x, rect.y, rect.width, rect.height),
-            (540, 0, 360, 358)
+            (540, 0, 360, 324)
         );
         presenter.configure_popups(&mut bridge, &mut app, 1440);
         assert_eq!(
             presenter.presented.last().copied(),
-            Some((third_window, 1440, 358))
+            Some((third_window, 1440, 324))
         );
         let entries: Vec<NotificationEntry> =
             app.store.popup_entries().into_iter().cloned().collect();
@@ -2143,7 +2143,7 @@ mod tests {
             .iter()
             .map(|card| card.layout.card.height)
             .collect();
-        assert_eq!(heights, vec![108.0, 147.0, 79.0]);
+        assert_eq!(heights, vec![99.0, 131.0, 70.0]);
         for index in 1..frame.cards.len() {
             let previous = frame.cards[index - 1].layout.card;
             let current = frame.cards[index].layout.card;
@@ -2153,17 +2153,17 @@ mod tests {
         assert!(app.dismiss(second.id));
         bridge.sync(&mut presenter, &app).unwrap();
         assert_eq!(bridge.window_id("popups"), Some(third_window));
-        assert_eq!(presenter.layer_height(third_window), 358);
+        assert_eq!(presenter.layer_height(third_window), 324);
         assert_eq!(app.popups.exiting_ids(), vec![second.id]);
         app.popups.tick(u64::MAX);
         bridge.sync(&mut presenter, &app).unwrap();
         let remaining_window = bridge.window_id("popups").unwrap();
         assert_ne!(remaining_window, third_window);
-        assert_eq!(presenter.layer_height(remaining_window), 203);
+        assert_eq!(presenter.layer_height(remaining_window), 185);
         presenter.configure_popups(&mut bridge, &mut app, 1440);
         assert_eq!(
             presenter.presented.last().copied(),
-            Some((remaining_window, 1440, 203))
+            Some((remaining_window, 1440, 185))
         );
         let entries: Vec<NotificationEntry> =
             app.store.popup_entries().into_iter().cloned().collect();
@@ -2181,7 +2181,7 @@ mod tests {
 
         app.close_all();
         bridge.sync(&mut presenter, &app).unwrap();
-        assert_eq!(presenter.layer_height(remaining_window), 203);
+        assert_eq!(presenter.layer_height(remaining_window), 185);
         app.popups.tick(u64::MAX);
         bridge.sync(&mut presenter, &app).unwrap();
         assert!(bridge.window_id("popups").is_none());

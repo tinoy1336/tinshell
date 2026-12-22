@@ -304,7 +304,7 @@ pub(crate) struct CentreLayout {
 }
 
 const CENTRE_CARD_PAD_Y: f64 = 6.0;
-const CENTRE_HEAD_H: f64 = 31.0;
+const CENTRE_HEAD_H: f64 = 22.0;
 const CENTRE_HEAD_MARGIN: f64 = 2.0;
 const CENTRE_MAIN_PAD: f64 = 8.0;
 const CENTRE_BODY_H: f64 = 16.0;
@@ -676,7 +676,7 @@ fn paint_centre_with(
                 group,
                 Rect::new(138.0, layout.list_top + 56.0, 224.0, 31.0),
                 "No Notifications",
-                23893.0 / 1024.0,
+                crate::parity::DEFAULT_FONT_SIZE,
                 muted,
                 TextStyleWeight::Normal,
                 0.5,

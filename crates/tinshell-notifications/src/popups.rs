@@ -16,7 +16,7 @@ use crate::style::NotificationStyle;
 /// Top margin of the popup column.
 pub const POPUP_MARGIN_TOP: f64 = 0.0;
 /// Popup action button height.
-pub(crate) const POPUP_BUTTON_HEIGHT: f64 = 39.0;
+pub(crate) const POPUP_BUTTON_HEIGHT: f64 = 32.0;
 /// Extra time a collapsed slot stays before it is dropped.
 pub const COLLAPSE_LINGER_MS: u64 = 40;
 /// Frame interval for popup entrance and exit transitions.
@@ -31,11 +31,11 @@ const POPUP_HEAD_MARGIN_BOTTOM: f64 = 2.0;
 const POPUP_HEAD_GAP: f64 = 8.0;
 const POPUP_HEADER_ICON: f64 = 18.0;
 const POPUP_CLOSE_ALLOC_WIDTH: f64 = 8.0;
-const POPUP_HEADER_HEIGHT: f64 = 31.0;
-const POPUP_MAIN_TOP: f64 = 39.0;
+const POPUP_HEADER_HEIGHT: f64 = 22.0;
+const POPUP_MAIN_TOP: f64 = 30.0;
 const POPUP_MAIN_PAD: f64 = 8.0;
 const POPUP_TEXT_PAD_X: f64 = 4.0;
-const POPUP_BODY_TOP: f64 = 47.0;
+const POPUP_BODY_TOP: f64 = 38.0;
 const POPUP_THUMB_GAP: f64 = 12.0;
 const POPUP_ACTION_PAD_TOP: f64 = 4.0;
 const POPUP_ACTION_PAD_BOTTOM: f64 = 8.0;
@@ -281,7 +281,7 @@ pub(crate) fn popup_card_layout(
     let inner_x = content_x + POPUP_HEAD_PAD_X;
     let header_icon = Rect2::new(
         inner_x,
-        origin_y + 12.0,
+        head_y + (POPUP_HEADER_HEIGHT - POPUP_HEADER_ICON) / 2.0,
         POPUP_HEADER_ICON,
         POPUP_HEADER_ICON,
     );
@@ -309,7 +309,7 @@ pub(crate) fn popup_card_layout(
         (summary_right - cursor_x).max(1.0),
         POPUP_HEADER_HEIGHT,
     );
-    let close = Rect2::new(close_x, origin_y + POPUP_CARD_PAD_Y, 22.0, 31.0);
+    let close = Rect2::new(close_x, origin_y + POPUP_CARD_PAD_Y, 22.0, 22.0);
 
     let main_y = origin_y + POPUP_MAIN_TOP;
     let body_width = (content_width - 24.0).max(1.0);
@@ -1297,7 +1297,7 @@ mod tests {
             .iter()
             .map(|card| card.layout.card.height)
             .collect();
-        assert_eq!(heights, vec![79.0, 113.0, 130.0]);
+        assert_eq!(heights, vec![70.0, 104.0, 114.0]);
         for index in 1..frame.cards.len() {
             let previous = frame.cards[index - 1].layout.card;
             let current = frame.cards[index].layout.card;
@@ -1431,7 +1431,7 @@ mod tests {
                 "Hibernating the session to save power.",
                 Vec::new(),
                 None,
-                (360.0, 79.0),
+                (360.0, 70.0),
             ),
             (
                 "notify-send",
@@ -1444,7 +1444,7 @@ mod tests {
                     label: "Open details".into(),
                 }],
                 None,
-                (423.0, 181.0),
+                (423.0, 165.0),
             ),
             (
                 "notify-send",
@@ -1467,7 +1467,7 @@ mod tests {
                     },
                 ],
                 None,
-                (398.0, 130.0),
+                (398.0, 114.0),
             ),
             (
                 "Screenshot",
@@ -1477,7 +1477,7 @@ mod tests {
                 "Your screenshot was saved.",
                 Vec::new(),
                 Some(image.as_str()),
-                (417.0, 79.0),
+                (417.0, 70.0),
             ),
             (
                 "Webmail",
@@ -1487,7 +1487,7 @@ mod tests {
                 "A new message arrived in your inbox this morning.",
                 Vec::new(),
                 None,
-                (360.0, 96.0),
+                (360.0, 87.0),
             ),
         ];
         for (app, icon, desktop, summary, body, actions, image, (width, height)) in cases {
@@ -1500,7 +1500,8 @@ mod tests {
             assert_eq!(layout.card.width, width, "{summary}");
             assert_eq!(layout.card.height, height, "{summary}");
             assert_eq!(layout.close.width, 22.0);
-            assert_eq!(layout.close.height, 31.0);
+            assert_eq!(layout.close.height, 22.0);
+            assert_eq!(layout.header_icon.y, layout.card.y + 8.0);
             if let Some(app_rect) = layout.app_name {
                 assert_eq!(layout.summary.x, app_rect.right() + 8.0);
                 assert!(app_rect.x >= layout.header_icon.right() + 8.0);
@@ -1520,10 +1521,11 @@ mod tests {
                 assert_eq!(rect.x, layout.card.x + 12.0);
             }
             if entry.actions.len() > 1 {
-                assert_eq!(layout.actions[0].rect.width, 170.0);
-                assert_eq!(layout.actions[1].rect.width, 86.0);
+                assert_eq!(layout.actions[0].rect.width, 104.0);
+                assert_eq!(layout.actions[1].rect.width, 56.0);
                 assert_eq!(layout.actions[0].rect.x, layout.card.x + 20.0);
-                assert_eq!(layout.actions[1].rect.x, layout.card.x + 194.0);
+                assert_eq!(layout.actions[1].rect.x, layout.card.x + 128.0);
+                assert_eq!(layout.actions[0].rect.height, 32.0);
             }
         }
     }
@@ -1537,15 +1539,15 @@ mod tests {
         let entries = vec![first.clone(), second.clone()];
         state.reconcile(&entries, &style, 1_000);
         let before = state.frame(&entries, &style, 1_500, 800.0);
-        assert_eq!(before.cards[0].layout.card.height, 79.0);
-        assert_eq!(before.cards[1].layout.card.y, 87.0);
+        assert_eq!(before.cards[0].layout.card.height, 70.0);
+        assert_eq!(before.cards[1].layout.card.y, 78.0);
         let height_before = state.layer_surface_height(&entries, &style, 1_500, 800.0);
 
         let replaced = with_body(entry(2, "first"), "one\ntwo\nthree\nfour\nfive\nsix", false);
         let entries = vec![replaced, second.clone()];
         state.reconcile(&entries, &style, 2_000);
         let after = state.frame(&entries, &style, 2_500, 800.0);
-        assert!(after.cards[0].layout.card.height > 79.0);
+        assert!(after.cards[0].layout.card.height > 70.0);
         assert_eq!(
             after.cards[1].layout.card.y,
             after.cards[0].layout.card.bottom() + style.popup_spacing
@@ -1564,7 +1566,7 @@ mod tests {
         let exiting_height = after.cards[0].layout.card.height;
         let exiting = state.frame(&remaining, &style, 3_000, 800.0);
         assert_eq!(exiting.exiting.len(), 1);
-        assert_eq!(exiting.exiting[0].slot_rect.y, 87.0);
+        assert_eq!(exiting.exiting[0].slot_rect.y, 78.0);
         assert_eq!(
             exiting.exiting[0].slot_rect.height,
             exiting_height + style.popup_spacing
@@ -1572,7 +1574,7 @@ mod tests {
         let exit_height = state.layer_surface_height(&remaining, &style, 3_000, 800.0);
         assert_eq!(
             f64::from(exit_height),
-            87.0 + exiting_height + style.popup_spacing
+            78.0 + exiting_height + style.popup_spacing
         );
         let mid = state.frame(&remaining, &style, 3_100, 800.0);
         assert!(mid.exiting[0].slot_rect.height < exiting.exiting[0].slot_rect.height);
@@ -1588,7 +1590,7 @@ mod tests {
         assert_eq!(settled.cards[0].layout.card.y, 0.0);
         assert_eq!(
             state.layer_surface_height(&remaining, &style, later, 800.0),
-            87
+            78
         );
     }
 
@@ -1603,12 +1605,12 @@ mod tests {
         state.reconcile(&entries, &style, 1_000);
         let start = state.frame(&entries, &style, 1_000, 800.0);
         assert_eq!(start.cards[0].visual.opacity, 0.0);
-        assert_eq!(start.cards[1].layout.card.y, 87.0);
+        assert_eq!(start.cards[1].layout.card.y, 78.0);
         let layer_height = state.layer_surface_height(&entries, &style, 1_000, 800.0);
         let mid = state.frame(&entries, &style, 1_100, 800.0);
         assert!(mid.cards[0].visual.opacity > 0.0);
         assert!(mid.cards[0].visual.opacity < 1.0);
-        assert_eq!(mid.cards[1].layout.card.y, 87.0);
+        assert_eq!(mid.cards[1].layout.card.y, 78.0);
         assert_eq!(
             state.layer_surface_height(&entries, &style, 1_100, 800.0),
             layer_height
@@ -1630,7 +1632,7 @@ mod tests {
         state.reconcile(&entries, &style, 1_000);
         let frame = state.frame(&entries, &style, 1_500, 1440.0);
         let layout = &frame.cards[0].layout;
-        assert_eq!(layout.card.width, 960.0);
+        assert_eq!(layout.card.width, 624.0);
         assert_eq!(layout.actions.len(), 8);
         let row_top = layout.actions[0].rect.y;
         assert_eq!(
@@ -1641,7 +1643,7 @@ mod tests {
                 .count(),
             7
         );
-        assert!(layout.actions[7].rect.y > row_top + 40.0);
+        assert_eq!(layout.actions[7].rect.y, row_top + 36.0);
         let max_bottom = layout
             .actions
             .iter()
@@ -1662,6 +1664,64 @@ mod tests {
                 card_id: 1,
                 target: PopupTarget::Action(7)
             })
+        );
+    }
+
+    #[test]
+    fn live_close_button_is_a_22px_circle_with_inherited_button_font() {
+        let style = style();
+        let mut noti = with_body(entry(1, "one"), "one line", true);
+        noti.actions[0].label = "Dismiss".into();
+        let entries = vec![noti];
+        let mut state = PopupSurfaceState::new();
+        state.reconcile(&entries, &style, 1_000);
+        let frame = state.frame(&entries, &style, 1_500, 800.0);
+        let layout = &frame.cards[0].layout;
+        assert_eq!(crate::parity::DEFAULT_FONT_SIZE, 13653.0 / 1024.0);
+        assert_eq!((layout.close.width, layout.close.height), (22.0, 22.0));
+        assert_eq!(
+            (layout.actions[0].rect.width, layout.actions[0].rect.height),
+            (72.0, 32.0)
+        );
+        let layer_height = f64::from(state.layer_surface_height(&entries, &style, 1_500, 800.0));
+        let png = state
+            .render_png(&entries, &style, 1_500, 2.0, 800.0, layer_height)
+            .unwrap();
+        let surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png)).unwrap();
+        let stride = surface.stride() as usize;
+        let x0 = (layout.close.x * 2.0).round() as usize;
+        let y0 = ((layout.close.y) * 2.0).round() as usize;
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut corner_alpha = 0u8;
+        surface
+            .with_data(|data| {
+                corner_alpha = data[(y0 + 3) * stride + (x0 + 3) * 4 + 3];
+                for y in y0..y0 + 44 {
+                    for x in x0..x0 + 44 {
+                        let alpha = data[y * stride + x * 4 + 3];
+                        if (134..=160).contains(&alpha) {
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(y);
+                            max_x = max_x.max(x);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        let width = max_x - min_x + 1;
+        let height = max_y - min_y + 1;
+        assert!(width >= 36 && height >= 36, "close fill {width}x{height}");
+        assert!(
+            width.abs_diff(height) <= 2,
+            "close fill {width}x{height} is not circular"
+        );
+        assert!(
+            corner_alpha <= 132,
+            "close square corner must stay card fill, alpha {corner_alpha}"
         );
     }
 

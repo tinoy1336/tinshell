@@ -103,13 +103,13 @@ fn popup_png(
     created_ago: u64,
     now_ms: u64,
     width: f64,
-    height: f64,
     hovered: Option<crate::popups::PopupHover>,
 ) -> Vec<u8> {
     let mut state = PopupSurfaceState::new();
     state.resolve_images(entries, style);
     state.reconcile(entries, style, now_ms.saturating_sub(created_ago));
     state.hovered = hovered;
+    let height = state.frame(entries, style, now_ms, width).column.height;
     state
         .render_png(entries, style, now_ms, 2.0, width, height)
         .unwrap()
@@ -312,21 +312,12 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             360.0,
-            155.0,
             None,
         ),
     }];
     out.push(Scenario {
         name: "notifications-popup-low",
-        png: popup_png(
-            std::slice::from_ref(&low),
-            &style,
-            200,
-            NOW_MS,
-            377.0,
-            87.0,
-            None,
-        ),
+        png: popup_png(std::slice::from_ref(&low), &style, 200, NOW_MS, 377.0, None),
     });
     out.push(Scenario {
         name: "notifications-popup-critical",
@@ -336,7 +327,6 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             360.0,
-            116.0,
             None,
         ),
     });
@@ -348,7 +338,6 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             360.0,
-            155.0,
             Some(crate::popups::PopupHover {
                 card_id: 1,
                 target: PopupTarget::Action(0),
@@ -363,7 +352,6 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             445.0,
-            155.0,
             None,
         ),
     });
@@ -375,7 +363,6 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             420.0,
-            116.0,
             None,
         ),
     });
@@ -387,7 +374,6 @@ pub fn scenarios() -> Vec<Scenario> {
             200,
             NOW_MS,
             377.0,
-            242.0,
             None,
         ),
     });
@@ -409,7 +395,6 @@ pub fn scenarios() -> Vec<Scenario> {
                 phase,
                 NOW_MS,
                 360.0,
-                155.0,
                 None,
             ),
         });

@@ -18,7 +18,10 @@ use tinshell_ui::{
 use crate::style::NotificationStyle;
 
 const FAMILY: &str = "JetBrainsMono Nerd Font";
-pub(crate) const DEFAULT_FONT_SIZE: f64 = 23893.0 / 1024.0;
+/// Inherited GTK button and label font at the live 96 dpi (10 pt). The
+/// headless capture harness runs without the settings portal and sees the
+/// host settings.ini 168 dpi instead.
+pub(crate) const DEFAULT_FONT_SIZE: f64 = 13653.0 / 1024.0;
 
 /// Captured notification window scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,21 +498,16 @@ pub(crate) fn draw_icon_clipped(
     let _ = cr.restore();
 }
 
-pub(crate) fn draw_ellipse(canvas: &Canvas, rect: Rect, colour: Paint) {
+pub(crate) fn draw_circle(canvas: &Canvas, rect: Rect, colour: Paint) {
     let cr = canvas.context();
     let _ = cr.save();
-    let (cx, cy, rx, ry) = (
-        rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
-        rect.width / 2.0,
-        rect.height / 2.0,
-    );
-    cr.translate(cx, cy);
-    cr.scale(rx, ry);
-    cr.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
-    let _ = cr.restore();
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let radius = (rect.width.min(rect.height) / 2.0).max(0.0);
+    cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.fill();
+    let _ = cr.restore();
 }
 
 pub(crate) struct CardSpec<'a> {
@@ -621,7 +619,7 @@ pub(crate) fn draw_card_layer_with(
         TextStyleWeight::Normal,
         1.0,
     );
-    draw_ellipse(
+    draw_circle(
         canvas,
         card.close_rect,
         paint(
@@ -933,23 +931,27 @@ pub(crate) fn centre_group_header_at(
         TextStyleWeight::Normal,
         0.0,
     );
+    let count_width = crate::paint::measure_text_width(count, DEFAULT_FONT_SIZE);
+    let chevron_width = crate::paint::measure_text_width("▾", DEFAULT_FONT_SIZE);
+    let chevron_x = 444.0 - 8.0 - chevron_width;
+    let count_x = chevron_x - 8.0 - count_width;
     draw_text(
         canvas,
-        Rect::new(400.0, row_y, 14.0, 36.0),
+        Rect::new(count_x, row_y, count_width, 36.0),
         count,
         DEFAULT_FONT_SIZE,
         muted,
         TextStyleWeight::Normal,
-        0.5,
+        0.0,
     );
     draw_text(
         canvas,
-        Rect::new(422.0, row_y, 14.0, 36.0),
+        Rect::new(chevron_x, row_y, chevron_width, 36.0),
         "▾",
         DEFAULT_FONT_SIZE,
         muted,
         TextStyleWeight::Normal,
-        0.5,
+        0.0,
     );
     let glyph_rect = Rect::new(444.0, row_y, 28.0, 36.0);
     if clear_hovered {
@@ -1020,13 +1022,13 @@ pub(crate) fn centre_card_with_actions(
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
     let head_y = y + 6.0;
-    let icon_y = y + 12.0;
+    let icon_y = y + 8.0;
     if let Some(icon) = crate::svg_icon::lookup(icon, 18) {
         let rect = Rect::new(36.0, icon_y, 18.0, 18.0);
         draw_icon_clipped(canvas, rect, &icon, 9.0);
     }
     canvas.paint_group(0.75, |group| {
-        let rect = Rect::new(62.0, head_y, 51.0, 31.0);
+        let rect = Rect::new(62.0, head_y, 51.0, 22.0);
         if matches!(body_clip, BodyClip::Grouped) {
             draw_text_ink_clipped(
                 group,
@@ -1050,7 +1052,7 @@ pub(crate) fn centre_card_with_actions(
     });
     draw_text(
         canvas,
-        Rect::new(121.0, head_y, 234.0, 31.0),
+        Rect::new(121.0, head_y, 234.0, 22.0),
         summary,
         14.0,
         ink,
@@ -1059,16 +1061,16 @@ pub(crate) fn centre_card_with_actions(
     );
     draw_text(
         canvas,
-        Rect::new(362.0, head_y, 85.0, 31.0),
+        Rect::new(362.0, head_y, 85.0, 22.0),
         time_label,
         14.0,
         muted,
         TextStyleWeight::Normal,
         1.0,
     );
-    draw_ellipse(
+    draw_circle(
         canvas,
-        Rect::new(456.0, head_y, 22.0, 31.0),
+        Rect::new(456.0, head_y, 22.0, 22.0),
         paint(
             style,
             if close_hovered {
@@ -1080,7 +1082,7 @@ pub(crate) fn centre_card_with_actions(
     );
     draw_text(
         canvas,
-        Rect::new(456.0, head_y, 22.0, 31.0),
+        Rect::new(456.0, head_y, 22.0, 22.0),
         "✕",
         DEFAULT_FONT_SIZE,
         if close_hovered { ink } else { muted },
@@ -1089,7 +1091,7 @@ pub(crate) fn centre_card_with_actions(
     );
     let shift = if image.is_some() { 60.0 } else { 0.0 };
     if let Some(path) = image {
-        let rect = Rect::new(36.0, y + 47.0, 48.0, 48.0);
+        let rect = Rect::new(36.0, y + 38.0, 48.0, 48.0);
         if let Ok(surface) = tinshell_ui::image::load_still_capped(path, 96, 96) {
             let cr = canvas.context();
             let _ = cr.save();
@@ -1100,7 +1102,7 @@ pub(crate) fn centre_card_with_actions(
         }
     }
     canvas.paint_group(0.92, |group| {
-        let rect = Rect::new(40.0 + shift, y + 47.0, 420.0 - shift, 16.0);
+        let rect = Rect::new(40.0 + shift, y + 38.0, 420.0 - shift, 16.0);
         match body_clip {
             BodyClip::Auto | BodyClip::Grouped => {
                 draw_text_group_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
@@ -1157,9 +1159,9 @@ pub(crate) fn centre_card(
     let dismiss = [CentreActionButton {
         rect: Rect::new(
             36.0,
-            y + 75.0 + if image.is_some() { 32.0 } else { 0.0 },
-            114.0,
-            39.0,
+            y + 66.0 + if image.is_some() { 32.0 } else { 0.0 },
+            crate::card::action_button_width("Dismiss"),
+            crate::card::ACTION_BUTTON_HEIGHT,
         ),
         label: "Dismiss",
     }];
