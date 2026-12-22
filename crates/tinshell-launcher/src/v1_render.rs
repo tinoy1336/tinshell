@@ -20,6 +20,7 @@ const INK_EMPHASIS: Paint = Paint::new(1.0, 1.0, 1.0, 1.0);
 const DESC_SELECTED: Paint = Paint::new(1.0, 1.0, 1.0, 0.8);
 const ACCENT: Paint = Paint::new(138.0 / 255.0, 181.0 / 255.0, 247.0 / 255.0, 1.0);
 const FAMILY: &str = "JetBrainsMono Nerd Font";
+const CARD_PAD: f64 = 6.0;
 const GAP: f64 = 6.0;
 const ENTRY_H: f64 = 36.0;
 const ROW_H: f64 = 42.0;
@@ -146,23 +147,24 @@ fn row_natural_height(
     }
 }
 
-/// Natural card height for the current results at a known card width.
+/// Natural outer card height for the current results at a known outer width.
 pub fn target_height_for_width(window: &LauncherWindow, store: &ConfigStore, width: f64) -> f64 {
+    let content_width = (width - 2.0 * CARD_PAD).max(0.0);
     if window.results.is_empty() {
-        return ENTRY_H;
+        return ENTRY_H + 2.0 * CARD_PAD;
     }
     let pending = window.pending_glyphs.as_slice();
-    let first = GAP + row_natural_height(&window.results[0], store, width, pending);
+    let first = GAP + row_natural_height(&window.results[0], store, content_width, pending);
     let natural: f64 = window
         .results
         .iter()
-        .map(|row| GAP + row_natural_height(row, store, width, pending))
+        .map(|row| GAP + row_natural_height(row, store, content_width, pending))
         .sum();
     let cap = config::list_height(store) as f64 * first;
-    (ENTRY_H + natural.min(cap)).round().max(1.0)
+    ((ENTRY_H + natural.min(cap)).round() + 2.0 * CARD_PAD).max(1.0)
 }
 
-/// Natural card height for the current results.
+/// Natural outer card height for the current results.
 pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
     let width = window
         .card_width_hint()
@@ -170,40 +172,15 @@ pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
     target_height_for_width(window, store, width)
 }
 
-/// Target layer surface for the launcher card: configured width and content height.
-/// The production renderer treats the configured surface as the full card.
+/// Target layer surface for the launcher card: the outer card dimensions.
 pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
     let width = config::card_width(store, monitor_width).round().max(1.0);
     let height = target_height_for_width(window, store, width);
     (width as u32, height as u32)
 }
 
-struct Scene {
-    sx: f64,
-    sy: f64,
-}
-
-impl Scene {
-    fn new(width: f64, height: f64) -> Self {
-        Self {
-            sx: width / (width + 12.0),
-            sy: height / (height + 12.0),
-        }
-    }
-
-    fn point(&self, rect: Rect) -> Rect {
-        Rect::new(
-            (rect.x + 6.0) * self.sx,
-            (rect.y + 6.0) * self.sy,
-            rect.width * self.sx,
-            rect.height * self.sy,
-        )
-    }
-}
-
 struct Natural {
     width: f64,
-    scene: Scene,
     entry: Rect,
     rows: Vec<NaturalRow>,
 }
@@ -222,7 +199,6 @@ fn natural_layout(
     height: f64,
     store: &ConfigStore,
 ) -> Natural {
-    let scene = Scene::new(width, height);
     let entry = Rect::new(0.0, 0.0, width, ENTRY_H);
     let mut rows = Vec::new();
     let mut cursor = ENTRY_H;
@@ -275,12 +251,7 @@ fn natural_layout(
             cursor += row_h;
         }
     }
-    Natural {
-        width,
-        scene,
-        entry,
-        rows,
-    }
+    Natural { width, entry, rows }
 }
 
 pub fn layout(
@@ -289,36 +260,45 @@ pub fn layout(
     height: f64,
     store: &ConfigStore,
 ) -> LauncherLayout {
-    let natural = natural_layout(window, width, height, store);
-    let scene = &natural.scene;
-    let entry_row = scene.point(natural.entry);
-    let entry_icon = scene.point(Rect::new(12.0, 8.0, 10.0, 22.0));
-    let entry_text = scene.point(Rect::new(36.0, 6.0, (width - 48.0).max(0.0), 24.0));
-    let entry_cursor = scene.point(Rect::new(36.0, 8.0, 1.5, 20.0));
-    let spinner = scene.point(Rect::new(width - 28.0, 10.0, 16.0, 16.0));
+    let content_width = (width - 2.0 * CARD_PAD).max(0.0);
+    let content_height = (height - 2.0 * CARD_PAD).max(0.0);
+    let natural = natural_layout(window, content_width, content_height, store);
+    let point = |rect: Rect| {
+        Rect::new(
+            rect.x + CARD_PAD,
+            rect.y + CARD_PAD,
+            rect.width,
+            rect.height,
+        )
+    };
+    let entry_row = point(natural.entry);
+    let entry_icon = point(Rect::new(12.0, 8.0, 10.0, 22.0));
+    let entry_text = point(Rect::new(36.0, 6.0, (content_width - 48.0).max(0.0), 24.0));
+    let entry_cursor = point(Rect::new(36.0, 8.0, 1.5, 20.0));
+    let spinner = point(Rect::new(content_width - 28.0, 10.0, 16.0, 16.0));
     let list_natural = Rect::new(
         0.0,
         42.0,
-        width,
+        content_width,
         if window.results.is_empty() {
             0.0
         } else {
-            (height - 42.0).max(0.0)
+            (content_height - 42.0).max(0.0)
         },
     );
-    let list = scene.point(list_natural);
+    let list = point(list_natural);
     let mut rows = Vec::new();
     let mut first_pitch = 0.0;
     for (slot_index, row) in natural.rows.iter().enumerate() {
-        let rect = scene.point(row.rect);
+        let rect = point(row.rect);
         let block_height = row.rect.height + GAP;
         if slot_index == 0 {
             first_pitch = block_height;
         }
         let source = &window.results[row.index];
         let prime_rect = (!row.emoji && source.run_prime.is_some()).then(|| {
-            scene.point(Rect::new(
-                (width - 34.0).max(0.0),
+            point(Rect::new(
+                (content_width - 34.0).max(0.0),
                 row.rect.y + 11.0,
                 16.0,
                 16.0,
@@ -327,7 +307,7 @@ pub fn layout(
         let cells = row
             .cells
             .iter()
-            .map(|(index, rect)| (*index, scene.point(*rect)))
+            .map(|(index, rect)| (*index, point(*rect)))
             .collect();
         rows.push(RowSlot {
             index: row.index,
@@ -336,8 +316,8 @@ pub fn layout(
             block_height,
             prime_rect,
             emoji_cells: cells,
-            grid_rect: row.grid.map(|rect| scene.point(rect)),
-            grid_viewport: row.grid.map(|rect| scene.point(rect)),
+            grid_rect: row.grid.map(point),
+            grid_viewport: row.grid.map(point),
         });
     }
     let content_height: f64 = natural.rows.iter().map(|row| row.rect.height + GAP).sum();
@@ -438,7 +418,8 @@ fn draw_spinner(canvas: &Canvas, width: f64, angle: f64) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.set_font_options(&cairo::FontOptions::new().expect("default font options"));
-    cr.translate(width - 20.03, 18.34);
+    // Glyph anchor matches the v1 window capture's 16 px spinner area.
+    cr.translate(width - 20.03, 18.25);
     if angle.abs() > 0.005 {
         cr.rotate(angle);
     }
@@ -751,18 +732,13 @@ pub fn paint(
     height: f64,
     store: &ConfigStore,
 ) {
-    let natural = natural_layout(window, width, height, store);
-    let scene = &natural.scene;
+    let content_width = (width - 2.0 * CARD_PAD).max(0.0);
+    let content_height = (height - 2.0 * CARD_PAD).max(0.0);
+    let natural = natural_layout(window, content_width, content_height, store);
     let cr = canvas.context();
     let _ = cr.save();
-    cr.scale(scene.sx, scene.sy);
-    cr.translate(6.0, 6.0);
-    fill_rounded(
-        canvas,
-        Rect::new(-6.0, -6.0, width + 12.0, height + 12.0),
-        14.0,
-        PANEL,
-    );
+    fill_rounded(canvas, Rect::new(0.0, 0.0, width, height), 14.0, PANEL);
+    cr.translate(CARD_PAD, CARD_PAD);
     draw_entry(canvas, &natural, window, store);
     let list_top = ENTRY_H + GAP;
     let viewport = config::list_height(store)
@@ -774,15 +750,20 @@ pub fn paint(
     let pitch = window
         .results
         .first()
-        .map(|row| GAP + row_natural_height(row, store, width, pending))
+        .map(|row| GAP + row_natural_height(row, store, content_width, pending))
         .unwrap_or(ROW_H + GAP);
     let shift = offset * pitch;
     let _ = cr.save();
-    cr.rectangle(0.0, list_top, width, (height - list_top).max(0.0));
+    cr.rectangle(
+        0.0,
+        list_top,
+        content_width,
+        (content_height - list_top).max(0.0),
+    );
     cr.clip();
     for slot in &natural.rows {
         let row_y = slot.rect.y - shift;
-        if row_y >= height || row_y + slot.rect.height <= list_top {
+        if row_y >= content_height || row_y + slot.rect.height <= list_top {
             continue;
         }
         let row = &window.results[slot.index];
@@ -832,16 +813,21 @@ pub fn paint(
     }
     let _ = cr.restore();
     if window.scroll_offset > 0.0 {
-        let thumb_h = (height / 3.0).round();
-        let thumb_y = (height * 0.467).round();
+        let thumb_h = (content_height / 3.0).round();
+        let thumb_y = (content_height * 0.467).round();
         fill_rounded(
             canvas,
-            Rect::new(width - 2.0, thumb_y, 2.0, thumb_h),
+            Rect::new(content_width - 2.0, thumb_y, 2.0, thumb_h),
             1.0,
             Paint::new(1.0, 1.0, 1.0, 0.22),
         );
         canvas.fill_rect(
-            Rect::new(width - 5.0, thumb_y + 5.0, 8.0, (thumb_h - 10.0).max(0.0)),
+            Rect::new(
+                content_width - 5.0,
+                thumb_y + 5.0,
+                8.0,
+                (thumb_h - 10.0).max(0.0),
+            ),
             Paint::new(0.0, 0.0, 0.0, 0.175),
         );
     }
@@ -895,44 +881,44 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            target_size(&find("launcher-empty").window, &config, 984.0),
-            (295, 36)
+            target_size(&find("launcher-empty").window, &config, 1024.0),
+            (307, 48)
         );
         assert_eq!(
-            target_size(&find("launcher-units").window, &config, 984.0),
-            (295, 84)
+            target_size(&find("launcher-units").window, &config, 1024.0),
+            (307, 96)
         );
         assert_eq!(
-            target_size(&find("launcher-calculator").window, &config, 984.0),
-            (295, 84)
+            target_size(&find("launcher-calculator").window, &config, 1024.0),
+            (307, 96)
         );
         assert_eq!(
-            target_size(&find("launcher-bang-preview").window, &config, 984.0),
-            (295, 97)
+            target_size(&find("launcher-bang-preview").window, &config, 1024.0),
+            (307, 109)
         );
         assert_eq!(
-            target_size(&find("launcher-results-apps").window, &config, 1520.0),
-            (456, 262)
+            target_size(&find("launcher-results-apps").window, &config, 1560.0),
+            (468, 274)
         );
         assert_eq!(
-            target_size(&find("launcher-emoji-recents").window, &config, 1027.0),
-            (308, 214)
+            target_size(&find("launcher-emoji-recents").window, &config, 1067.0),
+            (320, 226)
         );
         assert_eq!(
             target_size(&find("launcher-emoji-grid").window, &config, 3987.0),
-            (800, 262)
+            (800, 274)
         );
         assert_eq!(
             target_size(
                 &find("launcher-keyboard-navigation").window,
                 &config,
-                1520.0
+                1560.0
             ),
-            (456, 276)
+            (468, 288)
         );
         assert_eq!(
-            target_size(&find("launcher-scroll-results").window, &config, 1520.0),
-            (456, 276)
+            target_size(&find("launcher-scroll-results").window, &config, 1560.0),
+            (468, 288)
         );
     }
 
@@ -951,6 +937,57 @@ mod tests {
             })
             .unwrap();
         (width, height, rgba)
+    }
+
+    #[test]
+    fn live_empty_card_renders_outer_geometry_without_anisotropic_scale() {
+        let config = store();
+        let window = test_window("");
+        let target = RenderTarget::new(432.0, 48.0, 2.0);
+        let bytes = window.render_png(target, &config).unwrap();
+        let (width, height, rgba) = decode(&bytes);
+        assert_eq!((width, height), (864, 96));
+        let pixel = |x: usize, y: usize| {
+            let index = (y * width as usize + x) * 4;
+            [
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            ]
+        };
+        assert_eq!(pixel(0, 0)[3], 0, "panel corners stay rounded transparent");
+        assert_eq!(pixel(432, 11)[3], 128, "panel padding above the entry");
+        assert_eq!(pixel(432, 12)[3], 140, "entry wash starts 6 logical px in");
+        assert_eq!(pixel(432, 83)[3], 140, "entry row is 36 logical px tall");
+        assert_eq!(pixel(432, 84)[3], 128, "panel padding below the entry");
+        let mut icon = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let pixel = pixel(x, y);
+                let brightness = u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+                if pixel[3] > 150 && brightness > 330 {
+                    icon.0 = icon.0.min(x as i32);
+                    icon.1 = icon.1.min(y as i32);
+                    icon.2 = icon.2.max(x as i32);
+                    icon.3 = icon.3.max(y as i32);
+                }
+            }
+        }
+        let icon_w = icon.2 - icon.0 + 1;
+        let icon_h = icon.3 - icon.1 + 1;
+        assert!(
+            icon_h >= 26 && (icon_w - icon_h).abs() <= 2,
+            "search icon stays square at 16 px: {icon_w}x{icon_h}"
+        );
+        let layout = layout(&window, 432.0, 48.0, &config);
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 432.0, 48.0));
+        assert_eq!(layout.entry_row, Rect::new(6.0, 6.0, 420.0, 36.0));
+        assert_eq!(
+            target_size(&window, &config, 1440.0),
+            (432, 48),
+            "live 1440 monitor card is 432x48 logical"
+        );
     }
 
     #[test]
@@ -1038,7 +1075,7 @@ mod tests {
         window.show_cursor = true;
         window.anim_clock_ms = 0;
         window.reset_cursor_blink(0);
-        let target = RenderTarget::new(295.0, 36.0, 2.0);
+        let target = RenderTarget::new(307.0, 48.0, 2.0);
         let caret_on = window.render_png(target, &config).unwrap();
         window.tick(600);
         assert!(!window.cursor_blink_visible());
@@ -1067,7 +1104,7 @@ mod tests {
         let mut window = test_window(":face");
         window.results = vec![emoji_row(":face")];
         window.selected = 0;
-        let target = RenderTarget::new(1196.0, 262.0, 2.0);
+        let target = RenderTarget::new(1208.0, 274.0, 2.0);
         let base = window.render_png(target, &config).unwrap();
         window.hovered_emoji = Some(1);
         let hover = window.render_png(target, &config).unwrap();
@@ -1089,18 +1126,18 @@ mod tests {
         let mut window = test_window(":face");
         window.results = vec![emoji_row(":face")];
         window.selected = 0;
-        let base_height = target_height_for_width(&window, &config, 1196.0);
+        let base_height = target_height_for_width(&window, &config, 1208.0);
         window.pending_glyphs = vec!["a".into(), "b".into()];
-        let pending_height = target_height_for_width(&window, &config, 1196.0);
+        let pending_height = target_height_for_width(&window, &config, 1208.0);
         assert_eq!(pending_height, base_height + 22.0);
-        let target = RenderTarget::new(1196.0, pending_height, 2.0);
-        let base_target = RenderTarget::new(1196.0, base_height, 2.0);
+        let target = RenderTarget::new(1208.0, pending_height, 2.0);
+        let base_target = RenderTarget::new(1208.0, base_height, 2.0);
         let plain = window.render_png(base_target, &config).unwrap();
         let pending = window.render_png(target, &config).unwrap();
         assert_ne!(plain, pending);
         assert_eq!(decode(&pending).1, (pending_height * 2.0) as i32);
         window.pending_glyphs = vec!["\u{1f92e}".into(), "\u{1f61b}".into()];
-        let _ = target_height_for_width(&window, &config, 1196.0);
+        let _ = target_height_for_width(&window, &config, 1208.0);
     }
 
     #[test]
@@ -1120,14 +1157,14 @@ mod tests {
         wide.results = vec![test_row(title, description, true)];
         wide.selected = 0;
         let narrow_png = narrow
-            .render_png(RenderTarget::new(295.0, 84.0, 2.0), &config)
+            .render_png(RenderTarget::new(307.0, 96.0, 2.0), &config)
             .unwrap();
         let wide_png = wide
-            .render_png(RenderTarget::new(456.0, 84.0, 2.0), &config)
+            .render_png(RenderTarget::new(468.0, 96.0, 2.0), &config)
             .unwrap();
         assert_ne!(narrow_png, wide_png);
-        assert_eq!(decode(&narrow_png).0, 590);
-        assert_eq!(decode(&wide_png).0, 912);
+        assert_eq!(decode(&narrow_png).0, 614);
+        assert_eq!(decode(&wide_png).0, 936);
         let (ew, _, ep) = decode(&narrow_png);
         let (aw, _, ap) = decode(&wide_png);
         let rightmost_ink = |width: i32, pixels: &[u8]| {
@@ -1157,12 +1194,12 @@ mod tests {
         let mut window = test_window("!w tinshell");
         window.results = vec![test_row("Wikipedia: tinshell", long, false).preview()];
         window.selected = 0;
-        assert_eq!(target_height_for_width(&window, &config, 295.0), 123.0);
+        assert_eq!(target_height_for_width(&window, &config, 307.0), 135.0);
         let png = window
-            .render_png(RenderTarget::new(295.0, 123.0, 2.0), &config)
+            .render_png(RenderTarget::new(307.0, 135.0, 2.0), &config)
             .unwrap();
         let (width, height, _) = decode(&png);
-        assert_eq!((width, height), (590, 246));
+        assert_eq!((width, height), (614, 270));
     }
 
     #[test]
@@ -1175,7 +1212,7 @@ mod tests {
             true,
         )];
         window.selected = 0;
-        let target = RenderTarget::new(456.0, 84.0, 2.0);
+        let target = RenderTarget::new(468.0, 96.0, 2.0);
         let rest = window.render_png(target, &config).unwrap();
         window.hovered_prime = Some(0);
         let hovered = window.render_png(target, &config).unwrap();

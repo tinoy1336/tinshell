@@ -68,8 +68,8 @@ pub fn scenarios() -> Vec<Scenario> {
             window,
         });
     };
-    add("launcher-empty", 295.0, 36.0, window(""));
-    add("launcher-results-empty", 295.0, 36.0, window("zzzzzz"));
+    add("launcher-empty", 307.0, 48.0, window(""));
+    add("launcher-results-empty", 307.0, 48.0, window("zzzzzz"));
     {
         let mut w = window("10 km in mi");
         w.results = vec![row(
@@ -78,7 +78,7 @@ pub fn scenarios() -> Vec<Scenario> {
             "accessories-calculator",
         )];
         w.selected = 0;
-        add("launcher-units", 295.0, 84.0, w);
+        add("launcher-units", 307.0, 96.0, w);
     }
     {
         let mut w = window("https://example.invalid/");
@@ -88,13 +88,13 @@ pub fn scenarios() -> Vec<Scenario> {
             "insert-link",
         )];
         w.selected = 0;
-        add("launcher-url", 295.0, 84.0, w);
+        add("launcher-url", 307.0, 96.0, w);
     }
     {
         let mut w = window("12*(3+4)");
         w.results = vec![row("84", "12*(3+4)", "accessories-calculator")];
         w.selected = 0;
-        add("launcher-calculator", 295.0, 84.0, w);
+        add("launcher-calculator", 307.0, 96.0, w);
     }
     {
         let mut w = window("!w tinshell");
@@ -105,7 +105,7 @@ pub fn scenarios() -> Vec<Scenario> {
             "help-browser",
         )];
         w.selected = 0;
-        add("launcher-bang-search", 295.0, 84.0, w);
+        add("launcher-bang-search", 307.0, 96.0, w);
     }
     {
         let mut w = window("!w tinshell");
@@ -118,7 +118,7 @@ pub fn scenarios() -> Vec<Scenario> {
             .preview(),
         ];
         w.selected = 0;
-        add("launcher-bang-preview", 295.0, 97.0, w);
+        add("launcher-bang-preview", 307.0, 109.0, w);
     }
     {
         let mut w = window("term");
@@ -131,7 +131,7 @@ pub fn scenarios() -> Vec<Scenario> {
             emoji_row(&title, "term"),
         ];
         w.selected = 0;
-        add("launcher-results-apps", 456.0, 262.0, w);
+        add("launcher-results-apps", 468.0, 274.0, w);
     }
     {
         let mut w = window(":face");
@@ -141,7 +141,7 @@ pub fn scenarios() -> Vec<Scenario> {
         );
         w.results = vec![emoji_row(&title, ":face")];
         w.selected = 0;
-        add("launcher-emoji-grid", 1196.0, 262.0, w);
+        add("launcher-emoji-grid", 1208.0, 274.0, w);
     }
     {
         let mut w = window("");
@@ -161,7 +161,7 @@ pub fn scenarios() -> Vec<Scenario> {
         ];
         w.results = vec![recent];
         w.selected = 0;
-        add("launcher-emoji-recents", 308.0, 214.0, w);
+        add("launcher-emoji-recents", 320.0, 226.0, w);
     }
     let nav_rows = |selected: usize| {
         let mut w = window("term");
@@ -178,8 +178,8 @@ pub fn scenarios() -> Vec<Scenario> {
         w.selected = selected;
         w
     };
-    add("launcher-keyboard-navigation", 456.0, 276.0, nav_rows(2));
-    add("launcher-row-hover", 456.0, 276.0, nav_rows(0));
+    add("launcher-keyboard-navigation", 468.0, 288.0, nav_rows(2));
+    add("launcher-row-hover", 468.0, 288.0, nav_rows(0));
     {
         let mut w = window("term");
         w.results = vec![
@@ -191,7 +191,7 @@ pub fn scenarios() -> Vec<Scenario> {
         ];
         w.selected = 0;
         w.scroll_offset = 1.0;
-        add("launcher-scroll-results", 456.0, 276.0, w);
+        add("launcher-scroll-results", 468.0, 288.0, w);
     }
     out
 }

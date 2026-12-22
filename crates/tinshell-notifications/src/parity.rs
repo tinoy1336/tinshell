@@ -180,42 +180,17 @@ pub(crate) fn draw_text_group_clipped(
     let metrics = canvas.layout_metrics(&layout);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
-    let matrix = canvas.context().matrix();
-    let ink_device = matrix.yy() * (y + metrics.ink_y) + matrix.y0();
-    // Gsk clips body text to its rounded ink box; align the edges to device
-    // pixel boundaries before drawing.
-    let right = matrix.xx() * (rect.x + metrics.ink_x + metrics.ink_width) + matrix.x0();
-    let clip_right = (right.round() - 0.5 - matrix.x0()) / matrix.xx();
-    if ink_device.fract() > 0.6 {
-        let clip_device = ink_device.round() - 0.5;
-        let clip_y = (clip_device - matrix.y0()) / matrix.yy();
-        canvas.draw_layout_clipped(rect.x, y, 0.0, clip_y, clip_right, 2000.0, &layout);
-        return;
-    }
-    canvas.draw_layout_clipped(rect.x, y, 0.0, 0.0, clip_right, 2000.0, &layout);
-}
-
-pub(crate) fn draw_text_ink_clipped(
-    canvas: &Canvas,
-    rect: Rect,
-    text: &str,
-    size: f64,
-    colour: Paint,
-    weight: TextStyleWeight,
-) {
-    let style = text_style(size, colour, weight);
-    let layout = canvas.pango_layout_logical(text, &style);
-    let metrics = canvas.layout_metrics(&layout);
-    let (_, pixel_h) = canvas.layout_pixel_size(&layout);
-    let y = rect.y + ((rect.height - f64::from(pixel_h)) / 2.0).floor();
-    let matrix = canvas.context().matrix();
-    let clip_x = (matrix.xx() * (rect.x + metrics.ink_x) + matrix.x0()).round();
-    let clip_y = (matrix.yy() * (y + metrics.ink_y) + matrix.y0()).round();
-    let clip_x = (clip_x - matrix.x0()) / matrix.xx();
-    let clip_y = (clip_y - matrix.y0()) / matrix.yy();
-    // Gsk clips text antialias to the rounded ink box; align Cairo's edge to it.
-    let half_px = 0.5 / matrix.yy();
-    canvas.draw_layout_clipped(rect.x, y, clip_x, clip_y + half_px, 4000.0, 4000.0, &layout);
+    // Gsk clips label glyphs to their logical ink box, dropping antialias
+    // fringes that extend past the measured ink extents.
+    canvas.draw_layout_clipped(
+        rect.x,
+        y,
+        rect.x + metrics.ink_x,
+        y + metrics.ink_y,
+        metrics.ink_width,
+        metrics.ink_height,
+        &layout,
+    );
 }
 
 /// Which edge the captured centre body text clips against.
@@ -1029,26 +1004,14 @@ pub(crate) fn centre_card_with_actions(
     }
     canvas.paint_group(0.75, |group| {
         let rect = Rect::new(62.0, head_y, 51.0, 22.0);
-        if matches!(body_clip, BodyClip::Grouped) {
-            draw_text_ink_clipped(
-                group,
-                rect,
-                app_name,
-                12.0,
-                app_ink,
-                TextStyleWeight::Normal,
-            );
-        } else {
-            draw_text(
-                group,
-                rect,
-                app_name,
-                12.0,
-                app_ink,
-                TextStyleWeight::Normal,
-                0.0,
-            );
-        }
+        draw_text_group_clipped(
+            group,
+            rect,
+            app_name,
+            12.0,
+            app_ink,
+            TextStyleWeight::Normal,
+        );
     });
     draw_text(
         canvas,
@@ -1104,10 +1067,10 @@ pub(crate) fn centre_card_with_actions(
     canvas.paint_group(0.92, |group| {
         let rect = Rect::new(40.0 + shift, y + 38.0, 420.0 - shift, 16.0);
         match body_clip {
-            BodyClip::Auto | BodyClip::Grouped => {
+            BodyClip::Never | BodyClip::Grouped => {
                 draw_text_group_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
             }
-            BodyClip::Never => draw_text(
+            BodyClip::Auto | BodyClip::InkBox => draw_text(
                 group,
                 rect,
                 body,
@@ -1116,9 +1079,6 @@ pub(crate) fn centre_card_with_actions(
                 TextStyleWeight::Normal,
                 0.0,
             ),
-            BodyClip::InkBox => {
-                draw_text_ink_clipped(group, rect, body, 12.0, body_ink, TextStyleWeight::Normal)
-            }
         }
     });
     for (index, action) in actions.iter().enumerate() {

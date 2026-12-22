@@ -132,7 +132,7 @@ fn draw_spinner(canvas: &Canvas) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.set_font_options(&cairo::FontOptions::new().expect("default font options"));
-    cr.translate(274.97, 18.34);
+    cr.translate(274.97, 18.25);
     cr.select_font_face(FAMILY, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
     cr.set_font_size(16.0);
     let glyph = "\u{f0450}";
@@ -350,13 +350,12 @@ pub fn render_scenario(
     };
     let scene_w = content_w + 12.0;
     let scene_h = content_h + 12.0;
-    let target = RenderTarget::new(content_w, content_h, 2.0);
+    let target = RenderTarget::new(scene_w, scene_h, 2.0);
     HeadlessSurface::render_png(target, |canvas| {
         let cr = canvas.context();
         let _ = cr.save();
-        cr.scale(content_w / scene_w, content_h / scene_h);
+        fill_rounded(canvas, Rect::new(0.0, 0.0, scene_w, scene_h), 14.0, PANEL);
         cr.translate(6.0, 6.0);
-        fill_rounded(canvas, Rect::new(-6.0, -6.0, scene_w, scene_h), 14.0, PANEL);
         match scenario {
             LauncherScenario::Empty => draw_entry(canvas, content_w, ""),
             LauncherScenario::ResultsEmpty => draw_entry(canvas, content_w, "zzzzzz"),
@@ -585,19 +584,19 @@ mod tests {
     fn captured_scenarios_render_deterministic_pngs_with_manifest_sizes() {
         let store = store();
         let expected_sizes = [
-            (LauncherScenario::Empty, 590, 72),
-            (LauncherScenario::ResultsEmpty, 590, 72),
-            (LauncherScenario::Units, 590, 168),
-            (LauncherScenario::Url, 590, 168),
-            (LauncherScenario::ResultsApps, 912, 524),
-            (LauncherScenario::EmojiGrid, 2392, 524),
-            (LauncherScenario::Calculator, 590, 168),
-            (LauncherScenario::EmojiRecents, 616, 428),
-            (LauncherScenario::KeyboardNavigation, 912, 552),
-            (LauncherScenario::ScrollResults, 912, 552),
-            (LauncherScenario::RowHover, 912, 552),
-            (LauncherScenario::BangSearch, 590, 168),
-            (LauncherScenario::BangPreview, 590, 194),
+            (LauncherScenario::Empty, 614, 96),
+            (LauncherScenario::ResultsEmpty, 614, 96),
+            (LauncherScenario::Units, 614, 192),
+            (LauncherScenario::Url, 614, 192),
+            (LauncherScenario::ResultsApps, 936, 548),
+            (LauncherScenario::EmojiGrid, 2416, 548),
+            (LauncherScenario::Calculator, 614, 192),
+            (LauncherScenario::EmojiRecents, 640, 452),
+            (LauncherScenario::KeyboardNavigation, 936, 576),
+            (LauncherScenario::ScrollResults, 936, 576),
+            (LauncherScenario::RowHover, 936, 576),
+            (LauncherScenario::BangSearch, 614, 192),
+            (LauncherScenario::BangPreview, 614, 218),
         ];
         for (scenario, width, height) in expected_sizes {
             let first = render_scenario(scenario, &store).unwrap();

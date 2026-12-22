@@ -155,9 +155,16 @@ if (scenario.startsWith("popup-") || entrance) {
       { noti: buildNotification(sampleById("low"), 2), live: true },
       { noti: buildNotification(sampleById("critical"), 3), live: true },
     ]
-    if (scenario === "centre-dnd-on" || scenario === "centre-dnd-off") {
+    if (scenario === "centre-dnd-on") {
+      entries = [
+        { noti: buildNotification(sampleById("normal"), 1), live: true },
+        { noti: buildNotification(sampleById("low"), 2), live: true },
+        { noti: buildNotification(sampleById("critical"), 3), live: true },
+      ]
+      setDndEnabled(true)
+    } else if (scenario === "centre-dnd-off") {
       entries = [{ noti: buildNotification(sampleById("normal"), 1), live: true }]
-      setDndEnabled(scenario === "centre-dnd-on")
+      setDndEnabled(false)
     } else if (scenario === "centre-action-row" || scenario === "centre-row-hover") {
       entries = [
         { noti: buildNotification(sampleById("normal"), 1), live: true },
@@ -268,6 +275,18 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
     if (rows[1]) rows[1].set_state_flags(Gtk.StateFlags.PRELIGHT, false)
   } else if (scenario === "centre-row-selected") {
     if (rows[1]) rows[1].add_css_class("selected")
+  }
+  if (GLib.getenv("TINSHELL_HARNESS_DUMP_LABELS") === "1") {
+    for (const label of findAll(win, (w) => w instanceof Gtk.Label)) {
+      let bounds = ""
+      try {
+        const r = label.compute_bounds(win)
+        if (r && r[1]) bounds = `${r[1].get_x().toFixed(2)},${r[1].get_y().toFixed(2)} ${r[1].get_width().toFixed(2)}x${r[1].get_height().toFixed(2)}`
+      } catch (e) {
+        bounds = `bounds error ${e}`
+      }
+      print(`LABEL ${JSON.stringify(label.get_text())} alloc=${label.get_width()}x${label.get_height()} bounds=${bounds}`)
+    }
   }
   win.queue_draw()
   snapshotWindow(win, (error) => {

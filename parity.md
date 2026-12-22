@@ -56,7 +56,7 @@ Per-family evidence:
 | Family | Captured rows | Total rows | Pixel path and production proof | Programmatic feature coverage | Pixel result |
 | --- | --- | --- | --- | --- | --- |
 | dock, applets, menus and clocks | 232 production + 7 slice clocks | 304 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; `fixture::tests::production_dock_fixtures_match_v1_pixels` compares all 232. `tinshell-slice render` owns the 7 `slice-clock-*` previews. | Dock live models, panels, menus, overflow, pointer, touch, move, clock easing, applet domains and socket tests; live Hyprland dev host verified band geometry, explicit input regions, focus debug and 2x output buffers; isolated samples, hover, touch, overflow and menu debug checks. | 232/232 zero diff production path; 7/7 zero diff slice preview. |
-| launcher | 13 | 30 | `launcher-render` renders through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; `v1_render::tests::production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. | Query sources and bangs, copy and insertion fallback, selection viewport, row debounce, emoji recency, launcher app and host tests. | 13/13 zero diff production test and oracle. |
+| launcher | 13 | 30 | `launcher-render` renders through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; `v1_render::tests::production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. Launcher references capture the full v1 GtkWindow (`TINSHELL_HARNESS_TARGET=window`), so the outer card includes its 6 px padding and the live card keeps 1:1 logical geometry. | Query sources and bangs, copy and insertion fallback, selection viewport, row debounce, emoji recency, launcher app and host tests. | 13/13 zero diff production test and oracle. |
 | notifications and centre | 26 | 37 | `notifications-render` renders through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; `v1_render::tests::production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. | Popup pointer, touch, swipe, thumbnail, daemon signal, persistence GVariant and real `gsettings` keyfile tests; partial D-Bus read and private-bus `gdbus` tests; centre hit regions, touch and debug geometry; live dev host answered D-Bus calls and mapped the popup layer at 1440x86. | 26/26 zero diff production test and oracle. |
 | portal | 11 | 12 | `portal-render` enters through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers and renders through `render_chooser_surface`. | Portal D-Bus reply, option unwrap, collision, pointer, touch, filter popup and preview open tests; `captured_portal_scenarios_match_committed_references`. | 11/11 zero diff production path. |
 | annotate | 11 | 14 | `annotate-render` calls production `EditorWindow::render_png` with fixture editor state. | Stroke, tool, pointer, save, copy, save-as and custom colour dialog navigation, validation and cancel tests; colour history tests; `captured_annotate_scenarios_match_v1_reference_pixels`. | 11/11 zero diff production draw. |
@@ -91,7 +91,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1852 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1854 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -104,7 +104,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`b7eaebf459fa28a6542ce03acebff6aed6e120376de66e661c2b846354ef6c8a`, 459
+  (`d79e784adf7f54279158c8b8f6adbaced243a98120311f42b4cd8a0ce23f0880`, 459
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.

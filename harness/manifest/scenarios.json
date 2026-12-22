@@ -11632,8 +11632,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 36,
+        "width": 307,
+        "height": 48,
         "x": 0,
         "y": 0
       },
@@ -11645,8 +11645,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-empty.png",
-        "sha256": "a78b3e054cb76226acddba10d7fd4e53e31e0aa0e037c874effe8ffbae537411",
-        "dimensions": "590x72",
+        "sha256": "f2b4c3b2d27454553e798ead28f7024f062ad2b98764e44d73284e45461f67cc",
+        "dimensions": "614x96",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11696,8 +11696,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 456,
-        "height": 262,
+        "width": 468,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -11710,8 +11710,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-results-apps.png",
-        "sha256": "d530210c46abd3742ecc8d9d519d8f0aa07e1a6ec78bd010893118a0b4fe9ddb",
-        "dimensions": "912x524",
+        "sha256": "4ef55ea434bb7b4afa75e343884a37a94e27ecabe25c04371ca6781781b1fc46",
+        "dimensions": "936x548",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11762,8 +11762,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 36,
+        "width": 307,
+        "height": 48,
         "x": 0,
         "y": 0
       },
@@ -11775,8 +11775,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-results-empty.png",
-        "sha256": "5fd99a67c345644a1e355f7bd7b8446337a5d6c11edda0d514ced8f33934c35d",
-        "dimensions": "590x72",
+        "sha256": "4b7aa99fb3191f4a43ca810e7f2856dce15dd2497a21d1bf04fc935b74d8b5bb",
+        "dimensions": "614x96",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11825,8 +11825,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 84,
+        "width": 307,
+        "height": 96,
         "x": 0,
         "y": 0
       },
@@ -11838,8 +11838,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-calculator.png",
-        "sha256": "30f644f0509ccf2a9235c73375d032ae6af2489651273b58f6358e37538b06ab",
-        "dimensions": "590x168",
+        "sha256": "92ab3ab43d8e6a22be6611cb76752774283de02f064b6a36e9839f901696fee0",
+        "dimensions": "614x192",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11857,8 +11857,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 84,
+        "width": 307,
+        "height": 96,
         "x": 0,
         "y": 0
       },
@@ -11870,8 +11870,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-units.png",
-        "sha256": "9b5d7cad83ede8439c8f08ed5a477bca726ab0093196c8a163421b94fcbdb1ca",
-        "dimensions": "590x168",
+        "sha256": "98a861d2798506cfebe8d70172477dd28854a984201a862717bc7b130d19cd1a",
+        "dimensions": "614x192",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11921,8 +11921,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 84,
+        "width": 307,
+        "height": 96,
         "x": 0,
         "y": 0
       },
@@ -11934,8 +11934,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-bang-search.png",
-        "sha256": "bb6292a084590b3e36f88f1327f7429945353b716aac0c8346f143f574c9cf16",
-        "dimensions": "590x168",
+        "sha256": "3f146dc4ff4d5e4a654d0332c68f6230eb20deedcb5034e54cf2886e04b804f6",
+        "dimensions": "614x192",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11953,8 +11953,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 97,
+        "width": 307,
+        "height": 109,
         "x": 0,
         "y": 0
       },
@@ -11967,8 +11967,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-bang-preview.png",
-        "sha256": "2da3d9ee57abc96c4f6ca1f17a7b9dcf4c93f1c438f3be73790126193167275b",
-        "dimensions": "590x194",
+        "sha256": "134b4e7a933dd5f86ad7de21438df5036606f7abe3e97c45b293fc81d9d80585",
+        "dimensions": "614x218",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -11986,8 +11986,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 295,
-        "height": 84,
+        "width": 307,
+        "height": 96,
         "x": 0,
         "y": 0
       },
@@ -11999,8 +11999,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-url.png",
-        "sha256": "c5c5674c8d277271267808ef1c18a31bba45e5baf599f652452f2a88cb160b4c",
-        "dimensions": "590x168",
+        "sha256": "68ec11134a64eb28a34b9a651aef6fa3afddb51561e1f3356afee4585945797f",
+        "dimensions": "614x192",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12018,8 +12018,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 1196,
-        "height": 262,
+        "width": 1208,
+        "height": 274,
         "x": 0,
         "y": 0
       },
@@ -12031,8 +12031,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-emoji-grid.png",
-        "sha256": "84e8f96e8a0297f3ca2d022a32433db295396d10207db7d6ed65536f99d0a950",
-        "dimensions": "2392x524",
+        "sha256": "e59fb0a36ae0989ce8053bd36f793802aea0d4f4f10444c791ea8e696de15aa9",
+        "dimensions": "2416x548",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12050,8 +12050,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 308,
-        "height": 214,
+        "width": 320,
+        "height": 226,
         "x": 0,
         "y": 0
       },
@@ -12066,8 +12066,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-emoji-recents.png",
-        "sha256": "d2af0cb043dc52bff0da04db8eb76f5212df90769843f78c873afcf70607f1ae",
-        "dimensions": "616x428",
+        "sha256": "f713685f8b143b7d74b8508942fac4ac2f9994d3e71dc86680a80202a5574107",
+        "dimensions": "640x452",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12151,8 +12151,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 456,
-        "height": 276,
+        "width": 468,
+        "height": 288,
         "x": 0,
         "y": 0
       },
@@ -12165,8 +12165,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-keyboard-navigation.png",
-        "sha256": "082d57489c67fc830145f777e9b487fe457378fe005ac3617fa56b782a2117f2",
-        "dimensions": "912x552",
+        "sha256": "39c0bf3bc693c3417c444abd58405e966545cc9f6470a9570587edd820b3fd7e",
+        "dimensions": "936x576",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12184,8 +12184,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 456,
-        "height": 276,
+        "width": 468,
+        "height": 288,
         "x": 0,
         "y": 0
       },
@@ -12198,8 +12198,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-row-hover.png",
-        "sha256": "3fefbdd9a44c14abdbe415616851baa2ff7c6e9c2cbc6fb7dea29062318501f8",
-        "dimensions": "912x552",
+        "sha256": "a3b8a4a6b7063af90460025d8572591916538e462b8bed0b3b76e1bcdfbc9263",
+        "dimensions": "936x576",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12217,8 +12217,8 @@
         "reference": "v1-offscreen"
       },
       "geometry": {
-        "width": 456,
-        "height": 276,
+        "width": 468,
+        "height": 288,
         "x": 0,
         "y": 0
       },
@@ -12234,8 +12234,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/launcher-scroll-results.png",
-        "sha256": "b4d975a012ea4d2fc8089915987ed808291d4bbbbe4e9da8bdae25e03e0d6421",
-        "dimensions": "912x552",
+        "sha256": "b80a53a6908c28e93c1e0a51f38e7cd215e608946cfb6080c366311e23c78761",
+        "dimensions": "936x576",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12420,7 +12420,7 @@
       },
       "geometry": {
         "width": 377,
-        "height": 87,
+        "height": 78,
         "x": 0,
         "y": 0
       },
@@ -12435,8 +12435,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-low.png",
-        "sha256": "356c5ec8b2b8a88d741717f3d752cb5fd802e1d7473e1b826eff9bfe1976f4cf",
-        "dimensions": "754x174",
+        "sha256": "7461ba6950efd7d959546ec323bba7a317eaf50f19f48d3154219d1d82ea3f0f",
+        "dimensions": "754x156",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12455,7 +12455,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12470,8 +12470,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-normal.png",
-        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
-        "dimensions": "720x310",
+        "sha256": "9c3bc2aeeda211a8ece2fd64dd5ae7ada8f5301959d5ac6508041da7cbc4204c",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12490,7 +12490,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 116,
+        "height": 107,
         "x": 0,
         "y": 0
       },
@@ -12505,8 +12505,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-critical.png",
-        "sha256": "7d31013fcbd685780736264e629e234f63d255907dc79aab1478f6a7be0e39b1",
-        "dimensions": "720x232",
+        "sha256": "1aac576595d90c6edf107f51415507053541093dff207b720163d8ef6e5d3705",
+        "dimensions": "720x214",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12525,7 +12525,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12541,8 +12541,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-actions-hover.png",
-        "sha256": "3e657c9ba0308bdaea55be9b4dd95cfe2f2f3de8c027588b370e52b0309bff58",
-        "dimensions": "720x310",
+        "sha256": "e362a949c1bf54226a6a3e346b9eb3627479ac2cb988d3c5e05025709c971b11",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12561,7 +12561,7 @@
       },
       "geometry": {
         "width": 445,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12577,8 +12577,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-image-normal.png",
-        "sha256": "2aeac9e7d99ecace94fdf1043e538cd8a644857d6bbd526beb6b02d84781c3e7",
-        "dimensions": "890x310",
+        "sha256": "67bfa815ebdfa5b6893a18a950f8127b7d87e3a9f4d037fb4cbea641e6b0b01a",
+        "dimensions": "890x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12597,7 +12597,7 @@
       },
       "geometry": {
         "width": 420,
-        "height": 116,
+        "height": 107,
         "x": 0,
         "y": 0
       },
@@ -12613,8 +12613,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-image-critical.png",
-        "sha256": "983e046d49db129c65f5f96a33e655649bb9f3e10a61ca922576e1842445f80d",
-        "dimensions": "840x232",
+        "sha256": "6d7476c930d67ff5b647a1f8ed4744560495ca7cd9cb22a6092094ee17c2cb72",
+        "dimensions": "840x214",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12633,7 +12633,7 @@
       },
       "geometry": {
         "width": 377,
-        "height": 242,
+        "height": 217,
         "x": 0,
         "y": 0
       },
@@ -12651,8 +12651,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-stacked-two.png",
-        "sha256": "9ad9436687f25062a281d2d9f7de8385d0b474861707c3443885d35b212048f4",
-        "dimensions": "754x484",
+        "sha256": "cf6627d1f6afe2a62b83257683a0a6e5763896f15436c6dcc8343425b406b3b1",
+        "dimensions": "754x434",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12671,7 +12671,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12689,8 +12689,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t0ms.png",
-        "sha256": "b41c6ddb8f7bee788c9cb56e5109c46afd1a6c170481c9456572e3bbc9f7c7f8",
-        "dimensions": "720x310",
+        "sha256": "6988105df96b20eaebdfb0e5f75c0c5cdd5ea0ed26dea544984b47f8ab96f004",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12709,7 +12709,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12727,8 +12727,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t80ms.png",
-        "sha256": "c4bf0a1bc5940f7b51de8b8107436d604d1dcdcd215f5cc82fc8345eb6ae41aa",
-        "dimensions": "720x310",
+        "sha256": "90efd796c0a1874d202ffabf618b2232f54015ecab25bda5a15986b6aa480375",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12747,7 +12747,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12765,8 +12765,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t160ms.png",
-        "sha256": "bb05436af5b9df923f70f3a2fceaa116b0897b9b1b1bf143c98bc27e976b2c9f",
-        "dimensions": "720x310",
+        "sha256": "2d6b3796bff65ed54cbc406cf623b8bbe5c4712521b8d9bda60c1239418cdda0",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12785,7 +12785,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -12803,8 +12803,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-popup-entrance-t240ms.png",
-        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
-        "dimensions": "720x310",
+        "sha256": "9c3bc2aeeda211a8ece2fd64dd5ae7ada8f5301959d5ac6508041da7cbc4204c",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -12946,7 +12946,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-empty.png",
-        "sha256": "29914a499f807412bacbe7f0aad75df2ac3585dd83894202794bc0313405c7bc",
+        "sha256": "a48e62a4c80ad60002c3b37e238765d09bb13e90d889d70455569e7db75413a0",
         "dimensions": "968x408",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -12966,7 +12966,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 430,
+        "height": 396,
         "x": 0,
         "y": 0
       },
@@ -12981,8 +12981,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-populated.png",
-        "sha256": "48662653dfba6918c9b1f57d7dc35f844e3d1bde09783ea26b6cac08df1ee839",
-        "dimensions": "968x860",
+        "sha256": "39c5d7dba8297ac4ec86240d69689053113449e00574c70f6f2b4dde02b7342a",
+        "dimensions": "968x792",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13020,7 +13020,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-scrolled.png",
-        "sha256": "dcf4ef7c08a42ca0be230d52fd8859ae6c61ad20e40788f01bd872caa6b2e785",
+        "sha256": "71a0cb9f4b16d43fae29ff0dfcc9767a6cc774c1e2eec87596d4678d28423885",
         "dimensions": "968x1168",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -13040,7 +13040,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 430,
+        "height": 396,
         "x": 0,
         "y": 0
       },
@@ -13056,8 +13056,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-row-hover.png",
-        "sha256": "48662653dfba6918c9b1f57d7dc35f844e3d1bde09783ea26b6cac08df1ee839",
-        "dimensions": "968x860",
+        "sha256": "39c5d7dba8297ac4ec86240d69689053113449e00574c70f6f2b4dde02b7342a",
+        "dimensions": "968x792",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13076,7 +13076,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 430,
+        "height": 396,
         "x": 0,
         "y": 0
       },
@@ -13094,8 +13094,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-row-selected.png",
-        "sha256": "48662653dfba6918c9b1f57d7dc35f844e3d1bde09783ea26b6cac08df1ee839",
-        "dimensions": "968x860",
+        "sha256": "39c5d7dba8297ac4ec86240d69689053113449e00574c70f6f2b4dde02b7342a",
+        "dimensions": "968x792",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13127,7 +13127,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-action-row.png",
-        "sha256": "63989c0d0c0e8c354bf0359d4ca9dac2f1ed3b3caafd1f4ade6f2c0f7e0f3f7d",
+        "sha256": "a0ee027908897371a080cba8ccee05b6e72238f3a480773b17f9a0f3a8259c19",
         "dimensions": "968x408",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -13147,7 +13147,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 430,
+        "height": 396,
         "x": 0,
         "y": 0
       },
@@ -13161,8 +13161,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-dnd-on.png",
-        "sha256": "9fe29e7f599e81126c1dc1af8b908bb290edee594e182966730300586e8bd3c8",
-        "dimensions": "968x860",
+        "sha256": "ad81fe8946b3d70adfb80ac55bb27263c1b873f2fbc408667c4121acc24c249a",
+        "dimensions": "968x792",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13195,7 +13195,7 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-dnd-off.png",
-        "sha256": "63989c0d0c0e8c354bf0359d4ca9dac2f1ed3b3caafd1f4ade6f2c0f7e0f3f7d",
+        "sha256": "a0ee027908897371a080cba8ccee05b6e72238f3a480773b17f9a0f3a8259c19",
         "dimensions": "968x408",
         "status": "captured",
         "diff_tool": "pixdiff",
@@ -13250,7 +13250,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 282,
+        "height": 264,
         "x": 0,
         "y": 0
       },
@@ -13265,8 +13265,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-persisted-restored.png",
-        "sha256": "b0162837495f251c6d3a37dbd5ef6b90f3f3b779f789e6c95bfeb19a75b87083",
-        "dimensions": "968x564",
+        "sha256": "e80ab71c90935f53cec0c4b371ca8d9a323f04cd4cf3f4290d0eb9a749c5db90",
+        "dimensions": "968x528",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13285,7 +13285,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 228,
+        "height": 212,
         "x": 0,
         "y": 0
       },
@@ -13299,8 +13299,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-image-card.png",
-        "sha256": "450178969e83f8e7e3e54a7ede738a0bb666929dd14c091032bac520df601a65",
-        "dimensions": "968x456",
+        "sha256": "1d73eb48b2cfd225e8d75728b5395be90f0a11bb826e530b7533287d4bda2e1b",
+        "dimensions": "968x424",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -13319,7 +13319,7 @@
       },
       "geometry": {
         "width": 484,
-        "height": 384,
+        "height": 352,
         "x": 0,
         "y": 0
       },
@@ -13334,8 +13334,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notifications-centre-grouped-app.png",
-        "sha256": "f0339c5635f90a9c6e0eb58596bec6058248cb04d4d05af17f7ec693267b5b27",
-        "dimensions": "968x768",
+        "sha256": "e67e8402405cc65bf218f563e0c3956629d1e599e7fc82d40e4ea7a6de226a28",
+        "dimensions": "968x704",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -19371,7 +19371,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -19388,8 +19388,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f0-t0ms.png",
-        "sha256": "b41c6ddb8f7bee788c9cb56e5109c46afd1a6c170481c9456572e3bbc9f7c7f8",
-        "dimensions": "720x310",
+        "sha256": "6988105df96b20eaebdfb0e5f75c0c5cdd5ea0ed26dea544984b47f8ab96f004",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -19408,7 +19408,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -19425,8 +19425,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f5-t80ms.png",
-        "sha256": "c4bf0a1bc5940f7b51de8b8107436d604d1dcdcd215f5cc82fc8345eb6ae41aa",
-        "dimensions": "720x310",
+        "sha256": "90efd796c0a1874d202ffabf618b2232f54015ecab25bda5a15986b6aa480375",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -19445,7 +19445,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -19462,8 +19462,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f10-t160ms.png",
-        "sha256": "bb05436af5b9df923f70f3a2fceaa116b0897b9b1b1bf143c98bc27e976b2c9f",
-        "dimensions": "720x310",
+        "sha256": "2d6b3796bff65ed54cbc406cf623b8bbe5c4712521b8d9bda60c1239418cdda0",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0
@@ -19482,7 +19482,7 @@
       },
       "geometry": {
         "width": 360,
-        "height": 155,
+        "height": 139,
         "x": 0,
         "y": 0
       },
@@ -19499,8 +19499,8 @@
       },
       "expected": {
         "image": "harness/expected/v1/notification-popup-in-f15-t240ms.png",
-        "sha256": "bf3e56a35c3a38a1dc6019abcf462131c1672a86775348cb6038979e4ce5ad40",
-        "dimensions": "720x310",
+        "sha256": "9c3bc2aeeda211a8ece2fd64dd5ae7ada8f5301959d5ac6508041da7cbc4204c",
+        "dimensions": "720x278",
         "status": "captured",
         "diff_tool": "pixdiff",
         "required_differing_pixels": 0

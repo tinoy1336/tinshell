@@ -275,7 +275,10 @@ Pinned capture inputs:
   antialias on, hinting on, hintstyle hintslight, autohint off, lcdfilter
   lcddefault, rgba none, embeddedbitmap on, font cache under `XDG_CACHE_HOME`.
 - `fixtures/gtk-4.0/settings.ini`: dark theme, animations off, cursor blink
-  off, Noto Sans 10, dpi 172032; copied into the temporary `XDG_CONFIG_HOME`.
+  off, Noto Sans 10, dpi 172032; copied into the temporary
+  `XDG_CONFIG_HOME`. Notification captures override the fixture to 98304 (96
+  dpi) to match the Wayland settings portal that overrides the host setting
+  for live windows.
 - `fixtures/config/<app>.json`: copies of the v1 shipped defaults for every app.
 - `fixtures/state/dock.json`: fixed dock state.
 - `fixtures/applications/*.desktop`: generated fixture desktop entries copied into
@@ -339,7 +342,7 @@ Renderer coverage by family:
 | --- | --- | --- |
 | Dock, applets, menus and clocks | 232 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; committed `production_dock_fixtures_match_v1_pixels` compares all 232. The oracle fails if `dock-render` returns to a fixture-only or menu scenario renderer. |
 | Slice clocks and files card | 7 + 1 | `tinshell-slice render` writes `slice-clock-*` and `files-card-default`. The slice crate is not linked by production apps, so these 8 are slice-only coverage. |
-| Launcher | 13 | `launcher-render` through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; committed `production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. The oracle fails if `launcher-render` returns to a fixture-only scenario renderer. |
+| Launcher | 13 | `launcher-render` through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; committed `production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. Launcher captures target the full v1 GtkWindow (`TINSHELL_HARNESS_TARGET=window`), so each reference includes the outer card's 6 px padding. The oracle fails if `launcher-render` returns to a fixture-only scenario renderer. |
 | Notifications and centre | 26 | `notifications-render` through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; committed `production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. The oracle fails if `notifications-render` returns to a fixture-only scenario renderer. |
 | Portal | 11 | `portal-render` builds requests through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers, and renders with `render_chooser_surface`. |
 | Annotate 11, clipboard 9, files 10, greeter 6, keyboard 7, media 4, notes 5, promptd 24, polkit 3 | 79 | Production draw functions called by render binaries with fixture-built state; committed crate reference tests cover the captured images, with live-app or live-editor construction for greeter, keyboard, notes and polkit payloads. |

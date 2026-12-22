@@ -276,7 +276,16 @@ snapshot_broadway() {
   local bundle="$3"
   local out_file="$4"
   shift 4
+  local xft_dpi=""
+  for arg in "$@"; do
+    case "$arg" in
+      TINSHELL_HARNESS_GTK_XFT_DPI=*) xft_dpi="${arg#*=}" ;;
+    esac
+  done
   reset_env
+  if [ -n "$xft_dpi" ]; then
+    sed -i "s/^gtk-xft-dpi=.*/gtk-xft-dpi=$xft_dpi/" "$SCRATCH/config/gtk-4.0/settings.ini"
+  fi
   bundle_renderer "$source" "$bundle"
   local raw="$SCRATCH/$out_file.bgra"
   local meta="$SCRATCH/$out_file.json"
@@ -563,6 +572,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-notifications.ts" \
         "$SCRATCH/render-v1-notifications.sh" \
         "$scenario" \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304 \
         "${extra_env[@]}"
       ;;
     notification-popup-in-*)
@@ -570,6 +580,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-notifications.ts" \
         "$SCRATCH/render-v1-notifications.sh" \
         "$scenario" \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304 \
         TINSHELL_HARNESS_ALLOW_EMPTY=1
       ;;
     clipboard-*)
@@ -588,7 +599,8 @@ for scenario in "${SCENARIOS[@]}"; do
       snapshot_broadway "$scenario" \
         "$HARNESS/capture/render-v1-launcher.ts" \
         "$SCRATCH/render-v1-launcher.sh" \
-        "$scenario"
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window
       ;;
     portal-*)
       snapshot_portal "$scenario" \

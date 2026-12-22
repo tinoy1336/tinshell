@@ -674,7 +674,7 @@ fn paint_centre_with(
         canvas.paint_group(0.5, |group| {
             crate::parity::draw_text(
                 group,
-                Rect::new(138.0, layout.list_top + 56.0, 224.0, 31.0),
+                Rect::new(138.0, layout.list_top + 57.0, 224.0, 31.0),
                 "No Notifications",
                 crate::parity::DEFAULT_FONT_SIZE,
                 muted,

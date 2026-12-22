@@ -574,22 +574,22 @@ mod integration_tests {
         else {
             panic!("expected layer window");
         };
-        // 1440 logical width * 0.3 = 432; empty card height is the 36 entry.
+        // 1440 logical width * 0.3 = 432; empty outer card height is 36 + 12 padding.
         assert_eq!(
             (*width, *height),
-            (SurfaceDimension::Px(432), SurfaceDimension::Px(36))
+            (SurfaceDimension::Px(432), SurfaceDimension::Px(48))
         );
         assert!(bindings[0].input_region.is_none());
-        let surface = app.render_window("launcher", 432, 36, 1.0).unwrap();
-        assert_eq!((surface.width(), surface.height()), (432, 36));
+        let surface = app.render_window("launcher", 432, 48, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (432, 48));
         app.window.results = vec![
             LauncherRow::new("one", "One", RowCategory::App).action(RowAction::Copy("one".into())),
         ];
-        app.render_window("launcher", 432, 84, 1.0).unwrap();
+        app.render_window("launcher", 432, 96, 1.0).unwrap();
         let (_, height) =
             crate::v1_render::target_size(&app.window, &app.config, app.monitor_width);
-        assert_eq!(height, 84);
-        let layout = app.window.layout(432.0, 84.0, &app.config);
+        assert_eq!(height, 96);
+        let layout = app.window.layout(432.0, 96.0, &app.config);
         let row = layout.rows[0].rect;
         app.show();
         app.window.results = vec![
@@ -598,7 +598,7 @@ mod integration_tests {
         app.handle_window_event(&WindowEvent::Configure {
             window: WindowId(1),
             width: 432,
-            height: 84,
+            height: 96,
         });
         app.handle_window_event(&WindowEvent::Pointer {
             window: WindowId(1),
@@ -751,9 +751,9 @@ mod integration_tests {
             };
             *height
         };
-        assert_eq!(height_of(&app), 36);
+        assert_eq!(height_of(&app), 48);
         app.set_query("1 cup to ml");
-        assert_eq!(height_of(&app), 36, "binding starts at the current height");
+        assert_eq!(height_of(&app), 48, "binding starts at the current height");
         assert_eq!(app.next_deadline_ms(), Some(16));
         let mut heights = vec![height_of(&app)];
         let mut now = 0;
@@ -766,8 +766,8 @@ mod integration_tests {
         }
         assert_eq!(now, 180);
         assert!(heights.windows(2).all(|pair| pair[1] >= pair[0]));
-        assert!(heights.iter().any(|height| *height > 36 && *height < 84));
-        assert_eq!(*heights.last().unwrap(), 84);
+        assert!(heights.iter().any(|height| *height > 48 && *height < 96));
+        assert_eq!(*heights.last().unwrap(), 96);
         assert_eq!(app.next_deadline_ms(), None);
     }
 
