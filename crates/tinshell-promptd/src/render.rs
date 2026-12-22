@@ -6,7 +6,9 @@ use std::hash::{Hash, Hasher};
 use tinshell_draw::{
     Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
-use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiStyle, WidgetId};
+use tinshell_ui::{
+    HeadlessSurface, HitMap, HitRegion, RenderTarget, UiStyle, WidgetId, entry_scroll_offset,
+};
 
 use crate::state::{DialogKind, DialogState};
 
@@ -60,6 +62,8 @@ const CHOICE_SIZE: f64 = 12.0;
 const FORM_LABEL_SIZE: f64 = 12.0;
 const FORM_ENTRY_SIZE: f64 = 14.0;
 const ENTRY_SIZE: f64 = 16.0;
+// GtkEntry keeps its text viewport slightly inside the allocated entry box.
+const ENTRY_TEXT_VIEWPORT_INSET: f64 = 0.8;
 
 /// Widget ids used in the dialog hit map.
 pub const ID_ENTRY: u64 = 1;
@@ -319,30 +323,6 @@ fn show_list(state: &DialogState) -> bool {
     matches!(state.kind, Some(DialogKind::Approve | DialogKind::Choice))
 }
 
-fn command_rows_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
-    let mut widest = 0.0f64;
-    if state.kind == Some(DialogKind::Approve) {
-        for command in &state.commands {
-            widest = widest.max(wrapped_natural_width(
-                canvas,
-                &command.command,
-                COMMAND_SIZE,
-                64,
-            ));
-            if let Some(why) = command.justification.as_ref() {
-                let text = format!("Why: {why}");
-                widest = widest.max(wrapped_natural_width(canvas, &text, JUSTIFICATION_SIZE, 59));
-            }
-        }
-    } else {
-        for option in &state.choice_options {
-            let text = wrapped_natural_width(canvas, option, CHOICE_SIZE, 64);
-            widest = widest.max(text + 20.0);
-        }
-    }
-    24.0 + widest
-}
-
 fn form_natural_width(canvas: &Canvas, state: &DialogState) -> f64 {
     let mut widest = 0.0f64;
     for field in &state.form_fields {
@@ -388,9 +368,6 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
     }
     if let Some(line) = state.note.as_ref() {
         width = width.max(wrapped_natural_width(canvas, &line.text, NOTE_SIZE, 64));
-    }
-    if show_list(state) {
-        width = width.max(command_rows_natural_width(canvas, state));
     }
     if state.kind == Some(DialogKind::Form) {
         width = width.max(form_natural_width(canvas, state));
@@ -777,6 +754,7 @@ pub(crate) fn visual_fingerprint(state: &DialogState) -> u64 {
     state.visible.hash(&mut hasher);
     state.note.as_ref().map(|line| line.warn).hash(&mut hasher);
     state.entry.text().hash(&mut hasher);
+    state.entry.cursor().hash(&mut hasher);
     state.entry_red_error.hash(&mut hasher);
     state.placeholder.hash(&mut hasher);
     state.validating.hash(&mut hasher);
@@ -804,6 +782,7 @@ pub(crate) fn visual_fingerprint(state: &DialogState) -> u64 {
     for field in &state.form_fields {
         field.masked.hash(&mut hasher);
         field.input.text().hash(&mut hasher);
+        field.input.cursor().hash(&mut hasher);
         field.input.selection().hash(&mut hasher);
         field.selection.hash(&mut hasher);
     }
@@ -880,6 +859,16 @@ fn draw_label(
     canvas.draw_layout(rect.x, rect.y + offset, &layout);
 }
 
+fn text_prefix_width(canvas: &Canvas, chars: &[char], end: usize, style: &TextStyle) -> f64 {
+    if end == 0 {
+        return 0.0;
+    }
+    let prefix: String = chars[..end.min(chars.len())].iter().collect();
+    let layout = canvas.pango_layout_logical(&prefix, style);
+    canvas.layout_metrics(&layout).logical_width
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_entry_text(
     canvas: &Canvas,
     rect: Rect,
@@ -888,6 +877,8 @@ fn draw_entry_text(
     size: f64,
     colour: Paint,
     selection: Option<(usize, usize)>,
+    cursor: usize,
+    focused: bool,
 ) {
     let cr = canvas.context();
     let _ = cr.save();
@@ -904,6 +895,15 @@ fn draw_entry_text(
         let style = text_style(size, paint, TextStyleWeight::Normal);
         let layout = canvas.pango_layout_logical(text, &style);
         let metrics = canvas.layout_metrics(&layout);
+        let chars: Vec<char> = text.chars().collect();
+        let offset = if placeholder || !focused {
+            0.0
+        } else {
+            let cursor = cursor.min(chars.len());
+            let cursor_x = text_prefix_width(canvas, &chars, cursor, &style);
+            let viewport = (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0);
+            entry_scroll_offset(metrics.logical_width, viewport, cursor_x)
+        };
         let line_h = metrics.logical_height.ceil();
         let y = rect.y + (((rect.height - line_h).max(0.0)) / 2.0).floor();
         if placeholder {
@@ -922,24 +922,12 @@ fn draw_entry_text(
                 );
             });
         } else {
-            canvas.draw_layout(rect.x, y, &layout);
+            canvas.draw_layout(rect.x - offset, y, &layout);
         }
-        let chars: Vec<char> = text.chars().collect();
         if let Some((start, end)) = display_selection(selection, chars.len()) {
-            let start_text: String = chars[..start].iter().collect();
-            let end_text: String = chars[..end].iter().collect();
-            let start_style = text_style(size, paint, TextStyleWeight::Normal);
-            let start_w = if start_text.is_empty() {
-                0.0
-            } else {
-                let layout = canvas.pango_layout_logical(&start_text, &start_style);
-                canvas.layout_metrics(&layout).logical_width
-            };
-            let end_w = {
-                let layout = canvas.pango_layout_logical(&end_text, &start_style);
-                canvas.layout_metrics(&layout).logical_width
-            };
-            let sx = rect.x + start_w.round();
+            let start_w = text_prefix_width(canvas, &chars, start, &style);
+            let end_w = text_prefix_width(canvas, &chars, end, &style);
+            let sx = rect.x + start_w.round() - offset;
             let sw = (end_w.round() - start_w.round()).max(0.0);
             let sh = (metrics.logical_height - 0.2).ceil();
             cr.new_path();
@@ -1248,6 +1236,8 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             FORM_ENTRY_SIZE,
             ink_paint(),
             state.field_visual_selection(row.index),
+            state.form_fields[row.index].input.cursor(),
+            state.focus == crate::state::FocusTarget::FormField(row.index),
         );
     }
 
@@ -1280,6 +1270,8 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
             ENTRY_SIZE,
             colour,
             state.entry_selection(),
+            state.entry.cursor(),
+            state.focus == crate::state::FocusTarget::Entry,
         );
     }
 
@@ -1413,7 +1405,7 @@ mod tests {
         ApproveCommand, ApprovePayload, ChoicePayload, ConfirmPayload, FormField, FormPayload,
         InputMode, PromptRequest,
     };
-    use crate::state::{DialogState, StateStep};
+    use crate::state::{DialogState, FocusTarget, StateStep};
     use crate::system::{CACHE_NOTE, ValidationResult};
     use std::path::PathBuf;
 
@@ -1871,6 +1863,99 @@ mod tests {
             .unwrap();
         let layout = dialog_layout(&state);
         assert!(layout.note.is_none());
+    }
+
+    #[test]
+    fn long_entry_follows_cursor_and_keeps_tail_and_selection_visible() {
+        let long = "/home/tinoy/Projects/2026-annual-report-export/very-long-exported-filename-for-layout-checks.png";
+        let mut state = ask_state(InputMode::Text, None);
+        state.entry.set_text(long);
+        state.focus = FocusTarget::Entry;
+        let end_png = render_dialog_png(&state, 2.0).unwrap();
+        let end_fp = visual_fingerprint(&state);
+        state.entry.set_cursor(0);
+        assert_ne!(visual_fingerprint(&state), end_fp);
+        let start_png = render_dialog_png(&state, 2.0).unwrap();
+        assert_ne!(end_png, start_png, "cursor move must scroll a long entry");
+
+        let mut masked = ask_state(InputMode::Masked, None);
+        masked
+            .entry
+            .set_text("fixture-password-0123456789-abcdefghijklmnopqrstuvwxyz");
+        masked.focus = FocusTarget::Entry;
+        let masked_end = render_dialog_png(&masked, 2.0).unwrap();
+        masked.entry.set_cursor(0);
+        assert_ne!(masked_end, render_dialog_png(&masked, 2.0).unwrap());
+
+        let len = long.chars().count();
+        state.entry.set_selection(0, len);
+        let selected = render_dialog_frame(&state, 1.0).unwrap();
+        state.entry.clear_selection();
+        let plain = render_dialog_frame(&state, 1.0).unwrap();
+        let entry = plain.layout.entry.unwrap();
+        let x_start = (entry.x + entry.width * 0.7).round() as i32;
+        let x_end = (entry.x + entry.width).round() as i32;
+        let y_start = (entry.y + 2.0).round() as i32;
+        let y_end = (entry.y + entry.height - 2.0).round() as i32;
+        let mut tail_diff = 0usize;
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let offset = (y * selected.stride + x * 4) as usize;
+                if selected.data[offset..offset + 4] != plain.data[offset..offset + 4] {
+                    tail_diff += 1;
+                }
+            }
+        }
+        assert!(
+            tail_diff > 0,
+            "selection must be visible at the scrolled tail"
+        );
+    }
+
+    #[test]
+    fn long_approve_matches_live_card_width_wrapping_and_height() {
+        let mut state = state();
+        state
+            .open_approve(
+                ApprovePayload {
+                    title: Some("Approve as root?".into()),
+                    commands: vec![
+                        ApproveCommand {
+                            command: "sudo /usr/local/bin/very-long-command-path-with-arguments --option=value --another-option=another-value /var/lib/some/deeply/nested/path".into(),
+                            justification: Some("A long justification sentence explaining why this command needs to run with elevated privileges on the machine.".into()),
+                        },
+                        ApproveCommand {
+                            command: "systemctl restart very-long-service-name.service".into(),
+                            justification: Some("Restart the service to apply the updated configuration.".into()),
+                        },
+                        ApproveCommand {
+                            command: "pacman -Syu --noconfirm".into(),
+                            justification: Some("Update installed packages".into()),
+                        },
+                        ApproveCommand {
+                            command: "rm -rf /tmp/long-approved-operation".into(),
+                            justification: Some("Remove temporary files".into()),
+                        },
+                        ApproveCommand {
+                            command: "echo done".into(),
+                            justification: Some("Confirm completion".into()),
+                        },
+                    ],
+                    justification: Some("Allow this request to run as root?".into()),
+                    error: None,
+                    cache_valid: Some(false),
+                },
+                0,
+            )
+            .unwrap();
+        state.entry.set_text("fixture-password");
+        let layout = dialog_layout(&state);
+        assert_eq!(layout.width, DIALOG_WIDTH);
+        assert_eq!(layout.height, 377.0);
+        let (width, height) = crate::ui::dialog_surface_size(&state);
+        assert_eq!((width, height), (364.0, 377.0));
+        let png = render_dialog_png(&state, 2.0).unwrap();
+        assert_eq!(png, render_dialog_png(&state, 2.0).unwrap());
     }
 
     #[test]
