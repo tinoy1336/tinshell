@@ -1479,7 +1479,10 @@ fn char_for(value: i64) -> Option<String> {
 }
 
 fn parse_literal(literal: &str) -> Option<i64> {
-    let prefix = literal.get(..2)?.to_lowercase();
+    if !literal.is_ascii() {
+        return None;
+    }
+    let prefix = literal.get(..2)?.to_ascii_lowercase();
     let rest = &literal[2..];
     let radix = match prefix.as_str() {
         "0x" => 16,
@@ -1502,8 +1505,10 @@ fn split_once_sep(s: &str) -> Option<(&str, &str)> {
 }
 
 fn is_literal_shape(text: &str) -> bool {
-    text.len() >= 3
-        && matches!(&text[..2].to_lowercase()[..], "0x" | "0b" | "0o")
+    if text.len() < 3 || !text.is_ascii() {
+        return false;
+    }
+    matches!(&text[..2].to_ascii_lowercase()[..], "0x" | "0b" | "0o")
         && text[2..].chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
@@ -2250,6 +2255,17 @@ mod tests {
         );
         assert!(rows("100 m²").is_empty());
         assert!(rows("5 gallons of paint").is_empty());
+    }
+
+    #[test]
+    fn non_ascii_queries_never_slice_inside_a_code_point() {
+        assert!(rows("￡").is_empty());
+        assert!(rows("￡ to usd").is_empty());
+        assert!(rows("° to c").is_empty());
+        assert!(!is_literal_shape("￡"));
+        assert_eq!(parse_literal("￡"), None);
+        assert!(is_literal_shape("0x10"));
+        assert_eq!(rows("1 cup to ml")[0].0, "1 cup = 250 mL");
     }
 
     #[test]
