@@ -6,6 +6,7 @@ use tinshell_app::{PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::Rect;
 use tinshell_ui::Modifiers;
 
+use crate::fs::SortKey;
 use crate::render::{
     ChooserHover, ChooserLayout, breadcrumb_boxes, filter_option_boxes, filter_popup_rect,
     modal_button_boxes, preview_open_box,
@@ -26,6 +27,7 @@ pub enum ChooserHit {
     PathBar,
     PathEntry,
     Place(usize),
+    Column(SortKey),
     Row(usize),
     ListingEmpty,
     PreviewDivider,
@@ -133,6 +135,13 @@ pub fn hit_test(window: &ChooserWindow, filter_open: bool, x: f64, y: f64) -> Ch
         x,
         y,
     ) {
+        if y < layout.listing.y + 28.0 {
+            for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+                if inside(layout.columns.header_cell(key), x, y) {
+                    return ChooserHit::Column(key);
+                }
+            }
+        }
         if y >= layout.listing.y + 28.0 {
             let offset = y - (layout.listing.y + 28.0) + window.scroll_offset;
             let index = (offset / 46.0).floor();
@@ -371,6 +380,11 @@ fn press(
                 window.navigate(&place.path, true);
                 state.last_row_click = None;
             }
+            true
+        }
+        ChooserHit::Column(key) => {
+            window.set_sort(key);
+            state.last_row_click = None;
             true
         }
         ChooserHit::Row(index) => {

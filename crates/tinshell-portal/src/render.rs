@@ -7,7 +7,7 @@ use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
 
 use crate::config::PortalAppearance;
-use crate::fs::{format_bytes_compact, format_date, glyph_for, listing_meta};
+use crate::fs::{SortKey, format_bytes_compact, format_date, glyph_for, listing_meta};
 use crate::window::{ChooserWindow, Modal};
 
 /// Card header height including its bottom hairline.
@@ -23,6 +23,12 @@ pub const PLACES_WIDTH: f64 = 150.0;
 pub const ROW_HEIGHT: f64 = 34.0;
 /// Listing column header height.
 pub const COLUMN_HEADER_HEIGHT: f64 = 32.0;
+const SIZE_COLUMN: f64 = 85.0;
+const MODIFIED_COLUMN: f64 = 135.0;
+const COLUMN_TITLE_PAD_X: f64 = 6.0;
+const COLUMN_TITLE_SPACING: f64 = 9.0;
+const SORT_ARROW_WIDTH: f64 = 10.0;
+const SORT_ARROW_HEIGHT: f64 = 5.0;
 /// Panel corner radius token.
 pub const PANEL_RADIUS: f64 = 14.0;
 
@@ -177,6 +183,38 @@ pub struct ColumnLayout {
     pub modified_column: Rect,
 }
 
+impl ColumnLayout {
+    /// Full cell rectangle for one column, header included.
+    pub fn column(&self, key: SortKey) -> Rect {
+        match key {
+            SortKey::Name => Rect::new(
+                self.name_column.x,
+                self.header.y,
+                self.name_column.width,
+                self.header.height + self.name_column.height,
+            ),
+            SortKey::Size => Rect::new(
+                self.size_column.x,
+                self.header.y,
+                self.size_column.width,
+                self.header.height + self.size_column.height,
+            ),
+            SortKey::Modified => Rect::new(
+                self.modified_column.x,
+                self.header.y,
+                self.modified_column.width,
+                self.header.height + self.modified_column.height,
+            ),
+        }
+    }
+
+    /// Header cell rectangle used for painting clips and header clicks.
+    pub fn header_cell(&self, key: SortKey) -> Rect {
+        let column = self.column(key);
+        Rect::new(column.x, self.header.y, column.width, self.header.height)
+    }
+}
+
 impl ChooserLayout {
     /// Compute layout for the current chooser state.
     pub fn compute(window: &ChooserWindow) -> Self {
@@ -214,7 +252,7 @@ impl ChooserLayout {
                 ))
             })
             .flatten();
-        let listing_right = width - 8.0;
+        let listing_right = preview.map_or(width - 8.0, |pane| pane.x - 1.0);
         let listing_width = (listing_right - 150.0).max(0.0);
         let listing = Rect::new(150.0, 48.0, listing_width, (status.y - 48.0).max(0.0));
         let columns = compute_columns(listing);
@@ -288,27 +326,53 @@ impl ChooserLayout {
 
 fn compute_columns(listing: Rect) -> ColumnLayout {
     let header = Rect::new(listing.x, listing.y, listing.width, 28.0);
-    let modified_column = Rect::new(
-        listing.x + 337.0,
-        listing.y + 28.0,
-        135.0,
-        listing.height - 28.0,
+    let style = UiStyle::builtin();
+    let title_style = style_text(
+        &style,
+        HEADER_FONT_SIZE,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        TextStyleWeight::Bold,
     );
+    let name_title_width = measure_text_width("name", &title_style);
+    let name_min =
+        COLUMN_TITLE_PAD_X * 2.0 + name_title_width + COLUMN_TITLE_SPACING + SORT_ARROW_WIDTH;
+    let name_width = (listing.width - SIZE_COLUMN - MODIFIED_COLUMN).max(name_min);
     let size_column = Rect::new(
-        listing.x + 252.0,
+        listing.x + name_width,
         listing.y + 28.0,
-        85.0,
-        listing.height - 28.0,
+        SIZE_COLUMN,
+        (listing.height - 28.0).max(0.0),
+    );
+    let modified_column = Rect::new(
+        size_column.right(),
+        listing.y + 28.0,
+        MODIFIED_COLUMN,
+        (listing.height - 28.0).max(0.0),
     );
     let name_column = Rect::new(
         listing.x,
         listing.y + 28.0,
-        (size_column.x - listing.x).max(0.0),
-        listing.height - 28.0,
+        name_width,
+        (listing.height - 28.0).max(0.0),
     );
-    let name_header = Rect::new(listing.x + 6.0, listing.y + 1.8, 140.0, 24.0);
-    let size_header = Rect::new(size_column.x + 6.0, listing.y + 1.8, 120.0, 24.0);
-    let modified_header = Rect::new(modified_column.x + 6.0, listing.y + 1.8, 180.0, 24.0);
+    let name_header = Rect::new(
+        listing.x + COLUMN_TITLE_PAD_X,
+        listing.y + 1.8,
+        (name_width - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
+        24.0,
+    );
+    let size_header = Rect::new(
+        size_column.x + COLUMN_TITLE_PAD_X,
+        listing.y + 1.8,
+        (SIZE_COLUMN - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
+        24.0,
+    );
+    let modified_header = Rect::new(
+        modified_column.x + COLUMN_TITLE_PAD_X,
+        listing.y + 1.8,
+        (MODIFIED_COLUMN - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
+        24.0,
+    );
     ColumnLayout {
         header,
         name_header,
@@ -318,6 +382,17 @@ fn compute_columns(listing: Rect) -> ColumnLayout {
         size_column,
         modified_column,
     }
+}
+
+fn measure_text_width(text: &str, style: &tinshell_draw::TextStyle) -> f64 {
+    let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = tinshell_draw::Canvas::new(&cr);
+    let layout = canvas.pango_layout_logical(text, style);
+    let width = canvas.layout_metrics(&layout).logical_width.ceil();
+    drop(canvas);
+    drop(cr);
+    drop(surface);
+    width
 }
 
 const DEFAULT_FONT_SIZE: f64 = 23.333_333_333_333_332;
@@ -797,16 +872,54 @@ fn draw_listing(
             palette.muted,
             TextStyleWeight::Bold,
         );
-        draw_header_text(canvas, columns.name_header, "name", &header_style);
-        draw_header_text(canvas, columns.size_header, "size", &header_style);
-        draw_header_text(canvas, columns.modified_header, "modified", &header_style);
-        fill_triangle(
-            canvas,
-            Point::new(216.0, 64.0),
-            Point::new(226.0, 64.0),
-            Point::new(221.0, 59.0),
-            Paint::new(1.0, 1.0, 1.0, 40.0 / 255.0),
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(
+            columns.header.x,
+            columns.header.y,
+            columns.header.width.max(0.0),
+            columns.header.height,
         );
+        cr.clip();
+        for (key, rect, title) in [
+            (SortKey::Name, columns.name_header, "name"),
+            (SortKey::Size, columns.size_header, "size"),
+            (SortKey::Modified, columns.modified_header, "modified"),
+        ] {
+            let cell = columns.header_cell(key);
+            let _ = cr.save();
+            cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height);
+            cr.clip();
+            let metrics = draw_header_text(canvas, rect, title, &header_style);
+            if window.sort.key == key {
+                let arrow_x = rect.x + metrics.logical_width.ceil() + COLUMN_TITLE_SPACING;
+                let arrow_top =
+                    (columns.header.y + (columns.header.height - SORT_ARROW_HEIGHT) / 2.0).floor();
+                let colour = Paint::new(1.0, 1.0, 1.0, 40.0 / 255.0);
+                if window.sort.ascending {
+                    fill_triangle(
+                        canvas,
+                        Point::new(arrow_x, arrow_top + SORT_ARROW_HEIGHT),
+                        Point::new(arrow_x + SORT_ARROW_WIDTH, arrow_top + SORT_ARROW_HEIGHT),
+                        Point::new(arrow_x + SORT_ARROW_WIDTH / 2.0, arrow_top),
+                        colour,
+                    );
+                } else {
+                    fill_triangle(
+                        canvas,
+                        Point::new(arrow_x, arrow_top),
+                        Point::new(arrow_x + SORT_ARROW_WIDTH, arrow_top),
+                        Point::new(
+                            arrow_x + SORT_ARROW_WIDTH / 2.0,
+                            arrow_top + SORT_ARROW_HEIGHT,
+                        ),
+                        colour,
+                    );
+                }
+            }
+            let _ = cr.restore();
+        }
+        let _ = cr.restore();
     }
 
     let scroll = window.scroll_offset;
@@ -892,6 +1005,7 @@ fn draw_listing(
         let (_, glyph_h) = canvas.layout_pixel_size(&glyph_layout);
         let glyph_y = icon_rect.y + ((icon_rect.height - f64::from(glyph_h)) / 2.0).floor();
         canvas.draw_layout(icon_rect.x, glyph_y, &glyph_layout);
+        let name_cell = columns.column(SortKey::Name);
         let name_rect = Rect::new(
             row.x + 30.0,
             row.y + 8.0,
@@ -899,6 +1013,9 @@ fn draw_listing(
             30.0,
         );
         let name_style = style_text(style, body_size, ink, TextStyleWeight::Normal);
+        let _ = cr.save();
+        cr.rectangle(name_cell.x, row.y, name_cell.width.max(0.0), row.height);
+        cr.clip();
         draw_text(
             canvas,
             name_rect,
@@ -906,11 +1023,37 @@ fn draw_listing(
             &name_style,
             TextAlign::Left,
         );
+        let _ = cr.restore();
         let (size_text, date_text) = listing_meta(entry);
         let meta_style = style_text(style, meta_size, palette.text, TextStyleWeight::Normal);
-        let size_rect = Rect::new(row.x + 252.0 + 6.0, row.y + 8.0, 73.0, 30.0);
+        let column_name_width = columns.name_column.width;
+        let size_cell = columns.column(SortKey::Size);
+        let size_rect = Rect::new(
+            row.x + column_name_width + 6.0,
+            row.y + 8.0,
+            (SIZE_COLUMN - 12.0).max(0.0),
+            30.0,
+        );
+        let _ = cr.save();
+        cr.rectangle(size_cell.x, row.y, size_cell.width.max(0.0), row.height);
+        cr.clip();
         draw_text(canvas, size_rect, &size_text, &meta_style, TextAlign::Right);
-        let modified_rect = Rect::new(row.x + 337.0 + 7.0, row.y + 8.0, 123.0, 30.0);
+        let _ = cr.restore();
+        let modified_cell = columns.column(SortKey::Modified);
+        let modified_rect = Rect::new(
+            row.x + column_name_width + SIZE_COLUMN + 7.0,
+            row.y + 8.0,
+            (MODIFIED_COLUMN - 12.0).max(0.0),
+            30.0,
+        );
+        let _ = cr.save();
+        cr.rectangle(
+            modified_cell.x,
+            row.y,
+            modified_cell.width.max(0.0),
+            row.height,
+        );
+        cr.clip();
         draw_text(
             canvas,
             modified_rect,
@@ -918,6 +1061,7 @@ fn draw_listing(
             &meta_style,
             TextAlign::Left,
         );
+        let _ = cr.restore();
     }
     let _ = cr.restore();
     if scroll > 0.0 {
@@ -1008,11 +1152,13 @@ fn draw_action_bar(
         let text_style = style_text(style, DEFAULT_FONT_SIZE, palette.ink, TextStyleWeight::Bold);
         let label = Rect::new(rect.x + 8.0, action_y + 4.0, rect.width - 38.0, 31.0);
         draw_text(canvas, label, name, &text_style, TextAlign::Left);
+        let arrow_mid = rect.y + rect.height / 2.0;
+        let arrow_x = rect.x + 157.0;
         fill_triangle(
             canvas,
-            Point::new(rect.x + 157.0, 392.5),
-            Point::new(rect.x + 167.0, 392.5),
-            Point::new(rect.x + 162.0, 397.5),
+            Point::new(arrow_x, arrow_mid - 2.0),
+            Point::new(arrow_x + 10.0, arrow_mid - 2.0),
+            Point::new(arrow_x + 5.0, arrow_mid + 3.0),
             palette.dim,
         );
     }
@@ -1596,10 +1742,57 @@ mod tests {
         assert!(layout.hidden_button.x < layout.reload_button.x);
         assert!(layout.cancel_button.right() < layout.accept_button.x);
         assert!(layout.preview.is_none());
-        assert_eq!(layout.columns.size_header.width, 120.0);
-        assert_eq!(layout.columns.modified_header.width, 180.0);
+        assert_eq!(layout.columns.name_column.width, 252.0);
+        assert_eq!(layout.columns.size_header.width, 73.0);
+        assert_eq!(layout.columns.modified_header.width, 123.0);
         let row = layout.row_rect(0, 0.0);
         assert_eq!(row.y, layout.listing.y + 28.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wider_columns_expand_and_header_clicks_toggle_the_sort_arrow() {
+        let (paths, dir, home) = fixture("wide");
+        let mut window = window_for(&paths, &home);
+        window.settings.window.default_width = 900.0;
+        let layout = ChooserLayout::compute(&window);
+        assert_eq!(layout.columns.size_column.width, 85.0);
+        assert_eq!(layout.columns.modified_column.width, 135.0);
+        assert_eq!(
+            layout.columns.name_column.width,
+            900.0 - 8.0 - 150.0 - 220.0
+        );
+        assert_eq!(
+            layout.columns.size_column.x,
+            layout.listing.x + layout.columns.name_column.width
+        );
+        assert_eq!(
+            layout.columns.modified_column.x,
+            layout.columns.size_column.x + 85.0
+        );
+        let base = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
+        let header = layout.columns.header_cell(SortKey::Modified);
+        let mut pointer = crate::pointer::PortalPointerState::default();
+        let click = |window: &mut ChooserWindow,
+                     pointer: &mut crate::pointer::PortalPointerState| {
+            let event = tinshell_app::WindowEvent::Pointer {
+                window: tinshell_app::WindowId(0),
+                kind: tinshell_app::PointerKind::Press(0x110),
+                source: tinshell_app::InputSource::Pointer,
+                x: header.x + header.width / 2.0,
+                y: header.y + header.height / 2.0,
+            };
+            crate::pointer::handle_pointer(window, pointer, &event);
+        };
+        click(&mut window, &mut pointer);
+        assert_eq!(window.sort.key, SortKey::Modified);
+        assert!(window.sort.ascending);
+        let modified = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
+        assert_ne!(base.1, modified.1, "sort arrow and order change the frame");
+        click(&mut window, &mut pointer);
+        assert!(!window.sort.ascending);
+        let descending = render_pixels(&window, &ChooserHover::default(), 900.0, 420.0);
+        assert_ne!(modified.1, descending.1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
