@@ -13,8 +13,8 @@ use crate::notifd::NotificationEntry;
 use crate::paint::{Rect2, measure_text_width_weight, measure_wrapped_height};
 use crate::style::NotificationStyle;
 
-/// Top margin of the popup column.
-pub const POPUP_MARGIN_TOP: f64 = 0.0;
+/// Top margin of the popup column, matching the v1 column's 8 px inset.
+pub const POPUP_MARGIN_TOP: f64 = 8.0;
 /// Popup action button height.
 pub(crate) const POPUP_BUTTON_HEIGHT: f64 = 32.0;
 /// Extra time a collapsed slot stays before it is dropped.
@@ -1013,7 +1013,7 @@ mod tests {
         let frame = state.frame(&entries, &style, 1_200, 800.0);
         assert_eq!(frame.cards.len(), 2);
         assert_eq!(frame.cards[0].visual.opacity, 1.0);
-        assert_eq!(frame.cards[0].layout.card.y, 0.0);
+        assert_eq!(frame.cards[0].layout.card.y, POPUP_MARGIN_TOP);
         assert!(frame.cards[1].layout.card.y > frame.cards[0].layout.card.bottom() - 1.0);
         let region = frame.input_region.unwrap();
         assert_eq!(region.width, 360);
@@ -1309,7 +1309,7 @@ mod tests {
         let region = frame.input_region.unwrap();
         assert_eq!(region.x, 220);
         assert_eq!(region.width, 360);
-        assert_eq!(region.height, layer_height as i32);
+        assert_eq!(region.height, layer_height as i32 - POPUP_MARGIN_TOP as i32);
 
         for card in &frame.cards {
             let layout = &card.layout;
@@ -1514,7 +1514,7 @@ mod tests {
                     now_ms,
                     800.0
                 )),
-                height + style.popup_spacing
+                height + style.popup_spacing + POPUP_MARGIN_TOP
             );
             if let Some(rect) = layout.body_image {
                 assert_eq!((rect.width, rect.height), (81.0, 54.0));
@@ -1540,7 +1540,7 @@ mod tests {
         state.reconcile(&entries, &style, 1_000);
         let before = state.frame(&entries, &style, 1_500, 800.0);
         assert_eq!(before.cards[0].layout.card.height, 70.0);
-        assert_eq!(before.cards[1].layout.card.y, 78.0);
+        assert_eq!(before.cards[1].layout.card.y, 86.0);
         let height_before = state.layer_surface_height(&entries, &style, 1_500, 800.0);
 
         let replaced = with_body(entry(2, "first"), "one\ntwo\nthree\nfour\nfive\nsix", false);
@@ -1566,7 +1566,7 @@ mod tests {
         let exiting_height = after.cards[0].layout.card.height;
         let exiting = state.frame(&remaining, &style, 3_000, 800.0);
         assert_eq!(exiting.exiting.len(), 1);
-        assert_eq!(exiting.exiting[0].slot_rect.y, 78.0);
+        assert_eq!(exiting.exiting[0].slot_rect.y, 86.0);
         assert_eq!(
             exiting.exiting[0].slot_rect.height,
             exiting_height + style.popup_spacing
@@ -1574,7 +1574,7 @@ mod tests {
         let exit_height = state.layer_surface_height(&remaining, &style, 3_000, 800.0);
         assert_eq!(
             f64::from(exit_height),
-            78.0 + exiting_height + style.popup_spacing
+            86.0 + exiting_height + style.popup_spacing
         );
         let mid = state.frame(&remaining, &style, 3_100, 800.0);
         assert!(mid.exiting[0].slot_rect.height < exiting.exiting[0].slot_rect.height);
@@ -1587,10 +1587,10 @@ mod tests {
         assert!(state.exiting_ids().is_empty());
         let settled = state.frame(&remaining, &style, later, 800.0);
         assert_eq!(settled.cards.len(), 1);
-        assert_eq!(settled.cards[0].layout.card.y, 0.0);
+        assert_eq!(settled.cards[0].layout.card.y, POPUP_MARGIN_TOP);
         assert_eq!(
             state.layer_surface_height(&remaining, &style, later, 800.0),
-            78
+            86
         );
     }
 
@@ -1605,12 +1605,12 @@ mod tests {
         state.reconcile(&entries, &style, 1_000);
         let start = state.frame(&entries, &style, 1_000, 800.0);
         assert_eq!(start.cards[0].visual.opacity, 0.0);
-        assert_eq!(start.cards[1].layout.card.y, 78.0);
+        assert_eq!(start.cards[1].layout.card.y, 86.0);
         let layer_height = state.layer_surface_height(&entries, &style, 1_000, 800.0);
         let mid = state.frame(&entries, &style, 1_100, 800.0);
         assert!(mid.cards[0].visual.opacity > 0.0);
         assert!(mid.cards[0].visual.opacity < 1.0);
-        assert_eq!(mid.cards[1].layout.card.y, 78.0);
+        assert_eq!(mid.cards[1].layout.card.y, 86.0);
         assert_eq!(
             state.layer_surface_height(&entries, &style, 1_100, 800.0),
             layer_height
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(layout.card.height, 12.0 + 80.0);
         assert_eq!(
             state.layer_surface_height(&entries, &style, 1_500, 800.0),
-            100
+            108
         );
     }
 }

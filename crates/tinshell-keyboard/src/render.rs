@@ -138,7 +138,7 @@ pub fn draw_keyboard(
         bottom_right: 0.0,
         bottom_left: 0.0,
     };
-    canvas.fill_rounded_rect(panel, radii, style.panel);
+    canvas.fill_rounded_rect_masked(panel, radii, style.panel);
 
     for placement in &frame.keys {
         let rect = Rect::new(

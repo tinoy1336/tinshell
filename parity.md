@@ -104,7 +104,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`ab1a555bc0566646ab160a1ffdad4884dbf07b6dd5abeb4a2483b9a7c84643f1`, 459
+  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`, 459
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.

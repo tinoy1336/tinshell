@@ -14,7 +14,7 @@ use crate::app::{ActiveWindowInfo, KeyboardApp, MonitorInfo, WindowProbe};
 use crate::backend::KeyBackend;
 
 const WIDTH: u32 = 1440;
-const HEIGHT: u32 = 230;
+const HEIGHT: u32 = 246;
 const SCALE: f64 = 2.0;
 
 fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {

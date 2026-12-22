@@ -21,7 +21,7 @@ export function prepareHeadlessWindow(win: any): void {
   win.set_decorated(false)
 }
 
-function snapshotOnce(win: any): boolean {
+function snapshotOnce(win: any, attempt: number): boolean {
   const rawOutPath = env("TINSHELL_HARNESS_RAW_OUT")
   const metaOutPath = env("TINSHELL_HARNESS_META_OUT")
   const outScale = Number(GLib.getenv("TINSHELL_HARNESS_SCALE") ?? "2")
@@ -39,7 +39,9 @@ function snapshotOnce(win: any): boolean {
   paintable.snapshot(snap, width, height)
   const node = snap.to_node()
   if (!node) {
-    if (GLib.getenv("TINSHELL_HARNESS_ALLOW_EMPTY") !== "1") return false
+    // Give the headless window a few frames to paint before accepting the
+    // transparent frame an entrance t0 state produces.
+    if (GLib.getenv("TINSHELL_HARNESS_ALLOW_EMPTY") !== "1" || attempt < 30) return false
     // A fully transparent widget paints no render node; record its zeroed
     // premultiplied BGRA frame at the scaled size.
     const texWidth = Math.round(width * outScale)
@@ -89,7 +91,7 @@ function snapshotOnce(win: any): boolean {
 // a fixed delay.
 export function snapshotWindow(win: any, onDone: (error: Error | null) => void, attempt = 0): void {
   try {
-    if (snapshotOnce(win)) {
+    if (snapshotOnce(win, attempt)) {
       onDone(null)
       return
     }

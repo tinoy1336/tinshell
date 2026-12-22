@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`ab1a555bc0566646ab160a1ffdad4884dbf07b6dd5abeb4a2483b9a7c84643f1`, 459
+  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`, 459
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.

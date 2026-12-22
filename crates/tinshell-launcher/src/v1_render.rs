@@ -34,11 +34,14 @@ const EMOJI_CELL_H: f64 = 136.0;
 const EMOJI_PITCH_X: f64 = 148.0;
 const EMOJI_PITCH_Y: f64 = 140.0;
 const EMOJI_SECTION_CHROME: f64 = 36.0;
+const EMOJI_SECTION_PAD_X: f64 = 8.0;
+const EMOJI_GRID_GAP_X: f64 = EMOJI_PITCH_X - EMOJI_CELL_W;
 const EMOJI_ROW_UNIT: f64 = 46.0;
 const ENTRY_TEXT_X: f64 = 36.0;
 const ENTRY_CARET_Y: f64 = 7.0;
 const ENTRY_CARET_H: f64 = 21.0;
-const ENTRY_SELECTION_BG: Paint = Paint::new(53.0 / 255.0, 88.0 / 255.0, 132.0 / 255.0, 1.0);
+const ENTRY_SELECTION_BG: Paint =
+    Paint::new(53.0 / 255.0, 88.0 / 255.0, 132.0 / 255.0, 174.0 / 255.0);
 const ENTRY_SELECTION_FG: Paint = Paint::new(176.0 / 255.0, 200.0 / 255.0, 229.0 / 255.0, 1.0);
 const PRIME_REST_ALPHA: f64 = 0.6;
 
@@ -172,9 +175,32 @@ pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
     target_height_for_width(window, store, width)
 }
 
+/// Natural width of the widest emoji grid row, including the section and card
+/// padding. The v1 GTK window grows past the configured card width to hold it.
+fn natural_emoji_width(window: &LauncherWindow, store: &ConfigStore) -> f64 {
+    let columns = config::emoji_columns(store).max(1);
+    let mut widest = 0.0f64;
+    for row in &window.results {
+        if row.emoji_entries.is_empty() {
+            continue;
+        }
+        let cells = row.emoji_entries.len().min(columns) as f64;
+        if cells <= 0.0 {
+            continue;
+        }
+        let grid = cells * EMOJI_CELL_W + (cells - 1.0).max(0.0) * EMOJI_GRID_GAP_X;
+        widest = widest.max(grid + 2.0 * EMOJI_SECTION_PAD_X + 2.0 * CARD_PAD);
+    }
+    widest
+}
+
 /// Target layer surface for the launcher card: the outer card dimensions.
 pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
-    let width = config::card_width(store, monitor_width).round().max(1.0);
+    let configured = config::card_width(store, monitor_width);
+    let width = configured
+        .max(natural_emoji_width(window, store))
+        .round()
+        .max(1.0);
     let height = target_height_for_width(window, store, width);
     (width as u32, height as u32)
 }
@@ -464,10 +490,30 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         let x0: f64 = advances[..start].iter().sum();
         let x1: f64 = advances[..end].iter().sum();
         if x1 > x0 {
-            canvas.fill_rect(
-                Rect::new(ENTRY_TEXT_X + x0, ENTRY_CARET_Y, x1 - x0, ENTRY_CARET_H),
-                ENTRY_SELECTION_BG,
-            );
+            // v1 paints the selection band as a straight translucent fill over
+            // the entry wash, not an opaque or alpha-composited rectangle, and
+            // snaps the band to whole logical pixels.
+            let left = x0.floor();
+            let right = x1.floor();
+            if right > left {
+                let cr = canvas.context();
+                let _ = cr.save();
+                cr.set_operator(cairo::Operator::Source);
+                cr.set_source_rgba(
+                    ENTRY_SELECTION_BG.r,
+                    ENTRY_SELECTION_BG.g,
+                    ENTRY_SELECTION_BG.b,
+                    ENTRY_SELECTION_BG.a,
+                );
+                cr.rectangle(
+                    ENTRY_TEXT_X + left,
+                    ENTRY_CARET_Y,
+                    right - left,
+                    ENTRY_CARET_H,
+                );
+                let _ = cr.fill();
+                let _ = cr.restore();
+            }
         }
     }
     let mut x = ENTRY_TEXT_X;
@@ -905,8 +951,12 @@ mod tests {
             (320, 226)
         );
         assert_eq!(
-            target_size(&find("launcher-emoji-grid").window, &config, 3987.0),
-            (800, 274)
+            target_size(&find("launcher-emoji-grid").window, &config, 1440.0),
+            (1208, 274)
+        );
+        assert_eq!(
+            target_size(&find("launcher-results-apps").window, &config, 1440.0),
+            (468, 274)
         );
         assert_eq!(
             target_size(
@@ -920,6 +970,35 @@ mod tests {
             target_size(&find("launcher-scroll-results").window, &config, 1560.0),
             (468, 288)
         );
+    }
+
+    #[test]
+    fn live_entry_selection_band_is_translucent_over_the_entry_wash() {
+        let config = store();
+        let scenario = scenarios()
+            .into_iter()
+            .find(|scenario| scenario.name == "launcher-results-apps")
+            .unwrap();
+        let mut window = scenario.window;
+        window.input.select_all();
+        assert_eq!(window.entry_selection(), Some((0, 4)));
+        let png = window
+            .render_png(RenderTarget::new(468.0, 274.0, 2.0), &config)
+            .unwrap();
+        let (width, height, rgba) = decode(&png);
+        assert_eq!((width, height), (936, 548));
+        let pixel = |x: usize, y: usize| {
+            let index = (y * width as usize + x) * 4;
+            [
+                rgba[index],
+                rgba[index + 1],
+                rgba[index + 2],
+                rgba[index + 3],
+            ]
+        };
+        assert_eq!(pixel(100, 50), [90, 60, 36, 174]);
+        assert_eq!(pixel(120, 40), [90, 60, 36, 174]);
+        assert_eq!(pixel(100, 70)[3], 140, "entry wash outside the selection");
     }
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {

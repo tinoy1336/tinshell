@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tinshell_keyboard::render::render_png;
 use tinshell_keyboard::style::KeyboardStyle;
 
-const HEIGHT: f64 = 230.0;
+const HEIGHT: f64 = 246.0;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = PathBuf::from("/tmp/pix2-scratch/renders");

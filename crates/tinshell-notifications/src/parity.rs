@@ -364,7 +364,7 @@ fn sample_card_surface(
 // coordinates, then scales that surface onto the target. Reproduce the node:
 // the backdrop under the card bounds is reflected into the repeat bounds,
 // blurred in the node surface, and composited under the card's rounded clip.
-pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
+pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, seam: bool) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -456,6 +456,34 @@ pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64) {
         node_bounds.height,
     );
     let _ = cr.fill();
+    if seam {
+        // GSK's blur node repeats the outer blur band for one logical pixel at
+        // each inner band boundary. Snapshot the painted backdrop and copy
+        // those columns across at device resolution.
+        let (tx, ty) = scene.transform_point(rect.x, rect.y);
+        let dev_w = (rect.width * scene.xx()).round().max(1.0) as i32;
+        let dev_h = (rect.height * scene.yy()).round().max(1.0) as i32;
+        let target = cr.target();
+        target.flush();
+        if let Some(device) = sample_card_surface(
+            &target,
+            cairo::Matrix::new(1.0, 0.0, 0.0, 1.0, tx, ty),
+            dev_w,
+            dev_h,
+        ) {
+            let _ = cr.save();
+            cr.identity_matrix();
+            cr.set_operator(cairo::Operator::Source);
+            for (src_px, dst_device_x) in [(60.0, tx + 147.0), (870.0, tx + 787.0)] {
+                let x0 = dst_device_x - src_px;
+                let _ = cr.set_source_surface(&device, x0, ty);
+                cr.rectangle(dst_device_x, ty, 2.0, (dev_h as f64 - 13.0).max(0.0));
+                let _ = cr.fill();
+            }
+            cr.set_operator(cairo::Operator::Over);
+            let _ = cr.restore();
+        }
+    }
     let _ = cr.restore();
 }
 
@@ -882,7 +910,7 @@ pub(crate) fn centre_group_header(
     name: &str,
     count: &str,
 ) {
-    centre_group_header_at(canvas, style, 60.0, name, count, false);
+    centre_group_header_at(canvas, style, 60.0, name, count, true, false);
 }
 
 pub(crate) fn centre_group_header_at(
@@ -891,6 +919,7 @@ pub(crate) fn centre_group_header_at(
     y: f64,
     name: &str,
     count: &str,
+    chevron_down: bool,
     clear_hovered: bool,
 ) {
     let ink = paint(style, style.ink);
@@ -905,8 +934,9 @@ pub(crate) fn centre_group_header_at(
         ink,
         TextStyleWeight::Normal,
     );
+    let chevron = if chevron_down { "▾" } else { "▸" };
     let count_width = crate::paint::measure_text_width(count, DEFAULT_FONT_SIZE);
-    let chevron_width = crate::paint::measure_text_width("▾", DEFAULT_FONT_SIZE);
+    let chevron_width = crate::paint::measure_text_width(chevron, DEFAULT_FONT_SIZE);
     let chevron_x = 444.0 - 8.0 - chevron_width;
     let count_x = chevron_x - 8.0 - count_width;
     draw_text(
@@ -921,7 +951,7 @@ pub(crate) fn centre_group_header_at(
     draw_text(
         canvas,
         Rect::new(chevron_x, row_y, chevron_width, 36.0),
-        "▾",
+        chevron,
         DEFAULT_FONT_SIZE,
         muted,
         TextStyleWeight::Normal,
@@ -976,11 +1006,16 @@ pub(crate) struct CentreHeaderRects {
 const CENTRE_APP_FONT_SIZE: f64 = 12.0;
 const CENTRE_HEAD_TIME_RIGHT: f64 = 447.0;
 const CENTRE_HEAD_GAP: f64 = 8.0;
-const CENTRE_SUMMARY_MIN_WIDTH: f64 = 48.0;
 
-/// Allocate the centre card header like the v1 flex row, keeping the app name
-/// and summary bounded so neither paints over the other.
-pub(crate) fn centre_header_rects(y: f64, app_name: &str, time_label: &str) -> CentreHeaderRects {
+/// Allocate the centre card header like the v1 flex row: a label that fits in
+/// its half keeps its natural width, while two overflowing labels split the
+/// available width with the remainder going to the summary.
+pub(crate) fn centre_header_rects(
+    y: f64,
+    app_name: &str,
+    summary_text: &str,
+    time_label: &str,
+) -> CentreHeaderRects {
     let head_y = y + 6.0;
     let icon = Rect::new(36.0, y + 8.0, 18.0, 18.0);
     let close = Rect::new(456.0, head_y, 22.0, 22.0);
@@ -990,25 +1025,31 @@ pub(crate) fn centre_header_rects(y: f64, app_name: &str, time_label: &str) -> C
     let summary_right = (time_x - CENTRE_HEAD_GAP).max(63.0);
     let app_x = 62.0;
     let label = app_name.trim();
+    let labels_total = (summary_right - app_x - CENTRE_HEAD_GAP).max(0.0);
+    let half = (labels_total / 2.0).floor();
     let natural_app = if label.is_empty() {
         0.0
     } else {
         crate::paint::measure_text_width(label, CENTRE_APP_FONT_SIZE).ceil()
     };
-    let max_app = (summary_right - CENTRE_HEAD_GAP - app_x - CENTRE_SUMMARY_MIN_WIDTH).max(24.0);
-    let app_width = natural_app.min(max_app);
+    let natural_summary =
+        crate::paint::measure_text_width_weight(summary_text, 14.0, TextStyleWeight::Bold).ceil();
+    let (app_width, summary_width) = if label.is_empty() {
+        (0.0, summary_right - app_x)
+    } else if natural_app <= half {
+        (natural_app, (labels_total - natural_app).max(1.0))
+    } else if natural_summary <= half {
+        ((labels_total - natural_summary).max(1.0), natural_summary)
+    } else {
+        (half.max(1.0), (labels_total - half.max(1.0)).max(1.0))
+    };
     let app_rect = Rect::new(app_x, head_y, app_width, 22.0);
     let summary_x = if label.is_empty() {
         app_x
     } else {
         app_x + app_width + CENTRE_HEAD_GAP
     };
-    let summary = Rect::new(
-        summary_x,
-        head_y,
-        (summary_right - summary_x).max(1.0),
-        22.0,
-    );
+    let summary = Rect::new(summary_x, head_y, summary_width, 22.0);
     CentreHeaderRects {
         icon,
         app_name: app_rect,
@@ -1068,10 +1109,11 @@ pub(crate) fn centre_card_with_actions(
     actions: &[CentreActionButton<'_>],
     hovered_action: Option<usize>,
     close_hovered: bool,
+    seam: bool,
 ) {
     let fill = paint(style, style.card_fill(critical));
     let card = Rect::new(16.0, y, 468.0, height);
-    painted_backdrop_blur(canvas, card, style.radius);
+    painted_backdrop_blur(canvas, card, style.radius, seam);
     if critical {
         crate::shadow::draw_critical_shadow(canvas, card, style.radius, paint(style, style.accent));
     } else {
@@ -1082,7 +1124,7 @@ pub(crate) fn centre_card_with_actions(
     let muted = paint(style, style.muted);
     let app_ink = Paint::new(1.0, 1.0, 1.0, 1.0);
     let body_ink = Paint::new(ink.r, ink.g, ink.b, 1.0);
-    let header = centre_header_rects(y, app_name, time_label);
+    let header = centre_header_rects(y, app_name, summary, time_label);
     let skip_path = image.and_then(|path| path.to_str());
     let header_icon = crate::svg_icon::resolve_header_icon(icon, desktop_entry, skip_path, 18);
     crate::svg_icon::draw_header_icon(canvas, header.icon, &header_icon);
@@ -1245,7 +1287,7 @@ pub(crate) fn centre_card(
     let actions: &[CentreActionButton<'_>] = if action { &dismiss } else { &[] };
     centre_card_with_actions(
         canvas, style, y, height, critical, icon, "", summary, body, app_name, time_label, image,
-        body_clip, actions, None, false,
+        body_clip, actions, None, false, false,
     );
 }
 

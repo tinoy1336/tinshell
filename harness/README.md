@@ -167,26 +167,33 @@ captured scenario in the manifest is accepted as an argument.
   focus states call `grab_focus` on the entry.
 - `notifications-*` renders the old `NotificationCard` for popup states and the
   old `Centre` component for the centre states, with fixture history seeded into
-  the notification state and a fixed clock. Popup image and action-hover states,
-  centre action-row, image, DND-off, restored, grouped-app, row-hover,
+  the notification state and a fixed clock. Popup and centre captures snapshot
+  the full v1 window (`TINSHELL_HARNESS_TARGET=window`) at 96 dpi, so popup
+  references include the 8 px top column margin and centre references are the
+  live 500 logical px wide natural-height panel. Popup image and action-hover
+  states, centre action-row, image, DND-off, restored, grouped-app, row-hover,
   row-selected and scrolled states use the same fixtures. The scrolled state
   repeats the generated samples with distinct ids so the history exceeds the
   centre height cap. Entrance frames set a fixed monotonic clock to the sampled
   phase so the card's own tick callback paints that frame opacity; the zero
   frame has no render node and is recorded as a zeroed transparent premultiplied
-  frame. The `notification-popup-in-*` alias rows record the same entrance
-  frames.
+  frame after the window paint retries settle. The `notification-popup-in-*`
+  alias rows record the same entrance frames.
 - `clipboard-*` writes generated history entries, pinned ids and the fixture image
   into the isolated data directory, then mounts the old `Picker` component and
-  drives its control interface. The selected-row state sends the old entry key
+  drives its control interface. Captures snapshot the full v1 window at 96 dpi,
+  so the card fills the natural 512 logical px wide window (500 px content plus
+  6 px card padding on each side). The selected-row state sends the old entry key
   controller a Down key event; the row-hover state sets `PRELIGHT` on the first
   row; the scrolled state repeats the generated text samples with distinct ids
   so the list exceeds the card height cap.
 - `keyboard-*` mounts the old `Main` component and selects the standard or thumbs
-  layout. Monitor width comes from the pinned `hyprctl` fixture stub. Modifier
-  states emit the old shift or caps key gesture; hover sets `PRELIGHT` on the
-  `a` key; pressed emits the `a` key gesture without release. The scratch `PATH`
-  carries a no-op `ydotool` stub so key gestures never send synthetic input.
+  layout. Monitor width comes from the pinned `hyprctl` fixture stub. Captures
+  snapshot the full v1 window at 96 dpi, including the `keyboard-root` 8 px top
+  and bottom padding (246 logical px tall for five 38 px rows). Modifier states
+  emit the old shift or caps key gesture; hover sets `PRELIGHT` on the `a` key;
+  pressed emits the `a` key gesture without release. The scratch `PATH` carries
+  a no-op `ydotool` stub so key gestures never send synthetic input.
 - `launcher-*` mounts the old `Launcher` component with generated desktop entries
   in the isolated data directory and sets the entry query text. The calculator
   state runs the pinned `qalc` query; emoji recents record generated glyph uses
@@ -276,9 +283,9 @@ Pinned capture inputs:
   lcddefault, rgba none, embeddedbitmap on, font cache under `XDG_CACHE_HOME`.
 - `fixtures/gtk-4.0/settings.ini`: dark theme, animations off, cursor blink
   off, Noto Sans 10, dpi 172032; copied into the temporary
-  `XDG_CONFIG_HOME`. Notification captures override the fixture to 98304 (96
-  dpi) to match the Wayland settings portal that overrides the host setting
-  for live windows.
+  `XDG_CONFIG_HOME`. Notification, clipboard and keyboard captures override the
+  fixture to 98304 (96 dpi) to match the Wayland settings portal that overrides
+  the host setting for live windows.
 - `fixtures/config/<app>.json`: copies of the v1 shipped defaults for every app.
 - `fixtures/state/dock.json`: fixed dock state.
 - `fixtures/applications/*.desktop`: generated fixture desktop entries copied into

@@ -271,10 +271,6 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, settleMs, () => {
   } else if (scenario === "popup-live-hover-close") {
     const button = findAll(win, (w) => w instanceof Gtk.Button && w.has_css_class("close"))[0]
     if (button) button.set_state_flags(Gtk.StateFlags.PRELIGHT, false)
-  } else if (scenario === "centre-row-hover") {
-    if (rows[1]) rows[1].set_state_flags(Gtk.StateFlags.PRELIGHT, false)
-  } else if (scenario === "centre-row-selected") {
-    if (rows[1]) rows[1].add_css_class("selected")
   }
   if (GLib.getenv("TINSHELL_HARNESS_DUMP_LABELS") === "1") {
     for (const label of findAll(win, (w) => w instanceof Gtk.Label)) {

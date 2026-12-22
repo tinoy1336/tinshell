@@ -572,6 +572,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-notifications.ts" \
         "$SCRATCH/render-v1-notifications.sh" \
         "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
         TINSHELL_HARNESS_GTK_XFT_DPI=98304 \
         "${extra_env[@]}"
       ;;
@@ -580,6 +581,7 @@ for scenario in "${SCENARIOS[@]}"; do
         "$HARNESS/capture/render-v1-notifications.ts" \
         "$SCRATCH/render-v1-notifications.sh" \
         "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
         TINSHELL_HARNESS_GTK_XFT_DPI=98304 \
         TINSHELL_HARNESS_ALLOW_EMPTY=1
       ;;
@@ -587,13 +589,17 @@ for scenario in "${SCENARIOS[@]}"; do
       snapshot_broadway "$scenario" \
         "$HARNESS/capture/render-v1-clipboard.ts" \
         "$SCRATCH/render-v1-clipboard.sh" \
-        "$scenario"
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304
       ;;
     keyboard-*)
       snapshot_broadway "$scenario" \
         "$HARNESS/capture/render-v1-keyboard.ts" \
         "$SCRATCH/render-v1-keyboard.sh" \
-        "$scenario"
+        "$scenario" \
+        TINSHELL_HARNESS_TARGET=window \
+        TINSHELL_HARNESS_GTK_XFT_DPI=98304
       ;;
     launcher-*)
       snapshot_broadway "$scenario" \

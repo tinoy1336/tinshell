@@ -109,7 +109,7 @@ fn popup_png(
     state.resolve_images(entries, style);
     state.reconcile(entries, style, now_ms.saturating_sub(created_ago));
     state.hovered = hovered;
-    let height = state.frame(entries, style, now_ms, width).column.height;
+    let height = f64::from(state.layer_surface_height(entries, style, now_ms, width));
     state
         .render_png(entries, style, now_ms, 2.0, width, height)
         .unwrap()
@@ -123,11 +123,27 @@ fn centre_png(
     dnd: bool,
     scroll: Option<f64>,
 ) -> Vec<u8> {
+    centre_png_state(history, style, now_sec, grouping, dnd, scroll, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn centre_png_state(
+    history: &[NotificationEntry],
+    style: &NotificationStyle,
+    now_sec: i64,
+    grouping: bool,
+    dnd: bool,
+    scroll: Option<f64>,
+    hovered: Option<crate::centre::CentreHit>,
+    selected: Option<u32>,
+) -> Vec<u8> {
     let mut centre = CentreState::new(grouping);
     centre.sync(history, style, now_sec, 0, dnd);
     if let Some(offset) = scroll {
         centre.scroll.offset = offset;
     }
+    centre.hovered_hit = hovered;
+    centre.selected_id = selected;
     centre.render_png(history, style, now_sec, 2.0).unwrap()
 }
 

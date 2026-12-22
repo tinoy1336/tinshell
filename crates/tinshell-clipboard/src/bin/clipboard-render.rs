@@ -160,7 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vec!["text-short", "text-long"],
             vec![],
             "",
-            Some(0),
+            Some(1),
             0.0,
         ),
         (

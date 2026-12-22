@@ -26,20 +26,17 @@ use crate::style::NotificationStyle;
 
 const PANEL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.5);
 pub(crate) const CENTRE_SCENE_WIDTH: f64 = 500.0;
-pub(crate) const CENTRE_TARGET_WIDTH: f64 = 484.0;
+pub(crate) const CENTRE_TARGET_WIDTH: f64 = 500.0;
 
-/// Surface dimensions for one centre scene height.
+/// Surface dimensions for one centre scene height. Live v1 windows are 500
+/// logical wide and sized to the full scene height with no scaling.
 pub(crate) fn centre_target_size(scene_height: f64) -> (f64, f64) {
-    (CENTRE_TARGET_WIDTH, (scene_height - 16.0).max(1.0))
+    (CENTRE_TARGET_WIDTH, scene_height.max(1.0))
 }
 
 /// Scene-to-surface scale for one centre scene height.
-pub(crate) fn centre_scale(scene_height: f64) -> (f64, f64) {
-    let (_, target_height) = centre_target_size(scene_height);
-    (
-        f64::from((CENTRE_TARGET_WIDTH / CENTRE_SCENE_WIDTH) as f32),
-        f64::from((target_height / scene_height) as f32),
-    )
+pub(crate) fn centre_scale(_scene_height: f64) -> (f64, f64) {
+    (1.0, 1.0)
 }
 
 fn to_ui_rect(rect: Rect2) -> Rect {
@@ -292,14 +289,23 @@ pub(crate) struct CentreCardItem {
     pub actions: Vec<ActionLayout>,
     pub image: Option<String>,
     pub body_clip: BodyClip,
+    pub in_group: bool,
+}
+
+pub(crate) struct CentreGroupHeader {
+    pub key: String,
+    pub name: String,
+    pub count: String,
+    pub y: f64,
+    pub chevron_down: bool,
 }
 
 pub(crate) struct CentreLayout {
     pub cards: Vec<CentreCardItem>,
-    pub header: Option<(String, String)>,
-    pub header_key: Option<String>,
+    pub headers: Vec<CentreGroupHeader>,
     pub inhibitors: usize,
     pub list_top: f64,
+    pub list_box: f64,
     pub scene_height: f64,
 }
 
@@ -418,105 +424,115 @@ pub(crate) fn centre_layout(
         let natural = 8.0 + inhibitors_shift + CENTRE_TITLE_ROW + 16.0 + 8.0;
         return CentreLayout {
             cards: Vec::new(),
-            header: None,
-            header_key: None,
+            headers: Vec::new(),
             inhibitors,
             list_top,
+            list_box: 0.0,
             scene_height: clamp_scene_height(style, natural),
         };
     }
     let groups = compute_groups(history, state.grouping_on);
     let total = history.len();
-    let grouped_header = state.grouping_on && total > 1;
     let mut cards = Vec::new();
-    let mut header = None;
-    let mut header_key = None;
-    let mut y = if grouped_header {
-        list_top + CENTRE_HEADER_H
+    let mut headers = Vec::new();
+    let mut y = list_top;
+    for group in &groups {
+        if group.items.len() == 1 {
+            let entry = &group.items[0];
+            let height = centre_card_height(entry, style);
+            let (buttons, _, columns) = centre_action_buttons(entry, style);
+            let actions = place_centre_actions(&buttons, columns, y, centre_main_height(entry));
+            cards.push(CentreCardItem {
+                entry: entry.clone(),
+                y,
+                height,
+                actions,
+                image: entry.image.clone(),
+                body_clip: centre_body_clip(entry, total, &group.items),
+                in_group: false,
+            });
+            y += height + CENTRE_GROUP_CARD_GAP;
+            continue;
+        }
+        let expanded = state.expanded_key.as_deref() == Some(group.key.as_str());
+        headers.push(CentreGroupHeader {
+            key: group.key.clone(),
+            name: group.name.clone(),
+            count: group.items.len().to_string(),
+            y,
+            chevron_down: expanded || state.chevron_down_for(&group.key),
+        });
+        y += CENTRE_HEADER_H;
+        if expanded {
+            let count = group.items.len();
+            for (index, entry) in group.items.iter().enumerate() {
+                let height = centre_card_height(entry, style);
+                let (buttons, _, columns) = centre_action_buttons(entry, style);
+                let actions = place_centre_actions(&buttons, columns, y, centre_main_height(entry));
+                cards.push(CentreCardItem {
+                    entry: entry.clone(),
+                    y,
+                    height,
+                    actions,
+                    image: entry.image.clone(),
+                    body_clip: centre_body_clip(entry, total, &group.items),
+                    in_group: true,
+                });
+                y += height;
+                if index + 1 < count {
+                    y += CENTRE_GROUP_CARD_GAP;
+                }
+            }
+            y += CENTRE_ACTION_GAP;
+        }
+        y += CENTRE_GROUP_CARD_GAP;
+    }
+    let list_box = (y - list_top).max(0.0);
+    let natural = 8.0 + inhibitors_shift + CENTRE_TITLE_ROW + (list_box + 8.0) + 8.0;
+    let scene_height = clamp_scene_height(style, natural);
+    // A collapsed group keeps the panel height v1 had already mapped; the
+    // cards hide under the header and the body stays blank.
+    let scene_height = if cards.is_empty() && !headers.is_empty() {
+        state
+            .retained_scene_height()
+            .map(|height| height.clamp(scene_height, style.centre_max_height.max(scene_height)))
+            .unwrap_or(scene_height)
     } else {
-        list_top
+        scene_height
     };
-    if grouped_header {
-        let first = groups.first();
-        let name = first
-            .map(|group| group.name.clone())
-            .unwrap_or_else(|| "Notifications".to_string());
-        let count = first
-            .map(|group| group.items.len().to_string())
-            .unwrap_or_else(|| "0".to_string());
-        header = Some((name, count));
-        header_key = first.map(|group| group.key.clone());
-        let expanded = first.is_some_and(|group| {
-            group.items.len() <= 1 || state.expanded_key.as_deref() == Some(group.key.as_str())
-        });
-        if !expanded {
-            let natural =
-                8.0 + inhibitors_shift + CENTRE_TITLE_ROW + CENTRE_HEADER_H + 8.0 + 8.0 + 8.0;
-            return CentreLayout {
-                cards: Vec::new(),
-                header,
-                header_key,
-                inhibitors,
-                list_top,
-                scene_height: clamp_scene_height(style, natural),
-            };
-        }
+    CentreLayout {
+        cards,
+        headers,
+        inhibitors,
+        list_top,
+        list_box,
+        scene_height,
     }
-    let mut list: Vec<&NotificationEntry> = Vec::new();
-    if state.grouping_on && total > 1 {
-        if let Some(group) = groups.first() {
-            list.extend(group.items.iter());
-        }
+}
+
+fn centre_body_clip(
+    entry: &NotificationEntry,
+    total: usize,
+    group_items: &[NotificationEntry],
+) -> BodyClip {
+    if total == 1 && entry.image.is_some() {
+        BodyClip::InkBox
+    } else if total == 1 {
+        BodyClip::Never
     } else {
-        list.extend(history.iter());
-    }
-    let same_summary = list.len() > 1
-        && list.iter().all(|entry| {
-            entry.app_label() == list[0].app_label() && entry.summary == list[0].summary
-        });
-    for entry in list {
-        let height = centre_card_height(entry, style);
-        let (buttons, _, columns) = centre_action_buttons(entry, style);
-        let actions = place_centre_actions(&buttons, columns, y, centre_main_height(entry));
-        let body_clip = if total == 1 && entry.image.is_some() {
-            BodyClip::InkBox
-        } else if total == 1 {
-            BodyClip::Never
-        } else if same_summary {
+        let same_summary = group_items.len() > 1
+            && group_items.iter().all(|other| {
+                other.app_label() == entry.app_label() && other.summary == entry.summary
+            });
+        if same_summary {
             BodyClip::Grouped
         } else if entry.is_critical() && total <= 2 {
             BodyClip::Never
         } else {
             BodyClip::Auto
-        };
-        cards.push(CentreCardItem {
-            entry: entry.clone(),
-            y,
-            height,
-            actions,
-            image: entry.image.clone(),
-            body_clip,
-        });
-        y += height + CENTRE_GROUP_CARD_GAP;
-    }
-    let cards_total: f64 = cards.iter().map(|card| card.height).sum();
-    let list_box = if grouped_header {
-        let inner = cards_total + CENTRE_GROUP_CARD_GAP * cards.len() as f64 - CENTRE_ACTION_GAP;
-        CENTRE_HEADER_H + inner + 8.0
-    } else {
-        cards_total + 8.0 * cards.len() as f64
-    };
-    let natural = 8.0 + inhibitors_shift + CENTRE_TITLE_ROW + (list_box + 8.0) + 8.0;
-    CentreLayout {
-        cards,
-        header,
-        header_key,
-        inhibitors,
-        list_top,
-        scene_height: clamp_scene_height(style, natural),
+        }
     }
 }
-
 fn card_hover_state(state: &CentreState, id: u32) -> (bool, Option<usize>, bool) {
     let row_hovered = matches!(
         state.hovered_hit,
@@ -585,6 +601,7 @@ fn paint_centre_card(
         &buttons,
         hovered_action,
         close_hovered,
+        selected || row_hovered,
     );
 }
 
@@ -683,7 +700,8 @@ fn paint_centre_with(
                 0.5,
             );
         });
-    } else if layout.header.is_none() {
+    } else if layout.headers.is_empty() {
+        let scrolling = state.scroll.offset > 0.0;
         let _ = cr.save();
         cr.rectangle(
             0.0,
@@ -692,8 +710,11 @@ fn paint_centre_with(
             (scene_height - layout.list_top).max(0.0),
         );
         cr.clip();
+        if scrolling {
+            cr.translate(0.0, -state.scroll.offset);
+        }
         for card in &layout.cards {
-            let selected = state.selected_id == Some(card.entry.id);
+            let selected = state.selected_id == Some(card.entry.id) && !scrolling;
             paint_centre_card(canvas, state, style, now_sec, card, selected, false);
         }
         let _ = cr.restore();
@@ -705,53 +726,61 @@ fn paint_centre_with(
             None
         };
         BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot);
+        let viewport_top = layout.list_top + state.scroll.offset;
+        let _ = cr.save();
+        cr.rectangle(
+            8.0,
+            layout.list_top,
+            CENTRE_SCENE_WIDTH - 16.0,
+            (scene_height - layout.list_top - 8.0).max(0.0),
+        );
+        cr.clip();
         if scrolling {
-            let _ = cr.save();
-            cr.rectangle(
-                8.0,
-                layout.list_top,
-                CENTRE_SCENE_WIDTH - 16.0,
-                (scene_height - layout.list_top - 8.0).max(0.0),
-            );
-            cr.clip();
             cr.translate(0.0, -state.scroll.offset);
         }
-        if let Some((name, count)) = &layout.header {
-            let header_hovered = layout.header_key.as_deref().is_some_and(|key| {
-                matches!(
-                    &state.hovered_hit,
-                    Some(CentreHit::GroupHeader(k)) | Some(CentreHit::GroupClear(k)) if k == key
-                )
-            });
+        for header in &layout.headers {
+            if scrolling && header.y + CENTRE_HEADER_H <= viewport_top {
+                continue;
+            }
+            let header_hovered = matches!(
+                &state.hovered_hit,
+                Some(CentreHit::GroupHeader(k)) | Some(CentreHit::GroupClear(k)) if *k == header.key
+            );
             if header_hovered {
                 rounded(
                     canvas,
-                    Rect::new(16.0, layout.list_top, 468.0, CENTRE_HEADER_H),
+                    Rect::new(16.0, header.y, 468.0, CENTRE_HEADER_H),
                     12.0,
                     paint(style, style.hover_bg),
                 );
             }
-            let clear_hovered = layout.header_key.as_deref().is_some_and(
-                |key| matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if k == key),
+            let clear_hovered =
+                matches!(&state.hovered_hit, Some(CentreHit::GroupClear(k)) if *k == header.key);
+            centre_group_header_at(
+                canvas,
+                style,
+                header.y,
+                &header.name,
+                &header.count,
+                header.chevron_down,
+                clear_hovered,
             );
-            centre_group_header_at(canvas, style, layout.list_top, name, count, clear_hovered);
         }
         for card in &layout.cards {
+            if scrolling && card.y + card.height <= viewport_top {
+                continue;
+            }
             let selected = state.selected_id == Some(card.entry.id) && !scrolling;
-            paint_centre_card(canvas, state, style, now_sec, card, selected, true);
+            paint_centre_card(canvas, state, style, now_sec, card, selected, card.in_group);
         }
+        let _ = cr.restore();
+        BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
         let mut clip_closed = false;
         if scrolling {
             let _ = cr.restore();
-            let _ = cr.restore();
             clip_closed = true;
-        }
-        BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = None);
-        if scrolling {
             let page = scene_height - layout.list_top - 8.0;
-            let total_cards_height: f64 = layout.cards.iter().map(|card| card.height).sum();
-            let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
-            let content = total_cards_height + gaps + 70.0;
+            let content = layout.list_box + 10.0;
             if content > page {
                 let thumb_h = (page * page / content).round();
                 let thumb_y: f64 = (layout.list_top
@@ -817,7 +846,7 @@ pub fn render_centre_png(
 
 #[cfg(test)]
 mod tests {
-    use crate::centre::CentreState;
+    use crate::centre::{CentreHit, CentreState};
     use crate::fixture;
     use crate::notifd::NotificationEntry;
 
@@ -953,15 +982,20 @@ mod tests {
         let entries = live_notify_send_centre_entries(now_ms);
         let mut centre = CentreState::new(true);
         centre.sync(&entries, &style, now_ms.div_euclid(1000) as i64, 0, false);
-        assert_eq!((centre.panel.width, centre.panel.height), (484.0, 296.0));
+        assert_eq!((centre.panel.width, centre.panel.height), (500.0, 312.0));
         assert_eq!(centre.card_layouts.len(), 2);
         assert_eq!(centre.card_layouts[0].2, 84.0);
         let png = centre
             .render_png(&entries, &style, now_ms.div_euclid(1000) as i64, 2.0)
             .unwrap();
         let (width, height, _) = decode(&png);
-        assert_eq!((width, height), (968, 592));
-        let header = crate::parity::centre_header_rects(108.0, "notify-send", "11 mins ago");
+        assert_eq!((width, height), (1000, 624));
+        let header = crate::parity::centre_header_rects(
+            108.0,
+            "notify-send",
+            "Sasha launcher probe",
+            "11 mins ago",
+        );
         assert_eq!(header.app_name.x, 62.0);
         assert_eq!(
             header.summary.x,
@@ -976,10 +1010,12 @@ mod tests {
         let header = crate::parity::centre_header_rects(
             60.0,
             "very-long-application-name-that-would-overlap-the-summary",
+            "This summary is long enough to need ellipsis inside the centre card header",
             "11 mins ago",
         );
         assert!(header.app_name.width >= 24.0);
-        assert!(header.summary.width >= 47.9);
+        assert!(header.summary.width >= 24.0);
+        assert!((header.app_name.width - header.summary.width).abs() <= 2.0);
         assert_eq!(
             header.summary.x,
             header.app_name.x + header.app_name.width + 8.0
@@ -1002,7 +1038,277 @@ mod tests {
         let second = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
         assert_eq!(first, second);
         let (width, height, _) = decode(&first);
-        assert_eq!((width, height), (968, 408));
+        assert_eq!((width, height), (1000, 440));
+    }
+
+    fn custom_entry(
+        id: u32,
+        app: &str,
+        summary: &str,
+        body: &str,
+        actions: &[(&str, &str)],
+    ) -> NotificationEntry {
+        let now_sec = 1_700_000_000i64;
+        NotificationEntry {
+            id,
+            app_name: app.into(),
+            app_icon: "application-x-executable".into(),
+            desktop_entry: if app.is_empty() {
+                None
+            } else {
+                Some("harness-fixture.desktop".into())
+            },
+            summary: summary.into(),
+            body: body.into(),
+            urgency: tinshell_services::Urgency::Normal,
+            live: true,
+            time: now_sec - 120,
+            actions: actions
+                .iter()
+                .map(|(id, label)| tinshell_services::NotificationAction {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+            hints: Default::default(),
+            image: None,
+            resident: false,
+            transient: false,
+            expire_timeout: -1,
+            sender: None,
+            category: None,
+            sound_name: None,
+            sound_file: None,
+            suppress_sound: false,
+            x: 0,
+            y: 0,
+        }
+    }
+
+    #[test]
+    fn single_entry_groups_each_render_their_own_card_without_headers() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let entries = vec![
+            custom_entry(
+                1,
+                "Mozilla Thunderbird",
+                "Meeting reminder",
+                "Join the call.",
+                &[],
+            ),
+            custom_entry(
+                2,
+                "Signal",
+                "Verification code 123456",
+                "Your code is 123456.",
+                &[],
+            ),
+            custom_entry(
+                3,
+                "Mail Client",
+                "Inbox digest",
+                "Two new messages are waiting.",
+                &[],
+            ),
+            custom_entry(
+                4,
+                "Complex App Name",
+                "Critical warning",
+                "The backup job failed.",
+                &[],
+            ),
+        ];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert!(
+            layout.headers.is_empty(),
+            "single-entry groups have no header"
+        );
+        assert_eq!(layout.cards.len(), 4);
+        for pair in layout.cards.windows(2) {
+            assert!(pair[1].y >= pair[0].y + pair[0].height);
+        }
+        let second = &layout.cards[1];
+        assert_eq!(
+            centre.hit_test(4.0, second.y + second.height / 2.0),
+            None,
+            "coordinates outside the panel do not hit"
+        );
+        assert_eq!(
+            centre.click(250.0, second.y + second.height / 2.0),
+            crate::centre::CentreAction::InvokeDefault(2)
+        );
+        let png = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        let (width, height, _) = decode(&png);
+        assert_eq!(width, 1000);
+        assert!(height > 440);
+    }
+
+    #[test]
+    fn two_multi_entry_groups_show_expanded_cards_and_a_collapsed_header() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let entries = vec![
+            custom_entry(1, "Chat Application", "Alice: hello", "First body.", &[]),
+            custom_entry(2, "Chat Application", "Bob: another", "Second body.", &[]),
+            custom_entry(3, "Chat Application", "Carol: third", "Third body.", &[]),
+            custom_entry(4, "Mail Client", "Inbox digest", "Two messages.", &[]),
+            custom_entry(5, "Mail Client", "Maintenance", "Tonight.", &[]),
+        ];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(layout.headers.len(), 2);
+        assert_eq!(layout.headers[0].key, "chat application");
+        assert!(layout.headers[0].chevron_down);
+        assert_eq!(layout.headers[1].key, "mail client");
+        assert!(!layout.headers[1].chevron_down);
+        assert_eq!(layout.cards.len(), 3, "second group stays collapsed");
+        assert!(layout.headers[1].y > layout.cards[2].y + layout.cards[2].height);
+        let second = layout.headers[1].y + 24.0;
+        assert_eq!(
+            centre.click(100.0, second),
+            crate::centre::CentreAction::ToggleGroup("mail client".into())
+        );
+        assert_eq!(
+            centre.click(460.0, second),
+            crate::centre::CentreAction::ClearGroup("mail client".into())
+        );
+        centre.toggle_group("mail client");
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let expanded = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(expanded.cards.len(), 2);
+        assert_eq!(expanded.cards[0].entry.id, 4);
+        assert_eq!(expanded.cards[1].entry.id, 5);
+        assert_eq!(expanded.headers.len(), 2);
+        assert!(expanded.headers[0].chevron_down);
+        assert!(expanded.headers[1].chevron_down);
+        let png = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        let (width, _, _) = decode(&png);
+        assert_eq!(width, 1000);
+    }
+
+    #[test]
+    fn centre_long_header_allocates_balanced_columns_and_wraps_body() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let entries = vec![custom_entry(
+            1,
+            "Very Long Application Name From Portal",
+            "Your account security needs attention now",
+            "This is a live-equivalent notification body with enough wrapping text to span several lines inside the centre card without breaking the layout or touching neighbouring rows.",
+            &[("reply", "Reply"), ("archive", "Archive")],
+        )];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let header = crate::parity::centre_header_rects(
+            60.0,
+            "Very Long Application Name From Portal",
+            "Your account security needs attention now",
+            "2 mins ago",
+        );
+        assert_eq!(header.app_name.width, 142.0);
+        assert_eq!(header.summary.width, 143.0);
+        assert_eq!(header.summary.x, header.app_name.x + 142.0 + 8.0);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(layout.cards[0].height, 144.0);
+        assert_eq!(layout.scene_height, 228.0);
+        let png = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        let (width, height, _) = decode(&png);
+        assert_eq!((width, height), (1000, 456));
+    }
+
+    #[test]
+    fn collapsed_group_retains_height_and_blank_body_until_reopened() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let long_body = "This is a live-equivalent notification body with enough wrapping text to span several lines inside the centre card without breaking the layout or touching neighbouring rows.";
+        let entries = vec![
+            custom_entry(
+                1,
+                "Very Long Application Name From Portal",
+                "Your account security needs attention now",
+                long_body,
+                &[("reply", "Reply"), ("archive", "Archive")],
+            ),
+            custom_entry(
+                2,
+                "Very Long Application Name From Portal",
+                "Second summary from the same very long application",
+                "Second body text.",
+                &[("reply", "Reply"), ("archive", "Archive")],
+            ),
+            custom_entry(
+                3,
+                "Very Long Application Name From Portal",
+                "Third summary from the same very long application",
+                "Third body text.",
+                &[("reply", "Reply"), ("archive", "Archive")],
+            ),
+        ];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let expanded_height = centre.panel.height;
+        assert!(expanded_height > 220.0);
+        centre.toggle_group("very long application name from portal");
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(layout.cards.len(), 0, "collapsed cards are hidden");
+        assert_eq!(layout.headers.len(), 1);
+        assert!(layout.headers[0].chevron_down);
+        assert_eq!(
+            centre.panel.height, expanded_height,
+            "panel keeps mapped height"
+        );
+        assert_eq!(layout.scene_height, expanded_height);
+        let png = centre.render_png(&entries, &style, now_sec, 2.0).unwrap();
+        let (width, height, _) = decode(&png);
+        assert_eq!((width, height), (1000, expanded_height as i32 * 2));
+        centre.toggle_group("very long application name from portal");
+        centre.sync(&entries, &style, now_sec, 0, false);
+        assert!(centre.panel.height <= expanded_height);
+        assert_eq!(centre.card_layouts.len(), 3);
+        assert_eq!(
+            centre.click(100.0, 120.0),
+            crate::centre::CentreAction::InvokeDefault(1)
+        );
+    }
+
+    #[test]
+    fn mixed_single_and_multi_groups_keep_visual_order_and_hit_regions() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let entries = vec![
+            custom_entry(1, "Signal", "Code 123456", "Your code is 123456.", &[]),
+            custom_entry(2, "Chat Application", "Alice: hello", "First body.", &[]),
+            custom_entry(3, "Chat Application", "Bob: another", "Second body.", &[]),
+            custom_entry(4, "Mail Client", "Inbox digest", "Two messages.", &[]),
+        ];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(layout.headers.len(), 1);
+        assert_eq!(layout.cards.len(), 4);
+        assert_eq!(layout.cards[0].entry.id, 1);
+        assert!(!layout.cards[0].in_group);
+        assert!(layout.cards[1].in_group && layout.cards[2].in_group);
+        assert!(!layout.cards[3].in_group);
+        assert!(layout.cards[0].y < layout.headers[0].y);
+        assert!(layout.headers[0].y < layout.cards[1].y);
+        assert!(layout.cards[2].y < layout.cards[3].y);
+        assert_eq!(
+            centre.click(100.0, layout.headers[0].y + 24.0),
+            crate::centre::CentreAction::ToggleGroup("chat application".into())
+        );
+        centre.hover_at(100.0, layout.cards[3].y + 10.0);
+        assert_eq!(centre.hovered_hit, Some(CentreHit::Card { id: 4 }));
     }
 
     #[test]

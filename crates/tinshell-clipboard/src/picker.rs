@@ -618,16 +618,9 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
     let target_height = ENTRY_HEIGHT + rows_natural.min(max_height);
     let natural_width = width + CARD_PADDING * 2.0;
     let natural_height = target_height + CARD_PADDING * 2.0;
-    let scale_x = width / natural_width;
-    let scale_y = target_height / natural_height;
-    let map = |rect: Rect| {
-        Rect::new(
-            rect.x * scale_x,
-            rect.y * scale_y,
-            rect.width * scale_x,
-            rect.height * scale_y,
-        )
-    };
+    let scale_x: f64 = 1.0;
+    let scale_y: f64 = 1.0;
+    let map = |rect: Rect| rect;
     let natural_entry = Rect::new(CARD_PADDING, CARD_PADDING, width, ENTRY_HEIGHT);
     let viewport_natural_height = (target_height - ENTRY_HEIGHT).max(0.0);
     let natural_viewport = Rect::new(
@@ -733,7 +726,7 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
         });
     }
     PickerLayout {
-        card: Rect::new(0.0, 0.0, width, target_height),
+        card: Rect::new(0.0, 0.0, natural_width, natural_height),
         entry_rect: map(natural_entry),
         rows_viewport: map(natural_viewport),
         rows: layout_rows,
@@ -1597,8 +1590,10 @@ mod tests {
         let pinned = pinned_long();
         let mut state = render_state(&style, &entries, &pinned);
         let layout = compute_layout(&state);
-        assert_eq!(layout.card.width, 640.0);
-        assert!((layout.entry_rect.height - ENTRY_HEIGHT * layout.scale_y).abs() < 1e-9);
+        assert_eq!(layout.card.width, 652.0);
+        assert_eq!(layout.scale_x, 1.0);
+        assert_eq!(layout.scale_y, 1.0);
+        assert_eq!(layout.entry_rect.height, ENTRY_HEIGHT);
         assert_eq!(layout.rows.len(), 3);
         assert_eq!(layout.rows[0].index, 0);
         // Pinned long row is first; image row is third.
@@ -1641,6 +1636,8 @@ mod tests {
         let max_height = style.max_card_height(900.0);
         assert!(layout.card.height <= max_height);
         state.monitor_height = 100.0;
+        let repeated = [entries.clone(), entries.clone(), entries.clone()].concat();
+        state.entries = &repeated;
         state.scroll_offset = 60.0;
         let scrolled = compute_layout(&state);
         assert!(scrolled.scroll.offset > 0.0);
@@ -1658,6 +1655,57 @@ mod tests {
     }
 
     #[test]
+    fn live_picker_surface_uses_the_natural_card_size_without_scaling() {
+        let dir = scratch("live-size");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let entries = entries();
+        let pinned = BTreeSet::new();
+        let mut state = render_state(&style, &entries, &pinned);
+        state.monitor_width = 1000.0;
+        state.monitor_height = 768.0;
+        let layout = compute_layout(&state);
+        assert_eq!(layout.scale_x, 1.0);
+        assert_eq!(layout.scale_y, 1.0);
+        assert_eq!(layout.card, Rect::new(0.0, 0.0, 512.0, 200.0));
+        assert_eq!(layout.entry_rect, Rect::new(6.0, 6.0, 500.0, 34.0));
+        assert_eq!(
+            (layout.rows_viewport.x, layout.rows_viewport.y),
+            (6.0, 40.0)
+        );
+        let png = render_picker_png(&mut state, 2.0).unwrap();
+        let surface =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&png)).unwrap();
+        assert_eq!((surface.width(), surface.height()), (1024, 400));
+        let row = &layout.rows[0];
+        assert_eq!(
+            hit_test(
+                &layout,
+                row.rect.x + row.rect.width / 2.0,
+                row.rect.y + row.rect.height / 2.0
+            ),
+            Some(PickerHit {
+                row: Some(0),
+                control: None
+            })
+        );
+        let delete = row.delete_rect;
+        assert_eq!(
+            hit_test(
+                &layout,
+                delete.x + delete.width / 2.0,
+                delete.y + delete.height / 2.0
+            ),
+            Some(PickerHit {
+                row: Some(0),
+                control: Some(RowControl::Delete)
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn empty_picker_layout_has_no_rows_and_minimal_card() {
         let dir = scratch("empty");
         let p = paths(&dir);
@@ -1668,9 +1716,9 @@ mod tests {
         let state = render_state(&style, &entries, &pinned);
         let layout = compute_layout(&state);
         assert!(layout.rows.is_empty());
-        assert_eq!(layout.card.width, 640.0);
-        assert_eq!(layout.card.height, ENTRY_HEIGHT + 2.0);
-        assert!((layout.rows_viewport.height - 2.0 * layout.scale_y).abs() < 1e-9);
+        assert_eq!(layout.card.width, 652.0);
+        assert_eq!(layout.card.height, ENTRY_HEIGHT + 2.0 + 2.0 * CARD_PADDING);
+        assert_eq!(layout.rows_viewport.height, 2.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1761,8 +1809,8 @@ mod tests {
         let png = render_picker_png(&mut state, 1.0).unwrap();
         let mut cursor = std::io::Cursor::new(&png);
         let rendered = cairo::ImageSurface::create_from_png(&mut cursor).unwrap();
-        assert_eq!(rendered.width(), 640);
-        assert!(rendered.height() > 44);
+        assert_eq!(rendered.width(), 652);
+        assert!(rendered.height() > 48);
         // A cached thumbnail changes the image row pixels.
         let no_thumbs_png = {
             let mut plain = render_state(&style, &entries, &pinned);

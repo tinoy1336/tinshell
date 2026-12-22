@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 459 source files
-  (`ab1a555bc0566646ab160a1ffdad4884dbf07b6dd5abeb4a2483b9a7c84643f1`);
+  (`d7a0fdca6631857f389cda571460a2b2bae380cad79dc44b1f48773bbb95409f`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.

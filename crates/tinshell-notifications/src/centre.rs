@@ -135,6 +135,8 @@ pub struct CentreState {
     content_hits: Vec<HitRegion>,
     pub(crate) card_layouts: Vec<(u32, f64, f64)>,
     last_group_sizes: Vec<(String, usize)>,
+    retained_scene_height: Option<f64>,
+    expanded_seen: std::collections::BTreeSet<String>,
 }
 
 impl CentreState {
@@ -170,7 +172,21 @@ impl CentreState {
             content_hits: Vec::new(),
             card_layouts: Vec::new(),
             last_group_sizes: Vec::new(),
+            retained_scene_height: None,
+            expanded_seen: std::collections::BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn chevron_down_for(&self, key: &str) -> bool {
+        self.expanded_seen.contains(key)
+    }
+
+    pub(crate) fn retained_scene_height(&self) -> Option<f64> {
+        self.retained_scene_height
+    }
+
+    pub fn clear_retained_height(&mut self) {
+        self.retained_scene_height = None;
     }
 
     pub fn set_grouping(&mut self, grouping_on: bool) {
@@ -178,6 +194,7 @@ impl CentreState {
             self.grouping_on = grouping_on;
             self.expanded_key = None;
             self.last_group_sizes.clear();
+            self.expanded_seen.clear();
         }
     }
 
@@ -204,6 +221,7 @@ impl CentreState {
                 .map(|(_, len)| *len);
             if old_len.is_none_or(|len| group.items.len() > len) {
                 self.expanded_key = Some(group.key.clone());
+                self.expanded_seen.insert(group.key.clone());
                 break;
             }
         }
@@ -220,6 +238,9 @@ impl CentreState {
         }
 
         let layout = crate::v1_render::centre_layout(self, history, style);
+        if !layout.cards.is_empty() {
+            self.retained_scene_height = None;
+        }
         let (target_width, target_height) =
             crate::v1_render::centre_target_size(layout.scene_height);
         let (sx, sy) = crate::v1_render::centre_scale(layout.scene_height);
@@ -227,7 +248,7 @@ impl CentreState {
         self.surface_height = target_height;
         self.scale_x = sx;
         self.scale_y = sy;
-        self.header_present = layout.header.is_some();
+        self.header_present = !layout.headers.is_empty();
         self.inhibitors_height = if layout.inhibitors > 0 { 52.0 } else { 0.0 };
         self.inhibitors_rect = (layout.inhibitors > 0)
             .then(|| Rect2::new(448.0 * sx, 20.0 * sy, 28.0 * sx, 28.0 * sy));
@@ -249,9 +270,11 @@ impl CentreState {
         let total_cards: f64 = card_heights.iter().sum();
         let scene_content = if layout.cards.is_empty() {
             0.0
-        } else {
+        } else if layout.headers.is_empty() {
             let gaps = layout.cards.len().saturating_sub(1) as f64 * 8.0;
             total_cards + gaps + 70.0
+        } else {
+            layout.list_box + 10.0
         };
         let scene_page = (layout.scene_height - layout.list_top - 8.0).max(1.0);
         self.list_natural = scene_content;
@@ -264,25 +287,20 @@ impl CentreState {
             .map(|card| (card.entry.id, card.y, card.height))
             .collect();
         let mut content_hits = Vec::new();
-        if layout.header.is_some() {
-            let key = self
-                .groups
-                .first()
-                .map(|group| group.key.clone())
-                .unwrap_or_default();
+        for header in &layout.headers {
             content_hits.push(HitRegion {
-                rect: Rect2::new(16.0, layout.list_top, 428.0, 48.0),
-                hit: CentreHit::GroupHeader(key.clone()),
+                rect: Rect2::new(16.0, header.y, 428.0, 48.0),
+                hit: CentreHit::GroupHeader(header.key.clone()),
             });
             content_hits.push(HitRegion {
-                rect: Rect2::new(444.0, layout.list_top + 6.0, 28.0, 36.0),
-                hit: CentreHit::GroupClear(key),
+                rect: Rect2::new(444.0, header.y + 6.0, 28.0, 36.0),
+                hit: CentreHit::GroupClear(header.key.clone()),
             });
         }
         for card in &layout.cards {
             let id = card.entry.id;
             let card_rect = Rect2::new(16.0, card.y, 468.0, card.height);
-            let row_height = card.height + if self.header_present { 4.0 } else { 8.0 };
+            let row_height = card.height + if card.in_group { 4.0 } else { 8.0 };
             content_hits.push(HitRegion {
                 rect: Rect2::new(16.0, card.y, 468.0, row_height),
                 hit: CentreHit::Row(id),
@@ -341,12 +359,7 @@ impl CentreState {
             }
         }
         if self.viewport.contains(x, y) {
-            let content_y = scene_y
-                + if self.header_present {
-                    self.scroll.offset
-                } else {
-                    0.0
-                };
+            let content_y = scene_y + self.scroll.offset;
             for region in self.content_hits.iter().rev() {
                 if region.rect.contains(scene_x, content_y) {
                     return Some(region.hit.clone());
@@ -380,8 +393,11 @@ impl CentreState {
     pub fn toggle_group(&mut self, key: &str) {
         if self.expanded_key.as_deref() == Some(key) {
             self.expanded_key = None;
+            self.retained_scene_height = Some(self.scene_height);
         } else {
             self.expanded_key = Some(key.to_string());
+            self.expanded_seen.insert(key.to_string());
+            self.retained_scene_height = None;
         }
     }
 
@@ -698,19 +714,19 @@ mod tests {
         let mut centre = CentreState::new(true);
         let empty: Vec<NotificationEntry> = vec![];
         centre.sync(&empty, &style, 4_000, 0, false);
-        assert_eq!(centre.panel.width, 484.0);
-        assert_eq!(centre.panel.height, 204.0);
+        assert_eq!(centre.panel.width, 500.0);
+        assert_eq!(centre.panel.height, 220.0);
         assert_eq!(centre.scene_height, 220.0);
         assert!(centre.groups.is_empty());
         assert_eq!(centre.hit_test(242.0, 100.0), None);
         let one = vec![entry(1, "Chat", 1_000)];
         centre.sync(&one, &style, 4_000, 0, false);
-        assert!((204.0..=584.0).contains(&centre.panel.height));
+        assert!((220.0..=600.0).contains(&centre.panel.height));
         let many: Vec<NotificationEntry> = (1..=20)
             .map(|id| entry(id, "Chat", 1_000 + i64::from(id)))
             .collect();
         centre.sync(&many, &style, 4_000, 0, false);
-        assert_eq!(centre.panel.height, 584.0);
+        assert_eq!(centre.panel.height, 600.0);
         assert_eq!(centre.scene_height, 600.0);
         assert!(centre.list_natural > centre.viewport.height);
         assert!(centre.scroll.max_offset() > 0.0);
@@ -983,10 +999,10 @@ mod tests {
         let text = centre.debug(&history, &style, true);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 6);
-        assert!(lines[0].starts_with("centre visible=false size=484x"));
+        assert!(lines[0].starts_with("centre visible=false size=500x"));
         assert!(lines[0].contains("scene=500x"));
-        assert!(lines[1].starts_with("panel min=204 max=584 applied="));
-        assert!(lines[2].contains("maxContent=584"));
+        assert!(lines[1].starts_with("panel min=220 max=600 applied="));
+        assert!(lines[2].contains("maxContent=600"));
         assert!(lines[3].contains("natural="));
         assert!(lines[4].contains("selected=none visibleIds=1"));
         assert_eq!(
