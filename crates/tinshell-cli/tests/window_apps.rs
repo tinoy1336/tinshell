@@ -550,7 +550,7 @@ fn portal_pointer_clicks_header_toggle_and_cancel_button() {
         .handle_event(
             &mut presenter,
             &mut app,
-            &pointer_event(id, PointerKind::Press(0x110), 456.0, 395.0),
+            &pointer_event(id, PointerKind::Press(0x110), 520.0, 395.0),
         )
         .unwrap();
     let replies = app.backend.take_replies();
