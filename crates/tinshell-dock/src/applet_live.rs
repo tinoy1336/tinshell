@@ -799,6 +799,7 @@ impl WifiLive {
             password_text: self.password_buffer.text().to_string(),
             password_visible: self.password_visible,
             password_cursor: self.password_buffer.cursor(),
+            password_focused: true,
             saved: self.saved.clone(),
             error: self.menu_error.clone(),
             scanned: self.scanned,

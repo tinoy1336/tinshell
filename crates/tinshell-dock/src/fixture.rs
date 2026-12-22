@@ -1422,6 +1422,10 @@ fn render_menu_scenario(id: &str) -> Option<Result<Vec<u8>, UiError>> {
         _ if id.starts_with("dock-menu-bluetooth-") => {
             let view = fixture_bluetooth_view(id);
             let hovered = id.ends_with("row-hover").then_some(0);
+            let mut config = config.clone();
+            if id == "dock-menu-bluetooth-scanning" {
+                config.appearance.icons.menu_spinner.clear();
+            }
             let model = bluetooth_menu_model(&config, &view, hovered);
             Some(render_menu_png(&config, &model.rows, 0.0, None))
         }

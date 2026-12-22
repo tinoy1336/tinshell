@@ -20,6 +20,137 @@ pub(crate) const OVERLAY_GAP: f64 = 2.0;
 pub(crate) const OVERLAY_PAD: f64 = 4.0;
 pub(crate) const ROW_HEIGHT: f64 = 40.0;
 pub(crate) const MENU_PAD: f64 = 8.0;
+pub(crate) const SCROLLBAR_NEAR_PX: f64 = 24.0;
+pub const SCROLLBAR_THIN_WIDTH: f64 = 2.0;
+pub const SCROLLBAR_WIDE_WIDTH: f64 = 7.0;
+pub const SCROLLBAR_THIN_ALPHA: f64 = 0.22;
+pub const SCROLLBAR_WIDE_ALPHA: f64 = 0.3;
+pub const SCROLLBAR_TRANSITION_MS: f64 = 160.0;
+
+fn css_ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let x = |u: f64| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * 0.25 + 3.0 * inv * u * u * 0.25 + u * u * u
+    };
+    let y = |u: f64| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * 0.1 + 3.0 * inv * u * u + u * u * u
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..30 {
+        let mid = (low + high) / 2.0;
+        if x(mid) < t {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    y((low + high) / 2.0)
+}
+
+/// Hover and proximity transition for the shared menu scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuScrollbarState {
+    near: bool,
+    hover: bool,
+    factor: f64,
+    from: f64,
+    to: f64,
+    start_ms: f64,
+    done: bool,
+}
+
+impl Default for MenuScrollbarState {
+    fn default() -> Self {
+        Self {
+            near: false,
+            hover: false,
+            factor: 0.0,
+            from: 0.0,
+            to: 0.0,
+            start_ms: 0.0,
+            done: true,
+        }
+    }
+}
+
+impl MenuScrollbarState {
+    pub fn near(&self) -> bool {
+        self.near
+    }
+
+    pub fn hover(&self) -> bool {
+        self.hover
+    }
+
+    pub fn factor(&self) -> f64 {
+        self.factor
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.done
+    }
+
+    pub fn set_pointer(&mut self, near: bool, hover: bool, now_ms: f64) {
+        self.near = near;
+        self.hover = hover;
+        let target = if near || hover { 1.0 } else { 0.0 };
+        if (target - self.to).abs() <= f64::EPSILON {
+            return;
+        }
+        self.from = self.factor;
+        self.to = target;
+        self.start_ms = now_ms;
+        self.done = false;
+    }
+
+    pub fn tick(&mut self, now_ms: f64) {
+        if self.done {
+            self.factor = self.to;
+            return;
+        }
+        let t = ((now_ms - self.start_ms) / SCROLLBAR_TRANSITION_MS).clamp(0.0, 1.0);
+        self.factor = self.from + (self.to - self.from) * css_ease(t);
+        if t >= 1.0 {
+            self.factor = self.to;
+            self.done = true;
+        }
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        if self.done {
+            return None;
+        }
+        crate::live::frame_deadline_ms(self.start_ms, SCROLLBAR_TRANSITION_MS, now_ms, framerate)
+    }
+}
+
+pub(crate) fn scrollbar_metrics(factor: f64) -> (f64, f64, f64) {
+    let factor = factor.clamp(0.0, 1.0);
+    (
+        SCROLLBAR_THIN_WIDTH + (SCROLLBAR_WIDE_WIDTH - SCROLLBAR_THIN_WIDTH) * factor,
+        SCROLLBAR_THIN_ALPHA + (SCROLLBAR_WIDE_ALPHA - SCROLLBAR_THIN_ALPHA) * factor,
+        1.0 + 2.0 * factor,
+    )
+}
+
+pub(crate) fn password_eye_rect(row_rect: Rect, config: &DockConfig) -> Rect {
+    let size = config.appearance.menu.emoji_size;
+    let content_right = row_rect.right() - ROW_R;
+    Rect::new(
+        content_right - size,
+        row_rect.y + (row_rect.height - size) / 2.0,
+        size,
+        size,
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -148,6 +279,7 @@ pub(crate) enum RowKind {
         focused: bool,
         visible: bool,
         cursor: Option<usize>,
+        eye_hovered: bool,
     },
 }
 
@@ -242,9 +374,9 @@ fn draw_glyph_box_rotated(
         let w = rect.width.min(rect.height);
         let h = w;
         let _ = cr.save();
-        if angle.abs() > 0.001 {
+        if angle.abs() > 0.005 {
             cr.translate(w / 2.0, h / 2.0);
-            cr.rotate(-angle);
+            cr.rotate(angle);
             cr.translate(-w / 2.0, -h / 2.0);
         }
         cr.move_to(
@@ -597,6 +729,25 @@ fn draw_layout_by_runs(canvas: &Canvas, x: f64, y: f64, layout: &tinshell_ui::pa
     }
 }
 
+fn draw_glyph_glow(canvas: &Canvas, rect: Rect, colour: ConfigColour, core_alpha: f64) {
+    draw_recorded(canvas, rect.x, rect.y, rect.width, rect.height, |cr| {
+        let radius = rect.width / 2.0;
+        let gradient = cairo::RadialGradient::new(radius, radius, 0.5, radius, radius, radius);
+        gradient.add_color_stop_rgba(0.0, colour.rgb[0], colour.rgb[1], colour.rgb[2], core_alpha);
+        gradient.add_color_stop_rgba(
+            0.6,
+            colour.rgb[0],
+            colour.rgb[1],
+            colour.rgb[2],
+            core_alpha * 0.36,
+        );
+        gradient.add_color_stop_rgba(1.0, colour.rgb[0], colour.rgb[1], colour.rgb[2], 0.0);
+        let _ = cr.set_source(&gradient);
+        cr.arc(radius, radius, radius, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_password_entry_row(
     canvas: &Canvas,
@@ -611,18 +762,12 @@ fn draw_password_entry_row(
     eye_hovered: bool,
 ) {
     let menu = &config.appearance.menu;
-    let content_right = row_rect.right() - ROW_R;
-    let eye_rect = Rect::new(
-        content_right - menu.emoji_size,
-        row_rect.y + (row_rect.height - menu.emoji_size) / 2.0,
-        menu.emoji_size,
-        menu.emoji_size,
-    );
+    let eye_rect = password_eye_rect(row_rect, config);
     let entry_left = row_rect.x + ROW_L;
     let entry_right = eye_rect.x - 8.0 - ROW_R;
     let entry_width = (entry_right - entry_left).max(0.0);
-    let mut style =
-        TextStyle::new(menu.font_size, Paint::new(0.9, 0.9, 0.9, 0.9)).with_wrap_width(entry_width);
+    let text_colour = paint(menu.text, menu.text.alpha.min(1.0));
+    let mut style = TextStyle::new(menu.font_size, text_colour).with_wrap_width(entry_width);
     style.family = config.fonts.family.clone();
     style.ellipsize = true;
     style.letter_spacing = 3.0;
@@ -640,10 +785,14 @@ fn draw_password_entry_row(
     canvas.paint_group(placeholder_alpha, |group| {
         draw_layout_by_runs(group, entry_left, y, &layout);
     });
-    if focused && !value.is_empty() {
+    if focused {
         let metrics = canvas.layout_metrics(&layout);
         let caret_x = if let Some(index) = cursor {
-            let prefix: String = shown.chars().take(index).collect();
+            let prefix: String = if value.is_empty() {
+                String::new()
+            } else {
+                shown.chars().take(index).collect()
+            };
             let prefix_layout = canvas.pango_layout_logical(&prefix, &style);
             entry_left + canvas.layout_metrics(&prefix_layout).logical_width + 1.0
         } else {
@@ -651,11 +800,17 @@ fn draw_password_entry_row(
         };
         canvas.fill_rect(
             Rect::new(caret_x, y, 1.0, metrics.logical_height),
-            Paint::new(0.9, 0.9, 0.9, 0.9),
+            Paint::new(1.0, 1.0, 1.0, 0.85),
         );
     }
     let rest = colour(config, Role::Muted);
     let (eye_colour, eye_alpha) = if eye_hovered {
+        draw_glyph_glow(
+            canvas,
+            eye_rect,
+            colour(config, Role::Accent),
+            menu.glow_alpha,
+        );
         (colour(config, Role::Text), 1.0)
     } else {
         (rest, rest.alpha.min(1.0))
@@ -748,9 +903,6 @@ fn draw_row(
             );
         }
         RowKind::Spinner => {
-            if spinner_angle.abs() <= 0.001 {
-                return;
-            }
             let glyph_size = 20.0;
             let box_rect = Rect::new(
                 row_rect.x + ROW_L,
@@ -758,15 +910,15 @@ fn draw_row(
                 glyph_size,
                 glyph_size,
             );
-            let text_colour = colour(config, Role::Text);
+            let accent = colour(config, Role::Accent);
             draw_glyph_box_rotated(
                 canvas,
                 config,
                 box_rect,
                 &config.appearance.icons.menu_spinner,
                 glyph_size,
-                text_colour,
-                text_colour.alpha.min(1.0),
+                accent,
+                accent.alpha.min(1.0),
                 spinner_angle,
             );
         }
@@ -802,6 +954,7 @@ fn draw_row(
             focused,
             visible,
             cursor,
+            eye_hovered,
         } => {
             draw_password_entry_row(
                 canvas,
@@ -813,7 +966,7 @@ fn draw_row(
                 *focused,
                 *visible,
                 *cursor,
-                row.hovered,
+                *eye_hovered,
             );
         }
     }
@@ -856,6 +1009,7 @@ pub(crate) fn draw_shell_menu_content(
         scrollbar_range,
         clip_runs,
         0.0,
+        0.0,
     );
 }
 
@@ -870,6 +1024,7 @@ pub(crate) fn draw_shell_menu_content_rotated(
     scrollbar_range: (f64, f64),
     clip_runs: bool,
     spinner_angle: f64,
+    scrollbar_factor: f64,
 ) {
     let menu = &config.appearance.menu;
     fill_rounded(
@@ -879,7 +1034,9 @@ pub(crate) fn draw_shell_menu_content_rotated(
         paint(menu.bg, menu.bg.alpha),
     );
     let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
-    let row_width = (panel.width - 2.0 * MENU_PAD - if scrollbar { 2.0 } else { 0.0 }).max(0.0);
+    let (bar_width, bar_alpha, bar_radius) = scrollbar_metrics(scrollbar_factor);
+    let row_width =
+        (panel.width - 2.0 * MENU_PAD - if scrollbar { bar_width } else { 0.0 }).max(0.0);
     let clip_top = panel.y + MENU_PAD;
     let cr = canvas.context();
     let _ = cr.save();
@@ -897,20 +1054,20 @@ pub(crate) fn draw_shell_menu_content_rotated(
     if scrollbar {
         let (value, content) = scrollbar_range;
         let track = Rect::new(
-            panel.x + panel.width - MENU_PAD - 2.0,
+            panel.x + panel.width - MENU_PAD - bar_width,
             clip_top,
-            2.0,
+            bar_width,
             inner_h,
         );
         let thumb_h = 140.0_f64.min(track.height);
         let max_offset = (content - inner_h).max(1.0);
         let travel = (track.height - thumb_h).max(0.0);
         let offset = ((value.clamp(0.0, max_offset) / max_offset) * travel).round();
-        let thumb = Rect::new(track.x, track.y + offset, 2.0, thumb_h);
+        let thumb = Rect::new(track.x, track.y + offset, bar_width, thumb_h);
         canvas.fill_rounded_rect_masked(
             thumb,
-            CornerRadii::uniform(1.0),
-            Paint::new(1.0, 1.0, 1.0, 0.22),
+            CornerRadii::uniform(bar_radius),
+            Paint::new(1.0, 1.0, 1.0, bar_alpha),
         );
     }
 }
@@ -1073,6 +1230,7 @@ pub struct WifiMenuView {
     pub password_text: String,
     pub password_visible: bool,
     pub password_cursor: usize,
+    pub password_focused: bool,
     pub saved: Vec<String>,
     pub error: Option<String>,
     pub scanned: bool,
@@ -1268,6 +1426,7 @@ fn hash_row_kind<H: Hasher>(hasher: &mut H, kind: &RowKind) {
             focused,
             visible,
             cursor,
+            eye_hovered,
         } => {
             4u8.hash(hasher);
             placeholder.hash(hasher);
@@ -1276,6 +1435,7 @@ fn hash_row_kind<H: Hasher>(hasher: &mut H, kind: &RowKind) {
             focused.hash(hasher);
             visible.hash(hasher);
             cursor.hash(hasher);
+            eye_hovered.hash(hasher);
         }
     }
 }
@@ -1316,7 +1476,7 @@ pub(crate) fn wifi_menu_model(
     view: &WifiMenuView,
     hovered_row: Option<usize>,
 ) -> MenuModel {
-    wifi_menu_model_at(config, view, hovered_row, 0.0)
+    wifi_menu_model_at(config, view, hovered_row, 0.0, None)
 }
 
 pub(crate) fn wifi_menu_model_at(
@@ -1324,6 +1484,7 @@ pub(crate) fn wifi_menu_model_at(
     view: &WifiMenuView,
     hovered_row: Option<usize>,
     spinner_angle: f64,
+    hovered_eye: Option<usize>,
 ) -> MenuModel {
     let icons = &config.appearance.icons;
     let mut model = MenuModel {
@@ -1468,9 +1629,10 @@ pub(crate) fn wifi_menu_model_at(
                         placeholder: format!("Password for {}", network.ssid),
                         eye,
                         value: view.password_text.clone(),
-                        focused: true,
+                        focused: view.password_focused,
                         visible: view.password_visible,
                         cursor: Some(view.password_cursor),
+                        eye_hovered: hovered_eye == Some(index),
                     },
                     hovered: hovered_row == Some(index),
                 },
@@ -1934,6 +2096,7 @@ pub(crate) fn render_menu_surface_rotated(
     scroll: f64,
     scale: f64,
     spinner_angle: f64,
+    scrollbar_factor: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let panel = shell_menu_panel(config, rows)?;
     let (scrollbar, range) = scrollbar_range(config, rows.len());
@@ -1949,6 +2112,7 @@ pub(crate) fn render_menu_surface_rotated(
             range,
             false,
             spinner_angle,
+            scrollbar_factor,
         );
     })
 }
@@ -2069,6 +2233,176 @@ mod tests {
             let surface = tinshell_ui::image::decode_still(&first).unwrap();
             assert_eq!((surface.width(), surface.height()), (width, height), "{id}");
         }
+    }
+
+    fn surface_rgba(surface: &cairo::ImageSurface) -> (i32, i32, Vec<u8>) {
+        let mut png = Vec::new();
+        surface.write_to_png(&mut png).unwrap();
+        decode_rgba(&png)
+    }
+
+    fn row_diff_count(left: &[u8], right: &[u8]) -> usize {
+        left.chunks_exact(4)
+            .zip(right.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count()
+    }
+
+    fn long_wifi_view() -> WifiMenuView {
+        WifiMenuView {
+            enabled: true,
+            networks: (0..10)
+                .map(|index| WifiNet {
+                    ssid: format!("Net{index}"),
+                    signal: 50,
+                    security: "wpa".into(),
+                    in_use: false,
+                })
+                .collect(),
+            scanned: true,
+            ..WifiMenuView::default()
+        }
+    }
+
+    #[test]
+    fn scrollbar_metrics_widen_and_brighten_from_thin_to_hover() {
+        assert_eq!(
+            scrollbar_metrics(0.0),
+            (SCROLLBAR_THIN_WIDTH, SCROLLBAR_THIN_ALPHA, 1.0)
+        );
+        assert_eq!(
+            scrollbar_metrics(1.0),
+            (SCROLLBAR_WIDE_WIDTH, SCROLLBAR_WIDE_ALPHA, 3.0)
+        );
+        let mut state = MenuScrollbarState::default();
+        state.set_pointer(true, false, 100.0);
+        assert!(state.near() && !state.hover());
+        assert!((state.factor() - 0.0).abs() < 1e-9);
+        assert_eq!(
+            state.next_deadline_ms(100.0, 60.0),
+            Some(100.0 + 1000.0 / 60.0)
+        );
+        state.tick(260.0);
+        assert_eq!(state.factor(), 1.0);
+        assert!(!state.is_active());
+        state.set_pointer(true, true, 300.0);
+        state.set_pointer(false, false, 320.0);
+        assert!(!state.near() && !state.hover());
+        state.tick(480.0);
+        assert_eq!(state.factor(), 0.0);
+    }
+
+    #[test]
+    fn scrollbar_thumb_widens_and_brightens_when_widened() {
+        let config = DockConfig::default();
+        let model = wifi_menu_model(&config, &long_wifi_view(), None);
+        let thin = render_menu_surface_rotated(&config, &model.rows, 0.0, 2.0, 0.0, 0.0).unwrap();
+        let wide = render_menu_surface_rotated(&config, &model.rows, 0.0, 2.0, 0.0, 1.0).unwrap();
+        let (width, height, thin_pixels) = surface_rgba(&thin);
+        let (_, _, wide_pixels) = surface_rgba(&wide);
+        assert!(row_diff_count(&thin_pixels, &wide_pixels) > 0);
+        let panel = shell_menu_panel(&config, &model.rows).unwrap();
+        let clip_top = panel.y + MENU_PAD;
+        let right = panel.x + panel.width - MENU_PAD;
+        let sample = |pixels: &[u8], logical_x: f64, logical_y: f64| -> [u8; 4] {
+            let x = (logical_x * 2.0).round() as usize;
+            let y = (logical_y * 2.0).round() as usize;
+            let index = (y * width as usize + x) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        let y = clip_top + 70.0;
+        let wide_only = sample(&wide_pixels, right - 4.5, y);
+        let thin_only = sample(&thin_pixels, right - 4.5, y);
+        assert_ne!(wide_only, thin_only, "7px thumb reaches past the 2px edge");
+        let wide_mid = sample(&wide_pixels, right - 1.5, y);
+        let thin_mid = sample(&thin_pixels, right - 1.5, y);
+        assert_ne!(wide_mid, thin_mid, "hover thumb is brighter");
+        assert!(wide_mid[3] >= thin_mid[3]);
+        assert_eq!((width, height), (1120, 592));
+    }
+
+    #[test]
+    fn spinner_row_paints_at_zero_angle_and_only_skips_tiny_rotation() {
+        let config = DockConfig::default();
+        let spinner = vec![Row {
+            kind: RowKind::Spinner,
+            hovered: false,
+        }];
+        let blank = vec![Row {
+            kind: RowKind::Info {
+                text: String::new(),
+                role: Role::Text,
+            },
+            hovered: false,
+        }];
+        let render = |rows: &[Row], angle: f64| {
+            render_menu_surface_rotated(&config, rows, 0.0, 2.0, angle, 0.0).unwrap()
+        };
+        let zero = surface_rgba(&render(&spinner, 0.0));
+        let empty = surface_rgba(&render(&blank, 0.0));
+        assert!(
+            row_diff_count(&zero.2, &empty.2) > 0,
+            "spinner glyph paints at angle 0"
+        );
+        let tiny = surface_rgba(&render(&spinner, 0.004));
+        assert_eq!(tiny.2, zero.2, "small angles skip rotation");
+        let tilted = surface_rgba(&render(&spinner, 0.05));
+        assert_ne!(tilted.2, zero.2);
+    }
+
+    #[test]
+    fn password_entry_uses_tokens_and_draws_focused_empty_caret() {
+        let base_config = DockConfig::default();
+        let view = WifiMenuView {
+            enabled: true,
+            networks: vec![WifiNet {
+                ssid: "OfficeNet".into(),
+                signal: 55,
+                security: "wpa".into(),
+                in_use: false,
+            }],
+            password_for: Some("OfficeNet".into()),
+            password_focused: true,
+            scanned: true,
+            ..WifiMenuView::default()
+        };
+        let render = |config: &DockConfig, focused: bool| {
+            let mut view = view.clone();
+            view.password_focused = focused;
+            let model = wifi_menu_model(config, &view, None);
+            let surface =
+                render_menu_surface_rotated(config, &model.rows, 0.0, 2.0, 0.0, 0.0).unwrap();
+            surface_rgba(&surface)
+        };
+        let focused = render(&base_config, true);
+        let unfocused = render(&base_config, false);
+        assert!(
+            row_diff_count(&focused.2, &unfocused.2) > 0,
+            "empty focused entry draws a caret"
+        );
+        let mut custom = base_config.clone();
+        custom.appearance.menu.text = ConfigColour {
+            rgb: [0.2, 0.8, 0.3],
+            alpha: 1.0,
+        };
+        let custom_render = render(&custom, false);
+        assert!(
+            row_diff_count(&custom_render.2, &unfocused.2) > 0,
+            "entry text colour follows appearance.menu.text"
+        );
+        let mut invisible_text = base_config.clone();
+        invisible_text.appearance.menu.text.alpha = 0.0;
+        let caret_only = render(&invisible_text, true);
+        let blank_entry = render(&invisible_text, false);
+        assert!(
+            row_diff_count(&caret_only.2, &blank_entry.2) > 0,
+            "caret keeps its own colour when text is transparent"
+        );
     }
 
     #[test]

@@ -182,6 +182,7 @@ impl WindowApplication for DockApp {
                     self.menus.scroll,
                     scale,
                     model.spinner_angle,
+                    self.menus.scrollbar.factor(),
                 )
                 .map_err(|error| error.to_string());
             }
@@ -889,12 +890,74 @@ impl DockApp {
         (captured && hit.as_deref() == Some(current.as_str())).then_some(current)
     }
 
+    fn menu_row_width(&self, rows_len: usize, panel: tinshell_draw::Rect) -> f64 {
+        let has_scrollbar = rows_len > self.typed_config.appearance.menu.max_rows;
+        let (bar_width, _, _) = crate::menu::scrollbar_metrics(self.menus.scrollbar.factor());
+        (panel.width - 2.0 * crate::menu::MENU_PAD - if has_scrollbar { bar_width } else { 0.0 })
+            .max(0.0)
+    }
+
+    /// Resolve the hovered row, scrollbar proximity and eye hover for a menu point.
+    fn update_menu_hover(
+        &mut self,
+        rows: &[crate::menu::Row],
+        panel: tinshell_draw::Rect,
+        x: f64,
+        y: f64,
+        pointer: bool,
+        now: f64,
+    ) -> Option<usize> {
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
+        let row_width = self.menu_row_width(rows.len(), panel);
+        let viewport_left = panel.x + crate::menu::MENU_PAD;
+        let viewport_right = panel.x + panel.width - crate::menu::MENU_PAD;
+        let (bar_width, _, _) = crate::menu::scrollbar_metrics(self.menus.scrollbar.factor());
+        let inside_x = x >= viewport_left && x <= viewport_left + row_width;
+        let inside_y = y >= clip_top && y <= clip_top + inner_h;
+        let inside_scrolled = pointer && inside_y && x >= viewport_left && x <= viewport_right;
+        let near = inside_scrolled && viewport_right - x <= crate::menu::SCROLLBAR_NEAR_PX;
+        let hover = inside_scrolled
+            && x >= viewport_right - bar_width.max(crate::menu::SCROLLBAR_THIN_WIDTH);
+        self.menus.scrollbar.set_pointer(near, hover, now);
+        let scroll = self.menus.scroll;
+        let row_at = if inside_x && inside_y {
+            let offset = y - clip_top + scroll;
+            (offset >= 0.0)
+                .then(|| (offset / crate::menu::ROW_HEIGHT).floor() as usize)
+                .filter(|index| *index < rows.len())
+        } else {
+            None
+        };
+        let eye_at = if pointer {
+            row_at.and_then(|index| {
+                let row = rows.get(index)?;
+                if !matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }) {
+                    return None;
+                }
+                let row_rect = tinshell_draw::Rect::new(
+                    viewport_left,
+                    clip_top + index as f64 * crate::menu::ROW_HEIGHT - scroll,
+                    row_width,
+                    crate::menu::ROW_HEIGHT,
+                );
+                let eye = crate::menu::password_eye_rect(row_rect, &self.typed_config);
+                (x >= eye.x && x <= eye.right() && y >= eye.y && y <= eye.bottom()).then_some(index)
+            })
+        } else {
+            None
+        };
+        self.menus.hovered_row = row_at;
+        self.menus.hovered_eye_row = eye_at;
+        row_at
+    }
+
     fn handle_menu_pointer(
         &mut self,
         kind: &PointerKind,
         x: f64,
         y: f64,
-        _source: InputSource,
+        source: InputSource,
         now: f64,
     ) {
         let Some(open) = self.menus.open else {
@@ -917,44 +980,32 @@ impl DockApp {
         let bindings = model.bindings.clone();
         let panel = crate::menu::shell_menu_panel(&self.typed_config, &rows)
             .unwrap_or(tinshell_draw::Rect::new(0.0, 0.0, 320.0, 296.0));
-        let clip_top = panel.y + crate::menu::MENU_PAD;
         let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
-        let row_width = (panel.width - 2.0 * crate::menu::MENU_PAD - 2.0).max(0.0);
-        let inside_x = x >= panel.x + crate::menu::MENU_PAD
-            && x <= panel.x + crate::menu::MENU_PAD + row_width;
-        let inside_y = y >= clip_top && y <= clip_top + inner_h;
-        let scroll = self.menus.scroll;
-        let row_at = || -> Option<usize> {
-            if !inside_x || !inside_y {
-                return None;
-            }
-            let offset = y - clip_top + scroll;
-            if offset < 0.0 {
-                return None;
-            }
-            let index = (offset / crate::menu::ROW_HEIGHT).floor() as usize;
-            (index < bindings.len()).then_some(index)
-        };
+        let pointer = matches!(source, InputSource::Pointer);
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
-                self.menus.hovered_row = row_at();
+                self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 self.refresh_live_samples();
             }
             PointerKind::Leave => {
                 self.menus.hovered_row = None;
+                self.menus.hovered_eye_row = None;
+                self.menus.scrollbar.set_pointer(false, false, now);
                 self.refresh_live_samples();
             }
             PointerKind::Axis { dy, .. } => {
                 let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
                 let max_scroll = (content - inner_h).max(0.0);
                 self.menus.scroll = (self.menus.scroll + dy).clamp(0.0, max_scroll);
-                self.menus.hovered_row = row_at();
+                self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                self.refresh_live_samples();
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                self.menus.hovered_row = row_at();
-                if let Some(index) = row_at()
+                let row_at = self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                if let Some(index) = row_at
                     && let Some(binding) = bindings.get(index).cloned()
                 {
+                    let row_width = self.menu_row_width(rows.len(), panel);
                     let row_right = panel.x + crate::menu::MENU_PAD + row_width;
                     let trailing_zone = row_right - crate::menu::ROW_R - crate::menu::ACTION_BOX;
                     let action = if x >= trailing_zone {
@@ -966,10 +1017,17 @@ impl DockApp {
                         self.apply_menu_action(action, self.host_now_ms);
                         if self.menus.open.is_some() {
                             self.sync_menu_panel();
+                            if let Some(model) = self.live_menu_model() {
+                                let rows = model.rows;
+                                let panel =
+                                    crate::menu::shell_menu_panel(&self.typed_config, &rows)
+                                        .unwrap_or(panel);
+                                self.update_menu_hover(&rows, panel, x, y, pointer, now);
+                            }
+                            self.refresh_live_samples();
                         }
                     }
                 }
-                let _ = now;
             }
             _ => {}
         }
@@ -986,6 +1044,15 @@ impl DockApp {
             && hovered >= model.rows.len()
         {
             self.menus.hovered_row = None;
+        }
+        if let Some(eye) = self.menus.hovered_eye_row {
+            let password_row = model
+                .rows
+                .get(eye)
+                .is_some_and(|row| matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }));
+            if !password_row {
+                self.menus.hovered_eye_row = None;
+            }
         }
     }
 
@@ -1594,6 +1661,13 @@ impl DockApp {
         {
             deadlines.push(deadline.ceil().max(0.0) as u64);
         }
+        if let Some(deadline) = self
+            .menus
+            .scrollbar
+            .next_deadline_ms(now, self.typed_config.timing.framerate)
+        {
+            deadlines.push(deadline.ceil().max(0.0) as u64);
+        }
         deadlines.into_iter().min()
     }
 
@@ -1691,6 +1765,7 @@ impl DockApp {
             self.run_step_action(&key, step, now_ms);
         }
         self.update_menu_spinner(now_ms);
+        self.menus.scrollbar.tick(now);
         if recording_before && !self.models.screengrab.recording && self.capture_active {
             self.capture_active = false;
             self.sync_capture_visibility(now);
@@ -3421,6 +3496,65 @@ mod tests {
         );
     }
 
+    fn menu_motion(app: &mut DockApp, x: f64, y: f64, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Motion,
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            now_ms,
+        );
+    }
+
+    fn menu_leave(app: &mut DockApp, now_ms: u64) {
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(9),
+                kind: PointerKind::Leave,
+                source: RuntimeInputSource::Pointer,
+                x: 0.0,
+                y: 0.0,
+            },
+            now_ms,
+        );
+    }
+
+    fn surface_bytes(mut surface: ImageSurface) -> Vec<u8> {
+        surface.data().unwrap().to_vec()
+    }
+
+    fn long_wifi_menu_app(label: &str) -> DockApp {
+        let mut app = app(label);
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.models.refresh_wifi_menu(&mut app.backend);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.menus.panel_rect = None;
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        app.refresh_live_samples();
+        app
+    }
+
+    fn advance_scrollbar(app: &mut DockApp) {
+        let mut guard = 0;
+        while app.menus.scrollbar.is_active() {
+            let deadline = app.next_deadline_ms().expect("scrollbar frame deadline");
+            app.tick(deadline);
+            guard += 1;
+            assert!(guard < 40, "scrollbar transition did not settle");
+        }
+    }
+
     fn settings_row(app: &DockApp, label: &str) -> usize {
         app.live_menu_model()
             .unwrap()
@@ -4720,6 +4854,124 @@ mod tests {
         app.tick(400);
         assert_eq!(app.menu_spinner.angle(), 0.0);
         assert!(!app.menu_spinner.is_active());
+    }
+
+    #[test]
+    fn menu_pointer_motion_tracks_scrollbar_proximity_hover_and_frames() {
+        let mut app = long_wifi_menu_app("menu-scrollbar");
+        let model = app.live_menu_model().expect("menu model");
+        assert!(model.rows.len() > app.typed_config.appearance.menu.max_rows);
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let right = panel.x + panel.width - crate::menu::MENU_PAD;
+        let y = clip_top + 20.0;
+        let thin_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let initial_fp = app.menu_fingerprint;
+
+        menu_motion(&mut app, right - 25.0, y, 1_000);
+        assert!(!app.menus.scrollbar.near());
+        assert!(!app.menus.scrollbar.hover());
+        menu_motion(&mut app, right - crate::menu::SCROLLBAR_NEAR_PX, y, 1_010);
+        assert!(app.menus.scrollbar.near());
+        assert!(!app.menus.scrollbar.hover());
+        let deadline = app
+            .next_deadline_ms()
+            .expect("near transition schedules frames");
+        assert!(deadline <= 1_030, "unexpected deadline {deadline}");
+        advance_scrollbar(&mut app);
+        assert_eq!(app.menus.scrollbar.factor(), 1.0);
+        assert_ne!(app.menu_fingerprint, initial_fp);
+        let wide_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        assert_ne!(wide_frame, thin_frame, "widened scrollbar changes paint");
+
+        menu_motion(&mut app, right - 1.0, y, 2_000);
+        assert!(app.menus.scrollbar.near());
+        assert!(app.menus.scrollbar.hover());
+        menu_motion(&mut app, right - 40.0, y, 2_010);
+        assert!(!app.menus.scrollbar.near());
+        assert!(!app.menus.scrollbar.hover());
+        advance_scrollbar(&mut app);
+        assert_eq!(app.menus.scrollbar.factor(), 0.0);
+
+        menu_motion(&mut app, right - 4.0, y, 3_000);
+        assert!(app.menus.scrollbar.near());
+        menu_leave(&mut app, 3_010);
+        assert!(!app.menus.scrollbar.near());
+        assert!(!app.menus.scrollbar.hover());
+    }
+
+    #[test]
+    fn password_eye_hover_tracks_only_direct_pointer_overlap() {
+        let mut app = long_wifi_menu_app("menu-eye-hover");
+        app.models.wifi.password_for = Some("Cafe0".into());
+        app.models.wifi.password_buffer.set_text("");
+        app.models.wifi.password_visible = false;
+        app.sync_open_menu_panel();
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("menu model");
+        let index = model
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }))
+            .expect("password row");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_width = app.menu_row_width(model.rows.len(), panel);
+        let row_rect = tinshell_draw::Rect::new(
+            panel.x + crate::menu::MENU_PAD,
+            panel.y + crate::menu::MENU_PAD + index as f64 * crate::menu::ROW_HEIGHT
+                - app.menus.scroll,
+            row_width,
+            crate::menu::ROW_HEIGHT,
+        );
+        let eye = crate::menu::password_eye_rect(row_rect, &app.typed_config);
+        let body = (
+            row_rect.x + 40.0,
+            row_rect.y + crate::menu::ROW_HEIGHT / 2.0,
+        );
+        let eye_point = (eye.x + eye.width / 2.0, eye.y + eye.height / 2.0);
+
+        menu_motion(&mut app, body.0, body.1, 1_000);
+        assert_eq!(app.menus.hovered_row, Some(index));
+        assert_eq!(app.menus.hovered_eye_row, None);
+        let body_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let body_fp = app.menu_fingerprint;
+        let body_eye_hover = app.live_menu_model().unwrap().rows.iter().any(|row| {
+            matches!(
+                row.kind,
+                crate::menu::RowKind::PasswordEntry {
+                    eye_hovered: true,
+                    ..
+                }
+            )
+        });
+        assert!(!body_eye_hover);
+
+        menu_motion(&mut app, eye_point.0, eye_point.1, 1_020);
+        assert_eq!(app.menus.hovered_row, Some(index));
+        assert_eq!(app.menus.hovered_eye_row, Some(index));
+        assert_ne!(app.menu_fingerprint, body_fp);
+        let eye_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        assert_ne!(eye_frame, body_frame, "eye hover changes eye paint only");
+        let eye_eye_hover = app.live_menu_model().unwrap().rows.iter().any(|row| {
+            matches!(
+                row.kind,
+                crate::menu::RowKind::PasswordEntry {
+                    eye_hovered: true,
+                    ..
+                }
+            )
+        });
+        assert!(eye_eye_hover);
+
+        menu_motion(&mut app, body.0, body.1, 1_040);
+        assert_eq!(app.menus.hovered_eye_row, None);
+        assert_eq!(
+            surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap()),
+            body_frame,
+            "row hover leaves the eye glyph at rest"
+        );
+        menu_leave(&mut app, 1_060);
+        assert_eq!(app.menus.hovered_eye_row, None);
     }
 
     #[test]

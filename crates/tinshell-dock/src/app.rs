@@ -67,7 +67,9 @@ pub struct MenuState {
     pub open: Option<MenuKind>,
     pub panel_rect: Option<Rect>,
     pub hovered_row: Option<usize>,
+    pub hovered_eye_row: Option<usize>,
     pub scroll: f64,
+    pub scrollbar: crate::menu::MenuScrollbarState,
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
 }
@@ -87,7 +89,9 @@ impl MenuState {
         self.open = Some(kind);
         self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
         self.hovered_row = None;
+        self.hovered_eye_row = None;
         self.scroll = 0.0;
+        self.scrollbar = crate::menu::MenuScrollbarState::default();
         self.capture_video = false;
         self.edit = None;
         true
@@ -97,7 +101,9 @@ impl MenuState {
         self.open = None;
         self.panel_rect = None;
         self.hovered_row = None;
+        self.hovered_eye_row = None;
         self.scroll = 0.0;
+        self.scrollbar = crate::menu::MenuScrollbarState::default();
         self.capture_video = false;
         self.edit = None;
     }
@@ -1034,6 +1040,9 @@ impl DockApp {
         self.config_generation.hash(&mut hasher);
         if kind != MenuKind::ScreengrabCapture {
             hash_f64(&mut hasher, self.menus.scroll);
+            self.menus.scrollbar.near().hash(&mut hasher);
+            self.menus.scrollbar.hover().hash(&mut hasher);
+            hash_f64(&mut hasher, self.menus.scrollbar.factor());
             if let Some(model) = self.live_menu_model() {
                 model.painted_fingerprint().hash(&mut hasher);
             }
@@ -1495,6 +1504,7 @@ impl DockApp {
                 &self.models.wifi.menu_view(),
                 self.menus.hovered_row,
                 self.menu_spinner.angle(),
+                self.menus.hovered_eye_row,
             )),
             MenuKind::Bluetooth => Some(crate::menu::bluetooth_menu_model_at(
                 &self.typed_config,
