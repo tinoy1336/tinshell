@@ -430,7 +430,7 @@ impl ChooserLayout {
         Rect::new(
             self.listing.x + 2.0,
             self.listing.y + COLUMN_HEADER_HEIGHT + index as f64 * ROW_HEIGHT - scroll,
-            self.listing.width.max(0.0),
+            (self.listing.width - 4.0).max(0.0),
             ROW_HEIGHT,
         )
     }
@@ -1466,7 +1466,19 @@ fn draw_name_entry(
     let _ = cr.save();
     cr.rectangle(inner.x, rect.y, inner.width, rect.height);
     cr.clip();
-    canvas.draw_layout(inner.x - scroll, y, &layout_obj);
+    if y.fract() == 0.0 {
+        canvas.draw_layout_clipped(
+            inner.x - scroll,
+            y,
+            -1000.0,
+            y + metrics.ink_y + 0.25,
+            4000.0,
+            4000.0,
+            &layout_obj,
+        );
+    } else {
+        canvas.draw_layout(inner.x - scroll, y, &layout_obj);
+    }
     if focused && let Some((start, end)) = window.name_input.selection() {
         let chars: Vec<char> = text.chars().collect();
         let prefix_text: String = chars[..start.min(chars.len())].iter().collect();
@@ -2600,6 +2612,8 @@ mod tests {
         window.select_row(index, false, false);
         let image = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         let row = layout.row_rect(index, 0.0);
+        assert_eq!(row.x, layout.listing.x + 2.0);
+        assert_eq!(row.right(), layout.listing.right() - 2.0);
         let (_, _, _, edge_alpha) = pixel(
             &image,
             (row.x + 1.0) as usize,
