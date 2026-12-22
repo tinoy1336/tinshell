@@ -235,6 +235,8 @@ impl MediaApp {
             state.editing.hash(&mut hasher);
             state.edit_text.hash(&mut hasher);
             state.edit_committed_len.hash(&mut hasher);
+            state.edit_cursor.hash(&mut hasher);
+            state.edit_anchor.hash(&mut hasher);
             state.hover_name.hash(&mut hasher);
             state.hover_zoom.hash(&mut hasher);
             state.animation_frames().hash(&mut hasher);
@@ -662,12 +664,26 @@ impl MediaApp {
         let auto_hide = self.auto_hide_ms();
         let now = self.now_ms;
         let seek = layout.seek;
+        let edit_index = self
+            .window(id)
+            .filter(|window| window.state.editing)
+            .map(|window| {
+                let style = MediaStyle::from_store(&self.config);
+                let ui = UiStyle::builtin();
+                crate::render::media_edit_cursor_at_x(&window.state, &style, &ui, &layout, x)
+            });
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
                 let mut seek_seconds = None;
                 let mut rate = None;
                 if let Some(window) = self.window_mut(id) {
-                    window.state.hover_name = hit == Some(NAME_BUTTON);
+                    if window.state.editing
+                        && window.state.edit_dragging
+                        && let Some(index) = edit_index
+                    {
+                        window.state.edit_pointer_drag(index);
+                    }
+                    window.state.hover_name = !window.state.editing && hit == Some(NAME_BUTTON);
                     window.state.hover_zoom = hit == Some(ZOOM_BUTTON);
                     window.state.on_motion(now, auto_hide);
                     if window.state.scrubbing
@@ -704,7 +720,13 @@ impl MediaApp {
             PointerKind::Press(0x110) => {
                 if hit == Some(NAME_BUTTON) {
                     if let Some(window) = self.window_mut(id) {
-                        window.state.begin_edit();
+                        if window.state.editing {
+                            if let Some(index) = edit_index {
+                                window.state.edit_pointer_press(index);
+                            }
+                        } else {
+                            window.state.begin_edit();
+                        }
                     }
                     return true;
                 }
@@ -744,10 +766,13 @@ impl MediaApp {
             }
             PointerKind::Release(0x110) => {
                 let mut rate = None;
-                if let Some(window) = self.window_mut(id)
-                    && window.state.scrubbing
-                {
-                    rate = window.state.end_scrub();
+                if let Some(window) = self.window_mut(id) {
+                    if window.state.editing {
+                        window.state.edit_pointer_release();
+                    }
+                    if window.state.scrubbing {
+                        rate = window.state.end_scrub();
+                    }
                 }
                 if let Some(rate) = rate
                     && let Some(window) = self.window_mut(id)
@@ -1332,8 +1357,22 @@ impl WindowApplication for MediaApp {
                             Key::Backspace => {
                                 window.state.edit_backspace();
                             }
-                            Key::Right => {
-                                let _ = window.state.edit_accept();
+                            Key::Delete => {
+                                window.state.edit_delete();
+                            }
+                            Key::Left => window.state.edit_move_left(mods.shift),
+                            Key::Right if window.state.edit_accept().is_none() => {
+                                window.state.edit_move_right(mods.shift);
+                            }
+                            Key::Home => window.state.edit_move_home(mods.shift),
+                            Key::End => window.state.edit_move_end(mods.shift),
+                            Key::Character(ch)
+                                if mods.ctrl
+                                    && !mods.alt
+                                    && !mods.super_key
+                                    && ch.eq_ignore_ascii_case(&'a') =>
+                            {
+                                window.state.edit_select_all();
                             }
                             Key::Character(ch) if !mods.ctrl && !mods.alt && !mods.super_key => {
                                 if let Some(text) = utf8.as_deref().filter(|text| {
@@ -1648,13 +1687,21 @@ mod tests {
     }
 
     fn window_key(utf8: &str, keysym: Option<u32>) -> WindowEvent {
+        window_key_mods(utf8, keysym, tinshell_app::KeyModifiers::default())
+    }
+
+    fn window_key_mods(
+        utf8: &str,
+        keysym: Option<u32>,
+        modifiers: tinshell_app::KeyModifiers,
+    ) -> WindowEvent {
         WindowEvent::Key {
             window: tinshell_app::WindowId(1),
             keycode: 0,
             keysym,
             utf8: Some(utf8.to_string()),
             pressed: true,
-            modifiers: tinshell_app::KeyModifiers::default(),
+            modifiers,
         }
     }
 
@@ -1700,24 +1747,15 @@ mod tests {
         );
         assert!(state.window_state(viewer_id).unwrap().editing);
         let before = state.window_state(viewer_id).unwrap().edit_text.clone();
-        state.window_event(&viewer_key, &window_key("", Some(0xff08)));
+        let len = before.chars().count();
         assert_eq!(
-            state
-                .window_state(viewer_id)
-                .unwrap()
-                .edit_text
-                .chars()
-                .count(),
-            before.chars().count().saturating_sub(1)
+            state.window_state(viewer_id).unwrap().edit_selection(),
+            Some((0, len))
         );
+        state.window_event(&viewer_key, &window_key("", Some(0xff08)));
+        assert!(state.window_state(viewer_id).unwrap().edit_text.is_empty());
         state.window_event(&viewer_key, &window_key("x", Some(u32::from('x'))));
-        assert!(
-            state
-                .window_state(viewer_id)
-                .unwrap()
-                .edit_text
-                .ends_with('x')
-        );
+        assert_eq!(state.window_state(viewer_id).unwrap().edit_text, "x");
         state.window_event(&viewer_key, &window_key("\u{1b}", Some(0xff1b)));
         assert!(!state.window_state(viewer_id).unwrap().editing);
 
@@ -1743,6 +1781,69 @@ mod tests {
         assert!(!state.window_state(audio_id).unwrap().scrubbing);
         let position = state.active_status().unwrap().time_pos.unwrap();
         assert!((position - 45.0).abs() < 2.0, "position was {position}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filename_editor_pointer_drag_and_keyboard_selection() {
+        let dir = scratch("edit-pointer");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let name = state.layout_for(id).unwrap().name.unwrap();
+        let (nx, ny) = center(name);
+        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), nx, ny));
+        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), nx, ny));
+        let original = state.window_state(id).unwrap().edit_text.clone();
+        let len = original.chars().count();
+        assert_eq!(
+            state.window_state(id).unwrap().edit_selection(),
+            Some((0, len))
+        );
+
+        let inner = crate::render::edit_inner_rect(name);
+        let y = inner.y + inner.height / 2.0;
+        let start_x = inner.x + inner.width * 0.25;
+        let end_x = inner.x + inner.width * 0.75;
+        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), start_x, y));
+        assert!(state.window_state(id).unwrap().edit_dragging);
+        state.window_event(&key, &window_pointer(PointerKind::Motion, end_x, y));
+        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), end_x, y));
+        let edited = state.window_state(id).unwrap();
+        assert_eq!(edited.edit_text, original);
+        let (start, end) = edited.edit_selection().expect("drag selects text");
+        assert!(end > start && end <= len);
+        assert!(!edited.edit_dragging);
+
+        state.window_event(&key, &window_key("", Some(0xff50)));
+        assert_eq!(state.window_state(id).unwrap().edit_cursor, 0);
+        assert_eq!(state.window_state(id).unwrap().edit_selection(), None);
+        let shift = tinshell_app::KeyModifiers {
+            shift: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        state.window_event(&key, &window_key_mods("", Some(0xff53), shift));
+        state.window_event(&key, &window_key_mods("", Some(0xff53), shift));
+        assert_eq!(
+            state.window_state(id).unwrap().edit_selection(),
+            Some((0, 2))
+        );
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        state.window_event(&key, &window_key_mods("a", Some(u32::from('a')), ctrl));
+        assert_eq!(
+            state.window_state(id).unwrap().edit_selection(),
+            Some((0, len))
+        );
+        state.window_event(&key, &window_key("q", Some(u32::from('q'))));
+        assert_eq!(state.window_state(id).unwrap().edit_text, "q");
+        state.window_event(&key, &window_key("\u{1b}", Some(0xff1b)));
+        assert!(!state.window_state(id).unwrap().editing);
+        assert_eq!(state.window_state(id).unwrap().path, original);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -6,7 +6,7 @@ use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, Text
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, draw_text, fit_rect, measure_text, paint_image,
+    WidgetId, fit_rect, paint_image,
 };
 
 use crate::animated::AnimationFrame;
@@ -110,6 +110,16 @@ pub fn media_hit_map(layout: &MediaLayout) -> HitMap {
 
 /// Window corner radius from the GTK CSD theme.
 pub const WINDOW_RADIUS: f64 = 12.0;
+/// Filename editor font size from the media stylesheet.
+const EDIT_FONT_SIZE: f64 = 12.0;
+/// Gtk.Entry selection fill from the Adwaita theme: accent at 0.3 alpha.
+const EDIT_SELECTION: Paint = Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3);
+/// Hover text-shadow blur from `.media-name:hover label`.
+const HOVER_GLOW_BLUR: f64 = 10.0;
+/// Hover text-shadow colour from `.media-name:hover label`.
+const HOVER_GLOW_COLOUR: Paint = Paint::new(1.0, 1.0, 1.0, 0.9);
+/// Gsk Gaussian blur constant for text shadows.
+const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
 const OUTLINE_ALPHA: f64 = 17.0 / 255.0;
 /// Outset window shadows as `(offset_y, blur, spread, alpha)`.
 const WINDOW_SHADOWS: [(f64, f64, f64, f64); 4] = [
@@ -165,6 +175,17 @@ fn draw_logical_text(
     style: &TextStyle,
     align: TextAlign,
 ) -> LayoutMetrics {
+    draw_logical_text_with_glow(canvas, rect, text, style, align, None)
+}
+
+fn draw_logical_text_with_glow(
+    canvas: &Canvas,
+    rect: Rect,
+    text: &str,
+    style: &TextStyle,
+    align: TextAlign,
+    glow: Option<Paint>,
+) -> LayoutMetrics {
     let mut fitted = style.clone();
     fitted.wrap_width = Some(rect.width.max(0.0));
     fitted.ellipsize = true;
@@ -177,8 +198,202 @@ fn draw_logical_text(
         TextAlign::Right => rect.right() - pixel_width,
     };
     let y = rect.y + (rect.height - metrics.logical_height.ceil()) / 2.0;
+    if let Some(colour) = glow {
+        let mut shadow_style = fitted;
+        shadow_style.colour = colour;
+        let shadow_layout = canvas.pango_layout_logical(text, &shadow_style);
+        let shadow_metrics = canvas.layout_metrics(&shadow_layout);
+        draw_text_shadow(
+            canvas,
+            &shadow_layout,
+            x,
+            y,
+            &shadow_metrics,
+            colour,
+            HOVER_GLOW_BLUR,
+        );
+    }
     canvas.draw_layout(x, y, &layout);
     metrics
+}
+
+/// Gtk entry content box inside the footer name slot.
+pub fn edit_inner_rect(name_rect: Rect) -> Rect {
+    Rect::new(
+        name_rect.x + 6.0,
+        name_rect.y,
+        (name_rect.width - 12.0).max(0.0),
+        name_rect.height,
+    )
+}
+
+fn edit_char_x(
+    layout: &tinshell_ui::pango::Layout,
+    text: &str,
+    metrics: &LayoutMetrics,
+    index: usize,
+) -> f64 {
+    let chars = text.chars().count();
+    if index == 0 {
+        return 0.0;
+    }
+    if index >= chars {
+        return metrics.logical_width;
+    }
+    let byte = text
+        .char_indices()
+        .nth(index)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len());
+    let pos = layout.index_to_pos(byte as i32);
+    f64::from(pos.x()) / f64::from(tinshell_ui::pango::SCALE)
+}
+
+fn edit_scroll_offset(total_width: f64, inner_width: f64, cursor_x: f64) -> f64 {
+    if total_width <= inner_width || inner_width <= 0.0 {
+        return 0.0;
+    }
+    // Gtk keeps the caret inside the content box, so the last pixel column
+    // stays reserved for the caret and the text scrolls one column past fit.
+    let cursor_box = (inner_width - 1.0).max(0.0);
+    (cursor_x - cursor_box)
+        .clamp(0.0, (total_width - cursor_box).max(0.0))
+        .round()
+}
+
+/// Character boundary under a logical x coordinate in the filename entry.
+pub fn media_edit_cursor_at_x(
+    state: &MediaWindowState,
+    style: &MediaStyle,
+    ui: &UiStyle,
+    layout: &MediaLayout,
+    x: f64,
+) -> usize {
+    let Some(name_rect) = layout.name else {
+        return state.edit_cursor;
+    };
+    let inner = edit_inner_rect(name_rect);
+    let entry_style = style_text(ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
+    let (_surface, cr) = Canvas::new_surface(1, 1).expect("measure surface should be creatable");
+    let canvas = Canvas::new(&cr);
+    let layout_text = canvas.pango_layout_logical(&state.edit_text, &entry_style);
+    let metrics = canvas.layout_metrics(&layout_text);
+    let chars = state.edit_text.chars().count();
+    let cursor = state.edit_cursor.min(chars);
+    let cursor_x = edit_char_x(&layout_text, &state.edit_text, &metrics, cursor);
+    let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
+    let target = x - inner.x + scroll;
+    let mut best = 0usize;
+    let mut best_distance = f64::INFINITY;
+    for index in 0..=chars {
+        let boundary = edit_char_x(&layout_text, &state.edit_text, &metrics, index);
+        let distance = (boundary - target).abs();
+        if distance < best_distance {
+            best = index;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Gsk draws text shadows as a blurred logical-resolution glyph node.
+fn draw_text_shadow(
+    canvas: &Canvas,
+    layout: &tinshell_ui::pango::Layout,
+    x: f64,
+    y: f64,
+    metrics: &LayoutMetrics,
+    shadow: Paint,
+    blur: f64,
+) {
+    if shadow.a <= 0.0 {
+        return;
+    }
+    let cr = canvas.context();
+    let radius = blur as i32;
+    let clip_radius = (0.5 * blur * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
+    let child_x = x + metrics.ink_x;
+    let child_y = y + metrics.ink_y;
+    let child_w = metrics.ink_width;
+    let child_h = metrics.ink_height;
+    let origin_x = child_x - clip_radius;
+    let origin_y = child_y - clip_radius;
+    let bounds_w = child_w + clip_radius * 2.0;
+    let bounds_h = child_h + clip_radius * 2.0;
+    let width = bounds_w.ceil().max(1.0) as i32;
+    let height = bounds_h.ceil().max(1.0) as i32;
+    let mut surface = match ImageSurface::create(Format::ARgb32, width, height) {
+        Ok(surface) => surface,
+        Err(_) => return,
+    };
+    surface.set_device_offset(-origin_x, -origin_y);
+    {
+        let Ok(mask_cr) = cairo::Context::new(&surface) else {
+            return;
+        };
+        mask_cr.translate(x, y);
+        tinshell_ui::pangocairo::functions::show_layout(&mask_cr, layout);
+    }
+    surface.flush();
+    if radius > 1 {
+        let width_px = width as usize;
+        let height_px = height as usize;
+        let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
+        if let Ok(mut data) = surface.data() {
+            blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
+        }
+        surface.mark_dirty();
+    }
+    let _ = cr.save();
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    cr.new_path();
+    cr.rectangle(origin_x, origin_y, bounds_w, bounds_h);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, iterations: usize) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let kernel = 2 * radius + 1;
+    let stride = width * 4;
+    let mut tmp = vec![0u8; stride * height];
+    for _ in 0..iterations {
+        for y in 0..height {
+            let row = y * stride;
+            for x in 0..width {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sx = (x + i).saturating_sub(radius).min(width - 1);
+                    let offset = row + sx * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(buffer[offset + c]);
+                    }
+                }
+                let dest = row + x * 4;
+                for c in 0..4 {
+                    tmp[dest + c] = (sum[c] / kernel) as u8;
+                }
+            }
+        }
+        for x in 0..width {
+            for y in 0..height {
+                let mut sum = [0usize; 4];
+                for i in 0..kernel {
+                    let sy = (y + i).saturating_sub(radius).min(height - 1);
+                    let offset = sy * stride + x * 4;
+                    for c in 0..4 {
+                        sum[c] += usize::from(tmp[offset + c]);
+                    }
+                }
+                let dest = y * stride + x * 4;
+                for c in 0..4 {
+                    buffer[dest + c] = (sum[c] / kernel) as u8;
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic PNG entry point for rendered media window frames.
@@ -361,31 +576,49 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
 
     if state.editing {
         if let Some(name_rect) = layout.name {
-            let entry_style = style_text(input.ui, 12.0, input.style.text, TextStyleWeight::Normal);
-            let inner = Rect::new(
-                name_rect.x + 6.0,
-                name_rect.y,
-                (name_rect.width - 12.0).max(0.0),
-                name_rect.height,
+            let entry_style = style_text(
+                input.ui,
+                EDIT_FONT_SIZE,
+                input.style.text,
+                TextStyleWeight::Normal,
             );
-            let text = state.edit_text.clone();
-            let committed = state.edit_committed_len.min(text.chars().count());
-            if committed < text.chars().count() && committed > 0 {
-                let ghost: String = text.chars().skip(committed).collect();
-                let committed_text: String = text.chars().take(committed).collect();
-                let prefix_w = measure_text(canvas, &committed_text, &entry_style).logical_width;
-                let ghost_w = measure_text(canvas, &ghost, &entry_style).logical_width;
+            let inner = edit_inner_rect(name_rect);
+            let text = state.edit_text.as_str();
+            let text_layout = canvas.pango_layout_logical(text, &entry_style);
+            let metrics = canvas.layout_metrics(&text_layout);
+            let line_height = metrics.logical_height.ceil();
+            let y = inner.y + (inner.height - line_height) / 2.0;
+            let chars = text.chars().count();
+            let cursor = state.edit_cursor.min(chars);
+            let cursor_x = edit_char_x(&text_layout, text, &metrics, cursor);
+            let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
+            let _ = canvas.context().save();
+            canvas
+                .context()
+                .rectangle(inner.x, inner.y, inner.width, inner.height);
+            canvas.context().clip();
+            canvas.draw_layout(inner.x - scroll, y, &text_layout);
+            if let Some((start, end)) = state.edit_selection() {
+                let start = start.min(chars);
+                let end = end.min(chars);
+                let x0 =
+                    (edit_char_x(&text_layout, text, &metrics, start).round() - scroll).max(0.0);
+                let x1 = (edit_char_x(&text_layout, text, &metrics, end).round() - scroll)
+                    .min(inner.width);
+                if x1 > x0 {
+                    canvas.fill_rect(
+                        Rect::new(inner.x + x0, y, x1 - x0, line_height),
+                        EDIT_SELECTION,
+                    );
+                }
+            } else {
+                let caret = (cursor_x.round() - scroll).clamp(0.0, (inner.width - 1.0).max(0.0));
                 canvas.fill_rect(
-                    Rect::new(
-                        inner.x + prefix_w,
-                        inner.y + 1.0,
-                        ghost_w,
-                        (inner.height - 2.0).max(0.0),
-                    ),
-                    input.style.selection,
+                    Rect::new(inner.x + caret, y, 1.0, line_height),
+                    entry_style.colour,
                 );
             }
-            draw_text(canvas, inner, &text, &entry_style, TextAlign::Left);
+            let _ = canvas.context().restore();
         }
     } else {
         if let Some(name_rect) = layout.name {
@@ -398,7 +631,8 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
                 name_rect.height,
             );
             let label = state.name_label();
-            draw_logical_text(canvas, inner, &label, &style, TextAlign::Left);
+            let glow = input.hover.name.then_some(HOVER_GLOW_COLOUR);
+            draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Left, glow);
         }
         let dims = state.dims_label();
         let dims_w = logical_metrics(canvas, &dims, &body).logical_width.ceil();
@@ -418,7 +652,8 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
             zoom_rect.height,
         );
         let label = state.zoom_label();
-        draw_logical_text(canvas, inner, &label, &style, TextAlign::Center);
+        let glow = input.hover.zoom.then_some(HOVER_GLOW_COLOUR);
+        draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Center, glow);
     }
 }
 
@@ -533,7 +768,8 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
                 zoom_rect.height,
             );
             let label = state.zoom_label();
-            draw_logical_text(canvas, inner, &label, &style, TextAlign::Center);
+            let glow = input.hover.zoom.then_some(HOVER_GLOW_COLOUR);
+            draw_logical_text_with_glow(canvas, inner, &label, &style, TextAlign::Center, glow);
         }
     };
     if opacity >= 1.0 {
@@ -994,6 +1230,160 @@ mod tests {
         state.advance_animation(100);
         let (_, second) = render_with_still(&state, None);
         assert_eq!(pixel(&second, 335, 190), (0, 255, 0, 255));
+    }
+
+    fn diff_bounds(left: &ImageSurface, right: &ImageSurface) -> Option<(i32, i32, i32, i32)> {
+        let width = left.width().min(right.width());
+        let height = left.height().min(right.height());
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut found = false;
+        let left_stride = left.stride();
+        let right_stride = right.stride();
+        let _ = left.with_data(|left_data| {
+            let _ = right.with_data(|right_data| {
+                for y in 0..height {
+                    for x in 0..width {
+                        let lo = (y * left_stride + x * 4) as usize;
+                        let ro = (y * right_stride + x * 4) as usize;
+                        if left_data[lo..lo + 4] != right_data[ro..ro + 4] {
+                            found = true;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+            });
+        });
+        found.then_some((min_x, min_y, max_x, max_y))
+    }
+
+    #[test]
+    fn hover_glow_spreads_beyond_the_footer_label_bounds() {
+        let state = state_with_viewer();
+        let (layout, rest) = render(&state, MediaHover::default());
+        let footer = layout.footer.unwrap();
+        let (_, hover_name) = render(
+            &state,
+            MediaHover {
+                name: true,
+                zoom: false,
+            },
+        );
+        let bounds = diff_bounds(&rest, &hover_name).expect("hover should paint");
+        assert!(
+            bounds.0 < layout.name.unwrap().x as i32,
+            "name glow should extend left of the name button: {bounds:?}"
+        );
+        assert!(
+            bounds.1 < footer.y as i32,
+            "name glow should spill above the footer: {bounds:?}"
+        );
+        let (_, hover_zoom) = render(
+            &state,
+            MediaHover {
+                name: false,
+                zoom: true,
+            },
+        );
+        let zoom_bounds = diff_bounds(&rest, &hover_zoom).expect("zoom hover should paint");
+        assert!(
+            zoom_bounds.1 < footer.y as i32,
+            "zoom glow should spill above the footer: {zoom_bounds:?}"
+        );
+
+        let mut transport =
+            MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
+        transport.configure(670.0, 380.0, 1.0);
+        transport.load("/tmp/song.mp3");
+        transport.show_controls(0.0, 0.0);
+        transport.tick_controls(150.0);
+        let (transport_layout, transport_rest) = render(&transport, MediaHover::default());
+        let (_, transport_hover) = render(
+            &transport,
+            MediaHover {
+                name: false,
+                zoom: true,
+            },
+        );
+        let zoom = transport_layout.zoom.unwrap();
+        let transport_bounds =
+            diff_bounds(&transport_rest, &transport_hover).expect("transport zoom hover paints");
+        assert!(
+            transport_bounds.1 < (zoom.y + 10.0) as i32,
+            "transport zoom glow should extend above the label text: {transport_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn filename_editor_paints_selection_and_caret_without_a_glow() {
+        let mut state = state_with_viewer();
+        state.path = "/tmp/fixtures/media/still.png".into();
+        let (_, rest) = render(&state, MediaHover::default());
+        assert!(state.begin_edit());
+        assert_eq!(
+            state.edit_selection(),
+            Some((0, state.edit_text.chars().count()))
+        );
+        let (edited_layout, edited) = render(&state, MediaHover::default());
+        let inner = edit_inner_rect(edited_layout.name.unwrap());
+        let selection_bounds = diff_bounds(&rest, &edited).expect("selection highlight paints");
+        assert_eq!(selection_bounds.0, inner.x as i32);
+        let selection_column = (inner.y as i32..(inner.y + inner.height) as i32)
+            .filter(|y| pixel(&edited, inner.x as i32, *y) == (230, 230, 230, 255))
+            .count();
+        assert_eq!(
+            selection_column, 0,
+            "the caret is hidden while the selection is active"
+        );
+        state.edit_move_home(false);
+        assert_eq!(state.edit_selection(), None);
+        let (_, careted) = render(&state, MediaHover::default());
+        let caret_column = (inner.y as i32..(inner.y + inner.height) as i32)
+            .filter(|y| pixel(&careted, inner.x as i32, *y) == (230, 230, 230, 255))
+            .count();
+        assert!(
+            caret_column >= 14,
+            "focused caret should paint at the cursor: {caret_column}"
+        );
+    }
+
+    #[test]
+    fn filename_editor_scrolls_a_long_path_to_the_caret() {
+        let mut state = state_with_viewer();
+        state.path = "/tmp/fixtures/media/a-very-long-media-file-name-for-footer-ellipsis-checks-that-scrolls-past-the-editor-slot-overflow.png".into();
+        assert!(state.begin_edit());
+        let (layout, _) = render(&state, MediaHover::default());
+        let inner = edit_inner_rect(layout.name.unwrap());
+        let ui = UiStyle::builtin();
+        let style = MediaStyle::default();
+        let entry_style = style_text(&ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
+        let (_surface, cr) =
+            Canvas::new_surface(1, 1).expect("measure surface should be creatable");
+        let canvas = Canvas::new(&cr);
+        let text_layout = canvas.pango_layout_logical(&state.edit_text, &entry_style);
+        let metrics = canvas.layout_metrics(&text_layout);
+        let chars = state.edit_text.chars().count();
+        let cursor_x = edit_char_x(&text_layout, &state.edit_text, &metrics, chars);
+        assert!(metrics.logical_width > inner.width);
+        let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
+        assert!(scroll > 0.0);
+        assert_eq!(
+            cursor_x.round() - scroll,
+            inner.width - 1.0,
+            "the caret stays inside the reserved last column"
+        );
+        assert_eq!(
+            edit_scroll_offset(metrics.logical_width, inner.width, 0.0),
+            0.0
+        );
+        let selection_end =
+            edit_char_x(&text_layout, &state.edit_text, &metrics, chars).round() - scroll;
+        assert!(selection_end <= inner.width && selection_end >= inner.width - 1.0);
     }
 
     #[test]

@@ -106,5 +106,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(&path, bytes)?;
         println!("{}", path.display());
     }
+
+    let extras = [
+        "media-hover-name",
+        "media-hover-zoom",
+        "media-transport-controls-hover-zoom",
+        "media-edit-name",
+        "media-edit-long-name",
+        "media-edit-caret",
+        "media-edit-long-caret",
+    ];
+    for name in extras {
+        if let Some(ref wanted) = scenario
+            && wanted != name
+        {
+            continue;
+        }
+        let mut state = MediaWindowState::new(
+            MediaWindowSpec::new(0, width, height),
+            PathBuf::from("/tmp"),
+        );
+        state.configure(width, height, 1.0);
+        let mut hover = MediaHover::default();
+        let mut still_for_scene = Some(&still);
+        if name == "media-transport-controls-hover-zoom" {
+            state.empty = false;
+            state.mode = MediaWindowMode::Transport;
+            state.path = audio.to_string_lossy().into_owned();
+            state.apply_position(Some(0.0), Some(2.0));
+            state.controls.visible = true;
+            state.controls.opacity = 1.0;
+            state.hover_zoom = true;
+            hover.zoom = true;
+            still_for_scene = None;
+        } else {
+            state.load(&fixture_path);
+            state.view_w = 0.0;
+            match name {
+                "media-hover-name" => {
+                    state.hover_name = true;
+                    hover.name = true;
+                }
+                "media-hover-zoom" => {
+                    state.hover_zoom = true;
+                    hover.zoom = true;
+                }
+                "media-edit-name" => {
+                    state.path = "/tmp/fixtures/media/still.png".into();
+                    state.begin_edit();
+                }
+                "media-edit-long-name" => {
+                    state.path = "/tmp/fixtures/media/a-very-long-media-file-name-for-footer-ellipsis-checks-that-scrolls-past-the-editor-slot-overflow.png".into();
+                    state.begin_edit();
+                }
+                "media-edit-caret" => {
+                    state.path = "/tmp/fixtures/media/still.png".into();
+                    state.begin_edit();
+                    state.edit_move_home(false);
+                }
+                "media-edit-long-caret" => {
+                    state.path = "/tmp/fixtures/media/a-very-long-media-file-name-for-footer-ellipsis-checks-that-scrolls-past-the-editor-slot-overflow.png".into();
+                    state.begin_edit();
+                    state.edit_move_end(false);
+                }
+                _ => {}
+            }
+        }
+        let input = MediaRenderInput {
+            state: &state,
+            style: &style,
+            ui: &ui,
+            still: still_for_scene,
+            hover,
+            width,
+            height,
+        };
+        let bytes = render_media_png(&input, RenderTarget::new(width, height, 2.0))?;
+        let path = out.join(format!("{name}.png"));
+        std::fs::write(&path, bytes)?;
+        println!("{}", path.display());
+    }
     Ok(())
 }

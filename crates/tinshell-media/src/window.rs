@@ -256,6 +256,9 @@ pub struct MediaWindowState {
     pub editing: bool,
     pub edit_text: String,
     pub edit_committed_len: usize,
+    pub edit_cursor: usize,
+    pub edit_anchor: Option<usize>,
+    pub edit_dragging: bool,
     autofill: PathAutofill,
     home: PathBuf,
     pub animation: Option<AnimatedPlayer>,
@@ -296,6 +299,9 @@ impl MediaWindowState {
             editing: false,
             edit_text: String::new(),
             edit_committed_len: 0,
+            edit_cursor: 0,
+            edit_anchor: None,
+            edit_dragging: false,
             autofill: PathAutofill::new(home.clone()),
             home,
             animation: None,
@@ -803,41 +809,218 @@ impl MediaWindowState {
         self.apply_scrub_rate(start)
     }
 
+    fn edit_char_count(&self) -> usize {
+        self.edit_text.chars().count()
+    }
+
+    fn edit_byte_index(&self, char_index: usize) -> usize {
+        self.edit_text
+            .char_indices()
+            .nth(char_index)
+            .map(|(index, _)| index)
+            .unwrap_or(self.edit_text.len())
+    }
+
+    /// Ordered selection endpoints in character indices.
+    pub fn edit_selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.edit_anchor?;
+        if anchor == self.edit_cursor {
+            None
+        } else if anchor < self.edit_cursor {
+            Some((anchor, self.edit_cursor))
+        } else {
+            Some((self.edit_cursor, anchor))
+        }
+    }
+
+    fn edit_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.edit_selection() else {
+            return false;
+        };
+        let start_byte = self.edit_byte_index(start);
+        let end_byte = self.edit_byte_index(end);
+        self.edit_text.replace_range(start_byte..end_byte, "");
+        self.edit_cursor = start;
+        self.edit_anchor = None;
+        true
+    }
+
+    fn edit_sync_committed(&mut self) {
+        self.edit_committed_len = self.edit_char_count();
+        let current = self.edit_text.clone();
+        self.autofill.on_input(&current);
+    }
+
     pub fn begin_edit(&mut self) -> bool {
         if self.torn || self.path.is_empty() {
             return false;
         }
         self.editing = true;
         self.edit_text = self.path.clone();
-        self.edit_committed_len = self.edit_text.chars().count();
+        self.edit_committed_len = self.edit_char_count();
+        self.edit_cursor = self.edit_committed_len;
+        // Gtk.Entry select-all on open: the next typed character replaces
+        // the whole path.
+        self.edit_anchor = Some(0);
+        self.edit_dragging = false;
         self.autofill.reset();
         true
     }
 
     pub fn edit_input(&mut self, text: &str) {
         self.edit_text = text.to_string();
+        self.edit_committed_len = self.edit_char_count();
+        self.edit_cursor = self.edit_committed_len;
+        self.edit_anchor = None;
+        self.edit_dragging = false;
         self.autofill.on_input(text);
+    }
+
+    fn edit_apply_autofill(&mut self, result: AutofillResult) {
+        self.edit_text = result.text;
+        self.edit_committed_len = result.committed_len.min(self.edit_char_count());
+        self.edit_cursor = self.edit_char_count();
+        self.edit_anchor =
+            (self.edit_committed_len < self.edit_cursor).then_some(self.edit_committed_len);
+        self.edit_dragging = false;
+    }
+
+    pub fn edit_select_all(&mut self) {
+        if !self.editing {
+            return;
+        }
+        self.edit_anchor = Some(0);
+        self.edit_cursor = self.edit_char_count();
+        self.edit_committed_len = self.edit_cursor;
     }
 
     pub fn edit_push(&mut self, text: &str) {
         if !self.editing {
             return;
         }
-        self.edit_text.push_str(text);
-        let current = self.edit_text.clone();
-        self.autofill.on_input(&current);
+        self.edit_delete_selection();
+        let index = self.edit_byte_index(self.edit_cursor);
+        self.edit_text.insert_str(index, text);
+        self.edit_cursor += text.chars().count();
+        self.edit_anchor = None;
+        self.edit_dragging = false;
+        self.edit_sync_committed();
     }
 
     pub fn edit_backspace(&mut self) -> bool {
         if !self.editing {
             return false;
         }
-        if self.edit_text.pop().is_none() {
+        if self.edit_delete_selection() {
+            self.edit_sync_committed();
+            return true;
+        }
+        if self.edit_cursor == 0 {
             return false;
         }
-        let current = self.edit_text.clone();
-        self.autofill.on_input(&current);
+        self.edit_cursor -= 1;
+        let index = self.edit_byte_index(self.edit_cursor);
+        self.edit_text.remove(index);
+        self.edit_anchor = None;
+        self.edit_sync_committed();
         true
+    }
+
+    pub fn edit_delete(&mut self) -> bool {
+        if !self.editing {
+            return false;
+        }
+        if self.edit_delete_selection() {
+            self.edit_sync_committed();
+            return true;
+        }
+        if self.edit_cursor >= self.edit_char_count() {
+            return false;
+        }
+        let index = self.edit_byte_index(self.edit_cursor);
+        self.edit_text.remove(index);
+        self.edit_anchor = None;
+        self.edit_sync_committed();
+        true
+    }
+
+    fn edit_move_to(&mut self, target: usize, extend: bool) {
+        let target = target.min(self.edit_char_count());
+        if extend {
+            self.edit_anchor = Some(self.edit_anchor.unwrap_or(self.edit_cursor));
+            self.edit_cursor = target;
+        } else {
+            self.edit_cursor = target;
+            self.edit_anchor = None;
+        }
+        self.edit_dragging = false;
+        self.edit_sync_committed();
+    }
+
+    pub fn edit_move_left(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        if !extend && let Some((start, _)) = self.edit_selection() {
+            self.edit_move_to(start, false);
+            return;
+        }
+        let target = self.edit_cursor.saturating_sub(1);
+        self.edit_move_to(target, extend);
+    }
+
+    pub fn edit_move_right(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        if !extend && let Some((_, end)) = self.edit_selection() {
+            self.edit_move_to(end, false);
+            return;
+        }
+        let target = (self.edit_cursor + 1).min(self.edit_char_count());
+        self.edit_move_to(target, extend);
+    }
+
+    pub fn edit_move_home(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        self.edit_move_to(0, extend);
+    }
+
+    pub fn edit_move_end(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        let end = self.edit_char_count();
+        self.edit_move_to(end, extend);
+    }
+
+    /// Pointer press inside the filename entry: place the cursor and anchor a
+    /// new selection drag.
+    pub fn edit_pointer_press(&mut self, index: usize) {
+        if !self.editing {
+            return;
+        }
+        let index = index.min(self.edit_char_count());
+        self.edit_cursor = index;
+        self.edit_anchor = Some(index);
+        self.edit_dragging = true;
+        self.edit_committed_len = self.edit_char_count();
+    }
+
+    pub fn edit_pointer_drag(&mut self, index: usize) {
+        if !self.editing || !self.edit_dragging {
+            return;
+        }
+        self.edit_cursor = index.min(self.edit_char_count());
+    }
+
+    pub fn edit_pointer_release(&mut self) {
+        self.edit_dragging = false;
+        if self.edit_anchor == Some(self.edit_cursor) {
+            self.edit_anchor = None;
+        }
     }
 
     pub fn edit_tab(&mut self, shift: bool) -> Option<AutofillResult> {
@@ -845,15 +1028,13 @@ impl MediaWindowState {
             return None;
         }
         let result = self.autofill.on_tab(&self.edit_text, shift)?;
-        self.edit_text = result.text.clone();
-        self.edit_committed_len = result.committed_len;
+        self.edit_apply_autofill(result.clone());
         Some(result)
     }
 
     pub fn edit_accept(&mut self) -> Option<AutofillResult> {
         let result = self.autofill.on_accept(&self.edit_text)?;
-        self.edit_text = result.text.clone();
-        self.edit_committed_len = result.committed_len;
+        self.edit_apply_autofill(result.clone());
         Some(result)
     }
 
@@ -862,6 +1043,8 @@ impl MediaWindowState {
             return EditOutcome::Unchanged;
         }
         self.editing = false;
+        self.edit_dragging = false;
+        self.edit_anchor = None;
         let text = self.edit_text.trim().to_string();
         self.autofill.reset();
         if !commit || text.is_empty() || text == self.path {
@@ -1176,6 +1359,49 @@ mod tests {
         assert!(state.begin_edit());
         state.edit_input("~/missing.png");
         assert_eq!(state.end_edit(false), EditOutcome::Unchanged);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filename_editor_selection_model_and_autofill_ghost() {
+        let dir = scratch("edit-model");
+        fs::write(dir.join("alpha.png"), png_bytes()).unwrap();
+        fs::write(dir.join("alpine.png"), png_bytes()).unwrap();
+        let path = dir.join("alpha.png").to_string_lossy().into_owned();
+        let mut state = MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), dir.clone());
+        state.load(&path);
+        assert!(state.begin_edit());
+        let full = state.edit_text.chars().count();
+        assert_eq!(state.edit_selection(), Some((0, full)));
+        assert_eq!(state.edit_cursor, full);
+        state.edit_push("x");
+        assert_eq!(state.edit_text, "x");
+        assert_eq!(state.edit_cursor, 1);
+        assert_eq!(state.edit_selection(), None);
+        state.edit_push("yz");
+        assert_eq!(state.edit_text, "xyz");
+        state.edit_move_left(false);
+        assert_eq!(state.edit_cursor, 2);
+        state.edit_move_home(true);
+        assert_eq!(state.edit_selection(), Some((0, 2)));
+        state.edit_push("q");
+        assert_eq!(state.edit_text, "qz");
+        assert_eq!(state.edit_cursor, 1);
+        state.edit_delete();
+        assert_eq!(state.edit_text, "q");
+
+        let prefix = format!("{}/al", dir.display());
+        state.edit_input(&prefix);
+        let result = state.edit_tab(false).expect("alpha candidate");
+        let chars = state.edit_text.chars().count();
+        assert_eq!(state.edit_text, path);
+        assert!(result.committed_len < chars);
+        assert_eq!(state.edit_selection(), Some((result.committed_len, chars)));
+        state.edit_push("x");
+        assert_eq!(state.edit_text, format!("{}/alx", dir.display()));
+        assert_eq!(state.edit_cursor, state.edit_text.chars().count());
+        assert_eq!(state.edit_selection(), None);
+        assert!(state.end_edit(false) == EditOutcome::Unchanged);
         let _ = fs::remove_dir_all(dir);
     }
 
