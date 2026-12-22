@@ -60,7 +60,7 @@ const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
 const PANE_BUTTON_PAD_X: f64 = 10.0;
 const PANE_BUTTON_PAD_Y: f64 = 3.0;
 const ACTION_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
-const PANE_BUTTON_MIN_HEIGHT: f64 = 34.0;
+const PANE_BUTTON_MIN_HEIGHT: f64 = 30.0;
 const WINDOW_RADIUS: f64 = 12.0;
 const PREVIEW_GLYPH_BACK: &str = "\u{f004d}";
 const PREVIEW_GLYPH_FWD: &str = "\u{f0054}";
@@ -2215,7 +2215,7 @@ mod tests {
         folder.select(Some(0));
         let layout = compute_layout(&folder);
         let button = layout.preview.unwrap().open_button.unwrap();
-        assert_eq!((button.width, button.height), (52.0, 34.0));
+        assert_eq!((button.width, button.height), (52.0, 30.0));
     }
 
     #[test]
