@@ -178,7 +178,12 @@ pub fn list_dir(dir: &str) -> Result<Vec<DirEntry>, String> {
 
 /// List a directory and stop early when `cancel` is set.
 pub fn list_dir_cancellable(dir: &str, cancel: &AtomicBool) -> Result<Vec<DirEntry>, ListError> {
-    let read = fs::read_dir(dir).map_err(|error| ListError::Failed(friendly_error_for(&error)))?;
+    let read = fs::read_dir(dir).map_err(|error| {
+        ListError::Failed(friendly_error(&format!(
+            "Error opening directory '{dir}': {}",
+            io_error_message(&error)
+        )))
+    })?;
     let mut items = Vec::new();
     for entry in read {
         if cancel.load(AtomicOrdering::Relaxed) {
@@ -719,14 +724,17 @@ pub fn friendly_error(message: &str) -> String {
     }
 }
 
-pub fn friendly_error_for(error: &std::io::Error) -> String {
-    let text = match error.kind() {
+fn io_error_message(error: &std::io::Error) -> String {
+    match error.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
         std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
         std::io::ErrorKind::AlreadyExists => "File exists".to_string(),
         _ => error.to_string(),
-    };
-    friendly_error(&text)
+    }
+}
+
+pub fn friendly_error_for(error: &std::io::Error) -> String {
+    friendly_error(&io_error_message(error))
 }
 
 fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -1168,7 +1176,12 @@ mod tests {
             format!("{path}/missing")
         );
         let missing = list_dir(&format!("{path}/missing")).unwrap_err();
-        assert_eq!(missing, "No such file or directory");
+        let expected: String =
+            format!("Error opening directory '{path}/missing': No such file or directory")
+                .chars()
+                .take(140)
+                .collect();
+        assert_eq!(missing, expected);
         let _ = fs::remove_dir_all(dir);
     }
 

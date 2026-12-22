@@ -596,7 +596,7 @@ impl FilesApp {
         let Some(window) = self.registry.get(window_id) else {
             return;
         };
-        let body_right = window.width.max(520.0);
+        let body_right = crate::render::window_width(window);
         let asked = (body_right - x - 1.0 - PANED_STRIP).max(0.0);
         let preview_store = &mut self.preview_store;
         let Some(window) = self.registry.get_mut(window_id) else {
@@ -942,10 +942,15 @@ impl WindowApplication for FilesApp {
             .iter()
             .filter(|window| !window.destroyed)
             .map(|window| {
-                WindowBinding::new(
-                    format!("files-{}", window.id),
-                    window.frame.window_spec(identity, WindowAppId::Files),
-                )
+                let spec = tinshell_window::WindowSpec::xdg(
+                    identity.app_id(WindowAppId::Files),
+                    window.frame.title(),
+                    tinshell_window::WindowSizeRules::pinned(
+                        crate::render::window_width(window).round().max(1.0) as u32,
+                        window.height.round().max(1.0) as u32,
+                    ),
+                );
+                WindowBinding::new(format!("files-{}", window.id), spec)
             })
             .collect()
     }

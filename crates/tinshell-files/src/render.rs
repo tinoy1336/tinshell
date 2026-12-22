@@ -7,7 +7,7 @@ use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{decode_still, fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
-use tinshell_ui::{HitMap, HitRegion, UiStyle, WidgetId};
+use tinshell_ui::{HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
 
 use crate::browser::{
     BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT,
@@ -34,15 +34,15 @@ const PATH_CONTENT_HEIGHT: f64 = 28.0;
 const SEPARATOR_FONT_SIZE: f64 = 11.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
-const HEADER_TITLE_FONT_SIZE: f64 = 21.0;
-const HEADER_TITLE_LINE_HEIGHT: f64 = 23.333333333333332;
+const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
+const HEADER_BASELINE_NUDGE: f64 = 0.25;
 const COLUMN_TITLE_HEIGHT: f64 = 30.0;
 const COLUMN_TITLE_PAD_Y: f64 = 3.0;
 const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const COLUMN_TITLE_SPACING: f64 = 6.0;
 const COLUMN_INDICATOR_WIDTH: f64 = 16.0;
-const SIZE_COLUMN: f64 = 86.0;
-const MODIFIED_COLUMN: f64 = 136.0;
+const HEADER_BUTTON_EXTRA: f64 = 35.0;
+const META_CELL_EXTRA: f64 = 13.0;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const CELL_BORDER_LEFT: f64 = 1.0;
@@ -59,7 +59,8 @@ const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
 const PANE_BUTTON_PAD_X: f64 = 10.0;
 const PANE_BUTTON_PAD_Y: f64 = 3.0;
-const ACTION_FONT_SIZE: f64 = 23.333333333333332;
+const ACTION_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE;
+const PANE_BUTTON_MIN_HEIGHT: f64 = 34.0;
 const WINDOW_RADIUS: f64 = 12.0;
 const PREVIEW_GLYPH_BACK: &str = "\u{f004d}";
 const PREVIEW_GLYPH_FWD: &str = "\u{f0054}";
@@ -364,10 +365,94 @@ fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -
     })
 }
 
+/// Natural window width: the configured size grows to fit the unellipsized
+/// status line, matching GtkWindow's natural minimum at live font metrics.
+pub fn window_width(window: &BrowserWindow) -> f64 {
+    let style = UiStyle::builtin();
+    let (_, metrics) = measure_canvas(|canvas| {
+        text_layout(
+            canvas,
+            &style,
+            STATUS_FONT_SIZE,
+            Paint::new(1.0, 1.0, 1.0, 1.0),
+            TextStyleWeight::Normal,
+            &window.status_text(),
+        )
+    });
+    let status = natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE;
+    let configured = window
+        .width
+        .max(window.frame.spec().default_width)
+        .max(520.0);
+    configured.max(status)
+}
+
+fn header_title_width(style: &UiStyle, title: &str) -> f64 {
+    // Live Gtk column header buttons measure 34 px beyond the sorted title
+    // and 35 px beyond the unsorted ones.
+    let extra = if title == "name" {
+        34.0
+    } else {
+        HEADER_BUTTON_EXTRA
+    };
+    text_width(style, HEADER_TITLE_FONT_SIZE, title, TextStyleWeight::Bold) + extra
+}
+
+fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
+    let style = UiStyle::builtin();
+    let visible = if window.rows.is_empty() {
+        Vec::new()
+    } else {
+        window.policy.visible_columns()
+    };
+    let name = header_title_width(&style, "name");
+    let size = if visible.contains(&SortKey::Size) {
+        let header = header_title_width(&style, "size");
+        let cells = window
+            .rows
+            .iter()
+            .map(listing_size_text)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                text_width(
+                    &style,
+                    window.style.meta_size,
+                    &text,
+                    TextStyleWeight::Normal,
+                ) + META_CELL_EXTRA
+            })
+            .fold(0.0_f64, f64::max);
+        header.max(cells)
+    } else {
+        0.0
+    };
+    let modified = if visible.contains(&SortKey::Modified) {
+        let header = header_title_width(&style, "modified");
+        let cells = window
+            .rows
+            .iter()
+            .map(listing_modified_text)
+            .filter(|text| !text.is_empty())
+            .map(|text| {
+                text_width(
+                    &style,
+                    window.style.meta_size,
+                    &text,
+                    TextStyleWeight::Normal,
+                ) + META_CELL_EXTRA
+            })
+            .fold(0.0_f64, f64::max);
+        header.max(cells)
+    } else {
+        0.0
+    };
+    (name, size, modified)
+}
+
 /// Compute frame geometry for one browser window.
 pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
     let style = UiStyle::builtin();
-    let width = window.width.max(520.0);
+    let width = window_width(window);
     let height = window.height.max(360.0);
     let surface = Rect::new(0.0, 0.0, width, height);
     let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
@@ -453,7 +538,19 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
             ));
         } else {
             let stored = window.preview.width.max(0.0);
-            let position = (body.right() - stored - PANED_HANDLE_STRIP).max(1.0);
+            let (name_min, size_width, modified_width) = meta_column_widths(window);
+            let list_min = name_min + size_width + modified_width;
+            let base_width = window.frame.spec().default_width.max(520.0);
+            let min_position = list_min + PANED_HANDLE_STRIP;
+            let seed = (base_width - stored - PANED_HANDLE_STRIP).max(min_position);
+            // Gtk.Paned scales its divider proportionally when the window
+            // grows to its natural width after a long status line lands.
+            let position = if (width - base_width).abs() > 0.001 && base_width > 0.0 {
+                (seed * width / base_width).round()
+            } else {
+                seed
+            };
+            let position = position.clamp(1.0, (body.right() - 1.0).max(1.0));
             let outer = Rect::new(
                 position,
                 body.y,
@@ -483,16 +580,7 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
             ));
         }
     }
-    let columns = list.map(|rect| {
-        compute_columns(
-            rect,
-            if window.rows.is_empty() {
-                Vec::new()
-            } else {
-                window.policy.visible_columns()
-            },
-        )
-    });
+    let columns = list.map(|rect| compute_columns(rect, window));
     let status = Rect::new(0.0, height - STATUS_HEIGHT, width, STATUS_HEIGHT);
     BrowserLayout {
         surface,
@@ -541,15 +629,7 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
             }
         }
     }
-    let mut total = 0.0;
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            total += 2.0;
-        }
-        total += entry.3;
-    }
-    let offset = (total - area.width).max(0.0);
-    let mut x = area.x - offset;
+    let mut x = area.x;
     let mut placements = Vec::new();
     for (index, (label, target, current, width)) in entries.into_iter().enumerate() {
         if index > 0 {
@@ -567,43 +647,30 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
     placements
 }
 
-fn compute_columns(listing: Rect, visible: Vec<SortKey>) -> ColumnLayout {
+fn compute_columns(listing: Rect, window: &BrowserWindow) -> ColumnLayout {
     let header = Rect::new(listing.x, listing.y, listing.width, COLUMN_HEADER_HEIGHT);
-    let has_modified = visible.contains(&SortKey::Modified);
-    let has_size = visible.contains(&SortKey::Size);
-    let modified_width = if has_modified { MODIFIED_COLUMN } else { 0.0 };
-    let size_width = if has_size { SIZE_COLUMN } else { 0.0 };
-    // The name column expands and never collapses below its header title;
-    // meta columns keep their natural widths and clip at the list edge.
-    let style = UiStyle::builtin();
-    let name_header_min = 2.0 * COLUMN_TITLE_PAD_X
-        + text_width(
-            &style,
-            HEADER_TITLE_FONT_SIZE,
-            "name",
-            TextStyleWeight::Bold,
-        )
-        + COLUMN_TITLE_SPACING
-        + COLUMN_INDICATOR_WIDTH;
-    let name_width = (listing.width - size_width - modified_width).max(name_header_min);
+    let (name_min, size_width, modified_width) = meta_column_widths(window);
+    let has_size = size_width > 0.0;
+    let has_modified = modified_width > 0.0;
+    let name_width = (listing.width - size_width - modified_width).max(name_min);
     let row_top = listing.y + COLUMN_HEADER_HEIGHT;
     let row_height = (listing.height - COLUMN_HEADER_HEIGHT).max(0.0);
     let size_column =
-        has_size.then(|| Rect::new(listing.x + name_width, row_top, SIZE_COLUMN, row_height));
+        has_size.then(|| Rect::new(listing.x + name_width, row_top, size_width, row_height));
     let modified_column = has_modified.then(|| {
         Rect::new(
             listing.x + name_width + size_width,
             row_top,
-            MODIFIED_COLUMN,
+            modified_width,
             row_height,
         )
     });
     let name_column = Rect::new(listing.x, row_top, name_width, row_height);
     let name_header = Rect::new(listing.x, listing.y, name_width, COLUMN_HEADER_HEIGHT);
     let size_header =
-        size_column.map(|rect| Rect::new(rect.x, listing.y, SIZE_COLUMN, COLUMN_HEADER_HEIGHT));
+        size_column.map(|rect| Rect::new(rect.x, listing.y, size_width, COLUMN_HEADER_HEIGHT));
     let modified_header = modified_column
-        .map(|rect| Rect::new(rect.x, listing.y, MODIFIED_COLUMN, COLUMN_HEADER_HEIGHT));
+        .map(|rect| Rect::new(rect.x, listing.y, modified_width, COLUMN_HEADER_HEIGHT));
     ColumnLayout {
         header,
         name_header,
@@ -652,7 +719,7 @@ fn compute_preview_layout(
         });
         (
             natural_width(&label_metrics) + 2.0 * PANE_BUTTON_PAD_X,
-            natural_height(&label_metrics) + 2.0 * PANE_BUTTON_PAD_Y,
+            (natural_height(&label_metrics) + 2.0 * PANE_BUTTON_PAD_Y).max(PANE_BUTTON_MIN_HEIGHT),
         )
     } else {
         (0.0, 0.0)
@@ -846,7 +913,6 @@ fn draw_header(
         draw_path_entry(canvas, window, layout, ui_style);
     } else {
         draw_path_segments(canvas, window, layout, ui_style);
-        draw_path_scrollbar(canvas, layout);
     }
 }
 
@@ -936,31 +1002,6 @@ fn draw_path_segments(
     let _ = cr.restore();
 }
 
-fn draw_path_scrollbar(canvas: &Canvas, layout: &BrowserLayout) {
-    let total: f64 = layout
-        .segments
-        .iter()
-        .enumerate()
-        .map(|(index, segment)| segment.rect.width + if index > 0 { 2.0 } else { 0.0 })
-        .sum();
-    if total <= layout.path_area.width || layout.segments.is_empty() {
-        return;
-    }
-    let track = Rect::new(
-        layout.path_area.x,
-        layout.path_area.y + HEADER_CONTENT_HEIGHT - 2.0,
-        layout.path_area.width,
-        2.0,
-    );
-    let length = (track.width * track.width / total).floor().max(2.0);
-    let max_offset = (total - track.width).max(1.0);
-    let value = (total - track.width).max(0.0);
-    let travel = (track.width - length).max(0.0);
-    let offset = ((value / max_offset) * travel).floor();
-    let thumb = Rect::new(track.x + offset, track.y, length.min(track.width), 2.0);
-    draw_overlay_scrollbar(canvas, thumb, true);
-}
-
 fn draw_path_entry(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -1032,7 +1073,7 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
         draw_layout_at(canvas, rect.x, rect.y, &empty_layout);
         return;
     }
-    let columns = compute_columns(list, window.policy.visible_columns());
+    let columns = compute_columns(list, window);
     draw_column_titles(canvas, window, &columns, ui_style);
     let cr = canvas.context();
     let _ = cr.save();
@@ -1114,7 +1155,8 @@ fn draw_column_titles(
             TextStyleWeight::Bold,
             title,
         );
-        let y = label.y - (metrics.logical_height - HEADER_TITLE_LINE_HEIGHT) * 0.5;
+        let y = label.y + ((label.height - natural_height(&metrics)) * 0.5).floor()
+            - HEADER_BASELINE_NUDGE;
         draw_layout_hclip(canvas, label.x, y, &layout);
         if sorted {
             let icon_x = label.x + natural_width(&metrics) + COLUMN_TITLE_SPACING;
@@ -1239,7 +1281,9 @@ fn draw_row_content(
             size: window.style.font_size,
             colour: window.style.ink,
             weight: TextStyleWeight::Normal,
-            wrap_width: Some(name_width),
+            // Gtk gives the label a whole-pixel allocation; the half pixel
+            // keeps ellipsis fitting on the same glyph it chooses.
+            wrap_width: Some(name_width + 0.5),
             ellipsize: true,
         },
     );
@@ -1353,6 +1397,19 @@ fn draw_list_scrollbar(canvas: &Canvas, window: &BrowserWindow, list: Rect) {
     draw_overlay_scrollbar(canvas, thumb, false);
 }
 
+fn preview_detail_label_width(
+    ui_style: &UiStyle,
+    note_size: f64,
+    details: &[crate::preview::DetailRow],
+) -> f64 {
+    let advance = (text_width(ui_style, note_size, "000000", TextStyleWeight::Normal) / 6.0).ceil();
+    let cap = advance * 6.0;
+    details
+        .iter()
+        .map(|row| text_width(ui_style, note_size, &row.label, TextStyleWeight::Normal).min(cap))
+        .fold(0.0_f64, f64::max)
+}
+
 fn draw_preview(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -1404,24 +1461,23 @@ fn draw_preview(
             )
         });
         let row_height = natural_height(&row_metrics);
-        let label_width = window
-            .preview
-            .details
-            .iter()
-            .map(|row| text_width(ui_style, note_size, &row.label, TextStyleWeight::Normal))
-            .fold(0.0_f64, f64::max);
+        let label_width = preview_detail_label_width(ui_style, note_size, &window.preview.details);
         let value_x = details.x + label_width + PANE_DETAILS_COLUMN_SPACING;
         let value_width = (details.right() - value_x).max(0.0);
         for (index, row) in window.preview.details.iter().enumerate() {
             let y = details.y + index as f64 * (row_height + PANE_DETAILS_ROW_SPACING);
             let label_rect = Rect::new(details.x, y, label_width, row_height);
-            let (label_layout, label_metrics) = text_layout(
+            let (label_layout, label_metrics) = styled_layout(
                 canvas,
                 ui_style,
-                note_size,
-                window.style.ink.with_alpha(0.45),
-                TextStyleWeight::Normal,
                 &row.label,
+                LayoutSpec {
+                    size: note_size,
+                    colour: window.style.ink.with_alpha(0.45),
+                    weight: TextStyleWeight::Normal,
+                    wrap_width: Some(label_width),
+                    ellipsize: true,
+                },
             );
             draw_aligned(canvas, label_rect, &label_layout, &label_metrics, 0.0, 0.5);
             let value_rect = Rect::new(value_x, y, value_width, row_height);
@@ -1450,12 +1506,7 @@ fn draw_preview(
             TextStyleWeight::SemiBold,
             "open",
         );
-        let label = Rect::new(
-            button.x + PANE_BUTTON_PAD_X,
-            button.y + PANE_BUTTON_PAD_Y,
-            natural_width(&metrics),
-            natural_height(&metrics),
-        );
+        let label = Rect::new(button.x, button.y, button.width, button.height);
         draw_aligned(canvas, label, &button_layout, &metrics, 0.5, 0.5);
     }
 }
@@ -1538,10 +1589,10 @@ fn draw_preview_view(
             {
                 let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
                 let top = Rect::new(
-                    fitted.x,
+                    fitted.x.floor(),
                     view.y,
-                    fitted.width,
-                    fitted.height.min(view.height),
+                    fitted.width.round().max(1.0),
+                    fitted.height.round().min(view.height),
                 );
                 paint_image(canvas, &surface, top, 1.0);
             }
@@ -1578,7 +1629,7 @@ pub fn render_browser_surface(
     scale: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     HeadlessSurface::render(
-        RenderTarget::new(window.width.max(520.0), window.height.max(360.0), scale),
+        RenderTarget::new(window_width(window), window.height.max(360.0), scale),
         |canvas| draw_browser(canvas, window),
     )
 }
@@ -1586,7 +1637,7 @@ pub fn render_browser_surface(
 /// Render one browser frame as PNG bytes.
 pub fn render_browser_png(window: &BrowserWindow, scale: f64) -> Result<Vec<u8>, UiError> {
     HeadlessSurface::render_png(
-        RenderTarget::new(window.width.max(520.0), window.height.max(360.0), scale),
+        RenderTarget::new(window_width(window), window.height.max(360.0), scale),
         |canvas| draw_browser(canvas, window),
     )
 }
@@ -1594,7 +1645,7 @@ pub fn render_browser_png(window: &BrowserWindow, scale: f64) -> Result<Vec<u8>,
 #[cfg(test)]
 fn render_rgba(window: &BrowserWindow, scale: f64) -> (i32, i32, usize, Vec<u8>) {
     let surface = HeadlessSurface::render(
-        RenderTarget::new(window.width.max(520.0), window.height.max(360.0), scale),
+        RenderTarget::new(window_width(window), window.height.max(360.0), scale),
         |canvas| draw_browser(canvas, window),
     )
     .unwrap();
@@ -1776,8 +1827,9 @@ mod tests {
         assert_eq!(layout.list, Some(Rect::new(0.0, 45.0, 612.0, 319.0)));
         assert_eq!(layout.status, Rect::new(0.0, 364.0, 620.0, 26.0));
         let columns = layout.columns.unwrap();
-        assert_eq!(columns.modified_column.unwrap().width, MODIFIED_COLUMN);
-        assert_eq!(columns.size_column.unwrap().width, SIZE_COLUMN);
+        assert_eq!(columns.modified_column.unwrap().width, 99.0);
+        assert_eq!(columns.size_column.unwrap().width, 68.0);
+        assert_eq!(columns.name_column.width, 612.0 - 68.0 - 99.0);
         assert_eq!(
             row_rect(layout.list.unwrap(), 0, 0.0),
             Rect::new(2.0, 75.0, 608.0, 46.0)
@@ -1982,17 +2034,22 @@ mod tests {
         narrow.rerender();
         let layout = compute_layout(&narrow);
         let list = layout.list.unwrap();
-        assert_eq!(list.width, 193.0);
         let columns = layout.columns.as_ref().unwrap();
         assert!(columns.name_column.width > 0.0);
         assert!(columns.name_header.width > 0.0);
+        assert_eq!(
+            list.width,
+            columns.name_column.width
+                + columns.size_column.unwrap().width
+                + columns.modified_column.unwrap().width
+        );
         assert_eq!(
             columns.size_column.unwrap().x,
             list.x + columns.name_column.width
         );
         assert_eq!(
             columns.modified_column.unwrap().x,
-            list.x + columns.name_column.width + SIZE_COLUMN
+            list.x + columns.name_column.width + columns.size_column.unwrap().width
         );
         assert_eq!(columns.name_column.right(), columns.size_column.unwrap().x);
         assert_eq!(
@@ -2069,7 +2126,8 @@ mod tests {
         window.path = "/tmp/demo/a-very-long-folder-name-that-overflows-the-slot".into();
         window.path_bar.set_path(window.path.clone());
         let deep = compute_layout(&window);
-        assert!(deep.segments.last().unwrap().rect.right() <= deep.path_area.right());
+        assert_eq!(deep.segments[0].rect.x, deep.path_area.x);
+        assert!(deep.segments.last().unwrap().rect.right() > deep.path_area.right());
         let deep_hits = deep.hit_map(&window);
         assert_ne!(
             deep_hits.hit(point(deep.path_area.right() - 2.0, deep.path_area.y + 4.0)),
@@ -2105,6 +2163,177 @@ mod tests {
         assert_eq!(
             hits.hit(point(edit_layout.path_area.x + 4.0, 20.0)),
             Some(WidgetId(9))
+        );
+    }
+    #[test]
+    fn live_96dpi_header_columns_and_preview_caps_match_live_metrics() {
+        assert_eq!(HEADER_TITLE_FONT_SIZE, LIVE_INHERITED_FONT_SIZE * 0.9);
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.items = vec![DirEntry {
+            name: "00-photo.png".into(),
+            display_name: "00-photo.png".into(),
+            path: "/tmp/demo/00-photo.png".into(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: 10 * 1024,
+            modified_ms: 0,
+        }];
+        window.rerender();
+        let layout = compute_layout(&window);
+        let columns = layout.columns.unwrap();
+        assert_eq!(columns.size_column.unwrap().width, 76.0);
+        assert_eq!(columns.modified_column.unwrap().width, 93.0);
+        assert_eq!(columns.name_column.width, 612.0 - 76.0 - 93.0);
+
+        let rows = vec![
+            crate::preview::DetailRow {
+                label: "dimensions".into(),
+                value: "1600 × 1000".into(),
+            },
+            crate::preview::DetailRow {
+                label: "modified".into(),
+                value: "1 Jan 2026 00:00".into(),
+            },
+        ];
+        assert_eq!(
+            preview_detail_label_width(&UiStyle::builtin(), 13.0, &rows),
+            48.0
+        );
+
+        let mut options = sample_options();
+        options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 260,
+        };
+        let mut folder = BrowserWindow::new(9, "/tmp/demo", options);
+        folder.items = sample_entries();
+        folder.rerender();
+        folder.select(Some(0));
+        let layout = compute_layout(&folder);
+        let button = layout.preview.unwrap().open_button.unwrap();
+        assert_eq!((button.width, button.height), (52.0, 34.0));
+    }
+
+    #[test]
+    fn window_expands_for_long_status_and_preview_split_matches_live() {
+        let mut options = sample_options();
+        options.preview_settings = PreviewSettings {
+            enabled: true,
+            mode: PreviewMode::Pane,
+            width: 409,
+        };
+        let mut window = BrowserWindow::new(8, "/tmp/demo", options);
+        let mut items = vec![DirEntry {
+            name: "00-photo-landscape-very-long-descriptive-filename-for-preview-testing.png".into(),
+            display_name:
+                "00-photo-landscape-very-long-descriptive-filename-for-preview-testing.png".into(),
+            path: "/tmp/demo/00-photo-landscape-very-long-descriptive-filename-for-preview-testing.png"
+                .into(),
+            kind: crate::fs::EntryKind::File,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            hidden: false,
+            size: 10 * 1024,
+            modified_ms: 0,
+        }];
+        for index in 1..20 {
+            items.push(DirEntry {
+                name: format!("file-{index:02}.txt"),
+                display_name: format!("file-{index:02}.txt"),
+                path: format!("/tmp/demo/file-{index:02}.txt"),
+                kind: crate::fs::EntryKind::File,
+                is_dir: false,
+                is_symlink: false,
+                is_executable: false,
+                hidden: false,
+                size: 1,
+                modified_ms: 0,
+            });
+        }
+        window.items = items;
+        window.free_space = Some(crate::fs::FreeSpace {
+            free: 7_086_000_000,
+            total: 8_589_934_592,
+        });
+        window.rerender();
+        window.select(Some(0));
+        let width = window_width(&window);
+        let status = window.status_text();
+        let (_, metrics) = measure_canvas(|canvas| {
+            text_layout(
+                canvas,
+                &UiStyle::builtin(),
+                STATUS_FONT_SIZE,
+                Paint::new(1.0, 1.0, 1.0, 1.0),
+                TextStyleWeight::Normal,
+                &status,
+            )
+        });
+        assert_eq!(width, natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE);
+        assert!(width > 620.0, "long selection grows the natural window");
+        let layout = compute_layout(&window);
+        assert_eq!(layout.surface.width, width);
+        let png = render_browser_png(&window, 2.0).unwrap();
+        let surface =
+            cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&png)).unwrap();
+        assert_eq!(surface.width(), (width * 2.0).round() as i32);
+
+        let base = 620.0;
+        let list_min = 63.0 + 76.0 + 93.0;
+        let seed = (base - 409.0 - PANED_HANDLE_STRIP).max(list_min + PANED_HANDLE_STRIP);
+        let position = (seed * width / base).round();
+        assert_eq!(layout.divider_x, Some(position - 1.0));
+        assert_eq!(layout.list.unwrap().width, position - PANED_HANDLE_STRIP);
+        assert_eq!(layout.preview.as_ref().unwrap().pane.x, position + 1.0);
+        assert_eq!(
+            layout.preview.as_ref().unwrap().pane.width,
+            width - position - 1.0
+        );
+
+        let mut errored = sample_window(false, 620.0, 390.0);
+        errored.set_error(Some(
+            format!(
+                "Error opening directory '/tmp/{}/missing-directory-does-not-exist': No such file or directory",
+                "example-long-parent-folder/".repeat(3)
+            ),
+        ));
+        assert!(window_width(&errored) > 620.0);
+        let error_layout = compute_layout(&errored);
+        assert_eq!(error_layout.surface.width, window_width(&errored));
+    }
+
+    #[test]
+    fn overflowing_path_bar_keeps_leading_crumbs_and_paints_no_scrollbar() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/tmp/a-very-long-folder-name-that-overflows-the-header-path-slot".into();
+        window.path_bar.set_path(window.path.clone());
+        let layout = compute_layout(&window);
+        assert_eq!(layout.segments[0].rect.x, layout.path_area.x);
+        assert!(layout.segments.last().unwrap().rect.right() > layout.path_area.right());
+        let total: f64 = layout
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| segment.rect.width + if index > 0 { 2.0 } else { 0.0 })
+            .sum();
+        let page = layout.path_area.width;
+        let length = (page * page / total).floor().max(2.0);
+        let max_offset = (total - page).max(1.0);
+        let travel = (page - length).max(0.0);
+        let offset = (((total - page).max(0.0) / max_offset) * travel).floor();
+        let thumb_x = layout.path_area.x + offset + length / 2.0;
+        let image = render_rgba(&window, 1.0);
+        let track_y = layout.path_area.y + HEADER_CONTENT_HEIGHT - 1.0;
+        let card_y = (HEADER_HEIGHT - 2.0).floor();
+        assert_eq!(
+            pixel(&image, thumb_x.floor() as i32, track_y.floor() as i32),
+            pixel(&image, thumb_x.floor() as i32, card_y as i32),
+            "no persistent path scrollbar is painted"
         );
     }
 }
