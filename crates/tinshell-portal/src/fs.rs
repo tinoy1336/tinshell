@@ -1,6 +1,7 @@
 //! File listing, sorting, places and formatting for the chooser.
 
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -304,27 +305,37 @@ pub fn format_bytes_compact(n: u64) -> String {
     }
 }
 
-/// `dd Mon` (with year when it is not this year) date formatting.
+/// `dd Mon` (with year when it is not this year) date formatting in local time.
 pub fn format_date(ms: u64) -> String {
     if ms == 0 {
         return String::new();
     }
-    let now_year = current_year();
-    format_date_in_year(ms, now_year)
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let now_offset = local_offset_seconds(now);
+    let now_year = parts_with_offset(now, now_offset).0;
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_date_with_offset(ms, now_year, offset)
 }
 
 /// Deterministic date formatting for a fixed current year.
 pub fn format_date_in_year(ms: u64, current_year: i64) -> String {
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_date_with_offset(ms, current_year, offset)
+}
+
+/// Format an epoch-millisecond timestamp with an explicit local offset.
+pub fn format_date_with_offset(ms: u64, current_year: i64, offset_seconds: i32) -> String {
     if ms == 0 {
         return String::new();
     }
-    let seconds = (ms / 1000) as i64;
-    let days = seconds.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day, _, _, _) = parts_with_offset((ms / 1000) as i64, offset_seconds);
     let months = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let name = months[(month - 1).clamp(0, 11) as usize];
+    let name = months[(month as usize).saturating_sub(1).min(11)];
     if year == current_year {
         format!("{day:02} {name}")
     } else {
@@ -332,12 +343,143 @@ pub fn format_date_in_year(ms: u64, current_year: i64) -> String {
     }
 }
 
-fn current_year() -> i64 {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
-    civil_from_days(seconds.div_euclid(86_400)).0
+/// Preview modified time in local time, matching the shared media details.
+pub fn format_modified(ms: u64) -> Option<String> {
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_modified_with_offset(ms, offset)
+}
+
+/// Preview modified time with an explicit local offset.
+pub fn format_modified_with_offset(ms: u64, offset_seconds: i32) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let (year, month, day, hour, minute, _) = parts_with_offset((ms / 1000) as i64, offset_seconds);
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let name = months[(month as usize).saturating_sub(1).min(11)];
+    Some(format!("{day:2} {name} {year} {hour:02}:{minute:02}"))
+}
+
+/// Civil date and time in a fixed offset from epoch seconds.
+fn parts_with_offset(seconds: i64, offset_seconds: i32) -> (i64, i64, i64, i64, i64, i64) {
+    let local = seconds + i64::from(offset_seconds);
+    let days = local.div_euclid(86_400);
+    let time = local.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, time / 3600, (time % 3600) / 60, time % 60)
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes(slice.try_into().ok()?))
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(i32::from_be_bytes(slice.try_into().ok()?))
+}
+
+fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    Some(i64::from_be_bytes(slice.try_into().ok()?))
+}
+
+struct TzifBlock {
+    transitions: Vec<i64>,
+    indices: Vec<u8>,
+    offsets: Vec<i32>,
+    is_dst: Vec<u8>,
+}
+
+fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock, usize)> {
+    let header = bytes.get(start..start + 44)?;
+    if &header[0..4] != b"TZif" {
+        return None;
+    }
+    let isutcnt = read_be_u32(header, 20)? as usize;
+    let isstdcnt = read_be_u32(header, 24)? as usize;
+    let leapcnt = read_be_u32(header, 28)? as usize;
+    let timecnt = read_be_u32(header, 32)? as usize;
+    let typecnt = read_be_u32(header, 36)? as usize;
+    let charcnt = read_be_u32(header, 40)? as usize;
+    let mut cursor = start + 44;
+    let mut transitions = Vec::with_capacity(timecnt);
+    for _ in 0..timecnt {
+        transitions.push(if wide {
+            read_be_i64(bytes, cursor)?
+        } else {
+            i64::from(read_be_i32(bytes, cursor)?)
+        });
+        cursor += if wide { 8 } else { 4 };
+    }
+    let indices = bytes.get(cursor..cursor + timecnt)?.to_vec();
+    cursor += timecnt;
+    let mut offsets = Vec::with_capacity(typecnt);
+    let mut is_dst = Vec::with_capacity(typecnt);
+    for _ in 0..typecnt {
+        offsets.push(read_be_i32(bytes, cursor)?);
+        is_dst.push(*bytes.get(cursor + 4)?);
+        cursor += 6;
+    }
+    cursor += charcnt;
+    cursor += leapcnt * if wide { 12 } else { 8 };
+    cursor += isstdcnt + isutcnt;
+    Some((
+        TzifBlock {
+            transitions,
+            indices,
+            offsets,
+            is_dst,
+        },
+        cursor,
+    ))
+}
+
+fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
+    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+        return None;
+    }
+    let block = if matches!(bytes[4], b'2' | b'3') {
+        let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
+        parse_tzif_block(bytes, after_v1, true)?.0
+    } else {
+        parse_tzif_block(bytes, 0, false)?.0
+    };
+    if block.offsets.is_empty() {
+        return None;
+    }
+    let mut chosen = block.is_dst.iter().position(|flag| *flag == 0).unwrap_or(0);
+    for (index, transition) in block.transitions.iter().enumerate() {
+        if *transition <= epoch_secs {
+            if let Some(kind) = block.indices.get(index) {
+                chosen = usize::from(*kind);
+            }
+        } else {
+            break;
+        }
+    }
+    block.offsets.get(chosen).copied()
+}
+
+/// Local timezone offset in seconds at `epoch_secs`, read from the TZif file.
+pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
+    let path = match env::var("TZ") {
+        Ok(value) if value.starts_with(':') => value[1..].to_string(),
+        Ok(value) if value.starts_with('/') => value,
+        Ok(value) if !value.is_empty() => {
+            if value == "UTC" || value == "GMT" {
+                return 0;
+            }
+            format!("/usr/share/zoneinfo/{value}")
+        }
+        _ => "/etc/localtime".to_string(),
+    };
+    fs::read(&path)
+        .ok()
+        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
+        .unwrap_or_default()
 }
 
 // Howard Hinnant's civil-from-days algorithm.
@@ -716,9 +858,23 @@ mod tests {
         assert_eq!(dirname("/"), "/");
         assert_eq!(dirname("/tmp/t"), "/tmp");
         assert_eq!(basename("/tmp/t/notes.txt"), "notes.txt");
-        assert_eq!(format_date_in_year(0, 2026), "");
-        assert_eq!(format_date_in_year(1_735_689_600_000, 2026), "01 Jan 2025");
-        assert_eq!(format_date_in_year(1_735_689_600_000, 2025), "01 Jan");
+        assert_eq!(format_date_with_offset(0, 2026, 0), "");
+        assert_eq!(
+            format_date_with_offset(1_735_689_600_000, 2026, 0),
+            "01 Jan 2025"
+        );
+        assert_eq!(
+            format_date_with_offset(1_735_689_600_000, 2025, 0),
+            "01 Jan"
+        );
+        assert_eq!(
+            format_date_with_offset(1_735_689_600_000, 2026, -25_200),
+            "31 Dec 2024"
+        );
+        assert_eq!(
+            format_modified_with_offset(1_735_689_600_000, -25_200),
+            Some("31 Dec 2024 17:00".to_string())
+        );
     }
 
     #[test]

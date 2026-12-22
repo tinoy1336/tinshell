@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use crate::browser::{BrowserOptions, BrowserWindow, TrashConfig};
-use crate::fs::{DirEntry, EntryKind, FreeSpace, SortPolicy, format_modified};
+use crate::fs::{DirEntry, EntryKind, FreeSpace, SortPolicy, format_modified_with_offset};
 use crate::preview::{
     DetailRow, PREVIEW_GLYPH_FOLDER, PreviewContent, PreviewMode, PreviewSession, PreviewSettings,
 };
@@ -160,7 +160,7 @@ fn apply_preview_content(window: &mut BrowserWindow) {
         },
         DetailRow {
             label: "modified".to_string(),
-            value: format_modified(FIXED_MTIME_MS).unwrap_or_default(),
+            value: format_modified_with_offset(FIXED_MTIME_MS, 0).unwrap_or_default(),
         },
         DetailRow {
             label: "type".to_string(),

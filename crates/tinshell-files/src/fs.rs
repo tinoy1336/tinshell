@@ -2,6 +2,7 @@
 //! operations for the file browser.
 
 use std::cmp::Ordering;
+use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -298,18 +299,30 @@ pub fn format_details_bytes(n: u64) -> String {
     }
 }
 
-/// Format an epoch-millisecond timestamp for a listing column.
+/// Format an epoch-millisecond timestamp for a listing column in local time.
 pub fn format_date(ms: u64) -> String {
-    let year = utc_year(now_ms());
-    format_date_in_year(ms, year)
+    if ms == 0 {
+        return String::new();
+    }
+    let now = now_ms();
+    let now_offset = local_offset_seconds((now / 1000) as i64);
+    let year = parts_with_offset(now, now_offset).0;
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_date_with_offset(ms, year, offset)
 }
 
 /// Format an epoch-millisecond timestamp against a fixed current year.
 pub fn format_date_in_year(ms: u64, current_year: i64) -> String {
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_date_with_offset(ms, current_year, offset)
+}
+
+/// Format an epoch-millisecond timestamp with an explicit local offset.
+pub fn format_date_with_offset(ms: u64, current_year: i64, offset_seconds: i32) -> String {
     if ms == 0 {
         return String::new();
     }
-    let (year, month, day, _, _, _) = utc_parts(ms);
+    let (year, month, day, _, _, _) = parts_with_offset(ms, offset_seconds);
     if year == current_year {
         format!("{day:02} {}", month_name(month))
     } else {
@@ -317,12 +330,18 @@ pub fn format_date_in_year(ms: u64, current_year: i64) -> String {
     }
 }
 
-/// Format a modification time for the preview details pane.
+/// Format a modification time for the preview details pane in local time.
 pub fn format_modified(ms: u64) -> Option<String> {
+    let offset = local_offset_seconds((ms / 1000) as i64);
+    format_modified_with_offset(ms, offset)
+}
+
+/// Format a modification time with an explicit local offset.
+pub fn format_modified_with_offset(ms: u64, offset_seconds: i32) -> Option<String> {
     if ms == 0 {
         return None;
     }
-    let (year, month, day, hour, minute, _) = utc_parts(ms);
+    let (year, month, day, hour, minute, _) = parts_with_offset(ms, offset_seconds);
     Some(format!(
         "{day:2} {} {year} {hour:02}:{minute:02}",
         month_name(month)
@@ -336,8 +355,127 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn utc_year(ms: u64) -> i64 {
-    utc_parts(ms).0
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes(slice.try_into().ok()?))
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(i32::from_be_bytes(slice.try_into().ok()?))
+}
+
+fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice = bytes.get(offset..offset + 8)?;
+    Some(i64::from_be_bytes(slice.try_into().ok()?))
+}
+
+struct TzifBlock {
+    transitions: Vec<i64>,
+    indices: Vec<u8>,
+    offsets: Vec<i32>,
+    is_dst: Vec<u8>,
+}
+
+fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock, usize)> {
+    let header = bytes.get(start..start + 44)?;
+    if &header[0..4] != b"TZif" {
+        return None;
+    }
+    let isutcnt = read_be_u32(header, 20)? as usize;
+    let isstdcnt = read_be_u32(header, 24)? as usize;
+    let leapcnt = read_be_u32(header, 28)? as usize;
+    let timecnt = read_be_u32(header, 32)? as usize;
+    let typecnt = read_be_u32(header, 36)? as usize;
+    let charcnt = read_be_u32(header, 40)? as usize;
+    let mut cursor = start + 44;
+    let mut transitions = Vec::with_capacity(timecnt);
+    for _ in 0..timecnt {
+        transitions.push(if wide {
+            read_be_i64(bytes, cursor)?
+        } else {
+            i64::from(read_be_i32(bytes, cursor)?)
+        });
+        cursor += if wide { 8 } else { 4 };
+    }
+    let indices = bytes.get(cursor..cursor + timecnt)?.to_vec();
+    cursor += timecnt;
+    let mut offsets = Vec::with_capacity(typecnt);
+    let mut is_dst = Vec::with_capacity(typecnt);
+    for _ in 0..typecnt {
+        offsets.push(read_be_i32(bytes, cursor)?);
+        is_dst.push(*bytes.get(cursor + 4)?);
+        cursor += 6;
+    }
+    cursor += charcnt;
+    cursor += leapcnt * if wide { 12 } else { 8 };
+    cursor += isstdcnt + isutcnt;
+    Some((
+        TzifBlock {
+            transitions,
+            indices,
+            offsets,
+            is_dst,
+        },
+        cursor,
+    ))
+}
+
+fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
+    if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
+        return None;
+    }
+    let block = if matches!(bytes[4], b'2' | b'3') {
+        let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
+        parse_tzif_block(bytes, after_v1, true)?.0
+    } else {
+        parse_tzif_block(bytes, 0, false)?.0
+    };
+    if block.offsets.is_empty() {
+        return None;
+    }
+    let mut chosen = block.is_dst.iter().position(|flag| *flag == 0).unwrap_or(0);
+    for (index, transition) in block.transitions.iter().enumerate() {
+        if *transition <= epoch_secs {
+            if let Some(kind) = block.indices.get(index) {
+                chosen = usize::from(*kind);
+            }
+        } else {
+            break;
+        }
+    }
+    block.offsets.get(chosen).copied()
+}
+
+/// Local timezone offset in seconds at `epoch_secs`, read from the TZif file.
+pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
+    let path = match env::var("TZ") {
+        Ok(value) if value.starts_with(':') => value[1..].to_string(),
+        Ok(value) if value.starts_with('/') => value,
+        Ok(value) if !value.is_empty() => {
+            if value == "UTC" || value == "GMT" {
+                return 0;
+            }
+            format!("/usr/share/zoneinfo/{value}")
+        }
+        _ => "/etc/localtime".to_string(),
+    };
+    fs::read(&path)
+        .ok()
+        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
+        .unwrap_or_default()
+}
+
+/// Civil date and time in a fixed offset from epoch milliseconds.
+fn parts_with_offset(ms: u64, offset_seconds: i32) -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = (ms / 1000) as i64 + i64::from(offset_seconds);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let hour = (day_seconds / 3600) as u32;
+    let minute = ((day_seconds % 3600) / 60) as u32;
+    let second = (day_seconds % 60) as u32;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second)
 }
 
 fn month_name(month: u32) -> &'static str {
@@ -360,14 +498,7 @@ fn month_name(month: u32) -> &'static str {
 
 /// Civil UTC date and time from epoch milliseconds.
 fn utc_parts(ms: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let seconds = (ms / 1000) as i64;
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let hour = (day_seconds / 3600) as u32;
-    let minute = ((day_seconds % 3600) / 60) as u32;
-    let second = (day_seconds % 60) as u32;
-    let (year, month, day) = civil_from_days(days);
-    (year, month, day, hour, minute, second)
+    parts_with_offset(ms, 0)
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -1068,12 +1199,30 @@ mod tests {
         assert_eq!(format_bytes(150 * 1024), "150 KiB");
         assert_eq!(format_details_bytes(1536), "1.5 KiB");
         assert_eq!(format_details_bytes(12 * 1024 * 1024), "12 MiB");
-        assert_eq!(format_date_in_year(0, 2026), "");
-        assert_eq!(format_date_in_year(1_735_689_600_000, 2026), "01 Jan 2025");
-        assert_eq!(format_date_in_year(1_735_689_600_000, 2025), "01 Jan");
+        assert_eq!(format_date_with_offset(0, 2026, 0), "");
         assert_eq!(
-            format_modified(1_735_689_600_000),
+            format_date_with_offset(1_735_689_600_000, 2026, 0),
+            "01 Jan 2025"
+        );
+        assert_eq!(
+            format_date_with_offset(1_735_689_600_000, 2025, 0),
+            "01 Jan"
+        );
+        assert_eq!(
+            format_modified_with_offset(1_735_689_600_000, 0),
             Some(" 1 Jan 2025 00:00".to_string())
+        );
+        assert_eq!(
+            format_date_with_offset(1_735_689_600_000, 2026, -25_200),
+            "31 Dec 2024"
+        );
+        assert_eq!(
+            format_modified_with_offset(1_735_689_600_000, -25_200),
+            Some("31 Dec 2024 17:00".to_string())
+        );
+        assert_eq!(
+            format_modified_with_offset(1_735_689_600_000, 19_800),
+            Some(" 1 Jan 2025 05:30".to_string())
         );
         let mut item = entry("photo.PNG", EntryKind::File);
         item.size = 15;
