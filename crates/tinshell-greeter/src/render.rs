@@ -393,10 +393,6 @@ pub fn hit_map(layout: &CardLayout, state: &LoginCardState) -> HitMap {
     map
 }
 
-fn paint_with_alpha(paint: Paint, alpha: f64) -> Paint {
-    paint.with_alpha(paint.a * alpha)
-}
-
 fn draw_text_at(canvas: &Canvas, rect: Rect, text: &str, style: &TextStyle, align_center: bool) {
     let mut fitted = style.clone();
     fitted.wrap_width = Some(rect.width.max(0.0));
@@ -629,13 +625,19 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
     let _ = canvas.context().restore();
 }
 
+#[derive(Clone, Copy)]
+struct GlyphHover {
+    colour: Paint,
+    glow: Paint,
+}
+
 fn draw_glyph_box(
     canvas: &Canvas,
     rect: Rect,
     glyph: &str,
     size: f64,
     colour: Paint,
-    hovered: bool,
+    hover: Option<GlyphHover>,
     palette: &GreeterPalette,
 ) {
     let style = UiStyle::builtin();
@@ -646,19 +648,11 @@ fn draw_glyph_box(
     options.set_hint_metrics(cairo::HintMetrics::On);
     let cr = canvas.context();
     let _ = cr.save();
-    let mut colour = colour;
-    if hovered {
-        colour = colour.with_alpha(1.0);
-        let glow_radius = rect.width / 2.0;
-        let cx = rect.x + rect.width / 2.0;
-        let cy = rect.y + rect.height / 2.0;
-        canvas.fill_circle(
-            cx,
-            cy,
-            glow_radius,
-            paint_with_alpha(palette.accent, palette.glow_alpha * 0.36),
-        );
-    }
+    let colour = if let Some(hover) = hover {
+        hover.colour.with_alpha(1.0)
+    } else {
+        colour
+    };
     // Gtk snapshots Cairo drawing areas through a logical-resolution recording surface.
     if let Ok(recording) = cairo::RecordingSurface::create(
         cairo::Content::ColorAlpha,
@@ -670,6 +664,27 @@ fn draw_glyph_box(
         )),
     ) && let Ok(rec_cr) = cairo::Context::new(&recording)
     {
+        if let Some(hover) = hover {
+            let glow_colour = hover.glow;
+            let glow_radius = rect.width / 2.0;
+            let cx = rect.x + rect.width / 2.0;
+            let cy = rect.y + rect.height / 2.0;
+            let glow = cairo::RadialGradient::new(cx, cy, 0.5, cx, cy, glow_radius);
+            let alpha = palette.glow_alpha;
+            glow.add_color_stop_rgba(0.0, glow_colour.r, glow_colour.g, glow_colour.b, alpha);
+            glow.add_color_stop_rgba(
+                0.6,
+                glow_colour.r,
+                glow_colour.g,
+                glow_colour.b,
+                alpha * 0.36,
+            );
+            glow.add_color_stop_rgba(1.0, glow_colour.r, glow_colour.g, glow_colour.b, 0.0);
+            let _ = rec_cr.set_source(&glow);
+            rec_cr.new_path();
+            rec_cr.arc(cx, cy, glow_radius, 0.0, std::f64::consts::TAU);
+            let _ = rec_cr.fill();
+        }
         rec_cr.set_font_options(&options);
         rec_cr.select_font_face(
             &style.font_family,
@@ -881,6 +896,7 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
             cursor_chars: state.password.cursor(),
         },
     );
+    let white = Paint::new(1.0, 1.0, 1.0, 1.0);
     draw_glyph_box(
         canvas,
         layout.eye,
@@ -891,19 +907,22 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
         },
         EYE_SIZE,
         palette.muted_text.with_alpha(0.9),
-        card_scene.hovered == Some(WidgetId(ID_EYE)),
+        (card_scene.hovered == Some(WidgetId(ID_EYE))).then_some(GlyphHover {
+            colour: white,
+            glow: white,
+        }),
         palette,
     );
-    let submit_hovered = card_scene.hovered == Some(WidgetId(ID_SUBMIT));
     draw_glyph_box(
         canvas,
         layout.submit,
         SUBMIT_GLYPH,
         SUBMIT_SIZE,
-        palette
-            .text
-            .with_alpha(if submit_hovered { 1.0 } else { 0.85 }),
-        submit_hovered,
+        palette.text.with_alpha(0.85),
+        (card_scene.hovered == Some(WidgetId(ID_SUBMIT))).then_some(GlyphHover {
+            colour: palette.text,
+            glow: field_accent,
+        }),
         palette,
     );
 
@@ -1234,6 +1253,81 @@ mod tests {
         }
     }
 
+    fn raw_pixel(surface: &ImageSurface, x: i32, y: i32) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        let stride = surface.stride();
+        let _ = surface.with_data(|data| {
+            let offset = (y * stride + x * 4) as usize;
+            let raw = u32::from_ne_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            out = [
+                ((raw >> 16) & 0xff) as u8,
+                ((raw >> 8) & 0xff) as u8,
+                (raw & 0xff) as u8,
+                ((raw >> 24) & 0xff) as u8,
+            ];
+        });
+        out
+    }
+
+    fn halo_ring_diff(
+        rest: &ImageSurface,
+        hover: &ImageSurface,
+        rect: Rect,
+        lo: f64,
+        hi: f64,
+    ) -> (f64, [f64; 3]) {
+        let cx = rect.x + rect.width / 2.0;
+        let cy = rect.y + rect.height / 2.0;
+        let radius = rect.width / 2.0;
+        let mut total = 0.0;
+        let mut channels = [0.0; 3];
+        let mut count = 0usize;
+        for y in rect.y.round() as i32..(rect.y + rect.height).round() as i32 {
+            for x in rect.x.round() as i32..(rect.x + rect.width).round() as i32 {
+                let dx = f64::from(x) + 0.5 - cx;
+                let dy = f64::from(y) + 0.5 - cy;
+                let distance = (dx * dx + dy * dy).sqrt() / radius;
+                if !(lo..hi).contains(&distance) {
+                    continue;
+                }
+                let left = raw_pixel(rest, x, y);
+                let right = raw_pixel(hover, x, y);
+                for (index, channel) in channels.iter_mut().enumerate() {
+                    let delta = f64::from(right[index]) - f64::from(left[index]);
+                    *channel += delta;
+                    total += delta.abs();
+                }
+                total += (f64::from(right[3]) - f64::from(left[3])).abs();
+                count += 1;
+            }
+        }
+        if count == 0 {
+            (0.0, [0.0; 3])
+        } else {
+            let n = count as f64;
+            (
+                total / n,
+                [channels[0] / n, channels[1] / n, channels[2] / n],
+            )
+        }
+    }
+
+    fn max_channel(surface: &ImageSurface, rect: Rect) -> u8 {
+        let mut max = 0u8;
+        for y in rect.y.round() as i32..(rect.y + rect.height).round() as i32 {
+            for x in rect.x.round() as i32..(rect.x + rect.width).round() as i32 {
+                let pixel = raw_pixel(surface, x, y);
+                max = max.max(pixel[0]).max(pixel[1]).max(pixel[2]);
+            }
+        }
+        max
+    }
+
     fn strip_scene() -> StripRenderScene {
         let config = DockConfig::default();
         let cells = [
@@ -1521,6 +1615,67 @@ mod tests {
         preview.card.unlocking = 0.5;
         let fading = render_screen_png(&preview, 1.0).unwrap();
         assert_ne!(clean, fading);
+    }
+
+    #[test]
+    fn hovered_eye_halo_falls_off_radially_and_glyph_turns_white() {
+        let state = card_state(false);
+        let settings = settings();
+        let palette = GreeterPalette::mirrored_defaults();
+        let rest = render_screen_surface(&scene(&state, &settings, &palette), 1.0).unwrap();
+        let mut hover_scene = scene(&state, &settings, &palette);
+        hover_scene.card.hovered = Some(WidgetId(ID_EYE));
+        let hover = render_screen_surface(&hover_scene, 1.0).unwrap();
+        let layout = layout_for_screen(&hover_scene.card, 1440.0, 900.0);
+        let eye = layout.eye;
+        let (inner_magnitude, inner_channels) = halo_ring_diff(&rest, &hover, eye, 0.7, 0.85);
+        let edge = halo_ring_diff(&rest, &hover, eye, 0.93, 1.0);
+        assert!(
+            inner_magnitude > 0.5,
+            "inner halo should be visible: {inner_magnitude}"
+        );
+        let inner_spread = inner_channels
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max)
+            - inner_channels.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(
+            inner_spread < 2.0 && inner_channels[0] > 0.0,
+            "eye halo should be white, channel deltas {inner_channels:?}"
+        );
+        assert!(
+            inner_magnitude > edge.0 * 2.5,
+            "halo should fade toward the edge: inner={inner_magnitude} edge={edge:?}"
+        );
+        assert!(max_channel(&rest, eye) < 200);
+        assert!(
+            max_channel(&hover, eye) >= 245,
+            "hovered eye glyph should render white"
+        );
+    }
+
+    #[test]
+    fn hovered_submit_halo_uses_off_white_field_accent() {
+        let state = card_state(false);
+        let settings = settings();
+        let palette = GreeterPalette::mirrored_defaults();
+        let rest = render_screen_surface(&scene(&state, &settings, &palette), 1.0).unwrap();
+        let mut hover_scene = scene(&state, &settings, &palette);
+        hover_scene.card.hovered = Some(WidgetId(ID_SUBMIT));
+        let hover = render_screen_surface(&hover_scene, 1.0).unwrap();
+        let layout = layout_for_screen(&hover_scene.card, 1440.0, 900.0);
+        let (magnitude, channels) = halo_ring_diff(&rest, &hover, layout.submit, 0.65, 0.95);
+        assert!(
+            magnitude > 0.2,
+            "submit halo should be visible: {magnitude}"
+        );
+        let spread = channels.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+            - channels.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(
+            spread < 2.0,
+            "submit glow should be off-white, channel deltas {channels:?}"
+        );
+        assert!(channels[0] > 0.0 && channels[1] > 0.0 && channels[2] > 0.0);
     }
 
     #[test]

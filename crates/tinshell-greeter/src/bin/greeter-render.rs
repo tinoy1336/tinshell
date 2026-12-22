@@ -3,9 +3,12 @@
 use std::path::PathBuf;
 
 use tinshell_greeter::login::{CardFocus, LoginCardState};
-use tinshell_greeter::render::{CardScene, ScreenScene, render_screen_png};
+use tinshell_greeter::render::{
+    CardScene, ID_EYE, ID_SUBMIT, ScreenScene, layout_for_screen, render_screen_png, widget_centre,
+};
 use tinshell_greeter::sessions::{SessionEntry, SessionType};
 use tinshell_greeter::theme::GreeterPalette;
+use tinshell_ui::WidgetId;
 
 fn sessions() -> Vec<SessionEntry> {
     vec![
@@ -103,6 +106,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             width: 1440.0,
             height: 900.0,
             lock_background: lock,
+            wallpaper_path: None,
+            strip: None,
+        };
+        let bytes = render_screen_png(&scene, 2.0)?;
+        std::fs::write(out.join(format!("{name}.png")), bytes)?;
+    }
+    for (name, id) in [
+        ("greeter-login-hover-eye", ID_EYE),
+        ("greeter-login-hover-submit", ID_SUBMIT),
+    ] {
+        let mut state = LoginCardState::new(false, "", "", sessions(), Some(0));
+        state.user.set_text("fixture-user");
+        state.focus = CardFocus::Password;
+        let layout = {
+            let probe = ScreenScene {
+                card: CardScene {
+                    state: &state,
+                    settings: &settings,
+                    palette: &palette,
+                    clock_time: "12:00".into(),
+                    clock_date: "Thu, Jan 1".into(),
+                    focus: state.focus,
+                    hovered: None,
+                    password_visible: false,
+                    unlocking: 0.0,
+                },
+                width: 1440.0,
+                height: 900.0,
+                lock_background: false,
+                wallpaper_path: None,
+                strip: None,
+            };
+            layout_for_screen(&probe.card, 1440.0, 900.0)
+        };
+        if let Some(point) = widget_centre(&layout, WidgetId(id)) {
+            state.pointer_move(point, &layout);
+        }
+        let scene = ScreenScene {
+            card: CardScene {
+                state: &state,
+                settings: &settings,
+                palette: &palette,
+                clock_time: "12:00".into(),
+                clock_date: "Thu, Jan 1".into(),
+                focus: state.focus,
+                hovered: state.hovered,
+                password_visible: false,
+                unlocking: 0.0,
+            },
+            width: 1440.0,
+            height: 900.0,
+            lock_background: false,
             wallpaper_path: None,
             strip: None,
         };
