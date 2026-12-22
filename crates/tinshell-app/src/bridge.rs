@@ -633,6 +633,8 @@ mod tests {
         destroyed: Vec<WindowId>,
         regions: Vec<(WindowId, InputRegion)>,
         updated: Vec<(WindowId, WindowSpec)>,
+        pending_configure: Option<WindowId>,
+        layer_sizes: Vec<(WindowId, u32, u32)>,
         accept_updates: bool,
         log: Rc<RefCell<Vec<String>>>,
     }
@@ -649,6 +651,8 @@ mod tests {
                 destroyed: Vec::new(),
                 regions: Vec::new(),
                 updated: Vec::new(),
+                pending_configure: None,
+                layer_sizes: Vec::new(),
                 accept_updates: false,
                 log: Rc::new(RefCell::new(Vec::new())),
             }
@@ -661,10 +665,16 @@ mod tests {
         }
 
         fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError> {
-            self.created.push(spec);
             self.created_scales.push(scale);
             self.next += 1;
             let id = WindowId(self.next);
+            if let WindowKind::Layer(layer) = &spec.kind
+                && let (SurfaceDimension::Px(width), SurfaceDimension::Px(height)) =
+                    (layer.width, layer.height)
+            {
+                self.layer_sizes.push((id, width, height));
+            }
+            self.created.push(spec);
             self.log.borrow_mut().push(format!("create:{}", id.0));
             Ok(id)
         }
@@ -675,6 +685,9 @@ mod tests {
         }
 
         fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
+            if self.pending_configure == Some(window) {
+                return Ok(());
+            }
             self.presented
                 .push((window, surface.width(), surface.height()));
             self.log.borrow_mut().push(format!("present:{}", window.0));
@@ -718,6 +731,21 @@ mod tests {
                 return Ok(false);
             }
             self.updated.push((window, spec.clone()));
+            if let WindowKind::Layer(layer) = &spec.kind
+                && let (SurfaceDimension::Px(width), SurfaceDimension::Px(height)) =
+                    (layer.width, layer.height)
+            {
+                let previous = self
+                    .layer_sizes
+                    .iter()
+                    .find(|(id, _, _)| *id == window)
+                    .map(|(_, width, height)| (*width, *height));
+                if previous != Some((width, height)) {
+                    self.pending_configure = Some(window);
+                    self.layer_sizes.retain(|(id, _, _)| *id != window);
+                    self.layer_sizes.push((window, width, height));
+                }
+            }
             Ok(true)
         }
     }
@@ -728,6 +756,8 @@ mod tests {
         rendered: Vec<(String, u32, u32, f64)>,
         layer_margins: i32,
         layer_height: u32,
+        layer_keyboard: KeyboardInteractivity,
+        layer_region: Option<InputRegion>,
     }
 
     impl FakeApp {
@@ -738,6 +768,8 @@ mod tests {
                 rendered: Vec::new(),
                 layer_margins: 0,
                 layer_height: 10,
+                layer_keyboard: KeyboardInteractivity::None,
+                layer_region: None,
             }
         }
     }
@@ -756,6 +788,7 @@ mod tests {
                         WindowSpec::layer(
                             LayerSurfaceSpec::new("test-layer", Layer::Overlay)
                                 .anchors(Anchors::TOP)
+                                .keyboard(self.layer_keyboard)
                                 .size(
                                     SurfaceDimension::Px(30),
                                     SurfaceDimension::Px(self.layer_height),
@@ -766,7 +799,14 @@ mod tests {
                         let _ = index;
                         xdg_spec(key)
                     };
-                    WindowBinding::new(key.clone(), spec)
+                    let binding = WindowBinding::new(key.clone(), spec);
+                    if key == "layer"
+                        && let Some(region) = &self.layer_region
+                    {
+                        binding.input_region(region.clone())
+                    } else {
+                        binding
+                    }
                 })
                 .collect()
         }
@@ -1331,6 +1371,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented, vec![(id, 30, 10)]);
 
         app.layer_height = 84;
         bridge.sync(&mut presenter, &app).unwrap();
@@ -1340,6 +1381,14 @@ mod tests {
         assert_eq!(presenter.updated[0].0, id);
         assert_eq!(bridge.window_id("layer"), Some(id));
 
+        bridge.mark_all_dirty();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            presenter.presented,
+            vec![(id, 30, 10)],
+            "host holds present while the configure is pending"
+        );
+        presenter.pending_configure = None;
         bridge
             .handle_event(
                 &mut presenter,
@@ -1353,6 +1402,52 @@ mod tests {
             .unwrap();
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
         assert_eq!(presenter.presented.last(), Some(&(id, 30, 84)));
+        assert_eq!(presenter.created.len(), 1);
+        assert!(presenter.destroyed.is_empty());
+    }
+
+    #[test]
+    fn layer_keyboard_change_keeps_window_mapped_without_recreate() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        let before = presenter.presented.len();
+
+        let mut region = InputRegion::new();
+        region.add(tinshell_window::RectI::new(0, 0, 30, 10));
+        app.layer_region = Some(region);
+        app.layer_keyboard = KeyboardInteractivity::OnDemand;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1);
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(presenter.updated.len(), 1);
+        assert_eq!(presenter.presented.len(), before);
+        assert_eq!(presenter.regions.len(), 1);
+        bridge.mark_all_dirty();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented.last(), Some(&(id, 30, 10)));
+
+        app.layer_keyboard = KeyboardInteractivity::None;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1);
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(presenter.updated.len(), 2);
+        assert_eq!(presenter.presented.len(), before + 1);
     }
 
     #[test]

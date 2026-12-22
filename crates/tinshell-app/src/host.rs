@@ -391,18 +391,20 @@ pub(crate) fn set_input_region(
     region: &InputRegion,
 ) -> Result<(), HostError> {
     let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
-    let surface = shared
+    let window = shared
         .windows
         .get(&id)
-        .ok_or(HostError::UnknownWindow(id))?
-        .surface
-        .clone();
+        .ok_or(HostError::UnknownWindow(id))?;
+    let surface = window.surface.clone();
     let wl_region = compositor.create_region(qh, ());
     for rect in region.rects() {
         wl_region.add(rect.x, rect.y, rect.width, rect.height);
     }
     surface.set_input_region(Some(&wl_region));
     wl_region.destroy();
+    if window.configured && window.buffer.is_some() {
+        surface.commit();
+    }
     Ok(())
 }
 
