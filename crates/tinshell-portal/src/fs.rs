@@ -724,74 +724,60 @@ fn user_dirs(paths: &Paths, home: &str) -> HashMap<String, String> {
     map
 }
 
-/// Guess a content type from the file name. Uses the system mime globs when
-/// present and a built-in extension table otherwise.
+/// Content type matching Gio's `standard::content-type` for a path.
 pub fn guess_mime(path: &str) -> String {
     let name = basename(path);
-    let lower = name.to_ascii_lowercase();
-    let ext = lower.rsplit_once('.').map(|(_, ext)| ext.to_string());
-    if let Some(ext) = ext
-        && let Some(mime) = builtin_mime(&ext)
-    {
-        return mime.to_string();
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.is_dir() {
+            return "inode/directory".to_string();
+        }
+        if meta.len() == 0 {
+            return "application/x-zerosize".to_string();
+        }
+        let mut head = [0u8; 4096];
+        let read = fs::File::open(path)
+            .and_then(|mut file| std::io::Read::read(&mut file, &mut head))
+            .unwrap_or(0);
+        if let Some(content_type) = gio_content_type(&name, Some(&head[..read])) {
+            return content_type;
+        }
     }
-    if name.starts_with('.') {
-        return "application/octet-stream".to_string();
-    }
-    "application/octet-stream".to_string()
+    gio_content_type(&name, None).unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
-fn builtin_mime(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "tif" | "tiff" => "image/tiff",
-        "ico" => "image/vnd.microsoft.icon",
-        "avif" => "image/avif",
-        "heic" => "image/heic",
-        "mp3" => "audio/mpeg",
-        "flac" => "audio/flac",
-        "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "aac" => "audio/aac",
-        "opus" => "audio/opus",
-        "mp4" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "mov" => "video/quicktime",
-        "pdf" => "application/pdf",
-        "txt" | "log" | "md" => "text/plain",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "js" | "mjs" => "application/javascript",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "gz" | "tgz" => "application/gzip",
-        "tar" => "application/x-tar",
-        "xz" => "application/x-xz",
-        "zst" => "application/zstd",
-        "sh" | "bash" => "application/x-shellscript",
-        "c" | "h" => "text/x-csrc",
-        "cpp" | "hpp" | "cc" | "cxx" => "text/x-c++src",
-        "rs" => "text/rust",
-        "py" => "text/x-python",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "csv" => "text/csv",
-        "tsv" => "text/tab-separated-values",
-        _ => return None,
-    })
+/// Ask the shared-mime database through Gio; sniffing uses the supplied head.
+#[allow(unsafe_code)]
+fn gio_content_type(name: &str, data: Option<&[u8]>) -> Option<String> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    #[link(name = "gio-2.0")]
+    unsafe extern "C" {
+        fn g_content_type_guess(
+            filename: *const c_char,
+            data: *const u8,
+            data_size: usize,
+            result_uncertain: *mut c_int,
+        ) -> *mut c_char;
+    }
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        fn g_free(memory: *mut c_void);
+    }
+    let filename = CString::new(name).ok()?;
+    let (pointer, length) =
+        data.map_or((std::ptr::null(), 0), |bytes| (bytes.as_ptr(), bytes.len()));
+    let mut uncertain = 0;
+    let result =
+        unsafe { g_content_type_guess(filename.as_ptr(), pointer, length, &mut uncertain) };
+    if result.is_null() {
+        return None;
+    }
+    let content_type = unsafe { CStr::from_ptr(result) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe {
+        g_free(result.cast());
+    }
+    Some(content_type)
 }
 
 #[cfg(test)]
@@ -924,10 +910,30 @@ mod tests {
     }
 
     #[test]
-    fn mime_guess_matches_common_extensions() {
+    fn mime_guess_matches_gio_content_types() {
         assert_eq!(guess_mime("/a/b/photo.PNG"), "image/png");
-        assert_eq!(guess_mime("/a/b/readme.md"), "text/plain");
+        assert_eq!(guess_mime("/a/b/readme.md"), "text/markdown");
         assert_eq!(guess_mime("/a/b/unknown.zzz"), "application/octet-stream");
         assert_eq!(guess_mime("/a/.bashrc"), "application/octet-stream");
+        let dir = temp_dir("mime");
+        let root = dir.to_string_lossy().into_owned();
+        fs::write(join(&root, "empty.txt"), b"").unwrap();
+        fs::write(join(&root, "note.md"), b"# title\n").unwrap();
+        fs::write(join(&root, "app.js"), b"console.log(1)\n").unwrap();
+        fs::write(join(&root, "run.sh"), b"#!/bin/sh\necho x\n").unwrap();
+        fs::write(join(&root, "sniffed.dat"), b"hello world\n").unwrap();
+        fs::write(join(&root, "unknown"), b"plain text\n").unwrap();
+        fs::create_dir(join(&root, "folder")).unwrap();
+        assert_eq!(
+            guess_mime(&join(&root, "empty.txt")),
+            "application/x-zerosize"
+        );
+        assert_eq!(guess_mime(&join(&root, "note.md")), "text/markdown");
+        assert_eq!(guess_mime(&join(&root, "app.js")), "text/javascript");
+        assert_eq!(guess_mime(&join(&root, "run.sh")), "text/x-shellscript");
+        assert_eq!(guess_mime(&join(&root, "sniffed.dat")), "text/plain");
+        assert_eq!(guess_mime(&join(&root, "unknown")), "text/plain");
+        assert_eq!(guess_mime(&join(&root, "folder")), "inode/directory");
+        fs::remove_dir_all(dir).unwrap();
     }
 }
