@@ -62,9 +62,9 @@ Per-family evidence:
 | annotate | 11 | 14 | `annotate-render` calls production `EditorWindow::render_png` with fixture editor state. | Stroke, tool, pointer, save, copy, save-as and custom colour dialog navigation, validation and cancel tests; colour history tests; `captured_annotate_scenarios_match_v1_reference_pixels`. | 11/11 zero diff production draw. |
 | clipboard | 9 | 17 | `clipboard-render` calls production `render_picker_surface` with fixture history. | Capture, duplicate promotion, echo filter, history and reveal contract, GIF timing and selection tests; development capture and write isolation verified live and by fake-tool tests; nested compositor passed `wl-copy`/`wl-paste` round trips. | 9/9 zero diff production draw. |
 | files | 10 + `files-card-default` slice | 12 | `files-render` calls production `render_browser_png` for 10 ids. `files-card-default` is rendered by `tinshell-slice` and has no production files comparison. | Listing, sort, hidden filter, navigation, pointer, queued prompt task, fingerprint and deadline tests; `captured_files_window_scenarios_match_v1_reference_pixels`. | 10/10 zero diff production draw; `files-card-default` zero diff slice-only. |
-| greeter | 6 | 14 | `greeter-render` calls production `render_screen_png`; `production_screen_scene_matches_captured_greeter_references` compares all six through the live app path. Fixture-backed `production_preview_and_strip_fixtures_match_expected_images` covers preview and strip. | Login, lock, preview, strip domains, PAM wording, per-output lock cards, minimal fallback, greetd Unix-socket flow and deploy tests; nested `ext-session-lock-v1` runs mapped one and two output cards without null commits and added a card on hotplug; preview mapped live. | 6/6 zero diff production test and oracle; preview and strip fixtures zero diff. |
+| greeter | 6 | 14 | `greeter-render` calls production `render_screen_png`; `production_screen_scene_matches_captured_greeter_references` compares all six through the live app path. Fixture-backed `production_preview_and_strip_fixtures_match_expected_images` covers preview and strip. | Login, lock, preview, strip domains, PAM wording, per-output lock cards, minimal fallback, greetd Unix-socket flow, deploy and field glyph radial hover halo tests; nested `ext-session-lock-v1` runs mapped one and two output cards without null commits and added a card on hotplug; preview mapped live. | 6/6 zero diff production test and oracle; preview and strip fixtures zero diff. |
 | keyboard | 7 | 24 | `keyboard-render` calls production `render_png`; `captured_keyboard_scenarios_match_v1_reference_pixels_through_the_live_app` builds and renders through `KeyboardApp`. | Layout, config migration, startup gate, key repeat, injection argv, tablet helper cleanup, pointer and window tests; isolated host keyboard command checks. | 7/7 zero diff production test and oracle. |
-| media | 4 | 11 | `media-render` calls production `render_media_png` with fixture window state. | Mode and predicate, transport, animated frames, zoom, pointer, filename, preload, touch and portal picker tests; `captured_media_scenarios_match_v1_reference_pixels`. | 4/4 zero diff production draw. |
+| media | 4 | 11 | `media-render` calls production `render_media_png` with fixture window state. | Mode and predicate, transport, animated frames, zoom, pointer, filename editing, footer hover text-shadow, selection, caret and scroll, preload, touch and portal picker tests; `captured_media_scenarios_match_v1_reference_pixels`. | 4/4 zero diff production draw. |
 | notes | 5 | 9 | `notes-render` calls production `render_note_png`; `captured_notes_scenarios_match_v1_reference_pixels_through_live_editors` builds state through live `NoteEditor`. | Save, debounce, save-as off loop, history, restore, pointer drag selection, focus-loss flush and scroll tests; route fixture off event loop and stale-response token tests. | 5/5 zero diff production test. |
 | promptd | 24 | 36 | `promptd-render` calls production `render_dialog_png`. | Dialog kinds, async validation and cache probes off the service loop, late-result discard, password file mode, error and cancel rules; `captured_promptd_and_polkit_scenarios_match_v1_reference_pixels`. | 24/24 zero diff production draw. |
 | polkit | 3 | 5 | `promptd-render` and `reference_tests::polkit_production_payloads_match_v1_reference_pixels` build state from the production polkit payload, decode it and render through production promptd. | Subject resolution, held `BeginAuthentication` reply, private-bus helper conversation, stale timeout, promptd-less instance fallback and no password logging tests; live system-bus authentication not exercised. | 3/3 zero diff production payload draw. |
@@ -91,7 +91,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1783 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1852 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -100,11 +100,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 642 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 644 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`8f76c129ba1bdc1ffaadaae0b77c378e88baae9aa42ccad05e95ec397f04da6d`, 457
+  (`b7eaebf459fa28a6542ce03acebff6aed6e120376de66e661c2b846354ef6c8a`, 459
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
