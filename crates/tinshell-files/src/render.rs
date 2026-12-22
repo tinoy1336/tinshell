@@ -147,6 +147,29 @@ impl BrowserLayout {
             map.push(HitRegion::new(WidgetId(placement.control.id()), placement.rect).focusable());
         }
         if !window.path_bar.is_editing() {
+            let tail_start = self
+                .segments
+                .iter()
+                .rev()
+                .find(|segment| !segment.target.is_empty())
+                .map(|segment| segment.rect.right())
+                .unwrap_or(self.path_area.x)
+                .clamp(self.path_area.x, self.path_area.right());
+            let tail_width = (self.path_area.right() - tail_start).max(0.0);
+            if tail_width > 0.0 {
+                map.push(
+                    HitRegion::new(
+                        WidgetId(9),
+                        Rect::new(
+                            tail_start,
+                            self.path_area.y,
+                            tail_width,
+                            self.path_area.height,
+                        ),
+                    )
+                    .focusable(),
+                );
+            }
             for (index, segment) in self.segments.iter().enumerate() {
                 if segment.rect.right() > self.path_area.x
                     && segment.rect.x < self.path_area.right()
@@ -862,7 +885,7 @@ fn draw_path_segments(
         layout.path_area.height,
     );
     cr.clip();
-    for segment in &layout.segments {
+    for (index, segment) in layout.segments.iter().enumerate() {
         if segment.target.is_empty() {
             let (sep_layout, metrics) = text_layout(
                 canvas,
@@ -881,7 +904,15 @@ fn draw_path_segments(
             draw_aligned(canvas, label, &sep_layout, &metrics, 0.0, 0.5);
             continue;
         }
-        let colour = if segment.current {
+        let hovered = window.hover_segment == Some(index);
+        if hovered {
+            canvas.fill_rounded_rect_masked(
+                segment.rect,
+                CornerRadii::uniform(8.0),
+                window.style.hover,
+            );
+        }
+        let colour = if hovered || segment.current {
             window.style.accent
         } else {
             window.style.ink
@@ -1997,6 +2028,54 @@ mod tests {
         let first = render_browser_png(&narrow, 2.0).unwrap();
         let second = render_browser_png(&narrow, 2.0).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn breadcrumb_hover_state_and_tail_hit_region_follow_the_path_slot() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/tmp/demo".into();
+        window.path_bar.set_path("/tmp/demo");
+        let layout = compute_layout(&window);
+        let index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target == "/tmp")
+            .unwrap();
+        let plain = render_browser_png(&window, 2.0).unwrap();
+        window.hover_segment = Some(index);
+        let hovered = render_browser_png(&window, 2.0).unwrap();
+        assert_ne!(plain, hovered, "segment hover changes the painted frame");
+        let segment = &layout.segments[index];
+        assert!(segment.rect.x >= layout.path_area.x);
+        assert!(segment.rect.right() <= layout.path_area.right());
+
+        let tail = Rect::new(
+            layout.path_area.right() - 2.0,
+            layout.path_area.y,
+            2.0,
+            layout.path_area.height,
+        );
+        let hits = layout.hit_map(&window);
+        assert_eq!(
+            hits.hit(point(tail.x + tail.width / 2.0, tail.y + tail.height / 2.0)),
+            Some(WidgetId(9))
+        );
+        let segment_hit = point(
+            segment.rect.x + segment.rect.width / 2.0,
+            segment.rect.y + segment.rect.height / 2.0,
+        );
+        assert_eq!(hits.hit(segment_hit), Some(WidgetId(100 + index as u64)));
+
+        window.path = "/tmp/demo/a-very-long-folder-name-that-overflows-the-slot".into();
+        window.path_bar.set_path(window.path.clone());
+        let deep = compute_layout(&window);
+        assert!(deep.segments.last().unwrap().rect.right() <= deep.path_area.right());
+        let deep_hits = deep.hit_map(&window);
+        assert_ne!(
+            deep_hits.hit(point(deep.path_area.right() - 2.0, deep.path_area.y + 4.0)),
+            Some(WidgetId(9)),
+            "an overflowing breadcrumb has no empty tail"
+        );
     }
 
     #[test]

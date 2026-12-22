@@ -531,6 +531,7 @@ impl FilesApp {
             window.rows.len().hash(&mut hasher);
             window.selection.hash(&mut hasher);
             window.hover_row.hash(&mut hasher);
+            window.hover_segment.hash(&mut hasher);
             window
                 .hover_control
                 .map(BrowserControl::id)
@@ -628,9 +629,15 @@ impl FilesApp {
                 });
                 let row = hit
                     .and_then(|id| (id.0 >= HIT_ROW_BASE).then(|| (id.0 - HIT_ROW_BASE) as usize));
+                let segment = hit.and_then(|id| {
+                    (HIT_SEGMENT_BASE..=199)
+                        .contains(&id.0)
+                        .then(|| (id.0 - HIT_SEGMENT_BASE) as usize)
+                });
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = control;
                     window.hover_row = row;
+                    window.hover_segment = segment;
                     window.header_state.hovered = control.map(|value| WidgetId(value.id()));
                 }
                 if self.divider_dragging {
@@ -642,6 +649,7 @@ impl FilesApp {
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = None;
                     window.hover_row = None;
+                    window.hover_segment = None;
                     window.header_state.hovered = None;
                 }
                 true
@@ -712,9 +720,16 @@ impl FilesApp {
                     }
                     return true;
                 }
-                id.0 == HIT_PATH_ENTRY
-                    || id.0 == HIT_LIST
-                    || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+                if id.0 == HIT_PATH_ENTRY {
+                    if let Some(window) = self.registry.get_mut(window_id)
+                        && !window.path_bar.is_editing()
+                    {
+                        window.click_path_tail();
+                        window.hover_segment = None;
+                    }
+                    return true;
+                }
+                id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
             }
             PointerKind::Release(button) if button == POINTER_PRIMARY => {
                 if self.divider_dragging {
@@ -815,6 +830,7 @@ impl FilesApp {
     pub fn click_segment(&mut self, window_id: u64, target: &str) {
         let hub = &self.hub;
         if let Some(window) = self.registry.get_mut(window_id) {
+            window.hover_segment = None;
             window.navigate_segment(target, hub);
         }
     }
@@ -1220,6 +1236,57 @@ mod tests {
                 .text()
                 .ends_with("hé")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_motion_sets_hover_and_empty_tail_click_opens_the_editor() {
+        let dir = scratch("tail");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.path = "/tmp".into();
+            window.path_bar.set_path("/tmp");
+        }
+        let layout = app
+            .registry
+            .get(id)
+            .map(crate::render::compute_layout)
+            .unwrap();
+        let (segment_index, segment) = layout
+            .segments
+            .iter()
+            .enumerate()
+            .find(|(_, segment)| {
+                !segment.target.is_empty()
+                    && !segment.current
+                    && segment.rect.x >= layout.path_area.x
+                    && segment.rect.right() <= layout.path_area.right()
+            })
+            .map(|(index, segment)| (index, segment.rect))
+            .unwrap();
+        let (sx, sy) = center(segment);
+        app.handle_pointer(id, PointerKind::Motion, sx, sy);
+        assert_eq!(
+            app.registry.get(id).unwrap().hover_segment,
+            Some(segment_index)
+        );
+        app.handle_pointer(id, PointerKind::Leave, 0.0, 0.0);
+        assert_eq!(app.registry.get(id).unwrap().hover_segment, None);
+
+        let tx = layout.path_area.right() - 2.0;
+        let ty = layout.path_area.y + layout.path_area.height / 2.0;
+        app.handle_pointer(id, PointerKind::Motion, tx, ty);
+        assert_eq!(app.registry.get(id).unwrap().hover_segment, None);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), tx, ty);
+        let window = app.registry.get(id).unwrap();
+        assert!(window.path_bar.is_editing());
+        assert_eq!(window.path_bar.input().text(), window.path);
         let _ = std::fs::remove_dir_all(dir);
     }
 

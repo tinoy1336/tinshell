@@ -169,6 +169,7 @@ pub struct BrowserWindow {
     pub trash: TrashConfig,
     pub selection: Option<usize>,
     pub hover_row: Option<usize>,
+    pub hover_segment: Option<usize>,
     pub free_space: Option<FreeSpace>,
     pub back_stack: Vec<String>,
     pub forward_stack: Vec<String>,
@@ -225,6 +226,7 @@ impl BrowserWindow {
             trash: options.trash,
             selection: None,
             hover_row: None,
+            hover_segment: None,
             free_space: None,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -880,6 +882,7 @@ impl BrowserWindow {
 
     /// Handle a click on the path bar tail, entering edit mode.
     pub fn click_path_tail(&mut self) {
+        self.hover_segment = None;
         self.path_bar.begin_edit();
     }
 
