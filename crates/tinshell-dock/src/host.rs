@@ -3898,6 +3898,83 @@ mod tests {
     }
 
     #[test]
+    fn dock_text_entries_ignore_modifier_keys_and_keep_shortcuts() {
+        let mut app = app("modifier-entries");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        let row = settings_row(&app, "Filename");
+        scroll_menu_to_row(&mut app, row);
+        let (x, y) = menu_row_point(&app, row);
+        menu_press(&mut app, x, y, 50);
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        assert!(app.menu_key(0xff08));
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "");
+        for ch in "ab".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            assert!(app.menu_key_with(keysym, tinshell_app::KeyModifiers::default(), None));
+            app.handle_window_event(
+                &WindowEvent::Key {
+                    window: WindowId(9),
+                    keycode: 0,
+                    keysym: Some(keysym),
+                    utf8: None,
+                    pressed: false,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+                60,
+            );
+        }
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "ab");
+        assert!(app.menu_key(0xff51));
+        assert!(app.menu_key(0xff53));
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "ab");
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        assert!(app.menu_key(0xff08));
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "");
+
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.wifi.password_for = Some("Cafe0".into());
+        app.models.wifi.password_buffer.set_text("");
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03] {
+            assert!(app.menu_key_with(keysym, tinshell_app::KeyModifiers::default(), None));
+        }
+        assert_eq!(app.models.wifi.password_for.as_deref(), Some("Cafe0"));
+        assert!(app.models.wifi.password_buffer.text().is_empty());
+        assert!(app.menu_key_with(
+            u32::from('p'),
+            tinshell_app::KeyModifiers::default(),
+            Some("p")
+        ));
+        assert_eq!(app.models.wifi.password_buffer.text(), "p");
+        app.handle_window_event(
+            &WindowEvent::Key {
+                window: WindowId(9),
+                keycode: 0,
+                keysym: Some(0xffeb),
+                utf8: None,
+                pressed: false,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+            70,
+        );
+        assert_eq!(app.models.wifi.password_buffer.text(), "p");
+        assert!(app.menu_key_with('a' as u32, ctrl, None));
+        assert!(app.menu_key(0xff08));
+        assert!(app.models.wifi.password_buffer.text().is_empty());
+        assert!(app.menu_key(0xff1b));
+        assert!(app.models.wifi.password_for.is_none());
+    }
+
+    #[test]
     fn lock_session_notifications_step_calls_the_applet_domain() {
         struct NotifyFake {
             calls: std::sync::Arc<std::sync::Mutex<u32>>,

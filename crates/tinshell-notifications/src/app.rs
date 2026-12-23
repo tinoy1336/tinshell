@@ -657,12 +657,6 @@ fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {
 }
 
 fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
-    if matches!(keysym, Some(0xfe20)) {
-        return Some(Key::Tab);
-    }
-    if matches!(keysym, Some(0xffe5)) {
-        return Some(Key::Escape);
-    }
     match keysym.and_then(Key::from_keysym) {
         Some(Key::Character(keysym_char)) => {
             if let Some(text) = utf8
@@ -1866,7 +1860,7 @@ mod tests {
             &WindowEvent::Key {
                 window,
                 keycode: 0,
-                keysym: Some(0xffe5),
+                keysym: Some(0xff1b),
                 utf8: None,
                 pressed: true,
                 modifiers: KeyModifiers::default(),
@@ -1874,6 +1868,21 @@ mod tests {
         );
         assert!(!app.centre_visible);
         app.show_centre();
+        app.window_event(
+            "centre",
+            &WindowEvent::Key {
+                window,
+                keycode: 0,
+                keysym: Some(0xffe5),
+                utf8: None,
+                pressed: true,
+                modifiers: KeyModifiers {
+                    caps_lock: true,
+                    ..KeyModifiers::default()
+                },
+            },
+        );
+        assert!(app.centre_visible);
         app.window_event(
             "centre",
             &WindowEvent::Key {

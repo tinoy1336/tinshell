@@ -2131,6 +2131,66 @@ mod tests {
     }
 
     #[test]
+    fn login_card_ignores_modifier_key_events_and_keeps_typing() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        app.card.user.set_text("");
+        let key = app.window_bindings()[0].key.clone();
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            app.window_event(
+                &key,
+                &WindowEvent::Key {
+                    window: tinshell_app::WindowId(1),
+                    keycode: 0,
+                    keysym: Some(keysym),
+                    utf8: None,
+                    pressed: true,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+            );
+            app.window_event(
+                &key,
+                &WindowEvent::Key {
+                    window: tinshell_app::WindowId(1),
+                    keycode: 0,
+                    keysym: Some(keysym),
+                    utf8: None,
+                    pressed: false,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+            );
+        }
+        assert_eq!(app.card.user.text(), "");
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xff51),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        assert_eq!(app.card.user.text(), "");
+        app.window_event(&key, &char_key_event('a'));
+        assert_eq!(app.card.user.text(), "a");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn password_and_credentials_never_appear_in_status_output() {
         let environment = env();
         let dir = environment

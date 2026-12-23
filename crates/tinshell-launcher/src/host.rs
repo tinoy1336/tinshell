@@ -12,9 +12,6 @@ const PRIMARY_POINTER_BUTTON: u32 = 0x110;
 
 /// Map a keysym and UTF-8 text into the launcher key identity.
 pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
-    if matches!(keysym, Some(0xfe20)) {
-        return Some(Key::Tab);
-    }
     match keysym.and_then(Key::from_keysym) {
         Some(Key::Character(keysym_char)) => {
             if let Some(text) = utf8
@@ -517,6 +514,43 @@ mod integration_tests {
         assert!(!executor.is_stale(generation));
         executor.reset_target();
         assert!(executor.is_stale(generation));
+    }
+
+    #[test]
+    fn modifier_keys_do_not_insert_text_while_arrows_and_ctrl_a_work() {
+        let fixture = Fixture::new("modifiers");
+        let (mut app, _) = fixture.app("modifiers");
+        app.show();
+        app.window.input.set_text("zzz");
+        for keysym in [
+            0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe5, 0xffe7, 0xffe9, 0xffeb, 0xffed, 0xfe03, 0xff7e,
+            0xff7f,
+        ] {
+            app.handle_window_event(&key_event(keysym, "", true));
+            app.handle_window_event(&key_event(keysym, "", false));
+        }
+        assert_eq!(app.window.input.text(), "zzz");
+        app.handle_window_event(&key_event(0xff51, "", true));
+        app.handle_window_event(&key_event(0xff53, "", true));
+        assert_eq!(app.window.input.text(), "zzz");
+        app.handle_window_event(&WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(u32::from('a')),
+            utf8: Some("\u{1}".to_string()),
+            pressed: true,
+            modifiers: KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+        });
+        assert_eq!(app.window.entry_selection(), Some((0, 3)));
+        app.handle_window_event(&key_event(0xffeb, "", true));
+        app.handle_window_event(&key_event(0xffeb, "", false));
+        assert_eq!(app.window.input.text(), "zzz");
+        assert_eq!(app.window.entry_selection(), Some((0, 3)));
+        app.handle_window_event(&key_event(u32::from('d'), "d", true));
+        assert_eq!(app.window.input.text(), "d");
     }
 
     #[test]

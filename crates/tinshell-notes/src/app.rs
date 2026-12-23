@@ -1175,6 +1175,67 @@ mod tests {
     }
 
     #[test]
+    fn modifier_keys_do_not_insert_text_and_shift_selection_still_works() {
+        let dir = scratch("modifiers");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let key = |keysym: u32, utf8: Option<&str>, pressed: bool, modifiers| WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym: Some(keysym),
+            utf8: utf8.map(str::to_string),
+            pressed,
+            modifiers,
+        };
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            app.window_event(
+                &path,
+                &key(keysym, None, true, tinshell_app::KeyModifiers::default()),
+            );
+            app.window_event(
+                &path,
+                &key(keysym, None, false, tinshell_app::KeyModifiers::default()),
+            );
+        }
+        assert_eq!(app.editor_for(&path).unwrap().text(), "");
+        app.window_event(
+            &path,
+            &key(
+                u32::from('a'),
+                None,
+                true,
+                tinshell_app::KeyModifiers::default(),
+            ),
+        );
+        app.window_event(
+            &path,
+            &key(
+                u32::from('b'),
+                None,
+                true,
+                tinshell_app::KeyModifiers::default(),
+            ),
+        );
+        let shift = tinshell_app::KeyModifiers {
+            shift: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        app.window_event(&path, &key(0xff51, None, true, shift));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "ab");
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((1, 2))
+        );
+        app.window_event(
+            &path,
+            &key(0xff53, None, true, tinshell_app::KeyModifiers::default()),
+        );
+        assert_eq!(app.editor_for(&path).unwrap().text(), "ab");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn pointer_drag_selects_text_between_anchor_and_pointer() {
         let dir = scratch("drag");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();

@@ -1330,6 +1330,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn modifier_keysyms_do_not_map_to_keyboard_input() {
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            assert_eq!(key_from_window_event(Some(keysym), None), None);
+        }
+        assert_eq!(key_from_window_event(Some(0xff51), None), Some(Key::Left));
+        assert_eq!(
+            key_from_window_event(Some(u32::from('a')), Some("a")),
+            Some(Key::Character('a'))
+        );
+    }
+
     fn key_def(
         keysym: Option<&str>,
         action: Option<KeyAction>,

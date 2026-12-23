@@ -786,7 +786,7 @@ impl BrowserWindow {
         if !modifiers.ctrl && !modifiers.alt && key == Key::Delete {
             return BrowserKeyOutcome::TrashSelected;
         }
-        if modifiers.ctrl || modifiers.alt {
+        if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             return BrowserKeyOutcome::None;
         }
         match key {
@@ -833,7 +833,7 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> BrowserKeyOutcome {
-        if modifiers.ctrl || modifiers.alt {
+        if modifiers.ctrl || modifiers.alt || modifiers.super_key {
             return BrowserKeyOutcome::None;
         }
         match key {

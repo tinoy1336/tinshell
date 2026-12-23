@@ -1276,6 +1276,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn text_popover_ignores_modifier_keys_and_keeps_typing_and_enter() {
+        let dir = scratch("text-modifiers");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let (width, height) = app.editor(id).unwrap().mapped_size(&app.config);
+        let body = app.editor(id).unwrap().layout(width, height).body;
+        let (bx, by) = center(body);
+        app.window_event(&key, &key_event("t", Some(u32::from('t'))));
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), bx, by));
+        assert!(app.editor(id).unwrap().text_popover.is_some());
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            app.window_event(&key, &key_event("", Some(keysym)));
+            app.window_event(
+                &key,
+                &WindowEvent::Key {
+                    window: tinshell_app::WindowId(1),
+                    keycode: 0,
+                    keysym: Some(keysym),
+                    utf8: None,
+                    pressed: false,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+            );
+        }
+        assert_eq!(
+            app.editor(id)
+                .unwrap()
+                .text_popover
+                .as_ref()
+                .unwrap()
+                .input
+                .text(),
+            ""
+        );
+        app.window_event(&key, &key_event("", Some(0xff51)));
+        app.window_event(&key, &key_event("", Some(0xff53)));
+        app.window_event(&key, &key_event("a", Some(u32::from('a'))));
+        assert_eq!(
+            app.editor(id)
+                .unwrap()
+                .text_popover
+                .as_ref()
+                .unwrap()
+                .input
+                .text(),
+            "a"
+        );
+        app.window_event(&key, &key_event("\r", Some(0xff0d)));
+        assert!(matches!(
+            app.editor(id).unwrap().strokes.last(),
+            Some(crate::tools::Stroke::Text { text, .. }) if text == "a"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     struct SharedHypr {
         codes: Arc<Mutex<Vec<String>>>,
     }

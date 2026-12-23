@@ -631,9 +631,6 @@ impl ConfigApp for ClipboardApp {
 }
 
 fn key_from_event(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
-    if matches!(keysym, Some(0xfe20)) {
-        return Some(Key::Tab);
-    }
     if let Some(ch) = utf8.and_then(|text| text.chars().next())
         && !ch.is_control()
     {
@@ -1197,6 +1194,84 @@ cat >/dev/null
         assert_eq!(app.picker.rows.len(), 2);
         assert_eq!(app.picker.rows[0].text.as_deref(), Some("fresh text"));
         assert_eq!(app.picker.selected, Some(0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_keys_ignore_modifier_events_and_keep_shortcuts() {
+        let dir = scratch("picker-modifiers");
+        let mut app = app_at(&dir);
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t1", 1, "alpha"), 10)
+                .ok
+        );
+        assert!(
+            app.store
+                .append(ClipboardEntry::text("t2", 2, "beta"), 10)
+                .ok
+        );
+        app.picker.show(&app.store);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let window = tinshell_app::WindowId(1);
+        let key = |keysym: Option<u32>, utf8: Option<&str>, pressed: bool| WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym,
+            utf8: utf8.map(str::to_string),
+            pressed,
+            modifiers: KeyModifiers::default(),
+        };
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            let _ = app.handle_window_event(
+                &key(Some(keysym), None, true),
+                &mut writer,
+                &mut preview,
+                1_000,
+            );
+            let _ = app.handle_window_event(
+                &key(Some(keysym), None, false),
+                &mut writer,
+                &mut preview,
+                1_000,
+            );
+        }
+        assert!(app.picker.query().is_empty());
+        assert!(app.handle_window_event(
+            &key(Some(0xff51), None, true),
+            &mut writer,
+            &mut preview,
+            1_000
+        ));
+        assert!(app.picker.query().is_empty());
+        assert!(app.handle_window_event(
+            &key(Some(u32::from('a')), Some("a"), true),
+            &mut writer,
+            &mut preview,
+            1_000
+        ));
+        assert_eq!(app.picker.query(), "a");
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let ctrl_a = WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym: Some(u32::from('a')),
+            utf8: Some("\u{1}".to_string()),
+            pressed: true,
+            modifiers: ctrl,
+        };
+        assert!(app.handle_window_event(&ctrl_a, &mut writer, &mut preview, 1_000));
+        assert!(app.handle_window_event(
+            &key(Some(0xff08), None, true),
+            &mut writer,
+            &mut preview,
+            1_000
+        ));
+        assert!(app.picker.query().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

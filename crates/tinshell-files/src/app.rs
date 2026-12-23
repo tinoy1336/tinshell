@@ -1245,6 +1245,100 @@ mod tests {
     }
 
     #[test]
+    fn path_bar_ignores_modifier_keys_and_keeps_ctrl_l_and_ctrl_a() {
+        let dir = scratch("modifier-path");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        let key_event = |keysym: u32,
+                         utf8: Option<&str>,
+                         pressed: bool,
+                         modifiers: tinshell_app::KeyModifiers| {
+            WindowEvent::Key {
+                window: WindowId(1),
+                keycode: 0,
+                keysym: Some(keysym),
+                utf8: utf8.map(str::to_string),
+                pressed,
+                modifiers,
+            }
+        };
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        app.window_event(&key, &key_event(u32::from('l'), Some("\u{c}"), true, ctrl));
+        assert!(app.registry.get(id).unwrap().path_bar.is_editing());
+        let before = app
+            .registry
+            .get(id)
+            .unwrap()
+            .path_bar
+            .input()
+            .text()
+            .to_string();
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            app.window_event(
+                &key,
+                &key_event(keysym, None, true, tinshell_app::KeyModifiers::default()),
+            );
+            app.window_event(
+                &key,
+                &key_event(keysym, None, false, tinshell_app::KeyModifiers::default()),
+            );
+        }
+        assert_eq!(
+            app.registry.get(id).unwrap().path_bar.input().text(),
+            before
+        );
+        app.window_event(
+            &key,
+            &key_event(0xff51, None, true, tinshell_app::KeyModifiers::default()),
+        );
+        app.window_event(
+            &key,
+            &key_event(0xff53, None, true, tinshell_app::KeyModifiers::default()),
+        );
+        app.window_event(
+            &key,
+            &key_event(
+                u32::from('z'),
+                Some("z"),
+                true,
+                tinshell_app::KeyModifiers::default(),
+            ),
+        );
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .path_bar
+                .input()
+                .text()
+                .ends_with('z')
+        );
+        app.window_event(&key, &key_event(u32::from('a'), Some("\u{1}"), true, ctrl));
+        app.window_event(
+            &key,
+            &key_event(0xff08, None, true, tinshell_app::KeyModifiers::default()),
+        );
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .path_bar
+                .input()
+                .text()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn breadcrumb_motion_sets_hover_and_empty_tail_click_opens_the_editor() {
         let dir = scratch("tail");
         let work = dir.join("work");

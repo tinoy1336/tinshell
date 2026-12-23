@@ -34,8 +34,8 @@ pub enum Key {
 }
 
 impl Key {
-    /// Map an X11 keysym to the shared key identity. Named editing and
-    /// navigation keysyms map to their keys; printable keysyms map to a
+    /// Map an X11 keysym to the shared key identity. Named editing, navigation
+    /// and modifier keysyms map only to keys; printable keysyms map to a
     /// character.
     pub fn from_keysym(keysym: u32) -> Option<Self> {
         let key = match keysym {
@@ -43,7 +43,7 @@ impl Key {
             0xff1b => Key::Escape,
             0xff08 => Key::Backspace,
             0xffff => Key::Delete,
-            0xff09 => Key::Tab,
+            0xff09 | 0xfe20 => Key::Tab,
             0xff51 | 0xff96 => Key::Left,
             0xff53 | 0xff98 => Key::Right,
             0xff52 | 0xff97 => Key::Up,
@@ -53,13 +53,16 @@ impl Key {
             0xff55 | 0xff9a => Key::PageUp,
             0xff56 | 0xff9b => Key::PageDown,
             0xffbe..=0xffce => Key::Function(keysym - 0xffbe + 1),
-            _ => {
-                let ch = char::from_u32(keysym)?;
+            0x0020..=0x007e | 0x00a0..=0x00ff => Key::Character(char::from_u32(keysym)?),
+            // X11 encodes other Unicode characters as 0x01000000 + codepoint.
+            0x0100_0100..=0x0110_ffff => {
+                let ch = char::from_u32(keysym - 0x0100_0000)?;
                 if ch.is_control() {
                     return None;
                 }
                 Key::Character(ch)
             }
+            _ => return None,
         };
         Some(key)
     }
@@ -437,9 +440,35 @@ mod tests {
         assert_eq!(Key::from_keysym(0xff0d), Some(Key::Enter));
         assert_eq!(Key::from_keysym(0xff1b), Some(Key::Escape));
         assert_eq!(Key::from_keysym(0xff51), Some(Key::Left));
+        assert_eq!(Key::from_keysym(0xfe20), Some(Key::Tab));
         assert_eq!(Key::from_keysym(0xffbe), Some(Key::Function(1)));
         assert_eq!(Key::from_keysym(u32::from('a')), Some(Key::Character('a')));
+        assert_eq!(Key::from_keysym(0x00e9), Some(Key::Character('é')));
+        assert_eq!(Key::from_keysym(0x0100_0101), Some(Key::Character('ā')));
         assert_eq!(Key::from_keysym(0), None);
+    }
+
+    #[test]
+    fn modifier_and_noncharacter_keysyms_do_not_become_text() {
+        for keysym in [
+            0xffe1,
+            0xffe3,
+            0xffe5,
+            0xffe7,
+            0xffe9,
+            0xffeb,
+            0xffed,
+            0xffee,
+            0xfe03,
+            0xfe50,
+            0xff7e,
+            0x0100_0000,
+            0x7f,
+            0x9f,
+        ] {
+            assert_eq!(Key::from_keysym(keysym), None, "keysym {keysym:#x}");
+        }
+        assert_eq!(Key::from_keysym(0x00a0), Some(Key::Character('\u{a0}')));
     }
 
     #[test]

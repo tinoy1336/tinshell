@@ -394,7 +394,9 @@ impl PromptBackend for LivePromptBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialog::{ApproveCommand, ConfirmPayload, InputMode, PromptRequest};
+    use crate::dialog::{
+        ApproveCommand, ConfirmPayload, FormField, FormPayload, InputMode, PromptRequest,
+    };
     use crate::render::{ID_CONFIRM, glyph_centre};
     use crate::state::CacheProbePurpose;
     use crate::system::{CACHE_PROBE_TIMEOUT_MS, ValidationResult, report_to_result};
@@ -477,6 +479,92 @@ mod tests {
         assert_eq!(map_key(None, Some("\t")), Some(Key::Tab));
         assert_eq!(map_key(None, Some("\u{7f}")), Some(Key::Backspace));
         assert_eq!(map_key(None, None), None);
+    }
+
+    #[test]
+    fn modifier_key_events_do_not_insert_text_in_input_form_and_approve() {
+        let modifiers = [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03];
+        let dir = temp_dir("modifier-input");
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(BackgroundDispatcher::new()),
+            dir.clone(),
+        );
+        assert_eq!(
+            backend
+                .ask(PromptRequest {
+                    mode: InputMode::Text,
+                    title: "Value".into(),
+                    body: None,
+                    placeholder: None,
+                })
+                .unwrap(),
+            BackendStep::Pending
+        );
+        for keysym in modifiers {
+            assert!(!backend.handle_window_event(&key(Some(keysym), None), 10));
+        }
+        assert!(backend.handle_window_event(&key(Some(0xff51), None), 11));
+        assert!(backend.handle_window_event(&key(Some(0xff53), None), 12));
+        assert_eq!(backend.window_state().unwrap().entry.text(), "");
+        assert!(backend.handle_window_event(&key(Some(u32::from('a')), Some("a")), 13));
+        let release = WindowEvent::Key {
+            window: WindowId(1),
+            keycode: 0,
+            keysym: Some(0xffeb),
+            utf8: None,
+            pressed: false,
+            modifiers: KeyModifiers::default(),
+        };
+        assert!(!backend.handle_window_event(&release, 14));
+        assert_eq!(backend.window_state().unwrap().entry.text(), "a");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = temp_dir("modifier-form");
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(BackgroundDispatcher::new()),
+            dir.clone(),
+        );
+        assert_eq!(
+            backend
+                .form(FormPayload {
+                    title: "Form".into(),
+                    body: None,
+                    fields: vec![
+                        FormField {
+                            key: "one".into(),
+                            label: "One".into(),
+                            masked: false,
+                        },
+                        FormField {
+                            key: "two".into(),
+                            label: "Two".into(),
+                            masked: false,
+                        },
+                    ],
+                })
+                .unwrap(),
+            BackendStep::Pending
+        );
+        for keysym in modifiers {
+            assert!(!backend.handle_window_event(&key(Some(keysym), None), 20));
+        }
+        assert_eq!(backend.window_state().unwrap().form_fields[0].text(), "");
+        assert!(backend.handle_window_event(&key(Some(u32::from('x')), Some("x")), 21));
+        assert!(backend.handle_window_event(&key(Some(0xff09), Some("\t")), 22));
+        assert!(backend.handle_window_event(&key(Some(u32::from('y')), Some("y")), 23));
+        let state = backend.window_state().unwrap();
+        assert_eq!(state.form_fields[0].text(), "x");
+        assert_eq!(state.form_fields[1].text(), "y");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (mut backend, dir, _jobs) = begin_approval("modifier-approve");
+        for keysym in modifiers {
+            assert!(!backend.handle_window_event(&key(Some(keysym), None), 30));
+        }
+        assert_eq!(backend.window_state().unwrap().entry.text(), "fixture-pass");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

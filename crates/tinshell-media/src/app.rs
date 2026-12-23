@@ -1848,6 +1848,52 @@ mod tests {
     }
 
     #[test]
+    fn filename_editor_ignores_modifier_keys_and_keeps_typing_and_shortcuts() {
+        let dir = scratch("edit-modifiers");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let name = state.layout_for(id).unwrap().name.unwrap();
+        let (nx, ny) = center(name);
+        state.window_event(&key, &window_pointer(PointerKind::Press(0x110), nx, ny));
+        state.window_event(&key, &window_pointer(PointerKind::Release(0x110), nx, ny));
+        let original = state.window_state(id).unwrap().edit_text.clone();
+        let len = original.chars().count();
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            state.window_event(&key, &window_key("", Some(keysym)));
+            state.window_event(
+                &key,
+                &WindowEvent::Key {
+                    window: tinshell_app::WindowId(1),
+                    keycode: 0,
+                    keysym: Some(keysym),
+                    utf8: None,
+                    pressed: false,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+            );
+        }
+        assert!(state.window_state(id).unwrap().editing);
+        assert_eq!(state.window_state(id).unwrap().edit_text, original);
+        state.window_event(&key, &window_key("", Some(0xff51)));
+        assert_eq!(state.window_state(id).unwrap().edit_text, original);
+        let ctrl = tinshell_app::KeyModifiers {
+            ctrl: true,
+            ..tinshell_app::KeyModifiers::default()
+        };
+        state.window_event(&key, &window_key_mods("\u{1}", Some(u32::from('a')), ctrl));
+        assert_eq!(
+            state.window_state(id).unwrap().edit_selection(),
+            Some((0, len))
+        );
+        state.window_event(&key, &window_key("q", Some(u32::from('q'))));
+        assert_eq!(state.window_state(id).unwrap().edit_text, "q");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn service_hook_ticks_controls_and_pipeline_only_when_windows_exist() {
         let dir = scratch("hook");
         let track = audio(&dir, "a.mp3");

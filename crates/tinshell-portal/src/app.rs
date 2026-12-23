@@ -556,6 +556,15 @@ mod tests {
         name: &str,
         options: &BTreeMap<String, DbusValue>,
     ) -> (PortalApp, String) {
+        mount_mode_request(fixture, name, ChooserMode::OpenFile, options)
+    }
+
+    fn mount_mode_request(
+        fixture: &std::path::Path,
+        name: &str,
+        mode: ChooserMode,
+        options: &BTreeMap<String, DbusValue>,
+    ) -> (PortalApp, String) {
         let mut app = PortalApp::mount_with_bus_address(
             dev_env(fixture),
             &[],
@@ -565,13 +574,18 @@ mod tests {
             )),
         )
         .unwrap();
+        let title = if mode == ChooserMode::SaveFile {
+            "Save File"
+        } else {
+            "Open File"
+        };
         app.backend
             .start_request(
-                ChooserMode::OpenFile,
+                mode,
                 format!("/org/freedesktop/portal/desktop/request/test/{name}"),
                 "test.app".to_string(),
                 String::new(),
-                "Open File".to_string(),
+                title.to_string(),
                 options,
                 ":1.99".to_string(),
                 9,
@@ -731,6 +745,219 @@ mod tests {
         assert_eq!(visible, vec!["beta.png".to_string()]);
         let filtered = surface_bytes(&app.render_window(&handle, 630, 420, 1.0).unwrap());
         assert_ne!(base, filtered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chooser_key_events_ignore_modifier_keys_and_edit_path_and_name() {
+        let dir =
+            std::env::temp_dir().join(format!("tinshell-portal-app-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let mut options = BTreeMap::new();
+        options.insert(
+            "current_folder".to_string(),
+            DbusValue::Array(
+                home.to_string_lossy()
+                    .bytes()
+                    .chain(std::iter::once(0))
+                    .map(DbusValue::Byte)
+                    .collect(),
+            ),
+        );
+        let (mut app, handle) = mount_request(&dir, "keys", &options);
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let key = |window: WindowId,
+                   keysym: Option<u32>,
+                   utf8: Option<&str>,
+                   pressed: bool,
+                   modifiers: KeyModifiers| WindowEvent::Key {
+            window,
+            keycode: 0,
+            keysym,
+            utf8: utf8.map(str::to_string),
+            pressed,
+            modifiers,
+        };
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(u32::from('l')), Some("\u{c}"), true, ctrl),
+            )
+            .unwrap();
+        assert!(app.backend.window(&handle).unwrap().path_editing);
+        let before = app
+            .backend
+            .window(&handle)
+            .unwrap()
+            .path_input
+            .text()
+            .to_string();
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &key(id, Some(keysym), None, true, KeyModifiers::default()),
+                )
+                .unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &key(id, Some(keysym), None, false, KeyModifiers::default()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            app.backend.window(&handle).unwrap().path_input.text(),
+            before
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(0xff51), None, true, KeyModifiers::default()),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(0xff53), None, true, KeyModifiers::default()),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(0xff57), None, true, KeyModifiers::default()),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(
+                    id,
+                    Some(u32::from('z')),
+                    Some("z"),
+                    true,
+                    KeyModifiers::default(),
+                ),
+            )
+            .unwrap();
+        let path_text = app
+            .backend
+            .window(&handle)
+            .unwrap()
+            .path_input
+            .text()
+            .to_string();
+        assert!(path_text.ends_with('z'), "path text was {path_text:?}");
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(u32::from('a')), Some("\u{1}"), true, ctrl),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(0xff08), None, true, KeyModifiers::default()),
+            )
+            .unwrap();
+        assert!(
+            app.backend
+                .window(&handle)
+                .unwrap()
+                .path_input
+                .text()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-save-keys-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut save_options = BTreeMap::new();
+        save_options.insert(
+            "current_name".to_string(),
+            DbusValue::String("draft.txt".to_string()),
+        );
+        let (mut app, handle) =
+            mount_mode_request(&dir, "save_keys", ChooserMode::SaveFile, &save_options);
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let initial = app
+            .backend
+            .window(&handle)
+            .unwrap()
+            .name_input
+            .text()
+            .to_string();
+        for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &key(id, Some(keysym), Some(""), true, KeyModifiers::default()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            app.backend.window(&handle).unwrap().name_input.text(),
+            initial
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(u32::from('a')), Some("\u{1}"), true, ctrl),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(id, Some(0xff08), None, true, KeyModifiers::default()),
+            )
+            .unwrap();
+        assert_eq!(app.backend.window(&handle).unwrap().name_input.text(), "");
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &key(
+                    id,
+                    Some(u32::from('n')),
+                    Some("n"),
+                    true,
+                    KeyModifiers::default(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(app.backend.window(&handle).unwrap().name_input.text(), "n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

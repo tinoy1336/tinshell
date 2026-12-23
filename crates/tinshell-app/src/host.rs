@@ -1040,6 +1040,68 @@ fn output_transform(transform: wl_output::Transform) -> OutputTransform {
     }
 }
 
+fn is_modifier_keysym(keysym: u32) -> bool {
+    use xkbcommon::xkb::keysyms::{
+        KEY_Alt_L, KEY_Alt_R, KEY_Caps_Lock, KEY_Control_L, KEY_Control_R, KEY_Hyper_L,
+        KEY_Hyper_R, KEY_ISO_Group_Latch, KEY_ISO_Group_Lock, KEY_ISO_Level2_Latch,
+        KEY_ISO_Level3_Latch, KEY_ISO_Level3_Lock, KEY_ISO_Level3_Shift, KEY_ISO_Level5_Latch,
+        KEY_ISO_Level5_Lock, KEY_ISO_Level5_Shift, KEY_Meta_L, KEY_Meta_R, KEY_Mode_switch,
+        KEY_Num_Lock, KEY_Shift_L, KEY_Shift_Lock, KEY_Shift_R, KEY_Super_L, KEY_Super_R,
+    };
+    [
+        KEY_Shift_L,
+        KEY_Shift_R,
+        KEY_Control_L,
+        KEY_Control_R,
+        KEY_Caps_Lock,
+        KEY_Shift_Lock,
+        KEY_Meta_L,
+        KEY_Meta_R,
+        KEY_Alt_L,
+        KEY_Alt_R,
+        KEY_Super_L,
+        KEY_Super_R,
+        KEY_Hyper_L,
+        KEY_Hyper_R,
+        KEY_Mode_switch,
+        KEY_Num_Lock,
+        KEY_ISO_Level2_Latch,
+        KEY_ISO_Level3_Shift,
+        KEY_ISO_Level3_Latch,
+        KEY_ISO_Level3_Lock,
+        KEY_ISO_Level5_Shift,
+        KEY_ISO_Level5_Latch,
+        KEY_ISO_Level5_Lock,
+        KEY_ISO_Group_Latch,
+        KEY_ISO_Group_Lock,
+    ]
+    .contains(&keysym)
+}
+
+fn key_event_data(keysym: u32, text: String) -> (Option<u32>, Option<String>) {
+    if keysym == 0 || is_modifier_keysym(keysym) {
+        return (None, None);
+    }
+    (Some(keysym), (!text.is_empty()).then_some(text))
+}
+
+fn xkb_key_event(
+    xkb_state: &mut XkbState,
+    key: u32,
+    pressed: bool,
+) -> (Option<u32>, Option<String>) {
+    let code = xkb::Keycode::new(key.saturating_add(8));
+    let sym = xkb_state.key_get_one_sym(code);
+    let text = xkb_state.key_get_utf8(code);
+    let direction = if pressed {
+        KeyDirection::Down
+    } else {
+        KeyDirection::Up
+    };
+    xkb_state.update_key(code, direction);
+    key_event_data(u32::from(sym), text)
+}
+
 fn keyboard_modifiers(state: &XkbState) -> KeyModifiers {
     let effective = xkb::STATE_MODS_EFFECTIVE;
     KeyModifiers {
@@ -1334,18 +1396,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
                     let window = host.keyboard_focus;
                     let modifiers = host.modifiers;
                     let (keysym, utf8) = match host.xkb_state.as_mut() {
-                        Some(xkb_state) => {
-                            let code = xkbcommon::xkb::Keycode::new(key.saturating_add(8));
-                            let sym = xkb_state.key_get_one_sym(code);
-                            let text = xkb_state.key_get_utf8(code);
-                            let direction = if pressed {
-                                KeyDirection::Down
-                            } else {
-                                KeyDirection::Up
-                            };
-                            xkb_state.update_key(code, direction);
-                            (Some(u32::from(sym)), (!text.is_empty()).then_some(text))
-                        }
+                        Some(xkb_state) => xkb_key_event(xkb_state, key, pressed),
                         None => (None, None),
                     };
                     (window, key, keysym, utf8, modifiers)
@@ -1604,6 +1655,71 @@ mod tests {
         let mut renamed = moved.clone();
         renamed.namespace = "other".to_string();
         assert!(!layer_update_in_place(&old, &renamed));
+    }
+
+    #[test]
+    fn fake_keymap_modifier_keys_emit_no_text_while_letters_and_arrows_do() {
+        let keymap_text = r#"xkb_keymap {
+ xkb_keycodes "test" {
+  minimum = 8;
+  maximum = 255;
+  <LFSH> = 58;
+  <LCTL> = 45;
+  <LALT> = 72;
+  <LWIN> = 141;
+  <CAPS> = 66;
+  <LEFT> = 113;
+  <RIGHT> = 114;
+  <AD01> = 24;
+ };
+ xkb_types "test" {
+  virtual_modifiers LevelThree;
+  type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+  type "TWO_LEVEL" {
+   modifiers = Shift;
+   map[Shift] = Level2;
+   level_name[Level1] = "Base";
+   level_name[Level2] = "Shift";
+  };
+ };
+ xkb_compat "test" { };
+ xkb_symbols "test" {
+  key <LFSH> { type[Group1] = "ONE_LEVEL", [ Shift_L ] };
+  key <LCTL> { type[Group1] = "ONE_LEVEL", [ Control_L ] };
+  key <LALT> { type[Group1] = "ONE_LEVEL", [ Alt_L ] };
+  key <LWIN> { type[Group1] = "ONE_LEVEL", [ Super_L ] };
+  key <CAPS> { type[Group1] = "ONE_LEVEL", [ Caps_Lock ] };
+  key <LEFT> { type[Group1] = "ONE_LEVEL", [ Left ] };
+  key <RIGHT> { type[Group1] = "ONE_LEVEL", [ Right ] };
+  key <AD01> { type[Group1] = "TWO_LEVEL", [ q, Q ] };
+  modifier_map Shift { <LFSH> };
+  modifier_map Control { <LCTL> };
+  modifier_map Mod1 { <LALT> };
+  modifier_map Mod4 { <LWIN> };
+  modifier_map Lock { <CAPS> };
+ };
+};"#;
+        let context = XkbContext::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = Keymap::new_from_string(
+            &context,
+            keymap_text.to_string(),
+            KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("fake keymap compiles");
+        let mut state = XkbState::new(&keymap);
+        for evdev in [42, 29, 56, 125, 58] {
+            let event = xkb_key_event(&mut state, evdev, true);
+            assert_eq!(event, (None, None), "modifier evdev {evdev}");
+            let release = xkb_key_event(&mut state, evdev, false);
+            assert_eq!(release, (None, None), "modifier release evdev {evdev}");
+        }
+        assert_eq!(xkb_key_event(&mut state, 105, true), (Some(0xff51), None));
+        assert_eq!(xkb_key_event(&mut state, 106, true), (Some(0xff53), None));
+        assert_eq!(
+            xkb_key_event(&mut state, 16, true),
+            (Some(u32::from('q')), Some("q".to_string()))
+        );
     }
 
     #[test]
