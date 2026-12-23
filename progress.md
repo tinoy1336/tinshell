@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1908 tests across 81 suites, with 3 harness crate tests.
+  passes 1912 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`cd124f7b303045a9c3ff068c111b0c89eb8fd616d49b3b4c939e3058dbd62d77`, 460
+  (`45df80ac9c8390b8328db4a64aafde37dc8f404008d28d9df2b4b6aa5d4b494e`, 460
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1908
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1912
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -186,10 +186,12 @@
   NetworkManager D-Bus watch and pushed-status updates without waiting for the
   30 s poll; value-tick walking, deadband, first-reading adoption, absent and
   hidden readings and frame deadlines for performance temperature and battery
-  wattage; overflow mode-change frames for hide, show and auto with reveal
-  deferral; and move-mode drag, snap persistence, double-click restore, held
-  pointer timeout suspension and margin-only in-place layer updates that keep
-  the window and pointer route.
+  wattage; overflow mode-change frames for all hide, show and auto pairs from
+  idle and revealed sessions with ordered fade-out, glide and fade-in phases;
+  overflow transient readout updates across rapid backend volume and brightness
+  events and timeout cross-fade; and move-mode drag, snap persistence,
+  double-click restore, held pointer timeout suspension and margin-only
+  in-place layer updates that keep the window and pointer route.
 - `<instance> debug frames` has host IPC, `tinshell-ipc` client and
   `tinshell-app::frame_log` tests covering option parsing, reply fields,
   percentile and missed-deadline boundaries, stall detection, atomic TSV append,

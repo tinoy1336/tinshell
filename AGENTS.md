@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1908 tests across 81 suites, with 3 harness crate tests.
+passes 1912 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 460 source files
-  (`cd124f7b303045a9c3ff068c111b0c89eb8fd616d49b3b4c939e3058dbd62d77`);
+  (`45df80ac9c8390b8328db4a64aafde37dc8f404008d28d9df2b4b6aa5d4b494e`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -953,6 +953,10 @@ Dock and applets:
   agent registration and the Wi-Fi scan cache run on background workers.
   Screengrab publishes recording and show-dock state, `startRecording` returns
   a bool result, and dock reports start failure and restores its visibility.
+- Overflow mode changes end an active reveal session. Fan-out entries fade out
+  in place and queue their appear at the new layout slot after staying entries
+  and the overflow icon glide, so mode switches never cross painted applets or
+  wait on the overflow idle collapse timer.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
   motion; position and overflow mode persist in the state store.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires
