@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1912 tests across 81 suites, with 3 harness crate tests.
+passes 1920 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -958,7 +958,22 @@ Dock and applets:
   and the overflow icon glide, so mode switches never cross painted applets or
   wait on the overflow idle collapse timer.
 - Move mode uses absolute pointer reconstruction for drag and incremental touch
-  motion; position and overflow mode persist in the state store.
+  motion; position and overflow mode persist in the state store. Pointer and
+  touch double presses inside 400 ms cancel move mode; a motion past the drag
+  dead zone clears the press for both inputs. Cancelling in place re-arms the
+  router so the applet under the stationary cursor opens immediately instead
+  of waiting for a leave and re-entry.
+- Pointer motion crossing applet slots opens the new target immediately, while
+  a bare enter still waits the 60 ms tap guard; a fast sweep across the row
+  activates each crossed applet. Continuous sliders track the raw drag value
+  in display while the committed target stays quantized by the applet step;
+  unchanged polls do not reset a drag target, battery release keeps its local
+  cap target instead of reading stale sysfs, and workspace polls use the live
+  dock config.
+- `ValueTick` and `RingSmoother` advance one eased frame per host tick and
+  rebase after a missed frame deadline, matching the v1 smoother frame callback
+  instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143
+  frames and a 70 to 50 walk 127 frames at 60 fps.
 - Workspace applet has ten steps covering workspaces 1 to 11; dispatch fires
   once on release; the event stream line carries the workspace id and skips
   `hyprctl`.
