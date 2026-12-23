@@ -1559,14 +1559,12 @@ impl DockApp {
                         Value::from(cap),
                     ],
                 );
-                self.models.refresh_group(
-                    &mut self.backend,
-                    &config,
-                    "battery",
-                    now_ms as u64,
-                    self.live.panel.name.as_deref(),
-                    None,
-                );
+                // The store and sysfs writes land asynchronously; a synchronous
+                // read here returns the old cap and pulls the released slider back.
+                self.models.battery.cap = Some(cap as f64);
+                self.models.battery.cap_verified = true;
+                self.models.battery.slider.reading = cap as f64;
+                self.models.battery.slider.target = cap as f64;
             }
             "workspaces" => {
                 let ws = (1.0 + (value / 10.0).round()).clamp(1.0, 11.0) as i64;
@@ -4600,6 +4598,218 @@ mod tests {
         assert_eq!(entries[0]["args"][0], serde_json::json!(target));
         assert_eq!(app.live_commits.pending_len(), 0);
         assert_eq!(app.live_commits.awaiting_len(), 1);
+    }
+
+    #[test]
+    fn battery_and_workspaces_drags_move_display_continuously_between_steps() {
+        for (name, step, start, end, expected) in [
+            ("battery", 5.0, 80.0, 63.2, 65.0),
+            ("workspaces", 10.0, 10.0, 33.2, 30.0),
+        ] {
+            let mut app = volume_app(&format!("slider-{name}"));
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            app.backend = slider_backend(&calls, 80.0, 2);
+            app.models.tablet = true;
+            app.models.tablet_seeded = true;
+            app.apply_overflow_mode(OverflowMode::Show);
+            app.sync_model_visibility();
+            app.refresh_all_models(1_000);
+            app.schedule_all_polls(0);
+            app.tick(1_000);
+            app.open_panel_from_route(name, PanelOrigin::Pointer, 1_100.0, false);
+            app.tick(1_300);
+            assert!(app.row.entry(name).unwrap().panel_open);
+            let (sx, sy) = continuous_point(&app, name, start);
+            send_pointer(
+                &mut app,
+                PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                sx,
+                sy,
+                1_400,
+            );
+            let first = if end < start {
+                start - 5.0
+            } else {
+                start + 5.0
+            };
+            let (bx, by) = continuous_point(&app, name, first);
+            send_pointer(&mut app, PointerKind::Motion, bx, by, 1_401);
+            let (mut display, _) = rendered_slider_value(&app, name);
+            for step_index in 0..12u64 {
+                let value = first + (end - first) * (step_index as f64 + 1.0) / 12.0;
+                let (x, y) = continuous_point(&app, name, value);
+                send_pointer(&mut app, PointerKind::Motion, x, y, 1_402 + step_index * 80);
+                app.tick(1_407 + step_index * 80);
+                let (sample, target) = rendered_slider_value(&app, name);
+                if step_index > 0 {
+                    assert!(
+                        (sample - display).abs() > 0.05,
+                        "{name} display stalled at {sample} after {display}"
+                    );
+                }
+                assert!(
+                    (sample - value).abs() < 0.1,
+                    "{name} display {sample} != {value}"
+                );
+                assert_eq!(target % step, 0.0);
+                display = sample;
+            }
+            assert!(
+                (display - end).abs() < 0.1,
+                "{name} display drifted to {display} instead of {end}"
+            );
+            let (last_x, last_y) = continuous_point(&app, name, end);
+            send_pointer(&mut app, PointerKind::Motion, last_x, last_y, 2_400);
+            let target = send_release(&mut app, last_x, last_y, 2_410, name);
+            assert_eq!(target, expected);
+            let entries = calls.lock().unwrap().clone();
+            match name {
+                "battery" => {
+                    assert!(entries.iter().any(|call| call["domain"] == "fs"
+                        && call["member"] == "writeFileAsync"
+                        && call["args"][1] == "65"));
+                    assert!(entries.iter().any(|call| call["domain"] == "battery"
+                        && call["member"] == "chargeThresholdStore.set"
+                        && call["args"][1] == 65));
+                }
+                "workspaces" => {
+                    assert!(entries.iter().any(|call| call["domain"] == "workspaces"
+                        && call["member"] == "jumpToWorkspace"
+                        && call["args"][0] == 4));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct SliderFake {
+        name: &'static str,
+        cap: f64,
+        active: i64,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl tinshell_applets::domains::Domain for SliderFake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            match self.name {
+                "battery" => &[
+                    "batteryState",
+                    "chargeThresholdStore.get",
+                    "chargeThresholdStore.set",
+                ],
+                "workspaces" => &["fetchWorkspaceState", "jumpToWorkspace"],
+                _ => &["readFileAsync", "writeFileAsync"],
+            }
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            args: &[serde_json::Value],
+        ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+            let arg = args.first().cloned().unwrap_or(serde_json::Value::Null);
+            if member == "writeFileAsync"
+                || member == "chargeThresholdStore.set"
+                || member == "jumpToWorkspace"
+            {
+                self.calls.lock().unwrap().push(serde_json::json!({
+                    "domain": self.name,
+                    "member": member,
+                    "args": args,
+                }));
+            }
+            if ((self.name == "battery" && member == "chargeThresholdStore.set")
+                || (self.name == "fs" && member == "writeFileAsync"))
+                && let Some(next) = args.get(1).and_then(|value| {
+                    value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                })
+            {
+                self.cap = next;
+            }
+            match (self.name, member) {
+                ("battery", "batteryState") => Ok(serde_json::json!({
+                    "percentage": 80,
+                    "wattage": null,
+                    "status": "Discharging"
+                })),
+                ("battery", "chargeThresholdStore.get") => Ok(serde_json::json!(self.cap)),
+                ("battery", "chargeThresholdStore.set") => Ok(serde_json::json!(true)),
+                ("workspaces", "fetchWorkspaceState") => {
+                    Ok(serde_json::json!({"event": [{"active": self.active}]}))
+                }
+                ("workspaces", "jumpToWorkspace") => Ok(serde_json::Value::Null),
+                ("fs", "readFileAsync") => Ok(serde_json::json!(format!("{}", self.cap))),
+                ("fs", "writeFileAsync") => Ok(serde_json::json!(true)),
+                _ => {
+                    let _ = arg;
+                    Ok(serde_json::Value::Null)
+                }
+            }
+        }
+    }
+
+    fn slider_backend(
+        calls: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        cap: f64,
+        active: i64,
+    ) -> tinshell_applets::Backend {
+        let mut backend = tinshell_applets::Backend::empty();
+        for name in ["battery", "workspaces", "fs"] {
+            backend.register_domain(Box::new(SliderFake {
+                name,
+                cap,
+                active,
+                calls: calls.clone(),
+            }));
+        }
+        backend
+    }
+
+    fn rendered_slider_value(app: &DockApp, name: &str) -> (f64, f64) {
+        match name {
+            "battery" => {
+                let Some(crate::render::LiveVisual::Battery(sample)) = app
+                    .samples
+                    .get(name)
+                    .and_then(|sample| sample.visual.as_ref())
+                else {
+                    panic!("missing battery sample");
+                };
+                (sample.value, app.models.battery.slider.target)
+            }
+            "workspaces" => {
+                let Some(crate::render::LiveVisual::Workspaces(sample)) = app
+                    .samples
+                    .get(name)
+                    .and_then(|sample| sample.visual.as_ref())
+                else {
+                    panic!("missing workspaces sample");
+                };
+                (sample.value, app.models.workspaces.slider.target)
+            }
+            _ => panic!("unexpected slider {name}"),
+        }
+    }
+
+    fn send_release(app: &mut DockApp, x: f64, y: f64, now_ms: u64, name: &str) -> f64 {
+        send_pointer(
+            app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            now_ms,
+        );
+        if name == "battery" {
+            app.models.battery.slider.target
+        } else {
+            app.models.workspaces.slider.target
+        }
     }
 
     #[test]

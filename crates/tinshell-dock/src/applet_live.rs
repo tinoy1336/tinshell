@@ -284,13 +284,16 @@ impl ContinuousLive {
         panel_closing: bool,
     ) {
         self.advance_external(now_ms);
+        let reading_changed = (reading - self.reading).abs() > 1e-6;
+        let old = self.target;
+        self.reading = reading;
+        if !reading_changed {
+            return;
+        }
         if self.settle.is_active() {
-            self.reading = reading;
             self.target = (reading / self.step).round() * self.step;
             return;
         }
-        let old = self.target;
-        self.reading = reading;
         let target = (reading / self.step).round() * self.step;
         self.target = target;
         if panel_open && !panel_closing && target != old {
@@ -1324,7 +1327,9 @@ impl LiveModels {
             "wifi.net" => self.refresh_wifi_net(backend, config, now),
             "battery" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
             "battery.cap" => self.refresh_battery(backend, config, now, panel_open, panel_closing),
-            "workspaces" => self.refresh_workspaces(backend, now),
+            "workspaces" => {
+                self.refresh_workspaces(backend, config, now, panel_open, panel_closing)
+            }
             "media" => self.refresh_media(backend, config, now),
             "wifi" => self.refresh_wifi(backend, config, now),
             "bluetooth" => self.refresh_bluetooth(backend, config, now),
@@ -1451,7 +1456,7 @@ impl LiveModels {
         self.now_ms = now;
         self.refresh_performance(backend, config, now);
         self.refresh_battery(backend, config, now, panel_open, panel_closing);
-        self.refresh_workspaces(backend, now);
+        self.refresh_workspaces(backend, config, now, panel_open, panel_closing);
         self.refresh_media(backend, config, now);
         self.refresh_wifi(backend, config, now);
         self.refresh_bluetooth(backend, config, now);
@@ -1932,7 +1937,14 @@ impl LiveModels {
         let _ = ac;
     }
 
-    fn refresh_workspaces(&mut self, backend: &mut Backend, now: f64) {
+    fn refresh_workspaces(
+        &mut self,
+        backend: &mut Backend,
+        config: &DockConfig,
+        now: f64,
+        panel_open: Option<&str>,
+        panel_closing: Option<&str>,
+    ) {
         if let AppletEnvelope::Ok(value) = backend.call("workspaces", "fetchWorkspaceState", &[]) {
             for event in event_values(&value) {
                 if let Some(active) = event.get("active").and_then(Value::as_f64) {
@@ -1941,9 +1953,9 @@ impl LiveModels {
                     self.workspaces.slider.apply(
                         reading,
                         now,
-                        &DockConfig::default(),
-                        false,
-                        false,
+                        config,
+                        panel_open == Some("workspaces"),
+                        panel_closing == Some("workspaces"),
                     );
                 }
             }
