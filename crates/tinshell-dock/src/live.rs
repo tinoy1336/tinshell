@@ -339,24 +339,27 @@ impl ValueTick {
         }
         let factor =
             value_tick_factor(config.timing.tick_anim, config.timing.framerate).clamp(0.0, 1.0);
-        let mut due = self.next_ms.unwrap_or(now_ms + interval);
-        let mut steps = 0usize;
-        let mut moved = false;
-        while steps < MAX_EASED_FRAMES_PER_TICK && now_ms + 1e-6 >= due {
-            let diff = self.target - self.current;
-            if diff.abs() < 0.8 {
-                self.current = self.target;
-                self.animating = false;
-                self.next_ms = None;
-                return true;
-            }
-            self.current += diff * factor;
-            moved = true;
-            steps += 1;
-            due += interval;
-            self.next_ms = Some(due);
+        let due = self.next_ms.unwrap_or(now_ms + interval);
+        if now_ms + 1e-6 < due {
+            return false;
         }
-        moved
+        let diff = self.target - self.current;
+        if diff.abs() < 0.8 {
+            self.current = self.target;
+            self.animating = false;
+            self.next_ms = None;
+            return true;
+        }
+        self.current += diff * factor;
+        let next = due + interval;
+        // v1 runs one ease step per frame callback; a late host tick drops the
+        // missed frames instead of catching up several steps in one tick.
+        self.next_ms = Some(if now_ms + 1e-6 >= next {
+            now_ms + interval
+        } else {
+            next
+        });
+        true
     }
 }
 
@@ -554,24 +557,25 @@ impl RingSmoother {
             return true;
         };
         let factor = smoother_factor(duration_ms, config.timing.framerate).clamp(0.0, 1.0);
-        let mut due = self.next_ms.unwrap_or(now_ms + interval);
-        let mut moved = false;
-        let mut steps = 0usize;
-        while steps < MAX_EASED_FRAMES_PER_TICK && now_ms + 1e-6 >= due {
-            let diff = self.target - self.current;
-            if diff.abs() < 0.8 {
-                self.current = self.target;
-                self.running = false;
-                self.next_ms = None;
-                return true;
-            }
-            self.current += diff * factor;
-            moved = true;
-            steps += 1;
-            due += interval;
-            self.next_ms = Some(due);
+        let due = self.next_ms.unwrap_or(now_ms + interval);
+        if now_ms + 1e-6 < due {
+            return false;
         }
-        moved
+        let diff = self.target - self.current;
+        if diff.abs() < 0.8 {
+            self.current = self.target;
+            self.running = false;
+            self.next_ms = None;
+            return true;
+        }
+        self.current += diff * factor;
+        let next = due + interval;
+        self.next_ms = Some(if now_ms + 1e-6 >= next {
+            now_ms + interval
+        } else {
+            next
+        });
+        true
     }
 }
 
@@ -1740,6 +1744,66 @@ mod tests {
         assert_eq!(tick.value(), 70.0);
         assert!(!tick.is_animating());
         assert!(tick.next_deadline_ms().is_none());
+    }
+
+    #[test]
+    fn value_tick_matches_v1_probe_rise_and_fall_frames() {
+        let config = DockConfig::default();
+        let mut tick = ValueTick::new(1.0);
+        tick.update(None, true, 0.0, &config);
+        tick.update(Some(40.0), true, 0.0, &config);
+        tick.update(Some(70.0), true, 0.0, &config);
+        let mut rise = Vec::new();
+        let mut now = tick.next_deadline_ms().unwrap() - 1000.0 / 60.0;
+        while let Some(deadline) = tick.next_deadline_ms() {
+            now = deadline;
+            tick.advance(now, &config);
+            rise.push(tick.value());
+        }
+        assert_eq!(rise.len(), 143);
+        for (got, want) in rise
+            .iter()
+            .zip([40.757793, 41.496445, 42.216438, 42.918245])
+        {
+            assert!((got - want).abs() < 1e-6, "rise frame {got} != {want}");
+        }
+        assert_eq!(tick.value(), 70.0);
+
+        let fall_start = now;
+        tick.update(Some(50.0), true, fall_start, &config);
+        let mut fall = Vec::new();
+        while let Some(deadline) = tick.next_deadline_ms() {
+            now = deadline;
+            tick.advance(now, &config);
+            fall.push(tick.value());
+        }
+        assert_eq!(fall.len(), 127);
+        for (got, want) in fall.iter().zip([69.494805, 69.00237, 68.522375, 68.054504]) {
+            assert!((got - want).abs() < 1e-6, "fall frame {got} != {want}");
+        }
+        assert!((now - fall_start - 127.0 * 1000.0 / 60.0).abs() < 1e-3);
+        assert_eq!(tick.value(), 50.0);
+    }
+
+    #[test]
+    fn value_tick_late_tick_advances_one_v1_frame_and_rebases() {
+        let config = DockConfig::default();
+        let factor = 1.0 - 0.01_f64.powf(1.0 / 180.0);
+        let mut tick = ValueTick::new(1.0);
+        tick.update(Some(60.0), true, 0.0, &config);
+        tick.update(Some(70.0), true, 0.0, &config);
+        assert!(tick.advance(100.0, &config));
+        assert!((tick.value() - (60.0 + 10.0 * factor)).abs() < 1e-9);
+        assert!((tick.next_deadline_ms().unwrap() - (100.0 + 1000.0 / 60.0)).abs() < 1e-6);
+        assert!(!tick.advance(110.0, &config));
+
+        let mut ring = RingSmoother::new();
+        ring.kick(10.0, 0.0, &config, 3000.0, 2.0, true);
+        ring.kick(20.0, 0.0, &config, 3000.0, 2.0, true);
+        assert!(ring.tick(100.0, &config, 3000.0, true));
+        assert!((ring.value() - (10.0 + 10.0 * factor)).abs() < 1e-9);
+        assert!((ring.next_deadline_ms().unwrap() - (100.0 + 1000.0 / 60.0)).abs() < 1e-6);
+        assert!(!ring.tick(110.0, &config, 3000.0, true));
     }
 
     #[test]
