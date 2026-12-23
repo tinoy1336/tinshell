@@ -5206,6 +5206,123 @@ mod tests {
     }
 
     #[test]
+    fn hide_to_show_from_open_overflow_panel_rehomes_without_overlap_or_clip() {
+        let mut app = app("hide-show-reveal");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let icon = app.typed_config.layout.icon_size;
+
+        app.open_panel_from_route(
+            "overflow",
+            crate::input::PanelOrigin::Pointer,
+            1_000.0,
+            true,
+        );
+        assert!(app.row.is_revealed());
+        let mut t = 1_000u64;
+        for _ in 0..40 {
+            t += 16;
+            app.tick(t);
+            if !app.row.is_revealing() {
+                break;
+            }
+        }
+        assert!(app.row.is_revealed());
+        assert!(!app.row.is_revealing());
+
+        // Live menu selection: Hide -> Show while the reveal session is open.
+        app.run_step_action("overflow", 1, t);
+        assert!(!app.row.is_revealed());
+        assert!(!app.row.has_collapse_deadline());
+
+        let check_frame = |app: &mut DockApp, label: &str| {
+            let spec = app.layer_specs()[0].clone();
+            let (width, height) = spec.wire_size();
+            let surface = app.render_window("pill", width, height, 1.0).unwrap();
+            assert_eq!(
+                (surface.width() as u32, surface.height() as u32),
+                (width, height),
+                "{label}: layer size mismatch"
+            );
+            assert_eq!(
+                width as f64,
+                app.router.band_len.max(icon).round(),
+                "{label}: layer width differs from band"
+            );
+            let mut boxes: Vec<(String, f64)> = app
+                .row
+                .entries()
+                .iter()
+                .filter(|entry| !entry.hidden && entry.appear > 0.001)
+                .map(|entry| (entry.name.clone(), entry.slot - app.router.band_start))
+                .collect();
+            boxes.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            for (name, x) in &boxes {
+                assert!(*x >= -0.5, "{label}: {name} clips left at {x}");
+                assert!(
+                    *x + icon <= f64::from(width) + 0.5,
+                    "{label}: {name} clips right at {x} of {width}"
+                );
+            }
+            for pair in boxes.windows(2) {
+                assert!(
+                    pair[1].1 >= pair[0].1 + icon - 0.5,
+                    "{label}: {} at {} overlaps {} at {}",
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1
+                );
+            }
+        };
+        check_frame(&mut app, "hide-show-start");
+        let mut frames = 0;
+        loop {
+            frames += 1;
+            assert!(frames < 400, "hide->show transition did not settle");
+            let deadline = app.next_deadline_ms().unwrap_or(t + 16);
+            t = deadline.max(t + 16);
+            app.tick(t);
+            check_frame(&mut app, &format!("hide-show t={t}"));
+            if !app.row.is_animating()
+                && !app.row.is_revealing()
+                && !app.row.has_collapse_deadline()
+            {
+                break;
+            }
+        }
+        // Wait past the old overflowIdle window: no stale reveal may remain.
+        t += app.typed_config.timing.overflow_idle.ceil() as u64 + 1;
+        app.tick(t);
+        check_frame(&mut app, "hide-show-after-idle");
+        let offsets = app
+            .row
+            .compute_offsets_for(app.row.geometry(), app.row.is_revealed());
+        let hidden = app.row.hidden_names();
+        for entry in app.row.entries() {
+            assert!(
+                (entry.slot - offsets[&entry.name]).abs() < 0.5,
+                "after settle {} at {} expected {}",
+                entry.name,
+                entry.slot,
+                offsets[&entry.name]
+            );
+            if entry.name != "overflow" && hidden.contains(&entry.name) {
+                assert!(entry.hidden, "{} parks in Show", entry.name);
+            } else {
+                assert!(!entry.hidden, "{} stays visible in Show", entry.name);
+                assert_eq!(entry.appear, 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn overflow_reveal_and_collapse_frames_stay_painted_across_band_resizes() {
         let mut app = app("overflow-frames");
         app.backend = tinshell_applets::Backend::empty();
