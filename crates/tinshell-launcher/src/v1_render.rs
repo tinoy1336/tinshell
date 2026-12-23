@@ -34,9 +34,32 @@ const EMOJI_CELL_H: f64 = 136.0;
 const EMOJI_PITCH_X: f64 = 148.0;
 const EMOJI_PITCH_Y: f64 = 140.0;
 const EMOJI_SECTION_CHROME: f64 = 36.0;
-const EMOJI_SECTION_PAD_X: f64 = 8.0;
 const EMOJI_GRID_GAP_X: f64 = EMOJI_PITCH_X - EMOJI_CELL_W;
+const EMOJI_GRID_GAP_Y: f64 = EMOJI_PITCH_Y - EMOJI_CELL_H;
 const EMOJI_ROW_UNIT: f64 = 46.0;
+
+struct EmojiCellMetrics {
+    width: f64,
+    height: f64,
+    pitch_x: f64,
+    pitch_y: f64,
+}
+
+/// Cell geometry fits the row's cells inside the section width, capped at the
+/// captured 144x136 cell so wider windows do not grow the emoji glyphs.
+fn emoji_cell_metrics(section_width: f64, cells: usize) -> EmojiCellMetrics {
+    let cells = cells.max(1) as f64;
+    let scroller_width = (section_width - 16.0).max(0.0);
+    let width =
+        ((scroller_width - EMOJI_GRID_GAP_X * (cells - 1.0)) / cells).clamp(1.0, EMOJI_CELL_W);
+    let height = width * EMOJI_CELL_H / EMOJI_CELL_W;
+    EmojiCellMetrics {
+        width,
+        height,
+        pitch_x: width + EMOJI_GRID_GAP_X,
+        pitch_y: height + EMOJI_GRID_GAP_Y,
+    }
+}
 const ENTRY_TEXT_X: f64 = 36.0;
 const ENTRY_CARET_Y: f64 = 7.0;
 const ENTRY_CARET_H: f64 = 21.0;
@@ -139,9 +162,11 @@ fn row_natural_height(
 ) -> f64 {
     if !row.emoji_entries.is_empty() {
         let columns = config::emoji_columns(store).max(1);
+        let cells = row.emoji_entries.len().min(columns);
+        let metrics = emoji_cell_metrics(width, cells);
         let rows = row.emoji_entries.len().div_ceil(columns);
         let visible = config::emoji_visible_rows(store).max(1);
-        let grid = (rows as f64 * EMOJI_CELL_H).min(visible as f64 * EMOJI_ROW_UNIT);
+        let grid = (rows as f64 * metrics.height).min(visible as f64 * EMOJI_ROW_UNIT);
         EMOJI_SECTION_CHROME + pending_row_height(pending, width) + grid
     } else if row.preview {
         preview_row_height(row.description.as_deref(), width)
@@ -175,32 +200,10 @@ pub fn target_height(window: &LauncherWindow, store: &ConfigStore) -> f64 {
     target_height_for_width(window, store, width)
 }
 
-/// Natural width of the widest emoji grid row, including the section and card
-/// padding. The v1 GTK window grows past the configured card width to hold it.
-fn natural_emoji_width(window: &LauncherWindow, store: &ConfigStore) -> f64 {
-    let columns = config::emoji_columns(store).max(1);
-    let mut widest = 0.0f64;
-    for row in &window.results {
-        if row.emoji_entries.is_empty() {
-            continue;
-        }
-        let cells = row.emoji_entries.len().min(columns) as f64;
-        if cells <= 0.0 {
-            continue;
-        }
-        let grid = cells * EMOJI_CELL_W + (cells - 1.0).max(0.0) * EMOJI_GRID_GAP_X;
-        widest = widest.max(grid + 2.0 * EMOJI_SECTION_PAD_X + 2.0 * CARD_PAD);
-    }
-    widest
-}
-
-/// Target layer surface for the launcher card: the outer card dimensions.
+/// Target layer surface for the launcher card: configured fraction capped by
+/// maxWidth, with content fitted inside it.
 pub fn target_size(window: &LauncherWindow, store: &ConfigStore, monitor_width: f64) -> (u32, u32) {
-    let configured = config::card_width(store, monitor_width);
-    let width = configured
-        .max(natural_emoji_width(window, store))
-        .round()
-        .max(1.0);
+    let width = config::card_width(store, monitor_width).round().max(1.0);
     let height = target_height_for_width(window, store, width);
     (width as u32, height as u32)
 }
@@ -236,6 +239,7 @@ fn natural_layout(
         if !row.emoji_entries.is_empty() {
             let section_h = (height - cursor).max(0.0);
             let rect = Rect::new(0.0, cursor, width, section_h);
+            let metrics = emoji_cell_metrics(width, row.emoji_entries.len().min(columns));
             let scroller = Rect::new(
                 8.0,
                 cursor + 28.0 + pending_h,
@@ -251,9 +255,9 @@ fn natural_layout(
                     if entry_index >= row.emoji_entries.len() {
                         break;
                     }
-                    let x = scroller.x + col as f64 * EMOJI_PITCH_X;
-                    let y = scroller.y + (row_index - glyph_rows) as f64 * EMOJI_PITCH_Y;
-                    cells.push((entry_index, Rect::new(x, y, EMOJI_CELL_W, EMOJI_CELL_H)));
+                    let x = scroller.x + col as f64 * metrics.pitch_x;
+                    let y = scroller.y + (row_index - glyph_rows) as f64 * metrics.pitch_y;
+                    cells.push((entry_index, Rect::new(x, y, metrics.width, metrics.height)));
                 }
             }
             rows.push(NaturalRow {
@@ -672,6 +676,35 @@ fn draw_result_row(
     );
 }
 
+fn draw_emoji_glyph(canvas: &Canvas, button: Rect, metrics: &EmojiCellMetrics, glyph: &str) {
+    if metrics.width >= EMOJI_CELL_W - 0.01 {
+        let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
+        draw_text(
+            canvas,
+            label,
+            glyph,
+            22.0,
+            INK_EMPHASIS,
+            TextStyleWeight::Bold,
+            0.5,
+        );
+        return;
+    }
+    let text_style = style(22.0, INK_EMPHASIS, TextStyleWeight::Bold);
+    let layout = canvas.pango_layout_logical(glyph, &text_style);
+    let size = canvas.layout_metrics(&layout);
+    let scale = metrics.width / EMOJI_CELL_W;
+    let cr = canvas.context();
+    let _ = cr.save();
+    cr.translate(
+        button.x + (metrics.width - size.logical_width * scale) / 2.0,
+        button.y + (metrics.height - size.logical_height * scale) / 2.0,
+    );
+    cr.scale(scale, scale);
+    canvas.draw_layout(0.0, 0.0, &layout);
+    let _ = cr.restore();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_emoji_section(
     canvas: &Canvas,
@@ -734,6 +767,7 @@ fn draw_emoji_section(
         (section.height - 36.0 - pending_h).max(0.0),
     );
     let columns = config::emoji_columns(store).max(1);
+    let metrics = emoji_cell_metrics(section.width, entries.len().min(columns));
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(scroller.x, scroller.y, scroller.width, scroller.height);
@@ -746,26 +780,17 @@ fn draw_emoji_section(
                 break;
             };
             let button = Rect::new(
-                scroller.x + col as f64 * EMOJI_PITCH_X,
-                scroller.y + (row - scroll_row) as f64 * EMOJI_PITCH_Y,
-                EMOJI_CELL_W,
-                EMOJI_CELL_H,
+                scroller.x + col as f64 * metrics.pitch_x,
+                scroller.y + (row - scroll_row) as f64 * metrics.pitch_y,
+                metrics.width,
+                metrics.height,
             );
             if grid_selected && index == selected_index {
                 fill_rounded(canvas, button, 8.0, selection_cell(store));
             } else if hovered_emoji == Some(index) {
                 fill_rounded(canvas, button, 8.0, wash(store));
             }
-            let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
-            draw_text(
-                canvas,
-                label,
-                &entry.glyph,
-                22.0,
-                INK_EMPHASIS,
-                TextStyleWeight::Bold,
-                0.5,
-            );
+            draw_emoji_glyph(canvas, button, &metrics, &entry.glyph);
         }
     }
     let _ = cr.restore();
@@ -952,11 +977,15 @@ mod tests {
         );
         assert_eq!(
             target_size(&find("launcher-emoji-grid").window, &config, 1440.0),
-            (1208, 274)
+            (432, 274)
+        );
+        assert_eq!(
+            target_size(&find("launcher-emoji-grid").window, &config, 2880.0),
+            (800, 274)
         );
         assert_eq!(
             target_size(&find("launcher-results-apps").window, &config, 1440.0),
-            (468, 274)
+            (432, 263)
         );
         assert_eq!(
             target_size(
@@ -970,6 +999,37 @@ mod tests {
             target_size(&find("launcher-scroll-results").window, &config, 1560.0),
             (468, 288)
         );
+    }
+
+    #[test]
+    fn emoji_grid_fits_clamped_card_width_without_expanding_target() {
+        let config = store();
+        let window = scenarios()
+            .into_iter()
+            .find(|scenario| scenario.name == "launcher-emoji-grid")
+            .unwrap()
+            .window;
+        let (width, height) = target_size(&window, &config, 1440.0);
+        assert_eq!((width, height), (432, 274));
+        let layout = window.layout(f64::from(width), f64::from(height), &config);
+        let first_row: Vec<_> = layout.rows[0]
+            .emoji_cells
+            .iter()
+            .take(config::emoji_columns(&config))
+            .collect();
+        assert_eq!(first_row.len(), config::emoji_columns(&config));
+        for (_, rect) in &first_row {
+            assert!(rect.x >= 0.0 && rect.right() <= 426.0, "cell {rect:?}");
+            assert!(rect.width < EMOJI_CELL_W && rect.width > 1.0);
+        }
+        let png = window
+            .render_png(
+                RenderTarget::new(f64::from(width), f64::from(height), 1.0),
+                &config,
+            )
+            .unwrap();
+        let (rendered_width, rendered_height, _) = decode(&png);
+        assert_eq!((rendered_width, rendered_height), (432, 274));
     }
 
     #[test]
