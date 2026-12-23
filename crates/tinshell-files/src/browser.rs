@@ -833,7 +833,19 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> BrowserKeyOutcome {
-        if modifiers.ctrl || modifiers.alt || modifiers.super_key {
+        if modifiers.alt || modifiers.super_key {
+            return BrowserKeyOutcome::None;
+        }
+        if modifiers.ctrl
+            && !matches!(
+                key,
+                Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V')
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::Left
+                    | Key::Right
+            )
+        {
             return BrowserKeyOutcome::None;
         }
         match key {
@@ -848,35 +860,15 @@ impl BrowserWindow {
                 self.path_bar.end_edit();
                 BrowserKeyOutcome::Handled
             }
-            Key::Backspace => {
-                self.path_bar.input_mut().backspace();
+            other => {
+                let mut clipboard = tinshell_ui::SystemTextClipboard;
+                self.path_bar.input_mut().handle_key_with_clipboard(
+                    &other,
+                    &modifiers,
+                    &mut clipboard,
+                );
                 BrowserKeyOutcome::Handled
             }
-            Key::Delete => {
-                self.path_bar.input_mut().delete();
-                BrowserKeyOutcome::Handled
-            }
-            Key::Left => {
-                self.path_bar.input_mut().move_left();
-                BrowserKeyOutcome::Handled
-            }
-            Key::Right => {
-                self.path_bar.input_mut().move_right();
-                BrowserKeyOutcome::Handled
-            }
-            Key::Home => {
-                self.path_bar.input_mut().move_home();
-                BrowserKeyOutcome::Handled
-            }
-            Key::End => {
-                self.path_bar.input_mut().move_end();
-                BrowserKeyOutcome::Handled
-            }
-            Key::Character(ch) => {
-                self.path_bar.input_mut().insert_char(ch);
-                BrowserKeyOutcome::Handled
-            }
-            _ => BrowserKeyOutcome::Handled,
         }
     }
 

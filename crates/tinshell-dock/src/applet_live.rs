@@ -780,7 +780,7 @@ impl Default for WifiLive {
             pending_security: String::new(),
             pending_password: false,
             password_for: None,
-            password_buffer: TextBuffer::new(),
+            password_buffer: TextBuffer::new().masked(true),
             password_visible: false,
             menu_error: None,
             scanned: false,

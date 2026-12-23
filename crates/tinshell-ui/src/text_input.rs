@@ -5,6 +5,65 @@ use tinshell_draw::{Canvas, CornerRadii, Rect, TextStyleWeight};
 use crate::input::{Key, Modifiers};
 use crate::style::UiStyle;
 use crate::text::{TextAlign, draw_text, measure_text, style_text};
+use crate::text_edit_menu::TextClipboard;
+
+/// Character index at the start of the word before `cursor`, skipping any
+/// whitespace between the cursor and that word.
+pub fn prev_word_boundary(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = cursor.min(chars.len());
+    while index > 0 && chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    while index > 0 && !chars[index - 1].is_whitespace() {
+        index -= 1;
+    }
+    index
+}
+
+/// Character index at the start of the word after `cursor`, skipping the
+/// word under the cursor and following whitespace.
+pub fn next_word_boundary(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut index = cursor.min(len);
+    while index < len && !chars[index].is_whitespace() {
+        index += 1;
+    }
+    while index < len && chars[index].is_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+/// Character index after the word removed by Ctrl+Delete at `cursor`.
+pub fn delete_word_forward_boundary(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut index = cursor.min(len);
+    if index >= len {
+        return index;
+    }
+    if chars[index].is_whitespace() {
+        while index < len && chars[index].is_whitespace() {
+            index += 1;
+        }
+        while index < len && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        return index;
+    }
+    let at_word_start = index == 0 || chars[index - 1].is_whitespace();
+    while index < len && !chars[index].is_whitespace() {
+        index += 1;
+    }
+    if at_word_start {
+        while index < len && chars[index].is_whitespace() {
+            index += 1;
+        }
+    }
+    index
+}
 
 /// Horizontal scroll offset for a single-line field that keeps the caret
 /// visible while pinning long text to its tail.
@@ -196,6 +255,73 @@ impl TextInput {
         true
     }
 
+    /// Remove the word before the cursor, or the selection.
+    pub fn delete_word_backward(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
+        let target = prev_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        let start = self.byte_index(target);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor = target;
+        self.anchor = None;
+        true
+    }
+
+    /// Remove the word after the cursor, or the selection.
+    pub fn delete_word_forward(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
+        let target = delete_word_forward_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(target);
+        self.text.replace_range(start..end, "");
+        self.anchor = None;
+        true
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) -> bool {
+        if let Some((start, _)) = self.selection()
+            && !extend
+        {
+            self.cursor = start;
+            self.anchor = None;
+            return true;
+        }
+        let target = prev_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.set_anchor(extend);
+        self.cursor = target;
+        true
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) -> bool {
+        if let Some((_, end)) = self.selection()
+            && !extend
+        {
+            self.cursor = end;
+            self.anchor = None;
+            return true;
+        }
+        let target = next_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.set_anchor(extend);
+        self.cursor = target;
+        true
+    }
+
     pub fn move_left(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -267,6 +393,52 @@ impl TextInput {
         true
     }
 
+    /// Apply one editing key with clipboard shortcuts. Masked fields refuse
+    /// copy and cut while still accepting paste.
+    pub fn handle_key_with_clipboard(
+        &mut self,
+        key: &Key,
+        modifiers: &Modifiers,
+        clipboard: &mut dyn TextClipboard,
+    ) -> bool {
+        if modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && let Key::Character(ch) = key
+        {
+            match ch.to_ascii_lowercase() {
+                'c' => {
+                    if !self.masked
+                        && let Some(text) = self.selected_text()
+                    {
+                        clipboard.write_text(&text);
+                    }
+                    return false;
+                }
+                'x' => {
+                    if !self.masked
+                        && let Some(text) = self.selected_text()
+                    {
+                        clipboard.write_text(&text);
+                        return self.delete_selection();
+                    }
+                    return false;
+                }
+                'v' => {
+                    if let Some(text) = clipboard.read_text()
+                        && !text.is_empty()
+                    {
+                        self.insert_text(&text);
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        self.handle_key(key, modifiers)
+    }
+
     /// Apply one editing key. Returns true when the text or cursor changed.
     pub fn handle_key(&mut self, key: &Key, modifiers: &Modifiers) -> bool {
         if modifiers.alt || modifiers.super_key {
@@ -279,6 +451,10 @@ impl TextInput {
                     self.select_all();
                     before != (self.cursor, self.anchor)
                 }
+                Key::Backspace => self.delete_word_backward(),
+                Key::Delete => self.delete_word_forward(),
+                Key::Left => self.move_word_left(modifiers.shift),
+                Key::Right => self.move_word_right(modifiers.shift),
                 _ => false,
             };
         }
@@ -384,6 +560,78 @@ impl TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MemoryClipboard(String);
+
+    impl TextClipboard for MemoryClipboard {
+        fn read_text(&mut self) -> Option<String> {
+            (!self.0.is_empty()).then(|| self.0.clone())
+        }
+
+        fn write_text(&mut self, text: &str) {
+            self.0 = text.to_string();
+        }
+    }
+
+    #[test]
+    fn word_editing_and_selection_follow_gtk_conventions() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let mut input = TextInput::with_text("hello world  ");
+        assert!(input.handle_key(&Key::Backspace, &ctrl));
+        assert_eq!(input.text(), "hello ");
+        assert!(input.handle_key(&Key::Backspace, &ctrl));
+        assert_eq!(input.text(), "");
+        input.set_text("one two three");
+        input.set_cursor(6);
+        assert!(input.handle_key(&Key::Delete, &ctrl));
+        assert_eq!(input.text(), "one tw three");
+        input.set_text("one two three");
+        input.set_cursor(0);
+        assert!(input.handle_key(&Key::Right, &ctrl));
+        assert_eq!(input.cursor(), 4);
+        assert!(input.handle_key(&Key::Right, &ctrl_shift));
+        assert_eq!(input.selection(), Some((4, 8)));
+        assert!(input.handle_key(&Key::Left, &ctrl));
+        assert_eq!(input.cursor(), 4);
+        assert_eq!(input.selection(), None);
+        assert!(input.handle_key(&Key::Left, &ctrl_shift));
+        assert_eq!(input.selection(), Some((0, 4)));
+    }
+
+    #[test]
+    fn clipboard_shortcuts_respect_masking_and_insert_pasted_text() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut clipboard = MemoryClipboard("paste".into());
+        let mut input = TextInput::with_text("secret ");
+        input.set_selection(0, 7);
+        assert!(!input.handle_key_with_clipboard(&Key::Character('c'), &ctrl, &mut clipboard));
+        assert_eq!(clipboard.0, "secret ");
+        assert!(input.handle_key_with_clipboard(&Key::Character('x'), &ctrl, &mut clipboard));
+        assert_eq!(clipboard.0, "secret ");
+        assert_eq!(input.text(), "");
+        assert!(input.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
+        assert_eq!(input.text(), "secret ");
+        let mut masked = TextInput::with_text("pw").masked(true);
+        masked.select_all();
+        assert!(!masked.handle_key_with_clipboard(&Key::Character('c'), &ctrl, &mut clipboard));
+        assert!(!masked.handle_key_with_clipboard(&Key::Character('x'), &ctrl, &mut clipboard));
+        assert_eq!(masked.text(), "pw");
+        assert_eq!(clipboard.0, "secret ");
+        masked.select_all();
+        assert!(masked.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
+        assert_eq!(masked.text(), "secret ");
+    }
 
     #[test]
     fn entry_scroll_offset_follows_cursor_and_pins_tail() {

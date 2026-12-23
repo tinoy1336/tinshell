@@ -1,7 +1,7 @@
 //! Login and lock card state shared by the login, lock and preview screens.
 
 use tinshell_draw::Point;
-use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
+use tinshell_ui::{Key, Modifiers, SystemTextClipboard, TextInput, WidgetId};
 
 use crate::config::GreeterSettings;
 use crate::render::{
@@ -346,14 +346,19 @@ impl LoginCardState {
             _ => {}
         }
         let target = self.focus;
+        let mut clipboard = SystemTextClipboard;
         match target {
             CardFocus::User if user_visible => {
-                let _ = self.user.handle_key(&key, modifiers);
+                let _ = self
+                    .user
+                    .handle_key_with_clipboard(&key, modifiers, &mut clipboard);
                 CardAction::None
             }
             CardFocus::Password | CardFocus::User | CardFocus::Submit => {
                 self.set_caps_lock(caps_lock);
-                let changed = self.password.handle_key(&key, modifiers);
+                let changed =
+                    self.password
+                        .handle_key_with_clipboard(&key, modifiers, &mut clipboard);
                 if changed {
                     self.password_edited();
                 }
@@ -582,6 +587,29 @@ mod tests {
         );
         assert_eq!(card.password.text(), "");
         assert!(card.status.is_none());
+    }
+
+    #[test]
+    fn masked_password_supports_word_editing_and_selection() {
+        let settings = GreeterSettings::default();
+        let mut card = LoginCardState::new(false, "", "", Vec::new(), None);
+        card.focus = CardFocus::Password;
+        for ch in "alpha beta".chars() {
+            card.handle_key(Key::Character(ch), &Modifiers::default(), false, &settings);
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        card.handle_key(Key::Backspace, &ctrl, false, &settings);
+        assert_eq!(card.password.text(), "alpha ");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        card.handle_key(Key::Left, &shift, false, &settings);
+        assert_eq!(card.password.selection(), Some((5, 6)));
+        assert!(!card.password.visible_text().contains('a'));
     }
 
     #[test]

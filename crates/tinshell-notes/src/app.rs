@@ -700,6 +700,27 @@ impl NotesApp {
         if let Some(action) = self.context_menu_key(path, key, now_ms) {
             return action;
         }
+        if modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && let Key::Character(ch) = key
+        {
+            match ch.to_ascii_lowercase() {
+                'c' => {
+                    self.invoke_context_command(path, TextEditCommand::Copy, now_ms);
+                    return NoteKeyAction::Handled;
+                }
+                'x' => {
+                    self.invoke_context_command(path, TextEditCommand::Cut, now_ms);
+                    return NoteKeyAction::Handled;
+                }
+                'v' => {
+                    self.invoke_context_command(path, TextEditCommand::Paste, now_ms);
+                    return NoteKeyAction::Handled;
+                }
+                _ => {}
+            }
+        }
         let Some(index) = self.window_index(path) else {
             return NoteKeyAction::Ignored;
         };
@@ -1356,6 +1377,35 @@ mod tests {
         assert!(!menu.rows[2].enabled);
         app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 1.0, 1.0));
         assert!(app.editor_for(&path).unwrap().context_menu().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn word_edit_shortcuts_and_clipboard_chords_edit_note_text() {
+        let dir = scratch("note-shortcuts");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
+        app.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "alpha beta", 0);
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        app.handle_note_key(&path, Key::Backspace, ctrl, 1);
+        assert_eq!(app.editor_for(&path).unwrap().text(), "alpha ");
+        app.handle_note_key(&path, Key::Character('a'), ctrl, 2);
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((0, 6))
+        );
+        app.handle_note_key(&path, Key::Character('c'), ctrl, 3);
+        assert_eq!(clipboard.borrow().as_deref(), Some("alpha "));
+        app.handle_note_key(&path, Key::Character('x'), ctrl, 4);
+        assert_eq!(app.editor_for(&path).unwrap().text(), "");
+        app.handle_note_key(&path, Key::Character('v'), ctrl, 5);
+        assert_eq!(app.editor_for(&path).unwrap().text(), "alpha ");
         let _ = std::fs::remove_dir_all(dir);
     }
 

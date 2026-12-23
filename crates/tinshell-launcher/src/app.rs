@@ -842,7 +842,21 @@ impl LauncherApp {
         key: tinshell_ui::input::Key,
         modifiers: tinshell_ui::input::Modifiers,
     ) -> crate::window::KeyOutcome {
-        let outcome = self.window_context(|window, ctx| window.handle_key(key, modifiers, ctx));
+        let clipboard_shortcut = modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && matches!(
+                key,
+                tinshell_ui::input::Key::Character('c' | 'C' | 'x' | 'X' | 'v' | 'V')
+            );
+        let outcome = if clipboard_shortcut {
+            let mut clipboard = tinshell_ui::SystemTextClipboard;
+            self.window_context(|window, ctx| {
+                window.handle_clipboard_key(key, modifiers, ctx, &mut clipboard)
+            })
+        } else {
+            self.window_context(|window, ctx| window.handle_key(key, modifiers, ctx))
+        };
         if let crate::window::KeyOutcome::Activate(activation) = &outcome {
             self.execute_activation(activation);
         }

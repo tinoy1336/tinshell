@@ -1949,7 +1949,12 @@ impl DockApp {
         if let Some(key) = menu_key_from_event(keysym, modifiers, utf8)
             && let Some(edit) = self.menus.edit.as_mut()
         {
-            let changed = edit.buffer.handle_key(&key, &ui_modifiers(modifiers));
+            let mut clipboard = tinshell_ui::SystemTextClipboard;
+            let changed = edit.buffer.handle_key_with_clipboard(
+                &key,
+                &ui_modifiers(modifiers),
+                &mut clipboard,
+            );
             if changed {
                 self.refresh_live_samples();
             }
@@ -2016,11 +2021,12 @@ impl DockApp {
             return true;
         }
         if let Some(key) = menu_key_from_event(keysym, modifiers, utf8) {
-            let changed = self
-                .models
-                .wifi
-                .password_buffer
-                .handle_key(&key, &ui_modifiers(modifiers));
+            let mut clipboard = tinshell_ui::SystemTextClipboard;
+            let changed = self.models.wifi.password_buffer.handle_key_with_clipboard(
+                &key,
+                &ui_modifiers(modifiers),
+                &mut clipboard,
+            );
             if changed {
                 self.refresh_live_samples();
             }

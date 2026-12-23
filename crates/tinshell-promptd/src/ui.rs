@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     use crate::dialog::{ApproveCommand, ApprovePayload, ChoicePayload, PromptRequest};
     use crate::{render, state::DialogState};
-    use tinshell_ui::TextEditCommand;
+    use tinshell_ui::{Key, Modifiers, TextEditCommand};
 
     struct FakeClipboard(std::rc::Rc<std::cell::RefCell<Option<String>>>);
 
@@ -265,6 +265,45 @@ mod tests {
 
     fn fresh_state() -> DialogState {
         DialogState::with_home(std::path::PathBuf::from("/tmp"))
+    }
+
+    #[test]
+    fn dialog_entry_word_editing_selection_and_clipboard_chords() {
+        let mut state = fresh_state();
+        let clipboard = std::rc::Rc::new(std::cell::RefCell::new(Some("paste".to_string())));
+        state.set_clipboard(Box::new(FakeClipboard(std::rc::Rc::clone(&clipboard))));
+        state
+            .open_ask(
+                PromptRequest {
+                    mode: crate::dialog::InputMode::Text,
+                    title: "Input".into(),
+                    body: None,
+                    placeholder: None,
+                },
+                0,
+            )
+            .unwrap();
+        state.type_text("alpha beta");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        state.key(Key::Backspace, ctrl, 0);
+        assert_eq!(state.entry.text(), "alpha ");
+        state.key(Key::Character('a'), ctrl, 0);
+        assert_eq!(state.entry.selection(), Some((0, 6)));
+        state.key(Key::Character('c'), ctrl, 0);
+        assert_eq!(clipboard.borrow().as_deref(), Some("alpha "));
+        state.key(Key::Character('x'), ctrl, 0);
+        assert_eq!(state.entry.text(), "");
+        state.key(Key::Character('v'), ctrl, 0);
+        assert_eq!(state.entry.text(), "alpha ");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        state.key(Key::Left, shift, 0);
+        assert_eq!(state.entry.selection(), Some((5, 6)));
     }
 
     #[test]

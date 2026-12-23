@@ -890,6 +890,42 @@ impl DialogState {
         }
     }
 
+    fn edit_key(&mut self, key: &Key, modifiers: Modifiers) -> bool {
+        let target = self.active_edit_target();
+        match target {
+            Some(EditTarget::Entry) => {
+                let changed =
+                    self.entry
+                        .handle_key_with_clipboard(key, &modifiers, &mut *self.clipboard);
+                if changed {
+                    self.entry_red_error = false;
+                    self.selection = None;
+                    if self.kind == Some(DialogKind::Ask) {
+                        let text = self.entry.text().to_string();
+                        self.path_autofill.on_input(&text);
+                    }
+                }
+                changed
+            }
+            Some(EditTarget::Field(index)) => {
+                let field = &mut self.form_fields[index];
+                let changed =
+                    field
+                        .input
+                        .handle_key_with_clipboard(key, &modifiers, &mut *self.clipboard);
+                if changed {
+                    field.selection = None;
+                    if !field.masked {
+                        let text = field.input.text().to_string();
+                        field.autofill.on_input(&text);
+                    }
+                }
+                changed
+            }
+            None => false,
+        }
+    }
+
     pub fn insert_char(&mut self, ch: char) -> bool {
         self.edit_text(|input| {
             input.insert_char(ch);
@@ -1175,33 +1211,11 @@ impl DialogState {
                 if self.apply_autofill_accept().is_some() {
                     return StateStep::None;
                 }
-                self.move_right();
+                self.edit_key(&key, modifiers);
                 return StateStep::None;
             }
-            Key::Character(ch) => {
-                if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key {
-                    self.insert_char(ch);
-                }
-                return StateStep::None;
-            }
-            Key::Backspace => {
-                self.backspace();
-                return StateStep::None;
-            }
-            Key::Delete => {
-                self.delete();
-                return StateStep::None;
-            }
-            Key::Left => {
-                self.move_left();
-                return StateStep::None;
-            }
-            Key::Home => {
-                self.move_home();
-                return StateStep::None;
-            }
-            Key::End => {
-                self.move_end();
+            Key::Character(_) | Key::Backspace | Key::Delete | Key::Left | Key::Home | Key::End => {
+                self.edit_key(&key, modifiers);
                 return StateStep::None;
             }
             _ => {}

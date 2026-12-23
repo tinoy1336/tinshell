@@ -1023,8 +1023,32 @@ fn draw_path_entry(
         TextStyleWeight::Normal,
         text,
     );
+    let prefix: String = text
+        .chars()
+        .take(window.path_bar.input().cursor())
+        .collect();
+    let (_, prefix_metrics) = text_layout(
+        canvas,
+        ui_style,
+        PATH_FONT_SIZE,
+        window.style.ink,
+        TextStyleWeight::Normal,
+        &prefix,
+    );
+    let scroll = tinshell_ui::entry_scroll_offset(
+        metrics.logical_width,
+        content.width,
+        prefix_metrics.logical_width,
+    );
+    let text_x = content.x - scroll;
+    let cr = canvas.context();
+    let _ = cr.save();
+    if scroll > 0.0 {
+        cr.rectangle(content.x, content.y, content.width, content.height);
+        cr.clip();
+    }
     let y = content.y + ((content.height - metrics.logical_height.ceil()) * 0.5).floor();
-    draw_layout_at(canvas, content.x, y, &entry_layout);
+    draw_layout_at(canvas, text_x, y, &entry_layout);
     if let Some((start, end)) = window.path_bar.input().selection()
         && end > start
     {
@@ -1043,10 +1067,11 @@ fn draw_path_entry(
         let height = metrics.logical_height.floor();
         let selection_y = content.y + ((content.height - height) * 0.5).floor();
         canvas.fill_rect(
-            Rect::new(content.x + x0, selection_y, (x1 - x0).max(0.0), height),
+            Rect::new(text_x + x0, selection_y, (x1 - x0).max(0.0), height),
             Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
         );
     }
+    let _ = cr.restore();
 }
 
 fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &UiStyle) {

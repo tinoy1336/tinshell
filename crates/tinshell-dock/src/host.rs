@@ -3941,6 +3941,11 @@ mod tests {
         for ch in "ab".chars() {
             assert!(app.menu_key(ch as u32));
         }
+        assert!(app.menu_key_with(0xff08, ctrl, None));
+        assert_eq!(app.menus.edit.as_ref().unwrap().buffer.text(), "");
+        for ch in "ab".chars() {
+            assert!(app.menu_key(ch as u32));
+        }
         for keysym in [0xffe1, 0xffe3, 0xffe5, 0xffe9, 0xffeb, 0xfe03, 0xff7e] {
             assert!(app.menu_key_with(keysym, tinshell_app::KeyModifiers::default(), None));
             app.handle_window_event(

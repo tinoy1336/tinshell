@@ -1,6 +1,8 @@
 //! Multi-line editable text buffer with selection and line navigation.
 
 use crate::input::{Key, Modifiers};
+use crate::text_edit_menu::TextClipboard;
+use crate::text_input::{delete_word_forward_boundary, next_word_boundary, prev_word_boundary};
 
 /// Character-indexed text state shared by editors and multi-line fields.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -8,6 +10,7 @@ pub struct TextBuffer {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
+    pub masked: bool,
 }
 
 impl TextBuffer {
@@ -22,7 +25,13 @@ impl TextBuffer {
             text,
             cursor,
             anchor: None,
+            masked: false,
         }
+    }
+
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -132,6 +141,39 @@ impl TextBuffer {
         true
     }
 
+    /// Remove the word before the cursor, or the selection.
+    pub fn delete_word_backward(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
+        let target = prev_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        let start = self.byte_index(target);
+        let end = self.byte_index(self.cursor);
+        self.text.replace_range(start..end, "");
+        self.cursor = target;
+        self.anchor = None;
+        true
+    }
+
+    /// Remove the word after the cursor, or the selection.
+    pub fn delete_word_forward(&mut self) -> bool {
+        if self.selection().is_some() {
+            return self.delete_selection();
+        }
+        let target = delete_word_forward_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(target);
+        self.text.replace_range(start..end, "");
+        self.anchor = None;
+        true
+    }
+
     pub fn delete_selection(&mut self) -> bool {
         let Some((start, end)) = self.selection() else {
             return false;
@@ -188,6 +230,40 @@ impl TextBuffer {
         }
         self.set_anchor(extend);
         self.cursor += 1;
+        true
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) -> bool {
+        if let Some((start, _)) = self.selection()
+            && !extend
+        {
+            self.cursor = start;
+            self.anchor = None;
+            return true;
+        }
+        let target = prev_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.set_anchor(extend);
+        self.cursor = target;
+        true
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) -> bool {
+        if let Some((_, end)) = self.selection()
+            && !extend
+        {
+            self.cursor = end;
+            self.anchor = None;
+            return true;
+        }
+        let target = next_word_boundary(&self.text, self.cursor);
+        if target == self.cursor {
+            return false;
+        }
+        self.set_anchor(extend);
+        self.cursor = target;
         true
     }
 
@@ -290,6 +366,51 @@ impl TextBuffer {
         changed
     }
 
+    /// Apply one editing key with clipboard shortcuts.
+    pub fn handle_key_with_clipboard(
+        &mut self,
+        key: &Key,
+        modifiers: &Modifiers,
+        clipboard: &mut dyn TextClipboard,
+    ) -> bool {
+        if modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && let Key::Character(ch) = key
+        {
+            match ch.to_ascii_lowercase() {
+                'c' => {
+                    if !self.masked
+                        && let Some(text) = self.selected_text()
+                    {
+                        clipboard.write_text(&text);
+                    }
+                    return false;
+                }
+                'x' => {
+                    if !self.masked
+                        && let Some(text) = self.selected_text()
+                    {
+                        clipboard.write_text(&text);
+                        return self.delete_selection();
+                    }
+                    return false;
+                }
+                'v' => {
+                    if let Some(text) = clipboard.read_text()
+                        && !text.is_empty()
+                    {
+                        self.insert_str(&text);
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        self.handle_key(key, modifiers)
+    }
+
     /// Apply one editing key. Returns true when text, cursor or selection
     /// changed.
     pub fn handle_key(&mut self, key: &Key, modifiers: &Modifiers) -> bool {
@@ -303,6 +424,10 @@ impl TextBuffer {
                     self.select_all();
                     before != (self.cursor, self.anchor)
                 }
+                Key::Backspace => self.delete_word_backward(),
+                Key::Delete => self.delete_word_forward(),
+                Key::Left => self.move_word_left(modifiers.shift),
+                Key::Right => self.move_word_right(modifiers.shift),
                 _ => false,
             };
         }
@@ -366,6 +491,49 @@ mod tests {
         let removed = buffer.splice(0, 5, "A").unwrap();
         assert_eq!(removed, "alpha");
         assert_eq!(buffer.text(), "A\nbeta\ngamma");
+    }
+
+    struct MemoryClipboard(String);
+
+    impl TextClipboard for MemoryClipboard {
+        fn read_text(&mut self) -> Option<String> {
+            (!self.0.is_empty()).then(|| self.0.clone())
+        }
+
+        fn write_text(&mut self, text: &str) {
+            self.0 = text.to_string();
+        }
+    }
+
+    #[test]
+    fn word_delete_move_and_clipboard_shortcuts() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut buffer = TextBuffer::with_text("alpha beta gamma");
+        assert!(buffer.handle_key(&Key::Backspace, &ctrl));
+        assert_eq!(buffer.text(), "alpha beta ");
+        buffer.set_text("alpha beta gamma");
+        buffer.set_cursor(0);
+        assert!(buffer.handle_key(&Key::Right, &ctrl));
+        assert_eq!(buffer.cursor(), 6);
+        assert!(buffer.handle_key(&Key::Delete, &ctrl));
+        assert_eq!(buffer.text(), "alpha gamma");
+        let mut clipboard = MemoryClipboard("clip".into());
+        let mut masked = TextBuffer::with_text("hidden").masked(true);
+        masked.select_all();
+        assert!(!masked.handle_key_with_clipboard(&Key::Character('c'), &ctrl, &mut clipboard));
+        assert_eq!(clipboard.0, "clip");
+        assert!(masked.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
+        assert_eq!(masked.text(), "clip");
+        buffer.select_all();
+        assert!(!buffer.handle_key_with_clipboard(&Key::Character('c'), &ctrl, &mut clipboard));
+        assert_eq!(clipboard.0, "alpha gamma");
+        assert!(buffer.handle_key_with_clipboard(&Key::Character('x'), &ctrl, &mut clipboard));
+        assert_eq!(buffer.text(), "");
+        assert!(buffer.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
+        assert_eq!(buffer.text(), "alpha gamma");
     }
 
     #[test]

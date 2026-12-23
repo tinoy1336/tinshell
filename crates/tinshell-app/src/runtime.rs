@@ -175,11 +175,22 @@ impl Runtime {
         host::outputs(&self.host.borrow())
     }
 
-    /// Drain pending events after waiting up to `timeout` for a source.
+    /// Drain pending events after waiting up to `timeout` for a source. Key
+    /// repeat deadlines shorten the wait and emit due repeats before draining.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+        let now = Instant::now();
+        let timeout = match host::key_repeat_wait(&self.host.borrow(), now) {
+            Some(wait) => Some(timeout.map_or(wait, |requested| requested.min(wait))),
+            None => timeout,
+        };
         self.event_loop
             .dispatch(timeout, &mut self.loop_data)
             .map_err(|error| RuntimeError::Loop(error.to_string()))?;
+        let now = Instant::now();
+        {
+            let mut events = self.events.borrow_mut();
+            host::emit_due_key_repeats(&mut events, &mut self.host.borrow_mut(), now);
+        }
         let drained: Vec<RuntimeEvent> = self.events.borrow_mut().drain(..).collect();
         Ok(drained)
     }
@@ -429,6 +440,34 @@ mod tests {
             Err(HostError::UnknownWindow(_))
         ));
         assert!(runtime.poll(Some(Duration::ZERO)).is_ok());
+    }
+
+    #[test]
+    fn key_repeat_shortens_poll_and_emits_repeated_presses() {
+        let mut runtime = Runtime::new().unwrap();
+        let window = WindowId(7);
+        let now = Instant::now();
+        {
+            let mut shared = runtime.host.borrow_mut();
+            host::arm_test_repeat(&mut shared, window, 14, 0xff08, 20, 20, now);
+        }
+        let started = Instant::now();
+        let events = runtime.poll(Some(Duration::from_secs(2))).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let repeat = events
+            .iter()
+            .find_map(|event| match event {
+                RuntimeEvent::Window(WindowEvent::Key {
+                    window: w,
+                    keycode,
+                    keysym,
+                    pressed: true,
+                    ..
+                }) => (*w == window && *keycode == 14).then_some(*keysym),
+                _ => None,
+            })
+            .expect("repeat key event");
+        assert_eq!(repeat, Some(0xff08));
     }
 
     #[test]

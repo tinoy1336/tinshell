@@ -1696,6 +1696,33 @@ impl LauncherWindow {
         false
     }
 
+    /// Apply a clipboard editing shortcut to the entry.
+    pub fn handle_clipboard_key(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        ctx: &SourceContext<'_>,
+        clipboard: &mut dyn tinshell_ui::TextClipboard,
+    ) -> KeyOutcome {
+        if !self.visible || self.emoji_grid_active() {
+            return KeyOutcome::Unhandled;
+        }
+        if self
+            .input
+            .handle_key_with_clipboard(&key, &modifiers, clipboard)
+        {
+            self.selection_start = None;
+            self.selection_end = None;
+            let text = self.input.text().to_string();
+            self.autofill.on_input(&text);
+            let batch = self.combiner.query_did_change(&text, ctx);
+            self.apply_batch(batch, ctx.config);
+            KeyOutcome::Handled
+        } else {
+            KeyOutcome::Unhandled
+        }
+    }
+
     /// Dispatch one key event.
     pub fn handle_key(
         &mut self,
@@ -2312,6 +2339,34 @@ mod tests {
         assert_eq!(window.next_animation_deadline_ms(600), Some(1200));
         window.tick(1200);
         assert!(window.cursor_blink_visible());
+    }
+
+    #[test]
+    fn ctrl_word_editing_and_selection_move_entry() {
+        let fixture = Fixture::new("window-word-edit");
+        let ctx = fixture.context(&[]);
+        let mut window = LauncherWindow::new();
+        window.show(&ctx);
+        window.results.clear();
+        window.input.set_text("alpha beta");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        window.handle_key(Key::Backspace, ctrl, &ctx);
+        assert_eq!(window.input.text(), "alpha ");
+        window.input.set_text("alpha beta");
+        window.input.set_cursor(0);
+        window.results.clear();
+        window.handle_key(Key::Right, ctrl, &ctx);
+        assert_eq!(window.input.cursor(), 6);
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        window.handle_key(Key::Left, ctrl_shift, &ctx);
+        assert_eq!(window.entry_selection(), Some((0, 6)));
     }
 
     #[test]

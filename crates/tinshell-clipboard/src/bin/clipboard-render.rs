@@ -186,6 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             entries: &entries,
             pinned: &pinned,
             query,
+            query_cursor: query.chars().count(),
             search_focused: false,
             selected,
             hovered_row: None,

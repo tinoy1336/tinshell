@@ -984,12 +984,28 @@ fn draw_path_bar(
             28.0,
         );
         let text = window.path_input.text();
-        draw_text(canvas, inner, text, &text_style, TextAlign::Left);
+        let layout_obj = canvas.pango_layout_logical(text, &text_style);
+        let metrics = canvas.layout_metrics(&layout_obj);
+        let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout_obj);
+        let cursor_text: String = text.chars().take(window.path_input.cursor()).collect();
+        let cursor_width = canvas
+            .layout_metrics(&canvas.pango_layout_logical(&cursor_text, &text_style))
+            .logical_width;
+        let scroll =
+            tinshell_ui::entry_scroll_offset(metrics.logical_width, inner.width, cursor_width);
+        let cr = canvas.context();
+        let _ = cr.save();
+        if scroll > 0.0 {
+            cr.rectangle(inner.x, inner.y, inner.width, inner.height);
+            cr.clip();
+        }
+        let y = inner.y + ((inner.height - f64::from(pixel_h)) / 2.0).floor();
+        if scroll > 0.0 {
+            canvas.draw_layout(inner.x - scroll, y, &layout_obj);
+        } else {
+            draw_text(canvas, inner, text, &text_style, TextAlign::Left);
+        }
         if let Some((start, end)) = window.path_input.selection() {
-            let layout_obj = canvas.pango_layout_logical(text, &text_style);
-            let metrics = canvas.layout_metrics(&layout_obj);
-            let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout_obj);
-            let y = inner.y + ((inner.height - f64::from(pixel_h)) / 2.0).floor();
             let chars: Vec<char> = text.chars().collect();
             let prefix: String = chars[..start.min(chars.len())].iter().collect();
             let selected: String = chars[start.min(chars.len())..end.min(chars.len())]
@@ -1003,11 +1019,18 @@ fn draw_path_bar(
             } else {
                 canvas.layout_metrics(&selected_layout).logical_width.ceil()
             };
-            let x = inner.x + prefix_width.round();
+            let x = inner.x - scroll + prefix_width.round();
             let width = selected_width.min((inner.right() - x).max(0.0));
             let height = metrics.logical_height.floor();
             canvas.fill_rect(Rect::new(x, y, width, height), palette.selection);
+        } else {
+            let caret_x = (inner.x + cursor_width - scroll).floor();
+            canvas.fill_rect(
+                Rect::new(caret_x, y, 1.0, metrics.logical_height),
+                palette.accent,
+            );
         }
+        let _ = cr.restore();
         return;
     }
     let home_style = style_text(style, PATH_FONT_SIZE, palette.ink, TextStyleWeight::Bold);

@@ -599,15 +599,29 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
         }
     } else {
         let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
+        let mut plain = style.clone();
+        plain.wrap_width = None;
+        let total = canvas.layout_metrics(&canvas.pango_layout_logical(spec.text, &plain));
+        let prefix: String = spec.text.chars().take(spec.cursor_chars).collect();
+        let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain));
+        let scroll = tinshell_ui::entry_scroll_offset(
+            total.logical_width,
+            inner.width,
+            prefix_metrics.logical_width,
+        );
         let mut fitted = style.clone();
-        fitted.wrap_width = Some(inner.width);
-        fitted.ellipsize = true;
+        fitted.wrap_width = if scroll > 0.0 {
+            None
+        } else {
+            Some(inner.width)
+        };
+        fitted.ellipsize = scroll <= 0.0;
         let layout = canvas.pango_layout_logical(spec.text, &fitted);
         let metrics = canvas.layout_metrics(&layout);
         // Gtk centres entry text using its integer pixel height.
         let text_height = metrics.logical_height.round();
         let y = inner.y + (inner.height - text_height) / 2.0;
-        canvas.draw_layout(inner.x, y, &layout);
+        canvas.draw_layout(inner.x - scroll, y, &layout);
     }
     if spec.focused {
         let visible: String = spec.text.chars().take(spec.cursor_chars).collect();
@@ -616,7 +630,17 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
         fitted.wrap_width = None;
         let layout = canvas.pango_layout_logical(&visible, &fitted);
         let metrics = canvas.layout_metrics(&layout);
-        let caret_x = inner.x + metrics.logical_width;
+        let plain_total = canvas.layout_metrics(&{
+            let mut total_style = style.clone();
+            total_style.wrap_width = None;
+            canvas.pango_layout_logical(spec.text, &total_style)
+        });
+        let scroll = tinshell_ui::entry_scroll_offset(
+            plain_total.logical_width,
+            inner.width,
+            metrics.logical_width,
+        );
+        let caret_x = inner.x + metrics.logical_width - scroll;
         let probe = canvas.pango_layout_logical("Ag", &fitted);
         let caret_h = canvas.layout_metrics(&probe).logical_height.ceil();
         let caret_y = inner.y + (inner.height - caret_h) / 2.0;

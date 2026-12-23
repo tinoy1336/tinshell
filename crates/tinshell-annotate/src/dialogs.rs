@@ -527,7 +527,12 @@ impl SaveAsDialog {
             self.name.select_all();
             return SaveAsAction::None;
         }
-        if !self.list_focus && self.name.handle_key(&key, &modifiers) {
+        let mut clipboard = tinshell_ui::SystemTextClipboard;
+        if !self.list_focus
+            && self
+                .name
+                .handle_key_with_clipboard(&key, &modifiers, &mut clipboard)
+        {
             self.error = None;
         }
         SaveAsAction::None
@@ -816,28 +821,42 @@ fn draw_input(
         rect.height,
     );
     let display = input.text();
-    if display.is_empty() {
-        let mut text_style = TextStyle::new(13.0, muted_paint());
-        text_style.family = font.to_string();
-        let _ = draw_text(canvas, inner, placeholder, &text_style, TextAlign::Left);
-    } else {
-        let mut text_style = TextStyle::new(13.0, text_paint());
-        text_style.family = font.to_string();
-        let _ = draw_text(canvas, inner, display, &text_style, TextAlign::Left);
-    }
-    if focused {
+    let mut prefix_width = 0.0;
+    let mut scroll = 0.0;
+    let mut text_style = TextStyle::new(13.0, text_paint());
+    text_style.family = font.to_string();
+    if !display.is_empty() {
+        let layout = canvas.pango_layout_logical(display, &text_style);
+        let total = canvas.layout_metrics(&layout).logical_width;
         let prefix: String = display.chars().take(input.cursor()).collect();
-        let mut text_style = TextStyle::new(13.0, text_paint());
-        text_style.family = font.to_string();
-        let width = if prefix.is_empty() {
+        prefix_width = if prefix.is_empty() {
             0.0
         } else {
-            let layout = canvas.pango_layout_logical(&prefix, &text_style);
-            canvas.layout_metrics(&layout).logical_width
+            canvas
+                .layout_metrics(&canvas.pango_layout_logical(&prefix, &text_style))
+                .logical_width
         };
+        scroll = tinshell_ui::entry_scroll_offset(total, inner.width, prefix_width);
+        let cr = canvas.context();
+        let _ = cr.save();
+        if scroll > 0.0 {
+            cr.rectangle(inner.x, inner.y, inner.width, inner.height);
+            cr.clip();
+        }
+        let metrics = canvas.layout_metrics(&layout);
+        let y = inner.y + ((inner.height - metrics.logical_height) / 2.0).floor();
+        canvas.draw_layout(inner.x - scroll, y, &layout);
+        let _ = cr.restore();
+    } else if !placeholder.is_empty() {
+        let mut style = TextStyle::new(13.0, muted_paint());
+        style.family = font.to_string();
+        let _ = draw_text(canvas, inner, placeholder, &style, TextAlign::Left);
+    }
+    if focused {
+        let width = prefix_width - scroll;
         canvas.fill_rect(
             Rect::new(
-                inner.x + width.min(inner.width - 2.0),
+                inner.x + width.clamp(0.0, inner.width - 2.0),
                 rect.y + (rect.height - 16.0) / 2.0,
                 1.5,
                 16.0,
@@ -1383,7 +1402,11 @@ impl ColourDialog {
             Key::Escape => ColourAction::Cancel,
             Key::Enter => self.accept(),
             _ => {
-                if self.input.handle_key(&key, &modifiers) {
+                let mut clipboard = tinshell_ui::SystemTextClipboard;
+                if self
+                    .input
+                    .handle_key_with_clipboard(&key, &modifiers, &mut clipboard)
+                {
                     self.error = None;
                     self.sync_hsv_from_input();
                 }

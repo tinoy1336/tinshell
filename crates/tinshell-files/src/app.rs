@@ -1305,6 +1305,10 @@ mod tests {
         );
         app.window_event(
             &key,
+            &key_event(0xff57, None, true, tinshell_app::KeyModifiers::default()),
+        );
+        app.window_event(
+            &key,
             &key_event(
                 u32::from('z'),
                 Some("z"),
@@ -1335,6 +1339,19 @@ mod tests {
                 .text()
                 .is_empty()
         );
+        for ch in "ab cd".chars() {
+            app.window_event(
+                &key,
+                &key_event(
+                    u32::from(ch),
+                    Some(&ch.to_string()),
+                    true,
+                    tinshell_app::KeyModifiers::default(),
+                ),
+            );
+        }
+        app.window_event(&key, &key_event(0xff08, None, true, ctrl));
+        assert_eq!(app.registry.get(id).unwrap().path_bar.input().text(), "ab ");
         let _ = std::fs::remove_dir_all(dir);
     }
 

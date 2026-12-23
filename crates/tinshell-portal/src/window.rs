@@ -913,10 +913,17 @@ impl ChooserWindow {
                 }
                 Key::Tab => return KeyOutcome::Handled,
                 other => {
-                    if self.path_input.handle_key(&other, &modifiers) {
-                        return KeyOutcome::Handled;
-                    }
-                    return KeyOutcome::Ignored;
+                    let mut clipboard = tinshell_ui::SystemTextClipboard;
+                    let changed = self.path_input.handle_key_with_clipboard(
+                        &other,
+                        &modifiers,
+                        &mut clipboard,
+                    );
+                    return if changed || modifiers.ctrl {
+                        KeyOutcome::Handled
+                    } else {
+                        KeyOutcome::Ignored
+                    };
                 }
             }
         }
@@ -962,11 +969,24 @@ impl ChooserWindow {
                 _ => {}
             }
         }
-        if key == Key::Backspace && self.focus == Focus::Name && self.is_save() {
-            if self.name_input.backspace() {
+        if self.focus == Focus::Name && self.is_save() {
+            let mut clipboard = tinshell_ui::SystemTextClipboard;
+            let changed =
+                self.name_input
+                    .handle_key_with_clipboard(&key, &modifiers, &mut clipboard);
+            if changed {
                 self.follow_current_item();
+                return KeyOutcome::Handled;
             }
-            return KeyOutcome::Handled;
+            if key == Key::Backspace
+                || (modifiers.ctrl
+                    && matches!(
+                        key,
+                        Key::Character('a' | 'A' | 'c' | 'C' | 'x' | 'X' | 'v' | 'V')
+                    ))
+            {
+                return KeyOutcome::Handled;
+            }
         }
         if key == Key::Backspace && !modifiers.ctrl && !modifiers.alt {
             self.up();
@@ -987,13 +1007,6 @@ impl ChooserWindow {
                     let _ = self.try_accept();
                 }
             }
-            return KeyOutcome::Handled;
-        }
-        if self.focus == Focus::Name
-            && self.is_save()
-            && self.name_input.handle_key(&key, &modifiers)
-        {
-            self.follow_current_item();
             return KeyOutcome::Handled;
         }
         let rows = self.visible_entries();
@@ -1319,6 +1332,34 @@ mod tests {
         assert_eq!(response.uris.len(), 2);
         assert!(response.uris[0].ends_with("/one.txt"));
         assert!(response.uris[1].ends_with("/two.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn path_and_name_fields_support_word_editing_and_selection() {
+        let dir = temp_dir("portal-word-edit");
+        let paths = paths_for(&dir);
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(paths.home.to_string_lossy().into_owned());
+        let mut win = window(ChooserMode::SaveFile, options, &paths);
+        win.name_input.set_text("alpha beta");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        win.handle_key(Key::Backspace, ctrl);
+        assert_eq!(win.name_input.text(), "alpha ");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        win.handle_key(Key::Left, shift);
+        assert_eq!(win.name_input.selection(), Some((5, 6)));
+        win.begin_path_edit();
+        win.path_input.set_text("alpha beta");
+        win.handle_key(Key::Backspace, ctrl);
+        assert_eq!(win.path_input.text(), "alpha ");
+        win.end_path_edit();
         let _ = std::fs::remove_dir_all(dir);
     }
 

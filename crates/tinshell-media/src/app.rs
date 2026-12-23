@@ -32,7 +32,9 @@ use crate::window::{
     resolve_target, ring_for,
 };
 use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};
-use tinshell_ui::{HeadlessSurface, Key, Modifiers, RenderTarget, UiStyle};
+use tinshell_ui::{
+    HeadlessSurface, Key, Modifiers, RenderTarget, SystemTextClipboard, TextClipboard, UiStyle,
+};
 
 use crate::render::{
     MediaHover, MediaLayout, MediaRenderInput, NAME_BUTTON, SEEK_CATCHER, ZOOM_BUTTON,
@@ -1354,13 +1356,25 @@ impl WindowApplication for MediaApp {
                             Key::Tab => {
                                 let _ = window.state.edit_tab(mods.shift);
                             }
+                            Key::Backspace if mods.ctrl && !mods.alt && !mods.super_key => {
+                                window.state.edit_delete_word_backward();
+                            }
                             Key::Backspace => {
                                 window.state.edit_backspace();
+                            }
+                            Key::Delete if mods.ctrl && !mods.alt && !mods.super_key => {
+                                window.state.edit_delete_word_forward();
                             }
                             Key::Delete => {
                                 window.state.edit_delete();
                             }
+                            Key::Left if mods.ctrl && !mods.alt && !mods.super_key => {
+                                window.state.edit_move_word_left(mods.shift);
+                            }
                             Key::Left => window.state.edit_move_left(mods.shift),
+                            Key::Right if mods.ctrl && !mods.alt && !mods.super_key => {
+                                window.state.edit_move_word_right(mods.shift);
+                            }
                             Key::Right if window.state.edit_accept().is_none() => {
                                 window.state.edit_move_right(mods.shift);
                             }
@@ -1373,6 +1387,38 @@ impl WindowApplication for MediaApp {
                                     && ch.eq_ignore_ascii_case(&'a') =>
                             {
                                 window.state.edit_select_all();
+                            }
+                            Key::Character(ch)
+                                if mods.ctrl
+                                    && !mods.alt
+                                    && !mods.super_key
+                                    && ch.eq_ignore_ascii_case(&'c') =>
+                            {
+                                if let Some(text) = window.state.edit_selected_text() {
+                                    SystemTextClipboard.write_text(&text);
+                                }
+                            }
+                            Key::Character(ch)
+                                if mods.ctrl
+                                    && !mods.alt
+                                    && !mods.super_key
+                                    && ch.eq_ignore_ascii_case(&'x') =>
+                            {
+                                if let Some(text) = window.state.edit_cut_selection() {
+                                    SystemTextClipboard.write_text(&text);
+                                }
+                            }
+                            Key::Character(ch)
+                                if mods.ctrl
+                                    && !mods.alt
+                                    && !mods.super_key
+                                    && ch.eq_ignore_ascii_case(&'v') =>
+                            {
+                                if let Some(text) = SystemTextClipboard.read_text()
+                                    && !text.is_empty()
+                                {
+                                    window.state.edit_push(&text);
+                                }
                             }
                             Key::Character(ch) if !mods.ctrl && !mods.alt && !mods.super_key => {
                                 if let Some(text) = utf8.as_deref().filter(|text| {

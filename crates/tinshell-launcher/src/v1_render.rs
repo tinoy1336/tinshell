@@ -494,6 +494,19 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         advances.push(canvas.layout_metrics(&layout).logical_width);
     }
     let selection = window.entry_selection();
+    let total_width: f64 = advances.iter().sum();
+    let viewport_width = (width - ENTRY_TEXT_X - 12.0).max(1.0);
+    let cursor_width: f64 = advances[..window.input.cursor().min(chars.len())]
+        .iter()
+        .sum();
+    let scroll = tinshell_ui::entry_scroll_offset(total_width, viewport_width, cursor_width);
+    let text_x = ENTRY_TEXT_X - scroll;
+    if scroll > 0.0 {
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(ENTRY_TEXT_X, 4.0, viewport_width, 28.0);
+        cr.clip();
+    }
     if let Some((start, end)) = selection {
         let start = start.min(chars.len());
         let end = end.min(chars.len()).max(start);
@@ -515,18 +528,13 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
                     ENTRY_SELECTION_BG.b,
                     ENTRY_SELECTION_BG.a,
                 );
-                cr.rectangle(
-                    ENTRY_TEXT_X + left,
-                    ENTRY_CARET_Y,
-                    right - left,
-                    ENTRY_CARET_H,
-                );
+                cr.rectangle(text_x + left, ENTRY_CARET_Y, right - left, ENTRY_CARET_H);
                 let _ = cr.fill();
                 let _ = cr.restore();
             }
         }
     }
-    let mut x = ENTRY_TEXT_X;
+    let mut x = text_x;
     for (index, ch) in chars.iter().enumerate() {
         let glyph = ch.to_string();
         let selected = selection.is_some_and(|(start, end)| {
@@ -548,14 +556,12 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         let prefix = window.input.cursor().min(chars.len());
         let width_before: f64 = advances[..prefix].iter().sum();
         canvas.fill_rect(
-            Rect::new(
-                ENTRY_TEXT_X + width_before,
-                ENTRY_CARET_Y,
-                1.0,
-                ENTRY_CARET_H,
-            ),
+            Rect::new(text_x + width_before, ENTRY_CARET_Y, 1.0, ENTRY_CARET_H),
             accent(store),
         );
+    }
+    if scroll > 0.0 {
+        let _ = canvas.context().restore();
     }
     if window.busy {
         draw_spinner(canvas, width, window.spinner_angle());

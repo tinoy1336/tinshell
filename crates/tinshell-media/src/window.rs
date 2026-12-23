@@ -833,6 +833,29 @@ impl MediaWindowState {
         }
     }
 
+    /// Selected filename text in character order.
+    pub fn edit_selected_text(&self) -> Option<String> {
+        let (start, end) = self.edit_selection()?;
+        let text: String = self
+            .edit_text
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .collect();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Cut the filename selection, returning the removed text.
+    pub fn edit_cut_selection(&mut self) -> Option<String> {
+        let text = self.edit_selected_text()?;
+        if self.edit_delete_selection() {
+            self.edit_sync_committed();
+            Some(text)
+        } else {
+            None
+        }
+    }
+
     fn edit_delete_selection(&mut self) -> bool {
         let Some((start, end)) = self.edit_selection() else {
             return false;
@@ -955,6 +978,73 @@ impl MediaWindowState {
         }
         self.edit_dragging = false;
         self.edit_sync_committed();
+    }
+
+    pub fn edit_delete_word_backward(&mut self) -> bool {
+        if !self.editing {
+            return false;
+        }
+        if self.edit_delete_selection() {
+            self.edit_sync_committed();
+            return true;
+        }
+        let target = tinshell_ui::prev_word_boundary(&self.edit_text, self.edit_cursor);
+        if target == self.edit_cursor {
+            return false;
+        }
+        let start = self.edit_byte_index(target);
+        let end = self.edit_byte_index(self.edit_cursor);
+        self.edit_text.replace_range(start..end, "");
+        self.edit_cursor = target;
+        self.edit_anchor = None;
+        self.edit_dragging = false;
+        self.edit_sync_committed();
+        true
+    }
+
+    pub fn edit_delete_word_forward(&mut self) -> bool {
+        if !self.editing {
+            return false;
+        }
+        if self.edit_delete_selection() {
+            self.edit_sync_committed();
+            return true;
+        }
+        let target = tinshell_ui::delete_word_forward_boundary(&self.edit_text, self.edit_cursor);
+        if target == self.edit_cursor {
+            return false;
+        }
+        let start = self.edit_byte_index(self.edit_cursor);
+        let end = self.edit_byte_index(target);
+        self.edit_text.replace_range(start..end, "");
+        self.edit_anchor = None;
+        self.edit_dragging = false;
+        self.edit_sync_committed();
+        true
+    }
+
+    pub fn edit_move_word_left(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        if !extend && let Some((start, _)) = self.edit_selection() {
+            self.edit_move_to(start, false);
+            return;
+        }
+        let target = tinshell_ui::prev_word_boundary(&self.edit_text, self.edit_cursor);
+        self.edit_move_to(target, extend);
+    }
+
+    pub fn edit_move_word_right(&mut self, extend: bool) {
+        if !self.editing {
+            return;
+        }
+        if !extend && let Some((_, end)) = self.edit_selection() {
+            self.edit_move_to(end, false);
+            return;
+        }
+        let target = tinshell_ui::next_word_boundary(&self.edit_text, self.edit_cursor);
+        self.edit_move_to(target, extend);
     }
 
     pub fn edit_move_left(&mut self, extend: bool) {
@@ -1389,6 +1479,13 @@ mod tests {
         assert_eq!(state.edit_cursor, 1);
         state.edit_delete();
         assert_eq!(state.edit_text, "q");
+        state.edit_input("alpha beta");
+        assert!(state.edit_delete_word_backward());
+        assert_eq!(state.edit_text, "alpha ");
+        state.edit_move_word_left(false);
+        assert_eq!(state.edit_cursor, 0);
+        state.edit_move_word_right(true);
+        assert_eq!(state.edit_selection(), Some((0, 6)));
 
         let prefix = format!("{}/al", dir.display());
         state.edit_input(&prefix);

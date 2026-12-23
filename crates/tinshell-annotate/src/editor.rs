@@ -886,7 +886,10 @@ impl EditorWindow {
                 }
                 _ => {
                     if let Some(popover) = &mut self.text_popover {
-                        popover.input.handle_key(&key, &modifiers);
+                        let mut clipboard = tinshell_ui::SystemTextClipboard;
+                        popover
+                            .input
+                            .handle_key_with_clipboard(&key, &modifiers, &mut clipboard);
                     }
                     return KeyCommand::None;
                 }
@@ -1272,6 +1275,37 @@ mod tests {
         editor.text_push_char(' ');
         editor.key_down(Key::Enter, Modifiers::default(), &mut config);
         assert_eq!(editor.strokes.len(), count);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_popover_word_editing_and_selection_handle_control_keys() {
+        let (dir, _paths, mut config, mut state) = set_up("popover-word-edit");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Text);
+        editor.click_pressed();
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        assert!(editor.text_popover.is_some());
+        for ch in "alpha beta".chars() {
+            editor.key_down(Key::Character(ch), Modifiers::default(), &mut config);
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        editor.key_down(Key::Backspace, ctrl, &mut config);
+        assert_eq!(editor.text_popover.as_ref().unwrap().input.text(), "alpha ");
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        editor.key_down(Key::Left, shift, &mut config);
+        assert_eq!(
+            editor.text_popover.as_ref().unwrap().input.selection(),
+            Some((5, 6))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

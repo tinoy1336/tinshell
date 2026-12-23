@@ -649,8 +649,10 @@ fn draw_inline_entry_row(
     let label_w = metrics.logical_width;
     let value_colour = if hovered { menu.text } else { menu.muted_text };
     let value_alpha = value_colour.alpha.min(1.0);
-    let value_style = TextStyle::new(menu.font_size, paint(value_colour, value_alpha))
-        .with_wrap_width((content_right - (label_x + label_w + 12.0)).max(0.0));
+    let field_x = label_x + label_w + 12.0;
+    let field_w = (content_right - field_x).max(0.0);
+    let value_style =
+        TextStyle::new(menu.font_size, paint(value_colour, value_alpha)).with_wrap_width(field_w);
     let mut value_style = value_style;
     value_style.family = config.fonts.family.clone();
     let empty = value.is_empty();
@@ -659,11 +661,38 @@ fn draw_inline_entry_row(
     } else {
         value
     };
-    let value_layout = canvas.pango_layout_logical(shown, &value_style);
+    let mut plain_style = value_style.clone();
+    plain_style.wrap_width = None;
+    let total_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(shown, &plain_style));
+    let prefix_count = cursor.unwrap_or_else(|| shown.chars().count());
+    let prefix: String = shown.chars().take(prefix_count).collect();
+    let prefix_width = canvas
+        .layout_metrics(&canvas.pango_layout_logical(&prefix, &plain_style))
+        .logical_width;
+    let scroll = if empty {
+        0.0
+    } else {
+        tinshell_ui::entry_scroll_offset(total_metrics.logical_width, field_w, prefix_width)
+    };
+    let mut layout_style = value_style.clone();
+    if scroll > 0.0 {
+        layout_style.wrap_width = None;
+    }
+    let value_layout = canvas.pango_layout_logical(shown, &layout_style);
     let metrics = canvas.layout_metrics(&value_layout);
     let (_, pixel_h) = canvas.layout_pixel_size(&value_layout);
     let value_y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
-    let value_x = (content_right - metrics.logical_width.round()).max(label_x + label_w + 12.0);
+    let value_x = if scroll > 0.0 {
+        field_x - scroll
+    } else {
+        (content_right - metrics.logical_width.round()).max(field_x)
+    };
+    let cr = canvas.context();
+    let _ = cr.save();
+    if scroll > 0.0 {
+        cr.rectangle(field_x, row_rect.y, field_w, row_rect.height);
+        cr.clip();
+    }
     // Gtk paints the value, then the selection band over it, then the value
     // again inside the selection clip.
     canvas.draw_layout(value_x, value_y, &value_layout);
@@ -680,7 +709,7 @@ fn draw_inline_entry_row(
             } else {
                 let prefix_width = |count: usize| {
                     let prefix: String = value.chars().take(count).collect();
-                    let prefix_layout = canvas.pango_layout_logical(&prefix, &value_style);
+                    let prefix_layout = canvas.pango_layout_logical(&prefix, &layout_style);
                     canvas.layout_metrics(&prefix_layout).logical_width
                 };
                 let x0 = value_x + prefix_width(start);
@@ -707,6 +736,7 @@ fn draw_inline_entry_row(
             );
         }
     }
+    let _ = cr.restore();
 }
 
 /// Draws a layout one glyph run at a time, each clipped to its ink box, so
@@ -778,31 +808,45 @@ fn draw_password_entry_row(
     } else {
         "•".repeat(value.chars().count())
     };
-    let layout = canvas.pango_layout_logical(&shown, &style);
+    let mut plain_style = style.clone();
+    plain_style.wrap_width = None;
+    plain_style.ellipsize = false;
+    let total_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&shown, &plain_style));
+    let prefix_count = cursor.unwrap_or_else(|| shown.chars().count());
+    let prefix: String = shown.chars().take(prefix_count).collect();
+    let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain_style));
+    let scroll = tinshell_ui::entry_scroll_offset(
+        total_metrics.logical_width,
+        entry_width,
+        prefix_metrics.logical_width,
+    );
+    let mut layout_style = style.clone();
+    if scroll > 0.0 {
+        layout_style.wrap_width = None;
+        layout_style.ellipsize = false;
+    }
+    let layout = canvas.pango_layout_logical(&shown, &layout_style);
     let (_, pixel_h) = canvas.layout_pixel_size(&layout);
     let y = row_rect.y + ((row_rect.height - f64::from(pixel_h)) / 2.0).floor();
     let placeholder_alpha = if value.is_empty() { 0.55 } else { 1.0 };
+    let cr = canvas.context();
+    let _ = cr.save();
+    if scroll > 0.0 {
+        cr.rectangle(entry_left, row_rect.y, entry_width, row_rect.height);
+        cr.clip();
+    }
     canvas.paint_group(placeholder_alpha, |group| {
-        draw_layout_by_runs(group, entry_left, y, &layout);
+        draw_layout_by_runs(group, entry_left - scroll, y, &layout);
     });
     if focused {
         let metrics = canvas.layout_metrics(&layout);
-        let caret_x = if let Some(index) = cursor {
-            let prefix: String = if value.is_empty() {
-                String::new()
-            } else {
-                shown.chars().take(index).collect()
-            };
-            let prefix_layout = canvas.pango_layout_logical(&prefix, &style);
-            entry_left + canvas.layout_metrics(&prefix_layout).logical_width + 1.0
-        } else {
-            entry_left + metrics.logical_width + 1.0
-        };
+        let caret_x = entry_left + prefix_metrics.logical_width - scroll + 1.0;
         canvas.fill_rect(
             Rect::new(caret_x, y, 1.0, metrics.logical_height),
             Paint::new(1.0, 1.0, 1.0, 0.85),
         );
     }
+    let _ = cr.restore();
     let rest = colour(config, Role::Muted);
     let (eye_colour, eye_alpha) = if eye_hovered {
         draw_glyph_glow(

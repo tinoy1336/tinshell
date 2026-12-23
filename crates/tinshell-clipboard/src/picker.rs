@@ -9,7 +9,7 @@ use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle};
 use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::scroll::ScrollState;
-use tinshell_ui::{HeadlessSurface, RenderTarget, TextInput, UiError};
+use tinshell_ui::{HeadlessSurface, RenderTarget, SystemTextClipboard, TextInput, UiError};
 
 use crate::capture::{CaptureBackend, LiveBackend};
 use crate::gif::GifPlayers;
@@ -488,8 +488,12 @@ impl PickerState {
                 true
             }
             PickerKeyAction::Typing => {
-                let changed = self.input.handle_key(key, modifiers);
-                if changed {
+                let mut clipboard = SystemTextClipboard;
+                let before = self.input.text().to_string();
+                let changed = self
+                    .input
+                    .handle_key_with_clipboard(key, modifiers, &mut clipboard);
+                if changed && self.input.text() != before {
                     let query = self.input.text().to_string();
                     self.set_query(store, query);
                 }
@@ -556,6 +560,7 @@ pub struct PickerRenderState<'a> {
     pub entries: &'a [ClipboardEntry],
     pub pinned: &'a BTreeSet<String>,
     pub query: &'a str,
+    pub query_cursor: usize,
     pub search_focused: bool,
     pub selected: Option<usize>,
     pub hovered_row: Option<usize>,
@@ -984,6 +989,36 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
         (entry_natural.right() - ROW_PADDING_H - field_x).max(0.0),
         22.0,
     );
+    let total_metrics = measure_layout(
+        canvas,
+        state.query,
+        ENTRY_FONT_SIZE,
+        style.ink,
+        &style.font_family,
+        None,
+        false,
+    );
+    let prefix: String = state.query.chars().take(state.query_cursor).collect();
+    let prefix_metrics = measure_layout(
+        canvas,
+        &prefix,
+        ENTRY_FONT_SIZE,
+        style.ink,
+        &style.font_family,
+        None,
+        false,
+    );
+    let query_scroll = tinshell_ui::entry_scroll_offset(
+        total_metrics.logical_width,
+        field.width,
+        prefix_metrics.logical_width,
+    );
+    let cr = canvas.context();
+    if query_scroll > 0.0 {
+        let _ = cr.save();
+        cr.rectangle(field.x, field.y, field.width, field.height);
+        cr.clip();
+    }
     if !state.query.is_empty() {
         let query_metrics = measure_layout(
             canvas,
@@ -991,7 +1026,11 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             ENTRY_FONT_SIZE,
             style.ink,
             &style.font_family,
-            Some(field.width),
+            if query_scroll > 0.0 {
+                None
+            } else {
+                Some(field.width)
+            },
             false,
         );
         let _ = draw_text_layout(
@@ -1000,32 +1039,35 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             ENTRY_FONT_SIZE,
             style.ink,
             &style.font_family,
-            Some(field.width),
+            if query_scroll > 0.0 {
+                None
+            } else {
+                Some(field.width)
+            },
             false,
-            field.x,
+            field.x - query_scroll,
             field.y + ((field.height - query_metrics.logical_height.round()) / 2.0).floor(),
         );
     }
     if state.search_focused {
-        let metrics = measure_layout(
-            canvas,
-            state.query,
-            ENTRY_FONT_SIZE,
-            style.ink,
-            &style.font_family,
-            None,
-            false,
-        );
+        let metrics = if query_scroll > 0.0 {
+            prefix_metrics
+        } else {
+            total_metrics
+        };
         let caret_h = ENTRY_FONT_SIZE + 4.0;
         canvas.fill_rect(
             Rect::new(
-                field.x + metrics.logical_width + 1.0,
+                field.x + metrics.logical_width - query_scroll + 1.0,
                 field.y + (field.height - caret_h) / 2.0,
                 1.5,
                 caret_h,
             ),
             style.accent,
         );
+    }
+    if query_scroll > 0.0 {
+        let _ = cr.restore();
     }
 
     let viewport_natural = unscale(layout.rows_viewport, sx, sy);
@@ -1471,6 +1513,32 @@ mod tests {
     }
 
     #[test]
+    fn search_entry_word_editing_deletes_previous_word() {
+        let dir = scratch("search-word");
+        let store = ClipboardStore::new(dir.join("data/clipboard"));
+        store.append(ClipboardEntry::text("a", 1, "alpha beta"), 10);
+        let mut picker = PickerState::new();
+        picker.show(&store);
+        let mut writer = StubWriter::new();
+        picker.set_query(&store, "alpha beta");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        picker.handle_key(&Key::Backspace, &ctrl, &store, &mut writer);
+        assert_eq!(picker.query(), "alpha ");
+        picker.handle_key(&Key::Left, &ctrl, &store, &mut writer);
+        assert_eq!(picker.input.cursor(), 0);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        picker.handle_key(&Key::Right, &shift, &store, &mut writer);
+        assert_eq!(picker.input.selection(), Some((0, 1)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn activation_copies_text_image_and_missing_blob_keeps_picker() {
         let dir = scratch("activate");
         let store = ClipboardStore::new(dir.join("data/clipboard"));
@@ -1565,6 +1633,7 @@ mod tests {
             entries,
             pinned,
             query: "",
+            query_cursor: 0,
             search_focused: true,
             selected: Some(0),
             hovered_row: None,

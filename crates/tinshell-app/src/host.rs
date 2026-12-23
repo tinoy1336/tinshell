@@ -7,6 +7,7 @@ use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
 use tinshell_window::session_lock_protocol::{
@@ -91,6 +92,129 @@ struct HostWindow {
     buffer_generation: u64,
 }
 
+const KEY_REPEAT_MAX_CATCHUP: usize = 8;
+
+struct ActiveKeyRepeat {
+    window: WindowId,
+    keycode: u32,
+    keysym: Option<u32>,
+    utf8: Option<String>,
+    next_due: Instant,
+}
+
+struct KeyRepeat {
+    rate: i32,
+    delay: i32,
+    active: Option<ActiveKeyRepeat>,
+}
+
+impl Default for KeyRepeat {
+    fn default() -> Self {
+        Self {
+            rate: 0,
+            delay: 600,
+            active: None,
+        }
+    }
+}
+
+struct RepeatKeyEvent {
+    window: WindowId,
+    keycode: u32,
+    keysym: Option<u32>,
+    utf8: Option<String>,
+}
+
+impl KeyRepeat {
+    fn set_info(&mut self, rate: i32, delay: i32, now: Instant) {
+        self.rate = rate.max(0);
+        self.delay = delay.max(1);
+        if self.rate == 0 {
+            self.active = None;
+        } else if let Some(active) = &mut self.active {
+            active.next_due = now + Duration::from_millis(self.delay as u64);
+        }
+    }
+
+    fn press(
+        &mut self,
+        window: WindowId,
+        keycode: u32,
+        keysym: Option<u32>,
+        utf8: Option<String>,
+        now: Instant,
+    ) {
+        self.active = None;
+        if self.rate <= 0 {
+            return;
+        }
+        let repeatable = match keysym {
+            Some(sym) => is_repeatable_keysym(sym),
+            None => utf8
+                .as_deref()
+                .and_then(|text| text.chars().next())
+                .is_some_and(|ch| !ch.is_control()),
+        };
+        if !repeatable {
+            return;
+        }
+        self.active = Some(ActiveKeyRepeat {
+            window,
+            keycode,
+            keysym,
+            utf8,
+            next_due: now + Duration::from_millis(self.delay as u64),
+        });
+    }
+
+    fn release(&mut self, keycode: u32) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.keycode == keycode)
+        {
+            self.active = None;
+        }
+    }
+
+    fn focus_lost(&mut self) {
+        self.active = None;
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.active.as_ref().map(|active| active.next_due)
+    }
+
+    fn active_window(&self) -> Option<WindowId> {
+        self.active.as_ref().map(|active| active.window)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<RepeatKeyEvent> {
+        let Some(active) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        let period = Duration::from_secs_f64(1.0 / f64::from(self.rate.max(1)));
+        let mut events = Vec::new();
+        while active.next_due <= now && events.len() < KEY_REPEAT_MAX_CATCHUP {
+            events.push(RepeatKeyEvent {
+                window: active.window,
+                keycode: active.keycode,
+                keysym: active.keysym,
+                utf8: active.utf8.clone(),
+            });
+            active.next_due += period;
+        }
+        if active.next_due <= now {
+            active.next_due = now + period;
+        }
+        events
+    }
+}
+
+fn is_repeatable_keysym(keysym: u32) -> bool {
+    !matches!(keysym, 0xff0d | 0xff8d | 0xff1b | 0xff09 | 0xfe20)
+}
+
 #[derive(Default)]
 pub(crate) struct HostShared {
     registry: Option<wl_registry::WlRegistry>,
@@ -111,6 +235,7 @@ pub(crate) struct HostShared {
     xkb_context: Option<XkbContext>,
     xkb_state: Option<XkbState>,
     modifiers: KeyModifiers,
+    key_repeat: KeyRepeat,
     outputs: HashMap<OutputId, wl_output::WlOutput>,
     output_globals: HashMap<u32, OutputId>,
     pending_outputs: HashSet<OutputId>,
@@ -196,6 +321,7 @@ pub(crate) fn bind_globals(
         xkb_context: None,
         xkb_state: None,
         modifiers: KeyModifiers::default(),
+        key_repeat: KeyRepeat::default(),
         outputs: HashMap::new(),
         output_globals: HashMap::new(),
         pending_outputs: HashSet::new(),
@@ -1154,7 +1280,54 @@ fn update_keymap(shared: &mut HostShared, format: u32, fd: std::os::fd::OwnedFd,
         KEYMAP_COMPILE_NO_FLAGS,
     ) {
         shared.xkb_state = Some(XkbState::new(&keymap));
+        shared.key_repeat.focus_lost();
     }
+}
+
+pub(crate) fn key_repeat_wait(shared: &HostShared, now: Instant) -> Option<Duration> {
+    shared
+        .key_repeat
+        .next_due()
+        .map(|due| due.saturating_duration_since(now))
+}
+
+pub(crate) fn emit_due_key_repeats(
+    events: &mut Vec<RuntimeEvent>,
+    shared: &mut HostShared,
+    now: Instant,
+) {
+    if shared.key_repeat.active_window() != shared.keyboard_focus {
+        shared.key_repeat.focus_lost();
+        return;
+    }
+    let modifiers = shared.modifiers;
+    for repeat in shared.key_repeat.take_due(now) {
+        events.push(RuntimeEvent::Window(WindowEvent::Key {
+            window: repeat.window,
+            keycode: repeat.keycode,
+            keysym: repeat.keysym,
+            utf8: repeat.utf8,
+            pressed: true,
+            modifiers,
+        }));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn arm_test_repeat(
+    shared: &mut HostShared,
+    window: WindowId,
+    keycode: u32,
+    keysym: u32,
+    rate: i32,
+    delay: i32,
+    now: Instant,
+) {
+    shared.keyboard_focus = Some(window);
+    shared.key_repeat.set_info(rate, delay, now);
+    shared
+        .key_repeat
+        .press(window, keycode, Some(keysym), None, now);
 }
 
 fn emit_pointer(state: &mut LoopData, window: WindowId, kind: PointerKind, x: f64, y: f64) {
@@ -1354,6 +1527,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
                     let mut host = state.host.borrow_mut();
                     let window = surface_window(&host, &surface);
                     host.keyboard_focus = window;
+                    host.key_repeat.focus_lost();
                     window
                 };
                 if let Some(window) = window {
@@ -1369,6 +1543,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
             wl_keyboard::Event::Leave { .. } => {
                 let window = {
                     let mut host = state.host.borrow_mut();
+                    host.key_repeat.focus_lost();
                     host.keyboard_focus.take()
                 };
                 if let Some(window) = window {
@@ -1391,6 +1566,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Released) => false,
                     _ => return,
                 };
+                let now = Instant::now();
                 let payload = {
                     let mut host = state.host.borrow_mut();
                     let window = host.keyboard_focus;
@@ -1399,6 +1575,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
                         Some(xkb_state) => xkb_key_event(xkb_state, key, pressed),
                         None => (None, None),
                     };
+                    if pressed {
+                        if let Some(window) = window {
+                            host.key_repeat
+                                .press(window, key, keysym, utf8.clone(), now);
+                        } else {
+                            host.key_repeat.focus_lost();
+                        }
+                    } else {
+                        host.key_repeat.release(key);
+                    }
                     (window, key, keysym, utf8, modifiers)
                 };
                 if let Some(window) = payload.0 {
@@ -1414,6 +1600,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LoopData {
                             modifiers: payload.4,
                         }));
                 }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state
+                    .host
+                    .borrow_mut()
+                    .key_repeat
+                    .set_info(rate, delay, Instant::now());
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -1780,5 +1973,82 @@ mod tests {
         assert_eq!(snapshot.len(), 2);
         assert_eq!(snapshot[0].id, OutputId(1));
         assert_eq!(snapshot[1].scale, 2);
+    }
+
+    fn repeat_state(rate: i32, delay: i32, now: Instant) -> KeyRepeat {
+        let mut repeat = KeyRepeat::default();
+        repeat.set_info(rate, delay, now);
+        repeat
+    }
+
+    #[test]
+    fn key_repeat_follows_delay_rate_and_stops_on_release() {
+        let now = Instant::now();
+        let window = WindowId(3);
+        let mut repeat = repeat_state(20, 100, now);
+        repeat.press(window, 14, Some(0xff08), None, now);
+        assert_eq!(repeat.next_due(), Some(now + Duration::from_millis(100)));
+        assert!(repeat.take_due(now + Duration::from_millis(99)).is_empty());
+        let first = repeat.take_due(now + Duration::from_millis(100));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].keycode, 14);
+        assert_eq!(first[0].keysym, Some(0xff08));
+        let second = repeat.take_due(now + Duration::from_millis(150));
+        assert_eq!(second.len(), 1);
+        repeat.release(14);
+        assert_eq!(repeat.next_due(), None);
+        assert!(repeat.take_due(now + Duration::from_secs(1)).is_empty());
+    }
+
+    #[test]
+    fn key_repeat_ignores_modifier_keys_and_non_repeatable_keys() {
+        let now = Instant::now();
+        let window = WindowId(4);
+        let mut repeat = repeat_state(25, 20, now);
+        repeat.press(window, 42, None, None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.press(window, 28, Some(0xff0d), None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.press(window, 28, Some(0xff1b), None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.press(window, 14, Some(0xff08), None, now);
+        assert!(repeat.next_due().is_some());
+        repeat.press(window, 42, None, None, now);
+        assert!(repeat.next_due().is_none());
+        repeat.set_info(0, 20, now);
+        repeat.press(window, 14, Some(0xff08), None, now);
+        assert!(repeat.next_due().is_none());
+    }
+
+    #[test]
+    fn key_repeat_event_emits_current_modifiers_and_clears_on_focus_loss() {
+        let now = Instant::now();
+        let window = WindowId(5);
+        let mut shared = HostShared::default();
+        shared.keyboard_focus = Some(window);
+        shared.modifiers.shift = true;
+        shared.key_repeat.set_info(10, 10, now);
+        shared.key_repeat.press(window, 14, Some(0xff08), None, now);
+        let mut events = Vec::new();
+        emit_due_key_repeats(&mut events, &mut shared, now + Duration::from_millis(105));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            RuntimeEvent::Window(WindowEvent::Key {
+                window: w,
+                pressed,
+                modifiers,
+                ..
+            }) => {
+                assert_eq!(*w, window);
+                assert!(*pressed);
+                assert!(modifiers.shift);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        shared.keyboard_focus = None;
+        let mut stopped = Vec::new();
+        emit_due_key_repeats(&mut stopped, &mut shared, now + Duration::from_secs(1));
+        assert!(stopped.is_empty());
+        assert!(shared.key_repeat.next_due().is_none());
     }
 }

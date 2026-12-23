@@ -56,7 +56,10 @@ pub use text_edit_menu::{
     TextEditArrow, TextEditCapabilities, TextEditCommand, TextEditMenu, TextEditMenuState,
     TextEditMenuTheme, TextEditRow, TextEditRowKind, is_secondary, is_secondary_button,
 };
-pub use text_input::{TextInput, entry_scroll_offset};
+pub use text_input::{
+    TextInput, delete_word_forward_boundary, entry_scroll_offset, next_word_boundary,
+    prev_word_boundary,
+};
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,
     OverlapRing, Paint, Point, Rect, RingGroup, RingSpec, TextStyle, TextStyleWeight, blend_screen,
