@@ -4134,6 +4134,151 @@ mod tests {
     }
 
     #[test]
+    fn overflow_readout_updates_continuously_for_rapid_volume_and_brightness_events() {
+        let time = DialTime::fixed(10, 30, 0);
+        for mode in [OverflowMode::Hide, OverflowMode::Auto] {
+            let mut script = ScriptBackend::new();
+            let mut app = app(&format!("readout-sequence-{mode:?}"));
+            app.backend = script.backend(&[
+                ("volume", &["volumeState", "setVolume"]),
+                ("brightness", &["brightnessState", "setScreenBrightness"]),
+            ]);
+            hold_all_poll_deadlines(&mut app, 1_000_000);
+            app.apply_overflow_mode(mode);
+            let push_volume = |script: &ScriptBackend, volume: f64| {
+                script.push(
+                    "volume",
+                    "volumeState",
+                    serde_json::json!({
+                        "available": true,
+                        "volume": volume,
+                        "muted": false,
+                        "kind": "speaker"
+                    }),
+                );
+            };
+            let push_brightness = |script: &ScriptBackend, screen: f64| {
+                script.push(
+                    "brightness",
+                    "brightnessState",
+                    serde_json::json!({"screen": screen}),
+                );
+            };
+            let painted_lines = |app: &DockApp| -> Vec<String> {
+                app.clock
+                    .text_layers
+                    .as_ref()
+                    .and_then(|layers| layers.last())
+                    .map(|layer| layer.lines.clone())
+                    .unwrap_or_default()
+            };
+
+            // Seed both lanes silently: the first reading after mount is not an adjustment.
+            push_volume(&script, 50.0);
+            push_brightness(&script, 80.0);
+            app.tick_with_clock(0, Some(time.clone()));
+            assert!(app.clock.readout.is_none());
+            assert_eq!(app.clock_lanes.volume_baseline, Some(50.0));
+            assert_eq!(app.clock_lanes.brightness_baseline, Some(80.0));
+
+            // Rapid key-bind style volume steps down to 0 then up to 100.
+            let mut now = 500;
+            let mut last: Option<f64> = None;
+            for volume in [40.0, 30.0, 20.0, 0.0] {
+                push_volume(&script, volume);
+                app.tick_with_clock(now, Some(time.clone()));
+                let readout = app.clock.readout.clone().expect("volume readout");
+                assert_eq!(painted_lines(&app), vec![readout.clone()]);
+                assert!(!readout.is_empty());
+                let (notch, _) = app.clock.notch.clone().expect("volume notch");
+                if let Some(previous) = last {
+                    assert!(
+                        notch <= previous + 1e-6,
+                        "volume notch rose from {previous} to {notch} in {mode:?}"
+                    );
+                }
+                last = Some(notch);
+                now += 16;
+            }
+            for _ in 0..120 {
+                app.tick_with_clock(now, Some(time.clone()));
+                now += 16;
+            }
+            assert_eq!(app.clock.readout.as_deref(), Some("0"));
+            assert_eq!(painted_lines(&app), vec!["0"]);
+
+            push_volume(&script, 100.0);
+            app.tick_with_clock(now, Some(time.clone()));
+            now += 16;
+            assert_ne!(app.clock.readout.as_deref(), Some("0"));
+            for _ in 0..120 {
+                app.tick_with_clock(now, Some(time.clone()));
+                now += 16;
+            }
+            assert_eq!(app.clock.readout.as_deref(), Some("100"));
+            assert_eq!(painted_lines(&app), vec!["100"]);
+
+            // The hold expires and the text cross-fades back to the clock time.
+            let hold_end = now + app.typed_config.appearance.clock.transient_hold_ms as u64 + 32;
+            app.tick_with_clock(hold_end, Some(time.clone()));
+            let layers = app.clock.text_layers.as_ref().expect("time cross-fade");
+            assert_eq!(
+                layers.len(),
+                2,
+                "readout -> time text cross-fade in {mode:?}"
+            );
+            assert_eq!(layers[1].lines, vec!["10", "30"]);
+            let settled = hold_end + app.typed_config.timing.fade_anim as u64 + 16;
+            app.tick_with_clock(settled, Some(time.clone()));
+            assert_eq!(painted_lines(&app), vec!["10", "30"]);
+            assert_eq!(app.clock.text_layers.as_ref().unwrap().len(), 1);
+            assert!(app.clock.readout.is_none());
+
+            // Rapid brightness steps update the same way, including the 0 and 100 edges.
+            let mut now = settled + 100;
+            for screen in [60.0, 25.0, 0.0] {
+                push_brightness(&script, screen);
+                app.tick_with_clock(now, Some(time.clone()));
+                assert_eq!(
+                    app.clock_lanes.transient.as_ref().map(|t| t.source),
+                    Some(ReadoutSource::Brightness)
+                );
+                let readout = app.clock.readout.clone().expect("brightness readout");
+                let layers = app.clock.text_layers.as_ref().unwrap();
+                assert!(
+                    layers
+                        .iter()
+                        .any(|layer| layer.lines == vec![readout.clone()]),
+                    "brightness readout {readout} painted in {mode:?}"
+                );
+                now += 16;
+            }
+            for _ in 0..120 {
+                app.tick_with_clock(now, Some(time.clone()));
+                now += 16;
+            }
+            assert_eq!(app.clock.readout.as_deref(), Some("0"));
+            assert_eq!(painted_lines(&app), vec!["0"]);
+            push_brightness(&script, 100.0);
+            app.tick_with_clock(now, Some(time.clone()));
+            now += 16;
+            for _ in 0..120 {
+                app.tick_with_clock(now, Some(time.clone()));
+                now += 16;
+            }
+            assert_eq!(app.clock.readout.as_deref(), Some("100"));
+            assert_eq!(painted_lines(&app), vec!["100"]);
+
+            let hold_end = now + app.typed_config.appearance.clock.transient_hold_ms as u64 + 32;
+            app.tick_with_clock(hold_end, Some(time.clone()));
+            let settled = hold_end + app.typed_config.timing.fade_anim as u64 + 16;
+            app.tick_with_clock(settled, Some(time.clone()));
+            assert!(app.clock.readout.is_none());
+            assert_eq!(painted_lines(&app), vec!["10", "30"]);
+        }
+    }
+
+    #[test]
     fn capture_notices_honor_notify_and_wire_annotate_preview_actions() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;

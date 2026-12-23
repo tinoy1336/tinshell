@@ -1732,6 +1732,11 @@ mod tests {
             assert!(frames < 1_000, "walk did not settle");
         }
         assert!(saw_intermediate);
+        assert_eq!(
+            frames, 100,
+            "v1 smoother 60fps walk of 10 units settles in 100 frames"
+        );
+        assert!((1_700.0..1_800.0).contains(&now));
         assert_eq!(tick.value(), 70.0);
         assert!(!tick.is_animating());
         assert!(tick.next_deadline_ms().is_none());
