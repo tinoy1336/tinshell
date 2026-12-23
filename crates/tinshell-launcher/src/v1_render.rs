@@ -60,6 +60,12 @@ fn emoji_cell_metrics(section_width: f64, cells: usize) -> EmojiCellMetrics {
         pitch_y: height + EMOJI_GRID_GAP_Y,
     }
 }
+
+/// Emoji ink proportions inside the captured 144x136 cell.
+const EMOJI_INK_W_RATIO: f64 = 116.0 / EMOJI_CELL_W;
+const EMOJI_INK_H_RATIO: f64 = 119.0 / EMOJI_CELL_H;
+const EMOJI_SOURCE_SIDE: i32 = 192;
+const EMOJI_SOURCE_PAD: f64 = 8.0;
 const ENTRY_TEXT_X: f64 = 36.0;
 const ENTRY_CARET_Y: f64 = 7.0;
 const ENTRY_CARET_H: f64 = 21.0;
@@ -676,33 +682,76 @@ fn draw_result_row(
     );
 }
 
-fn draw_emoji_glyph(canvas: &Canvas, button: Rect, metrics: &EmojiCellMetrics, glyph: &str) {
+fn draw_emoji_glyph(
+    canvas: &Canvas,
+    button: Rect,
+    metrics: &EmojiCellMetrics,
+    glyph: &str,
+    glyph_size: f64,
+) {
     if metrics.width >= EMOJI_CELL_W - 0.01 {
         let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
         draw_text(
             canvas,
             label,
             glyph,
-            22.0,
+            glyph_size,
             INK_EMPHASIS,
             TextStyleWeight::Bold,
             0.5,
         );
         return;
     }
-    let text_style = style(22.0, INK_EMPHASIS, TextStyleWeight::Bold);
-    let layout = canvas.pango_layout_logical(glyph, &text_style);
-    let size = canvas.layout_metrics(&layout);
-    let scale = metrics.width / EMOJI_CELL_W;
-    let cr = canvas.context();
-    let _ = cr.save();
-    cr.translate(
-        button.x + (metrics.width - size.logical_width * scale) / 2.0,
-        button.y + (metrics.height - size.logical_height * scale) / 2.0,
+    // Fit the rasterised ink inside the scaled cell: Pango layout metrics for
+    // bitmap emoji fonts do not match the drawn strike, so measure pixels.
+    let source_size = (glyph_size * 2.0).max(44.0);
+    let text_style = style(source_size, INK_EMPHASIS, TextStyleWeight::Bold);
+    let Ok((surface, source_cr)) = Canvas::new_surface(EMOJI_SOURCE_SIDE, EMOJI_SOURCE_SIDE) else {
+        return;
+    };
+    let source_canvas = Canvas::new(&source_cr);
+    let layout = source_canvas.pango_layout_logical(glyph, &text_style);
+    source_canvas.draw_layout(EMOJI_SOURCE_PAD, EMOJI_SOURCE_PAD, &layout);
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let side = EMOJI_SOURCE_SIDE as usize;
+    let mut min_x = side;
+    let mut min_y = side;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    let _ = surface.with_data(|data| {
+        for y in 0..side {
+            for x in 0..side {
+                if data[y * stride + x * 4 + 3] > 0 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    });
+    if !found {
+        return;
+    }
+    let ink_w = (max_x - min_x + 1) as f64;
+    let ink_h = (max_y - min_y + 1) as f64;
+    let size_scale = (glyph_size / 22.0).max(0.1);
+    let max_w = (button.width * EMOJI_INK_W_RATIO * size_scale).min(button.width * 0.98);
+    let max_h = (button.height * EMOJI_INK_H_RATIO * size_scale).min(button.height * 0.98);
+    let scale = (max_w / ink_w).min(max_h / ink_h);
+    let draw_w = ink_w * scale;
+    let draw_h = ink_h * scale;
+    let source = Rect::new(min_x as f64, min_y as f64, ink_w, ink_h);
+    let dest = Rect::new(
+        button.x + (button.width - draw_w) / 2.0,
+        button.y + (button.height - draw_h) / 2.0,
+        draw_w,
+        draw_h,
     );
-    cr.scale(scale, scale);
-    canvas.draw_layout(0.0, 0.0, &layout);
-    let _ = cr.restore();
+    tinshell_ui::image::paint_image_region(canvas, &surface, source, dest, 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,6 +816,7 @@ fn draw_emoji_section(
         (section.height - 36.0 - pending_h).max(0.0),
     );
     let columns = config::emoji_columns(store).max(1);
+    let glyph_size = config::emoji_glyph_size(store);
     let metrics = emoji_cell_metrics(section.width, entries.len().min(columns));
     let cr = canvas.context();
     let _ = cr.save();
@@ -790,7 +840,7 @@ fn draw_emoji_section(
             } else if hovered_emoji == Some(index) {
                 fill_rounded(canvas, button, 8.0, wash(store));
             }
-            draw_emoji_glyph(canvas, button, &metrics, &entry.glyph);
+            draw_emoji_glyph(canvas, button, &metrics, &entry.glyph, glyph_size);
         }
     }
     let _ = cr.restore();
@@ -1360,6 +1410,58 @@ mod tests {
         window.ctrl_held = true;
         let ctrl = window.render_png(target, &config).unwrap();
         assert_eq!(hovered, ctrl);
+    }
+
+    #[test]
+    fn emoji_glyph_fills_scaled_cell_at_clamped_widths() {
+        let config = store();
+        let mut window = test_window(":face");
+        window.results = vec![emoji_row(":face")];
+        window.selected = 0;
+        for monitor in [1440.0, 2880.0] {
+            let (w, h) = target_size(&window, &config, monitor);
+            let layout = window.layout(f64::from(w), f64::from(h), &config);
+            let cell = layout.rows[0].emoji_cells[0].1;
+            let png = window
+                .render_png(RenderTarget::new(f64::from(w), f64::from(h), 2.0), &config)
+                .unwrap();
+            let (width, _, rgba) = decode(&png);
+            let x0 = (cell.x * 2.0).floor() as i32;
+            let y0 = (cell.y * 2.0).floor() as i32;
+            let x1 = (cell.right() * 2.0).ceil() as i32;
+            let y1 = (cell.bottom() * 2.0).ceil() as i32;
+            let mut ink = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = ((y * width + x) * 4) as usize;
+                    let (r, g, b) = (rgba[index], rgba[index + 1], rgba[index + 2]);
+                    let max = r.max(g).max(b);
+                    let min = r.min(g).min(b);
+                    if max > 140 && max - min > 40 {
+                        ink.0 = ink.0.min(x);
+                        ink.1 = ink.1.min(y);
+                        ink.2 = ink.2.max(x);
+                        ink.3 = ink.3.max(y);
+                    }
+                }
+            }
+            assert!(ink.0 < ink.2 && ink.1 < ink.3, "emoji ink at {monitor}");
+            let ink_w = f64::from(ink.2 - ink.0 + 1);
+            let ink_h = f64::from(ink.3 - ink.1 + 1);
+            let cell_w = cell.width * 2.0;
+            let cell_h = cell.height * 2.0;
+            let ratio_w = ink_w / cell_w;
+            let ratio_h = ink_h / cell_h;
+            assert!(
+                (0.70..=0.92).contains(&ratio_w),
+                "glyph width ratio {ratio_w} at {monitor}"
+            );
+            assert!(
+                (0.70..=0.96).contains(&ratio_h),
+                "glyph height ratio {ratio_h} at {monitor}"
+            );
+            assert!(ink.0 >= x0 && ink.2 < x1 && ink.1 >= y0 && ink.3 < y1);
+        }
     }
 
     #[test]
