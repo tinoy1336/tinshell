@@ -1331,12 +1331,21 @@ impl DockApp {
                 }
             },
         };
-        self.clock_text_fade.set_state(
-            DialTextState { lines, identity },
-            now,
-            config.timing.fade_anim,
-            config.timing.fade_easing,
-        );
+        let text_state = DialTextState { lines, identity };
+        if self
+            .clock_text_fade
+            .incoming()
+            .is_some_and(|current| current.identity == identity)
+        {
+            self.clock_text_fade.replace_state(text_state);
+        } else {
+            self.clock_text_fade.set_state(
+                text_state,
+                now,
+                config.timing.fade_anim,
+                config.timing.fade_easing,
+            );
+        }
         self.clock_text_fade.advance(now);
         self.clock = state;
         self.update_clock_dial(now);
@@ -1403,15 +1412,24 @@ impl DockApp {
             .collect();
             (value, bands)
         };
-        self.clock_notch_fade.set_state(
-            NotchRunState {
-                value,
-                bands: bands.clone(),
-            },
-            now_ms,
-            config.timing.fade_anim,
-            config.timing.fade_easing,
-        );
+        let run_state = NotchRunState {
+            value,
+            bands: bands.clone(),
+        };
+        if self
+            .clock_notch_fade
+            .incoming()
+            .is_some_and(|current| current.bands == bands)
+        {
+            self.clock_notch_fade.replace_state(run_state);
+        } else {
+            self.clock_notch_fade.set_state(
+                run_state,
+                now_ms,
+                config.timing.fade_anim,
+                config.timing.fade_easing,
+            );
+        }
         self.clock_notch_fade.advance(now_ms);
         self.clock.notch_layers = Some(
             self.clock_notch_fade

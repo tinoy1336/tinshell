@@ -702,6 +702,24 @@ impl<T: Clone + PartialEq> ElementFade<T> {
         self.incoming.as_ref()
     }
 
+    /// Replace the incoming state in place without starting a cross-fade.
+    pub fn replace_state(&mut self, state: T) {
+        match &mut self.incoming {
+            None => {
+                self.incoming = Some(state.clone());
+                self.outgoing = Some(state);
+                self.progress = 1.0;
+                self.animating = false;
+            }
+            Some(current) => {
+                *current = state.clone();
+                if !self.animating {
+                    self.outgoing = Some(state);
+                }
+            }
+        }
+    }
+
     /// Feed the current state. A changed state starts a fresh transition.
     pub fn set_state(&mut self, state: T, now_ms: f64, dur_ms: f64, easing: FadeEasing) {
         match &self.incoming {

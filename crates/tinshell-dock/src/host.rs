@@ -2452,6 +2452,28 @@ mod tests {
     }
 
     #[test]
+    fn clock_text_layers_follow_time_changes_while_second_hand_moves() {
+        let mut app = app("clock-frozen-text");
+        app.tick_with_clock(0, Some(DialTime::fixed(8, 9, 10)));
+        let layers = app.clock.text_layers.as_ref().expect("clock text layers");
+        assert_eq!(layers[0].lines, vec!["08", "09"]);
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 9, 11)));
+        let layers = app.clock.text_layers.as_ref().expect("clock text layers");
+        assert_eq!(layers[0].lines, vec!["08", "09"]);
+        assert_eq!(app.clock.time.second, 11);
+        app.tick_with_clock(60_000, Some(DialTime::fixed(8, 10, 0)));
+        let layers = app.clock.text_layers.as_ref().expect("clock text layers");
+        assert_eq!(layers[0].lines, vec!["08", "10"]);
+        assert_eq!(app.clock.time.hh, "08");
+        assert_eq!(app.clock.time.mm, "10");
+        assert_eq!(
+            layers.len(),
+            1,
+            "time digit changes adopt without a cross-fade"
+        );
+    }
+
+    #[test]
     fn clock_and_fade_timers_advance_on_tick_deadlines() {
         let mut app = app("timers");
         app.tick_with_clock(0, Some(DialTime::fixed(8, 9, 10)));
