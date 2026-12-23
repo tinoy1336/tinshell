@@ -572,6 +572,14 @@ impl SurfaceRouter {
         self.last_pointer = None;
     }
 
+    pub fn note_touch_press(&mut self, now_ms: f64) {
+        self.touch_press_at_ms = Some(now_ms);
+    }
+
+    pub fn clear_touch_press(&mut self) {
+        self.touch_press_at_ms = None;
+    }
+
     fn touch_hover_blocked(&self, now_ms: f64) -> bool {
         self.touch_press_at_ms
             .is_some_and(|at| now_ms - at < 2500.0)
@@ -695,7 +703,7 @@ impl SurfaceRouter {
             if let Some(name) = target {
                 events.push(RouteEvent::HoverEnter(name.clone()));
                 if self.hover_open_allowed(config, x, y, prev, from_touch) {
-                    self.schedule_enter_open(&name, x, y, now_ms);
+                    events.push(RouteEvent::Enter(name));
                 } else {
                     events.push(RouteEvent::Motion(name));
                 }
@@ -706,7 +714,7 @@ impl SurfaceRouter {
             {
                 self.pending_open = None;
                 events.push(RouteEvent::HoverEnter(name.clone()));
-                self.schedule_enter_open(&name, x, y, now_ms);
+                events.push(RouteEvent::Enter(name));
             } else {
                 events.push(RouteEvent::Motion(name));
             }
@@ -792,6 +800,43 @@ impl SurfaceRouter {
         if let Some(name) = target {
             events.push(RouteEvent::HoverEnter(name.clone()));
             events.push(RouteEvent::Motion(name));
+        }
+        events
+    }
+
+    /// Re-evaluate the stationary pointer after move mode restores the row.
+    /// Move mode consumes pointer events, leaving the pre-move hover target and
+    /// geometry-commit gate latched; a real cursor over an applet reopens it now.
+    pub fn rearm_after_move(
+        &mut self,
+        row: &DockRow,
+        config: &DockConfig,
+        now_ms: f64,
+    ) -> Vec<RouteEvent> {
+        self.now_ms = now_ms;
+        self.cancel_enter_open();
+        self.pending_open = None;
+        self.last_in_bounds_motion_ms = now_ms;
+        let target = self.last_pointer.and_then(|(x, y)| {
+            if self.in_bounds(row, config, x, y) {
+                self.hit(row, config, x, y)
+            } else {
+                None
+            }
+        });
+        let mut events = Vec::new();
+        if let Some(old) = self.hover_target.take() {
+            events.push(RouteEvent::Leave(old.clone()));
+            events.push(RouteEvent::HoverLeave(old));
+        }
+        self.hover_target = target.clone();
+        if let Some(name) = target {
+            if self.touch_hover_blocked(now_ms) || self.ghosted {
+                events.push(RouteEvent::Motion(name));
+            } else {
+                events.push(RouteEvent::HoverEnter(name.clone()));
+                events.push(RouteEvent::Enter(name));
+            }
         }
         events
     }
@@ -1068,16 +1113,70 @@ mod tests {
         router.route_enter(&row, &config, x, y, InputSource::Pointer, 500.0);
         let other = row.entry("workspaces").unwrap().slot - router.band_start;
         let next_x = other + icon_size / 2.0;
-        router.route_motion(&row, &config, next_x, y, InputSource::Pointer, 520.0);
+        let crossed = router.route_motion(&row, &config, next_x, y, InputSource::Pointer, 520.0);
+        assert!(crossed.contains(&RouteEvent::Enter("workspaces".into())));
+        assert!(router.next_deadline_ms().is_none());
+        assert!(router.tick(&row, &config, 580.0).is_empty());
+    }
+
+    #[test]
+    fn rapid_motion_crossing_every_applet_emits_enter_immediately() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let names = ["volume", "wifi", "workspaces"];
+        let band_start = router.band_start;
+        let xs: Vec<f64> = names
+            .iter()
+            .map(|name| row.entry(name).unwrap().slot - band_start + icon_size / 2.0)
+            .collect();
+        router.route_enter(&row, &config, xs[0], y, InputSource::Pointer, 100.0);
+        let mut entered = Vec::new();
+        for (index, _name) in names.iter().enumerate().skip(1) {
+            let events = router.route_motion(
+                &row,
+                &config,
+                xs[index],
+                y,
+                InputSource::Pointer,
+                100.0 + index as f64 * 8.0,
+            );
+            if let Some(RouteEvent::Enter(entered_name)) = events
+                .iter()
+                .find(|event| matches!(event, RouteEvent::Enter(_)))
+            {
+                entered.push(entered_name.clone());
+            }
+            assert!(router.tick(&row, &config, 500.0).is_empty());
+        }
+        assert_eq!(entered, vec!["wifi".to_string(), "workspaces".to_string()]);
+    }
+
+    #[test]
+    fn move_rearm_opens_applet_under_stationary_cursor_and_touch_stays_blocked() {
+        let (config, mut row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let x = row.entry("wifi").unwrap().slot - router.band_start + icon_size / 2.0;
+        router.route_enter(&row, &config, x, y, InputSource::Pointer, 10.0);
+        router.tick(&row, &config, 100.0);
+        row.enter_move_mode(200.0);
+        router.collapse_to_slot(&row, &config, "overflow", 200.0);
+        row.exit_move_mode();
+        router.set_band_frozen(false);
+        router.settle_band(&row, &config, 300.0);
+        let events = router.rearm_after_move(&row, &config, 300.0);
+        assert!(events.contains(&RouteEvent::Enter("wifi".into())));
+        assert!(router.next_deadline_ms().is_none());
+
+        router.note_touch_press(400.0);
+        let blocked = router.rearm_after_move(&row, &config, 400.0);
         assert!(
-            !router
-                .tick(&row, &config, 570.0)
+            !blocked
                 .iter()
                 .any(|event| matches!(event, RouteEvent::Enter(_)))
         );
-        let opened = router.tick(&row, &config, 580.0);
-        assert_eq!(opened, vec![RouteEvent::Enter("workspaces".into())]);
-        assert!(router.next_deadline_ms().is_none());
+        router.clear_touch_press();
     }
 
     #[test]

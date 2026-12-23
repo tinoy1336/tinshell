@@ -21,6 +21,7 @@ use crate::live::PanelOpenOutcome;
 use crate::row::RowAction;
 
 const PRIMARY_POINTER_BUTTON: u32 = 0x110;
+const MOVE_DOUBLE_PRESS_MS: f64 = 400.0;
 
 fn full_input_region(width: f64, height: f64) -> InputRegion {
     crate::panels::menu_input_region(tinshell_draw::Rect::new(0.0, 0.0, width, height))
@@ -1063,20 +1064,9 @@ impl DockApp {
         }
         match kind {
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
-                let double = self
-                    .move_last_press_ms
-                    .is_some_and(|last| now - last >= 0.0 && now - last <= 400.0);
-                if double {
-                    self.move_last_press_ms = None;
-                    self.move_pointer_down = false;
-                    self.move_drag_origin = None;
-                    if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
-                        self.state.set_position(&position);
-                    }
-                    let action = self.row.commit_move();
-                    self.apply_row_action(action, now);
-                    self.sync_model_visibility();
-                    self.refresh_live_samples();
+                self.router.clear_touch_press();
+                if self.move_double_press(now) {
+                    self.commit_move_cancel(now);
                     return true;
                 }
                 self.move_last_press_ms = Some(now);
@@ -1093,6 +1083,7 @@ impl DockApp {
                         // A real drag is not a double click, matching the v1
                         // gesture click that resets its press counter on motion.
                         self.move_last_press_ms = None;
+                        self.router.forget_pointer();
                     }
                     self.refresh_live_samples();
                 }
@@ -1121,7 +1112,12 @@ impl DockApp {
         }
         match phase {
             TouchPhase::Down => {
-                self.move_last_press_ms = None;
+                self.router.note_touch_press(now);
+                if self.move_double_press(now) {
+                    self.commit_move_cancel(now);
+                    return true;
+                }
+                self.move_last_press_ms = Some(now);
                 self.move_pointer_down = true;
                 self.move_drag_origin = Some((x, y));
                 self.row.begin_move_drag(true, now);
@@ -1131,6 +1127,9 @@ impl DockApp {
                 if self.move_pointer_down {
                     let origin = self.move_drag_origin.unwrap_or((x, y));
                     self.row.update_move_drag(x - origin.0, y - origin.1);
+                    if self.row.is_moving_drag() {
+                        self.move_last_press_ms = None;
+                    }
                     self.refresh_live_samples();
                 }
                 true
@@ -1149,6 +1148,25 @@ impl DockApp {
                 true
             }
         }
+    }
+
+    fn move_double_press(&self, now: f64) -> bool {
+        self.move_last_press_ms
+            .is_some_and(|last| now - last >= 0.0 && now - last <= MOVE_DOUBLE_PRESS_MS)
+    }
+
+    fn commit_move_cancel(&mut self, now: f64) {
+        self.move_last_press_ms = None;
+        self.move_pointer_down = false;
+        self.move_drag_origin = None;
+        if let Some(position) = self.row.move_snap_pos().map(ToString::to_string) {
+            self.state.set_position(&position);
+        }
+        self.move_cancel_rearm = true;
+        let action = self.row.commit_move();
+        self.apply_row_action(action, now);
+        self.sync_model_visibility();
+        self.refresh_live_samples();
     }
 
     /// Handle pointer events that belong to the open applet panel.
@@ -1809,6 +1827,7 @@ impl DockApp {
                 self.move_pointer_down = false;
                 self.move_drag_origin = None;
                 self.move_last_press_ms = None;
+                self.move_cancel_rearm = false;
                 self.rebuild_row();
             }
             RowAction::ExitMoveMode => {
@@ -1816,8 +1835,18 @@ impl DockApp {
                 self.move_drag_origin = None;
                 self.move_last_press_ms = None;
                 self.router.set_band_frozen(false);
-                self.router
+                let cancelled = std::mem::take(&mut self.move_cancel_rearm);
+                let mut events = self
+                    .router
                     .settle_band(&self.row, &self.typed_config, now_ms);
+                if !cancelled {
+                    self.router.forget_pointer();
+                }
+                events.extend(
+                    self.router
+                        .rearm_after_move(&self.row, &self.typed_config, now_ms),
+                );
+                self.apply_route_events(events, now_ms);
             }
         }
     }
@@ -2296,6 +2325,124 @@ mod tests {
         assert!(!app.row.is_move_mode());
         assert_eq!(app.row.geometry().position, snap);
         assert_eq!(app.state.position(), snap);
+    }
+
+    #[test]
+    fn move_mode_touch_double_tap_cancels_but_drag_clears_press() {
+        let mut app = app("move-touch");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        let icon = app.typed_config.layout.icon_size;
+        let x = icon / 2.0;
+        let y = icon / 2.0;
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_000);
+        send_touch(&mut app, TouchPhase::Up, x, y, 1_040);
+        assert!(app.row.is_move_mode());
+        send_touch(&mut app, TouchPhase::Down, x, y, 1_100);
+        assert!(!app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, "bottom-middle");
+        assert_eq!(app.state.position(), "bottom-middle");
+        assert!(!app.move_pointer_down);
+
+        app.run_step_action("overflow", 3, 2_000);
+        send_touch(&mut app, TouchPhase::Down, x, y, 2_000);
+        send_touch(&mut app, TouchPhase::Motion, x, y + 40.0, 2_020);
+        send_touch(&mut app, TouchPhase::Up, x, y + 40.0, 2_060);
+        send_touch(&mut app, TouchPhase::Down, x, y, 2_200);
+        assert!(app.row.is_move_mode(), "a touch drag is not a double tap");
+    }
+
+    #[test]
+    fn move_cancel_rearms_hover_on_the_stationary_overflow_applet() {
+        let mut app = app("move-rearm");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        app.tick(500);
+        app.router.note_geometry_commit(-1_000.0);
+        let (ox, oy) = point_for(&app, "overflow");
+        send_pointer(&mut app, PointerKind::Enter, ox, oy, 550);
+        app.tick(610);
+        assert!(app.row.is_overflow_panel_open());
+
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        assert!(!app.row.is_overflow_panel_open());
+        let icon = app.typed_config.layout.icon_size;
+        let x = icon / 2.0;
+        let y = icon / 2.0;
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_100,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_140,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_180,
+        );
+        assert!(!app.row.is_move_mode());
+        assert!(
+            app.row.is_overflow_panel_open(),
+            "the applet under the stationary cursor opens after cancel"
+        );
+    }
+
+    #[test]
+    fn rapid_pointer_sweep_opens_every_crossed_applet_without_waiting() {
+        let mut app = app("fast-sweep");
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1_000.0);
+        let names: Vec<String> = ["volume", "brightness", "wifi", "workspaces"]
+            .into_iter()
+            .filter(|name| app.row.entry(name).is_some_and(|entry| !entry.hidden))
+            .map(str::to_string)
+            .collect();
+        assert!(names.len() >= 2);
+        let (first_x, y) = point_for(&app, &names[0]);
+        send_pointer(&mut app, PointerKind::Enter, first_x, y, 1_000);
+        let mut now = 1_000;
+        for name in names.iter().skip(1) {
+            now += 8;
+            let (x, _) = point_for(&app, name);
+            send_pointer(&mut app, PointerKind::Motion, x, y, now);
+            assert_eq!(
+                app.panel_hub.current(),
+                Some(name.as_str()),
+                "{name} x={x} hover={} router={} entries={:?}",
+                app.router.hover_target.as_deref().unwrap_or("null"),
+                app.router.route_state_debug(&app.row, &app.typed_config),
+                app.row
+                    .entries()
+                    .iter()
+                    .map(|entry| (entry.name.as_str(), entry.slot, entry.hidden))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                app.row.entry(name).unwrap().panel_open,
+                "{name} opens immediately on a fast crossing"
+            );
+        }
     }
 
     #[test]
