@@ -1864,9 +1864,12 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
 }
 
 fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
-    let initial_scale = tinshell_app::bridge::shared_output_scale(&runtime.outputs());
-    let period = frame_log::frame_period(&runtime.outputs());
     let now = Instant::now();
+    let period = if state.frame_runs.is_empty() {
+        Duration::ZERO
+    } else {
+        frame_log::frame_period(&runtime.outputs())
+    };
     for run in &mut state.frame_runs {
         if run.frame_period.is_none() {
             run.frame_period = Some(period);
@@ -1883,10 +1886,18 @@ fn sync_windows(runtime: &mut Runtime, state: &mut HostState) {
         frame_runs,
         ..
     } = state;
+    let initial_scale = if services
+        .keys()
+        .any(|app| !window_bridges.contains_key(app.as_str()))
+    {
+        tinshell_app::bridge::shared_output_scale(&runtime.outputs())
+    } else {
+        1.0
+    };
     for app in services.keys() {
-        window_bridges
-            .entry(app.clone())
-            .or_insert_with(|| WindowBridge::new(initial_scale));
+        if !window_bridges.contains_key(app.as_str()) {
+            window_bridges.insert(app.clone(), WindowBridge::new(initial_scale));
+        }
     }
     let mut removed = Vec::new();
     let mut presented = Vec::new();
