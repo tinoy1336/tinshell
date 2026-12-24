@@ -284,6 +284,9 @@ fn poll_connection(dbus: &mut PortalDbus, backend: &mut PortalBackend) -> Result
 
 impl WindowApplication for PortalApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {
+        if !self.backend.has_active_handles() {
+            return Vec::new();
+        }
         self.backend
             .active_handles()
             .into_iter()

@@ -491,13 +491,14 @@ pub(crate) fn bind_globals(
 
 /// Snapshot the compositor outputs in bind order.
 pub(crate) fn outputs(shared: &HostShared) -> Vec<OutputInfo> {
-    let mut list: Vec<(OutputId, OutputInfo)> = shared
-        .output_info
-        .iter()
-        .map(|(id, info)| (*id, info.clone()))
-        .collect();
-    list.sort_by_key(|(id, _)| *id);
-    list.into_iter().map(|(_, info)| info).collect()
+    if shared.output_info.len() <= 1 {
+        return shared.output_info.values().cloned().collect();
+    }
+    let mut ids: Vec<OutputId> = shared.output_info.keys().copied().collect();
+    ids.sort();
+    ids.into_iter()
+        .filter_map(|id| shared.output_info.get(&id).cloned())
+        .collect()
 }
 
 fn apply_layer_spec(

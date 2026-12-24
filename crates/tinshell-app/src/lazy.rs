@@ -340,6 +340,9 @@ impl<S> LazyHost<S> {
 
     /// Unload every app whose grace has elapsed at `now_ms`.
     pub fn poll_unloads(&mut self, state: &mut S, now_ms: u64) -> Vec<String> {
+        if self.unload_deadlines.is_empty() {
+            return Vec::new();
+        }
         let due: Vec<String> = self
             .unload_deadlines
             .iter()
