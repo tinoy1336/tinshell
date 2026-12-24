@@ -730,6 +730,39 @@ mod tests {
     }
 
     #[test]
+    fn card_background_and_viewport_follow_live_window_dimensions() {
+        let style = style();
+        let frame = input("resized note");
+        for (width, height) in [
+            (250.0, 250.0),
+            (640.0, 480.0),
+            (900.0, 300.0),
+            (300.0, 700.0),
+        ] {
+            let geometry = note_geometry(&style, &frame, width, height);
+            assert_eq!(geometry.card, Rect::new(0.0, 0.0, width, height));
+            assert_eq!(geometry.viewport.width, width - 2.0 * style.padding);
+            assert_eq!(geometry.viewport.height, height - 2.0 * style.padding);
+            let mut surface =
+                render_note_surface(&style, &frame, RenderTarget::new(width, height, 1.0)).unwrap();
+            assert_eq!(
+                (f64::from(surface.width()), f64::from(surface.height())),
+                (width, height)
+            );
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+            let edge_x = width as usize - 2;
+            let edge_y = height as usize - 2;
+            let mid_x = (width / 2.0) as usize;
+            let mid_y = (height / 2.0) as usize;
+            assert!(alpha(edge_x, mid_y) >= 120, "{width}x{height} right edge");
+            assert!(alpha(mid_x, edge_y) >= 120, "{width}x{height} bottom edge");
+            assert_eq!(alpha(0, 0), 0, "{width}x{height} rounded corner");
+        }
+    }
+
+    #[test]
     fn default_geometry_uses_padding_panel_radius_and_blur_tokens() {
         let style = style();
         let geometry = note_geometry(&style, &input("hello"), 250.0, 250.0);

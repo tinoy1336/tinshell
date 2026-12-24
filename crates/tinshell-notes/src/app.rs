@@ -41,6 +41,8 @@ pub struct OpenWindow {
     pub path: String,
     pub editor: NoteEditor,
     pub frame: CardFrame,
+    pub width: f64,
+    pub height: f64,
 }
 
 struct SaveAsInflight {
@@ -331,6 +333,8 @@ impl NotesApp {
             path: path.to_string(),
             editor,
             frame,
+            width,
+            height,
         }
     }
 
@@ -601,10 +605,18 @@ impl NotesApp {
         handled
     }
 
+    fn window_dimensions(&self, path: &str) -> (f64, f64) {
+        self.windows
+            .iter()
+            .find(|window| window.path == path && !window.editor.is_torn())
+            .map(|window| (window.width, window.height))
+            .unwrap_or_else(|| config::window_size(&self.config))
+    }
+
     fn menu_command_at(&self, path: &str, x: f64, y: f64) -> Option<(TextEditCommand, bool)> {
         let window = self.windows.iter().find(|window| window.path == path)?;
         let style = crate::style::NotesStyle::from_store(&self.config);
-        let (width, height) = config::window_size(&self.config);
+        let (width, height) = self.window_dimensions(path);
         let menu = window.editor.context_menu_layout(&style, width, height)?;
         let row = menu.row_at(tinshell_draw::Point::new(x, y))?;
         Some((
@@ -618,7 +630,7 @@ impl NotesApp {
             return false;
         };
         let style = crate::style::NotesStyle::from_store(&self.config);
-        let (width, height) = config::window_size(&self.config);
+        let (width, height) = self.window_dimensions(path);
         window
             .editor
             .context_menu_layout(&style, width, height)
@@ -639,7 +651,7 @@ impl NotesApp {
             }
             Key::Up | Key::Down => {
                 let style = crate::style::NotesStyle::from_store(&self.config);
-                let (width, height) = config::window_size(&self.config);
+                let (width, height) = self.window_dimensions(path);
                 let editor = self.editor_for_mut(path)?;
                 let layout = editor.context_menu_layout(&style, width, height)?;
                 let enabled: Vec<TextEditCommand> = layout
@@ -885,7 +897,14 @@ impl WindowApplication for NotesApp {
 
     fn window_event(&mut self, path: &str, event: &WindowEvent) {
         match event {
-            WindowEvent::Configure { .. } => {}
+            WindowEvent::Configure { width, height, .. } => {
+                if let Some(window) = self.windows.iter_mut().find(|window| window.path == path)
+                    && (*width > 0 && *height > 0)
+                {
+                    window.width = f64::from(*width);
+                    window.height = f64::from(*height);
+                }
+            }
             WindowEvent::Close(_) => {
                 self.close_window(path, CloseMode::User, self.now);
             }
@@ -931,7 +950,7 @@ impl WindowApplication for NotesApp {
                 let _ = self.handle_note_key(path, key, mods, self.now);
             }
             WindowEvent::Pointer { kind, x, y, .. } => {
-                let (width, height) = config::window_size(&self.config);
+                let (width, height) = self.window_dimensions(path);
                 let menu_open = self
                     .editor_for(path)
                     .is_some_and(|editor| editor.context_menu().is_some());
@@ -1152,6 +1171,42 @@ mod tests {
             x,
             y,
         }
+    }
+
+    #[test]
+    fn configure_resizes_window_dimensions_and_renders_full_card_background() {
+        let dir = scratch("resize-card");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        for (width, height) in [(640u32, 480u32), (320, 260), (900, 300)] {
+            app.window_event(
+                &path,
+                &WindowEvent::Configure {
+                    window: tinshell_app::WindowId(1),
+                    width,
+                    height,
+                },
+            );
+            assert_eq!(
+                app.window_dimensions(&path),
+                (f64::from(width), f64::from(height))
+            );
+            let mut surface = app.render_window(&path, width, height, 1.0).unwrap();
+            assert_eq!(
+                (surface.width() as u32, surface.height() as u32),
+                (width, height)
+            );
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let card_alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+            assert!(card_alpha(width as usize - 2, (height / 2) as usize) >= 120);
+            assert!(card_alpha((width / 2) as usize, height as usize - 2) >= 120);
+            assert_eq!(card_alpha(0, 0), 0);
+            assert!(card_alpha((width - 1) as usize, (height / 2) as usize) >= 120);
+            assert!(card_alpha((width / 2) as usize, height as usize - 1) >= 120);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

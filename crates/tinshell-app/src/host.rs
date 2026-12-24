@@ -88,6 +88,7 @@ struct HostWindow {
     last_frame: Option<FrameSignature>,
     size_pending: bool,
     pending_margins: Option<tinshell_window::Margins>,
+    toplevel_configure: Option<(u32, u32)>,
     shm_file: Option<File>,
     shm_path: Option<PathBuf>,
     buffer_generation: u64,
@@ -381,6 +382,20 @@ fn apply_layer_spec(
     );
 }
 
+fn resolve_xdg_size(
+    rules: &tinshell_window::WindowSizeRules,
+    toplevel_configure: Option<(u32, u32)>,
+    current: (u32, u32),
+) -> (u32, u32) {
+    match toplevel_configure {
+        Some((width, height)) if width > 0 && height > 0 => (width, height),
+        _ => rules.resolve(
+            (current.0 > 0).then_some(current.0),
+            (current.1 > 0).then_some(current.1),
+        ),
+    }
+}
+
 /// Create a layer or XDG window and request its first configure.
 pub(crate) fn create_window(
     shared: &mut HostShared,
@@ -410,6 +425,7 @@ pub(crate) fn create_window(
         last_frame: None,
         size_pending: false,
         pending_margins: None,
+        toplevel_configure: None,
         shm_file: None,
         shm_path: None,
         buffer_generation: 0,
@@ -1144,9 +1160,10 @@ impl Dispatch<xdg_surface::XdgSurface, WindowId> for LoopData {
                     return;
                 };
                 let (width, height) = match &window.spec.kind {
-                    WindowKind::Xdg { size, .. } => size.resolve(
-                        (window.width > 0).then_some(window.width),
-                        (window.height > 0).then_some(window.height),
+                    WindowKind::Xdg { size, .. } => resolve_xdg_size(
+                        size,
+                        window.toplevel_configure.take(),
+                        (window.width, window.height),
                     ),
                     _ => (window.width, window.height),
                 };
@@ -1176,11 +1193,20 @@ impl Dispatch<xdg_toplevel::XdgToplevel, WindowId> for LoopData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Close = event {
-            state
-                .events
-                .borrow_mut()
-                .push(RuntimeEvent::Window(WindowEvent::Close(*id)));
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                let mut host = state.host.borrow_mut();
+                if let Some(window) = host.windows.get_mut(id) {
+                    window.toplevel_configure = Some((width.max(0) as u32, height.max(0) as u32));
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state
+                    .events
+                    .borrow_mut()
+                    .push(RuntimeEvent::Window(WindowEvent::Close(*id)));
+            }
+            _ => {}
         }
     }
 }
@@ -1843,6 +1869,21 @@ mod tests {
         file.read_to_end(&mut readback).unwrap();
         assert_eq!(readback, bytes);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xdg_configure_uses_compositor_size_after_initial_pin() {
+        let rules = tinshell_window::WindowSizeRules::pinned(250, 250);
+        assert_eq!(resolve_xdg_size(&rules, None, (0, 0)), (250, 250));
+        assert_eq!(resolve_xdg_size(&rules, Some((0, 0)), (0, 0)), (250, 250));
+        assert_eq!(
+            resolve_xdg_size(&rules, Some((640, 480)), (250, 250)),
+            (640, 480)
+        );
+        assert_eq!(
+            resolve_xdg_size(&rules, Some((320, 180)), (640, 480)),
+            (320, 180)
+        );
     }
 
     #[test]
