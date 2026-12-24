@@ -161,7 +161,7 @@ pub(crate) fn cached_profile() -> Option<String> {
 }
 
 /// Poll floor for profile reads; the D-Bus watch requests an immediate refresh.
-const PROFILE_POLL_MIN_INTERVAL_MS: u64 = 5_000;
+const PROFILE_POLL_MIN_INTERVAL_MS: u64 = 30_000;
 
 /// Stream member marker for profile changes.
 fn no_sample(member: &str) -> AppletError {
