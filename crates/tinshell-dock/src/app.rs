@@ -1593,7 +1593,7 @@ impl DockApp {
     }
 
     /// Close the open menu and stop discovery the menu started.
-    pub fn close_menu(&mut self, _now_ms: u64) {
+    pub fn close_menu(&mut self, now_ms: u64) {
         self.scene_dirty = true;
         let was = self.menus.open;
         if was == Some(MenuKind::Bluetooth) {
@@ -1607,12 +1607,20 @@ impl DockApp {
             self.models.wifi.menu_scan = false;
             self.models.wifi.scanning = false;
             self.models.wifi.scan_deadline_ms = None;
-            self.models.wifi.step.set_spin(2, false, _now_ms as f64);
+            self.models.wifi.step.set_spin(2, false, now_ms as f64);
         }
         self.backend_poll_deadlines.remove("wifiMenu");
         self.backend_poll_deadlines.remove("bluetoothMenu");
         self.menus.close();
-        self.update_menu_spinner(_now_ms);
+        self.update_menu_spinner(now_ms);
+        let paired = match was {
+            Some(MenuKind::Wifi) => "wifi",
+            Some(MenuKind::Bluetooth) => "bluetooth",
+            _ => return,
+        };
+        if self.panel_hub.current() == Some(paired) && self.live.panel_open(paired) {
+            self.begin_close_open_panel(now_ms as f64);
+        }
     }
 
     /// Update the input-region panel rect from the current menu model.

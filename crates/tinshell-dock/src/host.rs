@@ -501,6 +501,16 @@ impl DockApp {
         true
     }
 
+    /// A wifi or bluetooth panel pinned open by its own GUI menu ignores
+    /// pointer-leave and tablet/touch auto-close until that menu closes.
+    fn panel_pinned_by_menu(&self, name: &str) -> bool {
+        match name {
+            "wifi" => self.menus.open == Some(crate::app::MenuKind::Wifi),
+            "bluetooth" => self.menus.open == Some(crate::app::MenuKind::Bluetooth),
+            _ => false,
+        }
+    }
+
     /// Apply routed row events to panel, reveal and clock state, returning the
     /// events for applet consumers.
     pub fn apply_route_events(&mut self, events: Vec<RouteEvent>, now_ms: f64) -> Vec<RouteEvent> {
@@ -518,16 +528,20 @@ impl DockApp {
                     if name == "overflow" {
                         self.clock.cursor_in_overflow = false;
                     }
-                    self.live
-                        .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                    if !self.panel_pinned_by_menu(name) {
+                        self.live
+                            .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                    }
                 }
                 RouteEvent::Leave(name) => {
                     self.row.cursor_leave(name, now_ms);
                     if name == "overflow" {
                         self.clock.cursor_in_overflow = false;
                     }
-                    self.live
-                        .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                    if !self.panel_pinned_by_menu(name) {
+                        self.live
+                            .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                    }
                 }
                 RouteEvent::Enter(name) => {
                     self.row.note_interaction(name, now_ms);
@@ -741,8 +755,7 @@ impl DockApp {
             "wifi" => {
                 if step == 3 && panel_open {
                     if self.menus.open == Some(crate::app::MenuKind::Wifi) {
-                        self.close_menu(self.host_now_ms);
-                        self.begin_close_open_panel(now);
+                        self.close_menu(now_ms);
                     } else {
                         let opened = self.menus.toggle(
                             crate::app::MenuKind::Wifi,
@@ -754,11 +767,6 @@ impl DockApp {
                             self.prepare_menu(crate::app::MenuKind::Wifi, now_ms);
                         }
                     }
-                } else if panel_open
-                    && self.menus.open != Some(crate::app::MenuKind::Wifi)
-                    && (0..=2).contains(&step)
-                {
-                    self.begin_close_open_panel(now);
                 }
                 self.models.refresh_group(
                     &mut self.backend,
@@ -772,8 +780,7 @@ impl DockApp {
             "bluetooth" => {
                 if step == 3 && panel_open {
                     if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
-                        self.close_menu(self.host_now_ms);
-                        self.begin_close_open_panel(now);
+                        self.close_menu(now_ms);
                     } else {
                         let opened = self.menus.toggle(
                             crate::app::MenuKind::Bluetooth,
@@ -784,13 +791,6 @@ impl DockApp {
                         if opened {
                             self.prepare_menu(crate::app::MenuKind::Bluetooth, now_ms);
                         }
-                    }
-                } else if panel_open {
-                    if self.menus.open == Some(crate::app::MenuKind::Bluetooth) {
-                        self.close_menu(self.host_now_ms);
-                    }
-                    if (0..=2).contains(&step) {
-                        self.begin_close_open_panel(now);
                     }
                 }
                 self.models.refresh_group(
@@ -835,9 +835,7 @@ impl DockApp {
                         }
                     }
                 }
-                2 => {
-                    self.begin_close_open_panel(now);
-                }
+                2 => {}
                 3 => {
                     self.menus
                         .toggle(crate::app::MenuKind::ScreengrabSettings, &config, 1, 320.0);
@@ -849,30 +847,25 @@ impl DockApp {
             }
             "overflow" => match step {
                 0 => {
-                    self.close_overflow_panel(now);
                     self.apply_overflow_mode_at(crate::state::OverflowMode::Hide, now_ms);
                     self.models.overflow.set_direct(0);
                 }
                 1 => {
-                    self.close_overflow_panel(now);
                     self.apply_overflow_mode_at(crate::state::OverflowMode::Show, now_ms);
                     self.models.overflow.set_direct(1);
                 }
                 2 => {
-                    self.close_overflow_panel(now);
                     self.apply_overflow_mode_at(crate::state::OverflowMode::Auto, now_ms);
                     self.models.overflow.set_direct(2);
                 }
                 3 => {
-                    let config = self.typed_config.clone();
-                    self.live.clear_panel("overflow", now, &config);
-                    self.finalize_overflow_close(now);
                     self.move_pointer_down = false;
                     self.move_drag_origin = None;
                     self.move_last_press_ms = None;
                     self.row.enter_move_mode(now_ms as f64);
                     self.router
                         .collapse_to_slot(&self.row, &self.typed_config, "overflow", now);
+                    self.close_overflow_panel(now);
                 }
                 _ => {}
             },
@@ -1817,11 +1810,17 @@ impl DockApp {
             self.sync_capture_visibility(now);
         }
         if self.panel_auto_close.tick(now) && self.panel_hub.is_open() {
-            let grace = self.typed_config.timing.leave_grace.max(0.0);
-            if grace <= 0.0 {
-                self.begin_close_open_panel(now);
-            } else {
-                self.live.schedule_auto_close_leave(now, grace);
+            let pinned = self
+                .panel_hub
+                .current()
+                .is_some_and(|name| self.panel_pinned_by_menu(name));
+            if !pinned {
+                let grace = self.typed_config.timing.leave_grace.max(0.0);
+                if grace <= 0.0 {
+                    self.begin_close_open_panel(now);
+                } else {
+                    self.live.schedule_auto_close_leave(now, grace);
+                }
             }
         }
         let action = self.row.tick(now);
@@ -2751,6 +2750,9 @@ mod tests {
 
         app.run_step_action("overflow", 3, 1_000);
         assert!(app.row.is_move_mode());
+        assert!(app.row.is_overflow_panel_open());
+        assert!(app.live.panel.closing);
+        app.tick(1_400);
         assert!(!app.row.is_overflow_panel_open());
         let icon = app.typed_config.layout.icon_size;
         let x = icon / 2.0;
@@ -2760,21 +2762,21 @@ mod tests {
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
             x,
             y,
-            1_100,
+            1_500,
         );
         send_pointer(
             &mut app,
             PointerKind::Release(PRIMARY_POINTER_BUTTON),
             x,
             y,
-            1_140,
+            1_540,
         );
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
             x,
             y,
-            1_180,
+            1_580,
         );
         assert!(!app.row.is_move_mode());
         assert!(
@@ -4841,10 +4843,15 @@ mod tests {
         assert_eq!(app.row.mode(), OverflowMode::Auto);
         app.tick(2000);
         assert_eq!(app.row.mode(), OverflowMode::Show);
-        assert!(app.live.panel.closing);
-        app.tick(2300);
-        assert!(!app.row.is_overflow_panel_open());
+        assert!(!app.live.panel.closing);
+        assert!(app.row.is_overflow_panel_open());
+        let (ox, oy) = point_for(&app, "overflow");
+        send_pointer(&mut app, PointerKind::Motion, ox, oy, 2200);
         pointer_leave(&mut app, 2300);
+        app.tick(2520);
+        assert!(app.live.panel.closing);
+        app.tick(2820);
+        assert!(!app.row.is_overflow_panel_open());
 
         app.apply_overflow_mode(OverflowMode::Auto);
         app.sync_model_visibility();
@@ -4885,8 +4892,14 @@ mod tests {
         assert!(app.row.is_overflow_panel_open());
         app.tick(4000);
         assert_eq!(app.row.mode(), OverflowMode::Show);
+        assert!(!app.live.panel.closing);
+        assert!(app.row.is_overflow_panel_open());
+        let (ox, oy) = point_for(&app, "overflow");
+        send_pointer(&mut app, PointerKind::Motion, ox, oy, 4200);
+        pointer_leave(&mut app, 4300);
+        app.tick(4520);
         assert!(app.live.panel.closing);
-        app.tick(4300);
+        app.tick(4820);
         assert!(!app.row.is_overflow_panel_open());
     }
 
@@ -5754,28 +5767,41 @@ mod tests {
             ("wifi", 1usize),
             ("bluetooth", 1),
             ("screengrab", 2),
-            ("lockSession", 2),
+            ("performance", 1),
+            ("media", 0),
         ] {
-            let mut action_app = volume_app(&format!("action-close-{key}"));
+            let mut action_app = volume_app(&format!("action-stay-{key}"));
             action_app.sync_model_visibility();
             action_app.tick(1000);
             pointer_enter(&mut action_app, key, 1000);
             action_app.tick(1300);
             assert_eq!(action_app.panel_hub.current(), Some(key));
             action_app.run_step_action(key, step, 1300);
+            assert!(!action_app.live.panel.closing, "{key} step {step}");
             assert!(
                 action_app.panel_hub.is_open(),
-                "{key} step {step} must keep the panel through the closing timeline"
+                "{key} step {step} closes after selection"
             );
-            assert!(action_app.live.panel.closing, "{key} step {step}");
             action_app.tick(1450);
-            assert!((action_app.live.panel.growth - 0.875).abs() < 1e-9);
-            action_app.tick(1600);
             assert!(
-                !action_app.panel_hub.is_open(),
-                "{key} step {step} close did not finish"
+                action_app.panel_hub.is_open(),
+                "{key} step {step} did not stay open"
             );
+            assert_eq!(action_app.live.panel.growth, 1.0);
         }
+
+        let mut lock_app = volume_app("action-close-lockSession");
+        lock_app.sync_model_visibility();
+        lock_app.tick(1000);
+        pointer_enter(&mut lock_app, "lockSession", 1000);
+        lock_app.tick(1300);
+        assert_eq!(lock_app.panel_hub.current(), Some("lockSession"));
+        lock_app.run_step_action("lockSession", 2, 1300);
+        assert!(lock_app.live.panel.closing);
+        lock_app.tick(1450);
+        assert!((lock_app.live.panel.growth - 0.875).abs() < 1e-9);
+        lock_app.tick(1600);
+        assert!(!lock_app.panel_hub.is_open());
 
         let mut key_app = volume_app("escape-close");
         set_volume(&mut key_app, 100.0, false, SpeakerKind::Speaker, 0.0);
@@ -5798,6 +5824,61 @@ mod tests {
         assert!((key_app.live.panel.growth - 0.875).abs() < 1e-9);
         key_app.tick(1700);
         assert!(!key_app.panel_hub.is_open());
+    }
+
+    #[test]
+    fn wifi_and_bluetooth_panels_pin_with_their_menu_and_close_animated() {
+        for (key, menu_kind) in [
+            ("wifi", crate::app::MenuKind::Wifi),
+            ("bluetooth", crate::app::MenuKind::Bluetooth),
+        ] {
+            let mut app = volume_app(&format!("pin-{key}"));
+            app.sync_model_visibility();
+            app.tick(1000);
+            pointer_enter(&mut app, key, 1000);
+            app.tick(1300);
+            assert_eq!(app.panel_hub.current(), Some(key));
+            app.run_step_action(key, 3, 1300);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            assert!(!app.live.panel.closing);
+            assert!(app.panel_hub.is_open());
+            for step in [0usize, 1, 2] {
+                app.run_step_action(key, step, 1350);
+                assert_eq!(
+                    app.menus.open,
+                    Some(menu_kind),
+                    "{key} step {step} closes the pinned menu"
+                );
+                assert!(
+                    app.panel_hub.is_open() && !app.live.panel.closing,
+                    "{key} step {step} closes the pinned panel"
+                );
+            }
+            let (x, y) = point_for(&app, key);
+            send_pointer(&mut app, PointerKind::Motion, x, y, 1500);
+            pointer_leave(&mut app, 1600);
+            app.tick(1900);
+            assert!(app.panel_hub.is_open());
+            assert!(!app.live.panel.closing);
+            app.run_step_action(key, 3, 2000);
+            assert_eq!(app.menus.open, None);
+            assert!(app.live.panel.closing);
+            app.tick(2150);
+            assert!((app.live.panel.growth - 0.875).abs() < 1e-9);
+            app.tick(2300);
+            assert!(!app.panel_hub.is_open());
+
+            pointer_enter(&mut app, key, 2400);
+            app.tick(2700);
+            app.run_step_action(key, 3, 2700);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            app.close_menu(2800);
+            assert!(app.live.panel.closing);
+            app.tick(2950);
+            assert!((app.live.panel.growth - 0.875).abs() < 1e-9);
+            app.tick(3100);
+            assert!(!app.panel_hub.is_open());
+        }
     }
 
     #[test]
