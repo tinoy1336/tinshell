@@ -238,6 +238,7 @@ fn natural_layout(
     let mut rows = Vec::new();
     let mut cursor = ENTRY_H;
     let columns = config::emoji_columns(store).max(1);
+    let visible_rows = config::emoji_visible_rows(store).max(1);
     let glyph_rows = window.emoji_scroll_row;
     let pending_h = pending_row_height(&window.pending_glyphs, width);
     for (index, row) in window.results.iter().enumerate() {
@@ -253,9 +254,8 @@ fn natural_layout(
                 (section_h - 36.0 - pending_h).max(0.0),
             );
             let total_rows = row.emoji_entries.len().div_ceil(columns);
-            let max_rows = total_rows.min(5);
             let mut cells = Vec::new();
-            for row_index in glyph_rows..(glyph_rows + 5).min(max_rows) {
+            for row_index in glyph_rows..(glyph_rows + visible_rows).min(total_rows) {
                 for col in 0..columns {
                     let entry_index = row_index * columns + col;
                     if entry_index >= row.emoji_entries.len() {
@@ -692,10 +692,12 @@ fn draw_emoji_glyph(
     canvas: &Canvas,
     button: Rect,
     metrics: &EmojiCellMetrics,
+    cap: &EmojiCellMetrics,
+    legacy_reference: bool,
     glyph: &str,
     glyph_size: f64,
 ) {
-    if metrics.width >= EMOJI_CELL_W - 0.01 {
+    if legacy_reference && metrics.width >= EMOJI_CELL_W - 0.01 {
         let label = Rect::new(button.x + 4.0, button.y + 4.0, 136.0, 128.0);
         draw_text(
             canvas,
@@ -708,7 +710,7 @@ fn draw_emoji_glyph(
         );
         return;
     }
-    // Fit the rasterised ink inside the scaled cell: Pango layout metrics for
+    // Fit the rasterised ink inside the capped cell: Pango layout metrics for
     // bitmap emoji fonts do not match the drawn strike, so measure pixels.
     let source_size = (glyph_size * 2.0).max(44.0);
     let text_style = style(source_size, INK_EMPHASIS, TextStyleWeight::Bold);
@@ -745,8 +747,9 @@ fn draw_emoji_glyph(
     let ink_w = (max_x - min_x + 1) as f64;
     let ink_h = (max_y - min_y + 1) as f64;
     let size_scale = (glyph_size / 22.0).max(0.1);
-    let max_w = (button.width * EMOJI_INK_W_RATIO * size_scale).min(button.width * 0.98);
-    let max_h = (button.height * EMOJI_INK_H_RATIO * size_scale).min(button.height * 0.98);
+    let fit = if legacy_reference { metrics } else { cap };
+    let max_w = (fit.width * EMOJI_INK_W_RATIO * size_scale).min(button.width * 0.98);
+    let max_h = (fit.height * EMOJI_INK_H_RATIO * size_scale).min(button.height * 0.98);
     let scale = (max_w / ink_w).min(max_h / ink_h);
     let draw_w = ink_w * scale;
     let draw_h = ink_h * scale;
@@ -773,6 +776,7 @@ fn draw_emoji_section(
     scroll_row: usize,
     hovered_emoji: Option<usize>,
     pending_glyphs: &[String],
+    legacy_reference: bool,
 ) {
     fill_rounded(
         canvas,
@@ -822,14 +826,16 @@ fn draw_emoji_section(
         (section.height - 36.0 - pending_h).max(0.0),
     );
     let columns = config::emoji_columns(store).max(1);
+    let visible_rows = config::emoji_visible_rows(store).max(1);
     let glyph_size = config::emoji_glyph_size(store);
     let metrics = emoji_cell_metrics(section.width, entries.len().min(columns));
+    let glyph_cap = emoji_cell_metrics(section.width, columns);
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(scroller.x, scroller.y, scroller.width, scroller.height);
     cr.clip();
-    let max_rows = entries.len().div_ceil(columns).min(5);
-    for row in scroll_row..(scroll_row + 5).min(max_rows) {
+    let total_rows = entries.len().div_ceil(columns);
+    for row in scroll_row..(scroll_row + visible_rows).min(total_rows) {
         for col in 0..columns {
             let index = row * columns + col;
             let Some(entry) = entries.get(index) else {
@@ -846,7 +852,15 @@ fn draw_emoji_section(
             } else if hovered_emoji == Some(index) {
                 fill_rounded(canvas, button, 8.0, wash(store));
             }
-            draw_emoji_glyph(canvas, button, &metrics, &entry.glyph, glyph_size);
+            draw_emoji_glyph(
+                canvas,
+                button,
+                &metrics,
+                &glyph_cap,
+                legacy_reference,
+                &entry.glyph,
+                glyph_size,
+            );
         }
     }
     let _ = cr.restore();
@@ -909,6 +923,7 @@ pub fn paint(
                 window.emoji_scroll_row,
                 window.hovered_emoji,
                 &window.pending_glyphs,
+                window.v1_reference_glyphs,
             );
         } else if row.preview {
             draw_preview_row(
@@ -1182,6 +1197,139 @@ mod tests {
             target_size(&window, &config, 1440.0),
             (432, 48),
             "live 1440 monitor card is 432x48 logical"
+        );
+    }
+
+    #[test]
+    fn live_emoji_glyphs_cap_at_full_row_size_for_fewer_cells_and_selection() {
+        if std::env::var_os("TINSHELL_EMOJI_CAP_PINNED").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let cache = std::env::temp_dir().join(format!(
+                "tinshell-launcher-emoji-cap-cache-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&cache);
+            let fonts = format!(
+                "{}/../../harness/fixtures/fonts/fonts.conf",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("v1_render::tests::live_emoji_glyphs_cap_at_full_row_size_for_fewer_cells_and_selection")
+                .arg("--nocapture")
+                .env("TINSHELL_EMOJI_CAP_PINNED", "1")
+                .env("FONTCONFIG_FILE", fonts)
+                .env("XDG_CACHE_HOME", &cache)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&cache);
+            assert!(
+                output.status.success(),
+                "pinned-font emoji cap check failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let config = store();
+        let mut live = LauncherWindow::new();
+        live.results = vec![emoji_row(":face")];
+        live.selected = 0;
+        let full_row = live
+            .render_png(RenderTarget::new(320.0, 226.0, 1.0), &config)
+            .unwrap();
+        let (full_w, full_h, full_rgba) = decode(&full_row);
+        let full_layout = layout(&live, 320.0, 226.0, &config);
+        let full_cell = full_layout.rows[0].emoji_cells[0].1;
+        let ink_bbox = |width: i32, height: i32, rgba: &[u8], rect: Rect| -> (i32, i32) {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            let x0 = rect.x.max(1.0) as i32;
+            let y0 = rect.y.max(1.0) as i32;
+            let x1 = (rect.right() - 1.0).min(f64::from(width)).max(0.0) as i32;
+            let y1 = (rect.bottom() - 1.0).min(f64::from(height)).max(0.0) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = ((y * width + x) * 4) as usize;
+                    let r = rgba[index];
+                    let g = rgba[index + 1];
+                    let b = rgba[index + 2];
+                    let spread = r.max(g).max(b) - r.min(g).min(b);
+                    if spread > 60 || (r > 190 && g > 190 && b > 190) {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if min_x == i32::MAX {
+                (0, 0)
+            } else {
+                (max_x - min_x + 1, max_y - min_y + 1)
+            }
+        };
+        let (regular_w, regular_h) = ink_bbox(full_w, full_h, &full_rgba, full_cell);
+        assert!(regular_w >= 10 && regular_w <= 45, "regular glyph {regular_w}");
+        assert!(regular_h >= 10 && regular_h <= 45, "regular glyph {regular_h}");
+
+        let recents_window = || {
+            let mut window = LauncherWindow::new();
+            let mut row =
+                LauncherRow::new("Emoji - 2 recents", "Emoji - 2 recents", RowCategory::Emoji);
+            row.emoji_entries = vec![
+                EmojiEntry {
+                    glyph: "🐱".into(),
+                    name: "cat".into(),
+                    keywords: Vec::new(),
+                },
+                EmojiEntry {
+                    glyph: "🚀".into(),
+                    name: "rocket".into(),
+                    keywords: Vec::new(),
+                },
+            ];
+            window.results = vec![row];
+            window.selected = 0;
+            window
+        };
+        let live_recents = recents_window();
+        let live_png = live_recents
+            .render_png(RenderTarget::new(320.0, 226.0, 1.0), &config)
+            .unwrap();
+        let (lw, lh, lrgba) = decode(&live_png);
+        let cells = layout(&live_recents, 320.0, 226.0, &config).rows[0]
+            .emoji_cells
+            .clone();
+        let cap = emoji_cell_metrics(308.0, config::emoji_columns(&config));
+        let cap_w = (cap.width * EMOJI_INK_W_RATIO).min(cap.width).ceil() as i32 + 4;
+        let cap_h = (cap.height * EMOJI_INK_H_RATIO).min(cap.height).ceil() as i32 + 4;
+        for (_, cell) in &cells {
+            let (w, h) = ink_bbox(lw, lh, &lrgba, *cell);
+            assert!(
+                w <= cap_w && h <= cap_h,
+                "emoji glyph exceeds full-row cap {cap_w}x{cap_h}: {w}x{h} in {cell:?}"
+            );
+        }
+
+        let mut legacy = recents_window();
+        legacy.v1_reference_glyphs = true;
+        let legacy_png = legacy
+            .render_png(RenderTarget::new(320.0, 226.0, 1.0), &config)
+            .unwrap();
+        let (lw2, lh2, lrgba2) = decode(&legacy_png);
+        let rocket = cells[1].1;
+        let (live_w, _) = ink_bbox(lw, lh, &lrgba, rocket);
+        let (legacy_w, _) = ink_bbox(lw2, lh2, &lrgba2, rocket);
+        assert!(
+            legacy_w > cap_w * 2,
+            "legacy fixture keeps the uncapped strike: {legacy_w} vs cap {cap_w}"
+        );
+        assert!(
+            live_w <= cap_w,
+            "live rocket glyph capped: {live_w} vs cap {cap_w}"
         );
     }
 

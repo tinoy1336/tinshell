@@ -280,6 +280,9 @@ pub struct LauncherWindow {
     last_click: Option<(usize, std::time::Instant)>,
     card_width_override: Option<f64>,
     cursor_blink_origin_ms: u64,
+    /// Captured launcher fixtures keep the v1 glyph painting including its
+    /// uncapped colour-emoji bitmap strike; live windows cap the glyph size.
+    pub v1_reference_glyphs: bool,
 }
 
 impl Default for LauncherWindow {
@@ -327,6 +330,7 @@ impl LauncherWindow {
             last_click: None,
             card_width_override: None,
             cursor_blink_origin_ms: 0,
+            v1_reference_glyphs: false,
         }
     }
 
@@ -2238,7 +2242,7 @@ mod tests {
         window.selected = 0;
         let layout = window.layout(620.0, 420.0, &fixture.config);
         let slot = &layout.rows[0];
-        assert_eq!(slot.emoji_cells.len(), 40);
+        assert_eq!(slot.emoji_cells.len(), 32);
         assert!(slot.grid_rect.unwrap().height > 0.0);
         assert_eq!(window.emoji_grid_rows(&fixture.config), 5);
         window.emoji_scroll_row = 1;
@@ -2246,6 +2250,32 @@ mod tests {
         assert_eq!(scrolled.rows[0].emoji_cells.len(), 32);
         assert_eq!(scrolled.rows[0].emoji_cells[0].0, 8);
         assert_eq!(scrolled.rows[0].emoji_cells[0].1.y, slot.emoji_cells[0].1.y);
+    }
+
+    #[test]
+    fn emoji_visible_rows_follow_the_configured_row_limit_above_five() {
+        let mut fixture = Fixture::new("window-emoji-rows");
+        let Some(live) = fixture.config.get("grid.visibleRows").cloned() else {
+            panic!("configured visible rows present");
+        };
+        fixture
+            .config
+            .set("grid.visibleRows", serde_json::json!(6))
+            .unwrap();
+        let mut window = LauncherWindow::new();
+        window.results = vec![emoji_row(64)];
+        window.selected = 0;
+        let layout = window.layout(620.0, 420.0, &fixture.config);
+        assert_eq!(
+            layout.rows[0].emoji_cells.len(),
+            48,
+            "six visible rows of eight columns"
+        );
+        window.emoji_scroll_row = 2;
+        let scrolled = window.layout(620.0, 420.0, &fixture.config);
+        assert_eq!(scrolled.rows[0].emoji_cells.len(), 48);
+        assert_eq!(scrolled.rows[0].emoji_cells[0].0, 16);
+        assert_eq!(live, serde_json::json!(4));
     }
 
     #[test]

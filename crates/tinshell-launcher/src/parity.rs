@@ -299,7 +299,8 @@ fn draw_emoji_section(
     let _ = cr.save();
     cr.rectangle(scroller.x, scroller.y, scroller.width, scroller.height);
     cr.clip();
-    let max_rows = (entries.len().div_ceil(columns)).min(5);
+    let visible_rows = crate::config::emoji_visible_rows(store).max(1);
+    let max_rows = entries.len().div_ceil(columns).min(visible_rows);
     for row in 0..max_rows {
         for col in 0..columns {
             let index = row * columns + col;

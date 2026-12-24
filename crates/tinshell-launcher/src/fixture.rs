@@ -54,6 +54,7 @@ fn window(input: &str) -> LauncherWindow {
     window.visible = true;
     window.focused = false;
     window.show_cursor = false;
+    window.v1_reference_glyphs = true;
     window.input.set_text(input);
     window
 }
