@@ -315,6 +315,9 @@ impl NotificationsApp {
 
     /// Earliest popup transition frame or exit-drop deadline in wall milliseconds.
     pub fn next_animation_deadline_ms(&self, wall_now_ms: u64) -> Option<u64> {
+        if !self.popups.has_animations() {
+            return None;
+        }
         self.popups
             .next_animation_deadline_ms(&self.style(), wall_now_ms)
     }

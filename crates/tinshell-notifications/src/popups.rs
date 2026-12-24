@@ -468,6 +468,11 @@ impl PopupSurfaceState {
         self.cards.iter().map(|card| card.id).collect()
     }
 
+    /// True while an active or collapsing card still has animation frames.
+    pub fn has_animations(&self) -> bool {
+        !self.cards.is_empty() || !self.exiting.is_empty()
+    }
+
     pub fn exiting_ids(&self) -> Vec<u32> {
         self.exiting.iter().map(|card| card.id).collect()
     }
