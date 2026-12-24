@@ -94,12 +94,22 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1926 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1930 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
   family captures zero-diff, mutated-image exit 1 and dimension-mismatch exit 2
   checks passed, oracle passed, `SMOKE PASS`.
+- Dock hover-reveal live capture at 60 fps verified top-right `overflowMode`
+  `auto`: compact band 154x140 at x1278..1432, revealed band 434x140 at
+  x998..1432, no stale left-edge buffer frame, monotonic cubic-out fan-out over
+  the 300 ms appear window, and repeated clean frames; Notes render checks
+  confirm the card background and rounded corners fill 640x480 and 900x300.
+- `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
+  revealed hover sequence, layer extent and painted right edge, v1 fan-out
+  timeline, unique consecutive frames, layer start-margin staging, and XDG
+  toplevel configure size adoption; `tinshell-notes` tests cover live configure
+  dimensions and full-card rendering across window sizes.
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
@@ -107,7 +117,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`ab2b5d26dab72dde38061153a97b77f77e25565f6666f831db6ba5c4fc1471b8`, 460
+  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`, 460
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.

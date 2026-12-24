@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1926 tests across 81 suites, with 3 harness crate tests.
+  passes 1930 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`ab2b5d26dab72dde38061153a97b77f77e25565f6666f831db6ba5c4fc1471b8`, 460
+  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`, 460
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1926
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1930
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -112,6 +112,15 @@
   `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
+- Dock pill layers anchor the row axis at the start edge with the live start
+  margin; band resizes stage the start margin until the new-size buffer commit,
+  so top-right hover reveal keeps the compact content anchored with no
+  stale-buffer jump, matching v1 cubic-out slot glide and cubic-in appear
+  frames. Frame-stepped host tests cover the compact-to-revealed sequence,
+  layer/buffer extent, painted right edge, v1 timeline and unique frames. XDG
+  toplevel configure sizes are adopted after the pinned initial size, and Notes
+  tracks configured window dimensions for pointer, menu and card render
+  geometry; rendered card checks cover 250x250, 640x480 and 900x300.
 - Dock interaction tests cover touch double-tap move cancellation, immediate
   hover rearm after move cancel, rapid pointer sweeps opening every crossed
   applet, continuous battery and workspace drag displays across backend polls

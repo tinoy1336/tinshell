@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1926 tests across 81 suites, with 3 harness crate tests.
+passes 1930 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 460 source files
-  (`ab2b5d26dab72dde38061153a97b77f77e25565f6666f831db6ba5c4fc1471b8`);
+  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -241,7 +241,10 @@ paths, names or machine state.
   `set_visible`, `set_buffer_scale` and `destroy_window` cover map, input
   region, keyboard mode, buffer scale and teardown. A session-lock surface
   skips the null-buffer commit and waits for `ack_configure` before attaching a
-  buffer. `WindowEvent` reports configure and close events.
+  buffer. `WindowEvent` reports configure and close events. Layer size changes
+  commit the new extent with the old buffer and staged start margin, then apply
+  the pending margin with the new-size buffer after configure. XDG toplevel
+  configure sizes are adopted after the initial pinned map size.
 - `bridge` owns `WindowBinding`, the `WindowApplication` trait, the
   `WindowPresenter` trait and `WindowBridge`. The bridge creates host windows
   from an app's bindings, applies input regions, routes window events by stable
@@ -877,7 +880,9 @@ Notes, files, annotate and media:
 - Notes: close path flushes and latches before destroy; a closed window leaves
   the registry and cannot become a zombie. Note title at map time is the
   basename; the restore rule is registered before map and session poll does not
-  sample before restore applies.
+  sample before restore applies. Window configure dimensions update per-window
+  pointer, menu and render geometry so the card background and rounded rect
+  fill the live window size across resizes.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch
@@ -937,7 +942,12 @@ Dock and applets:
   leave grace and cubic ease-in close timeline as pointer leave instead of
   clearing the panel immediately. Status-driven applet hides and unhides animate
   through overflow with ordered fade-out, glide and fade-in phases and settle
-  the layer band back to the painted row.
+  the layer band back to the painted row. The pill layer anchors the row axis at
+  its start edge and places the band with the live start margin on every
+  placement. A band resize keeps the old buffer and margin for the resize commit
+  and applies the new margin with the configured-size buffer, so overflow reveal
+  keeps its content anchor without a stale-buffer frame. Reveal fan-out follows
+  the v1 cubic-out slot glide and cubic-in appear timeline.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while
