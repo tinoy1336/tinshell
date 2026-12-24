@@ -1,8 +1,10 @@
 //! Icon-theme lookup and svg rendering through librsvg.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tinshell_ui::icon::draw_svg_file;
 use tinshell_ui::{Canvas, CornerRadii, Paint, Rect};
@@ -67,27 +69,48 @@ fn ensure_gtk_resources() {
     });
 }
 
+type ThemeIndex = Arc<HashMap<PathBuf, Vec<PathBuf>>>;
+type LookupCache = HashMap<(String, String, i32), Option<SvgIcon>>;
+static RESOURCE_CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
+static THEME_INDEXES: OnceLock<Mutex<HashMap<PathBuf, ThemeIndex>>> = OnceLock::new();
+static LOOKUP_CACHE: OnceLock<Mutex<LookupCache>> = OnceLock::new();
+
 #[allow(unsafe_code)]
 fn gtk_resource_bytes(path: &str) -> Option<Vec<u8>> {
-    let path = std::ffi::CString::new(path).ok()?;
+    let cache = RESOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+    {
+        return found.clone();
+    }
+    let resource_path = std::ffi::CString::new(path).ok()?;
     // SAFETY: path is a valid C string and a null error pointer discards
     // lookup failures with a null result.
     ensure_gtk_resources();
-    unsafe {
-        let bytes = resource_ffi::g_resources_lookup_data(path.as_ptr(), 0, std::ptr::null_mut());
+    let output = unsafe {
+        let bytes =
+            resource_ffi::g_resources_lookup_data(resource_path.as_ptr(), 0, std::ptr::null_mut());
         if bytes.is_null() {
-            return None;
-        }
-        let mut size = 0usize;
-        let data = resource_ffi::g_bytes_get_data(bytes, &mut size);
-        let output = if data.is_null() || size == 0 {
             None
         } else {
-            Some(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
-        };
-        resource_ffi::g_bytes_unref(bytes);
-        output
-    }
+            let mut size = 0usize;
+            let data = resource_ffi::g_bytes_get_data(bytes, &mut size);
+            let output = if data.is_null() || size == 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
+            };
+            resource_ffi::g_bytes_unref(bytes);
+            output
+        }
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path.to_string(), output.clone());
+    output
 }
 
 #[allow(unsafe_code)]
@@ -122,6 +145,7 @@ fn draw_svg_bytes(canvas: &Canvas, rect: Rect, data: &[u8]) {
     let _ = cr.restore();
 }
 
+#[derive(Clone)]
 pub struct SvgIcon {
     pub path: PathBuf,
     pub width: f64,
@@ -206,7 +230,7 @@ fn size_of_dir(path: &Path) -> Option<i32> {
     None
 }
 
-fn collect_files(root: &Path, names: &[String], out: &mut Vec<PathBuf>) {
+fn collect_theme_files(root: &Path, out: &mut HashMap<PathBuf, Vec<PathBuf>>) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -216,13 +240,29 @@ fn collect_files(root: &Path, names: &[String], out: &mut Vec<PathBuf>) {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && names.iter().any(|candidate| candidate == name)
+            } else if path.extension().and_then(|value| value.to_str()) == Some("svg")
+                && let Some(name) = path.file_name().map(PathBuf::from)
             {
-                out.push(path.clone());
+                out.entry(name).or_default().push(path);
             }
         }
     }
+}
+
+fn theme_index(root: &Path) -> Option<ThemeIndex> {
+    if !root.is_dir() {
+        return None;
+    }
+    let cache = THEME_INDEXES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = guard.get(root) {
+        return Some(Arc::clone(index));
+    }
+    let mut map = HashMap::new();
+    collect_theme_files(root, &mut map);
+    let index = Arc::new(map);
+    guard.insert(root.to_path_buf(), Arc::clone(&index));
+    Some(index)
 }
 
 fn theme_names(theme: &str) -> Vec<String> {
@@ -267,24 +307,32 @@ fn intrinsic_size(path: &Path) -> (f64, f64) {
     (width, height)
 }
 
-/// Look up an icon file in the active icon theme.
-pub fn lookup(name: &str, size: i32) -> Option<SvgIcon> {
-    let theme = env::var("TINSHELL_ICON_THEME").unwrap_or_else(|_| "breeze-dark".to_string());
+fn lookup_uncached(name: &str, size: i32, theme: &str) -> Option<SvgIcon> {
     let mut candidates = Vec::new();
     if Path::new(name).extension().is_some() {
-        candidates.push(name.to_string());
+        candidates.push(PathBuf::from(name));
     } else {
-        candidates.push(format!("{name}.svg"));
-        candidates.push(format!("{name}.png"));
-        candidates.push(format!("{name}-symbolic.svg"));
+        candidates.push(PathBuf::from(format!("{name}.svg")));
+        candidates.push(PathBuf::from(format!("{name}.png")));
+        candidates.push(PathBuf::from(format!("{name}-symbolic.svg")));
     }
-    let theme_dirs = theme_names(&theme);
+    let theme_dirs = theme_names(theme);
     let roots = theme_dirs
         .iter()
         .map(|theme| PathBuf::from("/usr/share/icons").join(theme));
     for root in roots {
+        let Some(index) = theme_index(&root) else {
+            continue;
+        };
         let mut files = Vec::new();
-        collect_files(&root, &candidates, &mut files);
+        for candidate in &candidates {
+            if let Some(paths) = index.get(candidate) {
+                files.extend(paths.iter().cloned());
+            }
+        }
+        if files.is_empty() {
+            continue;
+        }
         files.sort();
         files.retain(|path| size_of_dir(path).is_some());
         files.sort_by_key(|path| {
@@ -316,6 +364,35 @@ pub fn lookup(name: &str, size: i32) -> Option<SvgIcon> {
         }
     }
     None
+}
+
+/// Build icon-theme indexes in the background before the first centre frame.
+pub(crate) fn prewarm() {
+    let theme = env::var("TINSHELL_ICON_THEME").unwrap_or_else(|_| "breeze-dark".to_string());
+    for name in theme_names(&theme) {
+        let root = PathBuf::from("/usr/share/icons").join(&name);
+        let _ = theme_index(&root);
+    }
+}
+
+/// Look up an icon file in the active icon theme.
+pub fn lookup(name: &str, size: i32) -> Option<SvgIcon> {
+    let theme = env::var("TINSHELL_ICON_THEME").unwrap_or_else(|_| "breeze-dark".to_string());
+    let cache = LOOKUP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (theme.clone(), name.to_string(), size);
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+    {
+        return found.clone();
+    }
+    let found = lookup_uncached(name, size, &theme);
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key, found.clone());
+    found
 }
 
 fn symbolic_tint(icon: &SvgIcon) -> Option<Paint> {

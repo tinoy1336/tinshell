@@ -702,6 +702,8 @@ fn paint_centre_with(
         });
     } else if layout.headers.is_empty() {
         let scrolling = state.scroll.offset > 0.0;
+        let viewport_top = layout.list_top + state.scroll.offset;
+        let viewport_bottom = scene_height + state.scroll.offset;
         let _ = cr.save();
         cr.rectangle(
             0.0,
@@ -714,6 +716,9 @@ fn paint_centre_with(
             cr.translate(0.0, -state.scroll.offset);
         }
         for card in &layout.cards {
+            if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
+                continue;
+            }
             let selected = state.selected_id == Some(card.entry.id) && !scrolling;
             paint_centre_card(canvas, state, style, now_sec, card, selected, false);
         }
@@ -727,6 +732,7 @@ fn paint_centre_with(
         };
         BACKDROP_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot);
         let viewport_top = layout.list_top + state.scroll.offset;
+        let viewport_bottom = scene_height + state.scroll.offset;
         let _ = cr.save();
         cr.rectangle(
             8.0,
@@ -739,7 +745,7 @@ fn paint_centre_with(
             cr.translate(0.0, -state.scroll.offset);
         }
         for header in &layout.headers {
-            if scrolling && header.y + CENTRE_HEADER_H <= viewport_top {
+            if header.y + CENTRE_HEADER_H <= viewport_top || header.y > viewport_bottom + 16.0 {
                 continue;
             }
             let header_hovered = matches!(
@@ -767,7 +773,7 @@ fn paint_centre_with(
             );
         }
         for card in &layout.cards {
-            if scrolling && card.y + card.height <= viewport_top {
+            if card.y + card.height <= viewport_top || card.y > viewport_bottom + 16.0 {
                 continue;
             }
             let selected = state.selected_id == Some(card.entry.id) && !scrolling;

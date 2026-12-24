@@ -57,7 +57,7 @@ pub fn compute_groups(history: &[NotificationEntry], grouped: bool) -> Vec<Centr
 }
 
 /// Interactive regions in the centre.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CentreHit {
     DndToggle,
     ClearAll,
@@ -179,6 +179,18 @@ impl CentreState {
 
     pub(crate) fn chevron_down_for(&self, key: &str) -> bool {
         self.expanded_seen.contains(key)
+    }
+
+    /// Cached surface size computed by the last `sync`.
+    pub fn render_size(&self) -> (f64, f64) {
+        if self.panel.width > 0.0 && self.panel.height > 0.0 {
+            (self.panel.width, self.panel.height)
+        } else {
+            (
+                crate::v1_render::CENTRE_TARGET_WIDTH,
+                self.scene_height.max(1.0),
+            )
+        }
     }
 
     pub(crate) fn retained_scene_height(&self) -> Option<f64> {

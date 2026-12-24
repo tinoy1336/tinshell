@@ -1,5 +1,8 @@
 //! Notifications app state, mount migration and daemon-facing actions.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use cairo::ImageSurface;
 use serde_json::{Value, json};
 use tinshell_app::{
@@ -82,6 +85,16 @@ pub struct NotificationsApp {
     centre_touch: Option<CentreTouch>,
     daemon_bus: Option<SessionBus>,
     wall_offset_ms: Option<i64>,
+    centre_render_cache: Option<CentreRenderCache>,
+}
+
+struct CentreRenderCache {
+    key: u64,
+    style: NotificationStyle,
+    width: u32,
+    height: u32,
+    scale: f64,
+    surface: ImageSurface,
 }
 
 /// Primary-button press that becomes an action, close or swipe on release.
@@ -102,6 +115,7 @@ impl NotificationsApp {
         };
         let mut app = Self::mount_with(env, args, persistence, now_ms())?;
         app.claim_daemon_name_at_mount();
+        std::thread::spawn(|| crate::svg_icon::prewarm());
         Ok(app)
     }
 
@@ -207,6 +221,7 @@ impl NotificationsApp {
             centre_touch: None,
             daemon_bus: None,
             wall_offset_ms: None,
+            centre_render_cache: None,
         })
     }
 
@@ -233,6 +248,7 @@ impl NotificationsApp {
             centre_touch: None,
             daemon_bus: None,
             wall_offset_ms: None,
+            centre_render_cache: None,
         }
     }
 
@@ -643,6 +659,63 @@ fn migrate_legacy_dnd(config: &mut ConfigStore, state: &mut NotificationsState) 
     config::prune_legacy_dnd(config);
 }
 
+fn centre_render_key(
+    centre: &CentreState,
+    history: &[&NotificationEntry],
+    _style: &NotificationStyle,
+    now_sec: i64,
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    centre.visible.hash(&mut hasher);
+    centre.grouping_on.hash(&mut hasher);
+    centre.expanded_key.hash(&mut hasher);
+    centre.selected_id.hash(&mut hasher);
+    centre.scroll.offset.to_bits().hash(&mut hasher);
+    centre.hovered_hit.hash(&mut hasher);
+    centre.inhibitors_count.hash(&mut hasher);
+    centre.dnd.hash(&mut hasher);
+    history.len().hash(&mut hasher);
+    for entry in history {
+        entry.id.hash(&mut hasher);
+        entry.live.hash(&mut hasher);
+        entry.time.hash(&mut hasher);
+        format!("{:?}", entry.urgency).hash(&mut hasher);
+        entry.app_name.hash(&mut hasher);
+        entry.app_icon.hash(&mut hasher);
+        entry.desktop_entry.hash(&mut hasher);
+        entry.summary.hash(&mut hasher);
+        entry.body.hash(&mut hasher);
+        entry.image.hash(&mut hasher);
+        entry.resident.hash(&mut hasher);
+        entry.transient.hash(&mut hasher);
+        for action in &entry.actions {
+            action.id.hash(&mut hasher);
+            action.label.hash(&mut hasher);
+        }
+        format!("{:?}", entry.hints).hash(&mut hasher);
+        crate::card::relative_time(now_sec, entry.time).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn copy_surface(source: &ImageSurface) -> Result<ImageSurface, String> {
+    let out = ImageSurface::create(cairo::Format::ARgb32, source.width(), source.height())
+        .map_err(|error| error.to_string())?;
+    let cr = cairo::Context::new(&out).map_err(|error| error.to_string())?;
+    cr.set_source_surface(source, 0.0, 0.0)
+        .map_err(|error| error.to_string())?;
+    let _ = cr.paint();
+    drop(cr);
+    out.flush();
+    Ok(out)
+}
+
 /// Wall-clock milliseconds for live calls.
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -698,13 +771,9 @@ fn map_window_modifiers(modifiers: KeyModifiers) -> Modifiers {
 
 impl WindowApplication for NotificationsApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {
-        let style = self.style();
         let mut bindings = Vec::new();
         if self.centre_visible {
-            let history: Vec<NotificationEntry> =
-                self.store.history().into_iter().cloned().collect();
-            let (width, height) =
-                crate::v1_render::centre_render_size(&self.centre, &history, &style);
+            let (width, height) = self.centre.render_size();
             let width = width.max(1.0).round() as u32;
             let height = height.max(1.0).round() as u32;
             let spec = WindowSpec::layer(
@@ -774,11 +843,42 @@ impl WindowApplication for NotificationsApp {
         let style = self.style();
         match key {
             "centre" => {
+                let now_sec = now_ms().div_euclid(1000);
+                let history_refs = self.store.history();
+                let render_key = centre_render_key(
+                    &self.centre,
+                    &history_refs,
+                    &style,
+                    now_sec,
+                    width,
+                    height,
+                    scale,
+                );
+                if let Some(cache) = &self.centre_render_cache
+                    && cache.key == render_key
+                    && cache.style == style
+                    && cache.width == width
+                    && cache.height == height
+                    && cache.scale.to_bits() == scale.to_bits()
+                {
+                    return copy_surface(&cache.surface);
+                }
                 let history: Vec<NotificationEntry> =
-                    self.store.history().into_iter().cloned().collect();
-                self.centre
-                    .render_surface(&history, &style, now_ms().div_euclid(1000), scale)
-                    .map_err(|error| error.to_string())
+                    history_refs.into_iter().cloned().collect();
+                let surface = self
+                    .centre
+                    .render_surface(&history, &style, now_sec, scale)
+                    .map_err(|error| error.to_string())?;
+                let cached = copy_surface(&surface)?;
+                self.centre_render_cache = Some(CentreRenderCache {
+                    key: render_key,
+                    style,
+                    width,
+                    height,
+                    scale,
+                    surface: cached,
+                });
+                Ok(surface)
             }
             "popups" => {
                 self.popup_surface_width = f64::from(width.max(1));
@@ -1732,6 +1832,77 @@ mod tests {
         let low = NotificationInput::new("chat", "low", "body");
         app.accept_notification(low, 5_000);
         assert_eq!(app.next_deadline_wall_ms_at(5_000), Some(5_016));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn surface_pixels(surface: &ImageSurface) -> Vec<u8> {
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn centre_render_cache_reuses_frames_and_invalidates_on_content_change() {
+        let (env, dir) = test_env("centre-cache");
+        let base = now_ms();
+        let mut app = NotificationsApp::mount_with(
+            env,
+            &[],
+            Box::new(MemoryPersistence::default()),
+            base,
+        )
+        .unwrap();
+        app.show_centre();
+        let bindings = app.window_bindings();
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.key == "centre")
+            .expect("centre binding");
+        let layer = match &binding.spec.kind {
+            tinshell_window::WindowKind::Layer(layer) => layer,
+            other => panic!("unexpected spec {other:?}"),
+        };
+        let width = match layer.width {
+            SurfaceDimension::Px(width) => width,
+            _ => panic!("centre width must be explicit"),
+        };
+        let height = match layer.height {
+            SurfaceDimension::Px(height) => height,
+            _ => panic!("centre height must be explicit"),
+        };
+        assert_eq!(
+            (f64::from(width), f64::from(height)),
+            app.centre.render_size()
+        );
+        let first = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
+        let second = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
+        assert_eq!(first, second, "unchanged centre frames reuse cached pixels");
+
+        app.window_event(
+            "centre",
+            &WindowEvent::Pointer {
+                window: tinshell_app::WindowId(1),
+                kind: PointerKind::Motion,
+                source: tinshell_app::event::InputSource::Pointer,
+                x: 434.0,
+                y: 34.0,
+            },
+        );
+        let hovered = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
+        let repeated = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
+        assert_eq!(hovered, repeated, "stationary hover reuses cached frame");
+        assert_ne!(hovered, first, "hover changes the centre frame");
+
+        app.set_dnd(true);
+        app.sync_centre(base + 10_000);
+        let updated = surface_pixels(&app.render_window("centre", width, height, 1.0).unwrap());
+        assert_ne!(
+            hovered, updated,
+            "dnd state change invalidates the centre cache"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
