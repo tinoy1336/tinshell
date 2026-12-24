@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1920 tests across 81 suites, with 3 harness crate tests.
+  passes 1926 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`04189ce35f6c3e0aabf5c832ff8a6b1b8827777620db6de7152f3d28b9daa65d`, 460
+  (`ab2b5d26dab72dde38061153a97b77f77e25565f6666f831db6ba5c4fc1471b8`, 460
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1920
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1926
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -117,7 +117,12 @@
   applet, continuous battery and workspace drag displays across backend polls
   with quantized final commits, and one-frame value-tick advance with v1
   rise/fall frame sequences. Battery release keeps its local cap target and
-  repeated polls leave drag targets and slider displays intact.
+  repeated polls leave drag targets and slider displays intact. Panel timeline
+  tests pin linear open, cubic ease-in close, leave grace, reopen and action or
+  Escape close frames; volume and brightness drags render fractional subpixel
+  sliders with step readouts and commands; overflow reveal, collapse, mode and
+  status visibility transitions assert layer extent and painted content bounds
+  at every frame across dock positions with disjoint boxes.
 - Files and Portal visual parity fixes cover narrow-listing column sizing and
   clipping with header labels, blank loading lists without focus rings, decoded
   still previews hiding the open action, local-time listing and preview stamps,

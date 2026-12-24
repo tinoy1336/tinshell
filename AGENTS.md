@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1920 tests across 81 suites, with 3 harness crate tests.
+passes 1926 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 460 source files
-  (`45df80ac9c8390b8328db4a64aafde37dc8f404008d28d9df2b4b6aa5d4b494e`);
+  (`ab2b5d26dab72dde38061153a97b77f77e25565f6666f831db6ba5c4fc1471b8`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -932,7 +932,12 @@ Dock and applets:
   state. Closed menu and corner layers are skipped by per-window dirty tracking;
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
-  it; opening growth spans about 300 ms of frame-paced deadlines.
+  it; opening growth spans about 300 ms of frame-paced deadlines. Step
+  selection, Escape or corner cancel and touch or tablet auto-close run the same
+  leave grace and cubic ease-in close timeline as pointer leave instead of
+  clearing the panel immediately. Status-driven applet hides and unhides animate
+  through overflow with ordered fade-out, glide and fade-in phases and settle
+  the layer band back to the painted row.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while
@@ -967,6 +972,9 @@ Dock and applets:
   a bare enter still waits the 60 ms tap guard; a fast sweep across the row
   activates each crossed applet. Continuous sliders track the raw drag value
   in display while the committed target stays quantized by the applet step;
+  volume and brightness drags keep fractional display, subpixel pill and icon
+  geometry, and quantized readouts and commands under pointer control, with
+  backend readings blocked from starting an external glide during the drag;
   unchanged polls do not reset a drag target, battery release keeps its local
   cap target instead of reading stale sysfs, and workspace polls use the live
   dock config.
