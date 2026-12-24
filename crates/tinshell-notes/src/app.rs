@@ -215,19 +215,16 @@ impl NotesApp {
         if self.cold_start.tick(now_ms) {
             self.open_blank_note(now_ms);
         }
+        let mut title_updates: Vec<(String, String)> = Vec::new();
         for window in &mut self.windows {
-            let before = window.editor.title().to_string();
             let _ = window.editor.tick(now_ms, &mut self.state, &self.config);
-            if window.editor.title() != before {
-                window.frame.set_title(window.editor.title().to_string());
+            if window.frame.title() != window.editor.title() {
+                let title = window.editor.title().to_string();
+                window.frame.set_title(title.clone());
+                title_updates.push((window.path.clone(), title));
             }
         }
-        let titles: Vec<(String, String)> = self
-            .windows
-            .iter()
-            .map(|window| (window.path.clone(), window.editor.title().to_string()))
-            .collect();
-        for (path, title) in titles {
+        for (path, title) in title_updates {
             self.session.update_title(&path, &title);
         }
         let app_id = self.app_id();
