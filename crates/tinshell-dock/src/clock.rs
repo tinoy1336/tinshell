@@ -656,6 +656,25 @@ fn draw_shadowed_notch(
     paint: Paint,
     fade: f64,
 ) {
+    draw_shadowed_notch_scaled(
+        config, canvas, cx, cy, angle, r1, r2, thickness, paint, fade, 1.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shadowed_notch_scaled(
+    config: &DockConfig,
+    canvas: &Canvas,
+    cx: f64,
+    cy: f64,
+    angle: f64,
+    r1: f64,
+    r2: f64,
+    thickness: f64,
+    paint: Paint,
+    fade: f64,
+    layer_alpha: f64,
+) {
     let offset = config.appearance.text_shadow.offset;
     draw_notch(
         canvas,
@@ -665,7 +684,7 @@ fn draw_shadowed_notch(
         r1,
         r2,
         thickness,
-        shadow_paint(config, fade),
+        shadow_paint(config, fade * layer_alpha.clamp(0.0, 1.0)),
     );
     draw_notch(canvas, cx, cy, angle, r1, r2, thickness, paint);
 }
@@ -719,18 +738,54 @@ fn paint_tick_scale(
                 .and_then(|layer| notch_slot_colour(layer.value, slots, &layer.bands, tick.slot))
                 .map(|colour| colour.scaled_alpha(fade * layers[0].alpha.clamp(0.0, 1.0)))
                 .unwrap_or(idle);
-            draw_ticks(config, canvas, cx, cy, r, angle, &tick, colour, fade, geom);
+            let layer_alpha = layers
+                .first()
+                .map(|layer| layer.alpha.clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            draw_ticks(
+                config,
+                canvas,
+                cx,
+                cy,
+                r,
+                angle,
+                &tick,
+                colour,
+                fade,
+                geom,
+                layer_alpha,
+            );
             continue;
         }
-        draw_ticks(config, canvas, cx, cy, r, angle, &tick, idle, fade, geom);
         for layer in &layers {
             if let Some(colour) = notch_slot_colour(layer.value, slots, &layer.bands, tick.slot) {
-                let colour = colour.scaled_alpha(fade * layer.alpha.clamp(0.0, 1.0));
+                let layer_alpha = layer.alpha.clamp(0.0, 1.0);
+                let colour = colour.scaled_alpha(fade * layer_alpha);
                 if colour.a <= 0.001 {
                     continue;
                 }
-                draw_ticks(config, canvas, cx, cy, r, angle, &tick, colour, fade, geom);
+                draw_ticks(
+                    config,
+                    canvas,
+                    cx,
+                    cy,
+                    r,
+                    angle,
+                    &tick,
+                    colour,
+                    fade,
+                    geom,
+                    layer_alpha,
+                );
             }
+        }
+        let incoming_lit = layers.last().is_some_and(|layer| {
+            notch_slot_colour(layer.value, slots, &layer.bands, tick.slot).is_some()
+        });
+        if !incoming_lit {
+            draw_ticks(
+                config, canvas, cx, cy, r, angle, &tick, idle, fade, geom, 1.0,
+            );
         }
     }
 }
@@ -747,9 +802,10 @@ fn draw_ticks(
     colour: Paint,
     fade: f64,
     geom: ClockGeometry,
+    layer_alpha: f64,
 ) {
     if tick.major {
-        draw_shadowed_notch(
+        draw_shadowed_notch_scaled(
             config,
             canvas,
             cx,
@@ -760,9 +816,10 @@ fn draw_ticks(
             r * geom.tick.t,
             colour,
             fade,
+            layer_alpha,
         );
     } else {
-        draw_shadowed_notch(
+        draw_shadowed_notch_scaled(
             config,
             canvas,
             cx,
@@ -773,6 +830,7 @@ fn draw_ticks(
             r * geom.minor.t,
             colour.with_alpha(colour.a * geom.minor.alpha),
             fade,
+            layer_alpha,
         );
     }
 }
@@ -1367,5 +1425,91 @@ mod tests {
             &config,
         );
         assert!(timeline.sample().readout.is_none());
+    }
+
+    #[test]
+    fn notch_cross_fade_does_not_paint_idle_under_lit_ticks() {
+        let config = DockConfig::default();
+        let purple = config.appearance.ring_colours.battery["plugged"];
+        let orange = config.appearance.ring_colours.volume_by_type["usb"];
+        let purple_bands = vec![NotchBand {
+            start: 0.0,
+            end: 100.0,
+            colour: purple,
+        }];
+        let orange_bands = vec![NotchBand {
+            start: 0.0,
+            end: 100.0,
+            colour: orange,
+        }];
+        let render = |layers: Vec<NotchLayer>| -> Vec<u8> {
+            let (surface, cr) = Canvas::new_surface(80, 80).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            let mut state = ClockState::resting(DialTime::fixed(12, 0, 0));
+            state.notch = Some((layers.last().unwrap().value, layers.last().unwrap().bands.clone()));
+            state.notch_layers = Some(layers);
+            paint_tick_scale(&config, &canvas, 40.0, 40.0, 17.0, &state, 1.0);
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+            bytes
+        };
+        let max_delta = |a: &[u8], b: &[u8]| -> u8 {
+            let mut max = 0u8;
+            for index in (0..a.len()).step_by(4) {
+                if a[index + 3] < 200 {
+                    continue;
+                }
+                for channel in 0..4 {
+                    max = max.max(a[index + channel].abs_diff(b[index + channel]));
+                }
+            }
+            max
+        };
+        let settled_purple = render(vec![NotchLayer {
+            value: 100.0,
+            bands: purple_bands.clone(),
+            alpha: 1.0,
+        }]);
+        let start = render(vec![
+            NotchLayer {
+                value: 100.0,
+                bands: purple_bands.clone(),
+                alpha: 0.99,
+            },
+            NotchLayer {
+                value: 100.0,
+                bands: orange_bands.clone(),
+                alpha: 0.01,
+            },
+        ]);
+        assert!(
+            max_delta(&settled_purple, &start) <= 6,
+            "crossfade start paints extra idle underlay: delta {}",
+            max_delta(&settled_purple, &start)
+        );
+        let settled_orange = render(vec![NotchLayer {
+            value: 62.0,
+            bands: orange_bands.clone(),
+            alpha: 1.0,
+        }]);
+        let end = render(vec![
+            NotchLayer {
+                value: 100.0,
+                bands: purple_bands,
+                alpha: 0.01,
+            },
+            NotchLayer {
+                value: 62.0,
+                bands: orange_bands,
+                alpha: 0.99,
+            },
+        ]);
+        assert!(
+            max_delta(&settled_orange, &end) <= 8,
+            "crossfade end jumps to settled colour: delta {}",
+            max_delta(&settled_orange, &end)
+        );
     }
 }

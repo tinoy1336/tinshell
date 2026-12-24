@@ -611,7 +611,7 @@ pub fn draw_overflow_icon(
     );
     if clock_on {
         let mut state = clock.clone();
-        state.fade = clock_fade * rf * clock.fade;
+        state.fade = clock_fade * rf;
         state.recording_pulse = recording_pulse;
         draw_clock_face(config, canvas, cx, cy, size / 2.0, &state);
     }
@@ -1235,4 +1235,21 @@ mod tests {
         assert!(alpha(&horizontal, 140, 71, 1) > 0, "wall past cap painted");
     }
 
+    #[test]
+    fn overflow_clock_uses_the_passed_clock_fade_once() {
+        let config = DockConfig::default();
+        let render = |state_fade: f64| -> Vec<u8> {
+            let mut clock = ClockState::resting(crate::clock::DialTime::fixed(12, 0, 0));
+            clock.fade = state_fade;
+            let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            draw_overflow_icon(&canvas, &config, 17.0, 17.0, 34.0, 1.0, 0.5, 0.0, &clock, None);
+            surface.flush();
+            let mut bytes = Vec::new();
+            surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+            bytes
+        };
+        assert_eq!(render(0.5), render(1.0));
+    }
 }
