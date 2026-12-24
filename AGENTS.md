@@ -773,7 +773,7 @@ Host and boot:
   replies, so interactive promptd replies are not cut off. Idle redraw gating
   and idle CPU stay unchanged after the run.
 - Service poll hooks and the host service box request an immediate wake when a
-  domain watcher or worker queues events. The host loop keeps a 25 ms idle poll
+  domain watcher or worker queues events. The host loop keeps a 50 ms idle poll
   cap, so queued events drain on the next loop turn and frame deadlines select
   their own bounded wait.
 - Router: `error:` reply exits 1, JSON envelope exits 0, `--no-start` miss exits

@@ -1209,9 +1209,11 @@ struct HostState {
     quit: bool,
 }
 
+const IDLE_POLL_CAP_MS: u64 = 50;
+
 impl HostState {
     fn poll_timeout(&self) -> Duration {
-        let mut wait_ms = 25u64;
+        let mut wait_ms = IDLE_POLL_CAP_MS;
         for service in self.services.values() {
             if let Some(remaining) = service.next_wake_ms() {
                 wait_ms = wait_ms.min(remaining.max(1));
