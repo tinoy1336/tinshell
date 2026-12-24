@@ -1,5 +1,6 @@
 //! Clipboard picker appearance tokens derived from the app config.
 
+use crate::capture::CaptureSettings;
 use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_draw::Paint;
@@ -102,8 +103,17 @@ pub fn parse_css_colour(raw: &str) -> Option<Paint> {
 }
 
 impl ClipboardStyle {
+    /// Capture limits read without resolving the full picker style.
+    pub fn capture_settings(config: &ConfigStore) -> CaptureSettings {
+        CaptureSettings {
+            persist_images: get_bool(config, "persistImages", true),
+            max_entries: get_usize(config, "maxEntries", 100).max(1),
+        }
+    }
+
     /// Resolve appearance tokens and window bounds from the config store.
     pub fn from_config(config: &ConfigStore) -> Self {
+        let capture = Self::capture_settings(config);
         let theme = Theme::builtin();
         let ui = UiStyle::builtin();
         let rgb = get(config, "appearance.cardRgb")
@@ -145,8 +155,8 @@ impl ClipboardStyle {
             width_fraction: get_f64(config, "window.width", 0.5).clamp(0.05, 1.0),
             max_width: get_f64(config, "window.maxWidth", 800.0).max(200.0),
             max_height: get_f64(config, "window.maxHeight", 600.0).max(120.0),
-            persist_images: get_bool(config, "persistImages", true),
-            max_entries: get_usize(config, "maxEntries", 100).max(1),
+            persist_images: capture.persist_images,
+            max_entries: capture.max_entries,
         }
     }
 
@@ -238,6 +248,9 @@ mod tests {
         assert_eq!(style.focus_bg, Paint::from_rgb8(10, 11, 12, 1.0));
         assert!(!style.persist_images);
         assert_eq!(style.max_entries, 20);
+        let capture = ClipboardStyle::capture_settings(&store);
+        assert!(!capture.persist_images);
+        assert_eq!(capture.max_entries, 20);
         assert_eq!(style.card_width(1280.0), 300.0);
         assert_eq!(style.card_width(400.0), 200.0);
         assert_eq!(style.max_card_height(900.0), 240.0);

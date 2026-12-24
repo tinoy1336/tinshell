@@ -151,11 +151,7 @@ impl ClipboardApp {
 
     /// Live config values read by capture at the moment of each probe.
     pub fn capture_settings(&self) -> CaptureSettings {
-        let style = ClipboardStyle::from_config(&self.config);
-        CaptureSettings {
-            persist_images: style.persist_images,
-            max_entries: style.max_entries,
-        }
+        ClipboardStyle::capture_settings(&self.config)
     }
 
     /// Rebuild picker rows from the store and drop textures for removed ids.
