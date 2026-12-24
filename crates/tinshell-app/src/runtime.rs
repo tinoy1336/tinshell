@@ -196,6 +196,10 @@ impl Runtime {
         host::outputs(&self.host.borrow())
     }
 
+    pub fn outputs_revision(&self) -> u64 {
+        self.host.borrow().output_revision
+    }
+
     /// Drain pending events after waiting up to `timeout` for a source. Key
     /// repeat deadlines shorten the wait and emit due repeats before draining.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, RuntimeError> {

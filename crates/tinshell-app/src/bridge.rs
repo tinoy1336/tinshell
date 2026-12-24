@@ -78,6 +78,9 @@ pub trait WindowPresenter {
     fn outputs(&self) -> Vec<OutputInfo> {
         Vec::new()
     }
+    fn outputs_revision(&self) -> Option<u64> {
+        None
+    }
     fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError>;
     fn set_buffer_scale(&mut self, _window: WindowId, _scale: i32) -> Result<(), HostError> {
         Ok(())
@@ -110,6 +113,10 @@ pub trait WindowPresenter {
 impl WindowPresenter for Runtime {
     fn outputs(&self) -> Vec<OutputInfo> {
         Runtime::outputs(self)
+    }
+
+    fn outputs_revision(&self) -> Option<u64> {
+        Some(Runtime::outputs_revision(self))
     }
 
     fn create_window(&mut self, spec: WindowSpec, scale: i32) -> Result<WindowId, HostError> {
@@ -253,6 +260,7 @@ pub struct WindowBridge {
     keys: BTreeMap<String, WindowId>,
     scale: f64,
     bindings_revision: Option<u64>,
+    outputs_revision: Option<u64>,
 }
 
 impl Default for WindowBridge {
@@ -272,6 +280,7 @@ impl WindowBridge {
                 1.0
             },
             bindings_revision: None,
+            outputs_revision: None,
         }
     }
 
@@ -387,8 +396,12 @@ impl WindowBridge {
         app: &A,
     ) -> Result<(), BridgeError> {
         let revision = app.window_bindings_revision();
+        let outputs_revision = presenter.outputs_revision();
         if revision.is_some() && self.bindings_revision == revision {
             if self.windows.is_empty() {
+                return Ok(());
+            }
+            if outputs_revision.is_some() && self.outputs_revision == outputs_revision {
                 return Ok(());
             }
             let mut outputs = presenter.outputs();
@@ -408,6 +421,7 @@ impl WindowBridge {
             for (id, scale) in lock_targets {
                 self.apply_window_scale(presenter, id, scale)?;
             }
+            self.outputs_revision = outputs_revision;
             return Ok(());
         }
         let bindings = app.window_bindings();
@@ -518,6 +532,7 @@ impl WindowBridge {
             );
             self.keys.insert(key, id);
         }
+        self.outputs_revision = outputs_revision;
         Ok(())
     }
 

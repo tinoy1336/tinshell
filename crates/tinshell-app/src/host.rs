@@ -381,6 +381,7 @@ pub(crate) struct HostShared {
     output_globals: HashMap<u32, OutputId>,
     pending_outputs: HashSet<OutputId>,
     output_info: HashMap<OutputId, OutputInfo>,
+    pub(crate) output_revision: u64,
     next_output_id: u32,
     windows: HashMap<WindowId, HostWindow>,
     next_id: u32,
@@ -463,6 +464,7 @@ pub(crate) fn bind_globals(
         output_globals: HashMap::new(),
         pending_outputs: HashSet::new(),
         output_info: HashMap::new(),
+        output_revision: 0,
         next_output_id: 0,
         windows: HashMap::new(),
         next_id: 0,
@@ -485,6 +487,7 @@ pub(crate) fn bind_globals(
                 ..OutputInfo::default()
             },
         );
+        shared.output_revision = shared.output_revision.wrapping_add(1);
     }
     Ok((qh, shared, queue))
 }
@@ -1224,6 +1227,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
                         ..OutputInfo::default()
                     },
                 );
+                host.output_revision = host.output_revision.wrapping_add(1);
             }
             wl_registry::Event::GlobalRemove { name } => {
                 let removed = {
@@ -1237,6 +1241,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
                         id,
                         ..OutputInfo::default()
                     });
+                    host.output_revision = host.output_revision.wrapping_add(1);
                     (output, info)
                 };
                 if let Some(output) = removed.0
@@ -1999,6 +2004,7 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
         let snapshot = {
             let mut host = state.host.borrow_mut();
             let id = *data;
+            host.output_revision = host.output_revision.wrapping_add(1);
             {
                 let info = host.output_info.entry(id).or_insert_with(|| OutputInfo {
                     id,
