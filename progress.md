@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`715842ce2dfae07bc3d8199391bf49898d0023bd4f2dfc55a369966b858c95a6`, 461
+  (`1d24d6b8240a038dc618e19e0b7d8abfd4473df8c348453f8ea2d506556038e0`, 461
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -268,8 +268,9 @@
   journal with no error, panic, failed or protocol lines. The fast boot path
   skipped the warm build (`tinshell-boot: artifacts current - skipping warm`).
   Direct socket p50 latency measured 0.14-0.18 ms across dock, promptd,
-  notifications and clipboard probes. Idle host CPU measured 4.00% and rchar
-  23.93 KB/s over 5 s. Remaining live hand tests: volume and
+  notifications and clipboard probes. Idle host CPU measured 2.33-2.37% host
+  (2.68-2.73% cgroup) and rchar 16.4-16.7 KB/s over two 60 s samples with no
+  MPRIS player. Remaining live hand tests: volume and
   brightness drag smoothness and progressive lag, overflow click/drag and
   hover-reveal auto collapse, A-to-B panel animations, notification popup
   visual spacing/icon/close and click dismissal, sudo approval dialog in a

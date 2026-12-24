@@ -87,8 +87,9 @@ Known gaps:
   `dock debug focus|live|region|state|gc|overflow` without protocol errors.
   The restart exited 0 with `NRestarts=0` and `ExecMainStatus=0`; the journal
   logged `tinshell-boot: artifacts current - skipping warm` with no error,
-  panic, failed or protocol lines. Idle host CPU measured 4.00% and
-  `/proc/<pid>/io` rchar 23.93 KB/s over 5 s; direct socket p50 latency measured
+  panic, failed or protocol lines. Idle host CPU measured 2.33-2.37% host
+  (2.68-2.73% cgroup) and `/proc/<pid>/io` rchar 16.4-16.7 KB/s over two 60 s
+  samples with no MPRIS player; direct socket p50 latency measured
   0.14-0.18 ms across dock, promptd, notifications and clipboard probes.
 - Live checks not exercised: real PAM password authentication for promptd
   approval, greeter login and lock, system-bus polkit authentication, a fresh
@@ -121,7 +122,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 461 source files
-  (`715842ce2dfae07bc3d8199391bf49898d0023bd4f2dfc55a369966b858c95a6`);
+  (`1d24d6b8240a038dc618e19e0b7d8abfd4473df8c348453f8ea2d506556038e0`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.

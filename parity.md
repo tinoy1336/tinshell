@@ -123,7 +123,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`715842ce2dfae07bc3d8199391bf49898d0023bd4f2dfc55a369966b858c95a6`, 461
+  (`1d24d6b8240a038dc618e19e0b7d8abfd4473df8c348453f8ea2d506556038e0`, 461
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -1778,8 +1778,9 @@ them; the fast boot path skipped the warm build (`tinshell-boot: artifacts
 current - skipping warm`) with no error, panic, failed or protocol lines. Live
 probes answered `dock ping`, `promptd ping`, `notifications dnd get`,
 `clipboard debug` and dock debug reads with dock pill 114x140 at 1318,8, menu
-560x296 at 440,302 and corner 160x160 at 0,0 mapped, idle CPU 4.00% and rchar
-23.93 KB/s over 5 s, and direct socket p50 latency 0.14-0.18 ms. Real PAM authentication for promptd approval, greeter login and
+560x296 at 440,302 and corner 160x160 at 0,0 mapped, idle CPU 2.33-2.37%
+host (2.68-2.73% cgroup) and rchar 16.4-16.7 KB/s over two 60 s samples with no
+MPRIS player, and direct socket p50 latency 0.14-0.18 ms. Real PAM authentication for promptd approval, greeter login and
 lock, system-bus polkit authentication, the fresh pi session sudo approval
 dialog, live pointer/keyboard hand tests and real production session lock
 remain.
