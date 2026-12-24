@@ -125,8 +125,9 @@
 - Dock, launcher and notifications UI fixes: selected applet steps keep the
   panel open, wifi and bluetooth panels pin open while their menu is on screen
   and close with the menu, overflow mode steps stay open and move mode animates
-  the panel closed; live step option glyphs appear without opacity fade under a
-  curved leading-cap mask while captured opening frames keep the v1 reference
+  the panel closed; live step option glyphs fade in with panel growth under a
+  curved leading-cap mask so the leading option crossfades with the applet's
+  own fading glyph, while captured opening frames keep the v1 reference
   painting; clock notch cross-fades scale layer shadows, skip the idle underlay
   on lit ticks and use the overflow clock fade once. Dock external commands,
   openers, notifiers, route calls and hyprctl go through an injected runner so

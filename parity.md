@@ -80,8 +80,9 @@ clocks and `files-card-default`. `launcher-render` and `notifications-render`
 use shared fixture drivers that call the production window, popup and centre
 renderers, matching the production reference tests. Dock applet opening and
 closing references pin the v1 fade and flat reveal edge through
-`StepGlyphReveal::V1Reference`, while live panels use the unfaded curved-cap
-reveal and animate their ring fill from panel growth even when option 0 or a
+`StepGlyphReveal::V1Reference`, while live panels use the growth-faded
+curved-cap reveal so the leading option crossfades with the applet's own fading
+glyph, and animate their ring fill from panel growth even when option 0 or a
 continuous dock-origin target keeps the selected circle still. Dock applet
 hitboxes and the pill input region union the visible closed applet discs and
 open panel stadiums, so square corners, gaps between circles, invisible reveal

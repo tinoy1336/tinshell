@@ -1045,7 +1045,7 @@ pub fn draw_step_panel(
     };
     let (glyph_fade, curved) = match glyph_reveal {
         crate::render::StepGlyphReveal::V1Reference => (growth, false),
-        crate::render::StepGlyphReveal::Curved => (1.0, true),
+        crate::render::StepGlyphReveal::Curved => (growth, true),
     };
     crate::render::paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
         draw_step_emojis(
@@ -1154,11 +1154,11 @@ mod tests {
         max
     }
 
-    fn render_step_options(reveal: StepGlyphReveal) -> Vec<u8> {
+    fn render_step_options(reveal: StepGlyphReveal, growth: f64, label: &str) -> Vec<u8> {
         let config = DockConfig::default();
         let geometry = dock_geometry("bottom-middle", &config.layout);
         let options = vec![(
-            "A".to_string(),
+            label.to_string(),
             crate::config::ConfigColour {
                 rgb: [1.0, 1.0, 1.0],
                 alpha: 1.0,
@@ -1174,7 +1174,7 @@ mod tests {
             0.0,
             0.0,
             1,
-            0.5,
+            growth,
             &options,
             false,
             &crate::live::StepIcon::None,
@@ -1393,21 +1393,28 @@ mod tests {
     }
 
     #[test]
-    fn curved_step_reveal_keeps_option_glyphs_opaque() {
-        let legacy = render_step_options(StepGlyphReveal::V1Reference);
-        let curved = render_step_options(StepGlyphReveal::Curved);
-        let legacy_max = max_alpha_in(&legacy, 34, 0, 34, 112, 134);
-        let curved_max = max_alpha_in(&curved, 34, 0, 34, 112, 134);
+    fn curved_step_first_option_fades_with_panel_growth() {
+        let baseline = render_step_options(StepGlyphReveal::Curved, 0.5, "");
+        let zero = render_step_options(StepGlyphReveal::Curved, 0.0, "A");
+        let quarter = render_step_options(StepGlyphReveal::Curved, 0.25, "A");
+        let half = render_step_options(StepGlyphReveal::Curved, 0.5, "A");
+        let full = render_step_options(StepGlyphReveal::Curved, 1.0, "A");
+        let legacy_half = render_step_options(StepGlyphReveal::V1Reference, 0.5, "A");
+        let alpha = |bytes: &[u8]| max_alpha_in(bytes, 34, 0, 34, 112, 134);
+        assert!(alpha(&zero) <= alpha(&quarter));
         assert!(
-            curved_max >= 240,
-            "curved live reveal fades option glyphs: max alpha {curved_max}"
+            alpha(&quarter) > alpha(&baseline),
+            "first option glyph appears while the panel opens"
         );
-        assert!(
-            legacy_max <= 190,
-            "v1 reference reveal must keep its opacity fade: max alpha {legacy_max}"
+        assert!(alpha(&quarter) < alpha(&half));
+        assert!(alpha(&half) < alpha(&full));
+        assert!(alpha(&full) >= 240);
+        assert!(alpha(&half) <= 190, "half growth keeps the crossfade alpha");
+        assert_eq!(
+            alpha(&half),
+            alpha(&legacy_half),
+            "live and reference frames share the opening glyph fade"
         );
-        assert!(curved_max > legacy_max + 40);
-        assert_ne!(legacy, curved);
     }
 
     fn clip_mask_alpha(geometry: &DockGeometry, w: u32, h: u32, top: f64, oh: f64) -> Vec<u8> {

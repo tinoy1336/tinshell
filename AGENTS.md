@@ -971,9 +971,10 @@ Dock and applets:
   is open and the menu closing animates the panel closed; overflow mode steps
   stay open while move mode animates the panel closed. Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
-  cubic ease-in close timeline. Live step panels paint option glyphs at full
-  opacity under a clip shaped to the rounded leading pill cap, while captured
-  opening frames keep the v1 fade and flat reveal edge. Live panel rings retract
+  cubic ease-in close timeline. Live step panels fade option glyphs in with
+  panel growth under a clip shaped to the rounded leading pill cap, so the
+  leading option crossfades with the applet's own fading glyph, while captured
+  opening frames keep the flat reveal edge. Live panel rings retract
   and expand with panel growth even when the selected circle stays on option 0
   or the continuous target equals the dock origin; the same-glyph option 0 keeps
   its glyph opaque while the ring animates, and reference frames keep the
