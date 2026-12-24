@@ -529,6 +529,10 @@ impl NotificationStore {
         self.entries.iter().rev().collect()
     }
 
+    pub fn history_iter(&self) -> impl Iterator<Item = &NotificationEntry> {
+        self.entries.iter().rev()
+    }
+
     pub fn popup_ids(&self) -> &[u32] {
         &self.popup_ids
     }

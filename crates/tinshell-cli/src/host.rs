@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -1402,12 +1402,6 @@ fn finish_frame_runs(state: &mut HostState, now: Instant) {
     }
 }
 
-fn fingerprint_of<T: Hash>(value: &T) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Content fingerprint for the notification windows. Replacing a live entry
 /// keeps its id, so the fingerprint folds entry content, the centre visibility
 /// and popup membership.
@@ -1524,36 +1518,30 @@ fn forward_media_invoke(paths: &Paths, self_instance: &str, argv: &[String]) -> 
 }
 
 fn notifications_fingerprint(app: &NotificationsApp) -> u64 {
-    let entries: Vec<String> = app
-        .store
-        .history()
-        .iter()
-        .map(|entry| {
-            format!(
-                "{}:{}:{:?}:{}:{}:{}:{:?}:{}:{}",
-                entry.id,
-                entry.live,
-                entry.urgency,
-                entry.app_name,
-                entry.desktop_entry.as_deref().unwrap_or(""),
-                entry.summary,
-                entry.image,
-                entry.body,
-                entry.time
-            )
-        })
-        .collect();
-    fingerprint_of(&(
-        app.store.next_id(),
-        app.next_expiry_ms(),
-        app.centre_visible,
-        app.popups.visible,
-        app.popups.card_ids(),
-        app.popups.exiting_ids(),
-        entries,
-        app.popup_surface_width.to_bits(),
-        app.popup_surface_height.to_bits(),
-    ))
+    let mut hasher = DefaultHasher::new();
+    app.store.next_id().hash(&mut hasher);
+    app.next_expiry_ms().hash(&mut hasher);
+    app.centre_visible.hash(&mut hasher);
+    app.popups.visible.hash(&mut hasher);
+    app.popups.card_ids().hash(&mut hasher);
+    app.popups.exiting_ids().hash(&mut hasher);
+    let mut count = 0u64;
+    for entry in app.store.history_iter() {
+        count += 1;
+        entry.id.hash(&mut hasher);
+        entry.live.hash(&mut hasher);
+        entry.urgency.hint_byte().hash(&mut hasher);
+        entry.app_name.hash(&mut hasher);
+        entry.desktop_entry.hash(&mut hasher);
+        entry.summary.hash(&mut hasher);
+        entry.image.hash(&mut hasher);
+        entry.body.hash(&mut hasher);
+        entry.time.hash(&mut hasher);
+    }
+    count.hash(&mut hasher);
+    app.popup_surface_width.to_bits().hash(&mut hasher);
+    app.popup_surface_height.to_bits().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn identity_for(app: &str, paths: &Paths, instance: &str) -> AppIdentity {
