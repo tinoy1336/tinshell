@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1963 tests across 81 suites, with 3 harness crate tests.
+  passes 1967 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -143,6 +143,13 @@
   reported `tinshell-boot: artifacts current - skipping warm`, all three dock
   layers mapped at 234x140, 560x296 and 160x160, position top-right and overflow
   mode auto preserved, dock and promptd pings answering, and a clean journal.
+- Dock applet hitboxes are circular: the pill input region and hit test use the
+  union of visible closed applet discs and open panel stadiums, rejecting
+  square corners, gaps between circles, invisible reveal entries and backdrop
+  outside the circles; pointer, hover, press/release, touch, panel-drag and
+  move-mode drag routes share that geometry. Crate tests cover circle and
+  stadium capture, hover, press, release, touch, invisible reveal entries and
+  move-mode drag circle rejection.
 - Live applet panel rings retract and expand on the open and close timelines
   even when the selected circle stays at the dock origin: same-glyph option 0
   step panels keep the glyph opaque while the ring fill follows panel growth,

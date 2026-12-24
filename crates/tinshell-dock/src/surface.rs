@@ -372,5 +372,8 @@ mod tests {
         let cx = slot + config.layout.icon_size / 2.0;
         let cy = config.layout.pill_height - config.layout.icon_size / 2.0;
         assert!(region.contains(cx.round() as i32, cy.round() as i32));
+        let corner_x = (cx - config.layout.icon_size / 2.0 + 2.0).round() as i32;
+        let corner_y = (cy - config.layout.icon_size / 2.0 + 2.0).round() as i32;
+        assert!(!region.contains(corner_x, corner_y));
     }
 }

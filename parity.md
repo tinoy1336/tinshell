@@ -82,7 +82,12 @@ renderers, matching the production reference tests. Dock applet opening and
 closing references pin the v1 fade and flat reveal edge through
 `StepGlyphReveal::V1Reference`, while live panels use the unfaded curved-cap
 reveal and animate their ring fill from panel growth even when option 0 or a
-continuous dock-origin target keeps the selected circle still. Captured launcher fixtures keep the v1 reference emoji glyph painting,
+continuous dock-origin target keeps the selected circle still. Dock applet
+hitboxes and the pill input region union the visible closed applet discs and
+open panel stadiums, so square corners, gaps between circles, invisible reveal
+entries and backdrop outside the circles are click-through; tests cover circle
+and stadium capture, hover, press, release, touch, invisible reveal entries and
+move-mode drag circle rejection. Captured launcher fixtures keep the v1 reference emoji glyph painting,
 while live launcher windows cap colour emoji glyphs at the full-row cell size
 for the configured columns.
 
@@ -102,7 +107,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1961 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1967 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23

@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1963 tests across 81 suites, with 3 harness crate tests.
+passes 1967 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -958,8 +958,12 @@ Dock and applets:
   opens; touch auto-close restarts on touch and selection. The pill layer
   geometry follows the settled visible band so its configured size and
   committed buffer agree. Closed menu and corner layers carry explicit empty
-  input regions. `dock debug focus` reports live mapped, focus and keymode
-  state. Closed menu and corner layers are skipped by per-window dirty tracking;
+  input regions. The pill input region is the union of the closed applet discs
+  and open panel stadiums for painted entries; square corners, gaps between
+  circles, invisible reveal entries and backdrop outside the circles are
+  click-through, and pointer, hover, press/release, touch, panel-drag and
+  move-mode drag hit tests use the same circle and stadium geometry. `dock debug
+  focus` reports live mapped, focus and keymode state. Closed menu and corner layers are skipped by per-window dirty tracking;
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
   it; opening growth spans about 300 ms of frame-paced deadlines. Step selection

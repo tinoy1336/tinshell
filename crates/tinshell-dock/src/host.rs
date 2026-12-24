@@ -1101,6 +1101,14 @@ impl DockApp {
         }
         match kind {
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                if self
+                    .router
+                    .hit(&self.row, &self.typed_config, x, y)
+                    .as_deref()
+                    != Some("overflow")
+                {
+                    return true;
+                }
                 self.router.clear_touch_press();
                 if self.move_double_press(now) {
                     self.commit_move_cancel(now);
@@ -1149,6 +1157,14 @@ impl DockApp {
         }
         match phase {
             TouchPhase::Down => {
+                if self
+                    .router
+                    .hit(&self.row, &self.typed_config, x, y)
+                    .as_deref()
+                    != Some("overflow")
+                {
+                    return true;
+                }
                 self.router.note_touch_press(now);
                 if self.move_double_press(now) {
                     self.commit_move_cancel(now);
@@ -2580,8 +2596,7 @@ mod tests {
         assert!(app.row.is_move_mode());
         assert_eq!(app.layer_specs()[0].wire_size().0 as f64, icon);
         let start_margins = app.layer_specs()[0].margins;
-        let x = icon / 2.0;
-        let y = icon / 2.0;
+        let (x, y) = point_for(&app, "overflow");
 
         send_pointer(
             &mut app,
@@ -2646,8 +2661,7 @@ mod tests {
         app.register_window(WindowId(1), DockWindowRole::Pill);
         let icon = app.typed_config.layout.icon_size;
         app.run_step_action("overflow", 3, 1_000);
-        let x = icon / 2.0;
-        let y = icon / 2.0;
+        let (x, y) = point_for(&app, "overflow");
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
@@ -2706,10 +2720,8 @@ mod tests {
         app.commit_position("bottom-middle");
         app.sync_model_visibility();
         app.register_window(WindowId(1), DockWindowRole::Pill);
-        let icon = app.typed_config.layout.icon_size;
         app.run_step_action("overflow", 3, 1_000);
-        let x = icon / 2.0;
-        let y = icon / 2.0;
+        let (x, y) = point_for(&app, "overflow");
         send_pointer(
             &mut app,
             PointerKind::Press(PRIMARY_POINTER_BUTTON),
@@ -2761,11 +2773,9 @@ mod tests {
         app.commit_position("bottom-middle");
         app.sync_model_visibility();
         app.register_window(WindowId(1), DockWindowRole::Pill);
-        let icon = app.typed_config.layout.icon_size;
-        let x = icon / 2.0;
-        let y = icon / 2.0;
         app.run_step_action("overflow", 3, 1_000);
         assert!(app.row.is_move_mode());
+        let (x, y) = point_for(&app, "overflow");
         send_touch(&mut app, TouchPhase::Down, x, y, 1_000);
         send_touch(&mut app, TouchPhase::Up, x, y, 1_040);
         assert!(app.row.is_move_mode());
@@ -2781,6 +2791,38 @@ mod tests {
         send_touch(&mut app, TouchPhase::Up, x, y + 40.0, 2_060);
         send_touch(&mut app, TouchPhase::Down, x, y, 2_200);
         assert!(app.row.is_move_mode(), "a touch drag is not a double tap");
+    }
+
+    #[test]
+    fn move_mode_drag_press_requires_the_overflow_disc() {
+        let mut app = app("move-hit");
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("bottom-middle");
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.run_step_action("overflow", 3, 1_000);
+        assert!(app.row.is_move_mode());
+        let icon = app.typed_config.layout.icon_size;
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            icon / 2.0,
+            icon / 2.0,
+            1_010,
+        );
+        assert!(!app.move_pointer_down);
+        send_touch(&mut app, TouchPhase::Down, icon / 2.0, icon / 2.0, 1_020);
+        assert!(!app.move_pointer_down);
+        let (x, y) = point_for(&app, "overflow");
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x,
+            y,
+            1_030,
+        );
+        assert!(app.move_pointer_down);
     }
 
     #[test]

@@ -7,9 +7,7 @@ use tinshell_ui::InputSource;
 use crate::config::DockConfig;
 use crate::layout::Axis;
 pub use crate::region::CaptureAxes;
-use crate::region::{
-    CaptureRegion, CaptureShape, band_capture_shape, compile_capture_region, panel_capture_shape,
-};
+use crate::region::{CaptureRegion, CaptureShape, compile_capture_region, panel_capture_shape};
 use crate::row::DockRow;
 
 /// What opened the currently open panel.
@@ -290,7 +288,6 @@ pub struct SurfaceRouter {
     pub band_applied_len: f64,
     pub ghosted: bool,
     pub band_frozen: bool,
-    pub capture_band: bool,
     pub last_pointer: Option<(f64, f64)>,
     pub hover_target: Option<String>,
     pub pending_open: Option<String>,
@@ -312,7 +309,6 @@ impl SurfaceRouter {
             band_applied_len: 0.0,
             ghosted: false,
             band_frozen: false,
-            capture_band: true,
             last_pointer: None,
             hover_target: None,
             pending_open: None,
@@ -374,49 +370,49 @@ impl SurfaceRouter {
         }
     }
 
-    /// Current capture shapes: the absorbing band, closed discs and open panel
-    /// stadiums.
+    fn entry_visible(entry: &crate::row::RowEntry) -> bool {
+        !entry.hidden && !entry.suppressed && entry.appear > 0.001
+    }
+
+    fn entry_capture_shape(
+        &self,
+        row: &DockRow,
+        config: &DockConfig,
+        entry: &crate::row::RowEntry,
+    ) -> CaptureShape {
+        let size = config.layout.icon_size;
+        let height = config.layout.pill_height;
+        let (x, y) = self.icon_xy(row, config, entry.slot);
+        if entry.panel_open {
+            let oh = entry.region_oh.clamp(size, height);
+            let row_offset = if row.geometry().row_axis == Axis::X {
+                x
+            } else {
+                y
+            };
+            panel_capture_shape(
+                self.axes,
+                row.geometry().grow_dir,
+                height,
+                row_offset,
+                oh,
+                size,
+            )
+        } else {
+            CaptureShape::Disc { x, y, d: size }
+        }
+    }
+
+    /// Current capture shapes: closed applet discs and open panel stadiums.
     pub fn capture_shapes(&self, row: &DockRow, config: &DockConfig) -> Vec<CaptureShape> {
         if self.ghosted {
             return Vec::new();
         }
-        let size = config.layout.icon_size;
-        let height = config.layout.pill_height;
-        let mut shapes = Vec::new();
-        if self.capture_band {
-            shapes.push(band_capture_shape(
-                self.axes,
-                row.geometry().grow_dir,
-                height,
-                self.band_len,
-                size,
-            ));
-        }
-        for entry in row.entries() {
-            if entry.hidden || entry.suppressed {
-                continue;
-            }
-            let (x, y) = self.icon_xy(row, config, entry.slot);
-            if entry.panel_open {
-                let oh = entry.region_oh.clamp(size, height);
-                let row_offset = if row.geometry().row_axis == Axis::X {
-                    x
-                } else {
-                    y
-                };
-                shapes.push(panel_capture_shape(
-                    self.axes,
-                    row.geometry().grow_dir,
-                    height,
-                    row_offset,
-                    oh,
-                    size,
-                ));
-            } else {
-                shapes.push(CaptureShape::Disc { x, y, d: size });
-            }
-        }
-        shapes
+        row.entries()
+            .iter()
+            .filter(|entry| Self::entry_visible(entry))
+            .map(|entry| self.entry_capture_shape(row, config, entry))
+            .collect()
     }
 
     pub fn capture_region(&self, row: &DockRow, config: &DockConfig) -> CaptureRegion {
@@ -430,26 +426,22 @@ impl SurfaceRouter {
         x: f64,
         y: f64,
     ) -> (bool, Option<String>) {
-        let region = self.capture_region(row, config);
-        let captured = region.contains(x, y);
-        (captured, self.hit(row, config, x, y))
+        match self.hit(row, config, x, y) {
+            Some(name) => (true, Some(name)),
+            None => (false, None),
+        }
     }
 
     pub fn hit(&self, row: &DockRow, config: &DockConfig, x: f64, y: f64) -> Option<String> {
-        if !self.capture_region(row, config).contains(x, y) {
+        if self.ghosted {
             return None;
         }
-        let size = config.layout.icon_size;
-        let row_coord = match row.geometry().row_axis {
-            Axis::X => x,
-            Axis::Y => y,
-        };
-        for entry in row.entries() {
-            if entry.hidden || entry.suppressed {
+        for entry in row.entries().iter().rev() {
+            if !Self::entry_visible(entry) {
                 continue;
             }
-            let fc = entry.slot - self.band_start;
-            if row_coord >= fc && row_coord < fc + size {
+            let shape = self.entry_capture_shape(row, config, entry);
+            if compile_capture_region(&[shape], self.axes).contains(x, y) {
                 return Some(entry.name.clone());
             }
         }
@@ -1044,18 +1036,104 @@ mod tests {
     }
 
     #[test]
-    fn capture_region_routes_slots_and_absorbs_band() {
+    fn circular_applet_hit_rejects_square_corners_and_gaps() {
         let (config, row, router) = row_fixture();
         let icon_size = config.layout.icon_size;
         let slot = row.entry("wifi").unwrap().slot - router.band_start;
         let cx = slot + icon_size / 2.0;
         let cy = config.layout.pill_height - icon_size / 2.0;
+        let corner = (slot + 2.0, cy - icon_size / 2.0 + 2.0);
+
         let (captured, hit) = router.capture_at(&row, &config, cx, cy);
         assert!(captured);
         assert_eq!(hit.as_deref(), Some("wifi"));
-        let (captured_above, hit_above) = router.capture_at(&row, &config, cx, 20.0);
-        assert!(!captured_above);
-        assert_eq!(hit_above, None);
+        let (captured_corner, hit_corner) = router.capture_at(&row, &config, corner.0, corner.1);
+        assert!(!captured_corner);
+        assert_eq!(hit_corner, None);
+        let gap_x = row.entry("volume").unwrap().slot - router.band_start + icon_size + 3.0;
+        let (captured_gap, hit_gap) = router.capture_at(&row, &config, gap_x, cy);
+        assert!(!captured_gap);
+        assert_eq!(hit_gap, None);
+
+        let region = router.capture_region(&row, &config);
+        let input = region.input_region();
+        assert!(!region.contains(corner.0, corner.1));
+        assert!(!input.contains(corner.0.floor() as i32, corner.1.floor() as i32));
+        assert!(input.contains(cx.floor() as i32, cy.floor() as i32));
+    }
+
+    #[test]
+    fn circular_hit_governs_hover_press_release_and_touch() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let cx = slot + icon_size / 2.0;
+        let cy = config.layout.pill_height - icon_size / 2.0;
+        let corner = (slot + 2.0, cy - icon_size / 2.0 + 2.0);
+
+        assert!(
+            router
+                .route_enter(
+                    &row,
+                    &config,
+                    corner.0,
+                    corner.1,
+                    InputSource::Pointer,
+                    10.0
+                )
+                .is_empty()
+        );
+        assert!(router.hover_target.is_none());
+        assert!(
+            router
+                .route_press(&row, &config, corner.0, corner.1, InputSource::Touch, 20.0)
+                .is_empty()
+        );
+        let entered = router.route_enter(&row, &config, cx, cy, InputSource::Pointer, 3_000.0);
+        assert!(entered.contains(&RouteEvent::HoverEnter("wifi".into())));
+        let released = router.route_release(
+            &row,
+            &config,
+            corner.0,
+            corner.1,
+            InputSource::Pointer,
+            3_010.0,
+        );
+        assert!(
+            released
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Leave(name) if name == "wifi"))
+        );
+        assert!(
+            !released
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
+    }
+
+    #[test]
+    fn open_panel_and_visible_only_entries_shape_hit_geometry() {
+        let (config, mut row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("wifi").unwrap().slot - router.band_start;
+        let cx = slot + icon_size / 2.0;
+        row.set_panel_open("wifi", true);
+        row.set_panel_oh("wifi", 100.0);
+        router.recompute_band(&row, &config, 100.0);
+        let (captured, hit) = router.capture_at(&row, &config, cx, 45.0);
+        assert!(captured);
+        assert_eq!(hit.as_deref(), Some("wifi"));
+        let (captured_corner, hit_corner) = router.capture_at(&row, &config, slot + 0.5, 40.5);
+        assert!(!captured_corner);
+        assert_eq!(hit_corner, None);
+        row.detach_panel("wifi");
+
+        let cy = config.layout.pill_height - icon_size / 2.0;
+        row.entry_mut("wifi").unwrap().appear = 0.0;
+        assert_eq!(router.hit(&row, &config, cx, cy), None);
+        let (captured_hidden, hit_hidden) = router.capture_at(&row, &config, cx, cy);
+        assert!(!captured_hidden);
+        assert_eq!(hit_hidden, None);
     }
 
     #[test]
