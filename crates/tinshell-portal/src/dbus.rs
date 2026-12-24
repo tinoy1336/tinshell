@@ -170,6 +170,7 @@ fn parse_message(data: &[u8]) -> Result<Option<(Message, usize)>, DbusError> {
 pub struct DbusConnection {
     stream: UnixStream,
     buf: Vec<u8>,
+    chunk: Vec<u8>,
     next_serial: u32,
     nonblocking: bool,
     pub unique_name: String,
@@ -182,6 +183,7 @@ impl DbusConnection {
         let mut conn = Self {
             stream,
             buf: Vec::new(),
+            chunk: vec![0u8; 4096],
             next_serial: 1,
             nonblocking: false,
             unique_name: String::new(),
@@ -331,7 +333,7 @@ impl DbusConnection {
                 self.buf.drain(..consumed);
                 return Ok(Some(message));
             }
-            let mut chunk = [0u8; 4096];
+            let mut chunk = std::mem::take(&mut self.chunk);
             let read = match timeout {
                 Some(wait) if wait.is_zero() => {
                     if !self.nonblocking {
@@ -349,13 +351,14 @@ impl DbusConnection {
                     self.stream.read(&mut chunk)
                 }
             };
+            self.chunk = chunk;
             match read {
                 Ok(0) => {
                     return Err(DbusError::Shared(SharedDbusError::Io(
                         "bus connection closed".to_string(),
                     )));
                 }
-                Ok(count) => self.buf.extend_from_slice(&chunk[..count]),
+                Ok(count) => self.buf.extend_from_slice(&self.chunk[..count]),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -820,6 +823,7 @@ mod tests {
         let mut conn = DbusConnection {
             stream: left,
             buf: Vec::new(),
+            chunk: vec![0u8; 4096],
             next_serial: 1,
             nonblocking: false,
             unique_name: String::new(),
