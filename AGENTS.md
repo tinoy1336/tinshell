@@ -205,7 +205,7 @@ paths, names or machine state.
 | `tinshell-state` | Versioned per-app `state.json` store with key validators, dropping invalid values on load and rejecting invalid values on set. |
 | `tinshell-theme` | Token values and palette parsing: derives every colour and geometry token from the pinned palette document, checks carrier records and pin digests, and maps drift, pin mismatch and render failure to exit codes 1 and 2. |
 | `tinshell-draw` | Cairo and Pango primitives: rectangles, rounded rectangles, circles, arcs, linear gradients, opacity groups, frost fills, ring geometry, toy-text glyph centring and Pango layout metrics. |
-| `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input regions, floating size rules, session-lock and input-panel descriptors. |
+| `tinshell-window` | Production and development layer namespaces and app ids, layer-surface descriptors, anchors, keyboard modes, margins, input and blur regions, floating size rules, session-lock and input-panel descriptors. |
 | `tinshell-log` | Tagged log lines with stderr, append-only file and tee sinks, best-effort `log_to`, and debug switch parsing. |
 | `tinshell-ipc` | Length-prefixed JSON request and reply frames, versioned calls, structured error categories, exit-code rules, typed applets frames and envelopes, route map parsing and routing decisions. |
 | `tinshell-services` | External service names for production and development, notification, portal file-chooser and polkit client traits, PAM authentication through system libpam, greetd framing and client, the `Authenticator` interface, Hyprland command and event socket protocols, the shared media preview store and systemd user unit command builders. |
@@ -241,8 +241,9 @@ paths, names or machine state.
   client request to the app loop through a reply channel. `TimerQueue` is the
   deterministic timer model with the uint32 millisecond clamp.
 - `Runtime::connect_wayland` attaches `calloop-wayland-source`, binds
-  `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base` and
-  `ext_session_lock_manager_v1`, and binds each advertised `wl_output` global
+  `wl_compositor`, `wl_shm`, `zwlr_layer_shell_v1`, `xdg_wm_base`,
+  `ext_session_lock_manager_v1` and optional `ext_background_effect_manager_v1`,
+  and binds each advertised `wl_output` global
   by name. It tracks `Global` and `GlobalRemove`, emits `OutputEvent` with
   `Added`, `Updated` or `Removed` metadata, releases removed outputs and
   performs an initial queue roundtrip so output scales exist before the first
@@ -254,7 +255,11 @@ paths, names or machine state.
   buffer. `WindowEvent` reports configure and close events. Layer size changes
   commit the new extent with the old buffer and staged start margin, then apply
   the pending margin with the new-size buffer after configure. XDG toplevel
-  configure sizes are adopted after the initial pinned map size.
+  configure sizes are adopted after the initial pinned map size. A layer surface
+  with a non-empty `LayerSurfaceSpec::blur_region` gets an
+  `ext_background_effect_surface_v1` object and commits `set_blur_region` from
+  those surface-local rectangles; changes apply in place in
+  `update_window_spec`.
 - `bridge` owns `WindowBinding`, the `WindowApplication` trait, the
   `WindowPresenter` trait and `WindowBridge`. The bridge creates host windows
   from an app's bindings, applies input regions, routes window events by stable
@@ -565,7 +570,9 @@ Service names:
   mounts notifications, on first use rather than at import. The popup layer
   uses Overlay with `TOP|LEFT|RIGHT` anchors and an explicit computed content
   height, so the compositor accepts the top-anchored layer without a bottom
-  anchor.
+  anchor. Its `blur_region` is the union of rounded scanline rectangles for the
+  visible cards, so the compositor blurs only the rounded popup shapes and not
+  the gaps or rectangular corner backing.
 - Portal: `org.freedesktop.impl.portal.desktop.tinshell-portal`, claimed before
   window toolkit init; no session-bus activation file is installed for the impl
   name.

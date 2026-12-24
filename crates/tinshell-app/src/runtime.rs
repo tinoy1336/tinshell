@@ -342,14 +342,19 @@ impl Runtime {
         host::set_input_region(&mut shared, &qh, window, region)
     }
 
-    /// Apply a margin-only layer spec change to an existing window.
+    /// Apply an in-place layer spec change to an existing window.
     pub fn update_window_spec(
         &mut self,
         window: WindowId,
         spec: &WindowSpec,
     ) -> Result<bool, HostError> {
+        let qh = self
+            .queue_handle
+            .as_ref()
+            .ok_or(HostError::NotConnected)?
+            .clone();
         let mut shared = self.host.borrow_mut();
-        host::update_window_spec(&mut shared, window, spec)
+        host::update_window_spec(&mut shared, &qh, window, spec)
     }
 
     /// Change keyboard interactivity on a layer window after map.

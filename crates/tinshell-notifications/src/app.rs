@@ -30,7 +30,7 @@ use crate::notifd::{
     NotificationStore,
 };
 use crate::persistence::{GsettingsPersistence, MemoryPersistence, NotificationPersistence};
-use crate::popups::{PopupSurfaceState, PopupTarget};
+use crate::popups::{PopupSurfaceState, PopupTarget, popup_blur_region};
 use crate::state::NotificationsState;
 use crate::style::NotificationStyle;
 
@@ -816,7 +816,8 @@ impl WindowApplication for NotificationsApp {
                 .anchors(Anchors::TOP.union(Anchors::LEFT).union(Anchors::RIGHT))
                 .keyboard(KeyboardInteractivity::None)
                 .exclusive_zone(-1)
-                .size(SurfaceDimension::Auto, SurfaceDimension::Px(height)),
+                .size(SurfaceDimension::Auto, SurfaceDimension::Px(height))
+                .blur_region(popup_blur_region(&frame, style.radius)),
             );
             let binding = WindowBinding::new("popups", spec);
             if let Some(rect) = frame.input_region {
@@ -2111,6 +2112,9 @@ mod tests {
             f64::from(height)
                 >= crate::popups::POPUP_MARGIN_TOP + frame.cards[0].layout.card.height
         );
+        let expected_blur = crate::popups::popup_blur_region(&frame, style.radius);
+        assert!(!expected_blur.is_empty());
+        assert_eq!(layer.blur_region, expected_blur);
         let region = popup.input_region.as_ref().unwrap();
         let rect = region.rects()[0];
         assert_eq!(f64::from(rect.width), style.popup_width);
@@ -2229,6 +2233,33 @@ mod tests {
             _visible: bool,
         ) -> Result<(), tinshell_app::HostError> {
             Ok(())
+        }
+
+        fn update_window_spec(
+            &mut self,
+            window: tinshell_app::WindowId,
+            spec: &tinshell_window::WindowSpec,
+        ) -> Result<bool, tinshell_app::HostError> {
+            let entry = self
+                .windows
+                .get_mut(&window)
+                .ok_or(tinshell_app::HostError::UnknownWindow(window))?;
+            let (tinshell_window::WindowKind::Layer(old), tinshell_window::WindowKind::Layer(new)) =
+                (&entry.0.kind, &spec.kind)
+            else {
+                return Ok(false);
+            };
+            if old.namespace != new.namespace
+                || old.layer != new.layer
+                || old.anchors != new.anchors
+                || old.exclusive_zone != new.exclusive_zone
+                || old.width != new.width
+                || old.height != new.height
+            {
+                return Ok(false);
+            }
+            entry.0 = spec.clone();
+            Ok(true)
         }
 
         fn destroy_window(

@@ -290,6 +290,9 @@ pub struct LayerSurfaceSpec {
     pub keyboard: KeyboardInteractivity,
     pub width: SurfaceDimension,
     pub height: SurfaceDimension,
+    /// Compositor blur region in surface-local logical pixels. Empty leaves
+    /// the surface without a background effect.
+    pub blur_region: InputRegion,
 }
 
 impl LayerSurfaceSpec {
@@ -303,6 +306,7 @@ impl LayerSurfaceSpec {
             keyboard: KeyboardInteractivity::None,
             width: SurfaceDimension::Auto,
             height: SurfaceDimension::Auto,
+            blur_region: InputRegion::new(),
         }
     }
 
@@ -329,6 +333,12 @@ impl LayerSurfaceSpec {
 
     pub fn exclusive_zone(mut self, zone: i32) -> Self {
         self.exclusive_zone = zone;
+        self
+    }
+
+    /// Limit the compositor background blur to these surface rectangles.
+    pub fn blur_region(mut self, region: InputRegion) -> Self {
+        self.blur_region = region;
         self
     }
 
@@ -658,6 +668,7 @@ mod tests {
             .size(SurfaceDimension::Auto, SurfaceDimension::Px(40))
             .margins(Margins::all(8))
             .exclusive_zone(48);
+        assert!(spec.blur_region.is_empty());
         assert_eq!(spec.wire_size(), (0, 40));
         assert_eq!(spec.layer.to_wlr(), WlrLayer::Top);
         assert_eq!(spec.keyboard.to_wlr(), WlrKeyboard::None);
@@ -671,6 +682,18 @@ mod tests {
         assert_eq!(Anchors::FULLSCREEN.bits(), 15);
         assert_eq!(spec.margins, Margins::all(8));
         assert_eq!(spec.exclusive_zone, 48);
+    }
+
+    #[test]
+    fn layer_surface_blur_region_is_carried_in_the_spec() {
+        let mut blur = InputRegion::new();
+        blur.add(RectI::new(10, 20, 30, 40));
+        let spec = LayerSurfaceSpec::new("notifications-popup", Layer::Overlay)
+            .anchors(Anchors::TOP)
+            .blur_region(blur.clone());
+        assert_eq!(spec.blur_region, blur);
+        let plain = LayerSurfaceSpec::new("notifications-popup", Layer::Overlay);
+        assert!(plain.blur_region.is_empty());
     }
 
     #[test]

@@ -22,6 +22,9 @@ use wayland_client::{
         wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
     },
 };
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb::{
@@ -205,6 +208,7 @@ struct FrameSignature {
 
 struct HostWindow {
     surface: wl_surface::WlSurface,
+    background_effect: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
     xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -364,6 +368,8 @@ pub(crate) struct HostShared {
     pub(crate) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     pub(crate) wm_base: Option<xdg_wm_base::XdgWmBase>,
     session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    background_effect_manager:
+        Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
     session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -436,6 +442,13 @@ pub(crate) fn bind_globals(
     let session_lock_manager = globals
         .bind::<ext_session_lock_manager_v1::ExtSessionLockManagerV1, LoopData, ()>(&qh, 1..=1, ())
         .ok();
+    let background_effect_manager = globals
+        .bind::<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, LoopData, ()>(
+            &qh,
+            1..=1,
+            (),
+        )
+        .ok();
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
@@ -447,6 +460,7 @@ pub(crate) fn bind_globals(
         layer_shell: Some(layer_shell),
         wm_base: Some(wm_base),
         session_lock_manager,
+        background_effect_manager,
         session_lock: None,
         seat,
         pointer: None,
@@ -504,6 +518,42 @@ pub(crate) fn outputs(shared: &HostShared) -> Vec<OutputInfo> {
         .collect()
 }
 
+fn set_blur_region(
+    compositor: Option<&wl_compositor::WlCompositor>,
+    manager: Option<&ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    effect: &mut Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
+    surface: &wl_surface::WlSurface,
+    qh: &QueueHandle<LoopData>,
+    region: &InputRegion,
+) {
+    if region.is_empty() {
+        if let Some(effect) = effect {
+            effect.set_blur_region(None);
+        }
+        return;
+    }
+    let Some(manager) = manager else {
+        return;
+    };
+    let Some(compositor) = compositor else {
+        return;
+    };
+    let effect = match effect {
+        Some(effect) => effect.clone(),
+        None => {
+            let created = manager.get_background_effect(surface, qh, ());
+            *effect = Some(created.clone());
+            created
+        }
+    };
+    let wl_region = compositor.create_region(qh, ());
+    for rect in region.rects() {
+        wl_region.add(rect.x, rect.y, rect.width, rect.height);
+    }
+    effect.set_blur_region(Some(&wl_region));
+    wl_region.destroy();
+}
+
 fn apply_layer_spec(
     surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     spec: &tinshell_window::LayerSurfaceSpec,
@@ -543,11 +593,13 @@ pub(crate) fn create_window(
     scale: i32,
 ) -> Result<WindowId, HostError> {
     let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
+    let background_effect_manager = shared.background_effect_manager.clone();
     let surface = compositor.create_surface(qh, ());
     shared.next_id += 1;
     let id = WindowId(shared.next_id);
     let mut window = HostWindow {
         surface: surface.clone(),
+        background_effect: None,
         layer_surface: None,
         xdg_surface: None,
         xdg_toplevel: None,
@@ -580,6 +632,14 @@ pub(crate) fn create_window(
                 id,
             );
             apply_layer_spec(&layer, layer_spec);
+            set_blur_region(
+                Some(&compositor),
+                background_effect_manager.as_ref(),
+                &mut window.background_effect,
+                &surface,
+                qh,
+                &layer_spec.blur_region,
+            );
             if let tinshell_window::SurfaceDimension::Px(width) = layer_spec.width {
                 window.width = width;
             }
@@ -750,13 +810,16 @@ fn xdg_update_plan(old: &WindowSpec, new: &WindowSpec) -> Option<Option<String>>
     Some((new_title != old_title).then(|| new_title.clone()))
 }
 
-/// Apply size, margin, keyboard and title changes to an existing surface in
-/// place so the committed buffer stays mapped.
+/// Apply size, margin, keyboard, blur region and title changes to an existing
+/// surface in place so the committed buffer stays mapped.
 pub(crate) fn update_window_spec(
     shared: &mut HostShared,
+    qh: &QueueHandle<LoopData>,
     id: WindowId,
     spec: &WindowSpec,
 ) -> Result<bool, HostError> {
+    let compositor = shared.compositor.clone();
+    let background_effect_manager = shared.background_effect_manager.clone();
     let Some(window) = shared.windows.get_mut(&id) else {
         return Err(HostError::UnknownWindow(id));
     };
@@ -821,6 +884,17 @@ pub(crate) fn update_window_spec(
     }
     if old_layer.keyboard != new_layer.keyboard {
         layer_surface.set_keyboard_interactivity(new_layer.keyboard.to_wlr());
+    }
+    if old_layer.blur_region != new_layer.blur_region {
+        let surface = window.surface.clone();
+        set_blur_region(
+            compositor.as_ref(),
+            background_effect_manager.as_ref(),
+            &mut window.background_effect,
+            &surface,
+            qh,
+            &new_layer.blur_region,
+        );
     }
     window.spec = spec.clone();
     window.surface.commit();
@@ -1124,6 +1198,9 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     let Some(window) = shared.windows.remove(&id) else {
         return Err(HostError::UnknownWindow(id));
     };
+    if let Some(effect) = window.background_effect {
+        effect.destroy();
+    }
     if let Some(layer) = window.layer_surface {
         layer.destroy();
     }
@@ -1150,6 +1227,30 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
         lock.unlock_and_destroy();
     }
     Ok(())
+}
+
+impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()> for LoopData {
+    fn event(
+        _state: &mut Self,
+        _manager: &ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        _event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1, ()> for LoopData {
+    fn event(
+        _state: &mut Self,
+        _surface: &ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+        _event: ext_background_effect_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> for LoopData {
@@ -2286,6 +2387,11 @@ mod tests {
         let mut renamed = moved.clone();
         renamed.namespace = "other".to_string();
         assert!(!layer_update_in_place(&old, &renamed));
+        let mut blurred = moved.clone();
+        let mut blur = InputRegion::new();
+        blur.add(tinshell_window::RectI::new(0, 0, 10, 10));
+        blurred.blur_region = blur;
+        assert!(layer_update_in_place(&old, &blurred));
     }
 
     #[test]

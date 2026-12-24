@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextStyleWeight, UiError};
+use tinshell_window::{InputRegion, RectI};
 
 use crate::card::{
     ActionButton, ActionLayout, CardImageOptions, CardLayout, CardVariant, CardVisualState,
@@ -938,6 +939,74 @@ impl PopupSurfaceState {
     }
 }
 
+/// Rounded-rectangle blur region for the visible popup cards.
+///
+/// The compositor blurs the whole layer-surface box on a rectangular layer;
+/// sending this region through `ext_background_effect_v1` limits the blur to
+/// the cards' painted rounded shapes without corner or gap backing.
+pub fn popup_blur_region(frame: &PopupFrame, radius: f64) -> InputRegion {
+    let mut region = InputRegion::new();
+    if !frame.visible {
+        return region;
+    }
+    for card in &frame.cards {
+        add_rounded_rect_region(&mut region, card.layout.card, radius);
+    }
+    for exiting in &frame.exiting {
+        // Keep the opening slot region while the card collapses and translates
+        // so the blur region stays stable across exit frames.
+        add_rounded_rect_region(&mut region, exiting.layout.card, radius);
+    }
+    region
+}
+
+fn add_rounded_rect_region(region: &mut InputRegion, rect: Rect2, radius: f64) {
+    let left = rect.x;
+    let right = rect.right();
+    let top = rect.y;
+    let bottom = rect.bottom();
+    if right <= left || bottom <= top {
+        return;
+    }
+    let radius = radius.clamp(0.0, rect.width.min(rect.height) / 2.0);
+    let first_row = top.floor() as i32;
+    let last_row = bottom.ceil() as i32;
+    let mut run: Option<(i32, i32, i32, i32)> = None;
+    for row in first_row..last_row {
+        let cy = f64::from(row) + 0.5;
+        if cy <= top || cy >= bottom {
+            continue;
+        }
+        let d = (cy - top).min(bottom - cy);
+        let inset = if radius > 0.0 && d < radius {
+            let dy = radius - d;
+            radius - (radius * radius - dy * dy).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let l = (left + inset).ceil() as i32;
+        let rgt = (right - inset).floor() as i32;
+        if rgt <= l {
+            continue;
+        }
+        if let Some((rl, rr, _start, end)) = &mut run
+            && *rl == l
+            && *rr == rgt
+            && *end == row
+        {
+            *end = row + 1;
+            continue;
+        }
+        if let Some((rl, rr, start, end)) = run.take() {
+            region.add(RectI::new(rl, start, rr - rl, end - start));
+        }
+        run = Some((l, rgt, row, row + 1));
+    }
+    if let Some((l, rgt, start, end)) = run {
+        region.add(RectI::new(l, start, rgt - l, end - start));
+    }
+}
+
 /// Render one popup card phase standalone for comparison tests.
 pub fn render_popup_card_phase(
     entry: &NotificationEntry,
@@ -1728,6 +1797,48 @@ mod tests {
             corner_alpha <= 132,
             "close square corner must stay card fill, alpha {corner_alpha}"
         );
+    }
+
+    #[test]
+    fn blur_region_follows_rounded_cards_without_corners_or_gaps() {
+        let style = style();
+        let mut state = PopupSurfaceState::new();
+        let entries = vec![entry(2, "top"), entry(1, "bottom")];
+        state.reconcile(&entries, &style, 1_000);
+        let frame = state.frame(&entries, &style, 1_500, 800.0);
+        let region = popup_blur_region(&frame, style.radius);
+        assert!(!region.is_empty());
+        let first = frame.cards[0].layout.card;
+        let second = frame.cards[1].layout.card;
+        let gap_y = ((first.bottom() + second.y) / 2.0).floor() as i32;
+        let cx = (first.x + first.width / 2.0) as i32;
+        assert!(!region.contains(cx, gap_y), "gap must stay outside blur");
+        for card in [first, second] {
+            let left = card.x.ceil() as i32;
+            let top = card.y.round() as i32;
+            let center = (card.x + card.width / 2.0) as i32;
+            let bottom = card.bottom().round() as i32;
+            assert!(region.contains(center, top + 2));
+            assert!(region.contains(center, bottom - 3));
+            assert!(
+                !region.contains(left + 2, top + 2),
+                "rounded corner must stay outside blur"
+            );
+        }
+        for rect in region.rects() {
+            assert!(rect.x >= first.x.ceil() as i32);
+            assert!(f64::from(rect.x + rect.width) <= first.x + first.width + 1.0);
+            assert!(rect.height > 0 && rect.width > 0);
+        }
+        let mut empty = PopupSurfaceState::new();
+        empty.reconcile(&[], &style, 2_000);
+        let empty_frame = empty.frame(&[], &style, 2_000, 800.0);
+        assert!(popup_blur_region(&empty_frame, style.radius).is_empty());
+        let plain = Rect2::new(10.0, 20.0, 100.0, 40.0);
+        let mut square = tinshell_window::InputRegion::new();
+        add_rounded_rect_region(&mut square, plain, 0.0);
+        assert_eq!(square.rects().len(), 1);
+        assert_eq!(square.rects()[0], RectI::new(10, 20, 100, 40));
     }
 
     #[test]
