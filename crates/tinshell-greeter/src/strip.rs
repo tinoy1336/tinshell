@@ -23,7 +23,7 @@ use tinshell_dock::config::DockConfig;
 use tinshell_dock::fade::Fade;
 use tinshell_dock::layout::dock_geometry;
 use tinshell_dock::live::{EasedValue, LiveApplet, StepIcon, ValueTick, frame_interval_ms};
-use tinshell_dock::render::{BatterySample, LiveVisual, StepSample};
+use tinshell_dock::render::{BatterySample, LiveVisual, StepGlyphReveal, StepSample};
 use tinshell_ipc::applets::{
     APPLETS_SOCKET_PROTO, AppletEnvelope, AppletError, ClientFrame, ServerFrame,
 };
@@ -839,6 +839,7 @@ impl StripState {
                                 skip_step0: false,
                                 spin_index: None,
                                 spin_angle: 0.0,
+                                glyph_reveal: StepGlyphReveal::Curved,
                                 icon: StepIcon::Performance {
                                     cpu: motion.cpu.value(),
                                     ram: motion.ram.value(),
@@ -858,6 +859,7 @@ impl StripState {
                             skip_step0: false,
                             spin_index: None,
                             spin_angle: 0.0,
+                            glyph_reveal: StepGlyphReveal::Curved,
                             icon: StepIcon::Media {
                                 progress: self.media.progress_at(self.now_ms),
                                 player: self.media.player.clone(),
