@@ -728,7 +728,29 @@ fn layer_update_in_place(
         && old.exclusive_zone == new.exclusive_zone
 }
 
-/// Apply size, margin and keyboard changes to an existing layer surface in
+fn xdg_update_plan(old: &WindowSpec, new: &WindowSpec) -> Option<Option<String>> {
+    let (
+        WindowKind::Xdg {
+            app_id: new_app,
+            title: new_title,
+            size: new_size,
+        },
+        WindowKind::Xdg {
+            app_id: old_app,
+            title: old_title,
+            size: old_size,
+        },
+    ) = (&new.kind, &old.kind)
+    else {
+        return None;
+    };
+    if new_app != old_app || new_size != old_size {
+        return None;
+    }
+    Some((new_title != old_title).then(|| new_title.clone()))
+}
+
+/// Apply size, margin, keyboard and title changes to an existing surface in
 /// place so the committed buffer stays mapped.
 pub(crate) fn update_window_spec(
     shared: &mut HostShared,
@@ -738,6 +760,21 @@ pub(crate) fn update_window_spec(
     let Some(window) = shared.windows.get_mut(&id) else {
         return Err(HostError::UnknownWindow(id));
     };
+    if let Some(title) = xdg_update_plan(&window.spec, spec) {
+        if let Some(title) = title {
+            if let Some(toplevel) = window.xdg_toplevel.clone() {
+                toplevel.set_title(title);
+                if let Some(buffer) = window.current_buffer() {
+                    window.surface.attach(Some(buffer), 0, 0);
+                }
+                window.surface.commit();
+            } else {
+                return Ok(false);
+            }
+        }
+        window.spec = spec.clone();
+        return Ok(true);
+    }
     let (WindowKind::Layer(new_layer), WindowKind::Layer(old_layer)) =
         (&spec.kind, &window.spec.kind)
     else {
@@ -2197,6 +2234,26 @@ mod tests {
         let mut shared = HostShared::default();
         let error = set_buffer_scale(&mut shared, WindowId(3), 2).unwrap_err();
         assert!(matches!(error, HostError::UnknownWindow(WindowId(3))));
+    }
+
+    #[test]
+    fn xdg_title_change_updates_in_place_and_other_fields_recreate() {
+        let rules = tinshell_window::WindowSizeRules::pinned(250, 250);
+        let old = WindowSpec::xdg("app.test", "abcdefgh", rules);
+        let title = WindowSpec::xdg("app.test", "abcdefghi", rules);
+        assert_eq!(
+            xdg_update_plan(&old, &title),
+            Some(Some("abcdefghi".to_string()))
+        );
+        assert_eq!(xdg_update_plan(&old, &old), Some(None));
+        let resized = WindowSpec::xdg(
+            "app.test",
+            "abcdefgh",
+            tinshell_window::WindowSizeRules::pinned(251, 250),
+        );
+        assert_eq!(xdg_update_plan(&old, &resized), None);
+        let renamed = WindowSpec::xdg("app.other", "abcdefgh", rules);
+        assert_eq!(xdg_update_plan(&old, &renamed), None);
     }
 
     #[test]

@@ -1251,6 +1251,41 @@ mod tests {
     }
 
     #[test]
+    fn typing_sixty_characters_keeps_one_window_and_clamps_title() {
+        let dir = scratch("typing-churn");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let mut titles = Vec::new();
+        for index in 0..60usize {
+            let ch = char::from(b'a' + (index % 26) as u8);
+            app.window_event(
+                &path,
+                &WindowEvent::Key {
+                    window: tinshell_app::WindowId(1),
+                    keycode: 0,
+                    keysym: None,
+                    utf8: Some(ch.to_string()),
+                    pressed: true,
+                    modifiers: tinshell_app::KeyModifiers::default(),
+                },
+            );
+            app.tick((index as u64 + 1) * 200);
+            assert_eq!(app.windows.len(), 1, "character {index} duplicated window");
+            assert!(app.is_open(&path), "character {index} closed note");
+            let bindings = app.window_bindings();
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].key, path);
+            titles.push(app.editor_for(&path).unwrap().title().to_string());
+        }
+        assert_eq!(titles[0], "a");
+        assert_eq!(titles[47].chars().count(), 48);
+        assert_eq!(titles[48], titles[47]);
+        assert_eq!(titles[59], titles[47]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn modifier_keys_do_not_insert_text_and_shift_selection_still_works() {
         let dir = scratch("modifiers");
         let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
