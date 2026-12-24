@@ -67,6 +67,13 @@ pub trait Domain {
     /// Install a flag the domain's watcher and worker threads set when they
     /// queue an event, so the host loop can wake before its poll deadline.
     fn attach_wake(&mut self, _wake: Arc<AtomicBool>) {}
+
+    /// True when take_events must run even without a wake flag, either because
+    /// the domain has time-based checks or because it does not signal wake.
+    /// Built-in domains that signal every event override this to false.
+    fn needs_poll(&self) -> bool {
+        true
+    }
 }
 
 /// Members whose payload is a stream event instead of a pulled value.
@@ -203,7 +210,7 @@ pub fn register_all(domains: &mut BTreeMap<String, Box<dyn Domain>>) {
         Box::new(screengrab_naming::ScreengrabNamingDomain),
         Box::new(system::SystemDomain),
         Box::new(tablet::TabletDomain),
-        Box::new(tlp::TlpDomain),
+        Box::new(tlp::TlpDomain::default()),
         Box::new(volume::VolumeDomain),
         Box::new(wifi::WifiDomain),
         Box::new(workspaces::WorkspacesDomain),

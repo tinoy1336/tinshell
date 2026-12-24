@@ -193,9 +193,12 @@ impl Backend {
 
     /// Drain domain events, publish each one and return every update in order.
     pub fn poll_updates(&mut self) -> Vec<BackendUpdate> {
-        let _ = self.wake.swap(false, Ordering::SeqCst);
+        let woken = self.wake.swap(false, Ordering::SeqCst);
         let mut collected = Vec::new();
         for (name, domain) in &mut self.domains {
+            if !woken && !domain.needs_poll() {
+                continue;
+            }
             for event in domain.take_events() {
                 collected.push(BackendUpdate::new(name.clone(), event.member, event.value));
             }
@@ -415,6 +418,64 @@ mod tests {
         let updates = backend.poll_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(heard.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn wake_driven_domains_are_skipped_until_woken() {
+        struct SleepingDomain {
+            wake: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            events: Arc<Mutex<Vec<DomainEvent>>>,
+        }
+        impl Domain for SleepingDomain {
+            fn name(&self) -> &'static str {
+                "sleeping"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["state"]
+            }
+            fn call(&mut self, _member: &str, _args: &[Value]) -> Result<Value, AppletError> {
+                Ok(Value::Null)
+            }
+            fn needs_poll(&self) -> bool {
+                false
+            }
+            fn attach_wake(&mut self, wake: Arc<AtomicBool>) {
+                *self.wake.lock().unwrap() = Some(wake);
+            }
+            fn take_events(&mut self) -> Vec<DomainEvent> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+        let shared = Arc::new(Mutex::new(None));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = Backend::empty();
+        backend.register_domain(Box::new(SleepingDomain {
+            wake: shared.clone(),
+            calls: calls.clone(),
+            events: events.clone(),
+        }));
+        assert!(backend.poll_updates().is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        events
+            .lock()
+            .unwrap()
+            .push(DomainEvent::new("state", json!(1)));
+        assert!(backend.poll_updates().is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        shared
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("domain received wake flag")
+            .store(true, Ordering::SeqCst);
+        let updates = backend.poll_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(backend.poll_updates().is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

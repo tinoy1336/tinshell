@@ -1137,7 +1137,7 @@ pub fn local_backend(is_lock: bool) -> Backend {
     backend.register_domain(Box::new(CpuDomain));
     backend.register_domain(Box::new(SystemDomain));
     backend.register_domain(Box::new(PowerProfileDomain));
-    backend.register_domain(Box::new(TlpDomain));
+    backend.register_domain(Box::new(TlpDomain::default()));
     backend.register_domain(Box::new(PowerSupplyEventsDomain));
     backend.register_domain(Box::new(GreeterVolumeDomain {
         inner: VolumeDomain,

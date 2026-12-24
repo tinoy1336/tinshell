@@ -444,6 +444,12 @@ impl Domain for BatteryDomain {
         }
     }
 
+    fn needs_poll(&self) -> bool {
+        self.inner.as_ref().is_some_and(|state| {
+            state.charge.verify_at.is_some() || state.plugged.verify_at.is_some()
+        })
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("battery", member);
@@ -763,6 +769,25 @@ mod tests {
                 .unwrap(),
             json!(60)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_store_pending_verify_keeps_polling() {
+        let dir = temp_machine_dir("needs-poll");
+        let mut domain = BatteryDomain::with_machine_dir(dir.clone());
+        assert!(!domain.needs_poll());
+        domain
+            .call(
+                "chargeThresholdStore.set",
+                &[json!("chargeThreshold"), json!(60)],
+            )
+            .unwrap();
+        assert!(domain.needs_poll());
+        let _ = domain.take_events();
+        assert!(domain.needs_poll());
+        domain.call("chargeThresholdStore.reload", &[]).unwrap();
+        assert!(!domain.needs_poll());
         let _ = fs::remove_dir_all(&dir);
     }
 

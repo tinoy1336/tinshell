@@ -266,14 +266,19 @@ fn store_at(path: PathBuf) -> StateStore {
 #[derive(Default)]
 pub struct PowerDomain {
     inner: Option<PowerState>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 #[allow(non_upper_case_globals)]
-pub const PowerDomain: PowerDomain = PowerDomain { inner: None };
+pub const PowerDomain: PowerDomain = PowerDomain {
+    inner: None,
+    wake: None,
+};
 
 impl PowerDomain {
     fn assembled(provider: Box<dyn PowerProvider>, store_path: PathBuf) -> Self {
         Self {
+            wake: None,
             inner: Some(PowerState {
                 provider,
                 store: store_at(store_path),
@@ -326,12 +331,21 @@ impl Domain for PowerDomain {
         ]
     }
 
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake);
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
     fn take_events(&mut self) -> Vec<DomainEvent> {
         std::mem::take(&mut self.state().events)
     }
 
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
-        match member {
+        let before = self.inner.as_ref().map_or(0, |state| state.events.len());
+        let result = match member {
             "executePowerAction" => {
                 let Some(raw) = args.first().and_then(Value::as_str) else {
                     return Err(AppletError {
@@ -356,7 +370,11 @@ impl Domain for PowerDomain {
                 Ok(Value::Null)
             }
             other => unknown("power", other),
+        };
+        if self.inner.as_ref().map_or(0, |state| state.events.len()) != before {
+            super::events::notify_wake(&self.wake);
         }
+        result
     }
 }
 
@@ -646,10 +664,14 @@ mod tests {
     fn take_events_reports_inhibit_transitions() {
         let (dir, path) = temp_path("events");
         let mut domain = PowerDomain::with_provider(Box::new(FakePower::default()), path);
+        let wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        domain.attach_wake(Arc::clone(&wake));
         assert!(domain.take_events().is_empty());
+        assert!(!domain.needs_poll());
         domain
             .call("executePowerAction", &[serde_json::json!("inhibit")])
             .unwrap();
+        assert!(wake.load(std::sync::atomic::Ordering::SeqCst));
         let events = domain.take_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].member, "isInhibitActive");

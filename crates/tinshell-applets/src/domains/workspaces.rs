@@ -158,7 +158,12 @@ impl Domain for WorkspacesDomain {
     }
 
     fn attach_wake(&mut self, wake: super::events::WakeFlag) {
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        workspace_probe().set_wake(wake);
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
     }
 
     fn members(&self) -> &'static [&'static str] {

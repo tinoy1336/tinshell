@@ -74,7 +74,10 @@ fn tlp_probe() -> &'static AsyncProbe<String> {
     PROBE.get_or_init(|| AsyncProbe::new("tlp-probe", || read_tlp_profile().as_str().to_string()))
 }
 
-pub struct TlpDomain;
+#[derive(Default)]
+pub struct TlpDomain {
+    wake: Option<super::events::WakeFlag>,
+}
 
 impl Domain for TlpDomain {
     fn name(&self) -> &'static str {
@@ -83,6 +86,15 @@ impl Domain for TlpDomain {
 
     fn members(&self) -> &'static [&'static str] {
         &["tlpProfile", "tlpProfileColour"]
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake.clone());
+        tlp_probe().set_wake(wake);
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
     }
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
@@ -166,7 +178,7 @@ mod tests {
 
     #[test]
     fn domain_answers_colour_and_validates_arguments() {
-        let mut domain = TlpDomain;
+        let mut domain = TlpDomain::default();
         assert_eq!(
             domain
                 .call("tlpProfileColour", &[json!("performance")])

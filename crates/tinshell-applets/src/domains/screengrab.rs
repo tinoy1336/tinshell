@@ -306,12 +306,14 @@ fn optional_string(args: &[Value], index: usize) -> Result<Option<String>, Apple
 
 pub struct ScreengrabDomain {
     events: Arc<Mutex<Vec<DomainEvent>>>,
+    wake: Option<super::events::WakeFlag>,
 }
 
 impl Default for ScreengrabDomain {
     fn default() -> Self {
         Self {
             events: Arc::new(Mutex::new(Vec::new())),
+            wake: None,
         }
     }
 }
@@ -321,6 +323,7 @@ impl ScreengrabDomain {
         if let Ok(mut events) = self.events.lock() {
             events.push(DomainEvent::new(member, value));
         }
+        super::events::notify_wake(&self.wake);
     }
 }
 
@@ -345,6 +348,14 @@ impl Domain for ScreengrabDomain {
             "stopRecording",
             "expandTilde",
         ]
+    }
+
+    fn attach_wake(&mut self, wake: super::events::WakeFlag) {
+        self.wake = Some(wake);
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
     }
 
     fn take_events(&mut self) -> Vec<DomainEvent> {
@@ -648,8 +659,12 @@ mod tests {
     #[test]
     fn sync_show_dock_pushes_state_change_event_once() {
         let mut domain = ScreengrabDomain::default();
+        let wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        domain.attach_wake(Arc::clone(&wake));
+        assert!(!domain.needs_poll());
         assert!(domain.take_events().is_empty());
         domain.call("syncShowDock", &[json!(false)]).unwrap();
+        assert!(wake.load(std::sync::atomic::Ordering::SeqCst));
         let events = domain.take_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].member, "showDockState");

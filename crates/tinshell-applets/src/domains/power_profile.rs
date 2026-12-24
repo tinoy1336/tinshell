@@ -189,7 +189,12 @@ impl Domain for PowerProfileDomain {
     }
 
     fn attach_wake(&mut self, wake: super::events::WakeFlag) {
-        self.wake = Some(wake);
+        self.wake = Some(wake.clone());
+        profile_probe().set_wake(wake);
+    }
+
+    fn needs_poll(&self) -> bool {
+        false
     }
 
     fn members(&self) -> &'static [&'static str] {

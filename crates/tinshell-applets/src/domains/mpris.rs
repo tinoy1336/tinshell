@@ -355,6 +355,10 @@ impl Domain for MprisDomain {
             inner.probe.set_wake(wake);
         }
     }
+
+    fn needs_poll(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -943,6 +943,10 @@ impl Domain for BluetoothDomain {
         }
     }
 
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
     fn members(&self) -> &'static [&'static str] {
         &[
             "bluetoothEnabledStore.path",

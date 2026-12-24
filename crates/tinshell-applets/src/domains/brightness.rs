@@ -300,6 +300,10 @@ impl Domain for BrightnessDomain {
     fn attach_wake(&mut self, wake: super::events::WakeFlag) {
         self.state.wake = Some(wake);
     }
+
+    fn needs_poll(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
