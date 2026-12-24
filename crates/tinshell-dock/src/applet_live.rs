@@ -1589,27 +1589,37 @@ impl LiveModels {
 
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
         let now = now_ms;
-        let mut deadlines = vec![
-            self.battery.slider.next_deadline_ms(now, config),
-            self.workspaces.slider.next_deadline_ms(now, config),
+        let mut earliest: Option<f64> = None;
+        let mut consider = |deadline: Option<f64>| {
+            if let Some(value) = deadline.filter(|value| value.is_finite()) {
+                earliest = Some(earliest.map_or(value, |current| current.min(value)));
+            }
+        };
+        consider(self.battery.slider.next_deadline_ms(now, config));
+        consider(self.workspaces.slider.next_deadline_ms(now, config));
+        consider(
             self.battery
                 .level_fade
                 .next_frame_ms(now, config.timing.framerate),
+        );
+        consider(
             self.wifi
                 .glyph_fade
                 .next_frame_ms(now, config.timing.framerate),
+        );
+        consider(
             self.bluetooth
                 .glyph_fade
                 .next_frame_ms(now, config.timing.framerate),
-            self.wifi.scan_deadline_ms,
-            self.media.progress_next_ms,
-            self.performance.cpu_smoother.next_deadline_ms(),
-            self.performance.ram_smoother.next_deadline_ms(),
-            self.wifi.down_smoother.next_deadline_ms(),
-            self.wifi.up_smoother.next_deadline_ms(),
-            self.performance.temp_tick.next_deadline_ms(),
-            self.battery.wattage_tick.next_deadline_ms(),
-        ];
+        );
+        consider(self.wifi.scan_deadline_ms);
+        consider(self.media.progress_next_ms);
+        consider(self.performance.cpu_smoother.next_deadline_ms());
+        consider(self.performance.ram_smoother.next_deadline_ms());
+        consider(self.wifi.down_smoother.next_deadline_ms());
+        consider(self.wifi.up_smoother.next_deadline_ms());
+        consider(self.performance.temp_tick.next_deadline_ms());
+        consider(self.battery.wattage_tick.next_deadline_ms());
         for key in [
             "performance",
             "media",
@@ -1622,27 +1632,23 @@ impl LiveModels {
             "overflow",
         ] {
             if let Some(step) = self.step_live(key) {
-                deadlines.push(step.next_deadline_ms(now, config));
+                consider(step.next_deadline_ms(now, config));
             }
         }
         if self.battery.plugged_idle {
-            deadlines.push(Some(now + 1000.0));
+            consider(Some(now + 1000.0));
         }
         if !self.media.playing
             && !self.media.no_player
             && !self.media.idle_overflowed
             && let Some(last) = self.media.last_active_ms
         {
-            deadlines.push(Some(last + config.timing.media_idle_ms.max(0.0)));
+            consider(Some(last + config.timing.media_idle_ms.max(0.0)));
         }
         if self.screengrab.recording {
-            deadlines.push(Some(now + 1000.0 / config.timing.framerate.max(1.0)));
+            consider(Some(now + 1000.0 / config.timing.framerate.max(1.0)));
         }
-        deadlines
-            .into_iter()
-            .flatten()
-            .filter(|value| value.is_finite())
-            .min_by(|a, b| a.total_cmp(b))
+        earliest
     }
 
     fn refresh_performance(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {

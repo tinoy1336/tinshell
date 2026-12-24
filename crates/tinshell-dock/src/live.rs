@@ -1615,22 +1615,20 @@ impl LiveState {
 
     pub fn next_deadline_ms(&self, now_ms: f64, config: &DockConfig) -> Option<f64> {
         let framerate = config.timing.framerate;
-        let mut deadlines = Vec::new();
-        deadlines.push(self.panel.next_deadline_ms(now_ms, framerate));
+        let mut earliest: Option<f64> = None;
+        let mut consider = |deadline: Option<f64>| {
+            if let Some(value) = deadline.filter(|value| value.is_finite()) {
+                earliest = Some(earliest.map_or(value, |current| current.min(value)));
+            }
+        };
+        consider(self.panel.next_deadline_ms(now_ms, framerate));
         for panel in self.closing_panels.values() {
-            deadlines.push(panel.next_deadline_ms(now_ms, framerate));
+            consider(panel.next_deadline_ms(now_ms, framerate));
         }
-        let applets: Vec<f64> = self
-            .applets
-            .values()
-            .filter_map(|applet| applet.next_deadline_ms(now_ms, config))
-            .collect();
-        deadlines
-            .into_iter()
-            .flatten()
-            .chain(applets)
-            .filter(|value| value.is_finite())
-            .min_by(|a, b| a.total_cmp(b))
+        for applet in self.applets.values() {
+            consider(applet.next_deadline_ms(now_ms, config));
+        }
+        earliest
     }
 }
 

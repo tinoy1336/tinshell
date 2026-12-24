@@ -1637,19 +1637,22 @@ impl DockApp {
     /// Earliest timer deadline for the shared loop wait.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         let now = self.host_now_ms as f64;
-        let mut deadlines: Vec<u64> = Vec::new();
+        let mut earliest: Option<u64> = None;
+        let mut push = |deadline: u64| {
+            earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+        };
         if let Some(deadline) = self.clock_deadline_ms {
-            deadlines.push(deadline);
+            push(deadline);
         }
         if self.typed_config.appearance.clock.enabled {
             if let Some(deadline) = self.clock_timeline.next_deadline_ms() {
-                deadlines.push(deadline);
+                push(deadline);
             }
             if let Some(deadline) = self
                 .clock_timeline
                 .next_frame_ms(now, self.typed_config.timing.framerate)
             {
-                deadlines.push(deadline.ceil().max(0.0) as u64);
+                push(deadline.ceil().max(0.0) as u64);
             }
             for deadline in [
                 self.clock_notch_fade
@@ -1660,14 +1663,14 @@ impl DockApp {
             .into_iter()
             .flatten()
             {
-                deadlines.push(deadline.ceil().max(0.0) as u64);
+                push(deadline.ceil().max(0.0) as u64);
             }
         }
         if let Some(deadline) = self
             .fade
             .next_frame_ms(now, self.typed_config.timing.framerate)
         {
-            deadlines.push(deadline.ceil().max(0.0) as u64);
+            push(deadline.ceil().max(0.0) as u64);
         }
         for deadline in [
             self.router.next_deadline_ms(),
@@ -1681,43 +1684,43 @@ impl DockApp {
         .flatten()
         {
             if deadline.is_finite() {
-                deadlines.push(deadline.ceil().max(0.0) as u64);
+                push(deadline.ceil().max(0.0) as u64);
             }
         }
         if let Some(transient) = &self.clock_lanes.transient {
-            deadlines.push(transient.until_ms.ceil().max(0.0) as u64);
+            push(transient.until_ms.ceil().max(0.0) as u64);
         }
         if self.clock_smooth_active(self.host_now_ms) {
             let interval = crate::live::frame_interval_ms(self.typed_config.timing.framerate)
                 .unwrap_or(1_000.0);
-            deadlines.push(
+            push(
                 self.host_now_ms
                     .saturating_add(interval.ceil().max(1.0) as u64),
             );
         }
         if let Some(deadline) = self.backend_poll_deadlines.values().copied().min() {
-            deadlines.push(deadline);
+            push(deadline);
         }
         if let Some(deadline) = self.live_commits.next_deadline_ms() {
-            deadlines.push(deadline);
+            push(deadline);
         }
         if let Some(pending) = &self.pending_capture {
-            deadlines.push(pending.due_ms);
+            push(pending.due_ms);
         }
         if let Some(deadline) = self
             .menu_spinner
             .next_deadline_ms(now, self.typed_config.timing.framerate)
         {
-            deadlines.push(deadline.ceil().max(0.0) as u64);
+            push(deadline.ceil().max(0.0) as u64);
         }
         if let Some(deadline) = self
             .menus
             .scrollbar
             .next_deadline_ms(now, self.typed_config.timing.framerate)
         {
-            deadlines.push(deadline.ceil().max(0.0) as u64);
+            push(deadline.ceil().max(0.0) as u64);
         }
-        deadlines.into_iter().min()
+        earliest
     }
 
     fn clock_is_active(&self) -> bool {
@@ -1792,22 +1795,26 @@ impl DockApp {
             }
         }
         self.sync_panel_growths();
-        let config = self.typed_config.clone();
         if !self.live.panel_opening("battery") {
-            self.models.battery.slider.release_settle_hold(now, &config);
+            self.models
+                .battery
+                .slider
+                .release_settle_hold(now, &self.typed_config);
         }
         if !self.live.panel_opening("workspaces") {
             self.models
                 .workspaces
                 .slider
-                .release_settle_hold(now, &config);
+                .release_settle_hold(now, &self.typed_config);
         }
         self.models.performance.visible = self
             .row
             .entry("performance")
             .is_none_or(|entry| !entry.hidden);
         self.models.battery.visible = self.row.entry("battery").is_none_or(|entry| !entry.hidden);
-        let actions = self.models.tick(&mut self.backend, &config, now_ms);
+        let actions = self
+            .models
+            .tick(&mut self.backend, &self.typed_config, now_ms);
         let actions_changed = !actions.is_empty();
         for action in actions {
             let StepAction::Select { key, step } = action;
