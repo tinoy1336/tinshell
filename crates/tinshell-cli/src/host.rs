@@ -330,6 +330,7 @@ fn host_env_pairs(set: &[String], name: &str, paths: &Paths) -> Vec<(String, Str
         "TINSHELL_RUN_DIR",
         "TINSHELL_GREETER_DIR",
         "TINSHELL_SPLASH_DIR",
+        "TINSHELL_GPU_IMAGES",
         "TINSHELL_APPLETS_SOCKET",
         "TINSHELL_DEBUG_LOG_DIR",
         "TINSHELL_ROUTE_LOCK_DIR",
@@ -1808,6 +1809,9 @@ fn serve_host(set: &[String], instance: &str, extra_argv: &[String]) -> Result<(
         quit: false,
     };
     let logger = Logger::new("[host]");
+    if resident && tinshell_ui::image::warm_gpu_images() {
+        logger.log("gpu image warm-up started");
+    }
     for app in CANONICAL_ORDER {
         if !state.set.iter().any(|member| member == app) {
             continue;

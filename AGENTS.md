@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1968 tests across 81 suites, with 3 harness crate tests.
+passes 1974 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -148,15 +148,18 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
   texture caching, sampling and compositing where the result stays identical to
   the Cairo reference. Avoid per-frame CPU rasterization for animated elements
   where a GPU path or cached texture is pixel-identical. `tinshell-ui::image`
-  has an opt-in Vulkan compute path for large surface scaling, gated by
-  `TINSHELL_GPU_IMAGES=1` (source area of at least 512x512 pixels) or `=all` for exactness
-  checks. It reproduces Cairo's default GOOD filter: pixman bilinear for scale
-  up to 1.333 and Cairo's separable box convolution for larger downscales,
-  including the fixed-point matrix conversion and a 1/256 pixel compositing
-  nudge so Cairo's mask rounding matches a scaled pattern. The shader writes a
-  temporary ARGB32 surface that Cairo composites through the normal path; any
-  unsupported matrix, format, size or adapter falls back to Cairo. Device and
-  buffers initialize lazily on the first eligible image.
+  has a Vulkan compute path for large surface scaling, enabled by default.
+  `TINSHELL_GPU_IMAGES=0` or `off` disables it, `=1`, `on`, `true` or `yes`
+  keeps the 512x512 source-area threshold, and `=all` drops the threshold for
+  exactness checks. It reproduces Cairo's default GOOD filter: pixman bilinear
+  for scale up to 1.333 and Cairo's separable box convolution for larger
+  downscales, including the fixed-point matrix conversion and a 1/256 pixel
+  compositing nudge so Cairo's mask rounding matches a scaled pattern. The
+  shader writes a temporary ARGB32 surface that Cairo composites through the
+  normal path. Resident host startup warms the wgpu device and pipelines on a
+  background thread, and an eligible image arriving before warm-up completes
+  falls back to Cairo. Any unsupported matrix, format, size or adapter, and any
+  init, shader or device error, falls back to Cairo.
 - GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. The Rust layout
   and style engine reproduces the measured geometry, colours, text metrics and
   decorations of every surface.
@@ -537,8 +540,9 @@ Instance rules:
   `MOZ_ENABLE_WAYLAND=1`, `_JAVA_AWT_WM_NONREPARENTING=1`, Mesa EGL vendor,
   AMD Vulkan ICD and `GSK_RENDERER=gl` for the GTK reference path), plus
   `TINSHELL_HOST_SET`, `TINSHELL_HOST_INSTANCE`, `TINSHELL_SHELL` when the set
-  has an eager member, `TINSHELL_HOME` and `TINSHELL_CRASH_LOG`. Extra argv after
-  the set is forwarded to the entry's `main()`.
+  has an eager member, `TINSHELL_HOME`, `TINSHELL_CRASH_LOG` and
+  `TINSHELL_GPU_IMAGES` when set. Extra argv after the set is forwarded to the
+  entry's `main()`.
 - Host surfaces derive their buffer scale from the Wayland outputs: a 2x
   output receives `wl_surface.set_buffer_scale(2)` and pixel-doubled shm
   buffers, and a live scale change updates existing windows and rerenders them.

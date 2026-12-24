@@ -7,6 +7,8 @@ use std::path::Path;
 use cairo::{Format, ImageSurface};
 use tinshell_draw::{Canvas, Rect};
 
+pub use crate::gpu_image::warm_gpu_images;
+
 /// Image decode or load failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {

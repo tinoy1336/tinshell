@@ -1263,6 +1263,7 @@ dependencies = [
  "tinshell-promptd",
  "tinshell-services",
  "tinshell-theme",
+ "tinshell-ui",
  "tinshell-window",
 ]
 

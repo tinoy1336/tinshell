@@ -3,11 +3,13 @@
 //! Cairo's image compositor maps a surface pattern onto the CPU rasterizer.
 //! This module reproduces the same fixed-point sampling in a WGSL compute
 //! shader and writes the sampled pixels into a temporary Cairo surface that
-//! the caller composites through the normal Cairo path. Enabled only by
-//! `TINSHELL_GPU_IMAGES=1`; any unsupported case falls back to Cairo.
+//! the caller composites through the normal Cairo path. Enabled by default;
+//! `TINSHELL_GPU_IMAGES=0` or `off` disables it and `=all` drops the source
+//! size threshold for exactness checks. Any init, shader, device or unsupported
+//! case falls back to Cairo.
 
-use std::sync::Mutex;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 
 use cairo::{Format, ImageSurface, Matrix};
@@ -16,6 +18,7 @@ use crate::{Canvas, Rect};
 
 /// Environment switch for the GPU image sampling path.
 const GPU_IMAGES_ENV: &str = "TINSHELL_GPU_IMAGES";
+const SHADER_SOURCE: &str = include_str!("gpu_image.wgsl");
 const MIN_SOURCE_PIXELS: i64 = 512 * 512;
 const MAX_TEMP_PIXELS: i64 = 16 * 1024 * 1024;
 const PARAMS_BYTES: u64 = 8192;
@@ -90,19 +93,25 @@ impl Affine {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
     Off,
     LargeSources,
     All,
 }
 
-fn gate() -> Gate {
-    match std::env::var(GPU_IMAGES_ENV).ok().as_deref() {
+fn parse_gate(value: Option<&str>) -> Gate {
+    match value.map(str::trim) {
+        None => Gate::LargeSources,
         Some("all") => Gate::All,
+        Some("0" | "off" | "false" | "no" | "disabled") => Gate::Off,
         Some("1" | "true" | "on" | "yes") => Gate::LargeSources,
-        _ => Gate::Off,
+        Some(_) => Gate::Off,
     }
+}
+
+fn gate() -> Gate {
+    parse_gate(std::env::var(GPU_IMAGES_ENV).ok().as_deref())
 }
 
 fn fixed_from_double(value: f64, magic: f64) -> i32 {
@@ -384,6 +393,13 @@ fn sampler_params(
     })
 }
 
+fn pop_error_scopes(device: &wgpu::Device) -> bool {
+    let internal = block_on(device.pop_error_scope());
+    let out_of_memory = block_on(device.pop_error_scope());
+    let validation = block_on(device.pop_error_scope());
+    internal.is_none() && out_of_memory.is_none() && validation.is_none()
+}
+
 struct DeviceState {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -394,12 +410,28 @@ struct DeviceState {
     output: Option<wgpu::Buffer>,
     readback: Option<wgpu::Buffer>,
     params: wgpu::Buffer,
+    faulted: Arc<AtomicBool>,
 }
 
 impl DeviceState {
-    fn new() -> Option<Self> {
+    fn new_guarded() -> Option<Self> {
+        Self::new_with_shader_guarded(wgpu::Backends::VULKAN, SHADER_SOURCE)
+    }
+
+    fn new_with_shader_guarded(
+        backends: wgpu::Backends,
+        shader_source: &'static str,
+    ) -> Option<Self> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::new_with_shader(backends, shader_source)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn new_with_shader(backends: wgpu::Backends, shader_source: &'static str) -> Option<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends,
             ..Default::default()
         });
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -417,9 +449,18 @@ impl DeviceState {
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         }))
         .ok()?;
+        let faulted = Arc::new(AtomicBool::new(false));
+        let handler_faulted = Arc::clone(&faulted);
+        device.on_uncaptured_error(Arc::new(move |error| {
+            handler_faulted.store(true, Ordering::Release);
+            eprintln!("[gpu-images] device error, using Cairo: {error}");
+        }));
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(wgpu::ErrorFilter::Internal);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tinshell-gpu-image"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_image.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tinshell-gpu-image"),
@@ -479,6 +520,9 @@ impl DeviceState {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        if !pop_error_scopes(&device) || faulted.load(Ordering::Acquire) {
+            return None;
+        }
         Some(Self {
             device,
             queue,
@@ -489,6 +533,7 @@ impl DeviceState {
             output: None,
             readback: None,
             params,
+            faulted,
         })
     }
 
@@ -512,6 +557,28 @@ impl DeviceState {
     }
 
     fn run(
+        &mut self,
+        surface: &ImageSurface,
+        params: &SamplerParams,
+        temp_width: i32,
+        temp_height: i32,
+    ) -> Option<Vec<u8>> {
+        if self.faulted.load(Ordering::Acquire) {
+            return None;
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let result = self.run_scoped(surface, params, temp_width, temp_height);
+        let scoped_ok = pop_error_scopes(&self.device);
+        if !scoped_ok || self.faulted.load(Ordering::Acquire) {
+            self.faulted.store(true, Ordering::Release);
+            return None;
+        }
+        result
+    }
+
+    fn run_scoped(
         &mut self,
         surface: &ImageSurface,
         params: &SamplerParams,
@@ -648,10 +715,53 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 static GPU: OnceLock<Option<Mutex<DeviceState>>> = OnceLock::new();
+static WARMING: AtomicBool = AtomicBool::new(false);
 
 fn device_state() -> Option<&'static Mutex<DeviceState>> {
-    GPU.get_or_init(|| DeviceState::new().map(Mutex::new))
+    if WARMING.load(Ordering::Acquire) {
+        return GPU.get().and_then(Option::as_ref);
+    }
+    GPU.get_or_init(|| DeviceState::new_guarded().map(Mutex::new))
         .as_ref()
+}
+
+struct WarmingGuard;
+
+impl Drop for WarmingGuard {
+    fn drop(&mut self) {
+        WARMING.store(false, Ordering::Release);
+    }
+}
+
+fn warm_gpu_images_for(gate: Gate) -> bool {
+    if gate == Gate::Off || GPU.get().is_some() {
+        return false;
+    }
+    if WARMING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("gpu-image-warm".to_string())
+        .spawn(|| {
+            let _guard = WarmingGuard;
+            let state = DeviceState::new_guarded().map(Mutex::new);
+            if state.is_none() {
+                eprintln!("[gpu-images] unavailable, using Cairo image scaling");
+            }
+            let _ = GPU.set(state);
+        });
+    if spawned.is_err() {
+        WARMING.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Start background wgpu device initialization so the first eligible image does
+/// not pay device creation on a frame deadline. Returns true when a warm-up was
+/// started; disabled gates do nothing.
+pub fn warm_gpu_images() -> bool {
+    warm_gpu_images_for(gate())
 }
 
 pub(crate) fn try_paint_region(
@@ -750,7 +860,11 @@ fn try_paint_region_with(
     let Ok(mut state) = state.lock() else {
         return false;
     };
-    let Some(bytes) = state.run(surface, &params, temp_width, temp_height) else {
+    let Some(bytes) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.run(surface, &params, temp_width, temp_height)
+    }))
+    .ok()
+    .flatten() else {
         return false;
     };
     let Ok(mut temp) = ImageSurface::create(Format::ARgb32, temp_width, temp_height) else {
@@ -822,6 +936,56 @@ mod tests {
         ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride).unwrap()
     }
 
+    #[test]
+    fn unsupported_surface_format_falls_back_to_cairo() {
+        let surface = ImageSurface::create(Format::Rgb24, 24, 20).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            cr.set_source_rgba(0.2, 0.4, 0.8, 1.0);
+            let _ = cr.paint();
+        }
+        surface.flush();
+        let dest = Rect::new(2.0, 1.0, 16.0, 12.0);
+        let source = Rect::new(0.0, 0.0, 24.0, 20.0);
+        let paint = |gpu: bool| -> Vec<u8> {
+            let (target, cr) = Canvas::new_surface(24, 20).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(crate::Paint::new(0.0, 0.0, 0.0, 0.0));
+            if gpu {
+                assert!(!try_paint_region_with(
+                    &canvas,
+                    &surface,
+                    source,
+                    dest,
+                    1.0,
+                    |_| true
+                ));
+                crate::image::paint_image_region(&canvas, &surface, source, dest, 1.0);
+            } else {
+                let sx = source.width / dest.width;
+                let sy = source.height / dest.height;
+                let pattern = cairo::SurfacePattern::create(&surface);
+                pattern.set_extend(cairo::Extend::Pad);
+                pattern.set_matrix(Matrix::new(
+                    sx,
+                    0.0,
+                    0.0,
+                    sy,
+                    source.x - dest.x * sx,
+                    source.y - dest.y * sy,
+                ));
+                crate::image::paint_pattern(&canvas, &pattern, dest, 1.0);
+            }
+            target.flush();
+            let mut bytes = Vec::new();
+            target
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        assert_eq!(paint(true), paint(false));
+    }
+
     fn render(reference: bool, sw: i32, sh: i32, dest: Rect, scale: f64, alpha: f64) -> Vec<u8> {
         let surface = source_surface(sw, sh);
         let target_width = ((dest.x + dest.width) * scale + 4.0) as i32;
@@ -859,9 +1023,110 @@ mod tests {
         bytes
     }
 
+    fn wait_for_device() -> Option<&'static Mutex<DeviceState>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(state) = device_state() {
+                return Some(state);
+            }
+            if !WARMING.load(Ordering::Acquire) && GPU.get().is_some() {
+                return None;
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn gate_parses_default_enabled_off_and_all() {
+        assert_eq!(parse_gate(None), Gate::LargeSources);
+        assert_eq!(parse_gate(Some("1")), Gate::LargeSources);
+        assert_eq!(parse_gate(Some("on")), Gate::LargeSources);
+        assert_eq!(parse_gate(Some(" true ")), Gate::LargeSources);
+        assert_eq!(parse_gate(Some("all")), Gate::All);
+        for off in ["0", "off", "false", "no", "disabled", "unexpected"] {
+            assert_eq!(parse_gate(Some(off)), Gate::Off, "value {off}");
+        }
+    }
+
+    #[test]
+    fn warm_up_initializes_the_device_in_the_background() {
+        assert!(!warm_gpu_images_for(Gate::Off));
+        warm_gpu_images_for(Gate::LargeSources);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while WARMING.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!WARMING.load(Ordering::Acquire), "warm-up did not finish");
+        assert!(GPU.get().is_some(), "warm-up did not store a device state");
+    }
+
+    #[test]
+    fn shader_failure_falls_back_to_cairo_without_panicking() {
+        assert!(
+            DeviceState::new_with_shader_guarded(wgpu::Backends::VULKAN, "not valid wgsl")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_adapter_returns_none_for_cairo_fallback() {
+        assert!(
+            DeviceState::new_with_shader_guarded(wgpu::Backends::empty(), SHADER_SOURCE).is_none()
+        );
+    }
+
+    #[test]
+    fn unsupported_transform_paints_the_same_pixels_as_cairo() {
+        let surface = source_surface(80, 60);
+        let dest = Rect::new(4.0, 3.0, 30.0, 20.0);
+        let source = Rect::new(0.0, 0.0, 80.0, 60.0);
+        let paint = |gpu: bool| -> Vec<u8> {
+            let (target, cr) = Canvas::new_surface(60, 50).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(crate::Paint::new(0.0, 0.0, 0.0, 0.0));
+            cr.translate(10.0, 8.0);
+            cr.rotate(0.2);
+            if gpu {
+                assert!(!try_paint_region_with(
+                    &canvas,
+                    &surface,
+                    source,
+                    dest,
+                    0.75,
+                    |_| true
+                ));
+                crate::image::paint_image_region(&canvas, &surface, source, dest, 0.75);
+            } else {
+                let sx = source.width / dest.width;
+                let sy = source.height / dest.height;
+                let pattern = cairo::SurfacePattern::create(&surface);
+                pattern.set_extend(cairo::Extend::Pad);
+                pattern.set_matrix(Matrix::new(
+                    sx,
+                    0.0,
+                    0.0,
+                    sy,
+                    source.x - dest.x * sx,
+                    source.y - dest.y * sy,
+                ));
+                crate::image::paint_pattern(&canvas, &pattern, dest, 0.75);
+            }
+            target.flush();
+            let mut bytes = Vec::new();
+            target
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        assert_eq!(paint(true), paint(false));
+    }
+
     #[test]
     fn gpu_sampling_matches_cairo_for_bilinear_and_box_downscales() {
-        if device_state().is_none() {
+        if wait_for_device().is_none() {
             return;
         }
         let cases = [

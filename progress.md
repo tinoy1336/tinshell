@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1968 tests across 81 suites, with 3 harness crate tests.
+  passes 1974 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -44,16 +44,20 @@
   80,000 pixels and `cosmic-text` on 17,479 of 240,000 pixels. `wgpu` 27.0.1
   offscreen rendering works on the AMD iGPU and is limited to texture caching,
   sampling and compositing where pixels stay identical to Cairo. `tinshell-ui`
-  has an opt-in Vulkan compute path for large image scaling
-  (`TINSHELL_GPU_IMAGES=1` for source area of at least 512x512 pixels, `all` for exactness
-  checks), reproducing Cairo's GOOD filter (pixman bilinear or separable box
+  has a Vulkan compute path for large image scaling, enabled by default;
+  `TINSHELL_GPU_IMAGES=0` or `off` disables it, `=1`, `on`, `true` or `yes`
+  keeps the 512x512 source-area threshold, and `=all` drops it for exactness
+  checks. It reproduces Cairo's GOOD filter (pixman bilinear or separable box
   convolution) in fixed-point integer arithmetic. Measured on the AMD Radeon
   890M: 1920x1080 to 1340x752 scaling dropped from 16.33 ms to 3.01 ms wall and
   16.5 ms to 2.0 ms CPU per frame (iGPU busy 10% to 24%), and 1000x750 to
-  666x500 from 5.35 ms to 0.69 ms; small upscales stay on Cairo. The GPU path
-  matches Cairo zero-diff in unit tests across bilinear, box, fractional-edge
-  and alpha cases, and `TINSHELL_GPU_IMAGES=all harness/tests/pixel-oracle.sh`
-  passes all 369 captured references.
+  666x500 from 5.35 ms to 0.69 ms; small upscales stay on Cairo. Resident host
+  startup warms the wgpu device and pipelines on a background thread; an image
+  before warm-up completes and any init, shader, device or unsupported case
+  falls back to Cairo. The GPU path matches Cairo zero-diff in unit tests
+  across bilinear, box, fractional-edge and alpha cases, and both
+  `harness/tests/pixel-oracle.sh` and `TINSHELL_GPU_IMAGES=all
+  harness/tests/pixel-oracle.sh` pass all 369 captured references.
 - Layout and styles: Rust layout and style engine without GTK. The style and
   layout engine reproduces measured geometry, colours, text metrics and
   decorations from the reference surfaces.

@@ -29,9 +29,12 @@ baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`). The
 measured Cairo-to-OpenGL delta on the files card is 16,411 of 52,800 pixels,
 from antialiasing and alpha 128 versus 127, and is an internal GTK rendering
 detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with zero
-differing pixels and no tolerances. The optional `TINSHELL_GPU_IMAGES` Vulkan
-compute path reproduces Cairo's GOOD filter fixed-point sampling and passes all
-captured references with zero differing pixels.
+differing pixels and no tolerances. The `TINSHELL_GPU_IMAGES` Vulkan compute
+path is enabled by default (`=0` or `off` disables it, `=all` drops the source
+threshold for exactness checks), warms its device at resident host startup with
+Cairo fallback on warm-up miss or failure, reproduces Cairo's GOOD filter
+fixed-point sampling, and passes all captured references with zero differing
+pixels in default and `=all` runs.
 
 ## Verification evidence
 
@@ -108,7 +111,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1968 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1974 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
