@@ -1790,6 +1790,10 @@ impl DockApp {
             let mut state = self.clock_timeline.advance(now, active, &self.typed_config);
             state.panel_toggled = self.clock.panel_toggled;
             state.cursor_in_overflow = self.clock.cursor_in_overflow;
+            state.notch = self.clock.notch.take();
+            state.notch_layers = self.clock.notch_layers.take();
+            state.text_layers = self.clock.text_layers.take();
+            state.recording_pulse = self.clock.recording_pulse;
             self.clock = state;
         } else {
             self.clock_deadline_ms = None;

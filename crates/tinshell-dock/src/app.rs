@@ -444,19 +444,15 @@ impl DockApp {
             match key.as_str() {
                 "volume" | "brightness" => self.refresh_applet_backend(&key, now_ms),
                 group => {
-                    let config = self.typed_config.clone();
-                    let panel_open = self.live.panel.name.clone();
-                    let panel_closing = panel_open
-                        .as_deref()
-                        .filter(|name| self.live.is_closing(name))
-                        .map(str::to_string);
+                    let panel_open = self.live.panel.name.as_deref();
+                    let panel_closing = panel_open.filter(|name| self.live.is_closing(name));
                     self.models.refresh_group(
                         &mut self.backend,
-                        &config,
+                        &self.typed_config,
                         group,
                         now_ms,
-                        panel_open.as_deref(),
-                        panel_closing.as_deref(),
+                        panel_open,
+                        panel_closing,
                     );
                 }
             }
@@ -1222,54 +1218,61 @@ impl DockApp {
     /// Compare readings against the dial lanes and arm transient readouts.
     pub fn update_clock_readouts(&mut self, now_ms: u64) {
         let now = now_ms as f64;
-        let config = self.typed_config.clone();
         let readout_mode = self.row.mode() != OverflowMode::Show;
         let mut changed = false;
         if readout_mode {
-            if let Some(applet) = self.live.applet("volume").cloned() {
-                let device = applet.available.then(|| applet.kind.clone());
-                let swapped =
-                    self.clock_lanes.volume_seen && device != self.clock_lanes.volume_device;
-                self.clock_lanes.volume_device = device;
-                if applet.available {
+            let volume = self
+                .live
+                .applet("volume")
+                .map(|applet| (applet.available, applet.reading, applet.kind.clone()));
+            if let Some((available, reading, kind)) = volume {
+                let device = available.then_some(kind.as_str());
+                let swapped = self.clock_lanes.volume_seen
+                    && device != self.clock_lanes.volume_device.as_deref();
+                if available {
+                    if self.clock_lanes.volume_device.as_deref() != Some(kind.as_str()) {
+                        self.clock_lanes.volume_device = Some(kind.clone());
+                    }
                     self.clock_lanes.volume_seen = true;
                     let colour = {
-                        let kind = SpeakerKind::parse(&applet.kind).unwrap_or(SpeakerKind::Speaker);
-                        let by_type: BTreeMap<String, crate::config::ConfigColour> =
-                            config.appearance.ring_colours.volume_by_type.clone();
-                        by_type
+                        let kind = SpeakerKind::parse(&kind).unwrap_or(SpeakerKind::Speaker);
+                        let colours = &self.typed_config.appearance.ring_colours;
+                        colours
+                            .volume_by_type
                             .get(kind.as_str())
                             .copied()
-                            .unwrap_or(config.appearance.ring_colours.volume)
+                            .unwrap_or(colours.volume)
                     };
                     if swapped {
                         self.clock_timeline.show_readout(
-                            applet.reading,
+                            reading,
                             ReadoutSource::Volume,
                             now,
-                            &config,
+                            &self.typed_config,
                         );
-                        self.clock_lanes.volume_baseline = Some(applet.reading);
+                        self.clock_lanes.volume_baseline = Some(reading);
                         changed = true;
-                    } else if self.clock_lanes.volume_baseline != Some(applet.reading) {
+                    } else if self.clock_lanes.volume_baseline != Some(reading) {
                         let first = self.clock_lanes.volume_baseline.is_none();
-                        self.clock_lanes.volume_baseline = Some(applet.reading);
+                        self.clock_lanes.volume_baseline = Some(reading);
                         if !first {
                             self.clock_timeline.show_readout(
-                                applet.reading,
+                                reading,
                                 ReadoutSource::Volume,
                                 now,
-                                &config,
+                                &self.typed_config,
                             );
                             self.arm_clock_transient(
                                 ReadoutSource::Volume,
-                                applet.reading,
+                                reading,
                                 colour,
                                 now_ms,
                             );
                             changed = true;
                         }
                     }
+                } else if self.clock_lanes.volume_device.is_some() {
+                    self.clock_lanes.volume_device = None;
                 }
             }
             if let Some(applet) = self.live.applet("brightness") {
@@ -1283,12 +1286,13 @@ impl DockApp {
                             reading,
                             ReadoutSource::Brightness,
                             now,
-                            &config,
+                            &self.typed_config,
                         );
+                        let colour = self.typed_config.appearance.ring_colours.brightness;
                         self.arm_clock_transient(
                             ReadoutSource::Brightness,
                             reading,
-                            config.appearance.ring_colours.brightness,
+                            colour,
                             now_ms,
                         );
                         changed = true;
@@ -1296,22 +1300,23 @@ impl DockApp {
                 }
             }
             let charged =
-                tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status)
-                    .map(str::to_string);
-            if let Some(previous) = self.clock_lanes.last_ac.clone()
-                && let Some(current) = charged.as_deref()
+                tinshell_applets::domains::battery::battery_ac_state(&self.models.battery.status);
+            if let Some(previous) = self.clock_lanes.last_ac.as_deref()
+                && let Some(current) = charged
                 && current != previous
             {
                 self.clock_timeline.show_readout(
                     self.models.battery.percentage,
                     ReadoutSource::Battery,
                     now,
-                    &config,
+                    &self.typed_config,
                 );
                 changed = true;
             }
-            if let Some(current) = charged {
-                self.clock_lanes.last_ac = Some(current);
+            if let Some(current) = charged
+                && self.clock_lanes.last_ac.as_deref() != Some(current)
+            {
+                self.clock_lanes.last_ac = Some(current.to_string());
             }
         }
         self.advance_clock_notch_values(now_ms);
@@ -1339,59 +1344,101 @@ impl DockApp {
         let mut state = self.clock_timeline.sample();
         state.panel_toggled = self.clock.panel_toggled;
         state.cursor_in_overflow = self.clock.cursor_in_overflow;
-        state.notch = self.clock.notch.clone();
+        state.notch = self.clock.notch.take();
+        state.notch_layers = self.clock.notch_layers.take();
+        state.text_layers = self.clock.text_layers.take();
+        state.recording_pulse = self.clock.recording_pulse;
         let identity = match self.clock_timeline.readout_source() {
             Some(source) => DialTextIdentity::Readout(source),
             None => DialTextIdentity::Time,
         };
-        let lines = match state.readout.clone() {
-            Some(readout) => vec![readout],
-            None => match config.appearance.clock.digital_layout {
-                crate::config::ClockLayout::OneLine => {
-                    vec![format!("{}:{}", state.time.hh, state.time.mm)]
-                }
-                crate::config::ClockLayout::Stacked => {
-                    vec![state.time.hh.clone(), state.time.mm.clone()]
-                }
-            },
-        };
-        let text_state = DialTextState { lines, identity };
-        if self
+        let layout = self.typed_config.appearance.clock.digital_layout;
+        let same_identity = self
             .clock_text_fade
             .incoming()
-            .is_some_and(|current| current.identity == identity)
-        {
-            self.clock_text_fade.replace_state(text_state);
+            .is_some_and(|current| current.identity == identity);
+        let same_lines = same_identity
+            && self.clock_text_fade.incoming().is_some_and(|current| {
+                match state.readout.as_deref() {
+                    Some(readout) => current.lines.len() == 1 && current.lines[0] == readout,
+                    None => match layout {
+                        crate::config::ClockLayout::OneLine => {
+                            current.lines.len() == 1
+                                && one_line_matches(
+                                    &current.lines[0],
+                                    &state.time.hh,
+                                    &state.time.mm,
+                                )
+                        }
+                        crate::config::ClockLayout::Stacked => {
+                            current.lines.len() == 2
+                                && current.lines[0] == state.time.hh
+                                && current.lines[1] == state.time.mm
+                        }
+                    },
+                }
+            });
+        let build_lines = |state: &ClockState| -> Vec<String> {
+            match state.readout.as_deref() {
+                Some(readout) => vec![readout.to_string()],
+                None => match layout {
+                    crate::config::ClockLayout::OneLine => {
+                        vec![format!("{}:{}", state.time.hh, state.time.mm)]
+                    }
+                    crate::config::ClockLayout::Stacked => {
+                        vec![state.time.hh.clone(), state.time.mm.clone()]
+                    }
+                },
+            }
+        };
+        let fade_anim = self.typed_config.timing.fade_anim;
+        let fade_easing = self.typed_config.timing.fade_easing;
+        let mut rebuild_text = state.text_layers.is_none() || self.clock_text_fade.is_animating();
+        if same_identity {
+            if !same_lines {
+                let lines = build_lines(&state);
+                self.clock_text_fade
+                    .replace_state(DialTextState { lines, identity });
+                rebuild_text = true;
+            }
         } else {
+            let lines = build_lines(&state);
             self.clock_text_fade.set_state(
-                text_state,
+                DialTextState { lines, identity },
                 now,
-                config.timing.fade_anim,
-                config.timing.fade_easing,
+                fade_anim,
+                fade_easing,
             );
+            rebuild_text = true;
         }
-        self.clock_text_fade.advance(now);
+        if self.clock_text_fade.is_animating() {
+            self.clock_text_fade.advance(now);
+            rebuild_text = true;
+        }
         self.clock = state;
         self.update_clock_dial(now);
-        self.clock.text_layers = Some(
-            self.clock_text_fade
-                .layers()
-                .into_iter()
-                .map(|(state, alpha)| TextLayer {
-                    lines: state.lines,
-                    alpha,
-                })
-                .collect(),
-        );
+        if rebuild_text {
+            self.clock.text_layers = Some(
+                self.clock_text_fade
+                    .layers()
+                    .into_iter()
+                    .map(|(state, alpha)| TextLayer {
+                        lines: state.lines,
+                        alpha,
+                    })
+                    .collect(),
+            );
+        }
     }
 
     /// Publish the dial rim bands for the current mode and transient lane.
     pub fn update_clock_dial(&mut self, now_ms: f64) {
-        let config = self.typed_config.clone();
         let readout_mode = self.row.mode() != OverflowMode::Show;
         if !readout_mode {
-            self.clock.notch = None;
-            self.clock.notch_layers = None;
+            if self.clock.notch.is_some() || self.clock.notch_layers.is_some() {
+                self.clock.notch = None;
+                self.clock.notch_layers = None;
+            }
             return;
         }
         let transient = self
@@ -1426,7 +1473,7 @@ impl DockApp {
                 None
             };
             let bands = crate::live_draw::battery_bands(
-                &config,
+                &self.typed_config,
                 percentage,
                 &self.models.battery.status,
                 cap,
@@ -1436,36 +1483,49 @@ impl DockApp {
             .collect();
             (value, bands)
         };
-        let run_state = NotchRunState {
-            value,
-            bands: bands.clone(),
-        };
-        if self
-            .clock_notch_fade
-            .incoming()
-            .is_some_and(|current| current.bands == bands)
-        {
-            self.clock_notch_fade.replace_state(run_state);
+        let incoming = self.clock_notch_fade.incoming();
+        let bands_same = incoming.is_some_and(|current| current.bands == bands);
+        let value_same = incoming.is_some_and(|current| current.value.to_bits() == value.to_bits());
+        let fade_anim = self.typed_config.timing.fade_anim;
+        let fade_easing = self.typed_config.timing.fade_easing;
+        let mut rebuild = self.clock.notch_layers.is_none() || self.clock_notch_fade.is_animating();
+        if bands_same {
+            if !value_same {
+                self.clock_notch_fade.replace_state(NotchRunState {
+                    value,
+                    bands: bands.clone(),
+                });
+                rebuild = true;
+            }
         } else {
             self.clock_notch_fade.set_state(
-                run_state,
+                NotchRunState {
+                    value,
+                    bands: bands.clone(),
+                },
                 now_ms,
-                config.timing.fade_anim,
-                config.timing.fade_easing,
+                fade_anim,
+                fade_easing,
+            );
+            rebuild = true;
+        }
+        if self.clock_notch_fade.is_animating() {
+            self.clock_notch_fade.advance(now_ms);
+            rebuild = true;
+        }
+        if rebuild {
+            self.clock.notch_layers = Some(
+                self.clock_notch_fade
+                    .layers()
+                    .into_iter()
+                    .map(|(run, alpha)| NotchLayer {
+                        value: run.value,
+                        bands: run.bands,
+                        alpha,
+                    })
+                    .collect(),
             );
         }
-        self.clock_notch_fade.advance(now_ms);
-        self.clock.notch_layers = Some(
-            self.clock_notch_fade
-                .layers()
-                .into_iter()
-                .map(|(run, alpha)| NotchLayer {
-                    value: run.value,
-                    bands: run.bands,
-                    alpha,
-                })
-                .collect(),
-        );
         self.clock.notch = Some((value, bands));
     }
 
@@ -2607,6 +2667,14 @@ fn hash_axis<H: Hasher>(hasher: &mut H, axis: crate::layout::Axis) {
         crate::layout::Axis::Y => 1u8,
     };
     tag.hash(hasher);
+}
+
+fn one_line_matches(existing: &str, hh: &str, mm: &str) -> bool {
+    let bytes = existing.as_bytes();
+    bytes.len() == hh.len() + 1 + mm.len()
+        && bytes.starts_with(hh.as_bytes())
+        && bytes.get(hh.len()) == Some(&b':')
+        && &bytes[hh.len() + 1..] == mm.as_bytes()
 }
 
 fn hash_row_align<H: Hasher>(hasher: &mut H, align: crate::layout::RowAlign) {
