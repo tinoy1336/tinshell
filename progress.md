@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1949 tests across 81 suites, with 3 harness crate tests.
+  passes 1961 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`e9292ba9a387edf1b9b8ac71cd4df3af7495384210b684d6386b149a1ca2309f`, 461
+  (`715842ce2dfae07bc3d8199391bf49898d0023bd4f2dfc55a369966b858c95a6`, 461
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1949
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1961
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -133,6 +133,14 @@
   reported `tinshell-boot: artifacts current - skipping warm`, all three dock
   layers mapped at 234x140, 560x296 and 160x160, position top-right and overflow
   mode auto preserved, dock and promptd pings answering, and a clean journal.
+- Live applet panel rings retract and expand on the open and close timelines
+  even when the selected circle stays at the dock origin: same-glyph option 0
+  step panels keep the glyph opaque while the ring fill follows panel growth,
+  and continuous panels with a stationary target follow growth instead of the
+  degenerate zero travel distance. Frame-stepped host, live model and pixel
+  tests cover four-option panels on option 0 across dock positions, moving
+  selections and continuous values at the origin; captured reference frames
+  keep the legacy ring fill.
 - Dock pill layers anchor the row axis at the start edge with the live start
   margin; band resizes stage the start margin until the new-size buffer commit,
   so top-right hover reveal keeps the compact content anchored with no

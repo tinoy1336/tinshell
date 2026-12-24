@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1949 tests across 81 suites, with 3 harness crate tests.
+passes 1961 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,7 +121,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 461 source files
-  (`e9292ba9a387edf1b9b8ac71cd4df3af7495384210b684d6386b149a1ca2309f`);
+  (`715842ce2dfae07bc3d8199391bf49898d0023bd4f2dfc55a369966b858c95a6`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -952,7 +952,11 @@ Dock and applets:
   touch or tablet auto-close, leave grace and applet switching run the same
   cubic ease-in close timeline. Live step panels paint option glyphs at full
   opacity under a clip shaped to the rounded leading pill cap, while captured
-  opening frames keep the v1 fade and flat reveal edge. Clock tick cross-fades
+  opening frames keep the v1 fade and flat reveal edge. Live panel rings retract
+  and expand with panel growth even when the selected circle stays on option 0
+  or the continuous target equals the dock origin; the same-glyph option 0 keeps
+  its glyph opaque while the ring animates, and reference frames keep the
+  legacy fill. Clock tick cross-fades
   composite layer shadows and colours without an idle underlay on lit ticks.
   External openers, notifiers, route calls and hyprctl calls go through an
   injected runner, which tests replace with a recording fake. Status-driven
