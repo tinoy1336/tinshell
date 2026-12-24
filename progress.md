@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1930 tests across 81 suites, with 3 harness crate tests.
+  passes 1948 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`, 460
+  (`b298e510229d4922d135d6e656820e8b0d6d767d924ba0a7f7639a90457b426c`, 461
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,16 +102,34 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1930
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1948
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
   `scripts/check-scripts.sh` (60
   scripts), `scripts/tests/run.sh` (19 tests), `scripts/check-paths.py` (0 hits
-  in 645 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
+  in 646 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
   `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
+- Dock, launcher and notifications UI fixes: selected applet steps keep the
+  panel open, wifi and bluetooth panels pin open while their menu is on screen
+  and close with the menu, overflow mode steps stay open and move mode animates
+  the panel closed; live step option glyphs appear without opacity fade under a
+  curved leading-cap mask while captured opening frames keep the v1 reference
+  painting; clock notch cross-fades scale layer shadows, skip the idle underlay
+  on lit ticks and use the overflow clock fade once. Dock external commands,
+  openers, notifiers, route calls and hyprctl go through an injected runner so
+  unit tests spawn no desktop services and screengrab folder expansion uses the
+  isolated AppEnv home. Launcher emoji grids honor `grid.visibleRows` beyond
+  five and cap live glyphs at the full-row cell size for the configured columns.
+  Notification centre window size comes from the last sync, rendered frames are
+  cached by visual state, off-viewport cards are skipped and icon-theme lookups
+  build cached indexes with background prewarm. Release profiling of a
+  30-notification centre render dropped from 640 ms to about 35 ms after the
+  first icon-index prewarm, with cached repeated frames under 0.2 ms and
+  unchanged-hover frames avoiding repaint; all 369 pixel references stay zero
+  diff.
 - Dock pill layers anchor the row axis at the start edge with the live start
   margin; band resizes stage the start margin until the new-size buffer commit,
   so top-right hover reveal keeps the compact content anchored with no

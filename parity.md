@@ -76,7 +76,12 @@ Every captured scenario passes the committed oracle. Production-path renderers
 and tests cover 361 captured scenarios; the 8 slice-crate previews are 7 slice
 clocks and `files-card-default`. `launcher-render` and `notifications-render`
 use shared fixture drivers that call the production window, popup and centre
-renderers, matching the production reference tests.
+renderers, matching the production reference tests. Dock applet opening and
+closing references pin the v1 fade and flat reveal edge through
+`StepGlyphReveal::V1Reference`, while live panels use the unfaded curved-cap
+reveal. Captured launcher fixtures keep the v1 reference emoji glyph painting,
+while live launcher windows cap colour emoji glyphs at the full-row cell size
+for the configured columns.
 
 Non-captured manifest statuses by family: dock 59 `non-v1-parity` and 6
 `covered-by-feature-test`; launcher 17 `non-v1-parity`; notifications 5
@@ -94,7 +99,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1930 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1948 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -113,11 +118,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 645 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 646 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`, 460
+  (`b298e510229d4922d135d6e656820e8b0d6d767d924ba0a7f7639a90457b426c`, 461
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.

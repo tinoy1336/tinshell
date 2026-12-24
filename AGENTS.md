@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1930 tests across 81 suites, with 3 harness crate tests.
+passes 1948 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -120,8 +120,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 460 source files
-  (`9787fd1662ab565a7022861b72e328da71ae494ad659bac8a2f9928318c884b7`);
+- Release artifacts and their source stamp are current over 461 source files
+  (`b298e510229d4922d135d6e656820e8b0d6d767d924ba0a7f7639a90457b426c`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -815,7 +815,11 @@ Notifications:
   Non-blocking session-bus reads buffer partial messages across polls, and
   method replies set the destination header. Popup enter and exit transitions
   and exit collapse advance on frame deadlines, and the app exposes its next
-  deadline to the host loop.
+  deadline to the host loop. The centre window size comes from the last sync,
+  rendered centre frames are cached by visual state so repeated hover motion
+  reuses pixels, and cards outside the list viewport are skipped. Icon-theme
+  lookups index each theme once and cache results and GTK icon resources, with
+  the theme index prewarmed after mount.
 
 Promptd:
 
@@ -873,7 +877,11 @@ Launcher:
   keystrokes off; missing `wtype` and `ydotool` degrades to copy only; terminal
   paste uses Ctrl+Shift+V. Calc answer rules drop echoed and decomposed results.
   Emoji recents and ranking use the persisted recency store. Card height easing,
-  wheel scroll easing and the busy spinner advance on frame deadlines.
+  wheel scroll easing and the busy spinner advance on frame deadlines. Emoji
+  grid layout and painting use `grid.visibleRows` without a five-row cap, and
+  live emoji glyphs cap at the full-row size for the configured columns so fewer
+  recents, first-row and selected cells never enlarge the colour bitmap strike;
+  captured launcher fixtures keep the v1 reference glyph painting.
 
 Notes, files, annotate and media:
 
@@ -937,10 +945,18 @@ Dock and applets:
   state. Closed menu and corner layers are skipped by per-window dirty tracking;
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
-  it; opening growth spans about 300 ms of frame-paced deadlines. Step
-  selection, Escape or corner cancel and touch or tablet auto-close run the same
-  leave grace and cubic ease-in close timeline as pointer leave instead of
-  clearing the panel immediately. Status-driven applet hides and unhides animate
+  it; opening growth spans about 300 ms of frame-paced deadlines. Step selection
+  keeps the open panel; wifi and bluetooth panels stay pinned while their menu
+  is open and the menu closing animates the panel closed; overflow mode steps
+  stay open while move mode animates the panel closed. Escape or corner cancel,
+  touch or tablet auto-close, leave grace and applet switching run the same
+  cubic ease-in close timeline. Live step panels paint option glyphs at full
+  opacity under a clip shaped to the rounded leading pill cap, while captured
+  opening frames keep the v1 fade and flat reveal edge. Clock tick cross-fades
+  composite layer shadows and colours without an idle underlay on lit ticks.
+  External openers, notifiers, route calls and hyprctl calls go through an
+  injected runner, which tests replace with a recording fake. Status-driven
+  applet hides and unhides animate
   through overflow with ordered fade-out, glide and fade-in phases and settle
   the layer band back to the painted row. The pill layer anchors the row axis at
   its start edge and places the band with the live start margin on every
@@ -1010,7 +1026,10 @@ Dock and applets:
   `EVIOCGSW`, and uevents for power supply and backlight. The dock clock reads
   local wall time from the system TZif offset (`tinshell-app::localtime`) and
   renders 24-hour HH/MM digits with no date; notch and text cross-fades, record
-  blinks in parked overflow and menu spinners run on frame deadlines.
+  blinks in parked overflow and menu spinners run on frame deadlines. Clock
+  notch layers scale each layer's shadow with its fade alpha and paint idle
+  ticks only where the incoming run is unlit, and the overflow icon applies its
+  passed clock fade once.
 - External tools used: `grim`, `slurp`, `wf-recorder`, `wl-paste`, `wl-copy`,
   `qalc`, `notify-send`, `hyprctl`, `systemctl`, `systemd-run`, `loginctl`,
   `brightnessctl`, `ydotool`, `wtype`, `yad`, `zenity`, `sudo`, `python3` and
