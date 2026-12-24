@@ -791,6 +791,7 @@ type FingerprintCallback<A> = Box<dyn Fn(&A) -> u64>;
 type WakePendingCallback<A> = Box<dyn Fn(&A) -> bool>;
 type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
+type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
 
 struct HostServiceBox<A> {
@@ -805,6 +806,7 @@ struct HostServiceBox<A> {
     deadline: Option<DeadlineCallback<A>>,
     fingerprint: Option<FingerprintCallback<A>>,
     window_fingerprints: Option<WindowFingerprintsCallback<A>>,
+    bindings_revision: Option<BindingsRevisionCallback<A>>,
     command: Option<CommandCallback<A>>,
     force_redraw: Option<ForceRedrawCallback<A>>,
     wake_pending: Option<WakePendingCallback<A>>,
@@ -831,6 +833,7 @@ impl<A: 'static> HostServiceBox<A> {
             deadline: None,
             fingerprint: None,
             window_fingerprints: None,
+            bindings_revision: None,
             command: None,
             force_redraw: None,
             wake_pending: None,
@@ -910,6 +913,14 @@ impl<A: 'static> HostServiceBox<A> {
         self
     }
 
+    fn on_window_bindings_revision(
+        mut self,
+        callback: impl Fn(&A) -> Option<u64> + 'static,
+    ) -> Self {
+        self.bindings_revision = Some(Box::new(callback));
+        self
+    }
+
     fn on_command(mut self, callback: impl FnMut(&mut A) + 'static) -> Self {
         self.command = Some(Box::new(callback));
         self
@@ -964,6 +975,9 @@ trait HostService {
     fn shutdown(&mut self);
     fn window_bindings(&self) -> Vec<WindowBinding> {
         Vec::new()
+    }
+    fn window_bindings_revision(&self) -> Option<u64> {
+        None
     }
     fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
     fn render_window(
@@ -1115,6 +1129,12 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             .unwrap_or_default()
     }
 
+    fn window_bindings_revision(&self) -> Option<u64> {
+        self.bindings_revision
+            .as_ref()
+            .and_then(|callback| callback(&self.service.state))
+    }
+
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         if let Some(callback) = &mut self.window_event {
             callback(&mut self.service.state, key, event);
@@ -1148,6 +1168,10 @@ struct ServiceWindowApp<'a> {
 impl WindowApplication for ServiceWindowApp<'_> {
     fn window_bindings(&self) -> Vec<WindowBinding> {
         self.service.window_bindings()
+    }
+
+    fn window_bindings_revision(&self) -> Option<u64> {
+        self.service.window_bindings_revision()
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
@@ -1572,6 +1596,7 @@ fn build_app_service(
             let boxed = HostServiceBox::new_windowed(service)
                 .on_deadline(|app: &DockApp| app.cached_deadline_ms())
                 .on_wake_pending(|app: &DockApp| app.wake_pending())
+                .on_window_bindings_revision(|app: &DockApp| app.window_bindings_revision())
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
                 .on_command(|app: &mut DockApp| app.mark_scene_dirty())
                 .on_quit(|app: &mut DockApp| app.quit_requested);
@@ -2383,6 +2408,44 @@ mod tests {
             .unwrap(),
         );
         assert!(plain.window_bindings().is_empty());
+    }
+
+    #[test]
+    fn host_service_box_forwards_bindings_revision_to_window_app() {
+        struct RevisionApp {
+            revision: Option<u64>,
+        }
+        impl WindowApplication for RevisionApp {
+            fn window_bindings(&self) -> Vec<WindowBinding> {
+                Vec::new()
+            }
+            fn window_bindings_revision(&self) -> Option<u64> {
+                self.revision
+            }
+            fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+            fn render_window(
+                &mut self,
+                _key: &str,
+                _width: u32,
+                _height: u32,
+                _scale: f64,
+            ) -> Result<ImageSurface, String> {
+                Err("no windows".to_string())
+            }
+        }
+        let service = Service::new(
+            RevisionApp { revision: Some(7) },
+            tinshell_app::CommandRegistry::new("revision"),
+        )
+        .unwrap();
+        let boxed = HostServiceBox::new_windowed(service)
+            .on_window_bindings_revision(|app: &RevisionApp| app.revision);
+        assert_eq!(boxed.window_bindings_revision(), Some(7));
+        let mut boxed = boxed;
+        let app = ServiceWindowApp {
+            service: &mut boxed,
+        };
+        assert_eq!(app.window_bindings_revision(), Some(7));
     }
 
     #[test]
