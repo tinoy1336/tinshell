@@ -41,7 +41,6 @@ pub struct PortalApp {
     startup_error: Option<String>,
     clock_ms: u64,
     next_deadline_ms: Option<u64>,
-    poll_interval_ms: u64,
     pointers: BTreeMap<String, PortalPointerState>,
 }
 
@@ -74,7 +73,6 @@ impl PortalApp {
             startup_error: None,
             clock_ms: 0,
             next_deadline_ms: None,
-            poll_interval_ms: DBUS_POLL_INTERVAL_MS,
             pointers: BTreeMap::new(),
         })
     }
@@ -214,12 +212,11 @@ impl PortalApp {
     }
 
     fn schedule_next(&mut self) {
-        let interval = if self.dbus.is_some() {
-            self.poll_interval_ms
+        self.next_deadline_ms = if self.dbus.is_some() {
+            None
         } else {
-            DBUS_RETRY_INTERVAL_MS
+            Some(self.clock_ms + DBUS_RETRY_INTERVAL_MS)
         };
-        self.next_deadline_ms = Some(self.clock_ms + interval);
     }
 
     fn poll_service(&mut self) {
@@ -234,7 +231,7 @@ impl PortalApp {
     fn tick_service(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
         if self.dbus.is_some() {
-            self.next_deadline_ms = Some(now_ms + self.poll_interval_ms);
+            self.next_deadline_ms = None;
         } else if self.next_deadline_ms.is_none_or(|at| now_ms >= at) {
             let _ = self.start_dbus();
             self.schedule_next();

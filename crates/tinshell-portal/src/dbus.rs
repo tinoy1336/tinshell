@@ -1045,7 +1045,7 @@ mod tests {
                 .unwrap();
         let mut service = app.service().unwrap();
         assert!(service.state.dbus_connected());
-        assert!(service.state.next_deadline_ms().is_some());
+        assert!(service.state.next_deadline_ms().is_none());
 
         let mut client = DbusConnection::connect(&bus.address).unwrap();
         let introspect = client
@@ -1068,7 +1068,7 @@ mod tests {
         let xml = replies[0].body_values().unwrap();
         let xml = xml.first().and_then(DbusValueExt::as_str).unwrap_or("");
         assert!(xml.contains("org.freedesktop.impl.portal.FileChooser"));
-        assert!(service.state.next_deadline_ms().is_some());
+        assert!(service.state.next_deadline_ms().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
