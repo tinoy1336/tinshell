@@ -112,10 +112,10 @@ pub(crate) mod tests {
                 program: program.to_string_lossy().to_string(),
                 args: vec!["-t".to_string(), "image/png".to_string()],
             });
-            self.copied.lock().unwrap().push((
-                PathBuf::from(file).to_string_lossy().to_string(),
-                bytes,
-            ));
+            self.copied
+                .lock()
+                .unwrap()
+                .push((PathBuf::from(file).to_string_lossy().to_string(), bytes));
             true
         }
     }
@@ -156,10 +156,7 @@ pub(crate) mod tests {
             ("live_draw.rs", include_str!("live_draw.rs")),
             ("menu.rs", include_str!("menu.rs")),
         ] {
-            let production = source
-                .split("#[cfg(test)]")
-                .next()
-                .unwrap_or(source);
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
             let command_hits = production.matches("Command::new").count();
             if name == "app.rs" {
                 assert_eq!(command_hits, 1, "{name} spawns outside spawn_image_copy");

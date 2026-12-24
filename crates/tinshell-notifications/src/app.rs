@@ -863,8 +863,7 @@ impl WindowApplication for NotificationsApp {
                 {
                     return copy_surface(&cache.surface);
                 }
-                let history: Vec<NotificationEntry> =
-                    history_refs.into_iter().cloned().collect();
+                let history: Vec<NotificationEntry> = history_refs.into_iter().cloned().collect();
                 let surface = self
                     .centre
                     .render_surface(&history, &style, now_sec, scale)
@@ -1848,13 +1847,9 @@ mod tests {
     fn centre_render_cache_reuses_frames_and_invalidates_on_content_change() {
         let (env, dir) = test_env("centre-cache");
         let base = now_ms();
-        let mut app = NotificationsApp::mount_with(
-            env,
-            &[],
-            Box::new(MemoryPersistence::default()),
-            base,
-        )
-        .unwrap();
+        let mut app =
+            NotificationsApp::mount_with(env, &[], Box::new(MemoryPersistence::default()), base)
+                .unwrap();
         app.show_centre();
         let bindings = app.window_bindings();
         let binding = bindings

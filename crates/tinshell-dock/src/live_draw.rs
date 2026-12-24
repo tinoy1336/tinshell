@@ -1175,7 +1175,9 @@ mod tests {
         );
         surface.flush();
         let mut bytes = Vec::new();
-        surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
         bytes
     }
 
@@ -1208,7 +1210,9 @@ mod tests {
         cr.restore().unwrap();
         surface.flush();
         let mut bytes = Vec::new();
-        surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+        surface
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
         bytes
     }
 
@@ -1221,8 +1225,16 @@ mod tests {
         let oh = 87.0;
         let alpha = |bytes: &[u8], w: usize, x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
         let vertical = clip_mask_alpha(&bottom, 34, 140, top, oh);
-        assert_eq!(alpha(&vertical, 34, 1, 54), 0, "top-left corner outside cap");
-        assert_eq!(alpha(&vertical, 34, 32, 54), 0, "top-right corner outside cap");
+        assert_eq!(
+            alpha(&vertical, 34, 1, 54),
+            0,
+            "top-left corner outside cap"
+        );
+        assert_eq!(
+            alpha(&vertical, 34, 32, 54),
+            0,
+            "top-right corner outside cap"
+        );
         assert!(alpha(&vertical, 34, 17, 54) > 0, "cap tip centre painted");
         assert!(alpha(&vertical, 34, 1, 71) > 0, "wall below cap painted");
 
@@ -1230,8 +1242,15 @@ mod tests {
         assert!(right.grow_dir < 0);
         let horizontal = clip_mask_alpha(&right, 140, 34, top, oh);
         assert_eq!(alpha(&horizontal, 140, 54, 1), 0, "left cap corner outside");
-        assert_eq!(alpha(&horizontal, 140, 54, 32), 0, "left cap corner outside");
-        assert!(alpha(&horizontal, 140, 54, 17) > 0, "cap tip centre painted");
+        assert_eq!(
+            alpha(&horizontal, 140, 54, 32),
+            0,
+            "left cap corner outside"
+        );
+        assert!(
+            alpha(&horizontal, 140, 54, 17) > 0,
+            "cap tip centre painted"
+        );
         assert!(alpha(&horizontal, 140, 71, 1) > 0, "wall past cap painted");
     }
 
@@ -1244,10 +1263,14 @@ mod tests {
             let (surface, cr) = Canvas::new_surface(34, 34).unwrap();
             let canvas = Canvas::new(&cr);
             canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
-            draw_overflow_icon(&canvas, &config, 17.0, 17.0, 34.0, 1.0, 0.5, 0.0, &clock, None);
+            draw_overflow_icon(
+                &canvas, &config, 17.0, 17.0, 34.0, 1.0, 0.5, 0.0, &clock, None,
+            );
             surface.flush();
             let mut bytes = Vec::new();
-            surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
             bytes
         };
         assert_eq!(render(0.5), render(1.0));

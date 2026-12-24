@@ -529,8 +529,11 @@ impl DockApp {
                         self.clock.cursor_in_overflow = false;
                     }
                     if !self.panel_pinned_by_menu(name) {
-                        self.live
-                            .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                        self.live.schedule_leave(
+                            name,
+                            now_ms,
+                            self.typed_config.timing.leave_grace,
+                        );
                     }
                 }
                 RouteEvent::Leave(name) => {
@@ -539,8 +542,11 @@ impl DockApp {
                         self.clock.cursor_in_overflow = false;
                     }
                     if !self.panel_pinned_by_menu(name) {
-                        self.live
-                            .schedule_leave(name, now_ms, self.typed_config.timing.leave_grace);
+                        self.live.schedule_leave(
+                            name,
+                            now_ms,
+                            self.typed_config.timing.leave_grace,
+                        );
                     }
                 }
                 RouteEvent::Enter(name) => {

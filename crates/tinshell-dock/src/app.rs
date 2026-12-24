@@ -3545,7 +3545,10 @@ mod tests {
         app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while fake.copied.lock().unwrap().is_empty() {
-            assert!(std::time::Instant::now() < deadline, "wl-copy call recorded");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wl-copy call recorded"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let copy_calls = fake

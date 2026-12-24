@@ -1447,12 +1447,17 @@ mod tests {
             let canvas = Canvas::new(&cr);
             canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
             let mut state = ClockState::resting(DialTime::fixed(12, 0, 0));
-            state.notch = Some((layers.last().unwrap().value, layers.last().unwrap().bands.clone()));
+            state.notch = Some((
+                layers.last().unwrap().value,
+                layers.last().unwrap().bands.clone(),
+            ));
             state.notch_layers = Some(layers);
             paint_tick_scale(&config, &canvas, 40.0, 40.0, 17.0, &state, 1.0);
             surface.flush();
             let mut bytes = Vec::new();
-            surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+            surface
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
             bytes
         };
         let max_delta = |a: &[u8], b: &[u8]| -> u8 {
