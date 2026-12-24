@@ -1,6 +1,7 @@
 //! Resident host composition, lazy lifecycle, command dispatch and the host
 //! lifecycle CLI.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -812,6 +813,8 @@ struct HostServiceBox<A> {
     dirty_windows: BTreeSet<String>,
     redraw_on_deadline: bool,
     redraw_pending: bool,
+    cached_deadline: Cell<Option<u64>>,
+    deadline_valid: Cell<bool>,
 }
 
 impl<A: 'static> HostServiceBox<A> {
@@ -836,6 +839,8 @@ impl<A: 'static> HostServiceBox<A> {
             dirty_windows: BTreeSet::new(),
             redraw_on_deadline: false,
             redraw_pending: false,
+            cached_deadline: Cell::new(None),
+            deadline_valid: Cell::new(false),
         }
     }
 
@@ -994,12 +999,27 @@ impl<A: 'static> HostService for HostServiceBox<A> {
 
     fn poll(&mut self) {
         let now_ms = self.service.runtime.now_ms();
-        let deadline_before = self
+        let deadline_before = if self.redraw_on_deadline {
+            self.deadline
+                .as_ref()
+                .and_then(|callback| callback(&self.service.state))
+        } else {
+            None
+        };
+        let _ = self.service.poll(Some(Duration::ZERO));
+        // Cache the post-tick deadline for the loop wait. Only deadline-redraw
+        // services evaluate it before the tick, so apps without that flag pay
+        // one deadline callback per loop instead of two.
+        let deadline_after = self
             .deadline
             .as_ref()
             .and_then(|callback| callback(&self.service.state));
-        let _ = self.service.poll(Some(Duration::ZERO));
-        if self.redraw_on_deadline && deadline_before.is_some_and(|deadline| deadline <= now_ms) {
+        self.cached_deadline.set(deadline_after);
+        self.deadline_valid.set(true);
+        if self.redraw_on_deadline
+            && (deadline_before.is_some_and(|deadline| deadline <= now_ms)
+                || deadline_after.is_some_and(|deadline| deadline <= now_ms))
+        {
             self.redraw_pending = true;
         }
         if let Some(callback) = &self.fingerprint {
@@ -1052,10 +1072,17 @@ impl<A: 'static> HostService for HostServiceBox<A> {
         {
             return Some(0);
         }
-        let deadline = self
-            .deadline
-            .as_ref()
-            .and_then(|callback| callback(&self.service.state))?;
+        let deadline = if self.deadline_valid.get() {
+            self.cached_deadline.get()
+        } else {
+            let deadline = self
+                .deadline
+                .as_ref()
+                .and_then(|callback| callback(&self.service.state));
+            self.cached_deadline.set(deadline);
+            self.deadline_valid.set(true);
+            deadline
+        }?;
         Some(deadline.saturating_sub(self.service.runtime.now_ms()))
     }
 
@@ -2407,6 +2434,37 @@ mod tests {
         boxed.poll();
         assert!(boxed.take_redraw());
         assert!(!boxed.take_redraw());
+    }
+
+    #[test]
+    fn host_service_deadline_callback_runs_once_per_loop() {
+        use std::rc::Rc;
+
+        struct TimedApp {
+            deadline: Option<u64>,
+        }
+        let calls = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&calls);
+        let service = Service::new(
+            TimedApp {
+                deadline: Some(500),
+            },
+            tinshell_app::CommandRegistry::new("timed"),
+        )
+        .unwrap();
+        let mut boxed = HostServiceBox::new(service).on_deadline(move |app: &TimedApp| {
+            counter.set(counter.get() + 1);
+            app.deadline
+        });
+        boxed.poll();
+        let after_first = calls.get();
+        assert_eq!(after_first, 1);
+        let _ = boxed.next_wake_ms();
+        assert_eq!(calls.get(), after_first);
+        boxed.poll();
+        assert_eq!(calls.get(), after_first + 1);
+        let _ = boxed.next_wake_ms();
+        assert_eq!(calls.get(), after_first + 1);
     }
 
     #[test]
