@@ -875,9 +875,9 @@ impl DockApp {
     /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
         self.sample_refresh_count = self.sample_refresh_count.wrapping_add(1);
-        let config = self.typed_config.clone();
-        let geometry = self.row.geometry().clone();
         let now = self.current_host_now_ms();
+        let config = &self.typed_config;
+        let geometry = self.row.geometry();
         let panel_growth_for = |key: &str| {
             let row_open = self.row.entry(key).is_some_and(|entry| entry.panel_open);
             if row_open {
@@ -886,13 +886,13 @@ impl DockApp {
                 None
             }
         };
-        let mut fresh = Vec::new();
+        let mut fresh = Vec::with_capacity(self.live.applets.len() + self.row.applets().len() + 1);
         for (key, applet) in &self.live.applets {
             let panel_growth = panel_growth_for(key.as_str());
             let panel_open = panel_growth.is_some();
             let growth = panel_growth.unwrap_or(0.0);
-            let oh = growth_oh(&config, growth);
-            let sample = applet.sample(panel_open, growth, oh, &config, &geometry);
+            let oh = growth_oh(config, growth);
+            let sample = applet.sample(panel_open, growth, oh, config, geometry);
             fresh.push((key.clone(), AppletSample::live(sample)));
         }
         for key in self.row.applets() {
@@ -902,13 +902,13 @@ impl DockApp {
             let sample = match key.as_str() {
                 "volume" | "brightness" => None,
                 "battery" => {
-                    let mut sample = self.models.battery_sample(&config, &geometry, panel_open);
+                    let mut sample = self.models.battery_sample(config, geometry, panel_open);
                     if panel_open {
                         sample.growth = panel_growth;
                         sample.ring_fill = crate::live::ring_fill_for(
-                            &config,
-                            &geometry,
-                            growth_oh(&config, panel_growth),
+                            config,
+                            geometry,
+                            growth_oh(config, panel_growth),
                             sample.value,
                         );
                     }
@@ -931,7 +931,7 @@ impl DockApp {
                     } else {
                         Some(AppletSample::visual(crate::render::LiveVisual::Step(
                             self.models
-                                .step_sample(other, &config, now as f64, panel_growth, None),
+                                .step_sample(other, config, now as f64, panel_growth, None),
                         )))
                     }
                 }
@@ -958,6 +958,13 @@ impl DockApp {
     /// Mark painted state stale so the next tick refreshes samples and fingerprints.
     pub fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
+    }
+
+    /// Stable hash of the painted clock state for change detection.
+    pub fn clock_hash(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_clock_state(&mut hasher, &self.clock);
+        hasher.finish()
     }
 
     /// Recompute the per-window fingerprints from currently painted state.

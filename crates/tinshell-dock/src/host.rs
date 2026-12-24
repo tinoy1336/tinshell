@@ -1740,7 +1740,7 @@ impl DockApp {
         let had_due_deadline = self
             .next_deadline_ms()
             .is_some_and(|deadline| now_ms >= deadline);
-        let clock_before = self.clock.clone();
+        let clock_before = self.clock_hash();
         let now = now_ms as f64;
         self.host_now_ms = now_ms;
         self.host_anchor = std::time::Instant::now();
@@ -1846,7 +1846,7 @@ impl DockApp {
         self.update_clock_readouts(now_ms);
         let settled = self.sync_model_visibility();
         self.apply_route_events(settled, now);
-        let clock_changed = clock_before != self.clock;
+        let clock_changed = clock_before != self.clock_hash();
         if had_due_deadline
             || self.scene_dirty
             || backend_changed
