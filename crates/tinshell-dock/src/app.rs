@@ -180,6 +180,7 @@ pub struct DockApp {
     pub config_generation: u64,
     pub(crate) sample_refresh_count: u64,
     pub deadline_cache: Option<u64>,
+    pub bindings_revision: u64,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -279,6 +280,7 @@ impl DockApp {
             config_generation: 0,
             sample_refresh_count: 0,
             deadline_cache: Some(0),
+            bindings_revision: 0,
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -400,6 +402,7 @@ impl DockApp {
     /// step with it.
     pub fn sync_config(&mut self) {
         self.deadline_cache = Some(0);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
         self.config_generation = self.config_generation.wrapping_add(1);
         self.typed_config = DockConfig::from_store(&self.config);
         self.row.sync_config(self.typed_config.clone());
@@ -878,6 +881,7 @@ impl DockApp {
     /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
         self.sample_refresh_count = self.sample_refresh_count.wrapping_add(1);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
         let now = self.current_host_now_ms();
         let config = &self.typed_config;
         let geometry = self.row.geometry();
@@ -962,6 +966,7 @@ impl DockApp {
     pub fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
         self.deadline_cache = Some(0);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
     /// Stable hash of the painted clock state for change detection.

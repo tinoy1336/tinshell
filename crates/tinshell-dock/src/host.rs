@@ -80,6 +80,16 @@ pub fn wall_dial_time_at(seconds: i64) -> DialTime {
 }
 
 impl WindowApplication for DockApp {
+    fn window_bindings_revision(&self) -> Option<u64> {
+        Some(self.bindings_revision)
+    }
+
+    fn output_event(&mut self, event: &OutputEvent) {
+        self.handle_output_event(event.clone());
+        self.deadline_cache = Some(0);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         let specs = self.layer_specs();
         let mut bindings = Vec::with_capacity(specs.len());
@@ -144,6 +154,7 @@ impl WindowApplication for DockApp {
         let now_ms = self.current_host_now_ms();
         let _ = self.handle_window_event(event, now_ms);
         self.deadline_cache = Some(0);
+        self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
     fn render_window(

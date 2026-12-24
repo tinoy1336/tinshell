@@ -51,6 +51,12 @@ pub trait WindowApplication {
     /// Current live windows with stable keys.
     fn window_bindings(&self) -> Vec<WindowBinding>;
 
+    /// Optional revision of the declared bindings; an unchanged revision lets
+    /// the bridge skip rebuilding windows.
+    fn window_bindings_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// Deliver one host window event for `key`.
     fn window_event(&mut self, key: &str, event: &WindowEvent);
 
@@ -246,6 +252,7 @@ pub struct WindowBridge {
     windows: BTreeMap<WindowId, BoundWindow>,
     keys: BTreeMap<String, WindowId>,
     scale: f64,
+    bindings_revision: Option<u64>,
 }
 
 impl Default for WindowBridge {
@@ -264,6 +271,7 @@ impl WindowBridge {
             } else {
                 1.0
             },
+            bindings_revision: None,
         }
     }
 
@@ -378,7 +386,32 @@ impl WindowBridge {
         presenter: &mut P,
         app: &A,
     ) -> Result<(), BridgeError> {
+        let revision = app.window_bindings_revision();
+        if revision.is_some() && self.bindings_revision == revision {
+            if self.windows.is_empty() {
+                return Ok(());
+            }
+            let mut outputs = presenter.outputs();
+            outputs.sort_by_key(|output| output.id);
+            if !outputs.is_empty() {
+                self.set_scale(presenter, shared_output_scale(&outputs))?;
+            }
+            let lock_targets: Vec<(WindowId, f64)> = self
+                .windows
+                .iter()
+                .filter_map(|(id, bound)| {
+                    let output_id = bound.lock_output?;
+                    let scale = output_scale_for(&outputs, output_id).unwrap_or(self.scale);
+                    Some((*id, scale))
+                })
+                .collect();
+            for (id, scale) in lock_targets {
+                self.apply_window_scale(presenter, id, scale)?;
+            }
+            return Ok(());
+        }
         let bindings = app.window_bindings();
+        self.bindings_revision = revision;
         if self.windows.is_empty() && bindings.is_empty() {
             return Ok(());
         }
@@ -764,6 +797,8 @@ mod tests {
         layer_height: u32,
         layer_keyboard: KeyboardInteractivity,
         layer_region: Option<InputRegion>,
+        revision: Option<u64>,
+        bindings_calls: std::cell::Cell<usize>,
     }
 
     impl FakeApp {
@@ -776,6 +811,8 @@ mod tests {
                 layer_height: 10,
                 layer_keyboard: KeyboardInteractivity::None,
                 layer_region: None,
+                revision: None,
+                bindings_calls: std::cell::Cell::new(0),
             }
         }
     }
@@ -785,7 +822,12 @@ mod tests {
     }
 
     impl WindowApplication for FakeApp {
+        fn window_bindings_revision(&self) -> Option<u64> {
+            self.revision
+        }
+
         fn window_bindings(&self) -> Vec<WindowBinding> {
+            self.bindings_calls.set(self.bindings_calls.get() + 1);
             self.keys
                 .iter()
                 .enumerate()
@@ -859,6 +901,23 @@ mod tests {
         app.keys.clear();
         bridge.sync(&mut presenter, &app).unwrap();
         assert!(bridge.is_empty());
+    }
+
+    #[test]
+    fn sync_reuses_cached_bindings_for_unchanged_revision() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        app.revision = Some(7);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(app.bindings_calls.get(), 1);
+        let outputs = presenter.outputs_calls.get();
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(app.bindings_calls.get(), 1);
+        assert_eq!(presenter.outputs_calls.get(), outputs + 1);
+        app.revision = Some(8);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(app.bindings_calls.get(), 2);
     }
 
     #[test]
