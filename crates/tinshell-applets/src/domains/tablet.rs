@@ -542,8 +542,14 @@ impl DebounceTicker {
         let join = std::thread::Builder::new()
             .name("tinshell-tablet-debounce".to_string())
             .spawn(move || {
+                const IDLE_WAIT: Duration = Duration::from_millis(100);
                 while !thread_stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(25));
+                    let deadline = watchdog.lock().ok().and_then(|guard| guard.next_deadline());
+                    let wait = match deadline {
+                        Some(at) => at.saturating_duration_since(Instant::now()),
+                        None => IDLE_WAIT,
+                    };
+                    std::thread::sleep(wait.max(Duration::from_millis(1)));
                     if let Ok(mut watchdog) = watchdog.lock()
                         && watchdog.tick(Instant::now()).is_some()
                         && let Some(flag) = &wake
@@ -713,14 +719,19 @@ impl Domain for TabletDomain {
                         message: format!("invalid tablet override: {raw}"),
                     });
                 };
-                self.state()
+                let changed = self
+                    .state()
                     .watchdog
                     .lock()
                     .map_err(|_| AppletError {
                         kind: AppletErrorKind::CallFailed,
                         message: "tablet watchdog lock poisoned".to_string(),
                     })?
-                    .set_override_at(mode, Instant::now());
+                    .set_override_at(mode, Instant::now())
+                    .is_some();
+                if changed {
+                    super::events::notify_wake(&self.wake);
+                }
                 Ok(Value::Null)
             }
             "tabletInfo" => {
@@ -931,10 +942,14 @@ mod tests {
     #[test]
     fn take_events_reports_effective_tablet_changes_once() {
         let mut domain = TabletDomain::default();
+        let wake = Arc::new(AtomicBool::new(false));
+        domain.attach_wake(Arc::clone(&wake));
         assert!(domain.take_events().is_empty());
         domain
             .call("setTabletOverride", &[Value::String("on".into())])
             .unwrap();
+        assert!(wake.load(Ordering::SeqCst));
+        wake.store(false, Ordering::SeqCst);
         let events = domain.take_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].member, "onTabletChange");
