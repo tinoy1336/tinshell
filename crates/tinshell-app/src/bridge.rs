@@ -379,6 +379,9 @@ impl WindowBridge {
         app: &A,
     ) -> Result<(), BridgeError> {
         let bindings = app.window_bindings();
+        if self.windows.is_empty() && bindings.is_empty() {
+            return Ok(());
+        }
         let mut wanted: BTreeMap<String, WindowBinding> = BTreeMap::new();
         for binding in bindings {
             wanted.insert(binding.key.clone(), binding);
@@ -637,6 +640,7 @@ mod tests {
         layer_sizes: Vec<(WindowId, u32, u32)>,
         accept_updates: bool,
         log: Rc<RefCell<Vec<String>>>,
+        outputs_calls: std::cell::Cell<usize>,
     }
 
     impl FakePresenter {
@@ -655,12 +659,14 @@ mod tests {
                 layer_sizes: Vec::new(),
                 accept_updates: false,
                 log: Rc::new(RefCell::new(Vec::new())),
+                outputs_calls: std::cell::Cell::new(0),
             }
         }
     }
 
     impl WindowPresenter for FakePresenter {
         fn outputs(&self) -> Vec<OutputInfo> {
+            self.outputs_calls.set(self.outputs_calls.get() + 1);
             self.outputs.clone()
         }
 
@@ -836,6 +842,23 @@ mod tests {
                 .map_err(|error| error.to_string())?;
             Ok(surface)
         }
+    }
+
+    #[test]
+    fn sync_with_no_bindings_skips_output_queries() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let app = FakeApp::new(&[]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.outputs_calls.get(), 0);
+        assert!(bridge.is_empty());
+
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.outputs_calls.get(), 1);
+        app.keys.clear();
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.is_empty());
     }
 
     #[test]
