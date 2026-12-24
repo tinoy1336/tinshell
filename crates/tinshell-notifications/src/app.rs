@@ -348,7 +348,6 @@ impl NotificationsApp {
         let runtime_ms = i64::try_from(runtime_now_ms).unwrap_or(i64::MAX);
         self.wall_offset_ms = Some(wall_now_ms.saturating_sub(runtime_ms));
         let _ = self.expire_due(wall_now_ms);
-        self.sync_popups(wall_now_ms);
     }
 
     /// Attach daemon polling and popup timers to a service loop. Deadlines use
@@ -522,6 +521,9 @@ impl NotificationsApp {
 
     /// Refresh the popup surface stack from the live popup entries.
     pub fn sync_popups(&mut self, now_ms: i64) {
+        if self.store.popup_ids().is_empty() && !self.popups.visible {
+            return;
+        }
         let style = self.style();
         let entries: Vec<NotificationEntry> =
             self.store.popup_entries().into_iter().cloned().collect();
