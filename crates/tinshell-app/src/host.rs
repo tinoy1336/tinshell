@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::io::AsFd;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::io::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,10 +56,91 @@ pub enum HostError {
     Io(#[from] std::io::Error),
 }
 
-struct RetiredBuffer {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SlotGeometry {
+    width: u32,
+    height: u32,
+    stride: i32,
+    len: usize,
+}
+
+struct ShmSlot {
     buffer: wl_buffer::WlBuffer,
     released: Arc<AtomicBool>,
     path: PathBuf,
+    _file: File,
+    mapping: ShmMapping,
+    geometry: SlotGeometry,
+    current: bool,
+}
+
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+}
+
+struct ShmMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmMapping {
+    #[allow(unsafe_code)]
+    fn map(file: &File, len: usize) -> Result<Self, HostError> {
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == usize::MAX as *mut std::ffi::c_void {
+            return Err(HostError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            ptr: ptr.cast::<u8>(),
+            len,
+        })
+    }
+
+    #[allow(unsafe_code)]
+    fn write(&mut self, data: &[u8]) -> Result<(), HostError> {
+        if data.len() > self.len {
+            return Err(HostError::Shm(format!(
+                "frame is {} bytes, slot is {}",
+                data.len(),
+                self.len
+            )));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, data.len());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ShmMapping {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        unsafe {
+            munmap(self.ptr.cast(), self.len);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,16 +163,21 @@ struct HostWindow {
     buffer_scale: i32,
     configured: bool,
     visible: bool,
-    buffer: Option<wl_buffer::WlBuffer>,
-    buffer_released: Option<Arc<AtomicBool>>,
-    retired_buffers: Vec<RetiredBuffer>,
+    slots: Vec<ShmSlot>,
+    current_slot: Option<usize>,
     last_frame: Option<FrameSignature>,
     size_pending: bool,
     pending_margins: Option<tinshell_window::Margins>,
     toplevel_configure: Option<(u32, u32)>,
-    shm_file: Option<File>,
-    shm_path: Option<PathBuf>,
     buffer_generation: u64,
+}
+
+impl HostWindow {
+    fn current_buffer(&self) -> Option<&wl_buffer::WlBuffer> {
+        self.current_slot
+            .and_then(|index| self.slots.get(index))
+            .map(|slot| &slot.buffer)
+    }
 }
 
 const KEY_REPEAT_MAX_CATCHUP: usize = 8;
@@ -257,13 +343,9 @@ impl Drop for HostShared {
         {
             seat.release();
         }
-        let mut paths: Vec<PathBuf> = self
-            .windows
-            .values()
-            .filter_map(|window| window.shm_path.clone())
-            .collect();
+        let mut paths: Vec<PathBuf> = Vec::new();
         for window in self.windows.values() {
-            paths.extend(window.retired_buffers.iter().map(|slot| slot.path.clone()));
+            paths.extend(window.slots.iter().map(|slot| slot.path.clone()));
         }
         for path in paths {
             let _ = fs::remove_file(path);
@@ -419,15 +501,12 @@ pub(crate) fn create_window(
         buffer_scale: scale.max(1),
         configured: false,
         visible: true,
-        buffer: None,
-        buffer_released: None,
-        retired_buffers: Vec::new(),
+        slots: Vec::new(),
+        current_slot: None,
         last_frame: None,
         size_pending: false,
         pending_margins: None,
         toplevel_configure: None,
-        shm_file: None,
-        shm_path: None,
         buffer_generation: 0,
         spec: spec.clone(),
     };
@@ -546,7 +625,7 @@ pub(crate) fn set_input_region(
     }
     surface.set_input_region(Some(&wl_region));
     wl_region.destroy();
-    if window.configured && window.buffer.is_some() {
+    if window.configured && window.current_buffer().is_some() {
         surface.commit();
     }
     Ok(())
@@ -616,7 +695,7 @@ pub(crate) fn update_window_spec(
     let margins_changed = old_layer.margins != new_layer.margins;
     let size_changed = old_layer.width != new_layer.width || old_layer.height != new_layer.height;
     let defer_margins =
-        size_changed && margins_changed && window.configured && window.buffer.is_some();
+        size_changed && margins_changed && window.configured && window.current_buffer().is_some();
     if margins_changed && !defer_margins {
         layer_surface.set_margin(
             new_layer.margins.top,
@@ -638,8 +717,7 @@ pub(crate) fn update_window_spec(
         // anchored screen content stays put; the new-size present applies the
         // pending margin and buffer atomically after configure.
         if window.configured
-            && window.buffer.is_some()
-            && let Some(buffer) = window.buffer.as_ref()
+            && let Some(buffer) = window.current_buffer()
         {
             window.surface.attach(Some(buffer), 0, 0);
             window
@@ -680,6 +758,8 @@ pub(crate) fn set_keyboard_mode(
 /// wl_shm pools need a read-write descriptor so the compositor can map them.
 #[cfg(test)]
 fn create_shm_file(path: &Path, bytes: &[u8]) -> Result<File, HostError> {
+    use std::io::Write;
+
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -726,17 +806,75 @@ fn frame_signature(width: u32, height: u32, bytes: &[u8]) -> FrameSignature {
     }
 }
 
-fn cleanup_retired_buffers(window: &mut HostWindow) {
-    let mut keep = Vec::new();
-    for slot in window.retired_buffers.drain(..) {
-        if slot.released.load(Ordering::Acquire) {
-            slot.buffer.destroy();
-            let _ = fs::remove_file(slot.path);
-        } else {
+fn cleanup_slots(window: &mut HostWindow, geometry: SlotGeometry) {
+    let old_current = window.current_slot;
+    let mut keep = Vec::with_capacity(window.slots.len());
+    let mut new_current = None;
+    let mut kept_spare = false;
+    for (index, mut slot) in window.slots.drain(..).enumerate() {
+        if Some(index) == old_current {
+            new_current = Some(keep.len());
+            slot.current = true;
             keep.push(slot);
+            continue;
+        }
+        if !slot.released.load(Ordering::Acquire) {
+            keep.push(slot);
+            continue;
+        }
+        if slot.geometry == geometry && !kept_spare {
+            slot.current = false;
+            keep.push(slot);
+            kept_spare = true;
+        } else {
+            slot.buffer.destroy();
+            let _ = fs::remove_file(&slot.path);
         }
     }
-    window.retired_buffers = keep;
+    window.current_slot = new_current;
+    window.slots = keep;
+}
+
+fn create_slot(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<LoopData>,
+    shm_dir: &Path,
+    id: WindowId,
+    generation: u64,
+    geometry: SlotGeometry,
+) -> Result<ShmSlot, HostError> {
+    let path = shm_dir.join(format!(
+        "shm-{}-{}-{}-{}.buf",
+        std::process::id(),
+        id.0,
+        generation,
+        geometry.width
+    ));
+    fs::create_dir_all(shm_dir)?;
+    let file = open_shm_file(&path)?;
+    file.set_len(geometry.len as u64)?;
+    let mapping = ShmMapping::map(&file, geometry.len)?;
+    let released = Arc::new(AtomicBool::new(true));
+    let pool = shm.create_pool(file.as_fd(), geometry.len as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        geometry.width as i32,
+        geometry.height as i32,
+        geometry.stride,
+        wl_shm::Format::Argb8888,
+        qh,
+        Arc::clone(&released),
+    );
+    pool.destroy();
+    Ok(ShmSlot {
+        buffer,
+        released,
+        path,
+        _file: file,
+        mapping,
+        geometry,
+        current: false,
+    })
 }
 
 /// Upload an ARGB32 Cairo surface to a wl_shm buffer and commit it.
@@ -748,7 +886,6 @@ pub(crate) fn present(
     surface: &ImageSurface,
 ) -> Result<(), HostError> {
     let shm = shared.shm.clone().ok_or(HostError::NotConnected)?;
-    let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
     {
         let window = shared
             .windows
@@ -768,9 +905,17 @@ pub(crate) fn present(
     let stride = surface.stride();
     let width = surface.width();
     let height = surface.height();
+    let geometry = SlotGeometry {
+        width: width as u32,
+        height: height as u32,
+        stride,
+        len: (stride as usize).saturating_mul(height as usize),
+    };
     let mut signature = None;
     surface
-        .with_data(|data| signature = Some(frame_signature(width as u32, height as u32, data)))
+        .with_data(|data| {
+            signature = Some(frame_signature(width as u32, height as u32, data));
+        })
         .map_err(|error| HostError::Shm(error.to_string()))?;
     let signature =
         signature.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))?;
@@ -778,78 +923,52 @@ pub(crate) fn present(
         .windows
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
-    cleanup_retired_buffers(window);
+    cleanup_slots(window, geometry);
     if window.last_frame == Some(signature) {
         return Ok(());
     }
-    window.buffer_generation += 1;
-    let path = shm_dir.join(format!(
-        "shm-{}-{}-{}-{}.buf",
-        std::process::id(),
-        id.0,
-        window.buffer_generation,
-        width
-    ));
-    fs::create_dir_all(shm_dir)?;
-    let mut file = open_shm_file(&path)?;
+    let existing = window.slots.iter().position(|slot| {
+        !slot.current && slot.released.load(Ordering::Acquire) && slot.geometry == geometry
+    });
+    let slot_index = match existing {
+        Some(index) => index,
+        None => {
+            window.buffer_generation += 1;
+            let slot = create_slot(&shm, qh, shm_dir, id, window.buffer_generation, geometry)?;
+            window.slots.push(slot);
+            window.slots.len() - 1
+        }
+    };
     let mut write = None;
     surface
         .with_data(|data| {
-            write = Some(match file.write_all(data) {
-                Ok(()) => Ok(data.len()),
-                Err(error) => Err(error),
-            });
+            write = Some(window.slots[slot_index].mapping.write(data));
         })
         .map_err(|error| HostError::Shm(error.to_string()))?;
-    let size = match write {
-        Some(Ok(size)) => size,
-        Some(Err(error)) => return Err(HostError::Io(error)),
+    match write {
+        Some(Ok(())) => {}
+        Some(Err(error)) => return Err(error),
         None => return Err(HostError::Shm("surface data unavailable".to_string())),
-    };
-    let released = Arc::new(AtomicBool::new(false));
-    let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
-    let buffer = pool.create_buffer(
-        0,
-        surface.width(),
-        surface.height(),
-        stride,
-        wl_shm::Format::Argb8888,
-        qh,
-        Arc::clone(&released),
-    );
-    pool.destroy();
+    }
+    if let Some(old) = window.current_slot {
+        window.slots[old].current = false;
+    }
+    window.slots[slot_index].current = true;
+    window.slots[slot_index]
+        .released
+        .store(false, Ordering::Release);
+    let buffer = window.slots[slot_index].buffer.clone();
     window.surface.attach(Some(&buffer), 0, 0);
-    window
-        .surface
-        .damage(0, 0, surface.width(), surface.height());
+    window.surface.damage(0, 0, width, height);
     if let Some(margins) = window.pending_margins.take()
         && let Some(layer) = &window.layer_surface
     {
         layer.set_margin(margins.top, margins.right, margins.bottom, margins.left);
     }
     window.surface.commit();
-    if let Some(old_buffer) = window.buffer.take() {
-        let old_released = window
-            .buffer_released
-            .take()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
-        if let Some(old_path) = window.shm_path.take() {
-            window.retired_buffers.push(RetiredBuffer {
-                buffer: old_buffer,
-                released: old_released,
-                path: old_path,
-            });
-        } else {
-            old_buffer.destroy();
-        }
-    }
-    window.buffer = Some(buffer);
-    window.buffer_released = Some(released);
-    window.shm_file = Some(file);
-    window.shm_path = Some(path);
+    window.current_slot = Some(slot_index);
     window.last_frame = Some(signature);
     window.size_pending = false;
-    let _ = compositor;
     Ok(())
 }
 
@@ -865,14 +984,14 @@ pub(crate) fn set_visible(
         .ok_or(HostError::UnknownWindow(id))?;
     window.visible = visible;
     if window.lock_surface.is_some() {
-        if visible && let Some(buffer) = &window.buffer {
+        if visible && let Some(buffer) = window.current_buffer() {
             window.surface.attach(Some(buffer), 0, 0);
             window.surface.commit();
         }
         return Ok(());
     }
     if visible {
-        if let Some(buffer) = &window.buffer {
+        if let Some(buffer) = window.current_buffer() {
             window.surface.attach(Some(buffer), 0, 0);
         }
         window.surface.commit();
@@ -900,17 +1019,11 @@ pub(crate) fn destroy_window(shared: &mut HostShared, id: WindowId) -> Result<()
     if let Some(xdg_surface) = window.xdg_surface {
         xdg_surface.destroy();
     }
-    if let Some(buffer) = window.buffer {
-        buffer.destroy();
-    }
-    for slot in window.retired_buffers {
+    for slot in window.slots {
         slot.buffer.destroy();
         let _ = fs::remove_file(slot.path);
     }
     window.surface.destroy();
-    if let Some(path) = window.shm_path {
-        let _ = fs::remove_file(path);
-    }
     if shared
         .windows
         .values()
@@ -1903,6 +2016,30 @@ mod tests {
         let mut readback = Vec::new();
         file.read_to_end(&mut readback).unwrap();
         assert_eq!(readback, bytes);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shm_mapping_writes_shared_file_bytes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "v2-shm-map-test-{}-{}.buf",
+            std::process::id(),
+            serial
+        ));
+        let bytes = vec![0x33u8; 32 * 4 * 8];
+        let file = open_shm_file(&path).unwrap();
+        file.set_len(bytes.len() as u64).unwrap();
+        let mut mapping = ShmMapping::map(&file, bytes.len()).unwrap();
+        let mut frame = vec![0u8; bytes.len()];
+        frame[..bytes.len()].copy_from_slice(&bytes);
+        mapping.write(&frame).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(mapping);
+        drop(file);
         let _ = fs::remove_file(&path);
     }
 
