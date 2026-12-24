@@ -171,6 +171,7 @@ pub struct DbusConnection {
     stream: UnixStream,
     buf: Vec<u8>,
     next_serial: u32,
+    nonblocking: bool,
     pub unique_name: String,
 }
 
@@ -182,6 +183,7 @@ impl DbusConnection {
             stream,
             buf: Vec::new(),
             next_serial: 1,
+            nonblocking: false,
             unique_name: String::new(),
         };
         conn.authenticate()?;
@@ -332,12 +334,17 @@ impl DbusConnection {
             let mut chunk = [0u8; 4096];
             let read = match timeout {
                 Some(wait) if wait.is_zero() => {
-                    self.stream.set_nonblocking(true)?;
-                    let result = self.stream.read(&mut chunk);
-                    self.stream.set_nonblocking(false)?;
-                    result
+                    if !self.nonblocking {
+                        self.stream.set_nonblocking(true)?;
+                        self.nonblocking = true;
+                    }
+                    self.stream.read(&mut chunk)
                 }
                 other => {
+                    if self.nonblocking {
+                        self.stream.set_nonblocking(false)?;
+                        self.nonblocking = false;
+                    }
                     self.stream.set_read_timeout(other)?;
                     self.stream.read(&mut chunk)
                 }
@@ -805,6 +812,27 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn zero_timeout_poll_keeps_nonblocking_mode_between_reads() {
+        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut conn = DbusConnection {
+            stream: left,
+            buf: Vec::new(),
+            next_serial: 1,
+            nonblocking: false,
+            unique_name: String::new(),
+        };
+        assert_eq!(conn.read_message(Some(Duration::ZERO)).unwrap(), None);
+        assert!(conn.nonblocking);
+        assert_eq!(conn.read_message(Some(Duration::ZERO)).unwrap(), None);
+        assert!(conn.nonblocking);
+        assert_eq!(
+            conn.read_message(Some(Duration::from_millis(1))).unwrap(),
+            None
+        );
+        assert!(!conn.nonblocking);
     }
 
     #[test]
