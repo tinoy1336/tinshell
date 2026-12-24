@@ -18,6 +18,7 @@ pub mod parity;
 pub mod region;
 pub mod render;
 pub mod row;
+pub mod runner;
 pub mod state;
 pub mod surface;
 

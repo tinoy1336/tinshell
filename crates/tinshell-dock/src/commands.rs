@@ -818,7 +818,11 @@ mod tests {
             identity: tinshell_app::AppIdentity::development("dock", "dock"),
             paths,
         };
-        DockApp::mount(env, &[]).unwrap()
+        let mut app = DockApp::mount(env, &[]).unwrap();
+        let fake = std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
+        app.external = fake.clone();
+        app.models.external = Some(fake);
+        app
     }
 
     fn invoke(app: &mut DockApp, argv: &[&str]) -> Reply {

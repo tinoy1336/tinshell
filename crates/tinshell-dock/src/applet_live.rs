@@ -1,7 +1,8 @@
 //! Live applet state fed by the applets backend.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value;
 use tinshell_applets::Backend;
@@ -19,6 +20,7 @@ use crate::live::{
     StepIcon, ValueTick, ease_out_cubic, ease_quad_in_out, frame_deadline_ms, frame_interval_ms,
 };
 use crate::panels::{icon_centre_y_to_value, value_to_icon_centre_y};
+use crate::runner::ExternalRunner;
 
 fn value_of<F>(envelope: AppletEnvelope, read: F) -> Option<Value>
 where
@@ -999,6 +1001,7 @@ pub struct LiveModels {
     pub tablet_seeded: bool,
     pub now_ms: f64,
     pub pointer_drag: Option<PanelPointer>,
+    pub external: Option<Arc<dyn ExternalRunner>>,
 }
 
 /// Active pointer or touch interaction on an open applet panel.
@@ -1914,14 +1917,19 @@ impl LiveModels {
                 self.battery.warned = true;
                 write_low_battery_warned(true);
                 let body = format!("{}% remaining", reading.percentage.round());
-                std::thread::spawn(move || {
-                    let _ = Command::new("notify-send")
-                        .args(["-a", "Battery", "-u", "normal", "Battery low", &body])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                });
+                if let Some(runner) = self.external.clone() {
+                    std::thread::spawn(move || {
+                        let args = vec![
+                            "-a".to_string(),
+                            "Battery".to_string(),
+                            "-u".to_string(),
+                            "normal".to_string(),
+                            "Battery low".to_string(),
+                            body,
+                        ];
+                        let _ = runner.run(Path::new("notify-send"), &args);
+                    });
+                }
             }
             tinshell_applets::applets::battery::LowWarningAction::Rearm => {
                 self.battery.warned = false;
@@ -2629,6 +2637,8 @@ pub fn execute_step_action(
     key: &str,
     step: usize,
     now_ms: u64,
+    external: &Arc<dyn ExternalRunner>,
+    home: &Path,
 ) {
     let now = now_ms as f64;
     match key {
@@ -2691,13 +2701,11 @@ pub fn execute_step_action(
                 let _ = backend.call("mpris", "playPause", &[]);
             }
             1 => {
-                let output = Command::new("hyprctl")
-                    .args(["-j", "clients"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output();
-                if let Ok(output) = output {
+                let hyprctl = |args: &[&str]| {
+                    let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+                    external.run(Path::new("hyprctl"), &args)
+                };
+                if let Some(output) = hyprctl(&["-j", "clients"]) {
                     let clients = String::from_utf8_lossy(&output.stdout).to_string();
                     if let AppletEnvelope::Ok(window) = backend.call(
                         "media-window",
@@ -2717,20 +2725,12 @@ pub fn execute_step_action(
                                 Some(("workspace", origin.1.to_string()))
                             };
                             if let Some((verb, arg)) = dispatch {
-                                let _ = Command::new("hyprctl")
-                                    .args(["dispatch", verb, &arg])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
+                                let _ = hyprctl(&["dispatch", verb, &arg]);
                             }
                         } else {
                             let addr = window.get("addr").and_then(Value::as_str);
                             let ws = window.get("ws").and_then(Value::as_i64);
-                            let origin_ws = Command::new("hyprctl")
-                                .args(["-j", "activeworkspace"])
-                                .output()
-                                .ok()
+                            let origin_ws = hyprctl(&["-j", "activeworkspace"])
                                 .and_then(|out| {
                                     serde_json::from_slice::<Value>(&out.stdout)
                                         .ok()
@@ -2739,19 +2739,13 @@ pub fn execute_step_action(
                                 .unwrap_or(1);
                             models.media.goto_origin = Some((addr.map(str::to_string), origin_ws));
                             if let Some(addr) = addr {
-                                let _ = Command::new("hyprctl")
-                                    .args(["dispatch", "focuswindow", &format!("address:{addr}")])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
+                                let _ = hyprctl(&[
+                                    "dispatch",
+                                    "focuswindow",
+                                    &format!("address:{addr}"),
+                                ]);
                             } else if let Some(ws) = ws {
-                                let _ = Command::new("hyprctl")
-                                    .args(["dispatch", "workspace", &ws.to_string()])
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
+                                let _ = hyprctl(&["dispatch", "workspace", &ws.to_string()]);
                             }
                         }
                     }
@@ -2898,20 +2892,15 @@ pub fn execute_step_action(
             0 | 1 | 3 => {}
             2 => {
                 let dir = config.screengrab.dir.clone();
+                let home = home.to_path_buf();
+                let runner = external.clone();
                 std::thread::spawn(move || {
                     let expanded = if let Some(rest) = dir.strip_prefix("~/") {
-                        std::env::var("HOME")
-                            .map(|home| format!("{home}/{rest}"))
-                            .unwrap_or_else(|_| dir.clone())
+                        home.join(rest).to_string_lossy().to_string()
                     } else {
                         dir
                     };
-                    let _ = Command::new("xdg-open")
-                        .arg(expanded)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    let _ = runner.run(Path::new("xdg-open"), &[expanded]);
                 });
             }
             _ => {}

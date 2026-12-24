@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -38,6 +39,7 @@ use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
 use crate::row::DockRow;
+use crate::runner::{ExternalRunner, SystemRunner};
 use crate::state::{DockState, OverflowMode};
 use crate::surface::{corner_layer_spec, dock_layer_spec_for_row, menu_layer_spec};
 
@@ -202,6 +204,7 @@ pub struct DockApp {
     pub notify_command: PathBuf,
     pub route_command: PathBuf,
     pub(crate) wl_copy_command: PathBuf,
+    pub external: Arc<dyn ExternalRunner>,
 }
 
 impl DockApp {
@@ -299,7 +302,9 @@ impl DockApp {
             notify_command: PathBuf::from("notify-send"),
             route_command: PathBuf::from("tinshell-route"),
             wl_copy_command: PathBuf::from("wl-copy"),
+            external: Arc::new(SystemRunner),
         };
+        app.models.external = Some(app.external.clone());
         // The inhibitor handle dies with the process, so re-apply the stored
         // intent before the first model refresh reads the live state.
         let _ = app.backend.call("power", "restoreInhibitState", &[]);
@@ -2244,6 +2249,7 @@ impl DockApp {
         }
         let program = self.notify_command.clone();
         let route = self.route_command.clone();
+        let runner = self.external.clone();
         let summary = summary.to_string();
         let body = body.to_string();
         let actions: Vec<(String, String)> = actions
@@ -2251,25 +2257,17 @@ impl DockApp {
             .map(|(id, label)| ((*id).to_string(), (*label).to_string()))
             .collect();
         std::thread::spawn(move || {
-            let mut cmd = Command::new(&program);
-            cmd.args(["-a", "ScreenGrab"]);
+            let mut args = vec!["-a".to_string(), "ScreenGrab".to_string()];
             for (id, label) in &actions {
-                cmd.arg(format!("--action={id}={label}"));
+                args.push(format!("--action={id}={label}"));
             }
-            cmd.arg(&summary).arg(&body);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let Ok(mut child) = cmd.spawn() else {
-                return;
-            };
+            args.push(summary);
+            args.push(body.clone());
+            let output = runner.run(&program, &args);
             if actions.is_empty() {
-                let _ = child.wait();
                 return;
             }
-            let output = child.wait_with_output();
             let action = output
-                .ok()
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
                 .unwrap_or_default();
             let route_args: Option<Vec<String>> = match action.as_str() {
@@ -2282,12 +2280,7 @@ impl DockApp {
                 _ => None,
             };
             if let Some(args) = route_args {
-                let _ = Command::new(&route)
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                let _ = runner.run(&route, &args);
             }
         });
     }
@@ -2356,11 +2349,10 @@ impl DockApp {
     fn copy_capture_to_clipboard(&self, file: &str) {
         let program = self.wl_copy_command.clone();
         let path = PathBuf::from(file);
-        if let Ok(mut child) = spawn_image_copy(&program, &path) {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        let runner = self.external.clone();
+        std::thread::spawn(move || {
+            let _ = runner.copy_image(&program, &path);
+        });
     }
 
     /// Rebuild the row model at the persisted placement and overflow mode.
@@ -2493,7 +2485,10 @@ fn screengrab_field_text(
     }
 }
 
-pub(crate) fn spawn_image_copy(program: &Path, file: &Path) -> std::io::Result<Child> {
+pub(crate) fn spawn_image_copy(
+    program: &Path,
+    file: &Path,
+) -> std::io::Result<std::process::Child> {
     let input = File::open(file)?;
     Command::new(program)
         .args(["-t", "image/png"])
@@ -2894,7 +2889,18 @@ mod tests {
     }
 
     fn app(name: &str) -> DockApp {
-        DockApp::mount(test_env(name), &[]).unwrap()
+        let mut app = DockApp::mount(test_env(name), &[]).unwrap();
+        install_fake(&mut app);
+        app
+    }
+
+    fn install_fake(app: &mut DockApp) -> crate::runner::tests::FakeRunner {
+        let fake = crate::runner::tests::FakeRunner::new();
+        let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
+            std::sync::Arc::new(fake.clone());
+        app.external = external.clone();
+        app.models.external = Some(external);
+        fake
     }
 
     struct FakePowerProvider {
@@ -2936,7 +2942,11 @@ mod tests {
                 state_path.to_path_buf(),
             ),
         ));
-        DockApp::mount_with_backend(env, &[], backend).unwrap()
+        let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        let fake = std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
+        app.external = fake.clone();
+        app.models.external = Some(fake);
+        app
     }
 
     #[test]
@@ -2956,6 +2966,7 @@ mod tests {
         );
         assert!(log.lock().unwrap().is_empty());
 
+        let external = app.external.clone();
         crate::applet_live::execute_step_action(
             &mut app.backend,
             &mut app.models,
@@ -2963,6 +2974,8 @@ mod tests {
             "lockSession",
             0,
             100,
+            &external,
+            &app.env.paths.home,
         );
         app.refresh_live_samples();
         assert!(app.models.lock_session.inhibit);
@@ -3003,6 +3016,7 @@ mod tests {
         );
         assert_eq!(restored_log.lock().unwrap().as_slice(), &["acquire"]);
 
+        let external = restored.external.clone();
         crate::applet_live::execute_step_action(
             &mut restored.backend,
             &mut restored.models,
@@ -3010,6 +3024,8 @@ mod tests {
             "lockSession",
             0,
             400,
+            &external,
+            &restored.env.paths.home,
         );
         restored.refresh_live_samples();
         assert!(!restored.models.lock_session.inhibit);
@@ -3090,6 +3106,7 @@ mod tests {
             status_calls: status_calls.clone(),
         }));
         let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        install_fake(&mut app);
         assert!(!app.models.wifi.connected);
         assert_ne!(app.models.wifi.glyph_name(), "wifiConnectedGood");
 
@@ -3127,6 +3144,7 @@ mod tests {
             status_calls: status_calls.clone(),
         }));
         let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        install_fake(&mut app);
         assert!(!app.models.wifi.connected);
         let before = *status_calls.lock().unwrap();
         events
@@ -3181,6 +3199,7 @@ mod tests {
             temperature: temperature.clone(),
         }));
         let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        install_fake(&mut app);
         assert_eq!(app.models.performance.temp_tick.value(), 40.0);
         *temperature.lock().unwrap() = 70.0;
         app.models.refresh_group(
@@ -3256,6 +3275,7 @@ mod tests {
             wattage: wattage.clone(),
         }));
         let mut app = DockApp::mount_with_backend(env, &[], backend).unwrap();
+        install_fake(&mut app);
         app.apply_overflow_mode(OverflowMode::Show);
         app.sync_model_visibility();
         app.models.battery.visible = true;
@@ -3451,8 +3471,6 @@ mod tests {
 
     #[test]
     fn screengrab_command_copies_still_through_wl_copy_stub_only_on_request() {
-        use std::os::unix::fs::PermissionsExt;
-
         struct CopyDomain {
             name: &'static str,
             file: String,
@@ -3502,26 +3520,14 @@ mod tests {
             std::env::temp_dir().join(format!("tinshell-dock-copy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("copy.log");
-        let payload = dir.join("payload.bin");
-        let stub = dir.join("wl-copy-stub");
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncat > {}\n",
-                log.display(),
-                payload.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = dir.join("capture.png");
         let image = b"\x89PNG fixture bytes".to_vec();
         std::fs::write(&output, &image).unwrap();
 
         let mut app = app("copy");
-        app.wl_copy_command = stub.clone();
-        app.notify_command = std::path::PathBuf::from("/bin/true");
+        let fake = install_fake(&mut app);
+        app.wl_copy_command = std::path::PathBuf::from("wl-copy-stub");
+        app.notify_command = std::path::PathBuf::from("notify-send");
         let mut backend = Backend::empty();
         for name in ["screengrab", "screengrab-naming"] {
             backend.register_domain(Box::new(CopyDomain {
@@ -3538,21 +3544,20 @@ mod tests {
         ));
         app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !log.exists()
-            || std::fs::metadata(&payload)
-                .map(|meta| meta.len())
-                .unwrap_or(0)
-                == 0
-        {
-            assert!(std::time::Instant::now() < deadline, "wl-copy stub ran");
+        while fake.copied.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "wl-copy call recorded");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let copied_args = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(copied_args, "-t\nimage/png\n");
-        let copied_bytes = std::fs::read(&payload).unwrap();
-        assert_eq!(copied_bytes, image);
-        let _ = std::fs::remove_file(&log);
-        let _ = std::fs::remove_file(&payload);
+        let copy_calls = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.program == "wl-copy-stub")
+            .map(|call| call.args)
+            .collect::<Vec<_>>();
+        assert_eq!(copy_calls, vec![vec!["-t", "image/png"]]);
+        let copied = fake.copied.lock().unwrap().clone();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].1, image);
 
         assert!(matches!(
             app.run_capture("fullscreen", false, 0.0, false),
@@ -3560,7 +3565,7 @@ mod tests {
         ));
         app.tick(200);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!log.exists());
+        assert_eq!(fake.copied.lock().unwrap().len(), 1);
 
         assert!(matches!(
             app.run_capture("fullscreen", true, 0.0, true),
@@ -3568,7 +3573,7 @@ mod tests {
         ));
         app.tick(400);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!log.exists());
+        assert_eq!(fake.copied.lock().unwrap().len(), 1);
 
         let mut backend = Backend::empty();
         for name in ["screengrab", "screengrab-naming"] {
@@ -3585,7 +3590,7 @@ mod tests {
         ));
         app.tick(600);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!log.exists());
+        assert_eq!(fake.copied.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4291,7 +4296,6 @@ mod tests {
 
     #[test]
     fn capture_notices_honor_notify_and_wire_annotate_preview_actions() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         struct CaptureDomain {
@@ -4338,36 +4342,12 @@ mod tests {
                 Ok(serde_json::json!("/tmp/tinshell-notice-capture.png"))
             }
         }
-        let dir = std::env::temp_dir().join(format!("tinshell-dock-notice-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let notify_log = dir.join("notify.log");
-        let route_log = dir.join("route.log");
-        let notify_stub = dir.join("notify-stub");
-        let route_stub = dir.join("route-stub");
-        std::fs::write(
-            &notify_stub,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\necho annotate\n",
-                notify_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            &route_stub,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
-                route_log.display()
-            ),
-        )
-        .unwrap();
-        for script in [&notify_stub, &route_stub] {
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let still_ok = Arc::new(AtomicBool::new(true));
         let mut app = app("capture-notice");
-        app.notify_command = notify_stub;
-        app.route_command = route_stub;
+        let fake = install_fake(&mut app);
+        fake.with_stdout("capture-notify", b"annotate\n");
+        app.notify_command = std::path::PathBuf::from("capture-notify");
+        app.route_command = std::path::PathBuf::from("capture-route");
         let mut backend = Backend::empty();
         backend.register_domain(Box::new(CaptureDomain {
             still_ok: still_ok.clone(),
@@ -4380,11 +4360,20 @@ mod tests {
         ));
         app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !route_log.exists() {
+        while !fake
+            .calls()
+            .iter()
+            .any(|call| call.program == "capture-route")
+        {
             assert!(std::time::Instant::now() < deadline, "action route ran");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let notice = std::fs::read_to_string(&notify_log).unwrap();
+        let calls = fake.calls();
+        let notice = calls
+            .iter()
+            .find(|call| call.program == "capture-notify")
+            .expect("notify call");
+        let notice = notice.args.join(" ");
         assert!(notice.contains("Screenshot saved"), "{notice}");
         assert!(notice.contains("--action=annotate=Annotate"), "{notice}");
         assert!(notice.contains("--action=preview=Preview"), "{notice}");
@@ -4392,42 +4381,60 @@ mod tests {
             notice.contains("/tmp/tinshell-notice-capture.png"),
             "{notice}"
         );
-        let routed = std::fs::read_to_string(&route_log).unwrap();
+        let routed = calls
+            .iter()
+            .find(|call| call.program == "capture-route")
+            .expect("route call");
         assert_eq!(
-            routed.trim(),
-            "annotate open /tmp/tinshell-notice-capture.png"
+            routed.args,
+            vec!["annotate", "open", "/tmp/tinshell-notice-capture.png"]
         );
 
         still_ok.store(false, Ordering::SeqCst);
-        let _ = std::fs::remove_file(&notify_log);
+        let before_notices = fake
+            .calls()
+            .iter()
+            .filter(|call| call.program == "capture-notify")
+            .count();
         assert!(matches!(
             app.run_capture("fullscreen", false, 100.0, false),
             CaptureOutcome::Pending { .. }
         ));
         app.tick(180);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !notify_log.exists() {
-            assert!(std::time::Instant::now() < deadline, "failure notice ran");
+        loop {
+            let failed = fake
+                .calls()
+                .into_iter()
+                .filter(|call| call.program == "capture-notify")
+                .skip(before_notices)
+                .map(|call| call.args.join(" "))
+                .collect::<Vec<_>>();
+            if failed.iter().any(|line| line.contains("Screenshot failed")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failure notice ran: {failed:?}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let failed = std::fs::read_to_string(&notify_log).unwrap();
-        assert!(failed.contains("Screenshot failed"), "{failed}");
 
         app.config
             .set_live("screengrab.notify", serde_json::json!(false));
         app.sync_config();
-        let _ = std::fs::remove_file(&notify_log);
+        let before_silent = fake.calls().len();
         assert!(matches!(
             app.run_capture("fullscreen", true, 300.0, false),
             CaptureOutcome::Pending { video: true, .. }
         ));
         app.tick(380);
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(
-            !notify_log.exists(),
+        assert_eq!(
+            fake.calls().len(),
+            before_silent,
             "notify=false suppresses capture notices"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct ScriptDomain {
@@ -4956,25 +4963,6 @@ mod tests {
 
     #[test]
     fn screengrab_recording_event_and_start_failure_notice_apply_before_poll() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "tinshell-dock-capture-event-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let notify_log = dir.join("notify.log");
-        let notify_stub = dir.join("notify-stub");
-        std::fs::write(
-            &notify_stub,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
-                notify_log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&notify_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-
         let mut script = ScriptBackend::new();
         script.set("resolveGeometry", serde_json::json!("0,0 10x10"));
         script.set(
@@ -4984,7 +4972,8 @@ mod tests {
         script.set("startRecording", serde_json::json!(false));
         script.set("isRecording", serde_json::json!(false));
         let mut app = app("capture-events");
-        app.notify_command = notify_stub;
+        let fake = install_fake(&mut app);
+        app.notify_command = std::path::PathBuf::from("capture-notify");
         app.config
             .set_live("screengrab.showDock", serde_json::json!(false));
         app.sync_config();
@@ -5007,12 +4996,22 @@ mod tests {
         ));
         app.tick(80);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !notify_log.exists() {
-            assert!(std::time::Instant::now() < deadline, "failure notice ran");
+        loop {
+            let logged = fake
+                .calls()
+                .into_iter()
+                .filter(|call| call.program == "capture-notify")
+                .map(|call| call.args.join(" "))
+                .collect::<Vec<_>>();
+            if logged.iter().any(|line| line.contains("Recording failed")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failure notice ran: {logged:?}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let logged = std::fs::read_to_string(&notify_log).unwrap();
-        assert!(logged.contains("Recording failed"), "{logged}");
         assert!(!app.models.screengrab.recording);
         assert!(!app.capture_active);
         assert!(app.row.is_dock_visible());
@@ -5048,6 +5047,5 @@ mod tests {
                 member == "syncShowDock" && arg == &serde_json::json!(true)
             })
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -741,6 +741,8 @@ impl DockApp {
     /// Run one selected step's action and apply its panel close rule.
     pub fn run_step_action(&mut self, key: &str, step: usize, now_ms: u64) {
         let config = self.typed_config.clone();
+        let external = self.external.clone();
+        let home = self.env.paths.home.clone();
         crate::applet_live::execute_step_action(
             &mut self.backend,
             &mut self.models,
@@ -748,6 +750,8 @@ impl DockApp {
             key,
             step,
             now_ms,
+            &external,
+            &home,
         );
         let now = now_ms as f64;
         let panel_open = self.panel_hub.current() == Some(key);
@@ -1957,14 +1961,18 @@ mod tests {
                 dir.join("crash.log").to_string_lossy(),
             );
         let paths = Paths::resolve(&env).unwrap();
-        DockApp::mount(
+        let mut app = DockApp::mount(
             AppEnv {
                 identity: AppIdentity::development("dock", "dock"),
                 paths,
             },
             &[],
         )
-        .unwrap()
+        .unwrap();
+        let fake = std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
+        app.external = fake.clone();
+        app.models.external = Some(fake);
+        app
     }
 
     fn point_for(app: &DockApp, name: &str) -> (f64, f64) {
@@ -3847,6 +3855,9 @@ mod tests {
         let mut models = crate::applet_live::LiveModels::new();
         models.keyboard.tablet_active = true;
         let config = crate::config::DockConfig::default();
+        let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
+            std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
+        let home = std::path::Path::new("/tmp");
         crate::applet_live::execute_step_action(
             &mut backend,
             &mut models,
@@ -3854,6 +3865,8 @@ mod tests {
             "keyboard",
             1,
             100,
+            &external,
+            home,
         );
         assert_eq!(models.keyboard.show_mode, "show");
         assert!(
@@ -3870,6 +3883,8 @@ mod tests {
             "keyboard",
             3,
             100,
+            &external,
+            home,
         );
         assert!(
             calls
@@ -4564,6 +4579,8 @@ mod tests {
         }));
         let mut models = crate::applet_live::LiveModels::new();
         let config = crate::config::DockConfig::default();
+        let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
+            std::sync::Arc::new(crate::runner::tests::FakeRunner::new());
         crate::applet_live::execute_step_action(
             &mut backend,
             &mut models,
@@ -4571,6 +4588,8 @@ mod tests {
             "lockSession",
             1,
             1_000,
+            &external,
+            std::path::Path::new("/tmp"),
         );
         assert_eq!(*calls.lock().unwrap(), 1);
     }
@@ -5879,6 +5898,42 @@ mod tests {
             app.tick(3100);
             assert!(!app.panel_hub.is_open());
         }
+    }
+
+    #[test]
+    fn dock_external_openers_and_hyprctl_route_through_injected_runner() {
+        let mut app = app("external-runner");
+        let fake = crate::runner::tests::FakeRunner::new();
+        let external: std::sync::Arc<dyn crate::runner::ExternalRunner> =
+            std::sync::Arc::new(fake.clone());
+        app.external = external.clone();
+        app.models.external = Some(external);
+        let home = app.env.paths.home.clone();
+        app.run_step_action("screengrab", 2, 1_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let calls = fake.calls();
+            if let Some(call) = calls.iter().find(|call| call.program == "xdg-open") {
+                let expected = home.join("Pictures/ScreenCaptures");
+                assert_eq!(call.args, vec![expected.to_string_lossy().to_string()]);
+                assert!(
+                    call.args[0].starts_with(&home.to_string_lossy().to_string()),
+                    "screengrab folder escaped the isolated home: {:?}",
+                    call.args
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "screengrab opener never reached the fake runner"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.run_step_action("media", 1, 2_000);
+        assert!(
+            fake.calls().iter().any(|call| call.program == "hyprctl"),
+            "media step did not use the injected runner"
+        );
     }
 
     #[test]
