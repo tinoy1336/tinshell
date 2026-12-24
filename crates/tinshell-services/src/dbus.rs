@@ -822,6 +822,7 @@ pub struct SessionBus {
     next_serial: u32,
     unique_name: String,
     read_timeout: Duration,
+    nonblocking: bool,
     read_buffer: Vec<u8>,
 }
 
@@ -856,6 +857,7 @@ impl SessionBus {
             next_serial: 1,
             unique_name: String::new(),
             read_timeout: Duration::from_millis(500),
+            nonblocking: false,
             read_buffer: Vec::new(),
         };
         bus.authenticate()?;
@@ -868,15 +870,25 @@ impl SessionBus {
     }
 
     pub fn set_read_timeout(&mut self, timeout: Duration) {
-        self.read_timeout = timeout;
         // A zero socket timeout means blocking on Linux, so zero polls use
-        // non-blocking reads instead.
+        // non-blocking reads instead. Poll hooks ask for zero every loop, so
+        // skip socket mode syscalls once the requested mode is active.
         if timeout.is_zero() {
+            if self.nonblocking && self.read_timeout.is_zero() {
+                return;
+            }
             let _ = self.stream.set_read_timeout(None);
             let _ = self.stream.set_nonblocking(true);
+            self.nonblocking = true;
+            self.read_timeout = Duration::ZERO;
         } else {
+            if !self.nonblocking && self.read_timeout == timeout {
+                return;
+            }
             let _ = self.stream.set_nonblocking(false);
             let _ = self.stream.set_read_timeout(Some(timeout));
+            self.nonblocking = false;
+            self.read_timeout = timeout;
         }
     }
 
@@ -1129,6 +1141,7 @@ mod tests {
             next_serial: 1,
             unique_name: String::new(),
             read_timeout: Duration::from_millis(500),
+            nonblocking: false,
             read_buffer: Vec::new(),
         }
     }
@@ -1144,6 +1157,22 @@ mod tests {
             &[DbusValue::String(body.to_string())],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn repeated_poll_timeout_reuses_active_socket_mode() {
+        let (left, _right) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut bus = test_bus(left);
+        bus.set_read_timeout(Duration::ZERO);
+        assert!(bus.nonblocking);
+        assert!(bus.read_timeout.is_zero());
+        bus.set_read_timeout(Duration::ZERO);
+        assert!(bus.nonblocking);
+        bus.set_read_timeout(Duration::from_millis(5));
+        assert!(!bus.nonblocking);
+        assert_eq!(bus.read_timeout, Duration::from_millis(5));
+        bus.set_read_timeout(Duration::from_millis(5));
+        assert!(!bus.nonblocking);
     }
 
     #[test]
