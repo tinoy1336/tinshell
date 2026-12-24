@@ -58,12 +58,41 @@ pub fn panel_pill_geometry(
     min: f64,
     max: f64,
 ) -> PanelPillGeometry {
+    panel_pill_geometry_at(config, geometry, pill_growth, value, min, max, true)
+}
+
+/// Drag frames keep the pill fill boundary and icon fractional; settled frames
+/// keep the pixel-snapped geometry the reference images pin.
+pub fn panel_pill_geometry_dragging(
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    pill_growth: f64,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> PanelPillGeometry {
+    panel_pill_geometry_at(config, geometry, pill_growth, value, min, max, false)
+}
+
+fn panel_pill_geometry_at(
+    config: &DockConfig,
+    geometry: &DockGeometry,
+    pill_growth: f64,
+    value: f64,
+    min: f64,
+    max: f64,
+    snap: bool,
+) -> PanelPillGeometry {
     let icon_size = config.layout.icon_size;
     let pill_height = config.layout.pill_height;
     let growth = pill_growth.clamp(0.0, 1.0);
     let oh = (icon_size + growth * (pill_height - icon_size)).round();
     let centre_y = value_range_centre(config, geometry, value, min, max);
-    let target_iy = (centre_y - icon_size / 2.0).round();
+    let target_iy = if snap {
+        (centre_y - icon_size / 2.0).round()
+    } else {
+        centre_y - icon_size / 2.0
+    };
     let top_y = if geometry.grow_dir < 0 {
         pill_height - oh
     } else {
@@ -79,10 +108,16 @@ pub fn panel_pill_geometry(
     } else {
         target_iy.min(lead)
     };
-    let iy = if geometry.grow_dir < 0 {
-        (iy140 - lead).round()
+    let iy = if snap {
+        if geometry.grow_dir < 0 {
+            (iy140 - lead).round()
+        } else {
+            iy140.round()
+        }
+    } else if geometry.grow_dir < 0 {
+        iy140 - lead
     } else {
-        iy140.round()
+        iy140
     };
     let icon_top_y = top_y + iy;
     let (window_width, window_height) = match geometry.grow_axis {

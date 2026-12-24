@@ -503,7 +503,13 @@ fn draw_continuous_pill(
     } else {
         0.0
     };
-    let pill = panel_pill_geometry(config, geometry, growth, live.value, 0.0, 100.0);
+    let pill = if live.dragging {
+        crate::panels::panel_pill_geometry_dragging(
+            config, geometry, growth, live.value, 0.0, 100.0,
+        )
+    } else {
+        panel_pill_geometry(config, geometry, growth, live.value, 0.0, 100.0)
+    };
     let icon_centre_global = pill.icon_centre_y;
     let icon_in_pill = icon_centre_global - top;
     let centre_local = if geometry.grow_dir < 0 {
@@ -939,14 +945,25 @@ fn icon_xy_for(scene: &DockScene<'_>, entry: &SceneEntry) -> (f64, f64) {
     };
     let size = scene.config.layout.icon_size;
     let radius = size / 2.0;
-    let pill = panel_pill_geometry(
-        scene.config,
-        scene.geometry,
-        live.growth,
-        live.value,
-        0.0,
-        100.0,
-    );
+    let pill = if live.dragging {
+        crate::panels::panel_pill_geometry_dragging(
+            scene.config,
+            scene.geometry,
+            live.growth,
+            live.value,
+            0.0,
+            100.0,
+        )
+    } else {
+        panel_pill_geometry(
+            scene.config,
+            scene.geometry,
+            live.growth,
+            live.value,
+            0.0,
+            100.0,
+        )
+    };
     match scene.geometry.grow_axis {
         Axis::Y => (entry.slot.round(), pill.icon_centre_y - radius),
         Axis::X => (pill.icon_centre_y - radius, entry.slot.round()),
@@ -1652,6 +1669,161 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn visibility_frame_check(
+        config: &DockConfig,
+        row: &DockRow,
+        clock: &ClockState,
+        samples: &BTreeMap<String, AppletSample>,
+        label: &str,
+    ) {
+        let icon = config.layout.icon_size;
+        let mut painted: Vec<&crate::row::RowEntry> = row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && entry.appear > 0.001)
+            .collect();
+        painted.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+        for pair in painted.windows(2) {
+            assert!(
+                pair[1].slot >= pair[0].slot + icon - 0.5,
+                "{label}: {} overlaps {}",
+                pair[0].name,
+                pair[1].name
+            );
+        }
+        let scene = DockScene::from_row(config, row, clock, samples);
+        let mut surface = render_scene_surface(&scene, 1.0).unwrap();
+        let stride = surface.stride() as usize;
+        let width = surface.width() as usize;
+        let height = surface.height() as usize;
+        let data = surface.data().unwrap();
+        for entry in painted {
+            let scene_entry = scene
+                .entries
+                .iter()
+                .find(|candidate| candidate.name == entry.name)
+                .unwrap();
+            let x0 = scene_entry.slot.round().max(0.0) as usize;
+            let y0 = height.saturating_sub(icon.round() as usize);
+            let mut painted_pixels = 0u32;
+            for y in y0..height {
+                for x in x0..(x0 + icon.round() as usize).min(width) {
+                    if data[y * stride + x * 4 + 3] > 0 {
+                        painted_pixels += 1;
+                    }
+                }
+            }
+            assert!(
+                painted_pixels > 0,
+                "{label}: {} has no pixels in its box",
+                entry.name
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_transitions_animate_disjoint_boxes_and_settle_to_fresh_pixels() {
+        let config = DockConfig::default();
+        let samples = sample_map();
+        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            config.applets.clone(),
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        row.settle_animations();
+        let wifi_start = row.entry("wifi").unwrap().slot;
+        let frame_before =
+            render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap();
+        row.tick(100.0);
+        row.set_applet_hidden("wifi", true);
+        assert!(row.is_animating(), "hide must animate");
+        let geometry = row.geometry().clone();
+        let target_hidden = row.compute_offsets_for(&geometry, false);
+        row.tick(400.0);
+        let wifi = row.entry("wifi").unwrap();
+        assert!(!wifi.hidden && wifi.suppressed);
+        assert!(wifi.appear > 0.0 && wifi.appear < 1.0);
+        assert_eq!(wifi.slot, wifi_start);
+        let frame_mid =
+            render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap();
+        assert_ne!(
+            frame_mid, frame_before,
+            "hide must paint intermediate frames"
+        );
+        visibility_frame_check(&config, &row, &clock, &samples, "hide fade");
+        row.tick(850.0);
+        assert!(row.entry("wifi").unwrap().hidden);
+        let moved = row
+            .entries()
+            .iter()
+            .filter(|entry| entry.name != "overflow")
+            .any(|entry| {
+                let target = target_hidden
+                    .get(&entry.name)
+                    .copied()
+                    .unwrap_or(entry.slot);
+                (entry.slot - target).abs() > 0.5
+            });
+        assert!(moved, "staying entries glide after the fade-out");
+        visibility_frame_check(&config, &row, &clock, &samples, "hide glide");
+        assert_eq!(row.tick(1_000.0), crate::row::RowAction::SettleBand);
+        assert!(!row.is_animating());
+        let mut fresh = DockRow::with_applets(
+            config.clone(),
+            config.applets.clone(),
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        fresh.initial_layout();
+        fresh.set_applet_hidden("wifi", true);
+        fresh.settle_animations();
+        assert_eq!(
+            render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap(),
+            render_scene_png(&DockScene::from_row(&config, &fresh, &clock, &samples), 1.0).unwrap(),
+            "hidden row must settle to fresh pixels"
+        );
+
+        row.tick(1_100.0);
+        row.set_applet_hidden("wifi", false);
+        assert!(row.is_animating(), "unhide must animate");
+        assert!(!row.entry("wifi").unwrap().hidden);
+        assert!(row.entry("wifi").unwrap().suppressed);
+        row.tick(1_250.0);
+        let wifi = row.entry("wifi").unwrap();
+        assert!(wifi.suppressed && wifi.appear < 0.001);
+        visibility_frame_check(&config, &row, &clock, &samples, "unhide glide");
+        row.tick(1_450.0);
+        let wifi = row.entry("wifi").unwrap();
+        assert!(wifi.appear > 0.0 && wifi.appear < 1.0);
+        visibility_frame_check(&config, &row, &clock, &samples, "unhide appear");
+        row.tick(1_700.0);
+        assert!(!row.is_animating());
+        assert!(!row.entry("wifi").unwrap().suppressed);
+        assert_eq!(row.entry("wifi").unwrap().appear, 1.0);
+        let mut fresh = DockRow::with_applets(
+            config.clone(),
+            config.applets.clone(),
+            "bottom-middle",
+            OverflowMode::Auto,
+            1440.0,
+            900.0,
+        );
+        fresh.initial_layout();
+        fresh.settle_animations();
+        assert_eq!(
+            render_scene_png(&DockScene::from_row(&config, &row, &clock, &samples), 1.0).unwrap(),
+            render_scene_png(&DockScene::from_row(&config, &fresh, &clock, &samples), 1.0).unwrap(),
+            "unhidden row must settle to fresh pixels"
+        );
     }
 
     #[test]

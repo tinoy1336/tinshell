@@ -812,6 +812,7 @@ pub struct LiveApplet {
     eased_next_ms: Option<f64>,
     pub display: f64,
     pub target: f64,
+    pub dragging: bool,
     external: Option<ExternalGlide>,
     pub settle: ReleaseSettle,
     pub ring_fade: ElementFade<Paint>,
@@ -874,6 +875,7 @@ pub struct LiveSample {
     pub value: f64,
     pub ring_fill: f64,
     pub growth: f64,
+    pub dragging: bool,
     pub available: bool,
     pub muted: bool,
     pub ring_layers: Vec<(Paint, f64)>,
@@ -917,6 +919,7 @@ impl LiveApplet {
             eased_next_ms: None,
             display: target,
             target,
+            dragging: false,
             external: None,
             settle: ReleaseSettle::new(),
             ring_fade: ElementFade::new(),
@@ -948,6 +951,18 @@ impl LiveApplet {
         } else {
             self.eased.value()
         }
+    }
+
+    /// Hand value control to a live drag and stop any backend glide or release
+    /// settle from moving the slider under the pointer.
+    pub fn begin_drag(&mut self) {
+        self.dragging = true;
+        self.external = None;
+        self.settle.cancel();
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
     }
 
     fn ring_colour_state(&self, config: &DockConfig) -> Paint {
@@ -1032,14 +1047,16 @@ impl LiveApplet {
         if self.settle.is_held() && !panel_opening {
             self.settle.release_hold(now_ms, config);
         }
-        if !self.settle.is_active() {
-            self.advance_external(now_ms);
-        }
-        if self
-            .settle
-            .tick(&mut self.display, self.target, now_ms, config)
-        {
-            self.external = None;
+        if !self.dragging {
+            if !self.settle.is_active() {
+                self.advance_external(now_ms);
+            }
+            if self
+                .settle
+                .tick(&mut self.display, self.target, now_ms, config)
+            {
+                self.external = None;
+            }
         }
         self.advance_eased(now_ms, config);
         let value = self.current_value(panel_open);
@@ -1085,10 +1102,12 @@ impl LiveApplet {
         self.muted = muted;
         self.available = available;
         self.kind = kind.to_string();
-        let new_target = snap_value(&self.key, reading);
-        self.target = new_target;
-        if panel_open && !panel_closing && new_target != old_target {
-            self.start_external(now_ms, config.timing.external_change.max(0.0));
+        if !self.dragging {
+            let new_target = snap_value(&self.key, reading);
+            self.target = new_target;
+            if panel_open && !panel_closing && new_target != old_target {
+                self.start_external(now_ms, config.timing.external_change.max(0.0));
+            }
         }
         if !self.eased.seeded() {
             self.eased.adopt(reading);
@@ -1134,6 +1153,7 @@ impl LiveApplet {
 
     /// Closing finished; drop the panel-driven display state.
     pub fn on_panel_closed(&mut self, now_ms: f64, config: &DockConfig) {
+        self.dragging = false;
         self.external = None;
         self.settle.cancel();
         self.display = self.target;
@@ -1178,6 +1198,7 @@ impl LiveApplet {
             value,
             ring_fill,
             growth: if panel_open { growth } else { 0.0 },
+            dragging: self.dragging,
             available: self.available,
             muted: self.muted,
             ring_layers: self.ring_fade.layers(),
@@ -1497,6 +1518,15 @@ impl LiveState {
 
     pub fn schedule_leave(&mut self, name: &str, now_ms: f64, grace_ms: f64) {
         if self.panel.name.as_deref() == Some(name) && self.panel.origin == PanelOrigin::Pointer {
+            self.panel.schedule_leave(now_ms, grace_ms);
+        }
+    }
+
+    /// Arm the leave grace for a panel whose auto-close timer fired. Tablet
+    /// and touch panels never see a pointer leave, so they use the same grace
+    /// and close animation the pointer path runs.
+    pub fn schedule_auto_close_leave(&mut self, now_ms: f64, grace_ms: f64) {
+        if self.panel.name.is_some() {
             self.panel.schedule_leave(now_ms, grace_ms);
         }
     }
