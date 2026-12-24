@@ -156,6 +156,13 @@ fn profile_probe() -> &'static AsyncProbe<String> {
     })
 }
 
+pub(crate) fn cached_profile() -> Option<String> {
+    profile_probe().cached()
+}
+
+/// Poll floor for profile reads; the D-Bus watch requests an immediate refresh.
+const PROFILE_POLL_MIN_INTERVAL_MS: u64 = 5_000;
+
 /// Stream member marker for profile changes.
 fn no_sample(member: &str) -> AppletError {
     AppletError {
@@ -222,6 +229,9 @@ impl Domain for PowerProfileDomain {
             .map(super::events::DbusWatch::drain)
             .unwrap_or_default();
         let probe = profile_probe();
+        if !events.is_empty() {
+            probe.request_now();
+        }
         if probe.take_completed()
             && let Some(profile) = probe.cached()
         {
@@ -264,7 +274,7 @@ impl Domain for PowerProfileDomain {
             "profileStore.dump" => Ok(json!(open_store().dump())),
             "readProfile" => Ok(json!(
                 profile_probe()
-                    .get(Duration::from_millis(200))
+                    .get(Duration::from_millis(PROFILE_POLL_MIN_INTERVAL_MS))
                     .unwrap_or_else(|| "unknown".to_string())
             )),
             "writeProfile" => {

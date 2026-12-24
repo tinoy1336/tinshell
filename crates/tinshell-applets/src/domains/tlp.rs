@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tinshell_ipc::applets::{AppletError, AppletErrorKind};
 
 use super::fs::run_bounded;
-use super::power_profile::{Profile, read_profile_value};
+use super::power_profile::{Profile, cached_profile, read_profile_value};
 use super::probe::AsyncProbe;
 use super::{Domain, DomainEvent, unknown};
 
@@ -69,9 +69,25 @@ fn bad_arg(message: &str) -> AppletError {
     }
 }
 
+/// Poll floor for TLP fallback reads; profile changes arrive from the watch.
+const TLP_POLL_MIN_INTERVAL_MS: u64 = 15_000;
+
+fn read_tlp_profile_cached() -> Profile {
+    if let Some(profile) = cached_profile()
+        && profile != "unknown"
+    {
+        return super::power_profile::profile_from_string(&profile);
+    }
+    read_tlp_profile()
+}
+
 fn tlp_probe() -> &'static AsyncProbe<String> {
     static PROBE: OnceLock<AsyncProbe<String>> = OnceLock::new();
-    PROBE.get_or_init(|| AsyncProbe::new("tlp-probe", || read_tlp_profile().as_str().to_string()))
+    PROBE.get_or_init(|| {
+        AsyncProbe::new("tlp-probe", || {
+            read_tlp_profile_cached().as_str().to_string()
+        })
+    })
 }
 
 #[derive(Default)]
@@ -122,7 +138,7 @@ impl Domain for TlpDomain {
                 }
                 Ok(json!(
                     tlp_probe()
-                        .get(Duration::from_millis(200))
+                        .get(Duration::from_millis(TLP_POLL_MIN_INTERVAL_MS))
                         .unwrap_or_else(|| "balanced".to_string())
                 ))
             }
