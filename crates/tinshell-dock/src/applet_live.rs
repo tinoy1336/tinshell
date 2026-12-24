@@ -2630,6 +2630,7 @@ impl LiveModels {
 }
 
 /// Action requested by a selected step.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_step_action(
     backend: &mut Backend,
     models: &mut LiveModels,

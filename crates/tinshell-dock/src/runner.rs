@@ -62,6 +62,7 @@ pub(crate) mod tests {
 
     /// Test runner that records calls and spawns nothing.
     #[derive(Debug, Clone, Default)]
+    #[allow(clippy::type_complexity)]
     pub struct FakeRunner {
         pub calls: Arc<Mutex<Vec<RecordedCall>>>,
         pub stdout: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,

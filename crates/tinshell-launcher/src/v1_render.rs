@@ -1272,14 +1272,8 @@ mod tests {
             }
         };
         let (regular_w, regular_h) = ink_bbox(full_w, full_h, &full_rgba, full_cell);
-        assert!(
-            regular_w >= 10 && regular_w <= 45,
-            "regular glyph {regular_w}"
-        );
-        assert!(
-            regular_h >= 10 && regular_h <= 45,
-            "regular glyph {regular_h}"
-        );
+        assert!((10..=45).contains(&regular_w), "regular glyph {regular_w}");
+        assert!((10..=45).contains(&regular_h), "regular glyph {regular_h}");
 
         let recents_window = || {
             let mut window = LauncherWindow::new();

@@ -115,7 +115,7 @@ impl NotificationsApp {
         };
         let mut app = Self::mount_with(env, args, persistence, now_ms())?;
         app.claim_daemon_name_at_mount();
-        std::thread::spawn(|| crate::svg_icon::prewarm());
+        std::thread::spawn(crate::svg_icon::prewarm);
         Ok(app)
     }
 
