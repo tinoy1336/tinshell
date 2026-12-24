@@ -150,6 +150,8 @@ fn file_signature(path: &std::path::Path) -> Option<FileSignature> {
     Some((metadata.len(), metadata.mtime(), metadata.mtime_nsec()))
 }
 
+const FILE_WATCH_POLL: Duration = Duration::from_millis(50);
+
 fn spawn_file_watch_inner(
     path: std::path::PathBuf,
     member: &'static str,
@@ -166,7 +168,7 @@ fn spawn_file_watch_inner(
             let mut settled = file_signature(&path);
             let mut pending: Option<PendingFileWrite> = None;
             while !thread_stop.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(FILE_WATCH_POLL);
                 let current = file_signature(&path);
                 match &pending {
                     Some((signature, deadline)) if *signature == current => {

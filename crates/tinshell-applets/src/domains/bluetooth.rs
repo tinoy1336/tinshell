@@ -541,8 +541,24 @@ impl BlueZAgent {
                 let mut builder = Some(build);
                 let mut link: Option<Box<dyn AgentLink>> = None;
                 loop {
-                    match receiver.try_recv() {
-                        Ok(AgentCommand::Register) => {
+                    // Without a bus link no callbacks can arrive, so block on
+                    // commands instead of waking every 25 ms to poll nothing.
+                    let command = if link.is_some() {
+                        match receiver.try_recv() {
+                            Ok(command) => Some(command),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                Some(AgentCommand::Shutdown)
+                            }
+                        }
+                    } else {
+                        match receiver.recv() {
+                            Ok(command) => Some(command),
+                            Err(_) => Some(AgentCommand::Shutdown),
+                        }
+                    };
+                    match command {
+                        Some(AgentCommand::Register) => {
                             if link.is_none()
                                 && let Some(build) = builder.take()
                             {
@@ -564,7 +580,7 @@ impl BlueZAgent {
                                 );
                             }
                         }
-                        Ok(AgentCommand::Unregister) => {
+                        Some(AgentCommand::Unregister) => {
                             if let Some(link) = link.as_mut() {
                                 let _ = link.call(
                                     "UnregisterAgent",
@@ -573,12 +589,11 @@ impl BlueZAgent {
                                 );
                             }
                         }
-                        Ok(AgentCommand::Shutdown) => break,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Some(AgentCommand::Shutdown) => break,
+                        None => {}
                     }
                     if let Some(link) = link.as_mut() {
-                        match link.read_call(Duration::from_millis(25)) {
+                        match link.read_call(Duration::from_millis(100)) {
                             Ok(Some(call)) => {
                                 if let Ok((signature, values)) = agent_reply(&call.member) {
                                     let _ = link.reply(&call, signature, &values);
@@ -587,8 +602,6 @@ impl BlueZAgent {
                             Ok(None) => {}
                             Err(_) => std::thread::sleep(Duration::from_millis(50)),
                         }
-                    } else {
-                        std::thread::sleep(Duration::from_millis(25));
                     }
                 }
             })
