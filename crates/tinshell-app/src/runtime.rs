@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
@@ -46,12 +48,27 @@ pub(crate) struct LoopData {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     sender: Sender<RuntimeEvent>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl RuntimeHandle {
     /// Post one event to the runtime loop.
     pub fn post(&self, event: RuntimeEvent) -> bool {
-        self.sender.send(event).is_ok()
+        post_event(&self.sender, &self.pending, event)
+    }
+}
+
+fn post_event(
+    sender: &Sender<RuntimeEvent>,
+    pending: &AtomicUsize,
+    event: RuntimeEvent,
+) -> bool {
+    pending.fetch_add(1, Ordering::AcqRel);
+    if sender.send(event).is_ok() {
+        true
+    } else {
+        pending.fetch_sub(1, Ordering::AcqRel);
+        false
     }
 }
 
@@ -66,6 +83,8 @@ pub struct Runtime {
     loop_data: LoopData,
     queue_handle: Option<QueueHandle<LoopData>>,
     connection: Option<Connection>,
+    pending_posts: Arc<AtomicUsize>,
+    external_sources: bool,
     shm_dir: PathBuf,
     socket_path: Option<PathBuf>,
     timers: Rc<RefCell<HashMap<u64, RegistrationToken>>>,
@@ -85,9 +104,12 @@ impl Runtime {
         let host = Rc::new(RefCell::new(HostShared::default()));
         let (sender, channel_source) = channel::<RuntimeEvent>();
         let events_for_channel = Rc::clone(&events);
+        let pending_posts = Arc::new(AtomicUsize::new(0));
+        let channel_pending = Arc::clone(&pending_posts);
         loop_handle
             .insert_source(channel_source, move |event, _, data: &mut LoopData| {
                 if let calloop::channel::Event::Msg(msg) = event {
+                    channel_pending.fetch_sub(1, Ordering::AcqRel);
                     let _ = &events_for_channel;
                     data.events.borrow_mut().push(msg);
                 }
@@ -109,6 +131,8 @@ impl Runtime {
             loop_data,
             queue_handle: None,
             connection: None,
+            pending_posts,
+            external_sources: false,
             shm_dir,
             socket_path: None,
             timers: Rc::new(RefCell::new(HashMap::new())),
@@ -121,6 +145,7 @@ impl Runtime {
     pub fn handle(&self) -> RuntimeHandle {
         RuntimeHandle {
             sender: self.sender.clone(),
+            pending: Arc::clone(&self.pending_posts),
         }
     }
 
@@ -132,7 +157,7 @@ impl Runtime {
 
     /// Post one event directly into the loop.
     pub fn post(&self, event: RuntimeEvent) -> bool {
-        self.sender.send(event).is_ok()
+        post_event(&self.sender, &self.pending_posts, event)
     }
 
     /// Monotonic milliseconds since the runtime was created.
@@ -183,9 +208,18 @@ impl Runtime {
             Some(wait) => Some(timeout.map_or(wait, |requested| requested.min(wait))),
             None => timeout,
         };
-        self.event_loop
-            .dispatch(timeout, &mut self.loop_data)
-            .map_err(|error| RuntimeError::Loop(error.to_string()))?;
+        // A zero-timeout service poll has no source to drain when nothing was
+        // posted and no timer or external source is attached. Skipping the
+        // dispatch avoids an epoll and timerfd round trip per service per tick.
+        let idle_zero = timeout == Some(Duration::ZERO)
+            && !self.external_sources
+            && self.pending_posts.load(Ordering::Acquire) == 0
+            && self.timers.borrow().is_empty();
+        if !idle_zero {
+            self.event_loop
+                .dispatch(timeout, &mut self.loop_data)
+                .map_err(|error| RuntimeError::Loop(error.to_string()))?;
+        }
         let now = Instant::now();
         {
             let mut events = self.events.borrow_mut();
@@ -238,6 +272,7 @@ impl Runtime {
         WaylandSource::new(connection, queue)
             .insert(self.loop_handle.clone())
             .map_err(|error| RuntimeError::Source(error.to_string()))?;
+        self.external_sources = true;
         Ok(())
     }
 
@@ -251,6 +286,7 @@ impl Runtime {
             self.sender.clone(),
         )?;
         drop(listener);
+        self.external_sources = true;
         self.socket_path = Some(path.to_path_buf());
         Ok(())
     }
@@ -388,6 +424,23 @@ mod tests {
             }
             _ => panic!("expected service event"),
         }
+    }
+
+    #[test]
+    fn runtime_idle_zero_poll_skips_dispatch_and_keeps_posts_delivered() {
+        let mut runtime = Runtime::new().unwrap();
+        assert!(runtime.poll(Some(Duration::ZERO)).unwrap().is_empty());
+        assert_eq!(runtime.pending_posts.load(Ordering::Acquire), 0);
+        let handle = runtime.handle();
+        assert!(handle.post(RuntimeEvent::Service(ServiceEvent::new(
+            "test",
+            "idle",
+            json!(1)
+        ))));
+        assert_eq!(runtime.pending_posts.load(Ordering::Acquire), 1);
+        let events = runtime.poll(Some(Duration::ZERO)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(runtime.pending_posts.load(Ordering::Acquire), 0);
     }
 
     #[test]

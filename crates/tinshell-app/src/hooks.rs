@@ -87,6 +87,9 @@ impl<S> ServiceHooks<S> {
         timeout: Option<Duration>,
         now_ms: u64,
     ) -> Option<Duration> {
+        if timeout == Some(Duration::ZERO) {
+            return timeout;
+        }
         let Some(deadline) = self.next_deadline(state) else {
             return timeout;
         };
