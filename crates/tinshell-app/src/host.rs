@@ -87,6 +87,7 @@ struct HostWindow {
     retired_buffers: Vec<RetiredBuffer>,
     last_frame: Option<FrameSignature>,
     size_pending: bool,
+    pending_margins: Option<tinshell_window::Margins>,
     shm_file: Option<File>,
     shm_path: Option<PathBuf>,
     buffer_generation: u64,
@@ -408,6 +409,7 @@ pub(crate) fn create_window(
         retired_buffers: Vec::new(),
         last_frame: None,
         size_pending: false,
+        pending_margins: None,
         shm_file: None,
         shm_path: None,
         buffer_generation: 0,
@@ -595,7 +597,11 @@ pub(crate) fn update_window_spec(
     let Some(layer_surface) = window.layer_surface.clone() else {
         return Ok(false);
     };
-    if old_layer.margins != new_layer.margins {
+    let margins_changed = old_layer.margins != new_layer.margins;
+    let size_changed = old_layer.width != new_layer.width || old_layer.height != new_layer.height;
+    let defer_margins =
+        size_changed && margins_changed && window.configured && window.buffer.is_some();
+    if margins_changed && !defer_margins {
         layer_surface.set_margin(
             new_layer.margins.top,
             new_layer.margins.right,
@@ -603,10 +609,27 @@ pub(crate) fn update_window_spec(
             new_layer.margins.left,
         );
     }
-    if old_layer.width != new_layer.width || old_layer.height != new_layer.height {
+    if defer_margins {
+        window.pending_margins = Some(new_layer.margins);
+    }
+    if size_changed {
         let (width, height) = new_layer.wire_size();
+        let old_width = window.width;
+        let old_height = window.height;
         layer_surface.set_size(width, height);
         window.size_pending = true;
+        // Keep the old buffer and old margin for the resize commit so the
+        // anchored screen content stays put; the new-size present applies the
+        // pending margin and buffer atomically after configure.
+        if window.configured
+            && window.buffer.is_some()
+            && let Some(buffer) = window.buffer.as_ref()
+        {
+            window.surface.attach(Some(buffer), 0, 0);
+            window
+                .surface
+                .damage(0, 0, old_width as i32, old_height as i32);
+        }
     }
     if old_layer.keyboard != new_layer.keyboard {
         layer_surface.set_keyboard_interactivity(new_layer.keyboard.to_wlr());
@@ -748,6 +771,11 @@ pub(crate) fn present(
     window
         .surface
         .damage(0, 0, surface.width(), surface.height());
+    if let Some(margins) = window.pending_margins.take()
+        && let Some(layer) = &window.layer_surface
+    {
+        layer.set_margin(margins.top, margins.right, margins.bottom, margins.left);
+    }
     window.surface.commit();
     if let Some(old_buffer) = window.buffer.take() {
         let old_released = window
@@ -769,6 +797,7 @@ pub(crate) fn present(
     window.shm_file = Some(file);
     window.shm_path = Some(path);
     window.last_frame = Some(signature);
+    window.size_pending = false;
     let _ = compositor;
     Ok(())
 }
@@ -1033,23 +1062,34 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, WindowId> for LoopData 
                     let mut resolved_width = width;
                     let mut resolved_height = height;
                     if let WindowKind::Layer(spec) = &window.spec.kind {
-                        if resolved_width == 0 {
-                            resolved_width = match spec.width {
-                                tinshell_window::SurfaceDimension::Px(value) => value,
-                                tinshell_window::SurfaceDimension::Auto => window.width,
-                            };
-                        }
-                        if resolved_height == 0 {
-                            resolved_height = match spec.height {
-                                tinshell_window::SurfaceDimension::Px(value) => value,
-                                tinshell_window::SurfaceDimension::Auto => window.height,
-                            };
-                        }
+                        resolved_width = match spec.width {
+                            tinshell_window::SurfaceDimension::Px(value) => value,
+                            tinshell_window::SurfaceDimension::Auto => {
+                                if resolved_width == 0 {
+                                    window.width
+                                } else {
+                                    resolved_width
+                                }
+                            }
+                        };
+                        resolved_height = match spec.height {
+                            tinshell_window::SurfaceDimension::Px(value) => value,
+                            tinshell_window::SurfaceDimension::Auto => {
+                                if resolved_height == 0 {
+                                    window.height
+                                } else {
+                                    resolved_height
+                                }
+                            }
+                        };
                     }
                     window.width = resolved_width;
                     window.height = resolved_height;
                     window.configured = true;
                     window.size_pending = false;
+                    // ack_configure is double-buffered: force the next present
+                    // to commit the current buffer so the new size applies.
+                    window.last_frame = None;
                     (resolved_width, resolved_height)
                 };
                 state

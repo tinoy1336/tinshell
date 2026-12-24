@@ -8,7 +8,7 @@ use tinshell_window::{
 
 use crate::config::DockConfig;
 use crate::input::SurfaceRouter;
-use crate::layout::{Axis, DockGeometry, row_end_anchored};
+use crate::layout::{Axis, DockGeometry};
 use crate::panels::{CORNER_SIZE, MenuShellGeometry, OverlayGeometry, PanelPillGeometry};
 use crate::row::DockRow;
 
@@ -16,8 +16,8 @@ fn row_len_floor(config: &DockConfig, band_len: f64) -> f64 {
     band_len.max(config.layout.icon_size).round()
 }
 
-/// Margins for the dock band: the row-axis margin follows the live band start
-/// unless the row is end-anchored, where the resting end margin is fixed.
+/// Margins for the dock band: the row-axis start margin follows the live band
+/// start so the layer box matches the painted band on every placement.
 pub fn dock_band_margins(geometry: &DockGeometry, band_start: f64, band_len: f64) -> Margins {
     let mut margins = Margins::default();
     let margin = geometry.margin;
@@ -46,16 +46,9 @@ pub fn dock_band_margins(geometry: &DockGeometry, band_start: f64, band_len: f64
     }
     let _ = band_len;
     let row_start = band_start.round() as i32;
-    if row_end_anchored(geometry) {
-        match geometry.row_axis {
-            Axis::X => margins.right = margin.right.round() as i32,
-            Axis::Y => margins.bottom = margin.bottom.round() as i32,
-        }
-    } else {
-        match geometry.row_axis {
-            Axis::X => margins.left = row_start,
-            Axis::Y => margins.top = row_start,
-        }
+    match geometry.row_axis {
+        Axis::X => margins.left = row_start,
+        Axis::Y => margins.top = row_start,
     }
     margins
 }
@@ -283,15 +276,17 @@ mod tests {
     }
 
     #[test]
-    fn end_anchored_dock_uses_resting_margin_and_production_namespace() {
+    fn end_aligned_dock_uses_live_start_margin_and_production_namespace() {
         let config = DockConfig::default();
         let identity = AppIdentity::production("dock");
         let geometry = dock_geometry("bottom-right", &config.layout);
         let spec = dock_layer_spec(&identity, &config, &geometry, 1200.0, 114.0, false);
         assert_eq!(spec.namespace, "dock-pill");
-        assert_eq!(spec.margins.right, 8);
-        assert_eq!(spec.margins.left, 0);
+        assert_eq!(spec.margins.right, 0);
+        assert_eq!(spec.margins.left, 1200);
         assert_eq!(spec.margins.bottom, 8);
+        assert!(spec.anchors.contains(Anchors::LEFT));
+        assert!(!spec.anchors.contains(Anchors::RIGHT));
     }
 
     #[test]

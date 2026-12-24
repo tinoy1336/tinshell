@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::config::DockConfig;
 use crate::layout::{
     Axis, DockGeometry, POSITIONS, RowAlign, disc_origin, dock_geometry, overflow_caret_angles,
-    row_end_anchored, row_offsets, window_dims,
+    row_offsets, window_dims,
 };
 use crate::state::OverflowMode;
 
@@ -1629,11 +1629,9 @@ impl DockRow {
     }
 
     pub fn free_margin_keys(&self) -> (&'static str, &'static str) {
-        let row_key = match (self.geometry.row_axis, row_end_anchored(&self.geometry)) {
-            (Axis::X, true) => "right",
-            (Axis::X, false) => "left",
-            (Axis::Y, true) => "bottom",
-            (Axis::Y, false) => "top",
+        let row_key = match self.geometry.row_axis {
+            Axis::X => "left",
+            Axis::Y => "top",
         };
         let grow_key = match (self.geometry.grow_axis, self.geometry.grow_dir < 0) {
             (Axis::Y, true) => "bottom",
@@ -1652,14 +1650,9 @@ impl DockRow {
         let size = self.config.layout.icon_size;
         let (w, h) = window_dims(&self.geometry, &self.config);
         let (dx, dy) = disc_origin(&self.geometry, &self.config, w, h);
-        let row_end = row_end_anchored(&self.geometry);
         if self.geometry.row_axis == Axis::X {
             (
-                if row_end {
-                    self.screen_w - w + dx + size / 2.0 - cx
-                } else {
-                    cx - dx - size / 2.0
-                },
+                cx - dx - size / 2.0,
                 if self.geometry.grow_dir < 0 {
                     self.screen_h - h + dy + size / 2.0 - cy
                 } else {
@@ -1673,11 +1666,7 @@ impl DockRow {
                 } else {
                     cx - dx - size / 2.0
                 },
-                if row_end {
-                    self.screen_h - h + dy + size / 2.0 - cy
-                } else {
-                    cy - dy - size / 2.0
-                },
+                cy - dy - size / 2.0,
             )
         }
     }
@@ -1685,14 +1674,9 @@ impl DockRow {
     pub fn overflow_disc_centre_live(&self) -> (f64, f64) {
         let size = self.config.layout.icon_size;
         let (w, h) = window_dims(&self.geometry, &self.config);
-        let row_end = row_end_anchored(&self.geometry);
         let (wx, wy) = match self.geometry.row_axis {
             Axis::X => (
-                if row_end {
-                    self.screen_w - self.move_x - w
-                } else {
-                    self.move_x
-                },
+                self.move_x,
                 if self.geometry.grow_dir < 0 {
                     self.screen_h - self.move_y - h
                 } else {
@@ -1705,11 +1689,7 @@ impl DockRow {
                 } else {
                     self.move_x
                 },
-                if row_end {
-                    self.screen_h - self.move_y - h
-                } else {
-                    self.move_y
-                },
+                self.move_y,
             ),
         };
         let (dx, dy) = disc_origin(&self.geometry, &self.config, w, h);

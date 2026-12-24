@@ -3309,7 +3309,8 @@ mod tests {
         let spacing = app.typed_config.layout.spacing;
         let expected_len = (visible * icon_size + (visible - 1.0) * spacing).round() as u32;
         assert_eq!(specs[0].wire_size(), (expected_len, 140));
-        assert_eq!(specs[0].margins.right, 8);
+        assert_eq!(specs[0].margins.right, 0);
+        assert_eq!(specs[0].margins.left, app.router.band_start.round() as i32);
         assert_eq!(
             f64::from(expected_len) + app.router.band_start,
             app.screen_size.0 - 8.0
@@ -3342,24 +3343,23 @@ mod tests {
                     Axis::X => (140, row_len),
                 };
                 assert_eq!(pill.wire_size(), (width, height), "{position} {mode:?}");
+                let margin_start = match geometry.row_axis {
+                    Axis::X => pill.margins.left,
+                    Axis::Y => pill.margins.top,
+                };
+                assert_eq!(
+                    f64::from(margin_start),
+                    app.router.band_start.round(),
+                    "{position} {mode:?} row start"
+                );
+                assert!(app.router.band_start >= 0.0);
+                assert!(app.router.band_start + f64::from(row_len) <= screen_row);
                 if row_end_anchored(geometry) {
                     assert_eq!(
                         app.router.band_start + f64::from(row_len),
                         screen_row - margin_end,
                         "{position} {mode:?} right edge"
                     );
-                } else {
-                    let margin_start = match geometry.row_axis {
-                        Axis::X => pill.margins.left,
-                        Axis::Y => pill.margins.top,
-                    };
-                    assert_eq!(
-                        f64::from(margin_start),
-                        app.router.band_start.round(),
-                        "{position} {mode:?} row start"
-                    );
-                    assert!(app.router.band_start >= 0.0);
-                    assert!(app.router.band_start + f64::from(row_len) <= screen_row);
                 }
                 let rendered = app.render_window("pill", width, height, 1.0).unwrap();
                 assert_eq!(

@@ -1919,10 +1919,14 @@ mod tests {
     use super::*;
     use crate::app::{DockApp, MenuKind};
     use crate::state::OverflowMode;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use tinshell_app::{AppEnv, AppIdentity, OutputEvent, OutputId};
+    use tinshell_app::{
+        AppEnv, AppIdentity, HostError, OutputEvent, OutputId, WindowBridge, WindowPresenter,
+    };
     use tinshell_applets::domains::volume::{SpeakerKind, VolumeState};
     use tinshell_paths::{MapEnv, Paths};
+    use tinshell_window::{SurfaceDimension, WindowKind};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -2079,6 +2083,336 @@ mod tests {
         assert_eq!(painted_left, 0, "hidden band area must stay transparent");
         app.router.band_start = old_start;
         app.router.band_len = old_len;
+    }
+
+    struct FramePresenter {
+        next: u32,
+        specs: BTreeMap<WindowId, (u32, u32)>,
+        surface_sizes: BTreeMap<WindowId, (u32, u32)>,
+        pending_configure: Vec<(WindowId, u32, u32)>,
+        last_attempt: BTreeMap<WindowId, u64>,
+        frames: Vec<(WindowId, u32, u32, u64, bool)>,
+        attempts: Vec<(u32, u32, u64)>,
+        duplicate_attempts: u32,
+    }
+
+    impl FramePresenter {
+        fn new() -> Self {
+            Self {
+                next: 0,
+                specs: BTreeMap::new(),
+                surface_sizes: BTreeMap::new(),
+                pending_configure: Vec::new(),
+                last_attempt: BTreeMap::new(),
+                frames: Vec::new(),
+                attempts: Vec::new(),
+                duplicate_attempts: 0,
+            }
+        }
+
+        fn configure(&mut self, window: WindowId, width: u32, height: u32) {
+            self.surface_sizes.insert(window, (width, height));
+        }
+
+        fn take_configured(&mut self) -> Vec<(WindowId, u32, u32)> {
+            std::mem::take(&mut self.pending_configure)
+        }
+    }
+
+    fn test_spec_size(spec: &WindowSpec) -> (u32, u32) {
+        match &spec.kind {
+            WindowKind::Layer(layer) => {
+                let width = match layer.width {
+                    SurfaceDimension::Px(value) => value,
+                    SurfaceDimension::Auto => 0,
+                };
+                let height = match layer.height {
+                    SurfaceDimension::Px(value) => value,
+                    SurfaceDimension::Auto => 0,
+                };
+                (width, height)
+            }
+            _ => (0, 0),
+        }
+    }
+
+    impl WindowPresenter for FramePresenter {
+        fn outputs(&self) -> Vec<OutputInfo> {
+            Vec::new()
+        }
+
+        fn create_window(&mut self, spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+            self.next += 1;
+            let id = WindowId(self.next);
+            self.specs.insert(id, test_spec_size(&spec));
+            Ok(id)
+        }
+
+        fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
+            let width = surface.width() as u32;
+            let height = surface.height() as u32;
+            if self
+                .pending_configure
+                .iter()
+                .any(|(pending, _, _)| *pending == window)
+            {
+                return Ok(());
+            }
+            if let Some(target) = self.surface_sizes.get(&window).copied()
+                && (width, height) != target
+            {
+                return Ok(());
+            }
+            let stride = surface.stride() as usize;
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut right_edge = false;
+            surface
+                .with_data(|data| {
+                    for byte in &data[..stride * height as usize] {
+                        hash ^= u64::from(*byte);
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                    right_edge = (0..height as usize)
+                        .any(|y| data[y * stride + (width as usize - 1) * 4 + 3] > 0);
+                })
+                .unwrap();
+            if self.last_attempt.get(&window) == Some(&hash) {
+                self.duplicate_attempts += 1;
+            }
+            self.last_attempt.insert(window, hash);
+            self.attempts.push((width, height, hash));
+            self.frames.push((window, width, height, hash, right_edge));
+            Ok(())
+        }
+
+        fn set_input_region(
+            &mut self,
+            _window: WindowId,
+            _region: &tinshell_window::InputRegion,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn set_keyboard_mode(
+            &mut self,
+            _window: WindowId,
+            _mode: tinshell_window::KeyboardInteractivity,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn set_visible(&mut self, _window: WindowId, _visible: bool) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn destroy_window(&mut self, _window: WindowId) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn update_window_spec(
+            &mut self,
+            window: WindowId,
+            spec: &WindowSpec,
+        ) -> Result<bool, HostError> {
+            let size = test_spec_size(spec);
+            let previous = self.specs.insert(window, size);
+            if previous != Some(size) && self.surface_sizes.contains_key(&window) {
+                self.pending_configure.push((window, size.0, size.1));
+            }
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn top_right_hover_reveal_keeps_anchor_extent_and_v1_timeline() {
+        let mut app = app("reveal-hover-frames");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.models.wifi.hidden = false;
+        app.models.tablet_seeded = true;
+        app.models.tablet = false;
+        app.sync_model_visibility();
+        app.register_window(WindowId(1), DockWindowRole::Pill);
+        app.router.note_geometry_commit(-1000.0);
+        app.tick(1_000);
+        let resting = app.layer_specs()[0].clone();
+        assert_eq!(resting.wire_size(), (114, 140));
+        let geometry = app.row.geometry().clone();
+        let before = app.row.compute_offsets_for(&geometry, false);
+        let after = app.row.compute_offsets_for(&geometry, true);
+        let fanout: Vec<(String, f64, f64)> = after
+            .iter()
+            .filter_map(|(name, target)| {
+                let start = before.get(name).copied()?;
+                ((target - start).abs() >= 0.5).then(|| (name.clone(), start, *target))
+            })
+            .collect();
+        assert_eq!(fanout.len(), 8);
+        let overflow_slot = app.row.entry("overflow").unwrap().slot;
+        assert_eq!(overflow_slot, 1318.0);
+
+        let mut bridge = WindowBridge::new(1.0);
+        let mut presenter = FramePresenter::new();
+        bridge.sync(&mut presenter, &app).unwrap();
+        let pill = bridge.window_id("pill").unwrap();
+        let (rest_w, rest_h) = resting.wire_size();
+        presenter.configure(pill, rest_w, rest_h);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: pill,
+                    width: rest_w,
+                    height: rest_h,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        presenter.frames.clear();
+        presenter.attempts.clear();
+        presenter.duplicate_attempts = 0;
+
+        let (x, y) = applet_point(&app, "overflow");
+        app.handle_window_event(
+            &WindowEvent::Pointer {
+                window: WindowId(1),
+                kind: PointerKind::Enter,
+                source: RuntimeInputSource::Pointer,
+                x,
+                y,
+            },
+            1_000,
+        );
+        let mut t = 1_000u64;
+        let mut reveal_start: Option<u64> = None;
+        let mut paced_frames = 0usize;
+        let mut immediate_tick = false;
+        let mut last_fingerprints: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for _ in 0..90 {
+            t = if immediate_tick {
+                t + 1
+            } else {
+                app.next_deadline_ms().unwrap_or(t + 16).max(t + 1)
+            };
+            immediate_tick = false;
+            app.tick(t);
+            for (key, fingerprint) in app.scene_window_fingerprints() {
+                if last_fingerprints.insert(key, fingerprint) != Some(fingerprint)
+                    && let Some(window) = bridge.window_id(key)
+                {
+                    bridge.mark_window_dirty(window);
+                }
+            }
+            bridge.sync(&mut presenter, &app).unwrap();
+            if bridge.has_dirty() {
+                let before_frames = presenter.frames.len();
+                bridge.present_dirty(&mut presenter, &mut app).unwrap();
+                let configured = presenter.take_configured();
+                let was_resized = !configured.is_empty();
+                for (id, width, height) in configured {
+                    presenter.configure(id, width, height);
+                    bridge
+                        .handle_event(
+                            &mut presenter,
+                            &mut app,
+                            &WindowEvent::Configure {
+                                window: id,
+                                width,
+                                height,
+                            },
+                        )
+                        .unwrap();
+                }
+                if was_resized {
+                    immediate_tick = true;
+                }
+                if presenter.frames.len() > before_frames {
+                    let Some((_, width, height, _, right_edge)) = presenter.frames.last().cloned()
+                    else {
+                        unreachable!()
+                    };
+                    let spec = app.layer_specs()[0].clone();
+                    let (spec_w, spec_h) = spec.wire_size();
+                    assert_eq!(
+                        (width, height),
+                        (spec_w, spec_h),
+                        "t={t}: buffer must match layer extent"
+                    );
+                    assert!(right_edge, "t={t}: right edge must stay painted");
+                    if let Some(start) = reveal_start {
+                        let rel = t.saturating_sub(start) as f64;
+                        assert_eq!(
+                            app.row.entry("overflow").unwrap().slot,
+                            overflow_slot,
+                            "t={t}: overflow anchor moved"
+                        );
+                        let band_start = app.router.band_start;
+                        let band_len = app.router.band_len;
+                        let icon = app.typed_config.layout.icon_size;
+                        assert!(
+                            (app.row.entry("wifi").unwrap().slot + icon - band_start - band_len)
+                                .abs()
+                                <= 0.5,
+                            "t={t}: right visible block drifted from band right edge"
+                        );
+                        if rel < 300.0 {
+                            let slot_ease = 1.0 - (1.0 - rel / 300.0).powi(3);
+                            let appear_ease = (rel / 300.0).powi(3);
+                            for (name, from, to) in &fanout {
+                                let entry = app.row.entry(name).unwrap();
+                                let expected_slot = from + (to - from) * slot_ease;
+                                assert!(
+                                    (entry.slot - expected_slot).abs() <= 0.02,
+                                    "t={t} {name}: slot {} != v1 {expected_slot}",
+                                    entry.slot
+                                );
+                                assert!(
+                                    (entry.appear - appear_ease).abs() <= 0.002,
+                                    "t={t} {name}: appear {} != v1 {appear_ease}",
+                                    entry.appear
+                                );
+                            }
+                        } else {
+                            for (name, _, to) in &fanout {
+                                let entry = app.row.entry(name).unwrap();
+                                assert!((entry.slot - to).abs() <= 0.02);
+                                assert!(entry.appear >= 0.999);
+                            }
+                        }
+                        paced_frames += 1;
+                    }
+                }
+            }
+            if reveal_start.is_none() && app.row.is_revealing() {
+                reveal_start = Some(t);
+                assert_eq!(app.layer_specs()[0].wire_size(), (434, 140));
+            }
+            if let Some(start) = reveal_start
+                && t >= start + 320
+                && !app.row.is_revealing()
+                && !app.row.is_animating()
+            {
+                break;
+            }
+        }
+        let start = reveal_start.expect("reveal did not begin");
+        assert!(t >= start + 300, "reveal ended early at t={t}");
+        assert!(paced_frames >= 15, "too few reveal frames: {paced_frames}");
+        assert_eq!(
+            presenter.duplicate_attempts, 0,
+            "held/duplicate frame during reveal"
+        );
+        assert_eq!(app.layer_specs()[0].wire_size(), (434, 140));
+        assert_eq!(app.router.band_start, 998.0);
+        assert_eq!(app.router.band_len, 434.0);
+        for (name, _, to) in &fanout {
+            let entry = app.row.entry(name).unwrap();
+            assert!((entry.slot - to).abs() <= 0.02);
+            assert!(entry.appear >= 0.999);
+        }
     }
 
     #[test]

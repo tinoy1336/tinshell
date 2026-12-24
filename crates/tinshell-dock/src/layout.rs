@@ -95,14 +95,11 @@ pub fn dock_geometry(position: &str, layout: &LayoutConfig) -> DockGeometry {
     };
     let (primary, corner) = parts(position);
     let row_align = corner.unwrap_or(RowAlign::Center);
-    let row_anchor_x = match row_align {
-        RowAlign::End => Anchors::RIGHT,
-        _ => Anchors::LEFT,
-    };
-    let row_anchor_y = match row_align {
-        RowAlign::End => Anchors::BOTTOM,
-        _ => Anchors::TOP,
-    };
+    // The row axis always anchors at its start edge: the live start margin
+    // places the band, and a reveal grows the surface toward the other edge
+    // before the margin moves with the matching new-size buffer.
+    let row_anchor_x = Anchors::LEFT;
+    let row_anchor_y = Anchors::TOP;
     match primary.unwrap_or(Primary::Bottom) {
         Primary::Bottom => DockGeometry {
             position: position.to_string(),
@@ -279,7 +276,8 @@ mod tests {
         assert_eq!(top.grow_dir, 1);
         assert_eq!(top.row_align, RowAlign::End);
         assert!(top.anchor.contains(Anchors::TOP));
-        assert!(top.anchor.contains(Anchors::RIGHT));
+        assert!(top.anchor.contains(Anchors::LEFT));
+        assert!(!top.anchor.contains(Anchors::RIGHT));
 
         let left = dock_geometry("left-bottom", &l);
         assert_eq!(left.rotation, 90);
@@ -287,7 +285,8 @@ mod tests {
         assert_eq!(left.grow_axis, Axis::X);
         assert_eq!(left.row_align, RowAlign::End);
         assert!(left.anchor.contains(Anchors::LEFT));
-        assert!(left.anchor.contains(Anchors::BOTTOM));
+        assert!(left.anchor.contains(Anchors::TOP));
+        assert!(!left.anchor.contains(Anchors::BOTTOM));
 
         let right = dock_geometry("right-top", &l);
         assert_eq!(right.rotation, -90);
