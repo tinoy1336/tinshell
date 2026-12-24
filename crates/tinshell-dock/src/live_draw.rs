@@ -772,6 +772,53 @@ fn step_pill_track(canvas: &Canvas, config: &DockConfig, top_y: f64, oh: f64, ic
     let _ = cr.restore();
 }
 
+/// Clip to the grown segment of the pill, including its rounded leading cap.
+fn clip_grown_step_pill(
+    cr: &cairo::Context,
+    geometry: &DockGeometry,
+    icon_size: f64,
+    top: f64,
+    oh: f64,
+) {
+    use std::f64::consts::PI;
+    let semi = icon_size / 2.0;
+    cr.new_path();
+    match geometry.grow_axis {
+        Axis::Y => {
+            let cx = semi;
+            if geometry.grow_dir < 0 {
+                let cap = top + semi;
+                cr.move_to(cx - semi, top + oh);
+                cr.line_to(cx - semi, cap);
+                cr.arc(cx, cap, semi, PI, 2.0 * PI);
+                cr.line_to(cx + semi, top + oh);
+            } else {
+                let cap = top + oh - semi;
+                cr.move_to(cx - semi, top);
+                cr.line_to(cx - semi, cap);
+                cr.arc_negative(cx, cap, semi, PI, 0.0);
+                cr.line_to(cx + semi, top);
+            }
+        }
+        Axis::X => {
+            if geometry.grow_dir < 0 {
+                let cap = top + semi;
+                cr.move_to(top + oh, 0.0);
+                cr.line_to(cap, 0.0);
+                cr.arc_negative(cap, semi, semi, -PI / 2.0, -1.5 * PI);
+                cr.line_to(top + oh, icon_size);
+            } else {
+                let cap = top + oh - semi;
+                cr.move_to(top, 0.0);
+                cr.line_to(cap, 0.0);
+                cr.arc(cap, semi, semi, -PI / 2.0, PI / 2.0);
+                cr.line_to(top, icon_size);
+            }
+        }
+    }
+    cr.close_path();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_step_emojis(
     canvas: &Canvas,
@@ -781,6 +828,7 @@ pub fn draw_step_emojis(
     skip_step0: bool,
     fade: f64,
     clip: Option<(f64, f64)>,
+    curved: bool,
     spin_index: Option<usize>,
     spin_angle: f64,
 ) {
@@ -799,7 +847,13 @@ pub fn draw_step_emojis(
     let cr = canvas.context();
     let _ = cr.save();
     if let Some((clip_top, clip_h)) = clip {
-        cr.rectangle(0.0, clip_top, w, clip_h);
+        if curved {
+            clip_grown_step_pill(cr, geometry, icon_size, clip_top, clip_h);
+        } else if horizontal {
+            cr.rectangle(clip_top, 0.0, clip_h, h);
+        } else {
+            cr.rectangle(0.0, clip_top, w, clip_h);
+        }
         cr.clip();
     }
     let positions = step_option_positions(config, geometry, options.len());
@@ -864,6 +918,7 @@ pub fn draw_step_panel(
     key: &str,
     spin_index: Option<usize>,
     spin_angle: f64,
+    glyph_reveal: crate::render::StepGlyphReveal,
 ) {
     let icon_size = config.layout.icon_size;
     let pill_height = config.layout.pill_height;
@@ -980,6 +1035,10 @@ pub fn draw_step_panel(
         Axis::Y => (slot, 0.0, icon_size, pill_height),
         Axis::X => (0.0, slot, pill_height, icon_size),
     };
+    let (glyph_fade, curved) = match glyph_reveal {
+        crate::render::StepGlyphReveal::V1Reference => (growth, false),
+        crate::render::StepGlyphReveal::Curved => (1.0, true),
+    };
     crate::render::paint_widget(canvas, pill_x, pill_y, pill_w, pill_h, |local| {
         draw_step_emojis(
             local,
@@ -987,12 +1046,13 @@ pub fn draw_step_panel(
             geometry,
             options,
             skip0,
-            growth,
+            glyph_fade,
             if oh < pill_height {
                 Some((top, oh))
             } else {
                 None
             },
+            curved,
             spin_index,
             spin_angle,
         );
@@ -1065,4 +1125,114 @@ pub fn stroke_rounded_rect(canvas: &Canvas, rect: Rect, radius: f64, width: f64,
     cr.set_line_width(width);
     cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
     let _ = cr.stroke();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DockConfig;
+    use crate::layout::dock_geometry;
+    use crate::render::StepGlyphReveal;
+
+    fn max_alpha_in(bytes: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> u8 {
+        let mut max = 0u8;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                max = max.max(bytes[(y * width + x) * 4 + 3]);
+            }
+        }
+        max
+    }
+
+    fn render_step_options(reveal: StepGlyphReveal) -> Vec<u8> {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let options = vec![(
+            "A".to_string(),
+            crate::config::ConfigColour {
+                rgb: [1.0, 1.0, 1.0],
+                alpha: 1.0,
+            },
+        )];
+        let (surface, cr) = Canvas::new_surface(34, 140).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_panel(
+            &canvas,
+            &config,
+            &geometry,
+            0.0,
+            0.0,
+            1,
+            0.5,
+            &options,
+            false,
+            &crate::live::StepIcon::None,
+            "performance",
+            None,
+            0.0,
+            reveal,
+        );
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn curved_step_reveal_keeps_option_glyphs_opaque() {
+        let legacy = render_step_options(StepGlyphReveal::V1Reference);
+        let curved = render_step_options(StepGlyphReveal::Curved);
+        let legacy_max = max_alpha_in(&legacy, 34, 0, 34, 112, 134);
+        let curved_max = max_alpha_in(&curved, 34, 0, 34, 112, 134);
+        assert!(
+            curved_max >= 240,
+            "curved live reveal fades option glyphs: max alpha {curved_max}"
+        );
+        assert!(
+            legacy_max <= 190,
+            "v1 reference reveal must keep its opacity fade: max alpha {legacy_max}"
+        );
+        assert!(curved_max > legacy_max + 40);
+        assert_ne!(legacy, curved);
+    }
+
+    fn clip_mask_alpha(geometry: &DockGeometry, w: u32, h: u32, top: f64, oh: f64) -> Vec<u8> {
+        let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+        cr.save().unwrap();
+        clip_grown_step_pill(&cr, geometry, 34.0, top, oh);
+        cr.clip();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+        cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
+        cr.fill().unwrap();
+        cr.restore().unwrap();
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface.with_data(|data| bytes.extend_from_slice(data)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn curved_step_mask_follows_rounded_leading_cap() {
+        let config = DockConfig::default();
+        let bottom = dock_geometry("bottom-middle", &config.layout);
+        assert!(bottom.grow_dir < 0);
+        let top = 53.0;
+        let oh = 87.0;
+        let alpha = |bytes: &[u8], w: usize, x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
+        let vertical = clip_mask_alpha(&bottom, 34, 140, top, oh);
+        assert_eq!(alpha(&vertical, 34, 1, 54), 0, "top-left corner outside cap");
+        assert_eq!(alpha(&vertical, 34, 32, 54), 0, "top-right corner outside cap");
+        assert!(alpha(&vertical, 34, 17, 54) > 0, "cap tip centre painted");
+        assert!(alpha(&vertical, 34, 1, 71) > 0, "wall below cap painted");
+
+        let right = dock_geometry("right-middle", &config.layout);
+        assert!(right.grow_dir < 0);
+        let horizontal = clip_mask_alpha(&right, 140, 34, top, oh);
+        assert_eq!(alpha(&horizontal, 140, 54, 1), 0, "left cap corner outside");
+        assert_eq!(alpha(&horizontal, 140, 54, 32), 0, "left cap corner outside");
+        assert!(alpha(&horizontal, 140, 54, 17) > 0, "cap tip centre painted");
+        assert!(alpha(&horizontal, 140, 71, 1) > 0, "wall past cap painted");
+    }
+
 }

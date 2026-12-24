@@ -1103,6 +1103,7 @@ impl DockApp {
             spin_index: None,
             spin_angle: 0.0,
             icon,
+            glyph_reveal: crate::render::StepGlyphReveal::Curved,
         }
     }
 

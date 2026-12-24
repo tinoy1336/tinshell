@@ -1305,6 +1305,7 @@ impl LiveModels {
             spin_index: step.spin_index,
             spin_angle: step.spin_angle,
             icon: self.step_icon(key, config, now_ms),
+            glyph_reveal: crate::render::StepGlyphReveal::Curved,
         }
     }
 

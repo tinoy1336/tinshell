@@ -42,6 +42,15 @@ pub struct WorkspacesSample {
     pub ring_fill: f64,
 }
 
+/// How a step panel paints its option glyphs while the pill grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepGlyphReveal {
+    /// v1 reference frames: opacity follows growth under a flat reveal edge.
+    V1Reference,
+    /// Live panels: glyphs stay opaque and uncover through the rounded pill cap.
+    Curved,
+}
+
 /// Step applet icon and panel inputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepSample {
@@ -54,6 +63,7 @@ pub struct StepSample {
     pub spin_index: Option<usize>,
     pub spin_angle: f64,
     pub icon: crate::live::StepIcon,
+    pub glyph_reveal: StepGlyphReveal,
 }
 
 /// Live visual data for one applet entry.
@@ -909,6 +919,7 @@ fn draw_visual_entry(
                     &sample.key,
                     sample.spin_index,
                     sample.spin_angle,
+                    sample.glyph_reveal,
                 );
             } else {
                 let (x, y) = icon_xy(scene, entry.slot);
