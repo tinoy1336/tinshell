@@ -678,6 +678,7 @@ pub(crate) fn set_keyboard_mode(
 }
 
 /// wl_shm pools need a read-write descriptor so the compositor can map them.
+#[cfg(test)]
 fn create_shm_file(path: &Path, bytes: &[u8]) -> Result<File, HostError> {
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -690,22 +691,34 @@ fn create_shm_file(path: &Path, bytes: &[u8]) -> Result<File, HostError> {
     Ok(file)
 }
 
-fn surface_bytes(surface: &ImageSurface) -> Result<(Vec<u8>, i32), HostError> {
-    surface.flush();
-    let stride = surface.stride();
-    let mut bytes = Vec::new();
-    surface
-        .with_data(|data| bytes.extend_from_slice(data))
-        .map_err(|error| HostError::Shm(error.to_string()))?;
-    Ok((bytes, stride))
+fn open_shm_file(path: &Path) -> Result<File, HostError> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?)
 }
 
 fn frame_signature(width: u32, height: u32, bytes: &[u8]) -> FrameSignature {
+    // Word-wise fold; FNV per byte is slower than the shm copy it guards
+    // against. Width and height remain separate fields of the signature.
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in bytes {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        hash ^= u64::from_le_bytes(word);
+        hash = hash.wrapping_mul(0x100000001b3);
+        hash ^= hash >> 29;
+    }
+    for byte in chunks.remainder() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
     FrameSignature {
         width,
         height,
@@ -751,8 +764,16 @@ pub(crate) fn present(
             return Ok(());
         }
     }
-    let (bytes, stride) = surface_bytes(surface)?;
-    let signature = frame_signature(surface.width() as u32, surface.height() as u32, &bytes);
+    surface.flush();
+    let stride = surface.stride();
+    let width = surface.width();
+    let height = surface.height();
+    let mut signature = None;
+    surface
+        .with_data(|data| signature = Some(frame_signature(width as u32, height as u32, data)))
+        .map_err(|error| HostError::Shm(error.to_string()))?;
+    let signature =
+        signature.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))?;
     let window = shared
         .windows
         .get_mut(&id)
@@ -767,12 +788,26 @@ pub(crate) fn present(
         std::process::id(),
         id.0,
         window.buffer_generation,
-        surface.width()
+        width
     ));
     fs::create_dir_all(shm_dir)?;
-    let file = create_shm_file(&path, &bytes)?;
+    let mut file = open_shm_file(&path)?;
+    let mut write = None;
+    surface
+        .with_data(|data| {
+            write = Some(match file.write_all(data) {
+                Ok(()) => Ok(data.len()),
+                Err(error) => Err(error),
+            });
+        })
+        .map_err(|error| HostError::Shm(error.to_string()))?;
+    let size = match write {
+        Some(Ok(size)) => size,
+        Some(Err(error)) => return Err(HostError::Io(error)),
+        None => return Err(HostError::Shm("surface data unavailable".to_string())),
+    };
     let released = Arc::new(AtomicBool::new(false));
-    let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+    let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
         surface.width(),
@@ -1869,6 +1904,21 @@ mod tests {
         file.read_to_end(&mut readback).unwrap();
         assert_eq!(readback, bytes);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn frame_signature_tracks_content_and_dimensions() {
+        let frame = vec![0x11u8; 64 * 4 * 4];
+        let mut changed = frame.clone();
+        changed[17] = 0x22;
+        let base = frame_signature(64, 4, &frame);
+        assert_eq!(base, frame_signature(64, 4, &frame));
+        assert_ne!(base.hash, frame_signature(64, 4, &changed).hash);
+        assert_ne!(base, frame_signature(65, 4, &frame));
+        assert_ne!(
+            frame_signature(1, 1, &[1, 2, 3, 4, 5, 6, 7]).hash,
+            frame_signature(1, 1, &[1, 2, 3, 4, 5, 6, 8]).hash
+        );
     }
 
     #[test]
