@@ -145,8 +145,12 @@ impl<S> Service<S> {
     /// and returning every other event for the app.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, ServiceError> {
         self.hooks.poll_services(&mut self.state);
-        let now_ms = self.runtime.now_ms();
-        let wait = self.hooks.cap_timeout(&self.state, timeout, now_ms);
+        let wait = if timeout == Some(Duration::ZERO) {
+            timeout
+        } else {
+            let now_ms = self.runtime.now_ms();
+            self.hooks.cap_timeout(&self.state, timeout, now_ms)
+        };
         let events = self.runtime.poll(wait)?;
         let mut out = Vec::new();
         for event in events {

@@ -1498,6 +1498,10 @@ fn update_keymap(shared: &mut HostShared, format: u32, fd: std::os::fd::OwnedFd,
     }
 }
 
+pub(crate) fn has_active_key_repeat(shared: &HostShared) -> bool {
+    shared.key_repeat.active.is_some()
+}
+
 pub(crate) fn key_repeat_wait(shared: &HostShared, now: Instant) -> Option<Duration> {
     shared
         .key_repeat

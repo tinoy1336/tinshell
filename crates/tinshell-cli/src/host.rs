@@ -998,7 +998,9 @@ impl<A: 'static> HostService for HostServiceBox<A> {
     }
 
     fn poll(&mut self) {
-        let now_ms = self.service.runtime.now_ms();
+        let now_ms = self
+            .redraw_on_deadline
+            .then(|| self.service.runtime.now_ms());
         let deadline_before = if self.redraw_on_deadline {
             self.deadline
                 .as_ref()
@@ -1016,11 +1018,13 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             .and_then(|callback| callback(&self.service.state));
         self.cached_deadline.set(deadline_after);
         self.deadline_valid.set(true);
-        if self.redraw_on_deadline
-            && (deadline_before.is_some_and(|deadline| deadline <= now_ms)
-                || deadline_after.is_some_and(|deadline| deadline <= now_ms))
-        {
-            self.redraw_pending = true;
+        if self.redraw_on_deadline {
+            let now_ms = now_ms.unwrap_or_default();
+            if deadline_before.is_some_and(|deadline| deadline <= now_ms)
+                || deadline_after.is_some_and(|deadline| deadline <= now_ms)
+            {
+                self.redraw_pending = true;
+            }
         }
         if let Some(callback) = &self.fingerprint {
             let current = callback(&self.service.state);
@@ -1213,15 +1217,17 @@ impl HostState {
                 wait_ms = wait_ms.min(remaining.max(1));
             }
         }
-        let now = Instant::now();
-        for run in &self.frame_runs {
-            let deadline = run.started + Duration::from_secs(run.seconds);
-            wait_ms = wait_ms.min(ceil_millis(deadline.saturating_duration_since(now)));
-            match run.next_due {
-                Some(due) => {
-                    wait_ms = wait_ms.min(ceil_millis(due.saturating_duration_since(now)));
+        if !self.frame_runs.is_empty() {
+            let now = Instant::now();
+            for run in &self.frame_runs {
+                let deadline = run.started + Duration::from_secs(run.seconds);
+                wait_ms = wait_ms.min(ceil_millis(deadline.saturating_duration_since(now)));
+                match run.next_due {
+                    Some(due) => {
+                        wait_ms = wait_ms.min(ceil_millis(due.saturating_duration_since(now)));
+                    }
+                    None => wait_ms = 0,
                 }
-                None => wait_ms = 0,
             }
         }
         Duration::from_millis(wait_ms)

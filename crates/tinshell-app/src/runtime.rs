@@ -58,11 +58,7 @@ impl RuntimeHandle {
     }
 }
 
-fn post_event(
-    sender: &Sender<RuntimeEvent>,
-    pending: &AtomicUsize,
-    event: RuntimeEvent,
-) -> bool {
+fn post_event(sender: &Sender<RuntimeEvent>, pending: &AtomicUsize, event: RuntimeEvent) -> bool {
     pending.fetch_add(1, Ordering::AcqRel);
     if sender.send(event).is_ok() {
         true
@@ -203,18 +199,24 @@ impl Runtime {
     /// Drain pending events after waiting up to `timeout` for a source. Key
     /// repeat deadlines shorten the wait and emit due repeats before draining.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Result<Vec<RuntimeEvent>, RuntimeError> {
-        let now = Instant::now();
-        let timeout = match host::key_repeat_wait(&self.host.borrow(), now) {
-            Some(wait) => Some(timeout.map_or(wait, |requested| requested.min(wait))),
-            None => timeout,
-        };
+        let mut timeout = timeout;
+        if timeout != Some(Duration::ZERO) && host::has_active_key_repeat(&self.host.borrow()) {
+            let now = Instant::now();
+            if let Some(wait) = host::key_repeat_wait(&self.host.borrow(), now) {
+                timeout = Some(timeout.map_or(wait, |requested| requested.min(wait)));
+            }
+        }
         // A zero-timeout service poll has no source to drain when nothing was
         // posted and no timer or external source is attached. Skipping the
         // dispatch avoids an epoll and timerfd round trip per service per tick.
         let idle_zero = timeout == Some(Duration::ZERO)
             && !self.external_sources
             && self.pending_posts.load(Ordering::Acquire) == 0
-            && self.timers.borrow().is_empty();
+            && self.timers.borrow().is_empty()
+            && !host::has_active_key_repeat(&self.host.borrow());
+        if idle_zero && self.events.borrow().is_empty() {
+            return Ok(Vec::new());
+        }
         if !idle_zero {
             self.event_loop
                 .dispatch(timeout, &mut self.loop_data)
