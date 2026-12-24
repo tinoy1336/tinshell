@@ -824,6 +824,7 @@ pub struct SessionBus {
     read_timeout: Duration,
     nonblocking: bool,
     read_buffer: Vec<u8>,
+    read_chunk: Vec<u8>,
 }
 
 impl SessionBus {
@@ -859,6 +860,7 @@ impl SessionBus {
             read_timeout: Duration::from_millis(500),
             nonblocking: false,
             read_buffer: Vec::new(),
+            read_chunk: vec![0u8; 8192],
         };
         bus.authenticate()?;
         bus.hello()?;
@@ -1016,13 +1018,15 @@ impl SessionBus {
                     return Message::decode(&bytes).map(Some);
                 }
             }
-            let mut chunk = [0u8; 8192];
-            match self.stream.read(&mut chunk) {
+            let mut chunk = std::mem::take(&mut self.read_chunk);
+            let read = self.stream.read(&mut chunk);
+            self.read_chunk = chunk;
+            match read {
                 Ok(0) => {
                     return Err(DbusError::Io("d-bus connection closed".into()));
                 }
                 Ok(read) => {
-                    self.read_buffer.extend_from_slice(&chunk[..read]);
+                    self.read_buffer.extend_from_slice(&self.read_chunk[..read]);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error)
@@ -1143,6 +1147,7 @@ mod tests {
             read_timeout: Duration::from_millis(500),
             nonblocking: false,
             read_buffer: Vec::new(),
+            read_chunk: vec![0u8; 8192],
         }
     }
 
