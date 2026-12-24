@@ -13,6 +13,7 @@ thiserror.workspace = true
 tinshell-draw = { path = "../tinshell-draw" }
 tinshell-theme = { path = "../tinshell-theme" }
 tinshell-window = { path = "../tinshell-window" }
+wgpu.workspace = true
 
 [lints]
 workspace = true

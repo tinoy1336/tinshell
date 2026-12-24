@@ -52,6 +52,7 @@ calloop = "0.14.5"
 calloop-wayland-source = "0.4.2"
 xkbcommon = { version = "0.8", default-features = false, features = ["wayland"] }
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "gif"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["vulkan", "wgsl", "std", "parking_lot"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1961 tests across 81 suites, with 3 harness crate tests.
+passes 1963 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -121,8 +121,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 461 source files
-  (`1d24d6b8240a038dc618e19e0b7d8abfd4473df8c348453f8ea2d506556038e0`);
+- Release artifacts and their source stamp are current over 463 source files
+  (`f784f8fb574669e1cad9fc7803ca83b88c251deab4a929eeae3664bc9a8984a4`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -145,9 +145,18 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
   all 352,000 compared pixels at scale 2. `tiny-skia` 0.12 differed on 23,468 of
   80,000 pixels and `cosmic-text` 0.19 differed on 17,479 of 240,000 pixels.
   `wgpu` 27.0.1 offscreen rendering works on the AMD iGPU; use it only for
-  texture caching and compositing where the sampled result stays identical to
+  texture caching, sampling and compositing where the result stays identical to
   the Cairo reference. Avoid per-frame CPU rasterization for animated elements
-  where a GPU path or cached texture is pixel-identical.
+  where a GPU path or cached texture is pixel-identical. `tinshell-ui::image`
+  has an opt-in Vulkan compute path for large surface scaling, gated by
+  `TINSHELL_GPU_IMAGES=1` (source area of at least 512x512 pixels) or `=all` for exactness
+  checks. It reproduces Cairo's default GOOD filter: pixman bilinear for scale
+  up to 1.333 and Cairo's separable box convolution for larger downscales,
+  including the fixed-point matrix conversion and a 1/256 pixel compositing
+  nudge so Cairo's mask rounding matches a scaled pattern. The shader writes a
+  temporary ARGB32 surface that Cairo composites through the normal path; any
+  unsupported matrix, format, size or adapter falls back to Cairo. Device and
+  buffers initialize lazily on the first eligible image.
 - GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. The Rust layout
   and style engine reproduces the measured geometry, colours, text metrics and
   decorations of every surface.
@@ -1117,6 +1126,7 @@ cargo check --offline --workspace --all-targets
 cargo test --offline --workspace --no-fail-fast
 cargo test --offline --manifest-path harness/Cargo.toml
 harness/tests/pixel-oracle.sh
+TINSHELL_GPU_IMAGES=all harness/tests/pixel-oracle.sh
 harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"
 bash scripts/check-scripts.sh
 bash scripts/tests/run.sh

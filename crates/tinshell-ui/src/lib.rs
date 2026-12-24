@@ -10,6 +10,7 @@
 pub mod button;
 pub mod card;
 pub mod geometry;
+mod gpu_image;
 pub mod headless;
 pub mod hit;
 pub mod icon;

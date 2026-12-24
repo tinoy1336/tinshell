@@ -29,7 +29,9 @@ baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`). The
 measured Cairo-to-OpenGL delta on the files card is 16,411 of 52,800 pixels,
 from antialiasing and alpha 128 versus 127, and is an internal GTK rendering
 detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with zero
-differing pixels and no tolerances.
+differing pixels and no tolerances. The optional `TINSHELL_GPU_IMAGES` Vulkan
+compute path reproduces Cairo's GOOD filter fixed-point sampling and passes all
+captured references with zero differing pixels.
 
 ## Verification evidence
 

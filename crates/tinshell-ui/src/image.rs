@@ -249,8 +249,9 @@ pub fn paint_image_region(
     if source.width <= 0.0 || source.height <= 0.0 || dest.width <= 0.0 || dest.height <= 0.0 {
         return;
     }
-    let cr = canvas.context();
-    let _ = cr.save();
+    if crate::gpu_image::try_paint_region(canvas, surface, source, dest, alpha) {
+        return;
+    }
     let sx = source.width / dest.width;
     let sy = source.height / dest.height;
     let pattern = cairo::SurfacePattern::create(surface);
@@ -263,7 +264,18 @@ pub fn paint_image_region(
         source.x - dest.x * sx,
         source.y - dest.y * sy,
     ));
-    let _ = cr.set_source(&pattern);
+    paint_pattern(canvas, &pattern, dest, alpha);
+}
+
+pub(crate) fn paint_pattern(
+    canvas: &Canvas,
+    pattern: &cairo::SurfacePattern,
+    dest: Rect,
+    alpha: f64,
+) {
+    let cr = canvas.context();
+    let _ = cr.save();
+    let _ = cr.set_source(pattern);
     cr.new_path();
     cr.rectangle(dest.x, dest.y, dest.width, dest.height);
     if alpha >= 1.0 {
