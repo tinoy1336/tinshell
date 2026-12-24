@@ -1229,7 +1229,8 @@ pub fn ring_fill_for(config: &DockConfig, geometry: &DockGeometry, oh: f64, valu
     let risen = if travel > 0.001 {
         ((oh - icon_size) / travel).clamp(0.0, 1.0)
     } else {
-        0.0
+        let range = (pill_height - icon_size).max(f64::EPSILON);
+        ((oh - icon_size) / range).clamp(0.0, 1.0)
     };
     (1.0 - risen).max(0.0)
 }
@@ -2044,6 +2045,49 @@ mod tests {
                 .next_deadline_ms(SPIN_TURN_MS + SPIN_EASE_BACK_MS, 60.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ring_fill_retracts_with_panel_growth_when_target_equals_dock_origin() {
+        let config = DockConfig::default();
+        let icon = config.layout.icon_size;
+        let pill = config.layout.pill_height;
+        for position in [
+            "bottom-middle",
+            "bottom-left",
+            "bottom-right",
+            "top-middle",
+            "top-left",
+            "top-right",
+            "left-middle",
+            "left-top",
+            "left-bottom",
+            "right-middle",
+            "right-top",
+            "right-bottom",
+        ] {
+            let geometry = crate::layout::dock_geometry(position, &config.layout);
+            assert!((ring_fill_for(&config, &geometry, icon, 0.0) - 1.0).abs() < 1e-9);
+            let mid = growth_oh(&config, 0.5);
+            let mid_fill = ring_fill_for(&config, &geometry, mid, 0.0);
+            assert!(
+                (mid_fill - 0.5).abs() < 0.01,
+                "{position}: target at origin must follow panel growth, got {mid_fill}"
+            );
+            assert!(
+                ring_fill_for(&config, &geometry, pill, 0.0) < 0.001,
+                "{position}: ring must retract at full growth"
+            );
+
+            // Moving values keep the v1 travel mapping: a closer target
+            // retracts the ring before the pill reaches full height.
+            let moving = ring_fill_for(&config, &geometry, mid, 50.0);
+            assert!(
+                moving < mid_fill,
+                "{position}: moving target should retract sooner, got {moving} vs {mid_fill}"
+            );
+            assert!(ring_fill_for(&config, &geometry, pill, 100.0) < 0.001);
+        }
     }
 
     #[test]

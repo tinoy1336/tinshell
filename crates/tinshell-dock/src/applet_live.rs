@@ -1291,13 +1291,7 @@ impl LiveModels {
         let step = self.step_live(key).cloned().unwrap_or_default();
         let steps = self.step_emojis(key, config);
         let same_as_step0 = matches!(key, "media" | "lockSession");
-        let rf = ring_fill.unwrap_or_else(|| {
-            if same_as_step0 && step.display.round() <= 0.0 {
-                1.0
-            } else {
-                1.0 - growth
-            }
-        });
+        let rf = ring_fill.unwrap_or(1.0 - growth);
         crate::render::StepSample {
             key: key.to_string(),
             steps,

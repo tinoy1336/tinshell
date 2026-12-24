@@ -223,9 +223,11 @@ pub fn draw_step_icon(
     cy: f64,
     size: f64,
     ring_fill: f64,
+    glyph_fill: f64,
     skip_disc: bool,
 ) {
     let rf = ring_fill.clamp(0.0, 1.0);
+    let gf = glyph_fill.clamp(0.0, 1.0);
     let thickness = config.appearance.ring_thickness;
     let radius = (size - thickness) / 2.0;
     if !skip_disc {
@@ -277,7 +279,7 @@ pub fn draw_step_icon(
                     -std::f64::consts::FRAC_PI_2,
                 );
             }
-            draw_performance_temp(canvas, config, *temp, gpu_colour, cx, cy, rf);
+            draw_performance_temp(canvas, config, *temp, gpu_colour, cx, cy, gf);
         }
         crate::live::StepIcon::Media {
             progress,
@@ -314,8 +316,8 @@ pub fn draw_step_icon(
                 cy,
                 glyph,
                 config.fonts.icon_size,
-                [0.9, 0.9, 0.9, rf],
-                config.appearance.text_shadow.alpha * rf,
+                [0.9, 0.9, 0.9, gf],
+                config.appearance.text_shadow.alpha * gf,
                 false,
             );
         }
@@ -377,8 +379,8 @@ pub fn draw_step_icon(
                 cy,
                 &wifi_glyph(config, glyph),
                 config.fonts.icon_size,
-                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
-                config.appearance.text_shadow.alpha * rf,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                config.appearance.text_shadow.alpha * gf,
                 false,
             );
         }
@@ -391,8 +393,8 @@ pub fn draw_step_icon(
                 cy,
                 &bluetooth_glyph(config, glyph),
                 config.fonts.icon_size,
-                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
-                config.appearance.text_shadow.alpha * rf,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                config.appearance.text_shadow.alpha * gf,
                 false,
             );
         }
@@ -409,7 +411,7 @@ pub fn draw_step_icon(
                             / config.timing.recording_blink.max(1.0))
                         .sin();
                 let gc = config.appearance.glyph_colour;
-                let pulse = gc.alpha * rf * (0.3 + 0.7 * attention);
+                let pulse = gc.alpha * gf * (0.3 + 0.7 * attention);
                 draw_glyph_centered(
                     config,
                     canvas,
@@ -418,7 +420,7 @@ pub fn draw_step_icon(
                     &config.appearance.icons.screengrab_recording,
                     config.fonts.icon_size,
                     [rc.rgb[0], rc.rgb[1], rc.rgb[2], pulse],
-                    config.appearance.text_shadow.alpha * rf,
+                    config.appearance.text_shadow.alpha * gf,
                     false,
                 );
                 let pt = config.appearance.pct_text_colour;
@@ -426,7 +428,7 @@ pub fn draw_step_icon(
                 cr.select_font_face(&config.fonts.family, FontSlant::Normal, FontWeight::Normal);
                 cr.set_font_size(config.fonts.label_size);
                 if let Ok(ext) = cr.text_extents(elapsed) {
-                    cr.set_source_rgba(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * rf);
+                    cr.set_source_rgba(pt.rgb[0], pt.rgb[1], pt.rgb[2], pt.alpha * gf);
                     cr.move_to(
                         cx - ext.width() / 2.0 - ext.x_bearing(),
                         cy + size / 2.0 - 5.0 - ext.height() / 2.0 - ext.y_bearing(),
@@ -442,8 +444,8 @@ pub fn draw_step_icon(
                     cy,
                     &config.appearance.icons.screengrab_idle,
                     config.fonts.icon_size,
-                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
-                    config.appearance.text_shadow.alpha * rf,
+                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                    config.appearance.text_shadow.alpha * gf,
                     false,
                 );
             }
@@ -457,8 +459,8 @@ pub fn draw_step_icon(
                 cy,
                 &config.appearance.icons.keyboard_show,
                 config.fonts.icon_size,
-                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
-                config.appearance.text_shadow.alpha * rf,
+                [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                config.appearance.text_shadow.alpha * gf,
                 false,
             );
         }
@@ -475,8 +477,8 @@ pub fn draw_step_icon(
                 cy,
                 glyph,
                 config.fonts.icon_size,
-                [0.9, 0.9, 0.9, rf],
-                config.appearance.text_shadow.alpha * rf,
+                [0.9, 0.9, 0.9, gf],
+                config.appearance.text_shadow.alpha * gf,
                 false,
             );
         }
@@ -491,8 +493,8 @@ pub fn draw_step_icon(
                     cy,
                     text,
                     config.fonts.label_size,
-                    [ut.rgb[0], ut.rgb[1], ut.rgb[2], ut.alpha * rf],
-                    sh.alpha * rf,
+                    [ut.rgb[0], ut.rgb[1], ut.rgb[2], ut.alpha * gf],
+                    sh.alpha * gf,
                     false,
                 );
             } else {
@@ -504,8 +506,8 @@ pub fn draw_step_icon(
                     cy,
                     &config.appearance.icons.shutdown,
                     config.fonts.icon_size,
-                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * rf],
-                    sh.alpha * rf,
+                    [gc.rgb[0], gc.rgb[1], gc.rgb[2], gc.alpha * gf],
+                    sh.alpha * gf,
                     false,
                 );
             }
@@ -992,13 +994,17 @@ pub fn draw_step_panel(
     let _ = cr.restore();
 
     let same_as_step0 = matches!(key, "media" | "lockSession");
-    let ring_fill = if same_as_step0 && display.round() <= 0.0 {
+    let same_as_option0 = same_as_step0 && display.round() <= 0.0;
+    let v1_reference = glyph_reveal == crate::render::StepGlyphReveal::V1Reference;
+    // Live panels retract the ring from panel growth even when the selected
+    // circle stays on option 0, where the glyph itself must stay opaque.
+    let ring_fill = if v1_reference && same_as_option0 {
         1.0
     } else {
         1.0 - growth
     };
-    let skip0 =
-        same_as_step0 && display.round() <= 0.0 && geometry.grow_axis == Axis::Y && skip_step0;
+    let glyph_fill = if same_as_option0 { 1.0 } else { 1.0 - growth };
+    let skip0 = same_as_option0 && geometry.grow_axis == Axis::Y && skip_step0;
     let (ix, iy) = match geometry.grow_axis {
         Axis::Y => (slot, icon_top),
         Axis::X => (icon_top, slot),
@@ -1015,6 +1021,7 @@ pub fn draw_step_panel(
                 icon_size / 2.0,
                 icon_size,
                 ring_fill,
+                glyph_fill,
                 false,
             );
         } else {
@@ -1027,6 +1034,7 @@ pub fn draw_step_panel(
                 icon_size / 2.0,
                 icon_size,
                 ring_fill,
+                glyph_fill,
                 false,
             );
         }
@@ -1072,7 +1080,9 @@ pub fn draw_closed_step_icon(
     size: f64,
     ring_fill: f64,
 ) {
-    draw_step_icon(canvas, config, key, icon, cx, cy, size, ring_fill, false);
+    draw_step_icon(
+        canvas, config, key, icon, cx, cy, size, ring_fill, ring_fill, false,
+    );
 }
 
 /// Stub used by tests for the capture overlay geometry.
@@ -1179,6 +1189,207 @@ mod tests {
             .with_data(|data| bytes.extend_from_slice(data))
             .unwrap();
         bytes
+    }
+
+    fn count_step_pixels(
+        geometry: &DockGeometry,
+        key: &str,
+        icon: &crate::live::StepIcon,
+        display: f64,
+        growth: f64,
+        reveal: StepGlyphReveal,
+    ) -> (usize, usize) {
+        let config = DockConfig::default();
+        let (w, h) = match geometry.grow_axis {
+            Axis::Y => (34u32, 140u32),
+            Axis::X => (140u32, 34u32),
+        };
+        let options = vec![
+            (
+                String::new(),
+                crate::config::ConfigColour {
+                    rgb: [0.92, 0.92, 0.92],
+                    alpha: 0.8,
+                },
+            );
+            4
+        ];
+        let (surface, cr) = Canvas::new_surface(w as i32, h as i32).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+        draw_step_panel(
+            &canvas,
+            &config,
+            geometry,
+            0.0,
+            display,
+            options.len(),
+            growth,
+            &options,
+            true,
+            icon,
+            key,
+            None,
+            0.0,
+            reveal,
+        );
+        surface.flush();
+        let mut colored = 0usize;
+        let mut white = 0usize;
+        surface
+            .with_data(|data| {
+                let stride = surface.stride() as usize;
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let i = y * stride + x * 4;
+                        let b = u32::from(data[i]);
+                        let g = u32::from(data[i + 1]);
+                        let r = u32::from(data[i + 2]);
+                        let a = u32::from(data[i + 3]);
+                        if a > 20 && r.max(g).max(b) - r.min(g).min(b) > 40 {
+                            colored += 1;
+                        }
+                        if a > 150
+                            && r > 180
+                            && g > 180
+                            && b > 180
+                            && r.max(g).max(b) - r.min(g).min(b) < 20
+                        {
+                            white += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        (colored, white)
+    }
+
+    #[test]
+    fn media_option0_ring_retracts_with_panel_growth_while_glyph_stays_opaque() {
+        let config = DockConfig::default();
+        let media = crate::live::StepIcon::Media {
+            progress: 0.5,
+            player: String::new(),
+            playing: true,
+        };
+        for position in ["top-right", "bottom-left", "right-middle", "left-top"] {
+            let geometry = dock_geometry(position, &config.layout);
+            let (ring0, glyph0) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                0.0,
+                0.0,
+                StepGlyphReveal::Curved,
+            );
+            let (ring_half, glyph_half) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                0.0,
+                0.5,
+                StepGlyphReveal::Curved,
+            );
+            let (ring_full, glyph_full) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                0.0,
+                1.0,
+                StepGlyphReveal::Curved,
+            );
+            assert!(
+                ring0 > ring_half,
+                "{position}: option 1 ring did not retract"
+            );
+            assert!(
+                ring_half > 0 && ring_full == 0,
+                "{position}: ring counts {ring0}/{ring_half}/{ring_full}"
+            );
+            assert!(glyph0 > 0 && glyph_half > 0 && glyph_full > 0);
+            assert!(
+                glyph_full * 4 >= glyph0 * 3,
+                "{position}: option 1 glyph faded with the ring: {glyph0}/{glyph_half}/{glyph_full}"
+            );
+            let (ring_legacy, _) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                0.0,
+                0.5,
+                StepGlyphReveal::V1Reference,
+            );
+            assert_eq!(
+                ring_legacy, ring0,
+                "{position}: reference frames keep the legacy full ring"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_option_selection_keeps_ring_and_glyph_following_growth() {
+        let config = DockConfig::default();
+        let media = crate::live::StepIcon::Media {
+            progress: 0.5,
+            player: String::new(),
+            playing: true,
+        };
+        for position in ["top-right", "bottom-middle", "right-middle", "left-middle"] {
+            let geometry = dock_geometry(position, &config.layout);
+            let (ring0, glyph0) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                2.0,
+                0.0,
+                StepGlyphReveal::Curved,
+            );
+            let (ring_half, _) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                2.0,
+                0.5,
+                StepGlyphReveal::Curved,
+            );
+            let (ring_full, glyph_full) = count_step_pixels(
+                &geometry,
+                "media",
+                &media,
+                2.0,
+                1.0,
+                StepGlyphReveal::Curved,
+            );
+            assert!(ring0 > ring_half && ring_half > 0 && ring_full == 0);
+            assert!(
+                glyph0 > 0 && glyph_full == 0,
+                "{position}: moving selection keeps v1 glyph fade"
+            );
+        }
+        let lock = crate::live::StepIcon::LockSession { inhibit: false };
+        for position in ["top-right", "bottom-middle", "right-middle"] {
+            let geometry = dock_geometry(position, &config.layout);
+            let (_, still) = count_step_pixels(
+                &geometry,
+                "lockSession",
+                &lock,
+                0.0,
+                1.0,
+                StepGlyphReveal::Curved,
+            );
+            let (_, moving) = count_step_pixels(
+                &geometry,
+                "lockSession",
+                &lock,
+                2.0,
+                1.0,
+                StepGlyphReveal::Curved,
+            );
+            assert!(
+                still > 0 && moving == 0,
+                "{position}: option 1 glyph stays opaque"
+            );
+        }
     }
 
     #[test]

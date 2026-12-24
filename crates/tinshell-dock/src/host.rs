@@ -2012,14 +2012,18 @@ mod tests {
 
     fn point_for(app: &DockApp, name: &str) -> (f64, f64) {
         let icon = app.typed_config.layout.icon_size;
+        let geometry = app.row.geometry();
         let slot = app.row.entry(name).unwrap().slot - app.router.band_start;
-        let x = slot + icon / 2.0;
-        let y = if app.row.geometry().grow_dir < 0 {
+        let row_coord = slot + icon / 2.0;
+        let grow_coord = if geometry.grow_dir < 0 {
             app.typed_config.layout.pill_height - icon / 2.0
         } else {
             icon / 2.0
         };
-        (x, y)
+        match geometry.row_axis {
+            crate::layout::Axis::X => (row_coord, grow_coord),
+            crate::layout::Axis::Y => (grow_coord, row_coord),
+        }
     }
 
     #[test]
@@ -6777,5 +6781,278 @@ mod tests {
             app.row.is_revealed(),
             app.router.band_len
         );
+    }
+
+    fn media_ring_pixels(app: &DockApp, key: &str, panel_open: bool, growth: f64) -> usize {
+        let sample = app.samples.get(key).cloned().expect("live sample");
+        let mut samples = BTreeMap::new();
+        samples.insert(key.to_string(), sample);
+        let geometry = app.row.geometry().clone();
+        let scene = crate::render::DockScene::manual(
+            &app.typed_config,
+            &geometry,
+            vec![crate::render::SceneEntry {
+                name: key.to_string(),
+                slot: 0.0,
+                hidden: false,
+                suppressed: false,
+                appear: 1.0,
+                panel_open,
+                panel_oh: crate::live::growth_oh(&app.typed_config, growth),
+            }],
+            &app.clock,
+            &samples,
+        );
+        let mut surface = crate::render::render_scene_surface(&scene, 2.0).unwrap();
+        surface.flush();
+        let width = surface.width() as usize;
+        let height = surface.height() as usize;
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let mut pixels = 0usize;
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * stride + x * 4;
+                let b = u32::from(data[i]);
+                let g = u32::from(data[i + 1]);
+                let r = u32::from(data[i + 2]);
+                let a = u32::from(data[i + 3]);
+                if a > 20 && r > 120 && r > g + 25 && b > g + 10 {
+                    pixels += 1;
+                }
+            }
+        }
+        pixels
+    }
+
+    fn media_ring_app(name: &str, position: &str, display: usize) -> DockApp {
+        let mut app = volume_app(name);
+        app.set_screen_size(1440.0, 900.0);
+        app.commit_position(position);
+        app.router.note_geometry_commit(-1000.0);
+        app.models.media.hidden = false;
+        app.models.media.no_player = false;
+        app.models.media.playing = true;
+        app.models.media.player.clear();
+        app.models.media.length_us = 200_000_000;
+        app.models.media.position_us = 50_000_000;
+        app.models.media.sampled_at_ms = 0.0;
+        app.models.media.last_active_ms = Some(0.0);
+        app.models.media.step.set_direct(display);
+        app.row.set_applet_hidden("media", false);
+        app.sync_model_visibility();
+        app.tick(1_000);
+        app.row.set_applet_hidden("media", false);
+        app.models.media.step.set_direct(display);
+        app.sync_model_visibility();
+        app.tick(1_000);
+        assert!(
+            app.row.entry("media").is_some_and(|entry| !entry.hidden),
+            "{name}: media applet must be visible"
+        );
+        app
+    }
+
+    #[test]
+    fn applet_panel_ring_frames_retract_for_stationary_option1_and_moving_selection() {
+        for position in ["top-right", "bottom-middle", "right-middle", "left-middle"] {
+            for (display, moving) in [(0usize, false), (2usize, true)] {
+                let name = format!("ring-frames-{position}-{display}");
+                let mut app = media_ring_app(&name, position, display);
+                pointer_enter(&mut app, "media", 1_000);
+                assert_eq!(app.live.panel.name.as_deref(), Some("media"));
+                let mut now = 1_000u64;
+                let mut open_frames = 0usize;
+                let mut first_ring = None;
+                let mut mid_ring = None;
+                let mut last_ring = 0usize;
+                while app.live.panel.is_animating() {
+                    now = app.next_deadline_ms().expect("open deadline");
+                    app.tick(now);
+                    open_frames += 1;
+                    let growth = app.live.panel.growth;
+                    let expected = ((now - 1_000) as f64 / 300.0).clamp(0.0, 1.0);
+                    assert!(
+                        (growth - expected).abs() < 1e-9,
+                        "{name}: open frame growth {growth} expected {expected}"
+                    );
+                    let Some(crate::render::LiveVisual::Step(sample)) =
+                        app.samples.get("media").and_then(|s| s.visual.as_ref())
+                    else {
+                        panic!("{name}: missing media step sample");
+                    };
+                    assert!(
+                        (sample.ring_fill - (1.0 - growth)).abs() < 1e-9,
+                        "{name}: ring fill {} at growth {growth}",
+                        sample.ring_fill
+                    );
+                    if first_ring.is_none() {
+                        first_ring = Some(media_ring_pixels(&app, "media", true, growth));
+                    }
+                    if mid_ring.is_none() && growth >= 0.5 {
+                        mid_ring = Some(media_ring_pixels(&app, "media", true, growth));
+                    }
+                    if growth >= 1.0 {
+                        last_ring = media_ring_pixels(&app, "media", true, growth);
+                    }
+                }
+                let first_ring = first_ring.expect("open ring frame");
+                let mid_ring = mid_ring.expect("mid-open ring frame");
+                assert!(open_frames >= 15, "{name}: only {open_frames} open frames");
+                assert!(
+                    first_ring > mid_ring && mid_ring > 0,
+                    "{name}: opening ring should retract: {first_ring}/{mid_ring}/{last_ring}"
+                );
+                assert_eq!(last_ring, 0, "{name}: settled ring must be fully retracted");
+                if !moving {
+                    assert_eq!(
+                        app.models.media.step.display, 0.0,
+                        "{name}: option 1 circle stays at the origin"
+                    );
+                }
+
+                pointer_leave(&mut app, now + 1_000);
+                app.tick(now + 1_220);
+                assert!(
+                    app.live.panel.closing,
+                    "{name}: leave grace did not start close"
+                );
+                let close_start = now + 1_220;
+                let mut stages = [0.875_f64, 0.525, 0.152];
+                let mut stage = 0usize;
+                let mut close_counts = Vec::new();
+                while app.panel_hub.is_open() {
+                    let close_now = app.next_deadline_ms().expect("close deadline");
+                    app.tick(close_now);
+                    let t = ((close_now - close_start) as f64 / 300.0).clamp(0.0, 1.0);
+                    let expected = 1.0 - t * t * t;
+                    let growth = app.live.panel.growth;
+                    if app.panel_hub.is_open() {
+                        assert!(
+                            (growth - expected).abs() < 1e-9,
+                            "{name}: close growth {growth} expected {expected}"
+                        );
+                        let Some(crate::render::LiveVisual::Step(sample)) =
+                            app.samples.get("media").and_then(|s| s.visual.as_ref())
+                        else {
+                            panic!("{name}: missing close sample");
+                        };
+                        assert!((sample.ring_fill - (1.0 - growth)).abs() < 1e-9);
+                    }
+                    if stage < stages.len() && growth <= stages[stage] && app.panel_hub.is_open() {
+                        close_counts.push(media_ring_pixels(&app, "media", true, growth));
+                        stages[stage] = -1.0;
+                        stage += 1;
+                    }
+                }
+                assert_eq!(stage, 3, "{name}: close skipped expected frame stages");
+                let closed_ring = media_ring_pixels(&app, "media", false, 0.0);
+                assert!(
+                    close_counts.windows(2).all(|pair| pair[0] < pair[1])
+                        && *close_counts.last().unwrap() < closed_ring,
+                    "{name}: closing ring should expand back: {close_counts:?}, closed {closed_ring}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_panel_ring_frames_animate_when_target_equals_dock_origin() {
+        for position in ["top-right", "bottom-middle", "right-middle", "left-middle"] {
+            for value in [0.0_f64, 50.0] {
+                let name = format!("origin-ring-{position}-{value}");
+                let mut app = volume_app(&name);
+                app.set_screen_size(1440.0, 900.0);
+                app.commit_position(position);
+                app.router.note_geometry_commit(-1000.0);
+                set_volume(&mut app, value, false, SpeakerKind::Speaker, 1000.0);
+                app.tick(1_000);
+                pointer_enter(&mut app, "volume", 1_000);
+                let mut now = 1_000u64;
+                let mut mid_fill = None;
+                while app.live.panel.is_animating() {
+                    now = app.next_deadline_ms().expect("open deadline");
+                    app.tick(now);
+                    let growth = app.live.panel.growth;
+                    let expected = ((now - 1_000) as f64 / 300.0).clamp(0.0, 1.0);
+                    assert!((growth - expected).abs() < 1e-9);
+                    let sample = app.samples.get("volume").unwrap().live.clone().unwrap();
+                    let expected_fill = crate::live::ring_fill_for(
+                        &app.typed_config,
+                        app.row.geometry(),
+                        crate::live::growth_oh(&app.typed_config, growth),
+                        value,
+                    );
+                    assert!((sample.ring_fill - expected_fill).abs() < 1e-9);
+                    if mid_fill.is_none() && growth >= 0.5 {
+                        mid_fill = Some(sample.ring_fill);
+                    }
+                }
+                let mid_fill = mid_fill.expect("mid-open ring fill");
+                if value == 0.0 {
+                    assert!(
+                        (mid_fill - 0.5).abs() < 0.01,
+                        "{name}: open ring at origin should track growth, got {mid_fill}"
+                    );
+                } else {
+                    assert!(
+                        mid_fill < 0.05,
+                        "{name}: moving ring should already retract, got {mid_fill}"
+                    );
+                }
+                let open_fill = app
+                    .samples
+                    .get("volume")
+                    .unwrap()
+                    .live
+                    .clone()
+                    .unwrap()
+                    .ring_fill;
+                assert!(open_fill < 0.002, "{name}: settled open fill {open_fill}");
+
+                pointer_leave(&mut app, now + 1_000);
+                app.tick(now + 1_220);
+                let close_start = now + 1_220;
+                let mut close_mid = None;
+                while app.panel_hub.is_open() {
+                    let close_now = app.next_deadline_ms().expect("close deadline");
+                    app.tick(close_now);
+                    let t = ((close_now - close_start) as f64 / 300.0).clamp(0.0, 1.0);
+                    let expected = 1.0 - t * t * t;
+                    let growth = app.live.panel.growth;
+                    if app.panel_hub.is_open() {
+                        assert!((growth - expected).abs() < 1e-9);
+                    }
+                    if close_mid.is_none() && app.panel_hub.is_open() && t >= 0.9 {
+                        close_mid = Some(
+                            app.samples
+                                .get("volume")
+                                .unwrap()
+                                .live
+                                .clone()
+                                .unwrap()
+                                .ring_fill,
+                        );
+                    }
+                }
+                let close_mid = close_mid.expect("mid-close ring fill");
+                assert!(
+                    close_mid > 0.0 && close_mid < 1.0,
+                    "{name}: closing ring should expand back, got {close_mid}"
+                );
+                let closed_fill = app
+                    .samples
+                    .get("volume")
+                    .unwrap()
+                    .live
+                    .clone()
+                    .unwrap()
+                    .ring_fill;
+                assert!(
+                    (closed_fill - 1.0).abs() < 1e-9,
+                    "{name}: closed fill {closed_fill}"
+                );
+            }
+        }
     }
 }
