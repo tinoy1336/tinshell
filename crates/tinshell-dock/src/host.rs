@@ -6189,6 +6189,7 @@ mod tests {
     #[test]
     fn opening_and_closing_menu_changes_only_menu_fingerprint() {
         let mut app = app("menu-only");
+        app.backend = tinshell_applets::Backend::empty();
         app.set_screen_size(1440.0, 900.0);
         app.apply_overflow_mode(OverflowMode::Show);
         app.commit_position("top-right");
