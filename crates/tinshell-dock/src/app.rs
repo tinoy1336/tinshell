@@ -179,6 +179,7 @@ pub struct DockApp {
     pub scene_dirty: bool,
     pub config_generation: u64,
     pub(crate) sample_refresh_count: u64,
+    pub deadline_cache: Option<u64>,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -277,6 +278,7 @@ impl DockApp {
             scene_dirty: false,
             config_generation: 0,
             sample_refresh_count: 0,
+            deadline_cache: Some(0),
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -397,6 +399,7 @@ impl DockApp {
     /// Re-read the typed config view after a live mutation and keep the row in
     /// step with it.
     pub fn sync_config(&mut self) {
+        self.deadline_cache = Some(0);
         self.config_generation = self.config_generation.wrapping_add(1);
         self.typed_config = DockConfig::from_store(&self.config);
         self.row.sync_config(self.typed_config.clone());
@@ -958,6 +961,7 @@ impl DockApp {
     /// Mark painted state stale so the next tick refreshes samples and fingerprints.
     pub fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
+        self.deadline_cache = Some(0);
     }
 
     /// Stable hash of the painted clock state for change detection.

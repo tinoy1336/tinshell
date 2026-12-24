@@ -143,6 +143,7 @@ impl WindowApplication for DockApp {
         self.register_window(event_window(event), role);
         let now_ms = self.current_host_now_ms();
         let _ = self.handle_window_event(event, now_ms);
+        self.deadline_cache = Some(0);
     }
 
     fn render_window(
@@ -1634,8 +1635,17 @@ impl DockApp {
         }
     }
 
+    /// Earliest timer deadline cached at the end of the last tick.
+    pub fn cached_deadline_ms(&self) -> Option<u64> {
+        self.deadline_cache
+    }
+
     /// Earliest timer deadline for the shared loop wait.
     pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.compute_deadline_ms()
+    }
+
+    fn compute_deadline_ms(&self) -> Option<u64> {
         let now = self.host_now_ms as f64;
         let mut earliest: Option<u64> = None;
         let mut push = |deadline: u64| {
@@ -1738,7 +1748,7 @@ impl DockApp {
     /// Advance all dock timers for `now_ms`, optionally stamping `wall`.
     pub fn tick_with_clock(&mut self, now_ms: u64, wall: Option<DialTime>) {
         let had_due_deadline = self
-            .next_deadline_ms()
+            .deadline_cache
             .is_some_and(|deadline| now_ms >= deadline);
         let clock_before = self.clock_hash();
         let now = now_ms as f64;
@@ -1860,6 +1870,7 @@ impl DockApp {
         {
             self.refresh_live_samples();
         }
+        self.deadline_cache = self.compute_deadline_ms();
     }
 
     fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {

@@ -1568,7 +1568,7 @@ fn build_app_service(
             let app = DockApp::mount(env, &[]).map_err(|error| error.to_string())?;
             let service = app.service().map_err(|error| error.to_string())?;
             let boxed = HostServiceBox::new_windowed(service)
-                .on_deadline(|app: &DockApp| app.next_deadline_ms())
+                .on_deadline(|app: &DockApp| app.cached_deadline_ms())
                 .on_wake_pending(|app: &DockApp| app.wake_pending())
                 .on_window_fingerprints(|app: &DockApp| app.scene_window_fingerprints())
                 .on_command(|app: &mut DockApp| app.mark_scene_dirty())
