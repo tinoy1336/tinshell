@@ -132,6 +132,59 @@ impl ShmMapping {
         }
         Ok(())
     }
+
+    #[allow(unsafe_code)]
+    fn write_signature(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<FrameSignature, HostError> {
+        if data.len() > self.len {
+            return Err(HostError::Shm(format!(
+                "frame is {} bytes, slot is {}",
+                data.len(),
+                self.len
+            )));
+        }
+        // One pass copies the frame into shared memory and folds its hash.
+        let mut hash = 0xcbf29ce484222325u64;
+        let chunks = data.chunks_exact(8);
+        let remainder = chunks.remainder();
+        let mut offset = 0usize;
+        for chunk in chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            unsafe {
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.ptr.add(offset), 8);
+            }
+            offset += 8;
+            hash ^= u64::from_le_bytes(word);
+            hash = hash.wrapping_mul(0x100000001b3);
+            hash ^= hash >> 29;
+        }
+        if !remainder.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    remainder.as_ptr(),
+                    self.ptr.add(offset),
+                    remainder.len(),
+                );
+            }
+            for byte in remainder {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+        hash ^= hash >> 33;
+        Ok(FrameSignature {
+            width,
+            height,
+            hash,
+        })
+    }
 }
 
 impl Drop for ShmMapping {
@@ -912,44 +965,67 @@ pub(crate) fn present(
         len: (stride as usize).saturating_mul(height as usize),
     };
     let mut signature = None;
-    surface
-        .with_data(|data| {
-            signature = Some(frame_signature(width as u32, height as u32, data));
-        })
-        .map_err(|error| HostError::Shm(error.to_string()))?;
-    let signature =
-        signature.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))?;
     let window = shared
         .windows
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
     cleanup_slots(window, geometry);
-    if window.last_frame == Some(signature) {
-        return Ok(());
-    }
     let existing = window.slots.iter().position(|slot| {
         !slot.current && slot.released.load(Ordering::Acquire) && slot.geometry == geometry
     });
-    let slot_index = match existing {
-        Some(index) => index,
+    let (slot_index, signature) = match existing {
+        Some(index) => {
+            let mut result = None;
+            surface
+                .with_data(|data| {
+                    result = Some(window.slots[index].mapping.write_signature(
+                        data,
+                        width as u32,
+                        height as u32,
+                    ));
+                })
+                .map_err(|error| HostError::Shm(error.to_string()))?;
+            let signature = match result {
+                Some(Ok(signature)) => signature,
+                Some(Err(error)) => return Err(error),
+                None => {
+                    return Err(HostError::Shm("surface data unavailable".to_string()));
+                }
+            };
+            if window.last_frame == Some(signature) {
+                return Ok(());
+            }
+            (index, signature)
+        }
         None => {
+            surface
+                .with_data(|data| {
+                    signature = Some(frame_signature(width as u32, height as u32, data));
+                })
+                .map_err(|error| HostError::Shm(error.to_string()))?;
+            let signature =
+                signature.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))?;
+            if window.last_frame == Some(signature) {
+                return Ok(());
+            }
             window.buffer_generation += 1;
             let slot = create_slot(&shm, qh, shm_dir, id, window.buffer_generation, geometry)?;
             window.slots.push(slot);
-            window.slots.len() - 1
+            let index = window.slots.len() - 1;
+            let mut write = None;
+            surface
+                .with_data(|data| {
+                    write = Some(window.slots[index].mapping.write(data));
+                })
+                .map_err(|error| HostError::Shm(error.to_string()))?;
+            match write {
+                Some(Ok(())) => {}
+                Some(Err(error)) => return Err(error),
+                None => return Err(HostError::Shm("surface data unavailable".to_string())),
+            }
+            (index, signature)
         }
     };
-    let mut write = None;
-    surface
-        .with_data(|data| {
-            write = Some(window.slots[slot_index].mapping.write(data));
-        })
-        .map_err(|error| HostError::Shm(error.to_string()))?;
-    match write {
-        Some(Ok(())) => {}
-        Some(Err(error)) => return Err(error),
-        None => return Err(HostError::Shm("surface data unavailable".to_string())),
-    }
     if let Some(old) = window.current_slot {
         window.slots[old].current = false;
     }
@@ -2042,6 +2118,32 @@ mod tests {
         frame[..bytes.len()].copy_from_slice(&bytes);
         mapping.write(&frame).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        drop(mapping);
+        drop(file);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn shm_write_signature_matches_hash_and_writes_bytes() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "v2-shm-sig-test-{}-{}.buf",
+            std::process::id(),
+            serial
+        ));
+        let mut frame = Vec::with_capacity(32 * 4 * 8 + 5);
+        for index in 0..(32 * 4 * 8 + 5) {
+            frame.push((index as u8).wrapping_mul(29).wrapping_add(7));
+        }
+        let file = open_shm_file(&path).unwrap();
+        file.set_len(frame.len() as u64).unwrap();
+        let mut mapping = ShmMapping::map(&file, frame.len()).unwrap();
+        let fused = mapping.write_signature(&frame, 32, 4).unwrap();
+        assert_eq!(fused, frame_signature(32, 4, &frame));
+        assert_eq!(fs::read(&path).unwrap(), frame);
         drop(mapping);
         drop(file);
         let _ = fs::remove_file(&path);
