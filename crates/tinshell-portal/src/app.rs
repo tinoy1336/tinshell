@@ -193,14 +193,19 @@ impl PortalApp {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.chooser_open.hash(&mut hasher);
-        for (handle, revision) in self.preview_revisions() {
-            handle.hash(&mut hasher);
-            revision.hash(&mut hasher);
+        if self.backend.has_active_handles() {
+            for (handle, revision) in self.preview_revisions() {
+                handle.hash(&mut hasher);
+                revision.hash(&mut hasher);
+            }
         }
         hasher.finish()
     }
 
     fn sync_preview_settings(&mut self) {
+        if !self.backend.has_active_handles() {
+            return;
+        }
         for handle in self.backend.active_handles() {
             if let Some(window) = self.backend.window_mut(&handle) {
                 window.sync_preview_settings();
@@ -228,7 +233,6 @@ impl PortalApp {
 
     fn tick_service(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
-        self.sync_preview_settings();
         if self.dbus.is_some() {
             self.next_deadline_ms = Some(now_ms + self.poll_interval_ms);
         } else if self.next_deadline_ms.is_none_or(|at| now_ms >= at) {

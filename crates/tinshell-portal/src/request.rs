@@ -74,6 +74,10 @@ impl PortalBackend {
         self.active.keys().cloned().collect()
     }
 
+    pub fn has_active_handles(&self) -> bool {
+        !self.active.is_empty()
+    }
+
     pub fn request(&self, handle: &str) -> Option<&ActiveRequest> {
         self.active.get(handle)
     }
