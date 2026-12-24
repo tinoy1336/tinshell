@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1967 tests across 81 suites, with 3 harness crate tests.
+passes 1968 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -122,7 +122,7 @@ Known gaps:
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
 - Release artifacts and their source stamp are current over 463 source files
-  (`f784f8fb574669e1cad9fc7803ca83b88c251deab4a929eeae3664bc9a8984a4`);
+  (`ad5d2f9ae2690e8fc212380787866b2d9dd90767188186cc477113b0fd7a5018`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -1029,7 +1029,11 @@ Dock and applets:
   backend readings blocked from starting an external glide during the drag;
   unchanged polls do not reset a drag target, battery release keeps its local
   cap target instead of reading stale sysfs, and workspace polls use the live
-  dock config.
+  dock config. Volume and brightness readouts and the clock transient dial use
+  `Canvas::draw_digits` to centre on a fixed tabular cell measured from a
+  same-length zero reference, so digit ink width changes do not move the
+  readout between values; other glyphs keep Cairo ink centring. Regression
+  test: `tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
   rebase after a missed frame deadline, matching the v1 smoother frame callback
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143

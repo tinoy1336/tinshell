@@ -1157,6 +1157,52 @@ impl<'a> Canvas<'a> {
         *frost
     }
 
+    fn apply_toy_font(&self, family: &str, size_px: f64, weight: TextStyleWeight) {
+        let cairo_weight = match weight {
+            TextStyleWeight::Normal => cairo::FontWeight::Normal,
+            TextStyleWeight::SemiBold | TextStyleWeight::Bold => cairo::FontWeight::Bold,
+        };
+        self.cr
+            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
+        self.cr.set_font_size(size_px);
+    }
+
+    fn digit_origin_x(&self, cx: f64, text: &str) -> Result<f64, CairoError> {
+        let reference = (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit()))
+            .then(|| "0".repeat(text.chars().count()));
+        let extents: GlyphExtents = match reference.as_deref() {
+            Some(reference) => self.cr.text_extents(reference)?.into(),
+            None => self.cr.text_extents(text)?.into(),
+        };
+        Ok(cx - extents.width / 2.0 - extents.x_bearing)
+    }
+
+    fn paint_glyph_run(
+        &self,
+        tx: f64,
+        ty: f64,
+        text: &str,
+        colour: Paint,
+        shadow: Option<(Paint, f64)>,
+    ) -> Result<(), CairoError> {
+        if let Some((shadow_colour, offset)) = shadow {
+            shadow_colour.apply(self.cr);
+            self.cr.new_path();
+            let _ = self.cr.save();
+            self.cr.translate(tx + offset, ty + offset);
+            self.cr.show_text(text)?;
+            let _ = self.cr.restore();
+            self.cr.new_path();
+        }
+        colour.apply(self.cr);
+        let _ = self.cr.save();
+        self.cr.new_path();
+        self.cr.translate(tx, ty);
+        self.cr.show_text(text)?;
+        let _ = self.cr.restore();
+        Ok(())
+    }
+
     /// Draw a glyph centred with Cairo toy text metrics.
     ///
     /// Returns the text extents used for centring. Shadow is drawn first at
@@ -1173,31 +1219,36 @@ impl<'a> Canvas<'a> {
         weight: TextStyleWeight,
         shadow: Option<(Paint, f64)>,
     ) -> Result<GlyphExtents, CairoError> {
-        let cairo_weight = match weight {
-            TextStyleWeight::Normal => cairo::FontWeight::Normal,
-            TextStyleWeight::SemiBold | TextStyleWeight::Bold => cairo::FontWeight::Bold,
-        };
-        self.cr
-            .select_font_face(family, cairo::FontSlant::Normal, cairo_weight);
-        self.cr.set_font_size(size_px);
+        self.apply_toy_font(family, size_px, weight);
         let extents: GlyphExtents = self.cr.text_extents(text)?.into();
         let tx = cx - extents.width / 2.0 - extents.x_bearing;
         let ty = cy - extents.height / 2.0 - extents.y_bearing;
-        if let Some((shadow_colour, offset)) = shadow {
-            shadow_colour.apply(self.cr);
-            self.cr.new_path();
-            let _ = self.cr.save();
-            self.cr.translate(tx + offset, ty + offset);
-            self.cr.show_text(text)?;
-            let _ = self.cr.restore();
-            self.cr.new_path();
-        }
-        colour.into().apply(self.cr);
-        let _ = self.cr.save();
-        self.cr.new_path();
-        self.cr.translate(tx, ty);
-        self.cr.show_text(text)?;
-        let _ = self.cr.restore();
+        self.paint_glyph_run(tx, ty, text, colour.into(), shadow)?;
+        Ok(extents)
+    }
+
+    /// Draw a numeric readout centred on a fixed tabular cell.
+    ///
+    /// Digit ink widths vary with the glyph, so the horizontal origin comes
+    /// from a reference string of zeros with the same length. Non-digit text
+    /// falls back to ink centring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_digits(
+        &self,
+        cx: f64,
+        cy: f64,
+        text: &str,
+        family: &str,
+        size_px: f64,
+        colour: impl Into<Paint>,
+        weight: TextStyleWeight,
+        shadow: Option<(Paint, f64)>,
+    ) -> Result<GlyphExtents, CairoError> {
+        self.apply_toy_font(family, size_px, weight);
+        let extents: GlyphExtents = self.cr.text_extents(text)?.into();
+        let tx = self.digit_origin_x(cx, text)?;
+        let ty = cy - extents.height / 2.0 - extents.y_bearing;
+        self.paint_glyph_run(tx, ty, text, colour.into(), shadow)?;
         Ok(extents)
     }
 
@@ -1869,6 +1920,29 @@ mod tests {
             })
             .unwrap();
         pixel
+    }
+
+    fn digit_origin(canvas: &Canvas, scale: f64, text: &str) -> f64 {
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.scale(scale, scale);
+        canvas.apply_toy_font("JetBrainsMono Nerd Font", 11.0, TextStyleWeight::Normal);
+        let origin = canvas.digit_origin_x(10.0, text).unwrap();
+        let _ = cr.restore();
+        origin
+    }
+
+    #[test]
+    fn digit_readout_origin_stays_equal_across_glyph_ink_widths() {
+        let (_surface, cr) = Canvas::new_surface(30, 30).unwrap();
+        let canvas = Canvas::new(&cr);
+        for scale in [1.0, 2.0] {
+            let origin_22 = digit_origin(&canvas, scale, "22");
+            let origin_24 = digit_origin(&canvas, scale, "24");
+            let origin_27 = digit_origin(&canvas, scale, "27");
+            assert_eq!(origin_22, origin_24, "scale {scale}: 22 and 24");
+            assert_eq!(origin_22, origin_27, "scale {scale}: 22 and 27");
+        }
     }
 
     #[test]

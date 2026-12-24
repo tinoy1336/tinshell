@@ -108,7 +108,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1967 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1968 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -127,11 +127,11 @@ Verification run results:
 - `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
 - `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
   passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 646 tracked text files.
+- `python3 scripts/check-paths.py`: exit 0, 0 hits in 648 tracked text files.
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`1d24d6b8240a038dc618e19e0b7d8abfd4473df8c348453f8ea2d506556038e0`, 461
+  (`ad5d2f9ae2690e8fc212380787866b2d9dd90767188186cc477113b0fd7a5018`, 463
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.
@@ -427,6 +427,9 @@ Dock (59 rows):
   idle readout. v2 tests:
   `tinshell-dock/src/host.rs::clock_dial_shows_transient_volume_readout_in_readout_mode`
   and `tinshell-dock/src/clock.rs::timeline_hides_reappears_and_expires_readout`.
+  The volume and brightness readouts and the clock transient dial centre on a
+  fixed tabular digit cell through `Canvas::draw_digits`, with regression test
+  `tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`.
 - Missing menu states: `dock-menu-wifi-reconnect`,
   `dock-menu-wifi-forget-confirm`, `dock-menu-bluetooth-reconnect`,
   `dock-menu-screengrab-settings-toggle-on`,

@@ -996,16 +996,29 @@ fn paint_digital_text(
             } else {
                 cy + line_height * 0.55
             };
-            let _ = canvas.draw_glyph(
-                cx,
-                y,
-                line,
-                &config.fonts.family,
-                fs,
-                colour,
-                TextStyleWeight::Bold,
-                shadow,
-            );
+            if state.readout.is_some() && line.chars().all(|c| c.is_ascii_digit()) {
+                let _ = canvas.draw_digits(
+                    cx,
+                    y,
+                    line,
+                    &config.fonts.family,
+                    fs,
+                    colour,
+                    TextStyleWeight::Bold,
+                    shadow,
+                );
+            } else {
+                let _ = canvas.draw_glyph(
+                    cx,
+                    y,
+                    line,
+                    &config.fonts.family,
+                    fs,
+                    colour,
+                    TextStyleWeight::Bold,
+                    shadow,
+                );
+            }
         }
     }
 }

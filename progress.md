@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1967 tests across 81 suites, with 3 harness crate tests.
+  passes 1968 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`f784f8fb574669e1cad9fc7803ca83b88c251deab4a929eeae3664bc9a8984a4`, 463
+  (`ad5d2f9ae2690e8fc212380787866b2d9dd90767188186cc477113b0fd7a5018`, 463
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -178,7 +178,12 @@
   Escape close frames; volume and brightness drags render fractional subpixel
   sliders with step readouts and commands; overflow reveal, collapse, mode and
   status visibility transitions assert layer extent and painted content bounds
-  at every frame across dock positions with disjoint boxes.
+  at every frame across dock positions with disjoint boxes. Numeric volume and
+  brightness readouts and the clock transient dial centre on a fixed tabular
+  digit cell through `Canvas::draw_digits`
+  (`tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`),
+  keeping the readout still across digit ink width changes while the 369
+  captured references stay zero-diff.
 - Files and Portal visual parity fixes cover narrow-listing column sizing and
   clipping with header labels, blank loading lists without focus rings, decoded
   still previews hiding the open action, local-time listing and preview stamps,

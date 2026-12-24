@@ -420,6 +420,31 @@ fn draw_live_glyph(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_live_number(
+    canvas: &Canvas,
+    config: &DockConfig,
+    cx: f64,
+    cy: f64,
+    text: &str,
+    font_size: f64,
+    colour: Paint,
+    shadow_alpha: f64,
+) {
+    let shadow = config.appearance.text_shadow;
+    let shadow_paint = (shadow_alpha > 0.001).then(|| (shadow.paint(shadow_alpha), shadow.offset));
+    let _ = canvas.draw_digits(
+        cx,
+        cy,
+        text,
+        &config.fonts.family,
+        font_size,
+        colour,
+        TextStyleWeight::Normal,
+        shadow_paint,
+    );
+}
+
 pub(crate) fn paint_widget(
     canvas: &Canvas,
     x: f64,
@@ -648,7 +673,7 @@ fn draw_live_entry_local(
             format_brightness_readout(live.value)
         };
         let pt = config.appearance.pct_text_colour;
-        draw_live_glyph(
+        draw_live_number(
             canvas,
             config,
             cx,
