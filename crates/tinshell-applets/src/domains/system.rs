@@ -63,6 +63,10 @@ impl Domain for SystemDomain {
         &["gpuColour", "systemUptime", "systemTick"]
     }
 
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         if !self.members().contains(&member) {
             return unknown("system", member);

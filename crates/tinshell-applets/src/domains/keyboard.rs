@@ -99,6 +99,10 @@ impl Domain for KeyboardDomain {
         &["showMode", "enabled", "setShowMode", "layout", "nextLayout"]
     }
 
+    fn needs_poll(&self) -> bool {
+        false
+    }
+
     fn call(&mut self, member: &str, args: &[Value]) -> Result<Value, AppletError> {
         let config = Paths::from_env()
             .ok()
