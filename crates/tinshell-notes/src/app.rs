@@ -66,6 +66,7 @@ pub struct NotesApp {
     pub quit_when_empty: bool,
     pub quit_requested: bool,
     unload_requested: bool,
+    app_id: String,
     now: u64,
     save_as_inflight: Vec<SaveAsInflight>,
 }
@@ -75,6 +76,7 @@ impl NotesApp {
         let config = config::open(&env.paths);
         let state = NotesState::for_paths(&env.paths);
         let prompter = RoutePrompter::new(env.paths.home.clone());
+        let app_id = env.identity.app_id(WindowAppId::Notes);
         let mut app = Self {
             env,
             config,
@@ -89,6 +91,7 @@ impl NotesApp {
             quit_when_empty: false,
             quit_requested: false,
             unload_requested: false,
+            app_id,
             now: 0,
             save_as_inflight: Vec::new(),
         };
@@ -147,7 +150,7 @@ impl NotesApp {
     }
 
     pub fn app_id(&self) -> String {
-        self.env.identity.app_id(WindowAppId::Notes)
+        self.app_id.clone()
     }
 
     /// True when session state records an existing note for restore.
@@ -227,15 +230,11 @@ impl NotesApp {
         for (path, title) in title_updates {
             self.session.update_title(&path, &title);
         }
-        let app_id = self.app_id();
+        let app_id = &self.app_id;
         let poll_ms = config::session_poll_ms(&self.config);
-        let session_tick = self.session.tick(
-            now_ms,
-            &mut self.state,
-            self.hypr.as_mut(),
-            &app_id,
-            poll_ms,
-        );
+        let session_tick =
+            self.session
+                .tick(now_ms, &mut self.state, self.hypr.as_mut(), app_id, poll_ms);
         for path in session_tick.revealed {
             self.reveal_note(&path, now_ms);
         }
