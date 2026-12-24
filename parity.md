@@ -99,7 +99,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1948 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1949 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -122,7 +122,7 @@ Verification run results:
 - `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
   14 fragments written and checked.
 - `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`b298e510229d4922d135d6e656820e8b0d6d767d924ba0a7f7639a90457b426c`, 461
+  (`e9292ba9a387edf1b9b8ac71cd4df3af7495384210b684d6386b149a1ca2309f`, 461
   source files).
 - `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
   --dry-run`: exit 0.

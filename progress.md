@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1948 tests across 81 suites, with 3 harness crate tests.
+  passes 1949 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -23,7 +23,7 @@
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
 - Release binaries and their source stamp are current
-  (`b298e510229d4922d135d6e656820e8b0d6d767d924ba0a7f7639a90457b426c`, 461
+  (`e9292ba9a387edf1b9b8ac71cd4df3af7495384210b684d6386b149a1ca2309f`, 461
   source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
@@ -102,7 +102,7 @@
 - Final validation after the drag, fast-boot, notification and dock overflow
   fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1948
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1949
   passed across 81 suites), harness tests (3 passed),
   `harness/tests/pixel-oracle.sh` (369/369),
   `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
@@ -129,7 +129,10 @@
   30-notification centre render dropped from 640 ms to about 35 ms after the
   first icon-index prewarm, with cached repeated frames under 0.2 ms and
   unchanged-hover frames avoiding repaint; all 369 pixel references stay zero
-  diff.
+  diff. A production shell restart after a fresh normal-priority notification
+  reported `tinshell-boot: artifacts current - skipping warm`, all three dock
+  layers mapped at 234x140, 560x296 and 160x160, position top-right and overflow
+  mode auto preserved, dock and promptd pings answering, and a clean journal.
 - Dock pill layers anchor the row axis at the start edge with the live start
   margin; band resizes stage the start margin until the new-size buffer commit,
   so top-right hover reveal keeps the compact content anchored with no
@@ -251,7 +254,7 @@
 
 - The production shell service was restarted onto the rebuilt release binaries
   and verified active/running with dock pill, menu and corner layers mapped at
-  scale-2 geometry (pill 114x140 at 1318,8, menu 560x296 at 440,302, corner
+  scale-2 geometry (pill 234x140 at 1198,8, menu 560x296 at 440,302, corner
   160x160 at 0,0), closed empty input regions, `dock debug overflow` clean idle
   state (`revealed=false`, `overflowPanel=false`, no open panels), clean shell
   journal with no error, panic, failed or protocol lines. The fast boot path
