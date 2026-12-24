@@ -542,7 +542,9 @@ impl DebounceTicker {
         let join = std::thread::Builder::new()
             .name("tinshell-tablet-debounce".to_string())
             .spawn(move || {
-                const IDLE_WAIT: Duration = Duration::from_millis(100);
+                // Idle wake stays below TABLET_DEBOUNCE so a newly armed
+                // debounce is still committed at its exact deadline.
+                const IDLE_WAIT: Duration = Duration::from_millis(250);
                 while !thread_stop.load(Ordering::SeqCst) {
                     let deadline = watchdog.lock().ok().and_then(|guard| guard.next_deadline());
                     let wait = match deadline {

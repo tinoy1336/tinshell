@@ -150,7 +150,7 @@ fn file_signature(path: &std::path::Path) -> Option<FileSignature> {
     Some((metadata.len(), metadata.mtime(), metadata.mtime_nsec()))
 }
 
-const FILE_WATCH_POLL: Duration = Duration::from_millis(50);
+const FILE_WATCH_POLL: Duration = Duration::from_millis(100);
 
 fn spawn_file_watch_inner(
     path: std::path::PathBuf,
