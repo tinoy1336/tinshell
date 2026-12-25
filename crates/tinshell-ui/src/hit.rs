@@ -1,6 +1,7 @@
 //! Pointer hit regions collected during one frame.
 
 use tinshell_draw::{Point, Rect};
+pub use tinshell_window::CursorRole;
 
 use crate::geometry::rect_contains;
 
@@ -15,6 +16,7 @@ pub struct HitRegion {
     pub rect: Rect,
     pub focusable: bool,
     pub scrollable: bool,
+    pub cursor: CursorRole,
 }
 
 impl HitRegion {
@@ -24,6 +26,7 @@ impl HitRegion {
             rect,
             focusable: false,
             scrollable: false,
+            cursor: CursorRole::Default,
         }
     }
 
@@ -34,6 +37,11 @@ impl HitRegion {
 
     pub fn scrollable(mut self) -> Self {
         self.scrollable = true;
+        self
+    }
+
+    pub fn cursor(mut self, role: CursorRole) -> Self {
+        self.cursor = role;
         self
     }
 }
@@ -80,6 +88,16 @@ impl HitMap {
             .map(|region| region.id)
     }
 
+    /// Cursor role of the topmost region at `point`.
+    pub fn cursor_at(&self, point: Point) -> CursorRole {
+        self.regions
+            .iter()
+            .rev()
+            .find(|region| rect_contains(region.rect, point))
+            .map(|region| region.cursor)
+            .unwrap_or(CursorRole::Default)
+    }
+
     pub fn is_focusable(&self, id: WidgetId) -> bool {
         self.regions
             .iter()
@@ -110,5 +128,23 @@ mod tests {
         assert_eq!(map.scroll_target(Point::new(25.0, 25.0)), Some(low));
         assert_eq!(map.resolve_focus(Some(high)), Some(high));
         assert_eq!(map.resolve_focus(Some(low)), None);
+    }
+
+    #[test]
+    fn cursor_role_follows_the_topmost_region_and_defaults_outside() {
+        let mut map = HitMap::new();
+        map.push(HitRegion::new(
+            WidgetId(1),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+        ));
+        map.push(
+            HitRegion::new(WidgetId(2), Rect::new(40.0, 0.0, 8.0, 100.0))
+                .cursor(CursorRole::EwResize),
+        );
+        assert_eq!(map.cursor_at(Point::new(44.0, 50.0)), CursorRole::EwResize);
+        assert_eq!(map.cursor_at(Point::new(10.0, 50.0)), CursorRole::Default);
+        assert_eq!(map.cursor_at(Point::new(200.0, 50.0)), CursorRole::Default);
+        map.push(HitRegion::new(WidgetId(3), Rect::new(42.0, 40.0, 4.0, 4.0)));
+        assert_eq!(map.cursor_at(Point::new(44.0, 42.0)), CursorRole::Default);
     }
 }

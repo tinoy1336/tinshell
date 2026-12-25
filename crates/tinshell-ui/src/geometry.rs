@@ -1,7 +1,7 @@
 //! Logical-pixel geometry helpers shared by widgets.
 
 use tinshell_draw::{Point, Rect};
-use tinshell_window::{InputRegion, RectI};
+use tinshell_window::{ContentExtent, InputRegion, RectI};
 
 /// Width and height in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -17,6 +17,14 @@ impl Size {
 
     pub const fn zero() -> Self {
         Self::new(0.0, 0.0)
+    }
+
+    /// Whole logical-pixel content extent; a non-positive axis stays unset so
+    /// the surface keeps its declared dimension.
+    pub fn content_extent(self) -> ContentExtent {
+        let axis =
+            |value: f64| (value.is_finite() && value > 0.0).then(|| value.round().max(1.0) as u32);
+        ContentExtent::axes(axis(self.width), axis(self.height))
     }
 }
 
@@ -94,6 +102,22 @@ mod tests {
         assert!(rect_contains(rect, Point::new(39.9, 59.9)));
         assert!(!rect_contains(rect, Point::new(40.0, 59.0)));
         assert!(!rect_contains(rect, Point::new(39.0, 60.0)));
+    }
+
+    #[test]
+    fn size_content_extent_rounds_positive_axes_and_leaves_empty_axes_unset() {
+        assert_eq!(
+            Size::new(319.6, 84.2).content_extent(),
+            ContentExtent::new(320, 84)
+        );
+        assert_eq!(
+            Size::new(0.0, -2.0).content_extent(),
+            ContentExtent::axes(None, None)
+        );
+        assert_eq!(
+            Size::new(f64::NAN, 12.0).content_extent(),
+            ContentExtent::axes(None, Some(12))
+        );
     }
 
     #[test]

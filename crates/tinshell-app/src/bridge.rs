@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 use cairo::ImageSurface;
-use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
+use tinshell_window::{
+    ContentExtent, CursorRole, InputRegion, KeyboardInteractivity, WindowKind, WindowSpec,
+};
 
 use crate::event::{OutputEvent, OutputInfo, WindowEvent, WindowId};
 use crate::frame_log;
@@ -71,6 +73,38 @@ pub trait WindowApplication {
 
     /// Deliver one compositor output update.
     fn output_event(&mut self, _event: &OutputEvent) {}
+
+    /// Desired content-derived logical extent for window `key`, computed from
+    /// layout without reading the current window allocation. Only layer
+    /// windows reconcile this extent; XDG card windows keep their size rules.
+    fn window_content_extent(&self, _key: &str) -> Option<ContentExtent> {
+        None
+    }
+
+    /// Monotonic content generation for window `key`. A change marks the
+    /// window dirty, forces the next present to commit and reaches
+    /// [`WindowApplication::render_window_generation`].
+    fn window_content_generation(&self, _key: &str) -> u64 {
+        0
+    }
+
+    /// Render one frame with the window's content generation. Frame caches key
+    /// on logical extent, scale and generation so content changes miss.
+    fn render_window_generation(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        scale: f64,
+        _content_generation: u64,
+    ) -> Result<ImageSurface, String> {
+        self.render_window(key, width, height, scale)
+    }
+
+    /// Pointer cursor role for surface-local `(x, y)` on window `key`.
+    fn pointer_cursor(&self, _key: &str, _x: f64, _y: f64) -> CursorRole {
+        CursorRole::Default
+    }
 }
 
 /// Host window operations the bridge presents through.
@@ -106,6 +140,20 @@ pub trait WindowPresenter {
     }
     /// Drop the duplicate-frame check so the next present commits a buffer.
     fn force_next_frame(&mut self, _window: WindowId) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// True while a layer resize waits for the compositor configure. The host
+    /// keeps the old frame until configure settles; the bridge keeps the
+    /// window dirty so the reflow replays once it does.
+    fn window_size_pending(&self, _window: WindowId) -> bool {
+        false
+    }
+    /// Request a pointer cursor role for `window`.
+    fn set_pointer_cursor(
+        &mut self,
+        _window: WindowId,
+        _role: CursorRole,
+    ) -> Result<(), HostError> {
         Ok(())
     }
 }
@@ -166,15 +214,26 @@ impl WindowPresenter for Runtime {
     fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
         Runtime::force_next_frame(self, window)
     }
+
+    fn window_size_pending(&self, window: WindowId) -> bool {
+        Runtime::size_pending(self, window)
+    }
+
+    fn set_pointer_cursor(&mut self, window: WindowId, role: CursorRole) -> Result<(), HostError> {
+        Runtime::set_pointer_cursor(self, window, role)
+    }
 }
 
 struct BoundWindow {
     key: String,
     spec: WindowSpec,
     input_region: Option<InputRegion>,
+    content_extent: Option<ContentExtent>,
+    content_generation: u64,
     width: u32,
     height: u32,
     configured: bool,
+    awaiting_resize: bool,
     dirty: bool,
     scale: f64,
     lock_output: Option<crate::event::OutputId>,
@@ -188,14 +247,39 @@ impl BoundWindow {
             spec_size(&self.spec)
         }
     }
+}
 
-    fn refresh_descriptor(&mut self, binding: &WindowBinding) {
-        if self.input_region != binding.input_region {
-            self.input_region = binding.input_region.clone();
-        }
-        if self.spec != binding.spec {
-            self.spec = binding.spec.clone();
-        }
+#[derive(Clone)]
+struct ResolvedBinding {
+    binding: WindowBinding,
+    content_extent: Option<ContentExtent>,
+    content_generation: u64,
+}
+
+fn layer_dimensions(spec: &WindowSpec) -> Option<(u32, u32)> {
+    match &spec.kind {
+        WindowKind::Layer(layer) => Some(layer.wire_size()),
+        _ => None,
+    }
+}
+
+fn resolve_binding<A: WindowApplication + ?Sized>(
+    app: &A,
+    binding: WindowBinding,
+) -> ResolvedBinding {
+    let is_layer = matches!(binding.spec.kind, WindowKind::Layer(_));
+    let content_extent = is_layer
+        .then(|| app.window_content_extent(&binding.key))
+        .flatten();
+    let content_generation = app.window_content_generation(&binding.key);
+    let mut binding = binding;
+    if let (Some(extent), WindowKind::Layer(layer)) = (content_extent, &mut binding.spec.kind) {
+        extent.apply_to_layer(layer);
+    }
+    ResolvedBinding {
+        binding,
+        content_extent,
+        content_generation,
     }
 }
 
@@ -397,7 +481,14 @@ impl WindowBridge {
     ) -> Result<(), BridgeError> {
         let revision = app.window_bindings_revision();
         let outputs_revision = presenter.outputs_revision();
-        if revision.is_some() && self.bindings_revision == revision {
+        let content_changed = self.windows.values().any(|bound| {
+            let extent = matches!(bound.spec.kind, WindowKind::Layer(_))
+                .then(|| app.window_content_extent(&bound.key))
+                .flatten();
+            extent != bound.content_extent
+                || app.window_content_generation(&bound.key) != bound.content_generation
+        });
+        if revision.is_some() && self.bindings_revision == revision && !content_changed {
             if self.windows.is_empty() {
                 return Ok(());
             }
@@ -429,18 +520,23 @@ impl WindowBridge {
         if self.windows.is_empty() && bindings.is_empty() {
             return Ok(());
         }
-        let mut wanted: BTreeMap<String, WindowBinding> = BTreeMap::new();
+        let mut wanted: BTreeMap<String, ResolvedBinding> = BTreeMap::new();
         for binding in bindings {
-            wanted.insert(binding.key.clone(), binding);
+            let key = binding.key.clone();
+            wanted.insert(key, resolve_binding(app, binding));
         }
 
         let mut stale: Vec<WindowId> = Vec::new();
-        let mut updates: Vec<(WindowId, WindowSpec)> = Vec::new();
+        let mut updates: Vec<(WindowId, ResolvedBinding)> = Vec::new();
         for (id, bound) in &self.windows {
             match wanted.get(&bound.key) {
                 None => stale.push(*id),
-                Some(binding) if binding.spec != bound.spec => {
-                    updates.push((*id, binding.spec.clone()));
+                Some(resolved)
+                    if resolved.binding.spec != bound.spec
+                        || resolved.content_extent != bound.content_extent
+                        || resolved.content_generation != bound.content_generation =>
+                {
+                    updates.push((*id, resolved.clone()));
                 }
                 Some(_) => {}
             }
@@ -448,10 +544,27 @@ impl WindowBridge {
         for id in stale {
             self.remove_window(presenter, id)?;
         }
-        for (id, spec) in updates {
-            if presenter.update_window_spec(id, &spec)? {
+        for (id, resolved) in updates {
+            let (size_changed, changed) = match self.windows.get(&id) {
+                Some(bound) => (
+                    layer_dimensions(&bound.spec) != layer_dimensions(&resolved.binding.spec),
+                    resolved.content_extent != bound.content_extent
+                        || resolved.content_generation != bound.content_generation,
+                ),
+                None => continue,
+            };
+            if presenter.update_window_spec(id, &resolved.binding.spec)? {
                 if let Some(bound) = self.windows.get_mut(&id) {
-                    bound.spec = spec;
+                    bound.spec = resolved.binding.spec;
+                    bound.content_extent = resolved.content_extent;
+                    bound.content_generation = resolved.content_generation;
+                    if size_changed {
+                        bound.awaiting_resize = true;
+                    }
+                    if size_changed || changed {
+                        bound.dirty = true;
+                        presenter.force_next_frame(id)?;
+                    }
                 }
             } else {
                 self.remove_window(presenter, id)?;
@@ -481,20 +594,23 @@ impl WindowBridge {
             .values()
             .filter_map(|bound| bound.lock_output)
             .collect();
-        for (key, binding) in wanted {
+        for (key, resolved) in wanted {
+            let binding = &resolved.binding;
             if let Some(id) = self.keys.get(&key).copied() {
                 let window = self
                     .windows
                     .get_mut(&id)
                     .expect("key index matches window map");
                 let region_changed = window.input_region != binding.input_region;
-                window.refresh_descriptor(&binding);
-                if region_changed && let Some(region) = &binding.input_region {
+                window.input_region = binding.input_region.clone();
+                if region_changed {
+                    let empty = InputRegion::new();
+                    let region = binding.input_region.as_ref().unwrap_or(&empty);
                     presenter.set_input_region(id, region)?;
                 }
                 continue;
             }
-            let lock_output = if matches!(binding.spec.kind, WindowKind::SessionLock(_)) {
+            let lock_output = if matches!(&binding.spec.kind, WindowKind::SessionLock(_)) {
                 let picked = outputs
                     .iter()
                     .map(|output| output.id)
@@ -520,11 +636,14 @@ impl WindowBridge {
                 id,
                 BoundWindow {
                     key: key.clone(),
-                    spec: binding.spec,
-                    input_region: binding.input_region,
+                    spec: binding.spec.clone(),
+                    input_region: binding.input_region.clone(),
+                    content_extent: resolved.content_extent,
+                    content_generation: resolved.content_generation,
                     width,
                     height,
                     configured: false,
+                    awaiting_resize: false,
                     dirty: true,
                     scale,
                     lock_output,
@@ -572,6 +691,7 @@ impl WindowBridge {
                         window.height = *height;
                     }
                     window.configured = true;
+                    window.awaiting_resize = false;
                     window.dirty = true;
                 }
                 app.window_event(&key, event);
@@ -587,6 +707,14 @@ impl WindowBridge {
             }
             _ => {
                 app.window_event(&key, event);
+                if let WindowEvent::Pointer { kind, x, y, .. } = event {
+                    let role = if matches!(kind, crate::event::PointerKind::Leave) {
+                        CursorRole::Default
+                    } else {
+                        app.pointer_cursor(&key, *x, *y)
+                    };
+                    presenter.set_pointer_cursor(id, role)?;
+                }
                 if let Some(window) = self.windows.get_mut(&id) {
                     window.dirty = true;
                 }
@@ -622,14 +750,18 @@ impl WindowBridge {
             if !bound.configured || !bound.dirty {
                 continue;
             }
+            if bound.awaiting_resize || presenter.window_size_pending(id) {
+                continue;
+            }
             let (width, height) = bound.configured_size();
             if width == 0 || height == 0 {
                 continue;
             }
             let key = bound.key.clone();
             let scale = bound.scale;
+            let content_generation = bound.content_generation;
             let surface = app
-                .render_window(&key, width, height, scale)
+                .render_window_generation(&key, width, height, scale, content_generation)
                 .map_err(|message| BridgeError::Render { key, message })?;
             presenter.present(id, &surface)?;
             if let Some(window) = self.windows.get_mut(&id) {
@@ -693,6 +825,7 @@ mod tests {
         accept_updates: bool,
         log: Rc<RefCell<Vec<String>>>,
         outputs_calls: std::cell::Cell<usize>,
+        cursors: Vec<(WindowId, CursorRole)>,
     }
 
     impl FakePresenter {
@@ -713,6 +846,7 @@ mod tests {
                 accept_updates: false,
                 log: Rc::new(RefCell::new(Vec::new())),
                 outputs_calls: std::cell::Cell::new(0),
+                cursors: Vec::new(),
             }
         }
     }
@@ -745,6 +879,19 @@ mod tests {
 
         fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
             self.forced.push(window);
+            Ok(())
+        }
+
+        fn window_size_pending(&self, window: WindowId) -> bool {
+            self.pending_configure == Some(window)
+        }
+
+        fn set_pointer_cursor(
+            &mut self,
+            window: WindowId,
+            role: CursorRole,
+        ) -> Result<(), HostError> {
+            self.cursors.push((window, role));
             Ok(())
         }
 
@@ -818,12 +965,17 @@ mod tests {
         keys: Vec<String>,
         events: Vec<(String, String)>,
         rendered: Vec<(String, u32, u32, f64)>,
+        rendered_generations: Vec<(String, u32, u32, f64, u64)>,
         layer_margins: i32,
         layer_height: u32,
         layer_keyboard: KeyboardInteractivity,
         layer_region: Option<InputRegion>,
+        layer_blur: Option<InputRegion>,
+        content_extent: Option<ContentExtent>,
+        content_generation: u64,
         revision: Option<u64>,
         bindings_calls: std::cell::Cell<usize>,
+        cursor: CursorRole,
     }
 
     impl FakeApp {
@@ -832,12 +984,17 @@ mod tests {
                 keys: keys.iter().map(|key| (*key).to_string()).collect(),
                 events: Vec::new(),
                 rendered: Vec::new(),
+                rendered_generations: Vec::new(),
                 layer_margins: 0,
                 layer_height: 10,
                 layer_keyboard: KeyboardInteractivity::None,
                 layer_region: None,
+                layer_blur: None,
+                content_extent: None,
+                content_generation: 0,
                 revision: None,
                 bindings_calls: std::cell::Cell::new(0),
+                cursor: CursorRole::Default,
             }
         }
     }
@@ -858,16 +1015,18 @@ mod tests {
                 .enumerate()
                 .map(|(index, key)| {
                     let spec = if key == "layer" {
-                        WindowSpec::layer(
-                            LayerSurfaceSpec::new("test-layer", Layer::Overlay)
-                                .anchors(Anchors::TOP)
-                                .keyboard(self.layer_keyboard)
-                                .size(
-                                    SurfaceDimension::Px(30),
-                                    SurfaceDimension::Px(self.layer_height),
-                                )
-                                .margins(Margins::all(self.layer_margins)),
-                        )
+                        let mut layer = LayerSurfaceSpec::new("test-layer", Layer::Overlay)
+                            .anchors(Anchors::TOP)
+                            .keyboard(self.layer_keyboard)
+                            .size(
+                                SurfaceDimension::Px(30),
+                                SurfaceDimension::Px(self.layer_height),
+                            )
+                            .margins(Margins::all(self.layer_margins));
+                        if let Some(blur) = &self.layer_blur {
+                            layer = layer.blur_region(blur.clone());
+                        }
+                        WindowSpec::layer(layer)
                     } else {
                         let _ = index;
                         xdg_spec(key)
@@ -882,6 +1041,16 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+
+        fn window_content_extent(&self, key: &str) -> Option<ContentExtent> {
+            (key == "layer" || key == "main")
+                .then_some(self.content_extent)
+                .flatten()
+        }
+
+        fn window_content_generation(&self, _key: &str) -> u64 {
+            self.content_generation
         }
 
         fn window_event(&mut self, key: &str, event: &WindowEvent) {
@@ -909,6 +1078,72 @@ mod tests {
                 .map_err(|error| error.to_string())?;
             Ok(surface)
         }
+
+        fn render_window_generation(
+            &mut self,
+            key: &str,
+            width: u32,
+            height: u32,
+            scale: f64,
+            content_generation: u64,
+        ) -> Result<ImageSurface, String> {
+            self.rendered_generations.push((
+                key.to_string(),
+                width,
+                height,
+                scale,
+                content_generation,
+            ));
+            self.render_window(key, width, height, scale)
+        }
+
+        fn pointer_cursor(&self, _key: &str, _x: f64, _y: f64) -> CursorRole {
+            self.cursor
+        }
+    }
+
+    #[test]
+    fn pointer_cursor_follows_app_role_and_resets_on_leave() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        app.cursor = CursorRole::EwResize;
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Motion,
+                    source: crate::event::InputSource::Pointer,
+                    x: 12.0,
+                    y: 8.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors, vec![(id, CursorRole::EwResize)]);
+        assert!(
+            app.events
+                .iter()
+                .any(|(key, label)| key == "main" && label == "pointer")
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Leave,
+                    source: crate::event::InputSource::Pointer,
+                    x: 0.0,
+                    y: 0.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors.last(), Some(&(id, CursorRole::Default)));
+        let _ = bridge.present_dirty(&mut presenter, &mut app).unwrap();
     }
 
     #[test]
@@ -1512,7 +1747,8 @@ mod tests {
         assert_eq!(bridge.window_id("layer"), Some(id));
 
         bridge.mark_all_dirty();
-        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        assert!(bridge.has_dirty(), "pending resize keeps the window dirty");
         assert_eq!(
             presenter.presented,
             vec![(id, 30, 10)],
@@ -1534,6 +1770,242 @@ mod tests {
         assert_eq!(presenter.presented.last(), Some(&(id, 30, 84)));
         assert_eq!(presenter.created.len(), 1);
         assert!(presenter.destroyed.is_empty());
+    }
+
+    #[test]
+    fn content_extent_reconciles_layer_size_in_place_even_on_cached_revision() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        app.revision = Some(3);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+
+        app.content_extent = Some(ContentExtent::height(96));
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1, "resize must keep the window id");
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(presenter.updated.len(), 1);
+        assert_eq!(presenter.updated[0].0, id);
+        match &presenter.updated[0].1.kind {
+            WindowKind::Layer(layer) => {
+                assert_eq!(layer.width, SurfaceDimension::Px(30));
+                assert_eq!(layer.height, SurfaceDimension::Px(96));
+            }
+            other => panic!("expected layer spec, got {other:?}"),
+        }
+        assert!(bridge.has_dirty());
+
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.updated.len(), 1, "unchanged extent is a no-op");
+    }
+
+    #[test]
+    fn pending_extent_keeps_dirty_and_replays_without_another_dirty_mark() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        let rendered_before = app.rendered.len();
+
+        app.content_extent = Some(ContentExtent::height(56));
+        app.content_generation = 4;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.pending_configure, Some(id));
+        assert!(bridge.has_dirty());
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+        assert_eq!(app.rendered.len(), rendered_before);
+        assert!(bridge.has_dirty(), "refused present must not clear dirty");
+
+        presenter.pending_configure = None;
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 56,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(app.rendered.last(), Some(&("layer".into(), 30, 56, 1.0)));
+        assert_eq!(
+            app.rendered_generations.last(),
+            Some(&("layer".into(), 30, 56, 1.0, 4))
+        );
+        assert_eq!(presenter.presented.last(), Some(&(id, 30, 56)));
+        assert!(!bridge.has_dirty());
+    }
+
+    #[test]
+    fn layer_extent_change_updates_input_and_blur_with_the_new_size() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        let presented_before = presenter.presented.len();
+
+        let mut region = InputRegion::new();
+        region.add(tinshell_window::RectI::new(0, 0, 30, 80));
+        let mut blur = InputRegion::new();
+        blur.add(tinshell_window::RectI::new(2, 2, 20, 60));
+        app.content_extent = Some(ContentExtent::height(80));
+        app.layer_region = Some(region.clone());
+        app.layer_blur = Some(blur.clone());
+        bridge.sync(&mut presenter, &app).unwrap();
+
+        assert_eq!(presenter.updated.len(), 1);
+        match &presenter.updated[0].1.kind {
+            WindowKind::Layer(layer) => {
+                assert_eq!(layer.height, SurfaceDimension::Px(80));
+                assert_eq!(layer.blur_region, blur);
+            }
+            other => panic!("expected layer spec, got {other:?}"),
+        }
+        assert_eq!(presenter.regions.last(), Some(&(id, region)));
+        assert_eq!(presenter.presented.len(), presented_before);
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
+
+        presenter.pending_configure = None;
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 80,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented.last(), Some(&(id, 30, 80)));
+    }
+
+    #[test]
+    fn content_generation_and_extent_changes_invalidate_cached_frames() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["layer"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("layer").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            app.rendered_generations.last(),
+            Some(&("layer".into(), 30, 10, 1.0, 0))
+        );
+
+        app.content_generation = 2;
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.has_dirty());
+        assert!(presenter.forced.contains(&id));
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            app.rendered_generations.last(),
+            Some(&("layer".into(), 30, 10, 1.0, 2))
+        );
+
+        app.content_extent = Some(ContentExtent::height(44));
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert!(bridge.has_dirty());
+        presenter.pending_configure = None;
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 30,
+                    height: 44,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(
+            app.rendered_generations.last(),
+            Some(&("layer".into(), 30, 44, 1.0, 2))
+        );
+    }
+
+    #[test]
+    fn xdg_card_windows_ignore_reported_content_extents() {
+        let mut presenter = FakePresenter::new();
+        presenter.accept_updates = true;
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        app.content_extent = Some(ContentExtent::new(900, 700));
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        assert!(presenter.updated.is_empty());
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 40,
+                    height: 20,
+                },
+            )
+            .unwrap();
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(app.rendered.last(), Some(&("main".into(), 40, 20, 1.0)));
+        assert_eq!(presenter.updated.len(), 0);
     }
 
     #[test]

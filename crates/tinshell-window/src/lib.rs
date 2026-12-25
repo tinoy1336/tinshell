@@ -103,6 +103,17 @@ impl WindowAppId {
 /// Window class used by the promptd external fallback dialog.
 pub const PROMPTD_FALLBACK_CLASS: &str = "yad";
 
+/// Pointer cursor role requested for a hit region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorRole {
+    #[default]
+    Default,
+    EwResize,
+    NsResize,
+    Grab,
+    Grabbing,
+}
+
 /// Production greeter namespace used by the greeter compositor rule.
 pub const GREETER_NAMESPACE: &str = "greeter";
 
@@ -256,6 +267,57 @@ impl SurfaceDimension {
             SurfaceDimension::Auto => 0,
             SurfaceDimension::Px(value) => value,
         }
+    }
+}
+
+/// Content-derived logical extent for a content-sized surface.
+///
+/// A `None` axis leaves the declared layer dimension unchanged, so a
+/// full-width surface can report only its content height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContentExtent {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl ContentExtent {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self {
+            width: Some(width),
+            height: Some(height),
+        }
+    }
+
+    pub const fn axes(width: Option<u32>, height: Option<u32>) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn height(height: u32) -> Self {
+        Self {
+            width: None,
+            height: Some(height),
+        }
+    }
+
+    pub const fn width(width: u32) -> Self {
+        Self {
+            width: Some(width),
+            height: None,
+        }
+    }
+
+    /// Whole logical pixel axis, ignoring zero and non-positive values.
+    fn dimension(current: SurfaceDimension, desired: Option<u32>) -> SurfaceDimension {
+        match desired {
+            Some(value) if value > 0 => SurfaceDimension::Px(value),
+            _ => current,
+        }
+    }
+
+    /// Reconcile this extent into a layer surface's declared dimensions.
+    pub fn apply_to_layer(&self, layer: &mut LayerSurfaceSpec) {
+        layer.width = Self::dimension(layer.width, self.width);
+        layer.height = Self::dimension(layer.height, self.height);
     }
 }
 
@@ -682,6 +744,20 @@ mod tests {
         assert_eq!(Anchors::FULLSCREEN.bits(), 15);
         assert_eq!(spec.margins, Margins::all(8));
         assert_eq!(spec.exclusive_zone, 48);
+    }
+
+    #[test]
+    fn content_extent_reconciles_only_declared_axes_into_layer_spec() {
+        let mut layer = LayerSurfaceSpec::new("notifications-popup", Layer::Overlay)
+            .size(SurfaceDimension::Auto, SurfaceDimension::Px(40));
+        ContentExtent::height(96).apply_to_layer(&mut layer);
+        assert_eq!(layer.wire_size(), (0, 96));
+        ContentExtent::new(420, 0).apply_to_layer(&mut layer);
+        assert_eq!(layer.wire_size(), (420, 96));
+        ContentExtent::axes(Some(0), None).apply_to_layer(&mut layer);
+        assert_eq!(layer.wire_size(), (420, 96));
+        ContentExtent::width(320).apply_to_layer(&mut layer);
+        assert_eq!(layer.wire_size(), (320, 96));
     }
 
     #[test]

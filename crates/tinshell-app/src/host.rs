@@ -13,7 +13,7 @@ use cairo::ImageSurface;
 use tinshell_window::session_lock_protocol::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
-use tinshell_window::{InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
+use tinshell_window::{CursorRole, InputRegion, KeyboardInteractivity, WindowKind, WindowSpec};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
@@ -24,6 +24,9 @@ use wayland_client::{
 };
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -224,7 +227,7 @@ struct HostWindow {
     current_slot: Option<usize>,
     last_frame: Option<FrameSignature>,
     size_pending: bool,
-    pending_margins: Option<tinshell_window::Margins>,
+    pending: PendingLayerChanges,
     toplevel_configure: Option<(u32, u32)>,
     buffer_generation: u64,
 }
@@ -234,6 +237,25 @@ impl HostWindow {
         self.current_slot
             .and_then(|index| self.slots.get(index))
             .map(|slot| &slot.buffer)
+    }
+}
+
+/// Margin, input and blur updates staged until the new-size buffer commits so
+/// the settled extent and its regions apply together.
+#[derive(Default)]
+struct PendingLayerChanges {
+    margins: Option<tinshell_window::Margins>,
+    input_region: Option<InputRegion>,
+    blur_region: Option<InputRegion>,
+}
+
+impl PendingLayerChanges {
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.margins.is_none() && self.input_region.is_none() && self.blur_region.is_none()
     }
 }
 
@@ -360,6 +382,46 @@ fn is_repeatable_keysym(keysym: u32) -> bool {
     !matches!(keysym, 0xff0d | 0xff8d | 0xff1b | 0xff09 | 0xfe20)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CursorShapeState {
+    desired: CursorRole,
+    applied: CursorRole,
+    enter_serial: Option<u32>,
+}
+
+impl CursorShapeState {
+    fn enter(&mut self, serial: u32) {
+        self.enter_serial = Some(serial);
+    }
+
+    fn reset(&mut self) {
+        self.desired = CursorRole::Default;
+        self.applied = CursorRole::Default;
+        self.enter_serial = None;
+    }
+
+    fn request(&mut self, role: CursorRole) -> Option<(u32, CursorRole)> {
+        self.desired = role;
+        if self.desired == self.applied {
+            return None;
+        }
+        let serial = self.enter_serial?;
+        self.applied = self.desired;
+        Some((serial, self.desired))
+    }
+}
+
+fn cursor_shape_for(role: CursorRole) -> wp_cursor_shape_device_v1::Shape {
+    use wp_cursor_shape_device_v1::Shape;
+    match role {
+        CursorRole::Default => Shape::Default,
+        CursorRole::EwResize => Shape::EwResize,
+        CursorRole::NsResize => Shape::NsResize,
+        CursorRole::Grab => Shape::Grab,
+        CursorRole::Grabbing => Shape::Grabbing,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct HostShared {
     registry: Option<wl_registry::WlRegistry>,
@@ -370,6 +432,9 @@ pub(crate) struct HostShared {
     session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
     background_effect_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    cursor_shape: CursorShapeState,
     session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -449,6 +514,9 @@ pub(crate) fn bind_globals(
             (),
         )
         .ok();
+    let cursor_shape_manager = globals
+        .bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, LoopData, ()>(&qh, 1..=1, ())
+        .ok();
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
@@ -461,6 +529,9 @@ pub(crate) fn bind_globals(
         wm_base: Some(wm_base),
         session_lock_manager,
         background_effect_manager,
+        cursor_shape_manager,
+        cursor_shape_device: None,
+        cursor_shape: CursorShapeState::default(),
         session_lock: None,
         seat,
         pointer: None,
@@ -614,7 +685,7 @@ pub(crate) fn create_window(
         current_slot: None,
         last_frame: None,
         size_pending: false,
-        pending_margins: None,
+        pending: PendingLayerChanges::default(),
         toplevel_configure: None,
         buffer_generation: 0,
         spec: spec.clone(),
@@ -733,19 +804,40 @@ pub(crate) fn set_input_region(
     let compositor = shared.compositor.clone().ok_or(HostError::NotConnected)?;
     let window = shared
         .windows
-        .get(&id)
+        .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
+    if window.size_pending {
+        window.pending.input_region = Some(region.clone());
+        return Ok(());
+    }
     let surface = window.surface.clone();
+    apply_input_region(&compositor, qh, &surface, region);
+    if window.configured && window.current_buffer().is_some() {
+        surface.commit();
+    }
+    Ok(())
+}
+
+fn apply_input_region(
+    compositor: &wl_compositor::WlCompositor,
+    qh: &QueueHandle<LoopData>,
+    surface: &wl_surface::WlSurface,
+    region: &InputRegion,
+) {
     let wl_region = compositor.create_region(qh, ());
     for rect in region.rects() {
         wl_region.add(rect.x, rect.y, rect.width, rect.height);
     }
     surface.set_input_region(Some(&wl_region));
     wl_region.destroy();
-    if window.configured && window.current_buffer().is_some() {
-        surface.commit();
-    }
-    Ok(())
+}
+
+/// True while a layer resize waits for the compositor configure.
+pub(crate) fn window_size_pending(shared: &HostShared, id: WindowId) -> bool {
+    shared
+        .windows
+        .get(&id)
+        .is_some_and(|window| window.size_pending)
 }
 
 /// Drop the duplicate-frame signature so the next present commits a buffer.
@@ -755,6 +847,25 @@ pub(crate) fn force_next_frame(shared: &mut HostShared, id: WindowId) -> Result<
         .get_mut(&id)
         .ok_or(HostError::UnknownWindow(id))?;
     window.last_frame = None;
+    Ok(())
+}
+
+/// Request a pointer cursor role while the pointer is over a window.
+pub(crate) fn set_pointer_cursor(
+    shared: &mut HostShared,
+    id: WindowId,
+    role: CursorRole,
+) -> Result<(), HostError> {
+    shared
+        .windows
+        .get(&id)
+        .ok_or(HostError::UnknownWindow(id))?;
+    let Some(device) = shared.cursor_shape_device.as_ref() else {
+        return Ok(());
+    };
+    if let Some((serial, shape)) = shared.cursor_shape.request(role) {
+        device.set_shape(serial, cursor_shape_for(shape));
+    }
     Ok(())
 }
 
@@ -776,6 +887,20 @@ pub(crate) fn set_buffer_scale(
     window.surface.set_buffer_scale(scale);
     window.last_frame = None;
     Ok(())
+}
+
+fn defer_layer_margins(
+    margins_changed: bool,
+    size_changed: bool,
+    size_pending: bool,
+    configured: bool,
+    has_buffer: bool,
+) -> bool {
+    margins_changed && (size_pending || (size_changed && configured && has_buffer))
+}
+
+fn defer_layer_regions(size_changed: bool, size_pending: bool) -> bool {
+    size_changed || size_pending
 }
 
 fn layer_update_in_place(
@@ -851,18 +976,28 @@ pub(crate) fn update_window_spec(
     };
     let margins_changed = old_layer.margins != new_layer.margins;
     let size_changed = old_layer.width != new_layer.width || old_layer.height != new_layer.height;
-    let defer_margins =
-        size_changed && margins_changed && window.configured && window.current_buffer().is_some();
-    if margins_changed && !defer_margins {
-        layer_surface.set_margin(
-            new_layer.margins.top,
-            new_layer.margins.right,
-            new_layer.margins.bottom,
-            new_layer.margins.left,
-        );
-    }
-    if defer_margins {
-        window.pending_margins = Some(new_layer.margins);
+    let pending_before = window.size_pending;
+    let has_buffer = window.current_buffer().is_some();
+    let defer_margins = defer_layer_margins(
+        margins_changed,
+        size_changed,
+        pending_before,
+        window.configured,
+        has_buffer,
+    );
+    let defer_regions = defer_layer_regions(size_changed, pending_before);
+    if margins_changed {
+        if defer_margins {
+            window.pending.margins = Some(new_layer.margins);
+        } else {
+            layer_surface.set_margin(
+                new_layer.margins.top,
+                new_layer.margins.right,
+                new_layer.margins.bottom,
+                new_layer.margins.left,
+            );
+            window.pending.margins = None;
+        }
     }
     if size_changed {
         let (width, height) = new_layer.wire_size();
@@ -872,7 +1007,7 @@ pub(crate) fn update_window_spec(
         window.size_pending = true;
         // Keep the old buffer and old margin for the resize commit so the
         // anchored screen content stays put; the new-size present applies the
-        // pending margin and buffer atomically after configure.
+        // pending margin, regions and buffer atomically after configure.
         if window.configured
             && let Some(buffer) = window.current_buffer()
         {
@@ -886,15 +1021,20 @@ pub(crate) fn update_window_spec(
         layer_surface.set_keyboard_interactivity(new_layer.keyboard.to_wlr());
     }
     if old_layer.blur_region != new_layer.blur_region {
-        let surface = window.surface.clone();
-        set_blur_region(
-            compositor.as_ref(),
-            background_effect_manager.as_ref(),
-            &mut window.background_effect,
-            &surface,
-            qh,
-            &new_layer.blur_region,
-        );
+        if defer_regions {
+            window.pending.blur_region = Some(new_layer.blur_region.clone());
+        } else {
+            let surface = window.surface.clone();
+            set_blur_region(
+                compositor.as_ref(),
+                background_effect_manager.as_ref(),
+                &mut window.background_effect,
+                &surface,
+                qh,
+                &new_layer.blur_region,
+            );
+            window.pending.blur_region = None;
+        }
     }
     window.spec = spec.clone();
     window.surface.commit();
@@ -1080,6 +1220,8 @@ pub(crate) fn present(
         len: (stride as usize).saturating_mul(height as usize),
     };
     let mut signature = None;
+    let compositor = shared.compositor.clone();
+    let background_effect_manager = shared.background_effect_manager.clone();
     let window = shared
         .windows
         .get_mut(&id)
@@ -1107,7 +1249,7 @@ pub(crate) fn present(
                     return Err(HostError::Shm("surface data unavailable".to_string()));
                 }
             };
-            if window.last_frame == Some(signature) {
+            if window.last_frame == Some(signature) && window.pending.is_empty() {
                 return Ok(());
             }
             (index, signature)
@@ -1120,7 +1262,7 @@ pub(crate) fn present(
                 .map_err(|error| HostError::Shm(error.to_string()))?;
             let signature =
                 signature.ok_or_else(|| HostError::Shm("surface data unavailable".to_string()))?;
-            if window.last_frame == Some(signature) {
+            if window.last_frame == Some(signature) && window.pending.is_empty() {
                 return Ok(());
             }
             window.buffer_generation += 1;
@@ -1149,9 +1291,27 @@ pub(crate) fn present(
         .released
         .store(false, Ordering::Release);
     let buffer = window.slots[slot_index].buffer.clone();
+    let pending = window.pending.take();
+    if let Some(region) = &pending.input_region
+        && let Some(compositor) = compositor.as_ref()
+    {
+        let surface = window.surface.clone();
+        apply_input_region(compositor, qh, &surface, region);
+    }
+    if let Some(region) = &pending.blur_region {
+        let surface = window.surface.clone();
+        set_blur_region(
+            compositor.as_ref(),
+            background_effect_manager.as_ref(),
+            &mut window.background_effect,
+            &surface,
+            qh,
+            region,
+        );
+    }
     window.surface.attach(Some(&buffer), 0, 0);
     window.surface.damage(0, 0, width, height);
-    if let Some(margins) = window.pending_margins.take()
+    if let Some(margins) = pending.margins
         && let Some(layer) = &window.layer_surface
     {
         layer.set_margin(margins.top, margins.right, margins.bottom, margins.left);
@@ -1421,6 +1581,8 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for LoopData {
     }
 }
 delegate_noop!(LoopData: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(LoopData: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(LoopData: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, WindowId> for LoopData {
     fn event(
@@ -1813,11 +1975,20 @@ impl Dispatch<wl_seat::WlSeat, ()> for LoopData {
             let mut host = state.host.borrow_mut();
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 if host.pointer.is_none() {
-                    host.pointer = Some(seat.get_pointer(qh, ()));
+                    let pointer = seat.get_pointer(qh, ());
+                    host.cursor_shape_device = host
+                        .cursor_shape_manager
+                        .as_ref()
+                        .map(|manager| manager.get_pointer(&pointer, qh, ()));
+                    host.pointer = Some(pointer);
                 }
             } else if let Some(pointer) = host.pointer.take()
                 && pointer.version() >= 3
             {
+                if let Some(device) = host.cursor_shape_device.take() {
+                    device.destroy();
+                }
+                host.cursor_shape.reset();
                 pointer.release();
             }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
@@ -1855,6 +2026,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface,
                 surface_x,
                 surface_y,
@@ -1865,6 +2037,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     let window = surface_window(&host, &surface);
                     host.pointer_focus = window;
                     host.pointer_position = (surface_x, surface_y);
+                    host.cursor_shape.enter(serial);
                     window
                 };
                 if let Some(window) = window {
@@ -2361,6 +2534,38 @@ mod tests {
     }
 
     #[test]
+    fn pending_layer_changes_stage_regions_and_margins_atomically() {
+        let mut input = InputRegion::new();
+        input.add(tinshell_window::RectI::new(0, 0, 30, 80));
+        let mut blur = InputRegion::new();
+        blur.add(tinshell_window::RectI::new(2, 2, 20, 60));
+        let mut pending = PendingLayerChanges::default();
+        assert!(pending.is_empty());
+        pending.margins = Some(tinshell_window::Margins::all(4));
+        pending.input_region = Some(input.clone());
+        pending.blur_region = Some(blur.clone());
+        assert!(!pending.is_empty());
+        let taken = pending.take();
+        assert!(pending.is_empty());
+        assert_eq!(taken.margins, Some(tinshell_window::Margins::all(4)));
+        assert_eq!(taken.input_region, Some(input));
+        assert_eq!(taken.blur_region, Some(blur));
+        pending.input_region = Some(InputRegion::new());
+        assert_eq!(pending.take().input_region, Some(InputRegion::new()));
+    }
+
+    #[test]
+    fn layer_regions_defer_while_size_change_is_pending() {
+        assert!(defer_layer_regions(true, false));
+        assert!(defer_layer_regions(false, true));
+        assert!(!defer_layer_regions(false, false));
+        assert!(defer_layer_margins(true, true, false, true, true));
+        assert!(defer_layer_margins(true, false, true, true, true));
+        assert!(!defer_layer_margins(false, true, false, true, true));
+        assert!(!defer_layer_margins(true, false, false, true, true));
+    }
+
+    #[test]
     fn layer_update_in_place_accepts_margin_size_and_keyboard_changes() {
         let mut old =
             tinshell_window::LayerSurfaceSpec::new("dock-pill", tinshell_window::Layer::Overlay)
@@ -2481,6 +2686,35 @@ mod tests {
         let read = read_keymap_bytes(file, bytes.len() as u32).unwrap();
         assert_eq!(read, bytes);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cursor_shape_requests_only_change_shapes_with_an_enter_serial() {
+        let mut state = CursorShapeState::default();
+        assert_eq!(state.request(CursorRole::EwResize), None);
+        state.enter(7);
+        assert_eq!(
+            state.request(CursorRole::EwResize),
+            Some((7, CursorRole::EwResize))
+        );
+        assert_eq!(state.request(CursorRole::EwResize), None);
+        state.enter(8);
+        assert_eq!(state.request(CursorRole::EwResize), None);
+        assert_eq!(
+            state.request(CursorRole::Default),
+            Some((8, CursorRole::Default))
+        );
+        state.reset();
+        assert_eq!(state.enter_serial, None);
+        assert_eq!(state.request(CursorRole::Default), None);
+        assert_eq!(
+            cursor_shape_for(CursorRole::EwResize),
+            wp_cursor_shape_device_v1::Shape::EwResize
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::Default),
+            wp_cursor_shape_device_v1::Shape::Default
+        );
     }
 
     #[test]

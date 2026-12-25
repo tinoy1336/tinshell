@@ -321,6 +321,22 @@ impl Runtime {
         host::force_next_frame(&mut shared, window)
     }
 
+    /// True while a layer resize waits for the compositor configure.
+    pub(crate) fn size_pending(&self, window: WindowId) -> bool {
+        let shared = self.host.borrow();
+        host::window_size_pending(&shared, window)
+    }
+
+    /// Request a pointer cursor role while the pointer is over a window.
+    pub fn set_pointer_cursor(
+        &mut self,
+        window: WindowId,
+        role: tinshell_window::CursorRole,
+    ) -> Result<(), HostError> {
+        let mut shared = self.host.borrow_mut();
+        host::set_pointer_cursor(&mut shared, window, role)
+    }
+
     /// Update wl_surface buffer scale for an existing window.
     pub fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
         let mut shared = self.host.borrow_mut();

@@ -220,6 +220,13 @@ impl UiInput {
             .is_some_and(|hit| hit == id)
     }
 
+    /// Cursor role under the live pointer, or default when the pointer is out.
+    pub fn cursor_role(&self, hits: &HitMap) -> crate::hit::CursorRole {
+        self.pointer
+            .map(|point| hits.cursor_at(point))
+            .unwrap_or_default()
+    }
+
     /// Move focus to the next focusable region in `hits`.
     pub fn focus_next(&mut self, hits: &HitMap) -> Option<WidgetId> {
         let cycle = FocusCycle::from_hits(hits);

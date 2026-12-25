@@ -20,7 +20,7 @@ tinshell-services = { path = "../tinshell-services" }
 tinshell-state = { path = "../tinshell-state" }
 tinshell-window = { path = "../tinshell-window" }
 wayland-client.workspace = true
-wayland-protocols.workspace = true
+wayland-protocols = { workspace = true, features = ["unstable"] }
 wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 
