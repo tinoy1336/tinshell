@@ -274,8 +274,7 @@ fn meta_column_widths(rows: &[crate::fs::DirEntry], meta_size: f64) -> (f64, f64
 impl ChooserLayout {
     /// Compute layout for the current chooser state.
     pub fn compute(window: &ChooserWindow) -> Self {
-        let width = window.settings.window.default_width.max(520.0);
-        let height = window.settings.window.default_height.max(360.0);
+        let (width, height) = window.surface_size();
         let surface = Rect::new(0.0, 0.0, width, height);
         let header = Rect::new(0.0, 0.0, width, HEADER_HEIGHT);
         let header_content = Rect::new(8.0, 6.0, width - 16.0, 34.0);

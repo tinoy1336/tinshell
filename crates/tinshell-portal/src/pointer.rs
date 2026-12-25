@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use tinshell_app::{PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::Rect;
-use tinshell_ui::Modifiers;
+use tinshell_ui::{CursorRole, Modifiers};
 
 use crate::fs::SortKey;
 use crate::render::{
@@ -210,6 +210,25 @@ fn hover_for(hit: &ChooserHit, filter_open: bool) -> ChooserHover {
         _ => {}
     }
     hover
+}
+
+/// Pointer cursor role for the chooser at surface-local `(x, y)`.
+pub fn cursor_role(
+    window: &ChooserWindow,
+    state: &PortalPointerState,
+    x: f64,
+    y: f64,
+) -> CursorRole {
+    if state.dragging_preview
+        || matches!(
+            hit_test(window, state.filter_open, x, y),
+            ChooserHit::PreviewDivider
+        )
+    {
+        CursorRole::EwResize
+    } else {
+        CursorRole::Default
+    }
 }
 
 /// Apply one pointer event to a chooser window. Returns true when the event

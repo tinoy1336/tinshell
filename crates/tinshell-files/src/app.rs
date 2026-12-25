@@ -15,8 +15,8 @@ use tinshell_app::{
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
-use tinshell_ui::WidgetId;
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::{CursorRole, WidgetId};
 use tinshell_window::WindowAppId;
 
 use crate::actions::{
@@ -786,8 +786,11 @@ impl FilesApp {
                 true
             }
             PointerKind::Axis { dy, .. } => {
-                let hit = self.pointer_hit(window_id, x, y);
-                if hit.is_some_and(|id| id.0 == HIT_LIST) {
+                let target = self.registry.get(window_id).and_then(|window| {
+                    let layout = crate::render::compute_layout(window);
+                    layout.hit_map(window).scroll_target(Point::new(x, y))
+                });
+                if target == Some(WidgetId(HIT_LIST)) {
                     if let Some(window) = self.registry.get_mut(window_id) {
                         let moved = window.scroll.scroll_by(dy * WHEEL_STEP);
                         if moved {
@@ -1021,6 +1024,23 @@ impl WindowApplication for FilesApp {
         }
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
+        if self.divider_dragging {
+            return CursorRole::EwResize;
+        }
+        let Some(id) = key
+            .strip_prefix("files-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return CursorRole::Default;
+        };
+        let Some(window) = self.registry.get(id) else {
+            return CursorRole::Default;
+        };
+        let layout = crate::render::compute_layout(window);
+        layout.hit_map(window).cursor_at(Point::new(x, y))
+    }
+
     fn render_window(
         &mut self,
         key: &str,
@@ -1193,6 +1213,66 @@ mod tests {
                 presenter.presented.last().copied(),
                 Some((window_id, width, height))
             );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn configure_resize_keeps_long_status_render_and_hit_geometry_at_window_width() {
+        let dir = scratch("resize-long-status");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().set_error(Some(
+            "Error opening directory '/tmp/example-long-parent-folder/missing': No such file or directory"
+                .to_string(),
+        ));
+        let key = format!("files-{id}");
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let window_id = bridge.window_id(&key).unwrap();
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .status_text()
+                .contains("missing")
+        );
+        assert_eq!(
+            crate::render::window_width(app.registry.get(id).unwrap()),
+            620.0
+        );
+
+        for (width, height) in [(760_u32, 430_u32), (560, 360)] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &WindowEvent::Configure {
+                        window: window_id,
+                        width,
+                        height,
+                    },
+                )
+                .unwrap();
+            bridge.sync(&mut presenter, &app).unwrap();
+            assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+            assert_eq!(
+                presenter.presented.last().copied(),
+                Some((window_id, width, height))
+            );
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            assert_eq!(layout.surface.width, f64::from(width));
+            assert_eq!(layout.surface.height, f64::from(height));
+            let hits = layout.hit_map(window);
+            let header_right = layout.header_content.right();
+            assert!(header_right <= layout.surface.right());
+            assert!(hits.hit(Point::new(header_right - 2.0, 20.0)).is_some());
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1672,6 +1752,73 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(app.registry.get(id).unwrap().preview.width, 330.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wheel_axis_over_a_row_scrolls_the_listing() {
+        let dir = scratch("wheel-scroll");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..40 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let window = app.registry.get(id).unwrap();
+        let layout = crate::render::compute_layout(window);
+        let list = layout.list.expect("listing visible");
+        assert!(window.scroll.max_offset() > 0.0);
+        let row = crate::render::row_rect(list, 5, 0.0);
+        let (x, y) = center(row);
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: 1.0 }, x, y));
+        let window = app.registry.get(id).unwrap();
+        assert!((window.scroll.offset - WHEEL_STEP).abs() < f64::EPSILON);
+        assert_eq!(window.hover_row, None);
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: -1.0 }, x, y));
+        assert_eq!(app.registry.get(id).unwrap().scroll.offset, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pointer_cursor_reports_resize_over_the_divider_during_hover_and_drag() {
+        let dir = scratch("divider-cursor");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(work.join("beta.txt"), b"b").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_eq!(
+            app.handle_control(id, BrowserControl::Preview),
+            ControlOutcome::Handled
+        );
+        let key = format!("files-{id}");
+        let (divider, row) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            (
+                layout.divider_x.unwrap(),
+                center(crate::render::row_rect(
+                    layout.list.unwrap(),
+                    1,
+                    window.scroll.offset,
+                )),
+            )
+        };
+        assert_eq!(
+            app.pointer_cursor(&key, divider, 150.0),
+            CursorRole::EwResize
+        );
+        assert_eq!(app.pointer_cursor(&key, row.0, row.1), CursorRole::Default);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0);
+        assert_eq!(app.pointer_cursor(&key, 40.0, 150.0), CursorRole::EwResize);
+        app.handle_pointer(id, PointerKind::Motion, 40.0, 150.0);
+        assert_eq!(app.pointer_cursor(&key, 40.0, 150.0), CursorRole::EwResize);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), 40.0, 150.0);
+        assert_eq!(app.pointer_cursor(&key, 4.0, 150.0), CursorRole::Default);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

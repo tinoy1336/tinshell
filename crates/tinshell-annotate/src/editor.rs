@@ -125,6 +125,8 @@ pub struct EditorWindow {
     pub hovered: Option<WidgetId>,
     pub pressed: Option<WidgetId>,
     pub focused: Option<WidgetId>,
+    configured_width: Option<f64>,
+    configured_height: Option<f64>,
     torn_down: bool,
 }
 
@@ -177,17 +179,31 @@ impl EditorWindow {
             hovered: None,
             pressed: None,
             focused: None,
+            configured_width: None,
+            configured_height: None,
             torn_down: false,
         }
     }
 
-    /// Size the window maps at: the configured size raised by the content
-    /// minimum.
+    /// Adopt a compositor configure extent for live rendering and hit testing.
+    pub fn configure(&mut self, width: u32, height: u32) {
+        if width > 0 {
+            self.configured_width = Some(f64::from(width));
+        }
+        if height > 0 {
+            self.configured_height = Some(f64::from(height));
+        }
+    }
+
+    /// Live window size: the latest compositor configure extent, falling back
+    /// to the configured size raised by the content minimum before map.
     pub fn mapped_size(&self, config: &ConfigStore) -> (f64, f64) {
         let values = AnnotateConfig::from_store(config);
         (
-            values.default_width.max(CARD_MIN_WIDTH),
-            values.default_height.max(CARD_MIN_HEIGHT),
+            self.configured_width
+                .unwrap_or_else(|| values.default_width.max(CARD_MIN_WIDTH)),
+            self.configured_height
+                .unwrap_or_else(|| values.default_height.max(CARD_MIN_HEIGHT)),
         )
     }
 

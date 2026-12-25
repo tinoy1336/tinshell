@@ -162,6 +162,9 @@ impl AnnotateApp {
             editor.hovered.map(|id| id.0).hash(&mut hasher);
             editor.pressed.map(|id| id.0).hash(&mut hasher);
             editor.focused.map(|id| id.0).hash(&mut hasher);
+            let (width, height) = editor.mapped_size(&self.config);
+            width.to_bits().hash(&mut hasher);
+            height.to_bits().hash(&mut hasher);
             editor
                 .text_popover
                 .as_ref()
@@ -693,7 +696,9 @@ impl WindowApplication for AnnotateApp {
             return;
         };
         match event {
-            WindowEvent::Configure { .. } => {}
+            WindowEvent::Configure { width, height, .. } => {
+                self.editors[index].configure(*width, *height);
+            }
             WindowEvent::Close(_) => {
                 self.close_editor(id);
             }
@@ -1170,6 +1175,45 @@ mod tests {
         assert!(app.close_editor(id));
         assert!(app.take_unload_request());
         assert!(!app.take_unload_request());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn configure_resize_updates_editor_geometry_render_and_hit_testing() {
+        let dir = scratch("editor-configure");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        app.effects = Box::new(FakeEffects(Arc::clone(&recorded)));
+        let image = fixture(&dir, "shot.png");
+        let id = app.open_resolved(&image);
+        let key = format!("annotate-{id}");
+        let initial_spec = app.window_bindings()[0].spec.clone();
+        app.window_event(
+            &key,
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 820,
+                height: 560,
+            },
+        );
+        assert_eq!(
+            app.editor(id).unwrap().mapped_size(&app.config),
+            (820.0, 560.0)
+        );
+        assert_eq!(app.window_bindings()[0].spec, initial_spec);
+        let surface = app.render_window(&key, 820, 560, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (820, 560));
+        let body = app.editor(id).unwrap().layout(820.0, 560.0).body;
+        assert_eq!(body.width, 820.0);
+        let (bx, by) = center(body);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), bx, by));
+        assert_eq!(app.editor(id).unwrap().strokes.len(), 1);
+        let save = header_rect(&app, id, crate::layout::ids::SAVE);
+        let (sx, sy) = center(save);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), sx, sy));
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), sx, sy));
+        assert_eq!(recorded.lock().unwrap().notified.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

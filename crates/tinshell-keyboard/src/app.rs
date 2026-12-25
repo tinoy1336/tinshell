@@ -173,6 +173,8 @@ pub struct KeyboardApp {
     fullscreen_deadline: Option<u64>,
     auto_show_deadline: Option<u64>,
     window_width: f64,
+    surface_height: f64,
+    configured_frame_height: f64,
 }
 
 impl KeyboardApp {
@@ -237,6 +239,8 @@ impl KeyboardApp {
             fullscreen_deadline: None,
             auto_show_deadline: None,
             window_width: 0.0,
+            surface_height: 0.0,
+            configured_frame_height: 0.0,
         };
         if app.enabled {
             let queue = Rc::clone(&app.tablet_edges);
@@ -730,10 +734,17 @@ impl KeyboardApp {
     /// Route pointer, touch and key window events to the key surface.
     pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
         match event {
-            WindowEvent::Configure { width, .. } => {
+            WindowEvent::Configure { width, height, .. } => {
                 if *width > 0 {
                     self.window_width = f64::from(*width);
                 }
+                if *height > 0 {
+                    self.surface_height = f64::from(*height);
+                }
+                self.configured_frame_height = self
+                    .frame(self.surface_width())
+                    .map(|frame| frame.height)
+                    .unwrap_or(0.0);
                 true
             }
             WindowEvent::Pointer {
@@ -746,7 +757,8 @@ impl KeyboardApp {
                     tinshell_app::InputSource::Pointer => tinshell_ui::InputSource::Pointer,
                     tinshell_app::InputSource::Touch => tinshell_ui::InputSource::Touch,
                 };
-                let point = Point::new(*x, *y);
+                let offset = self.panel_offset(&frame);
+                let point = Point::new(*x, *y - offset);
                 let event = match kind {
                     PointerKind::Motion | PointerKind::Enter => {
                         InputEvent::PointerMove { point, source }
@@ -777,7 +789,8 @@ impl KeyboardApp {
                     return false;
                 };
                 let contact = *id as u64;
-                let point = Point::new(*x, *y);
+                let offset = self.panel_offset(&frame);
+                let point = Point::new(*x, *y - offset);
                 match phase {
                     TouchPhase::Down => {
                         self.touch_down(contact, point, &frame);
@@ -832,6 +845,14 @@ impl KeyboardApp {
             self.window_width
         } else {
             self.monitor_width
+        }
+    }
+
+    fn panel_offset(&self, frame: &KeyboardFrame) -> f64 {
+        if self.surface_height > frame.height {
+            self.surface_height - frame.height
+        } else {
+            0.0
         }
     }
 
@@ -1142,7 +1163,24 @@ impl WindowApplication for KeyboardApp {
             return Vec::new();
         };
         let spec = crate::window::keyboard_window_spec(&self.env.identity, width, frame.height);
-        let region = crate::window::keyboard_input_region(width, frame.height, frame.height, 1.0);
+        let region = if self.surface_height > 0.0
+            && self.configured_frame_height > 0.0
+            && (self.configured_frame_height - frame.height).abs() > 0.5
+        {
+            crate::window::keyboard_input_region(
+                width,
+                self.surface_height,
+                self.configured_frame_height,
+                1.0,
+            )
+        } else {
+            let surface_height = if self.surface_height > 0.0 {
+                self.surface_height
+            } else {
+                frame.height
+            };
+            crate::window::keyboard_input_region(width, surface_height, frame.height, 1.0)
+        };
         vec![WindowBinding::new("keyboard", spec).input_region(region)]
     }
 
@@ -1746,8 +1784,9 @@ mod tests {
             height: 320,
         }));
         let frame = h.app.frame(1440.0).unwrap();
+        let offset = (320.0 - frame.height).max(0.0);
         let key = frame.find_label("a").unwrap();
-        let point = Point::new(key.rect.x + 4.0, key.rect.y + 4.0);
+        let point = Point::new(key.rect.x + 4.0, key.rect.y + 4.0 + offset);
         assert!(h.app.handle_window_event(&WindowEvent::Touch {
             window,
             phase: TouchPhase::Down,
@@ -1792,7 +1831,7 @@ mod tests {
             .iter()
             .find(|placement| placement.key.action == Some(KeyAction::Space))
             .unwrap();
-        let space_point = Point::new(space.rect.x + 4.0, space.rect.y + 4.0);
+        let space_point = Point::new(space.rect.x + 4.0, space.rect.y + 4.0 + offset);
         assert!(h.app.handle_window_event(&WindowEvent::Touch {
             window,
             phase: TouchPhase::Down,
@@ -1819,6 +1858,93 @@ mod tests {
         };
         assert!(h.app.handle_window_event(&key_event));
         assert!(!drain_log(&h.log).iter().any(|line| line == "key:b"));
+    }
+
+    #[test]
+    fn resize_keeps_input_region_on_configured_surface_until_configure() {
+        let mut h = harness(
+            "resize-region",
+            Some(r#"{"enabled":true}"#),
+            vec![MonitorInfo {
+                width: 1440.0,
+                height: 900.0,
+                transform: 0,
+                scale: 1.0,
+            }],
+        );
+        h.app.start();
+        h.app.show_keyboard();
+        let window = tinshell_app::WindowId(1);
+        let standard = h.app.frame(1440.0).unwrap();
+        assert!(h.app.handle_window_event(&WindowEvent::Configure {
+            window,
+            width: 1440,
+            height: standard.height as u32,
+        }));
+        let initial = h.app.window_bindings();
+        assert_eq!(
+            initial[0].input_region.as_ref().unwrap().rects()[0].height,
+            standard.height as i32
+        );
+        h.app.monitor_width = 6000.0;
+        let resized = h.app.frame(1440.0).unwrap();
+        assert_ne!(resized.height, standard.height);
+        let pending = h.app.window_bindings();
+        match &pending[0].spec.kind {
+            tinshell_window::WindowKind::Layer(layer) => {
+                assert_eq!(
+                    layer.height,
+                    tinshell_window::SurfaceDimension::Px(resized.height as u32)
+                );
+            }
+            _ => panic!("expected keyboard layer window"),
+        }
+        assert_eq!(
+            pending[0].input_region, initial[0].input_region,
+            "input region must stay on the configured surface until configure"
+        );
+        assert!(h.app.handle_window_event(&WindowEvent::Configure {
+            window,
+            width: 1440,
+            height: resized.height as u32,
+        }));
+        let settled = h.app.window_bindings();
+        let rect = settled[0].input_region.as_ref().unwrap().rects()[0];
+        assert_eq!(rect.y, 0);
+        assert_eq!(rect.height, resized.height as i32);
+        assert_eq!(rect.width, 1440);
+    }
+
+    #[test]
+    fn taller_configured_surface_anchors_input_region_to_the_panel() {
+        let mut h = harness(
+            "taller-surface",
+            Some(r#"{"enabled":true}"#),
+            vec![MonitorInfo {
+                width: 1440.0,
+                height: 900.0,
+                transform: 0,
+                scale: 1.0,
+            }],
+        );
+        h.app.start();
+        h.app.show_keyboard();
+        let frame = h.app.frame(1440.0).unwrap();
+        let surface_height = frame.height + 64.0;
+        assert!(h.app.handle_window_event(&WindowEvent::Configure {
+            window: tinshell_app::WindowId(1),
+            width: 1440,
+            height: surface_height as u32,
+        }));
+        let bindings = h.app.window_bindings();
+        let rect = bindings[0].input_region.as_ref().unwrap().rects()[0];
+        assert_eq!(rect.y, 64);
+        assert_eq!(rect.height, frame.height as i32);
+        let rendered = h
+            .app
+            .render_window("keyboard", 1440, surface_height as u32, 1.0)
+            .unwrap();
+        assert_eq!(rendered.height(), surface_height as i32);
     }
 
     #[test]

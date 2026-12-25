@@ -7,7 +7,7 @@ use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
-use tinshell_ui::{HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
+use tinshell_ui::{CursorRole, HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
 
 use crate::browser::{
     BrowserControl, BrowserWindow, COLUMN_HEADER_HEIGHT, HEADER_HEIGHT, ROW_HEIGHT, STATUS_HEIGHT,
@@ -212,7 +212,7 @@ impl BrowserLayout {
         }
         if let Some(divider_x) = self.divider_x {
             let divider = Rect::new(divider_x - 4.0, self.body.y, 9.0, self.body.height);
-            map.push(HitRegion::new(WidgetId(400), divider));
+            map.push(HitRegion::new(WidgetId(400), divider).cursor(CursorRole::EwResize));
         }
         if let Some(preview) = &self.preview
             && let Some(button) = preview.open_button
@@ -365,23 +365,11 @@ fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -
     })
 }
 
-/// Natural window width: the configured size grows to fit the unellipsized
-/// status line, matching GtkWindow's natural minimum at live font metrics.
+/// Live window width clamped to the card minimum. The configured extent is
+/// authoritative so rendered buffers and input geometry stay aligned with the
+/// compositor window.
 pub fn window_width(window: &BrowserWindow) -> f64 {
-    let style = UiStyle::builtin();
-    let (_, metrics) = measure_canvas(|canvas| {
-        text_layout(
-            canvas,
-            &style,
-            STATUS_FONT_SIZE,
-            Paint::new(1.0, 1.0, 1.0, 1.0),
-            TextStyleWeight::Normal,
-            &window.status_text(),
-        )
-    });
-    let status = natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE;
-    let configured = window.width.max(window.frame.spec().min_width);
-    configured.max(status)
+    window.width.max(window.frame.spec().min_width)
 }
 
 fn header_title_width(style: &UiStyle, title: &str) -> f64 {
@@ -2242,7 +2230,7 @@ mod tests {
     }
 
     #[test]
-    fn window_expands_for_long_status_and_preview_split_matches_live() {
+    fn configured_width_clamps_long_status_and_preview_split_matches_live() {
         let mut options = sample_options();
         options.preview_settings = PreviewSettings {
             enabled: true,
@@ -2285,7 +2273,6 @@ mod tests {
         });
         window.rerender();
         window.select(Some(0));
-        let width = window_width(&window);
         let status = window.status_text();
         let (_, metrics) = measure_canvas(|canvas| {
             text_layout(
@@ -2297,8 +2284,9 @@ mod tests {
                 &status,
             )
         });
-        assert_eq!(width, natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE);
-        assert!(width > 620.0, "long selection grows the natural window");
+        assert!(natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE > 620.0);
+        let width = window_width(&window);
+        assert_eq!(width, 620.0);
         let layout = compute_layout(&window);
         assert_eq!(layout.surface.width, width);
         let png = render_browser_png(&window, 2.0).unwrap();
@@ -2325,9 +2313,9 @@ mod tests {
                 "example-long-parent-folder/".repeat(3)
             ),
         ));
-        assert!(window_width(&errored) > 620.0);
+        assert_eq!(window_width(&errored), 620.0);
         let error_layout = compute_layout(&errored);
-        assert_eq!(error_layout.surface.width, window_width(&errored));
+        assert_eq!(error_layout.surface.width, 620.0);
     }
 
     #[test]

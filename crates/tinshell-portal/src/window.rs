@@ -95,6 +95,7 @@ pub struct ChooserWindow {
     pub preview: PortalPreview,
     pub scroll_offset: f64,
     pub places_scroll: f64,
+    configured_size: Option<(f64, f64)>,
     back_stack: Vec<String>,
     fwd_stack: Vec<String>,
     pending_select: Option<String>,
@@ -202,6 +203,7 @@ impl ChooserWindow {
             preview: PortalPreview::new(),
             scroll_offset: 0.0,
             places_scroll: 0.0,
+            configured_size: None,
             back_stack: Vec::new(),
             fwd_stack: Vec::new(),
             pending_select,
@@ -226,6 +228,31 @@ impl ChooserWindow {
             return dirname(&absolute_path(file, &self.home));
         }
         self.home.clone()
+    }
+
+    /// Adopt a compositor configure extent for live layout and input geometry.
+    pub fn configure(&mut self, width: u32, height: u32) {
+        let (current_width, current_height) = self.surface_size();
+        let width = if width > 0 {
+            f64::from(width)
+        } else {
+            current_width
+        };
+        let height = if height > 0 {
+            f64::from(height)
+        } else {
+            current_height
+        };
+        self.configured_size = Some((width, height));
+    }
+
+    /// Live chooser size: the latest configure extent, or the configured
+    /// defaults before the compositor configures the window.
+    pub fn surface_size(&self) -> (f64, f64) {
+        self.configured_size.unwrap_or((
+            self.settings.window.default_width.max(520.0),
+            self.settings.window.default_height.max(360.0),
+        ))
     }
 
     pub fn is_save(&self) -> bool {

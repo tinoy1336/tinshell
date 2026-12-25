@@ -11,13 +11,13 @@ use tinshell_app::{
 
 use tinshell_config::ConfigStore;
 use tinshell_services::dbus::DbusError as SharedDbusError;
-use tinshell_ui::{Key, Modifiers};
+use tinshell_ui::{CursorRole, Key, Modifiers};
 use tinshell_window::{WindowAppId, WindowSizeRules, WindowSpec};
 
 use crate::commands;
 use crate::config;
 use crate::dbus::{DbusError, PortalDbus};
-use crate::pointer::{PortalPointerState, handle_pointer, handle_touch};
+use crate::pointer::{PortalPointerState, cursor_role, handle_pointer, handle_touch};
 use crate::render::render_chooser_surface;
 use crate::request::PortalBackend;
 
@@ -311,7 +311,12 @@ impl WindowApplication for PortalApp {
                 self.pointers.remove(&handle);
                 self.backend.destroy_window(&handle);
             }
-            WindowEvent::Focus { .. } | WindowEvent::Configure { .. } => {}
+            WindowEvent::Focus { .. } => {}
+            WindowEvent::Configure { width, height, .. } => {
+                if let Some(window) = self.backend.window_mut(&handle) {
+                    window.configure(*width, *height);
+                }
+            }
             WindowEvent::Key { modifiers, .. } => {
                 if let Some(state) = self.pointers.get_mut(&handle) {
                     state.modifiers = map_modifiers(*modifiers);
@@ -386,6 +391,19 @@ impl WindowApplication for PortalApp {
             .map(|state| state.hover)
             .unwrap_or_default();
         render_chooser_surface(window, &hover, scale).map_err(|error| error.to_string())
+    }
+
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
+        let Some(window) = self.backend.window(key) else {
+            return CursorRole::Default;
+        };
+        let state = self.pointers.get(key);
+        cursor_role(
+            window,
+            state.unwrap_or(&PortalPointerState::default()),
+            x,
+            y,
+        )
     }
 }
 
@@ -1233,6 +1251,164 @@ mod tests {
                 .map(|window| window.preview_width()),
             Some(320.0)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configure_resize_adopts_live_chooser_geometry_in_place() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-configure-resize-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let (mut app, handle) = mount_request(&dir, "configure_resize", &BTreeMap::new());
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let initial_spec = app.window_bindings()[0].spec.clone();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 780, 520);
+        let id = bridge.window_id(&handle).unwrap();
+        assert!(presenter.destroyed.is_empty());
+        assert_eq!(app.window_bindings()[0].spec, initial_spec);
+        let (layout, hidden_button) = {
+            let window = app.backend.window(&handle).unwrap();
+            assert_eq!(window.surface_size(), (780.0, 520.0));
+            let layout = ChooserLayout::compute(window);
+            (layout.clone(), layout.hidden_button)
+        };
+        assert_eq!(
+            layout.surface,
+            tinshell_draw::Rect::new(0.0, 0.0, 780.0, 520.0)
+        );
+        let surface = app.render_window(&handle, 780, 520, 1.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (780, 520));
+        let (x, y) = (
+            hidden_button.x + hidden_button.width / 2.0,
+            hidden_button.y + hidden_button.height / 2.0,
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Press(0x110), x, y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Release(0x110), x, y),
+            )
+            .unwrap();
+        assert!(app.backend.window(&handle).unwrap().hidden);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pointer_cursor_reports_resize_over_the_preview_divider_and_while_dragging() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-divider-cursor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("alpha.txt"), b"alpha").unwrap();
+        let (mut app, handle) = mount_request(&dir, "divider_cursor", &BTreeMap::new());
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        let id = bridge.window_id(&handle).unwrap();
+        let (row, toggle) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            (layout.row_rect(0, 0.0), layout.preview_toggle)
+        };
+        for (x, y) in [
+            (row.x + row.width / 2.0, row.y + row.height / 2.0),
+            (
+                toggle.x + toggle.width / 2.0,
+                toggle.y + toggle.height / 2.0,
+            ),
+        ] {
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &pointer_event(id, PointerKind::Press(0x110), x, y),
+                )
+                .unwrap();
+            bridge
+                .handle_event(
+                    &mut presenter,
+                    &mut app,
+                    &pointer_event(id, PointerKind::Release(0x110), x, y),
+                )
+                .unwrap();
+        }
+        let (divider_x, divider_y, listing_x) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            let pane = layout.preview.expect("preview pane visible");
+            (
+                pane.x,
+                pane.y + pane.height / 2.0,
+                layout.listing.x + layout.listing.width / 2.0,
+            )
+        };
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Motion, divider_x, divider_y),
+            )
+            .unwrap();
+        assert_eq!(
+            app.pointer_cursor(&handle, divider_x, divider_y),
+            CursorRole::EwResize
+        );
+        assert_eq!(
+            app.pointer_cursor(&handle, listing_x, divider_y),
+            CursorRole::Default
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Press(0x110), divider_x, divider_y),
+            )
+            .unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Motion, listing_x, divider_y),
+            )
+            .unwrap();
+        assert_eq!(
+            app.pointer_cursor(&handle, listing_x, divider_y),
+            CursorRole::EwResize
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Release(0x110), listing_x, divider_y),
+            )
+            .unwrap();
+        assert_eq!(app.pointer_cursor(&handle, 2.0, 2.0), CursorRole::Default);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &pointer_event(id, PointerKind::Leave, 0.0, 0.0),
+            )
+            .unwrap();
+        assert_eq!(app.pointer_cursor(&handle, 2.0, 2.0), CursorRole::Default);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

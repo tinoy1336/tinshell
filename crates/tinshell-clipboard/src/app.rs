@@ -641,6 +641,30 @@ impl WindowApplication for ClipboardApp {
         }
         self.render_picker_frame(scale)
     }
+
+    fn output_event(&mut self, event: &tinshell_app::OutputEvent) {
+        let info = &event.output;
+        let scale = if info.scale > 0 {
+            f64::from(info.scale)
+        } else {
+            1.0
+        };
+        let width = if info.mode_width > 0 {
+            f64::from(info.mode_width) / scale
+        } else if info.physical_width > 0 {
+            f64::from(info.physical_width) / scale
+        } else {
+            return;
+        };
+        let height = if info.mode_height > 0 {
+            f64::from(info.mode_height) / scale
+        } else if info.physical_height > 0 {
+            f64::from(info.physical_height) / scale
+        } else {
+            return;
+        };
+        self.set_monitor_size(width, height);
+    }
 }
 
 impl ConfigApp for ClipboardApp {
@@ -1923,5 +1947,40 @@ cat >/dev/null
         );
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "child failed:\n{stdout}\n{stderr}");
+    }
+
+    #[test]
+    fn output_event_updates_picker_monitor_geometry_from_logical_output_size() {
+        let dir = scratch("output-size");
+        let mut app = app_at(&dir);
+        for index in 0..24 {
+            let id = format!("t{index}");
+            assert!(
+                app.store
+                    .append(
+                        ClipboardEntry::text(&id, 10 + index, format!("entry {index}")),
+                        100
+                    )
+                    .ok
+            );
+        }
+        assert_eq!(app.picker_layout(1_000).card.width, 652.0);
+        let event = tinshell_app::OutputEvent {
+            output: tinshell_app::OutputInfo {
+                mode_width: 2000,
+                mode_height: 1000,
+                scale: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        WindowApplication::output_event(&mut app, &event);
+        assert_eq!((app.monitor_width, app.monitor_height), (1000.0, 500.0));
+        let layout = app.picker_layout(1_000);
+        assert_eq!(layout.card.width, 512.0);
+        assert_eq!(layout.card.height, 496.0);
+        let rendered = app.render_picker_frame_at(1.0, 1_000).unwrap();
+        assert_eq!((rendered.width(), rendered.height()), (512, 496));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
