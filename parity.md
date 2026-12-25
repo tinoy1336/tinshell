@@ -33,7 +33,7 @@ behaviour with remaining live-only verification or row-specific evidence still
 missing. `blocked` marks behaviour that needs an external asset or host action
 outside this repository checkout.
 
-The workspace test suite passes 2080 tests across 60 suites. Production render
+The workspace test suite passes 2083 tests across 60 suites. Production render
 and behaviour tests cover dock, applets, menus, clocks, launcher, notifications,
 portal, annotate, clipboard, files, greeter, keyboard, media, notes, promptd and
 polkit through their production layout, paint, input and state paths. Gate
@@ -72,7 +72,12 @@ circle and stadium geometry. Crate tests cover circle and stadium capture, gap
 absorption, hover, press, release, touch, invisible reveal entries and
 move-mode drag circle rejection. Dock menus use the fixed 560x296 centred menu
 shell and paint their measured panel with a matching panel input region; closed
-or empty menus clear the input region.
+or empty menus clear the input region. Media applet progress ticks only while
+playing and visible: closed applets quantize the progress ring to 0.5% steps on
+a 1 s cadence, open panels keep the 50 ms smooth cadence with exact progress,
+and applets hidden in overflow arm no progress timer. Sample-only dock
+refreshes bump `bindings_revision` only when layer-spec or input-region inputs
+change.
 
 Status rows total 901: 602 done, 293 in-progress and 6 blocked.
 
@@ -119,7 +124,7 @@ Status rows total 901: 602 done, 293 in-progress and 6 blocked.
 | Clock | Analogue, clean and digital modes; stacked and one-line digital layout; tick dials; transient volume and brightness readouts; battery idle readout; reappear and hold timings; clock text and colours; local wall time from the system TZif offset in 24-hour HH/MM digits with no date. | done |
 | Applet: performance | CPU, RAM and temperature rings, auto profile, profile restore and TLP profile reading, uptime text, temperature colour policy, CPU and RAM thresholds. | in-progress |
 | Applet: battery | Charge percentage and ring, wattage readout, charging and plugged colour policy, charge limit segment, charge-threshold slider, sysfs drift heal, fully-charged counter, low-battery warning latch, plugged-since store. | in-progress |
-| Applet: media | MPRIS player and track readout, play/pause, previous and next controls, progress ring, player-colour selection, idle fallback and click-to-open. | in-progress |
+| Applet: media | MPRIS player and track readout, play/pause, previous and next controls, progress ring, player-colour selection, idle fallback and click-to-open; closed progress ring quantized to 0.5% at 1 s, open panel smooth at 50 ms, hidden applets arm no progress timer, and sample-only refresh keeps `bindings_revision` stable until the binding signature changes. | in-progress |
 | Applet: volume | Default-sink level and mute, ring and percentage readout, drag and wheel control, per-device-type ring colour, no-sink state. | in-progress |
 | Applet: brightness | Screen backlight level, ring and percentage readout, drag and wheel control, writer through logind session on the greeter. | in-progress |
 | Applet: screengrab | Capture mode step, still, video and region selection, overlay controls, recording blink and stop, show-dock setting, capture settings menu, notification with annotate and preview actions, clipboard copy. | in-progress |

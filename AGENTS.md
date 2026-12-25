@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2080 tests across 60 suites.
+passes 2083 tests across 60 suites.
 
 Known gaps:
 
@@ -90,8 +90,8 @@ Known gaps:
   metadata while keeping pre-existing directories and unrelated files. The
   host has `/etc/pam.d/astal-auth`; a staging sysroot needs that PAM file
   supplied for the root install check.
-- Release artifacts and their source stamp are current over 465 source files
-  (`2a9a3e35465459d28d46762fefa0c447231d6225d2cc4d30d3163ddf682559c0`);
+- Release artifacts and their source stamp are current over 442 source files
+  (`350e90c13428ae9844492a5b778b5acdca31d2ba55dd63bfc00c73811fde35e2`);
   `scripts/check-builds.sh` exits 0 and `scripts/build-all.sh` must run after
   any crate source change. `scripts/check-palette.sh` exits 0 with carriers
   current at revision 2575377.
@@ -1117,6 +1117,11 @@ Dock and applets:
   and applies the new margin with the configured-size buffer, so overflow reveal
   keeps its content anchor without a stale-buffer frame. Reveal fan-out follows
   the v1 cubic-out slot glide and cubic-in appear timeline.
+- Media applet progress ticks only while playing and visible: closed applets
+  quantize the progress ring to 0.5% steps on a 1 s cadence, open panels keep
+  the 50 ms smooth cadence with exact progress, and applets hidden in overflow
+  arm no progress timer. Sample-only dock refreshes bump `bindings_revision`
+  only when layer-spec or input-region inputs change.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while

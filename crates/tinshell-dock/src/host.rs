@@ -1993,6 +1993,12 @@ impl DockApp {
             .entry("performance")
             .is_none_or(|entry| !entry.hidden);
         self.models.battery.visible = self.row.entry("battery").is_none_or(|entry| !entry.hidden);
+        let media_visible = self
+            .row
+            .entry("media")
+            .is_some_and(|entry| !entry.hidden && (!entry.suppressed || entry.appear > 0.001));
+        self.models.media.visible = media_visible;
+        self.models.media.panel_open = self.live.panel_open("media");
         let actions = self
             .models
             .tick(&mut self.backend, &self.typed_config, now_ms);
@@ -2043,6 +2049,7 @@ impl DockApp {
             self.refresh_live_samples();
         }
         self.deadline_cache = self.compute_deadline_ms();
+        self.refresh_bindings_revision();
     }
 
     fn apply_row_action(&mut self, action: RowAction, now_ms: f64) {
@@ -5155,6 +5162,85 @@ mod tests {
         }
         assert_eq!(app.sample_refresh_count, refreshes);
         assert_eq!(app.scene_window_fingerprints(), before);
+    }
+
+    #[test]
+    fn closed_media_progress_quantizes_pill_invalidations_and_hidden_skips_ticks() {
+        let mut app = app("media-progress");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.router.note_geometry_commit(-1000.0);
+        app.models.apply_media_update(
+            &serde_json::json!({"event":[{
+                "playing": true,
+                "noPlayer": false,
+                "positionUs": 0,
+                "lengthUs": 180_000_000,
+                "player": "chromium",
+                "title": "",
+                "artist": "",
+                "sampledAtUs": 1_000_000
+            }]}),
+            &app.typed_config,
+            1_000.0,
+        );
+        app.sync_model_visibility();
+        app.row.settle_animations();
+        for deadline in app.backend_poll_deadlines.values_mut() {
+            *deadline = 100_000;
+        }
+        app.tick_with_clock(1_000, Some(DialTime::fixed(8, 0, 0)));
+        assert!(app.models.media.visible);
+        assert!(!app.models.media.panel_open);
+        assert_eq!(app.models.media.progress_next_ms, Some(2_000.0));
+
+        let before = app.scene_window_fingerprints();
+        let refreshes = app.sample_refresh_count;
+        for now in (1_050..=1_950).step_by(50) {
+            app.tick_with_clock(now, Some(DialTime::fixed(8, 0, 0)));
+        }
+        assert_eq!(app.sample_refresh_count, refreshes);
+        assert_eq!(app.scene_window_fingerprints(), before);
+
+        app.tick_with_clock(2_000, Some(DialTime::fixed(8, 0, 0)));
+        assert_eq!(app.models.media.progress_next_ms, Some(3_000.0));
+        assert_ne!(app.scene_window_fingerprints()[0].1, before[0].1);
+
+        app.models.media.hidden = true;
+        app.sync_model_visibility();
+        app.row.settle_animations();
+        app.refresh_live_samples();
+        app.tick_with_clock(2_100, Some(DialTime::fixed(8, 0, 0)));
+        assert!(!app.models.media.visible);
+        assert!(app.models.media.progress_next_ms.is_none());
+    }
+
+    #[test]
+    fn sample_refreshes_keep_bindings_revision_stable_until_layout_changes() {
+        let mut app = app("binding-revision");
+        app.backend = tinshell_applets::Backend::empty();
+        app.set_screen_size(1440.0, 900.0);
+        app.apply_overflow_mode(OverflowMode::Auto);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.row.settle_animations();
+        app.refresh_live_samples();
+        let revision = app.bindings_revision;
+        let signature = app.binding_signature;
+
+        app.models.performance.cpu = 41.0;
+        app.refresh_live_samples();
+        app.refresh_live_samples();
+        assert_eq!(app.bindings_revision, revision);
+        assert_eq!(app.binding_signature, signature);
+
+        app.commit_position("top-left");
+        app.sync_model_visibility();
+        app.row.settle_animations();
+        app.refresh_live_samples();
+        assert_ne!(app.bindings_revision, revision);
     }
 
     #[test]

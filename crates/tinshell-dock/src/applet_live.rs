@@ -689,6 +689,13 @@ impl Default for PerformanceLive {
     }
 }
 
+/// Closed media progress ring refresh cadence.
+pub const MEDIA_PROGRESS_CLOSED_MS: f64 = 1_000.0;
+/// Open media panel progress animation cadence.
+pub const MEDIA_PROGRESS_OPEN_MS: f64 = 50.0;
+/// Quantized steps for the closed media progress ring.
+pub const MEDIA_PROGRESS_CLOSED_STEPS: f64 = 200.0;
+
 /// Media applet live state.
 #[derive(Debug, Clone)]
 pub struct MediaLive {
@@ -704,9 +711,14 @@ pub struct MediaLive {
     pub idle_overflowed: bool,
     pub despawned: bool,
     pub hidden: bool,
+    /// True when the media applet is painted in the dock row.
+    pub visible: bool,
+    /// True while the media panel is open or retiring.
+    pub panel_open: bool,
     pub goto_origin: Option<(Option<String>, i64)>,
     pub step: StepLive,
     pub progress_next_ms: Option<f64>,
+    progress_panel_open: bool,
 }
 
 impl Default for MediaLive {
@@ -724,15 +736,18 @@ impl Default for MediaLive {
             idle_overflowed: false,
             despawned: true,
             hidden: true,
+            visible: true,
+            panel_open: false,
             goto_origin: None,
             step: StepLive::new(0),
             progress_next_ms: None,
+            progress_panel_open: false,
         }
     }
 }
 
 impl MediaLive {
-    pub fn progress(&self, now_ms: f64) -> f64 {
+    fn raw_progress(&self, now_ms: f64) -> f64 {
         if self.length_us <= 0 {
             return 0.0;
         }
@@ -743,6 +758,17 @@ impl MediaLive {
         };
         let pos = self.position_us.saturating_add(elapsed_us);
         (pos as f64 / self.length_us as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn progress(&self, now_ms: f64) -> f64 {
+        let raw = self.raw_progress(now_ms);
+        if self.panel_open {
+            return raw;
+        }
+        if raw >= 1.0 {
+            return 1.0;
+        }
+        (raw * MEDIA_PROGRESS_CLOSED_STEPS).floor() / MEDIA_PROGRESS_CLOSED_STEPS
     }
 }
 
@@ -1669,15 +1695,28 @@ impl LiveModels {
             self.screengrab.blink_ms = (now - self.screengrab.start_ms.unwrap_or(now)).max(0.0);
         }
 
-        // Media progress tick while playing.
-        if self.media.playing && self.media.length_us > 0 {
+        // Media progress tick while playing. A closed ring updates on a
+        // quantized slow cadence; an open panel animates smoothly.
+        let media_progress_active = self.media.playing
+            && self.media.length_us > 0
+            && !self.media.hidden
+            && (self.media.visible || self.media.panel_open);
+        let panel_changed = self.media.progress_panel_open != self.media.panel_open;
+        self.media.progress_panel_open = self.media.panel_open;
+        if media_progress_active {
+            let interval = if self.media.panel_open {
+                MEDIA_PROGRESS_OPEN_MS
+            } else {
+                MEDIA_PROGRESS_CLOSED_MS
+            };
             if self.media.progress_next_ms.is_none()
+                || panel_changed
                 || self
                     .media
                     .progress_next_ms
                     .is_some_and(|deadline| now >= deadline)
             {
-                self.media.progress_next_ms = Some(now + 50.0);
+                self.media.progress_next_ms = Some(now + interval);
             }
         } else {
             self.media.progress_next_ms = None;

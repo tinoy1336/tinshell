@@ -179,6 +179,7 @@ pub struct DockApp {
     pub(crate) sample_refresh_count: u64,
     pub deadline_cache: Option<u64>,
     pub bindings_revision: u64,
+    pub binding_signature: Option<u64>,
     pub backend_poll_deadlines: BTreeMap<String, u64>,
     pub mounted_applets: Vec<Box<dyn Applet>>,
     pub screen_size: (f64, f64),
@@ -280,6 +281,7 @@ impl DockApp {
             sample_refresh_count: 0,
             deadline_cache: Some(0),
             bindings_revision: 0,
+            binding_signature: None,
             backend_poll_deadlines: BTreeMap::new(),
             mounted_applets,
             screen_size,
@@ -896,7 +898,6 @@ impl DockApp {
     /// Rebuild render samples for every applet from the current live frame.
     pub fn refresh_live_samples(&mut self) {
         self.sample_refresh_count = self.sample_refresh_count.wrapping_add(1);
-        self.bindings_revision = self.bindings_revision.wrapping_add(1);
         let now = self.current_host_now_ms();
         let config = &self.typed_config;
         let geometry = self.row.geometry();
@@ -975,6 +976,82 @@ impl DockApp {
         }
         self.scene_dirty = false;
         self.refresh_scene_fingerprints();
+        self.refresh_bindings_revision();
+    }
+
+    /// Hash the fields that determine layer specs and input regions.
+    fn bindings_signature(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.config_generation.hash(&mut hasher);
+        let geometry = self.row.geometry();
+        geometry.position.hash(&mut hasher);
+        geometry.rotation.hash(&mut hasher);
+        geometry.grow_dir.hash(&mut hasher);
+        hash_axis(&mut hasher, geometry.row_axis);
+        hash_axis(&mut hasher, geometry.grow_axis);
+        hash_row_align(&mut hasher, geometry.row_align);
+        for value in [
+            geometry.margin.top,
+            geometry.margin.bottom,
+            geometry.margin.left,
+            geometry.margin.right,
+        ] {
+            hash_f64(&mut hasher, value);
+        }
+        for value in [
+            self.router.band_start,
+            self.router.band_len,
+            self.router.band_applied_start,
+            self.router.band_applied_len,
+        ] {
+            hash_f64(&mut hasher, value);
+        }
+        self.router.ghosted.hash(&mut hasher);
+        self.row.is_move_mode().hash(&mut hasher);
+        self.row.is_revealed().hash(&mut hasher);
+        let (x_margin, y_margin) = self.row.free_margins();
+        hash_f64(&mut hasher, x_margin);
+        hash_f64(&mut hasher, y_margin);
+        let (x_key, y_key) = self.row.free_margin_keys();
+        x_key.hash(&mut hasher);
+        y_key.hash(&mut hasher);
+        for name in self.row.panel_open_set() {
+            name.hash(&mut hasher);
+        }
+        for entry in self.row.entries() {
+            entry.name.hash(&mut hasher);
+            hash_f64(&mut hasher, entry.slot);
+            entry.hidden.hash(&mut hasher);
+            entry.suppressed.hash(&mut hasher);
+            entry.panel_open.hash(&mut hasher);
+            hash_f64(&mut hasher, entry.panel_oh);
+            hash_f64(&mut hasher, entry.region_oh);
+            hash_f64(&mut hasher, entry.appear);
+        }
+        self.menus.open.map(MenuKind::label).hash(&mut hasher);
+        self.menus.capture_video.hash(&mut hasher);
+        match self.menus.panel_rect {
+            Some(rect) => {
+                1u8.hash(&mut hasher);
+                hash_f64(&mut hasher, rect.x);
+                hash_f64(&mut hasher, rect.y);
+                hash_f64(&mut hasher, rect.width);
+                hash_f64(&mut hasher, rect.height);
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+        hash_f64(&mut hasher, self.screen_size.0);
+        hash_f64(&mut hasher, self.screen_size.1);
+        hasher.finish()
+    }
+
+    /// Bump the bindings revision only when binding inputs actually change.
+    pub(crate) fn refresh_bindings_revision(&mut self) {
+        let signature = self.bindings_signature();
+        if self.binding_signature != Some(signature) {
+            self.binding_signature = Some(signature);
+            self.bindings_revision = self.bindings_revision.wrapping_add(1);
+        }
     }
 
     /// Mark painted state stale so the next tick refreshes samples and fingerprints.
@@ -3950,6 +4027,47 @@ mod tests {
         models.tick(&mut backend, &config, 3_500);
         assert!(models.media.idle_overflowed);
         assert!(models.media.hidden);
+    }
+
+    #[test]
+    fn media_progress_cadence_slows_quantized_when_closed_and_smooth_when_open() {
+        let mut models = crate::applet_live::LiveModels::new();
+        models.media.no_player = false;
+        models.media.playing = true;
+        models.media.hidden = false;
+        models.media.visible = true;
+        models.media.position_us = 0;
+        models.media.length_us = 100_000_000;
+        models.media.sampled_at_ms = 1_000.0;
+        let config = crate::config::DockConfig::default();
+        let mut backend = Backend::empty();
+
+        models.tick(&mut backend, &config, 1_000);
+        assert_eq!(models.media.progress_next_ms, Some(2_000.0));
+        assert_eq!(models.media.progress(2_100.0), 0.01);
+        assert_eq!(models.media.progress(2_400.0), 0.01);
+        assert!(models.media.progress(2_500.0) > 0.01);
+
+        models.media.panel_open = true;
+        models.tick(&mut backend, &config, 1_060);
+        assert_eq!(models.media.progress_next_ms, Some(1_110.0));
+        assert!((models.media.progress(2_100.0) - 0.011).abs() < 1e-9);
+        models.tick(&mut backend, &config, 1_110);
+        assert_eq!(models.media.progress_next_ms, Some(1_160.0));
+
+        models.media.panel_open = false;
+        models.media.visible = false;
+        models.tick(&mut backend, &config, 1_200);
+        assert!(models.media.progress_next_ms.is_none());
+
+        models.media.visible = true;
+        models.media.hidden = true;
+        models.tick(&mut backend, &config, 1_300);
+        assert!(models.media.progress_next_ms.is_none());
+
+        models.media.hidden = false;
+        models.tick(&mut backend, &config, 1_400);
+        assert_eq!(models.media.progress_next_ms, Some(2_400.0));
     }
 
     #[test]

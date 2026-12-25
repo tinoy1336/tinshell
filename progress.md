@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2080 tests across 60 suites.
+  passes 2083 tests across 60 suites.
 - Tooling speedups: development builds use line-table-only debug info and no
   dependency debuginfo, the eight testless CLI binaries skip test harnesses,
   shellcheck runs in bounded parallel batches of eight with deterministic
@@ -26,6 +26,10 @@
   resets offsets, output selection prefers the origin output, vertical docks
   stack the capture overlay, and lockSession inhibit toggles hold optimistic
   intent until pushed confirmation or rollback.
+- Dock sample-only refreshes keep `bindings_revision` stable until layout,
+  input-region, or visibility inputs change. Closed media applet progress
+  rings update on a 1 s quantized 0.5% cadence, open panels keep smooth 50 ms
+  progress, and hidden media applets arm no progress timer.
 - Notes image copy/paste renders block lines `![alt](relative-path)` while
   text-only Pango output stays unchanged. Images live in a sibling
   `<note-stem>.assets/` sidecar with content-hash names, prune cleanup without
