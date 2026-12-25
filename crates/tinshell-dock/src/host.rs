@@ -603,6 +603,13 @@ impl DockApp {
         if self.row.is_move_mode() {
             return;
         }
+        if !toggle
+            && let Some(current) = self.panel_hub.current()
+            && current != name
+            && self.panel_pinned_by_menu(current)
+        {
+            return;
+        }
         if name == "overflow" {
             if self.row.is_overflow_panel_open() {
                 if toggle {
@@ -6218,6 +6225,43 @@ mod tests {
         assert!((app.live.panel.growth - 0.875).abs() < 1e-9);
         app.tick(3400);
         assert!(!app.panel_hub.is_open());
+    }
+
+    #[test]
+    fn hovering_another_applet_keeps_menu_pinned_panel_open() {
+        for (pinned, menu_kind) in [("wifi", MenuKind::Wifi), ("bluetooth", MenuKind::Bluetooth)] {
+            let mut app = volume_app(&format!("menu-pin-hover-{pinned}"));
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, pinned, 1_000);
+            app.tick(1_300);
+            assert_eq!(app.panel_hub.current(), Some(pinned));
+            app.run_step_action(pinned, 3, 1_300);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            assert_eq!(app.panel_hub.current(), Some(pinned));
+            let (x, y) = point_for(&app, "volume");
+            send_pointer(&mut app, PointerKind::Motion, x, y, 1_400);
+            app.tick(1_500);
+            assert_eq!(app.menus.open, Some(menu_kind), "menu stays open");
+            assert_eq!(
+                app.panel_hub.current(),
+                Some(pinned),
+                "hovering another applet keeps the pinned panel"
+            );
+            assert!(!app.live.panel.closing, "pinned panel does not close");
+            assert_eq!(app.live.panel.name.as_deref(), Some(pinned));
+            app.close_menu(1_600);
+            app.tick(1_750);
+            app.tick(1_900);
+            assert!(!app.panel_hub.is_open());
+            pointer_leave(&mut app, 1_950);
+            pointer_enter(&mut app, "volume", 2_300);
+            assert_eq!(
+                app.panel_hub.current(),
+                Some("volume"),
+                "hover swap resumes after the menu closes"
+            );
+        }
     }
 
     #[test]

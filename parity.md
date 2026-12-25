@@ -111,7 +111,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 2020 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 2023 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -146,6 +146,9 @@ Verification run results:
   `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`
   and
   `tinshell-dock/src/host.rs::screengrab_settings_row_after_save_folder_glows_without_scrolling`.
+  Menu-pinned wifi, bluetooth and capture panels ignore hover switching to
+  another applet until the menu closes. Test:
+  `tinshell-dock/src/host.rs::hovering_another_applet_keeps_menu_pinned_panel_open`.
 - Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
   power state while the mutation is in flight, ignore stale cached status polls
   and mismatched pushed status events until a matching pushed status confirms
@@ -174,7 +177,7 @@ Verification run results:
   `tinshell-dock/src/host.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
   and
   `tinshell-dock/src/host.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`
-  (dock 237 tests, applets 254 tests).
+  (dock 240 tests, applets 254 tests).
 - Notes editor interaction fixes: clicks map through wrapped layout and clamped
   scroll with Pango's trailing edge, double-click selects a word, edits
   autoscroll the caret into the viewport, unfocused notes draw no caret, the

@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2020 tests across 81 suites, with 3 harness crate tests.
+passes 2023 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -1122,7 +1122,9 @@ Dock and applets:
   hit geometry as clicks; hovered non-active rows paint muted status labels in
   the menu text colour, active rows keep their active paint, and inline entry
   rows brighten only their right-aligned value. Save folder renders at the emoji
-  label size, matching the v1 reference.
+  label size, matching the v1 reference. A wifi, bluetooth or capture panel
+  pinned by its open menu ignores hover switching to another applet until that
+  menu closes.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
   rebase after a missed frame deadline, matching the v1 smoother frame callback
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143

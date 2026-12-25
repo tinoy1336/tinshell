@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2020 tests across 81 suites, with 3 harness crate tests.
+  passes 2023 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -300,6 +300,9 @@
   The Save folder label renders at the emoji size like v1, matching the
   committed reference. Crate tests cover row flags, status-label hover, the row
   after Save folder, pixel changes and pointer motion per row.
+- Menu-pinned applet hover guard: wifi, bluetooth and capture panels pinned by an
+  open menu ignore hover opens from another applet until the menu closes, then
+  hover switching resumes. Crate tests cover hovering while pinned and resume.
 - Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
   power state while the background mutation is in flight, ignore stale cached
   status polls and mismatched pushed status events until a matching pushed
@@ -387,7 +390,8 @@
   calls after the snap commit stay because they do not produce a visible snap.
   Crate tests cover every applet's option steps, the pending external target
   after a snap commit, drag cancellation and the off-to-scan glide for both
-  radios (dock 237 tests, 3 added); live visual confirmation of the Bluetooth
+  radios (dock 240 tests; 3 added by these fixes and 3 by the later hover glow
+  and pin guards); live visual confirmation of the Bluetooth
   off to scan click path stays for the user.
 ## Remaining gaps
 
