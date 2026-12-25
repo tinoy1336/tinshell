@@ -2379,7 +2379,7 @@ mod tests {
         };
         let closed_frame = app.render_png(1.0).unwrap();
         app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
-        assert_eq!(app.strip.state.panel.as_deref(), Some("power"));
+        assert_eq!(app.strip.state.panel_name(), Some("power"));
         let open_frame = app.render_png(1.0).unwrap();
         assert_ne!(closed_frame, open_frame);
         app.window_event(
@@ -2413,6 +2413,83 @@ mod tests {
             &pointer(PointerKind::Release(0x110), eye_point.x, eye_point.y),
         );
         assert!(app.card.password_visible());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn strip_pointer_open_schedules_strip_frame_deadlines_and_settles() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        let key = app.window_bindings()[0].key.clone();
+        let (width, height) = app.screen_size;
+        let margin = app.settings.dock_margin_bottom;
+        let (origin_x, origin_y) = app.strip.state.strip_origin(width, height, margin);
+        let config = DockConfig::default();
+        let icon_size = config.layout.icon_size;
+        let power_x = origin_x + icon_size / 2.0;
+        let power_y = origin_y + (config.layout.pill_height - icon_size) + icon_size / 2.0;
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        };
+        let start = app.strip.state.now_ms();
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
+        assert_eq!(app.strip.state.panel_name(), Some("power"));
+        assert!(app.strip.state.panel.is_animating());
+        let mut deadline = app
+            .next_strip_deadline_ms()
+            .expect("strip open frame deadline");
+        assert!(deadline > start);
+        let mut frames = 0usize;
+        while app.strip.state.panel.is_animating() {
+            assert!(frames < 100, "open animation did not settle");
+            app.advance_strip(deadline);
+            frames += 1;
+            let growth = app.strip.state.panel.growth;
+            if app.strip.state.panel.is_animating() {
+                assert!(growth > 0.0 && growth < 1.0);
+                deadline = app
+                    .next_strip_deadline_ms()
+                    .expect("strip open frame deadline");
+            } else {
+                assert_eq!(growth, 1.0);
+            }
+        }
+        let open_end = start + config.timing.pill_anim as u64;
+        assert_eq!(deadline, open_end);
+        assert!(frames >= 17, "strip open frames {frames}");
+        assert_eq!(app.next_strip_deadline_ms(), None);
+
+        app.strip_pointer_leave();
+        assert!(app.strip.state.panel.closing);
+        let mut close_frames = 0usize;
+        while app.strip.state.panel_name().is_some() {
+            assert!(close_frames < 100, "close animation did not settle");
+            let next = app
+                .next_strip_deadline_ms()
+                .expect("strip close frame deadline");
+            assert!(next > open_end && next <= open_end + config.timing.pill_anim as u64);
+            app.advance_strip(next);
+            close_frames += 1;
+        }
+        assert!(close_frames >= 17, "strip close frames {close_frames}");
+        assert_eq!(app.strip.state.panel.growth, 0.0);
+        assert_eq!(app.next_strip_deadline_ms(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

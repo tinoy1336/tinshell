@@ -26,7 +26,8 @@ use tinshell_dock::config::DockConfig;
 use tinshell_dock::fade::Fade;
 use tinshell_dock::layout::dock_geometry;
 use tinshell_dock::live::{
-    EasedValue, LiveApplet, StepIcon, ValueTick, frame_interval_ms, growth_oh,
+    EasedValue, LiveApplet, PanelAnimation, StepIcon, ValueTick, frame_interval_ms, growth_oh,
+    ring_fill_for,
 };
 use tinshell_dock::panels::icon_centre_y_to_value;
 use tinshell_dock::region::{
@@ -271,7 +272,8 @@ pub struct StripState {
     gpu_colour: String,
     motions: BTreeMap<String, CellMotion>,
     appears: BTreeMap<String, Fade>,
-    pub panel: Option<String>,
+    pub panel: PanelAnimation,
+    pub closing_panels: BTreeMap<String, PanelAnimation>,
     steps: BTreeMap<String, StepLive>,
     battery_slider: ContinuousLive,
     battery_cap: Option<f64>,
@@ -337,7 +339,8 @@ impl StripState {
             gpu_colour: "none".to_string(),
             motions: BTreeMap::new(),
             appears: BTreeMap::new(),
-            panel: None,
+            panel: PanelAnimation::default(),
+            closing_panels: BTreeMap::new(),
             steps: ["performance", "media", "power"]
                 .into_iter()
                 .map(|name| (name.to_string(), StepLive::new(0)))
@@ -377,6 +380,23 @@ impl StripState {
         self.steps
             .get(key)
             .map(|step| step.display.round() as usize)
+    }
+
+    pub fn panel_name(&self) -> Option<&str> {
+        self.panel.name.as_deref()
+    }
+
+    pub fn panel_growth(&self, name: &str) -> Option<f64> {
+        if self.panel.name.as_deref() == Some(name) {
+            return Some(self.panel.growth);
+        }
+        self.closing_panels.get(name).map(|panel| panel.growth)
+    }
+
+    fn panel_open_flags(&self, name: &str) -> (bool, bool) {
+        let active = self.panel.name.as_deref() == Some(name);
+        let closing = (active && self.panel.closing) || self.closing_panels.contains_key(name);
+        (active || self.closing_panels.contains_key(name), closing)
     }
 
     fn visible_slots(&self) -> Vec<(String, f64)> {
@@ -463,7 +483,7 @@ impl StripState {
         let local_x = point.x - origin_x;
         let local_y = point.y - origin_y;
         for (name, slot) in self.visible_slots().into_iter().rev() {
-            let shape = if self.panel.as_deref() == Some(name.as_str()) {
+            let shape = if self.panel_growth(&name).is_some() {
                 panel_capture_shape(
                     axes,
                     geometry.grow_dir,
@@ -486,58 +506,111 @@ impl StripState {
         None
     }
 
-    /// Toggle or replace the open applet panel.
+    /// Open an applet panel and start its growth timeline. The previous panel
+    /// closes with the cubic ease-in timeline while this one opens.
     pub fn open_panel(&mut self, name: &str) {
-        if self.panel.as_deref() == Some(name) {
-            return;
-        }
-        self.close_panel();
-        if !self.cell(name).is_some_and(|cell| cell.visible) {
-            return;
-        }
-        self.panel = Some(name.to_string());
         let config = self.config.clone();
         let now = self.now_ms as f64;
+        let pill_anim = config.timing.pill_anim.max(0.0);
+        if self.panel.name.as_deref() == Some(name) {
+            if self.panel.closing {
+                self.panel.reopen(now, pill_anim);
+                self.begin_panel_applets(name, now, &config);
+            }
+            return;
+        }
+        if !self.cell(name).is_some_and(|cell| cell.visible) {
+            self.close_panel();
+            return;
+        }
+        if let Some(mut existing) = self.closing_panels.remove(name) {
+            self.retire_active_panel(now, &config);
+            existing.leave_deadline_ms = None;
+            existing.reopen(now, pill_anim);
+            self.panel = existing;
+            self.begin_panel_applets(name, now, &config);
+            self.drag = None;
+            return;
+        }
+        self.retire_active_panel(now, &config);
+        let mut panel = PanelAnimation::default();
+        panel.name = Some(name.to_string());
+        panel.start_open(now, pill_anim);
+        self.panel = panel;
+        self.begin_panel_applets(name, now, &config);
+        self.drag = None;
+    }
+
+    fn begin_panel_applets(&mut self, name: &str, now: f64, config: &DockConfig) {
         match name {
             "volume" => {
                 if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
-                    applet.begin_open(now, &config);
+                    applet.begin_open(now, config);
                 }
             }
             "brightness" => {
                 if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
-                    applet.begin_open(now, &config);
+                    applet.begin_open(now, config);
                 }
             }
             "battery" => self.battery_slider.begin_open(),
             _ => {}
         }
-        self.drag = None;
     }
 
-    /// Close the open applet panel and reset its slider state.
-    pub fn close_panel(&mut self) {
-        let Some(name) = self.panel.take() else {
-            self.drag = None;
+    fn retire_active_panel(&mut self, now: f64, config: &DockConfig) {
+        let Some(name) = self.panel.name.clone() else {
             return;
         };
-        let config = self.config.clone();
-        let now = self.now_ms as f64;
-        match name.as_str() {
+        let mut current = std::mem::take(&mut self.panel);
+        current.leave_deadline_ms = None;
+        if !current.closing {
+            current.start_close(now, config.timing.pill_anim.max(0.0));
+        }
+        if current.closing && !current.is_animating() {
+            self.finish_panel_closed(&name, now, config);
+            return;
+        }
+        self.closing_panels.insert(name, current);
+    }
+
+    fn finish_panel_closed(&mut self, name: &str, now: f64, config: &DockConfig) {
+        match name {
             "volume" => {
                 if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
-                    applet.on_panel_closed(now, &config);
+                    applet.on_panel_closed(now, config);
                 }
             }
             "brightness" => {
                 if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
-                    applet.on_panel_closed(now, &config);
+                    applet.on_panel_closed(now, config);
                 }
             }
             "battery" => self.battery_slider.on_panel_closed(),
             _ => {}
         }
+        if self.drag.as_ref().is_some_and(|drag| drag.name == name) {
+            self.drag = None;
+        }
+    }
+
+    /// Start the open applet panel's close timeline.
+    pub fn close_panel(&mut self) {
         self.drag = None;
+        let Some(name) = self.panel.name.clone() else {
+            return;
+        };
+        if self.panel.closing {
+            return;
+        }
+        let config = self.config.clone();
+        let now = self.now_ms as f64;
+        self.panel
+            .start_close(now, config.timing.pill_anim.max(0.0));
+        if !self.panel.is_animating() {
+            self.panel = PanelAnimation::default();
+            self.finish_panel_closed(&name, now, &config);
+        }
     }
 
     pub fn pointer_press(
@@ -549,7 +622,9 @@ impl StripState {
         from_touch: bool,
     ) -> bool {
         if let Some(name) = self.hit_applet(point, screen_width, screen_height, margin_bottom) {
-            if self.panel.as_deref() == Some(name.as_str()) {
+            let same_open =
+                self.panel.name.as_deref() == Some(name.as_str()) && !self.panel.closing;
+            if same_open {
                 self.begin_drag(
                     &name,
                     point,
@@ -564,7 +639,7 @@ impl StripState {
             self.press_handled = true;
             return true;
         }
-        if self.panel.is_some() {
+        if self.panel.name.is_some() || !self.closing_panels.is_empty() {
             self.close_panel();
             self.press_handled = true;
             return true;
@@ -631,12 +706,12 @@ impl StripState {
             return true;
         }
         if let Some(name) = self.hit_applet(point, screen_width, screen_height, margin_bottom) {
-            if self.panel.as_deref() != Some(name.as_str()) {
+            if self.panel.name.as_deref() != Some(name.as_str()) || self.panel.closing {
                 self.open_panel(&name);
             }
             return true;
         }
-        if self.panel.is_some() {
+        if self.panel.name.is_some() {
             self.close_panel();
         }
         false
@@ -767,7 +842,7 @@ impl StripState {
                 };
                 let target = raw.round().clamp(0.0, (count - 1) as f64) as usize;
                 if let Some(step) = self.steps.get_mut(other) {
-                    step.set_direct(target);
+                    step.start_snap(target, self.now_ms as f64, config.timing.step_snap.max(0.0));
                 }
                 Some(match other {
                     "performance" => StripAction::Performance(target),
@@ -819,6 +894,7 @@ impl StripState {
 
     fn active_panel_visible(&self) -> bool {
         self.panel
+            .name
             .as_deref()
             .and_then(|name| self.cell(name))
             .is_some_and(|cell| cell.visible)
@@ -887,6 +963,7 @@ impl StripState {
         let usable = sample.available;
         let now = self.now_ms;
         let config = self.config.clone();
+        let (panel_open, panel_closing) = self.panel_open_flags(name);
         match name {
             "volume" => {
                 let reading = sample.percent.unwrap_or(0.0);
@@ -899,8 +976,8 @@ impl StripState {
                         &kind,
                         now as f64,
                         &config,
-                        false,
-                        false,
+                        panel_open,
+                        panel_closing,
                     );
                 } else {
                     let state = VolumeState {
@@ -918,7 +995,14 @@ impl StripState {
                 let reading = sample.percent.unwrap_or(0.0);
                 if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
                     applet.apply_reading(
-                        reading, false, usable, "", now as f64, &config, false, false,
+                        reading,
+                        false,
+                        usable,
+                        "",
+                        now as f64,
+                        &config,
+                        panel_open,
+                        panel_closing,
                     );
                 } else {
                     let applet = LiveApplet::from_brightness(reading, now as f64, &config);
@@ -1204,22 +1288,71 @@ impl StripState {
         self.recompute();
     }
 
-    /// Advance eased values, fades and readout ticks to `now_ms`.
+    /// Advance panel timelines, eased values, fades and readout ticks to
+    /// `now_ms`.
     pub fn advance(&mut self, now_ms: u64, config: &DockConfig) -> bool {
         self.now_ms = now_ms;
         self.config = config.clone();
         let now = now_ms as f64;
-        let panel_name = self.panel.clone();
         let mut changed = false;
+        let panel_before = self.panel.clone();
+        let closing_before = self.closing_panels.clone();
+        if self.panel.name.is_some() {
+            let finished = self.panel.advance(now);
+            if finished || (self.panel.closing && !self.panel.is_animating()) {
+                if let Some(name) = self.panel.name.clone() {
+                    self.finish_panel_closed(&name, now, config);
+                }
+                self.panel = PanelAnimation::default();
+            }
+        }
+        let closing_names: Vec<String> = self.closing_panels.keys().cloned().collect();
+        for key in closing_names {
+            let finished = self
+                .closing_panels
+                .get_mut(&key)
+                .is_some_and(|panel| panel.advance(now));
+            let idle = self
+                .closing_panels
+                .get(&key)
+                .is_some_and(|panel| !panel.is_animating());
+            if finished || idle {
+                self.closing_panels.remove(&key);
+                self.finish_panel_closed(&key, now, config);
+            }
+        }
+        changed |= self.panel != panel_before || self.closing_panels != closing_before;
+        let active_name = self.panel.name.clone();
+        let active_closing = self.panel.closing;
+        let active_opening = !active_closing && self.panel.is_animating();
+        let closing_names: Vec<String> = self.closing_panels.keys().cloned().collect();
         for motion in self.motions.values_mut() {
             match motion {
                 CellMotion::Volume(applet) | CellMotion::Brightness(applet) => {
-                    let moving = applet.eased.moving()
-                        || applet.ring_fade.is_animating()
-                        || applet.glyph_fade.is_animating();
-                    let open = panel_name.as_deref() == Some(applet.key.as_str());
-                    applet.advance(now, config, open, false, false);
-                    changed |= moving;
+                    let name = applet.key.clone();
+                    let active = active_name.as_deref() == Some(name.as_str());
+                    let retiring = closing_names.iter().any(|key| key == &name);
+                    let open = active || retiring;
+                    let closing = (active && active_closing) || retiring;
+                    let opening = active && active_opening;
+                    let before = (
+                        applet.display,
+                        applet.target,
+                        applet.eased.value(),
+                        applet.eased.moving(),
+                        applet.ring_fade.clone(),
+                        applet.glyph_fade.clone(),
+                    );
+                    applet.advance(now, config, open, closing, opening);
+                    let after = (
+                        applet.display,
+                        applet.target,
+                        applet.eased.value(),
+                        applet.eased.moving(),
+                        applet.ring_fade.clone(),
+                        applet.glyph_fade.clone(),
+                    );
+                    changed |= before != after;
                 }
                 CellMotion::Battery(motion) => {
                     changed |= advance_eased_motion(
@@ -1253,15 +1386,17 @@ impl StripState {
                 }
             }
         }
+        let slider_before = self.battery_slider.clone();
         self.battery_slider.tick(now, config);
+        changed |= self.battery_slider != slider_before;
         for step in self.steps.values_mut() {
-            step.tick(now, config);
+            let before = step.clone();
+            let _ = step.tick(now, config);
+            changed |= *step != before;
         }
-        for fade in self.appears.values() {
-            if !fade.is_done(now) {
-                changed = true;
-            }
-        }
+        let appears_before = self.appears.len();
+        self.appears.retain(|_, fade| !fade.is_done(now));
+        changed |= self.appears.len() != appears_before;
         changed
     }
 
@@ -1276,6 +1411,11 @@ impl StripState {
             let ms = value.ceil().max(0.0) as u64;
             next = Some(next.map_or(ms, |current| current.min(ms)));
         };
+        let framerate = config.timing.framerate;
+        push(self.panel.next_deadline_ms(now, framerate));
+        for panel in self.closing_panels.values() {
+            push(panel.next_deadline_ms(now, framerate));
+        }
         push(self.battery_slider.next_deadline_ms(now, config));
         for step in self.steps.values() {
             push(step.next_deadline_ms(now, config));
@@ -1317,15 +1457,18 @@ impl StripState {
     /// Render cells for the strip painter.
     pub fn render_cells(&self) -> Vec<StripRenderCell> {
         let geometry = dock_geometry("bottom-middle", &self.config.layout);
-        let panel_name = self.panel.clone();
         self.cells
             .iter()
             .map(|cell| {
                 let sample = self.samples.get(&cell.name).cloned().unwrap_or_default();
                 let mut visual = None;
                 let mut live = None;
-                let panel_open = cell.visible && panel_name.as_deref() == Some(cell.name.as_str());
-                let growth = if panel_open { 1.0 } else { 0.0 };
+                let panel_growth = cell
+                    .visible
+                    .then(|| self.panel_growth(&cell.name))
+                    .flatten();
+                let panel_open = panel_growth.is_some();
+                let growth = panel_growth.unwrap_or(0.0);
                 let oh = growth_oh(&self.config, growth);
                 let step_display = self
                     .steps
@@ -1363,6 +1506,11 @@ impl StripState {
                             } else {
                                 motion.eased.value()
                             };
+                            let ring_fill = if panel_open {
+                                ring_fill_for(&self.config, &geometry, oh, value)
+                            } else {
+                                1.0
+                            };
                             visual = Some(LiveVisual::Battery(BatterySample {
                                 value,
                                 text_value: motion.eased.value(),
@@ -1376,7 +1524,7 @@ impl StripState {
                                 counter: None,
                                 watt_colour: "none".to_string(),
                                 growth,
-                                ring_fill: 1.0 - growth,
+                                ring_fill,
                                 level_fade: Vec::new(),
                             }));
                         }
@@ -2256,6 +2404,284 @@ mod tests {
         assert_eq!(settled, 1.0);
     }
 
+    fn brightness_power_state(config: &DockConfig) -> StripState {
+        let applets: Vec<String> = ["brightness", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_brightness_state(70.0);
+        state
+    }
+
+    fn disc_centre(
+        state: &StripState,
+        config: &DockConfig,
+        name: &str,
+        width: f64,
+        height: f64,
+        margin: f64,
+    ) -> Point {
+        let visible = state.visible_names();
+        let index = visible
+            .iter()
+            .position(|candidate| candidate == name)
+            .unwrap();
+        let slot = index as f64 * (config.layout.icon_size + config.layout.spacing);
+        let (origin_x, origin_y) = state.strip_origin(width, height, margin);
+        Point::new(
+            origin_x + slot + config.layout.icon_size / 2.0,
+            origin_y
+                + (config.layout.pill_height - config.layout.icon_size)
+                + config.layout.icon_size / 2.0,
+        )
+    }
+
+    #[test]
+    fn strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in() {
+        let config = DockConfig::default();
+        let mut state = brightness_power_state(&config);
+        let width = 1_440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        let point = disc_centre(&state, &config, "brightness", width, height, margin);
+        assert!(state.pointer_press(point, width, height, margin, false));
+        assert_eq!(state.panel_name(), Some("brightness"));
+        assert_eq!(state.panel.growth, 0.0);
+        assert!(state.panel.is_animating());
+
+        let pill_anim = config.timing.pill_anim;
+        let open_start = 1_000u64;
+        let open_end = open_start + pill_anim as u64;
+        let mut now = open_start;
+        let mut open_frames = 0usize;
+        let mut first_open_growth = None;
+        while state.panel.is_animating() {
+            now = state
+                .next_deadline_ms(now, &config)
+                .expect("open frame deadline");
+            assert!(now <= open_end, "open frame passed end at {now}");
+            assert!(state.advance(now, &config));
+            open_frames += 1;
+            let expected = ((now - open_start) as f64 / pill_anim).clamp(0.0, 1.0);
+            assert!(
+                (state.panel.growth - expected).abs() < 1e-9,
+                "open frame t={now}: growth {} expected {expected}",
+                state.panel.growth
+            );
+            if first_open_growth.is_none() {
+                first_open_growth = Some(state.panel.growth);
+            }
+            let cell = state
+                .render_cells()
+                .into_iter()
+                .find(|cell| cell.name == "brightness")
+                .unwrap();
+            assert!(cell.panel_open);
+            assert!((cell.growth - expected).abs() < 1e-9);
+        }
+        assert_eq!(now, open_end);
+        assert!(open_frames >= 17, "open frames {open_frames}");
+        let first = first_open_growth.unwrap();
+        assert!(
+            first > 0.05 && first < 0.06,
+            "opening grows linearly from the start: {first}"
+        );
+        assert_eq!(state.panel.growth, 1.0);
+        assert_eq!(state.next_deadline_ms(now, &config), None);
+
+        state.pointer_leave();
+        assert!(state.panel.closing);
+        let close_start = now;
+        let close_end = close_start + pill_anim as u64;
+        let mut close_frames = 0usize;
+        let mut first_close_growth = None;
+        while state.panel_name().is_some() {
+            now = state
+                .next_deadline_ms(now, &config)
+                .expect("close frame deadline");
+            assert!(now <= close_end, "close frame overran at {now}");
+            state.advance(now, &config);
+            close_frames += 1;
+            if state.panel_name().is_some() {
+                let t = ((now - close_start) as f64 / pill_anim).clamp(0.0, 1.0);
+                let expected = 1.0 - t * t * t;
+                assert!(
+                    (state.panel.growth - expected).abs() < 1e-9,
+                    "close frame t={now}: growth {} expected {expected}",
+                    state.panel.growth
+                );
+                if first_close_growth.is_none() {
+                    first_close_growth = Some(state.panel.growth);
+                }
+            } else {
+                assert_eq!(state.panel.growth, 0.0);
+                assert!(state.closing_panels.is_empty());
+            }
+        }
+        assert_eq!(now, close_end);
+        assert!(close_frames >= 17, "close frames {close_frames}");
+        assert!(first_close_growth.unwrap() > 0.999);
+        let cell = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "brightness")
+            .unwrap();
+        assert!(!cell.panel_open);
+        assert_eq!(cell.growth, 0.0);
+        assert_eq!(state.next_deadline_ms(now, &config), None);
+    }
+
+    #[test]
+    fn strip_panel_reopen_from_mid_close_finishes_remaining_open_duration() {
+        let config = DockConfig::default();
+        let mut state = brightness_power_state(&config);
+        let width = 1_440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        let point = disc_centre(&state, &config, "brightness", width, height, margin);
+        state.open_panel("brightness");
+        state.advance(1_300, &config);
+        assert_eq!(state.panel.growth, 1.0);
+        state.pointer_leave();
+        state.advance(1_450, &config);
+        assert!(state.panel.closing);
+        assert!((state.panel.growth - 0.875).abs() < 1e-9);
+
+        assert!(state.pointer_move(point, width, height, margin));
+        assert_eq!(state.panel_name(), Some("brightness"));
+        assert!(!state.panel.closing);
+        assert!((state.panel.growth - 0.875).abs() < 1e-9);
+        let reopen_start = 1_450.0;
+        let reopen_dur = config.timing.pill_anim * (1.0 - 0.875);
+        let deadline = state
+            .next_deadline_ms(1_450, &config)
+            .expect("reopen frame deadline");
+        assert!(deadline > 1_450);
+        assert!(deadline as f64 <= reopen_start + reopen_dur + 1.0);
+        state.advance(deadline, &config);
+        let expected = 0.875 + ((deadline as f64 - reopen_start) / reopen_dur) * 0.125;
+        assert!(
+            (state.panel.growth - expected).abs() < 1e-6,
+            "reopen growth {} expected {expected}",
+            state.panel.growth
+        );
+        state.advance(1_500, &config);
+        assert_eq!(state.panel.growth, 1.0);
+        assert!(!state.panel.is_animating());
+    }
+
+    #[test]
+    fn strip_panel_switch_animates_old_close_and_new_open_together() {
+        let config = DockConfig::default();
+        let mut state = brightness_power_state(&config);
+        let width = 1_440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        state.open_panel("brightness");
+        state.advance(1_300, &config);
+        assert_eq!(state.panel.growth, 1.0);
+        let power = disc_centre(&state, &config, "power", width, height, margin);
+        assert!(state.pointer_press(power, width, height, margin, false));
+        assert_eq!(state.panel_name(), Some("power"));
+        assert_eq!(state.panel.growth, 0.0);
+        assert_eq!(state.panel_growth("brightness"), Some(1.0));
+        assert!(state.closing_panels.contains_key("brightness"));
+
+        state.advance(1_450, &config);
+        assert!((state.panel.growth - 0.5).abs() < 1e-9);
+        assert!((state.panel_growth("brightness").unwrap() - 0.875).abs() < 1e-9);
+        let cells = state.render_cells();
+        let old = cells.iter().find(|cell| cell.name == "brightness").unwrap();
+        assert!(old.panel_open);
+        assert!((old.growth - 0.875).abs() < 1e-9);
+        let new = cells.iter().find(|cell| cell.name == "power").unwrap();
+        assert!(new.panel_open);
+        assert!((new.growth - 0.5).abs() < 1e-9);
+
+        state.advance(1_600, &config);
+        assert_eq!(state.panel_name(), Some("power"));
+        assert_eq!(state.panel.growth, 1.0);
+        assert!(state.closing_panels.is_empty());
+        let cells = state.render_cells();
+        let old = cells.iter().find(|cell| cell.name == "brightness").unwrap();
+        assert!(!old.panel_open);
+        assert_eq!(old.growth, 0.0);
+        let new = cells.iter().find(|cell| cell.name == "power").unwrap();
+        assert!(new.panel_open);
+        assert_eq!(new.growth, 1.0);
+    }
+
+    #[test]
+    fn strip_panel_growth_drives_continuous_ring_and_step_option_samples() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let mut state = brightness_power_state(&config);
+        state.open_panel("brightness");
+        state.advance(1_100, &config);
+        let growth = state.panel.growth;
+        assert!((growth - 100.0 / 300.0).abs() < 1e-9);
+        let cell = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "brightness")
+            .unwrap();
+        assert!(cell.panel_open);
+        let live = cell.live.expect("brightness live sample");
+        assert!(live.growth > 0.0 && live.growth < 1.0);
+        assert!((live.growth - growth).abs() < 1e-9);
+        let oh = growth_oh(&config, growth);
+        let expected_ring = ring_fill_for(&config, &geometry, oh, live.value);
+        assert!((live.ring_fill - expected_ring).abs() < 1e-9);
+        assert!(live.ring_fill > 0.0 && live.ring_fill < 1.0);
+
+        let mut steps = brightness_power_state(&config);
+        steps.open_panel("power");
+        steps.advance(1_100, &config);
+        let growth = steps.panel.growth;
+        let cell = steps
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "power")
+            .unwrap();
+        assert!(cell.panel_open);
+        let Some(LiveVisual::Step(sample)) = cell.visual else {
+            panic!("power panel did not render a step sample");
+        };
+        assert!((sample.growth - growth).abs() < 1e-9);
+        assert!((sample.ring_fill - (1.0 - growth)).abs() < 1e-9);
+        assert!(sample.growth > 0.0 && sample.growth < 1.0);
+        assert_eq!(sample.glyph_reveal, StepGlyphReveal::Curved);
+        assert_eq!(sample.steps.len(), 4);
+
+        let applets: Vec<String> = ["battery", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut battery = StripState::new(&applets);
+        battery.set_config(config.clone());
+        battery.set_now_ms(1_000);
+        battery.set_battery_state(60.0, "Discharging", None);
+        battery.open_panel("battery");
+        battery.advance(1_100, &config);
+        let growth = battery.panel.growth;
+        let cell = battery
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .unwrap();
+        assert!(cell.panel_open);
+        let Some(LiveVisual::Battery(sample)) = cell.visual else {
+            panic!("battery panel did not render a battery sample");
+        };
+        assert!((sample.growth - growth).abs() < 1e-9);
+        let oh = growth_oh(&config, growth);
+        let expected_ring = ring_fill_for(&config, &geometry, oh, sample.value);
+        assert!((sample.ring_fill - expected_ring).abs() < 1e-9);
+    }
+
     #[test]
     fn strip_pointer_opens_power_and_brightness_panels_and_returns_actions() {
         let config = DockConfig::default();
@@ -2323,7 +2749,7 @@ mod tests {
             Some("power".to_string())
         );
         assert!(state.pointer_press(power, width, height, margin, false));
-        assert_eq!(state.panel.as_deref(), Some("power"));
+        assert_eq!(state.panel_name(), Some("power"));
         let release = state.pointer_release(power, width, height, margin);
         assert!(release.handled);
         assert!(release.action.is_none());
@@ -2333,11 +2759,12 @@ mod tests {
         assert!(state.pointer_press(shutdown, width, height, margin, false));
         let release = state.pointer_release(shutdown, width, height, margin);
         assert_eq!(release.action, Some(StripAction::Power("shutdown".into())));
+        state.advance(1_000 + config.timing.step_snap as u64, &config);
         assert_eq!(state.selected_step("power"), Some(3));
 
         let brightness = disc_point("brightness");
         assert!(state.pointer_press(brightness, width, height, margin, false));
-        assert_eq!(state.panel.as_deref(), Some("brightness"));
+        assert_eq!(state.panel_name(), Some("brightness"));
         let release = state.pointer_release(brightness, width, height, margin);
         assert!(release.action.is_none());
         let target_y = origin_y + value_to_icon_centre_local(&config, &geometry, 60.0, 0.0, 100.0);

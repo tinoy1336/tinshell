@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2025 tests across 81 suites, with 3 harness crate tests.
+  passes 2030 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -300,17 +300,25 @@
   The Save folder label renders at the emoji size like v1, matching the
   committed reference. Crate tests cover row flags, status-label hover, the row
   after Save folder, pixel changes and pointer motion per row.
-- Greeter applet strip input and actions: pointer hover and pointer or touch
-  presses route to visible discs and open panel stadiums with the shared dock
-  `CaptureShape` geometry. One panel opens at a time; slider and step drag or
-  click handling commits volume, brightness and battery sliders and
-  performance, media and power steps through the greeter local domains, the
+- Greeter applet strip input, actions and animation: pointer hover and pointer
+  or touch presses route to visible discs and open panel stadiums with the
+  shared dock `CaptureShape` geometry. One panel opens at a time; slider and
+  step drag or click handling commits volume, brightness and battery sliders
+  and performance, media and power steps through the greeter local domains, the
   session applets socket and direct logind power calls. Panel cells render
-  through the shared dock renderer with per-cell `panel_open` and `growth`,
-  and battery threshold and system uptime are polled locally. Presses over the
-  strip are consumed while outside clicks still reach the login card.
-  Regression tests:
-  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`
+  through the shared dock renderer with per-cell `panel_open` and `growth`;
+  opening, closing, reopening and switching panels follow the dock's eased
+  frame timelines with live ring and curved option-glyph crossfades, and the
+  strip exposes its next frame deadline so the greeter loop repaints while
+  animating and settles idle. Battery threshold and system uptime are polled
+  locally. Presses over the strip are consumed while outside clicks still
+  reach the login card. Regression tests:
+  `tinshell-greeter/src/strip.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
+  `tinshell-greeter/src/strip.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
+  `tinshell-greeter/src/strip.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
+  `tinshell-greeter/src/strip.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
+  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
+  `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
   `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
 - Menu-pinned applet hover guard: wifi, bluetooth and capture panels pinned by an
