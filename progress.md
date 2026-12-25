@@ -316,6 +316,11 @@
   the restore and run no `wl-copy`. Unit and fake-tool tests cover newest-text
   and image restore, empty, missing and unusable history, production one-shot
   restore and development disablement; no live selection ownership was checked.
+- Notes selection clip: per-line selection fill is clipped to the card
+  rounded-rect path and a 4 px inset from the card edge, keeping highlighted
+  lines off the corners. Regression test
+  `selection_fill_clips_to_card_rounded_path_and_edge_inset` covers the corner,
+  both edge insets and interior selection paint.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries

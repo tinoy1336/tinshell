@@ -13,6 +13,8 @@ pub const SCROLLBAR_WIDTH: f64 = 2.0;
 pub const SCROLLBAR_RADIUS: f64 = 1.0;
 /// Caret width in logical pixels.
 pub const CARET_WIDTH: f64 = 1.0;
+/// Horizontal inset that keeps selection fill off the card edge.
+pub const SELECTION_EDGE_INSET: f64 = 4.0;
 /// GTK gtk-cursor-blink-time cycle length in milliseconds.
 pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
 /// Half-cycle delay before the initial fade-out begins.
@@ -740,8 +742,26 @@ pub fn render_note(
                 &paragraph.layout,
             );
         }
-        for rect in &geometry.selection {
-            draw_selection(group, *rect, style.selection);
+        if !geometry.selection.is_empty() {
+            let clip_x0 = viewport.x.max(geometry.card.x + SELECTION_EDGE_INSET);
+            let clip_x1 = viewport
+                .right()
+                .min(geometry.card.right() - SELECTION_EDGE_INSET);
+            let _ = context.save();
+            if clip_x1 > clip_x0 {
+                context.rectangle(clip_x0, viewport.y, clip_x1 - clip_x0, viewport.height);
+                context.clip();
+            } else {
+                context.rectangle(0.0, 0.0, 0.0, 0.0);
+                context.clip();
+            }
+            context.new_path();
+            group.rounded_rect_path(geometry.card, CornerRadii::uniform(style.panel_radius));
+            context.clip();
+            for rect in &geometry.selection {
+                draw_selection(group, *rect, style.selection);
+            }
+            let _ = context.restore();
         }
         if let Some(caret) = geometry.caret {
             draw_caret(group, caret, style, geometry.caret_opacity);
@@ -970,6 +990,52 @@ mod tests {
         frame.focused = false;
         let unfocused = note_geometry(&style, &frame, 250.0, 250.0);
         assert!(unfocused.caret.is_none());
+    }
+
+    #[test]
+    fn selection_fill_clips_to_card_rounded_path_and_edge_inset() {
+        let mut style = style();
+        style.padding = 0.0;
+        let text = "a".repeat(400);
+        let mut selected = input(&text);
+        selected.focused = false;
+        selected.selection = Some((0, text.chars().count()));
+        let geometry = note_geometry(&style, &selected, 250.0, 250.0);
+        let rect = geometry.selection[0];
+        assert_eq!(rect.x, 0.0);
+        assert!(rect.width > 240.0);
+        let mut plain = selected.clone();
+        plain.selection = None;
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let selected_surface = render_note_surface(&style, &selected, target).unwrap();
+        let plain_surface = render_note_surface(&style, &plain, target).unwrap();
+        let pixel = |surface: &ImageSurface, x: usize, y: usize| {
+            let stride = surface.stride() as usize;
+            let mut bytes = [0u8; 4];
+            surface
+                .with_data(|data| {
+                    let offset = y * stride + x * 4;
+                    bytes.copy_from_slice(&data[offset..offset + 4]);
+                })
+                .unwrap();
+            bytes
+        };
+        let mid_y = (rect.y + rect.height / 2.0).floor() as usize;
+        assert_eq!(pixel(&selected_surface, 1, 1), pixel(&plain_surface, 1, 1));
+        assert!(pixel(&plain_surface, 2, mid_y)[3] > 0);
+        assert!(pixel(&plain_surface, 248, mid_y)[3] > 0);
+        assert_eq!(
+            pixel(&selected_surface, 2, mid_y),
+            pixel(&plain_surface, 2, mid_y)
+        );
+        assert_eq!(
+            pixel(&selected_surface, 248, mid_y),
+            pixel(&plain_surface, 248, mid_y)
+        );
+        assert_ne!(
+            pixel(&selected_surface, 40, mid_y),
+            pixel(&plain_surface, 40, mid_y)
+        );
     }
 
     #[test]

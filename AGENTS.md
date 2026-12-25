@@ -926,7 +926,9 @@ Notes, files, annotate and media:
   that keeps the caret inside the viewport; unfocused notes draw no caret. The
   note wheel uses the raw surface-local logical delta with no multiplier,
   matching the v1 GTK scrolled window. Up/Down move one wrapped visual line and
-  preserve horizontal offset across wraps and paragraph boundaries.
+  preserve horizontal offset across wraps and paragraph boundaries. Selection
+  fill is clipped per line to the card rounded-rect path and a 4 px inset from
+  the card edge, keeping highlighted lines off the corners.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch
