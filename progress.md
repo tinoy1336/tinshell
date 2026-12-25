@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2013 tests across 81 suites, with 3 harness crate tests.
+  passes 2017 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -329,6 +329,13 @@
   card minimum for shrink repaints. Regression test
   `configure_resize_updates_geometry_without_recreating_window` covers
   820x520 and 560x400 configure events with stable host window id.
+- Files resize crash fix: an XDG configure acknowledges the serial and clears
+  the host duplicate-frame signature so the next present commits even when the
+  rendered frame matches the previous one, and the window bridge calls
+  `force_next_frame` on configure events so repeated or same-size configures
+  apply `ack_configure` instead of spinning on a redraw loop. Regression test
+  `configure_event_forces_the_next_present_to_commit` covers the forced commit;
+  live resize verification remains for the user.
 
 - Clipboard startup restore: at startup the clipboard app re-claims the newest
   history entry as the active selection, text through `wl-copy` or image bytes

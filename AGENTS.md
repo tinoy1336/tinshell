@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2013 tests across 81 suites, with 3 harness crate tests.
+passes 2017 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -260,7 +260,11 @@ paths, names or machine state.
   buffer. `WindowEvent` reports configure and close events. Layer size changes
   commit the new extent with the old buffer and staged start margin, then apply
   the pending margin with the new-size buffer after configure. XDG toplevel
-  configure sizes are adopted after the initial pinned map size. A layer surface
+  configure sizes are adopted after the initial pinned map size. An XDG
+  configure acknowledges the serial and forces the next present to commit even
+  when the rendered frame is unchanged; the host clears the duplicate-frame
+  signature and the bridge calls `force_next_frame`, so `ack_configure`
+  applies instead of spinning on repeated configures. A layer surface
   with a non-empty `LayerSurfaceSpec::blur_region` gets an
   `ext_background_effect_surface_v1` object and commits `set_blur_region` from
   those surface-local rectangles; changes apply in place in

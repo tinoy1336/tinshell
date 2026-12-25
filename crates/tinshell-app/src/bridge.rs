@@ -575,6 +575,9 @@ impl WindowBridge {
                     window.dirty = true;
                 }
                 app.window_event(&key, event);
+                // ack_configure is double-buffered: the next present must
+                // commit the current buffer so the new configure applies.
+                presenter.force_next_frame(id)?;
                 Ok(true)
             }
             WindowEvent::Close(_) => {
@@ -679,6 +682,7 @@ mod tests {
         created: Vec<WindowSpec>,
         created_scales: Vec<i32>,
         buffer_scales: Vec<(WindowId, i32)>,
+        forced: Vec<WindowId>,
         outputs: Vec<OutputInfo>,
         presented: Vec<(WindowId, i32, i32)>,
         destroyed: Vec<WindowId>,
@@ -698,6 +702,7 @@ mod tests {
                 created: Vec::new(),
                 created_scales: Vec::new(),
                 buffer_scales: Vec::new(),
+                forced: Vec::new(),
                 outputs: Vec::new(),
                 presented: Vec::new(),
                 destroyed: Vec::new(),
@@ -735,6 +740,11 @@ mod tests {
 
         fn set_buffer_scale(&mut self, window: WindowId, scale: i32) -> Result<(), HostError> {
             self.buffer_scales.push((window, scale));
+            Ok(())
+        }
+
+        fn force_next_frame(&mut self, window: WindowId) -> Result<(), HostError> {
+            self.forced.push(window);
             Ok(())
         }
 
@@ -1006,6 +1016,29 @@ mod tests {
                 ("main".to_string(), "pointer".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn configure_event_forces_the_next_present_to_commit() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Configure {
+                    window: id,
+                    width: 40,
+                    height: 20,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.forced, vec![id]);
+        assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+        assert_eq!(presenter.presented, vec![(id, 40, 20)]);
     }
 
     #[test]

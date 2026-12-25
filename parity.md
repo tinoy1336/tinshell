@@ -111,7 +111,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 2013 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 2017 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -167,6 +167,12 @@ Verification run results:
   in place with the stable card frame binding spec, and `window_width` clamps
   to the card minimum; regression test
   `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
+- Files resize crash fix: an XDG configure acknowledges the serial and clears
+  the host duplicate-frame signature so the next present commits even when the
+  rendered frame is unchanged, and the window bridge calls `force_next_frame`
+  on configure events so `ack_configure` applies instead of spinning on
+  repeated configures. Test:
+  `tinshell-app/src/bridge.rs::configure_event_forces_the_next_present_to_commit`.
 - Clipboard startup restore: at startup the clipboard app re-claims the newest
   history entry as the active selection, text through `wl-copy` or image bytes
   from its stored blob, records the claim fingerprint so the watcher ignores
@@ -1791,7 +1797,9 @@ These rows map each app crate to its owned modules, interfaces and tests.
   errors.
 - Window hosting uses `WindowSpec::layer` and `WindowSpec::xdg` through
   `Runtime::create_window`, `present`, `set_input_region`,
-  `set_keyboard_mode`, `set_visible` and `destroy_window`.
+  `set_keyboard_mode`, `set_visible` and `destroy_window`. An XDG configure
+  acknowledges the serial and forces the next present to commit even when the
+  rendered frame is unchanged.
 - Widgets draw through `UiStyle` and `tinshell-draw`, register interaction in
   `HitMap`, route events through `UiInput` and render deterministically
   through `HeadlessSurface`.

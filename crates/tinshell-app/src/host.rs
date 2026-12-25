@@ -1538,6 +1538,9 @@ impl Dispatch<xdg_surface::XdgSurface, WindowId> for LoopData {
                 window.width = width;
                 window.height = height;
                 window.configured = true;
+                // ack_configure is double-buffered: force the next present
+                // to commit the current buffer so the new configure applies.
+                window.last_frame = None;
                 (width, height)
             };
             state
