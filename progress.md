@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2030 tests across 81 suites, with 3 harness crate tests.
+  passes 2032 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -321,10 +321,16 @@
   `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
   `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
-- Greeter battery slider: the open battery panel slider reads the charge
-  threshold over 0-100 in 5-point steps with default 100 instead of the pack
-  percentage. Regression test:
-  `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`.
+- Greeter battery slider and closed power glyph: the open battery panel slider
+  reads the charge threshold over 0-100 in 5-point steps with default 100
+  instead of the pack percentage, and closed power cells render uptime through
+  the shared `StepIcon::Power` step sample (shutdown glyph when uptime is
+  unreadable) instead of the logout fallback glyph. Preview login and lock
+  fixtures pin deterministic uptime `1h` and were regenerated to show the
+  uptime power cell. Regression tests:
+  `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`
+  and
+  `tinshell-greeter/src/strip.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`.
 - Menu-pinned applet hover guard: wifi, bluetooth and capture panels pinned by an
   open menu ignore hover opens from another applet until the menu closes, then
   hover switching resumes. Crate tests cover hovering while pinned and resume.

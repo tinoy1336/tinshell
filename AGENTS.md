@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2030 tests across 81 suites, with 3 harness crate tests.
+passes 2032 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -1014,13 +1014,17 @@ Greeter:
   settled. Battery threshold and system uptime are polled locally so the
   battery and power panels show real values. The strip battery slider reads the
   charge threshold over 0-100 in 5-point steps with default 100, not the pack
-  percentage. Regression tests:
+  percentage. Closed power cells render uptime text through the shared
+  `StepIcon::Power` step sample (shutdown glyph when uptime is unreadable)
+  instead of the logout fallback glyph. Preview login and lock fixtures pin
+  deterministic uptime `1h` and show the uptime power cell. Regression tests:
   `tinshell-greeter/src/strip.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
   `tinshell-greeter/src/strip.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
   `tinshell-greeter/src/strip.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
   `tinshell-greeter/src/strip.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
   `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
   `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`,
+  `tinshell-greeter/src/strip.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`,
   `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
   `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.

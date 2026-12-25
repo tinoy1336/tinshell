@@ -2380,6 +2380,8 @@ mod tests {
         let closed_frame = app.render_png(1.0).unwrap();
         app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
         assert_eq!(app.strip.state.panel_name(), Some("power"));
+        let start = app.strip.state.now_ms();
+        app.advance_strip(start + config.timing.pill_anim as u64 + 1);
         let open_frame = app.render_png(1.0).unwrap();
         assert_ne!(closed_frame, open_frame);
         app.window_event(
@@ -2732,6 +2734,7 @@ mod tests {
                     .unwrap();
             app.clock_time = "12:00".into();
             app.clock_date = "Thu, Jan 1".into();
+            app.strip.state.set_uptime(Some("1h".to_string()));
             let actual = app.render_png(1.0).unwrap();
             let expected = std::fs::read(format!(
                 "{}/src/fixtures/{name}.png",

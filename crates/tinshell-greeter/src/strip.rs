@@ -1576,13 +1576,13 @@ impl StripState {
                             },
                         }));
                     }
-                    "power" if panel_open => {
+                    "power" => {
                         visual = Some(LiveVisual::Step(StepSample {
                             key: "power".to_string(),
                             steps: self.step_emojis("power"),
                             display: step_display,
                             growth,
-                            ring_fill: 1.0 - growth,
+                            ring_fill: if panel_open { 1.0 - growth } else { 1.0 },
                             skip_step0: false,
                             spin_index: None,
                             spin_angle: 0.0,
@@ -2845,5 +2845,36 @@ mod tests {
         let dragged = battery_sample(&state);
         assert_eq!(dragged.value, 35.0);
         assert_eq!(dragged.text_value, 35.0);
+    }
+
+    #[test]
+    fn closed_power_cell_renders_uptime_step_instead_of_logout_fallback() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["battery", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_uptime(Some("1h".to_string()));
+        let cell = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "power")
+            .expect("power cell");
+        assert!(!cell.panel_open);
+        let Some(LiveVisual::Step(sample)) = cell.visual else {
+            panic!("closed power cell must render a step sample");
+        };
+        assert_eq!(sample.key, "power");
+        assert_eq!(
+            sample.icon,
+            StepIcon::Power {
+                uptime: Some("1h".to_string()),
+            }
+        );
+        assert_eq!(sample.growth, 0.0);
+        assert_eq!(sample.ring_fill, 1.0);
     }
 }
