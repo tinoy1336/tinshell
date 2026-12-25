@@ -200,11 +200,20 @@ impl PowerState {
                 self.lock = InhibitLock::Held(handle);
                 self.record_inhibit(true);
             }
-            Err(_) => {
+            Err(error) => {
                 if matches!(self.lock, InhibitLock::Pending) {
                     self.lock = InhibitLock::None;
                     self.persist(false);
                     self.record_inhibit(false);
+                    self.events.push(DomainEvent::new(
+                        "powerActionResult",
+                        serde_json::json!({
+                            "ok": false,
+                            "action": "inhibit",
+                            "inhibit": true,
+                            "error": error,
+                        }),
+                    ));
                 }
             }
         }
@@ -483,6 +492,13 @@ mod tests {
         );
         let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["sleepInhibit"], Value::Bool(false));
+        let events = domain.take_events();
+        assert!(events.iter().any(|event| {
+            event.member == "powerActionResult"
+                && event.value["ok"] == Value::Bool(false)
+                && event.value["inhibit"] == Value::Bool(true)
+                && event.value["error"] == Value::String("Inhibit DBus call failed".into())
+        }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

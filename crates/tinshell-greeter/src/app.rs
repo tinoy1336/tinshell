@@ -4,7 +4,7 @@
 use cairo::ImageSurface;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tinshell_app::event::OutputChange;
 use tinshell_app::{
@@ -72,6 +72,7 @@ pub struct GreeterApp {
     pub last_local_poll_ms: Option<u64>,
     last_volume_request_ms: Option<u64>,
     strip_action_sink: Option<StripActionSink>,
+    pub(crate) strip_paths: crate::strip::StripPaths,
 }
 
 impl GreeterApp {
@@ -170,6 +171,7 @@ impl GreeterApp {
             last_local_poll_ms: None,
             last_volume_request_ms: None,
             strip_action_sink: None,
+            strip_paths: crate::strip::StripPaths::default(),
         })
     }
 
@@ -870,22 +872,32 @@ impl GreeterApp {
         }
         self.last_local_poll_ms = Some(now_ms);
         self.strip.state.set_now_ms(now_ms);
-        let battery_ready = crate::strip::battery_capacity_readable(Path::new(
-            "/sys/class/power_supply/BAT0/capacity",
-        ));
+        let battery_ready =
+            crate::strip::battery_capacity_readable(&self.strip_paths.battery_capacity);
         let brightness_ready =
-            crate::strip::brightness_level_readable(Path::new("/sys/class/backlight"));
+            crate::strip::brightness_level_readable(&self.strip_paths.backlight_dir);
         let performance_ready = crate::strip::performance_counters_readable(
-            Path::new("/proc/stat"),
-            Path::new("/proc/meminfo"),
+            &self.strip_paths.proc_stat,
+            &self.strip_paths.proc_meminfo,
         );
         let mut calls: Vec<(&str, &str, Vec<Value>)> = Vec::new();
         if battery_ready {
             calls.push(("battery", "batteryState", vec![]));
+            calls.push(("battery", "chargeThresholdStore.reload", vec![]));
             calls.push((
                 "battery",
                 "chargeThresholdStore.get",
                 vec![Value::String("chargeThreshold".to_string())],
+            ));
+            calls.push((
+                "fs",
+                "readFileAsync",
+                vec![Value::String(
+                    self.strip_paths
+                        .battery_charge_threshold
+                        .to_string_lossy()
+                        .into_owned(),
+                )],
             ));
         }
         if brightness_ready {
@@ -910,10 +922,26 @@ impl GreeterApp {
             let envelope = self.backend.call(domain, member, &args);
             results.push((domain, member, envelope));
         }
+        let mut stored_threshold = None;
+        let mut sysfs_threshold = None;
         for (domain, member, envelope) in results {
-            if let tinshell_ipc::applets::AppletEnvelope::Ok(value) = envelope {
-                self.apply_strip_value(domain, member, &value);
+            let tinshell_ipc::applets::AppletEnvelope::Ok(value) = envelope else {
+                continue;
+            };
+            if domain == "battery" && member == "chargeThresholdStore.get" {
+                stored_threshold = value.as_f64();
+                continue;
             }
+            if domain == "fs" && member == "readFileAsync" {
+                sysfs_threshold = value
+                    .as_str()
+                    .and_then(tinshell_applets::applets::battery::parse_sysfs_threshold);
+                continue;
+            }
+            self.apply_strip_value(domain, member, &value);
+        }
+        if let Some(cap) = sysfs_threshold.or(stored_threshold) {
+            self.strip.state.set_battery_cap(Some(cap));
         }
         true
     }
@@ -935,6 +963,11 @@ impl GreeterApp {
             }
             ("battery", "chargeThresholdStore.get") => {
                 self.strip.state.set_battery_cap(value.as_f64());
+            }
+            ("battery", "chargeThresholdStore.changed") => {
+                self.strip
+                    .state
+                    .set_battery_cap(value.get("value").and_then(Value::as_f64));
             }
             ("brightness", "brightnessState") => {
                 if let Some(screen) = value.get("screen").and_then(Value::as_f64) {
@@ -1345,6 +1378,135 @@ mod tests {
             }
             Ok(self.responses.remove(0))
         }
+    }
+
+    struct FakeBatteryDomain {
+        percentage: f64,
+        stored: Option<f64>,
+    }
+
+    impl tinshell_applets::domains::Domain for FakeBatteryDomain {
+        fn name(&self) -> &'static str {
+            "battery"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &[
+                "batteryState",
+                "chargeThresholdStore.reload",
+                "chargeThresholdStore.get",
+            ]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "batteryState" => Ok(json!({
+                    "percentage": self.percentage,
+                    "status": "Discharging",
+                    "wattage": null
+                })),
+                "chargeThresholdStore.reload" => Ok(Value::Null),
+                "chargeThresholdStore.get" => {
+                    Ok(self.stored.map(Value::from).unwrap_or(Value::Null))
+                }
+                other => Err(tinshell_ipc::applets::AppletError {
+                    kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
+                    message: format!("unexpected battery member {other}"),
+                }),
+            }
+        }
+    }
+
+    struct FakeFsDomain {
+        threshold: Option<String>,
+    }
+
+    impl tinshell_applets::domains::Domain for FakeFsDomain {
+        fn name(&self) -> &'static str {
+            "fs"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &[
+                "readFileAsync",
+                "writeFileAsync",
+                "readUserFileAsync",
+                "writeUserFileAsync",
+            ]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "readFileAsync" => Ok(Value::String(self.threshold.clone().unwrap_or_default())),
+                "writeFileAsync" | "writeUserFileAsync" => Ok(Value::Bool(false)),
+                "readUserFileAsync" => Ok(json!({"ok": false, "contents": ""})),
+                other => Err(tinshell_ipc::applets::AppletError {
+                    kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
+                    message: format!("unexpected fs member {other}"),
+                }),
+            }
+        }
+    }
+
+    struct FakeVolumeDomain;
+
+    impl tinshell_applets::domains::Domain for FakeVolumeDomain {
+        fn name(&self) -> &'static str {
+            "volume"
+        }
+
+        fn members(&self) -> &'static [&'static str] {
+            &["volumeState", "sinkReady"]
+        }
+
+        fn call(
+            &mut self,
+            member: &str,
+            _args: &[Value],
+        ) -> Result<Value, tinshell_ipc::applets::AppletError> {
+            match member {
+                "volumeState" => {
+                    Ok(json!({"available": false, "volume": 0, "muted": false, "kind": "speaker"}))
+                }
+                "sinkReady" => Ok(Value::Bool(false)),
+                other => Err(tinshell_ipc::applets::AppletError {
+                    kind: tinshell_ipc::applets::AppletErrorKind::BadArg,
+                    message: format!("unexpected volume member {other}"),
+                }),
+            }
+        }
+    }
+
+    fn isolate_strip_paths(app: &mut GreeterApp, dir: &std::path::Path) {
+        let capacity = dir.join("capacity");
+        std::fs::write(&capacity, "46\n").unwrap();
+        app.strip_paths.battery_capacity = capacity;
+        app.strip_paths.battery_charge_threshold = dir.join("charge_control_end_threshold");
+        app.strip_paths.backlight_dir = dir.join("backlight");
+        app.strip_paths.proc_stat = dir.join("stat");
+        app.strip_paths.proc_meminfo = dir.join("meminfo");
+    }
+
+    fn open_battery_sample(
+        state: &crate::strip::StripState,
+    ) -> tinshell_dock::render::BatterySample {
+        state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .and_then(|cell| match cell.visual {
+                Some(tinshell_dock::render::LiveVisual::Battery(sample)) => Some(sample),
+                _ => None,
+            })
+            .expect("open battery sample")
     }
 
     struct FakeAuth {
@@ -2216,6 +2378,119 @@ mod tests {
         }
         assert!(app.refresh_local_strip(6_000));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn greeter_battery_reads_live_sysfs_threshold_over_stale_store() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        app.backend.register_domain(Box::new(FakeBatteryDomain {
+            percentage: 46.0,
+            stored: Some(100.0),
+        }));
+        app.backend.register_domain(Box::new(FakeFsDomain {
+            threshold: Some("50\n".to_string()),
+        }));
+        app.backend.register_domain(Box::new(FakeVolumeDomain));
+        isolate_strip_paths(&mut app, &dir);
+
+        assert!(app.refresh_local_strip(1_000));
+        assert!(
+            app.strip
+                .state
+                .visible_names()
+                .contains(&"battery".to_string())
+        );
+        app.strip.state.open_panel("battery");
+        app.advance_strip(1_300);
+        let sample = open_battery_sample(&app.strip.state);
+        assert_eq!(sample.percentage, 46.0);
+        assert_eq!(sample.value, 50.0);
+        assert_eq!(sample.text_value, 50.0);
+        assert_eq!(sample.cap, Some(50.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn greeter_battery_threshold_falls_back_to_store_when_sysfs_unreadable() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        app.backend.register_domain(Box::new(FakeBatteryDomain {
+            percentage: 46.0,
+            stored: Some(60.0),
+        }));
+        app.backend
+            .register_domain(Box::new(FakeFsDomain { threshold: None }));
+        app.backend.register_domain(Box::new(FakeVolumeDomain));
+        isolate_strip_paths(&mut app, &dir);
+
+        assert!(app.refresh_local_strip(1_000));
+        app.strip.state.open_panel("battery");
+        app.advance_strip(1_300);
+        let sample = open_battery_sample(&app.strip.state);
+        assert_eq!(sample.value, 60.0);
+        assert_eq!(sample.text_value, 60.0);
+        assert_eq!(sample.cap, Some(60.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn greeter_battery_threshold_defaults_unverified_when_sources_missing() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        app.backend.register_domain(Box::new(FakeBatteryDomain {
+            percentage: 46.0,
+            stored: None,
+        }));
+        app.backend
+            .register_domain(Box::new(FakeFsDomain { threshold: None }));
+        app.backend.register_domain(Box::new(FakeVolumeDomain));
+        isolate_strip_paths(&mut app, &dir);
+
+        assert!(app.refresh_local_strip(1_000));
+        app.strip.state.open_panel("battery");
+        app.advance_strip(1_300);
+        let sample = open_battery_sample(&app.strip.state);
+        assert_eq!(sample.value, 100.0);
+        assert_eq!(sample.text_value, 100.0);
+        assert_eq!(sample.cap, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

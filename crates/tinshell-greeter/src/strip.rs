@@ -277,6 +277,7 @@ pub struct StripState {
     steps: BTreeMap<String, StepLive>,
     battery_slider: ContinuousLive,
     battery_cap: Option<f64>,
+    battery_cap_verified: bool,
     uptime: Option<String>,
     drag: Option<StripDrag>,
     press_handled: bool,
@@ -347,6 +348,7 @@ impl StripState {
                 .collect(),
             battery_slider: ContinuousLive::new(100.0, 5.0),
             battery_cap: None,
+            battery_cap_verified: false,
             uptime: None,
             drag: None,
             press_handled: false,
@@ -360,15 +362,22 @@ impl StripState {
         self.config = config;
     }
 
-    /// Record the machine charge threshold read from the backend.
+    /// Record the machine charge threshold read from the backend. Only a
+    /// verified reading updates the slider; failed reads keep the last one.
     pub fn set_battery_cap(&mut self, cap: Option<f64>) {
-        self.battery_cap = cap;
-        if let Some(cap) = cap {
-            let snapped = (cap / self.battery_slider.step).round() * self.battery_slider.step;
-            self.battery_slider.reading = cap;
-            self.battery_slider.target = snapped;
-            self.battery_slider.display = snapped;
-        }
+        let Some(cap) = cap
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0))
+        else {
+            return;
+        };
+        self.battery_cap = Some(cap);
+        self.battery_cap_verified = true;
+        let now = self.now_ms as f64;
+        let config = self.config.clone();
+        let (panel_open, panel_closing) = self.panel_open_flags("battery");
+        self.battery_slider
+            .apply(cap, now, &config, panel_open, panel_closing);
     }
 
     /// Record the formatted system uptime shown on the power applet.
@@ -587,6 +596,13 @@ impl StripState {
                 }
             }
             "battery" => self.battery_slider.on_panel_closed(),
+            "power" => {
+                // Power options are one-shot actions, so the closed disc stays
+                // on its resting glyph instead of the last chosen option.
+                if let Some(step) = self.steps.get_mut("power") {
+                    step.set_direct(0);
+                }
+            }
             _ => {}
         }
         if self.drag.as_ref().is_some_and(|drag| drag.name == name) {
@@ -1525,7 +1541,11 @@ impl StripState {
                                 wattage_readout: motion
                                     .wattage
                                     .map(|_| motion.wattage_tick.value()),
-                                cap: panel_open.then_some(value),
+                                cap: if self.battery_cap_verified {
+                                    self.battery_cap
+                                } else {
+                                    None
+                                },
                                 counter: None,
                                 watt_colour: "none".to_string(),
                                 growth,
@@ -1780,6 +1800,30 @@ pub fn execute_power_action(action: &str) -> bool {
 /// is no session audio and the cell reports no sink.
 pub fn volume_available(is_lock: bool) -> bool {
     is_lock
+}
+
+/// Paths the greeter strip reads for live hardware readings.
+#[derive(Debug, Clone)]
+pub struct StripPaths {
+    pub battery_capacity: PathBuf,
+    pub battery_charge_threshold: PathBuf,
+    pub backlight_dir: PathBuf,
+    pub proc_stat: PathBuf,
+    pub proc_meminfo: PathBuf,
+}
+
+impl Default for StripPaths {
+    fn default() -> Self {
+        Self {
+            battery_capacity: PathBuf::from("/sys/class/power_supply/BAT0/capacity"),
+            battery_charge_threshold: PathBuf::from(
+                "/sys/class/power_supply/BAT0/charge_control_end_threshold",
+            ),
+            backlight_dir: PathBuf::from("/sys/class/backlight"),
+            proc_stat: PathBuf::from("/proc/stat"),
+            proc_meminfo: PathBuf::from("/proc/meminfo"),
+        }
+    }
 }
 
 /// True when the battery capacity source has a numeric reading.
@@ -2688,6 +2732,42 @@ mod tests {
     }
 
     #[test]
+    fn power_action_keeps_open_option_then_returns_to_default_slot() {
+        let config = DockConfig::default();
+        let mut state = brightness_power_state(&config);
+        let width = 1_440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let (_, origin_y) = state.strip_origin(width, height, margin);
+        let power = disc_centre(&state, &config, "power", width, height, margin);
+        assert!(state.pointer_press(power, width, height, margin, false));
+        let shutdown_y = origin_y + value_to_icon_centre_local(&config, &geometry, 3.0, 0.0, 3.0);
+        let shutdown = Point::new(power.x, shutdown_y);
+        assert!(state.pointer_press(shutdown, width, height, margin, false));
+        let release = state.pointer_release(shutdown, width, height, margin);
+        assert_eq!(release.action, Some(StripAction::Power("shutdown".into())));
+        state.advance(1_000 + config.timing.step_snap as u64, &config);
+        assert_eq!(state.selected_step("power"), Some(3));
+
+        state.pointer_leave();
+        state.advance(
+            1_000 + config.timing.step_snap as u64 + config.timing.pill_anim as u64 + 1,
+            &config,
+        );
+        assert_eq!(state.selected_step("power"), Some(0));
+        let cell = state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "power")
+            .unwrap();
+        let Some(LiveVisual::Step(sample)) = cell.visual else {
+            panic!("power panel did not render a step sample");
+        };
+        assert_eq!(sample.display, 0.0);
+    }
+
+    #[test]
     fn strip_pointer_opens_power_and_brightness_panels_and_returns_actions() {
         let config = DockConfig::default();
         let applets: Vec<String> = [
@@ -2766,6 +2846,12 @@ mod tests {
         assert_eq!(release.action, Some(StripAction::Power("shutdown".into())));
         state.advance(1_000 + config.timing.step_snap as u64, &config);
         assert_eq!(state.selected_step("power"), Some(3));
+        state.pointer_leave();
+        state.advance(
+            1_000 + config.timing.step_snap as u64 + config.timing.pill_anim as u64 + 1,
+            &config,
+        );
+        assert_eq!(state.selected_step("power"), Some(0));
 
         let brightness = disc_point("brightness");
         assert!(state.pointer_press(brightness, width, height, margin, false));
@@ -2845,6 +2931,54 @@ mod tests {
         let dragged = battery_sample(&state);
         assert_eq!(dragged.value, 35.0);
         assert_eq!(dragged.text_value, 35.0);
+    }
+
+    #[test]
+    fn battery_threshold_change_glides_while_panel_open() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["battery", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_battery_state(46.0, "Discharging", None);
+        state.set_battery_cap(Some(100.0));
+        state.open_panel("battery");
+        state.advance(1_300, &config);
+        assert_eq!(battery_sample(&state).value, 100.0);
+
+        state.set_battery_cap(Some(50.0));
+        assert_eq!(battery_sample(&state).value, 100.0);
+        state.advance(1_400, &config);
+        let mid = battery_sample(&state).value;
+        assert!(mid < 100.0 && mid > 50.0, "gliding value {mid}");
+        state.advance(1_500, &config);
+        let settled = battery_sample(&state);
+        assert_eq!(settled.value, 50.0);
+        assert_eq!(settled.text_value, 50.0);
+        assert_eq!(settled.cap, Some(50.0));
+    }
+
+    #[test]
+    fn unverified_battery_threshold_keeps_default_without_cap_band() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = ["battery", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_battery_state(46.0, "Discharging", None);
+        state.open_panel("battery");
+        state.advance(1_300, &config);
+        let sample = battery_sample(&state);
+        assert_eq!(sample.value, 100.0);
+        assert_eq!(sample.text_value, 100.0);
+        assert_eq!(sample.percentage, 46.0);
+        assert_eq!(sample.cap, None);
     }
 
     #[test]

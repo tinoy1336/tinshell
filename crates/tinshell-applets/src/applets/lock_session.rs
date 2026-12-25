@@ -198,6 +198,8 @@ pub struct LockSessionStepEffect {
 pub struct LockSessionApplet {
     config: LockSessionConfig,
     inhibit_active: bool,
+    pending_inhibit: Option<bool>,
+    pending_inhibit_previous: Option<bool>,
     hidden: bool,
 }
 
@@ -210,6 +212,8 @@ impl LockSessionApplet {
         Self {
             config,
             inhibit_active: false,
+            pending_inhibit: None,
+            pending_inhibit_previous: None,
             hidden: true,
         }
     }
@@ -224,6 +228,84 @@ impl LockSessionApplet {
 
     pub fn inhibit_active(&self) -> bool {
         self.inhibit_active
+    }
+
+    pub fn pending_inhibit(&self) -> Option<bool> {
+        self.pending_inhibit
+    }
+
+    /// Toggle the sleep inhibitor immediately and hold the desired state until
+    /// the backend confirms or fails it.
+    fn begin_inhibit_toggle(&mut self) {
+        let desired = !self.inhibit_active;
+        if self.pending_inhibit == Some(desired) {
+            return;
+        }
+        if self.pending_inhibit.is_none() {
+            self.pending_inhibit_previous = Some(self.inhibit_active);
+        }
+        self.pending_inhibit = Some(desired);
+        self.inhibit_active = desired;
+    }
+
+    /// Apply one inhibit status reading. A mismatching reading is stale while
+    /// a toggle is pending; only a pushed confirmation clears the pending
+    /// intent.
+    pub fn apply_inhibit_status(&mut self, active: bool, confirm: bool) -> bool {
+        if let Some(desired) = self.pending_inhibit {
+            if active != desired {
+                return false;
+            }
+            if confirm {
+                self.pending_inhibit = None;
+                self.pending_inhibit_previous = None;
+            }
+        }
+        self.inhibit_active = active;
+        true
+    }
+
+    pub fn accept_inhibit_state(&mut self, active: bool) -> bool {
+        if let Some(desired) = self.pending_inhibit
+            && active != desired
+        {
+            return false;
+        }
+        self.inhibit_active = active;
+        true
+    }
+
+    /// Settle an explicit action result. A failed action restores the last
+    /// confirmed state; a matching success settles the pending intent.
+    pub fn resolve_inhibit_result(&mut self, ok: bool, reported: Option<bool>) -> bool {
+        if let Some(desired) = self.pending_inhibit {
+            if reported.is_some_and(|active| active != desired) {
+                return false;
+            }
+            if ok {
+                if let Some(active) = reported {
+                    self.inhibit_active = active;
+                }
+                self.pending_inhibit = None;
+                self.pending_inhibit_previous = None;
+            } else {
+                self.rollback_inhibit();
+            }
+            return ok;
+        }
+        if ok && let Some(active) = reported {
+            self.inhibit_active = active;
+        }
+        ok
+    }
+
+    pub fn rollback_inhibit(&mut self) -> Option<bool> {
+        self.pending_inhibit = None;
+        let previous = self.pending_inhibit_previous.take();
+        if let Some(previous) = previous {
+            self.inhibit_active = previous;
+        }
+        previous
     }
 
     /// Parked in overflow by default, so the host hides it until revealed.
@@ -287,6 +369,9 @@ impl LockSessionApplet {
     }
 
     pub fn on_select(&mut self, step: u8) -> LockSessionStepEffect {
+        if step == 0 {
+            self.begin_inhibit_toggle();
+        }
         match step {
             0 => LockSessionStepEffect {
                 power_action: Some(PowerAction::Inhibit),
@@ -363,11 +448,19 @@ impl Applet for LockSessionApplet {
     }
 
     fn on_backend_update(&mut self, update: &BackendUpdate) {
-        if update.domain == "power"
-            && update.member == "isInhibitActive"
-            && let Some(active) = update.value.as_bool()
-        {
-            self.set_inhibit_active(active);
+        if update.domain != "power" {
+            return;
+        }
+        if update.member == "isInhibitActive" {
+            if let Some(active) = update.value.as_bool() {
+                let _ = self.apply_inhibit_status(active, true);
+            }
+        } else if update.member == "powerActionResult" {
+            let ok = update.value.get("ok").and_then(Value::as_bool);
+            let reported = update.value.get("inhibit").and_then(Value::as_bool);
+            if let Some(ok) = ok {
+                let _ = self.resolve_inhibit_result(ok, reported);
+            }
         }
     }
 }
@@ -497,5 +590,103 @@ mod tests {
             serde_json::json!(false),
         ));
         assert!(!applet.inhibit_active());
+    }
+
+    #[test]
+    fn sleep_toggle_shows_intent_before_confirmation_and_ignores_stale_polls() {
+        let mut applet = LockSessionApplet::new();
+        let effect = applet.on_select(0);
+        assert_eq!(effect.power_action, Some(PowerAction::Inhibit));
+        assert_eq!(applet.pending_inhibit(), Some(true));
+        assert!(applet.inhibit_active());
+        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_blocked);
+        assert_eq!(applet.dock_glyph().emoji, applet.config.icons.sleep_blocked);
+
+        assert!(!applet.apply_inhibit_status(false, false));
+        assert_eq!(applet.pending_inhibit(), Some(true));
+        assert!(applet.inhibit_active());
+        assert!(!applet.apply_inhibit_status(false, true));
+        assert!(applet.inhibit_active());
+
+        assert!(applet.apply_inhibit_status(true, true));
+        assert_eq!(applet.pending_inhibit(), None);
+        assert!(applet.inhibit_active());
+    }
+
+    #[test]
+    fn sleep_toggle_failure_rolls_back_to_confirmed_state() {
+        let mut applet = LockSessionApplet::new();
+        applet.on_select(0);
+        assert!(!applet.resolve_inhibit_result(false, Some(true)));
+        assert_eq!(applet.pending_inhibit(), None);
+        assert!(!applet.inhibit_active());
+        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+
+        applet.apply_inhibit_status(true, true);
+        applet.on_select(0);
+        assert_eq!(applet.pending_inhibit(), Some(false));
+        assert!(!applet.inhibit_active());
+        assert!(!applet.resolve_inhibit_result(false, None));
+        assert!(applet.inhibit_active());
+        assert_eq!(applet.pending_inhibit(), None);
+    }
+
+    #[test]
+    fn rapid_sleep_toggles_keep_latest_intent_and_ignore_earlier_results() {
+        let mut applet = LockSessionApplet::new();
+        applet.on_select(0);
+        applet.on_select(0);
+        assert_eq!(applet.pending_inhibit(), Some(false));
+        assert!(!applet.inhibit_active());
+
+        assert!(!applet.resolve_inhibit_result(false, Some(true)));
+        assert_eq!(applet.pending_inhibit(), Some(false));
+        assert!(!applet.inhibit_active());
+        assert!(!applet.apply_inhibit_status(true, true));
+        assert_eq!(applet.pending_inhibit(), Some(false));
+
+        assert!(applet.resolve_inhibit_result(true, Some(false)));
+        assert_eq!(applet.pending_inhibit(), None);
+        assert!(!applet.inhibit_active());
+    }
+
+    #[test]
+    fn failed_power_action_event_rolls_back_pending_inhibit() {
+        let mut applet = LockSessionApplet::new();
+        applet.on_select(0);
+        applet.on_backend_update(&BackendUpdate::new(
+            "power",
+            "powerActionResult",
+            serde_json::json!({
+                "ok": false,
+                "action": "inhibit",
+                "inhibit": true,
+                "error": "Inhibit DBus call failed"
+            }),
+        ));
+        assert_eq!(applet.pending_inhibit(), None);
+        assert!(!applet.inhibit_active());
+        assert_eq!(applet.steps()[0].emoji, applet.config.icons.sleep_allowed);
+
+        applet.on_select(0);
+        applet.on_backend_update(&BackendUpdate::new(
+            "power",
+            "powerActionResult",
+            serde_json::json!({"ok": false, "action": "inhibit", "inhibit": false}),
+        ));
+        assert_eq!(applet.pending_inhibit(), Some(true));
+        assert!(applet.inhibit_active());
+    }
+
+    #[test]
+    fn accepted_state_ignores_mismatch_without_clearing_pending() {
+        let mut applet = LockSessionApplet::new();
+        applet.on_select(0);
+        assert!(!applet.accept_inhibit_state(false));
+        assert_eq!(applet.pending_inhibit(), Some(true));
+        assert!(applet.inhibit_active());
+        assert!(applet.accept_inhibit_state(true));
+        assert_eq!(applet.pending_inhibit(), Some(true));
+        assert!(applet.inhibit_active());
     }
 }
