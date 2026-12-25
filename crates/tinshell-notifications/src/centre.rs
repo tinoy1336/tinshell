@@ -136,6 +136,8 @@ pub struct CentreState {
     pub(crate) card_layouts: Vec<(u32, f64, f64)>,
     last_group_sizes: Vec<(String, usize)>,
     retained_scene_height: Option<f64>,
+    retained_history: Option<Vec<NotificationEntry>>,
+    last_synced_history: Vec<NotificationEntry>,
     expanded_seen: std::collections::BTreeSet<String>,
 }
 
@@ -173,6 +175,8 @@ impl CentreState {
             card_layouts: Vec::new(),
             last_group_sizes: Vec::new(),
             retained_scene_height: None,
+            retained_history: None,
+            last_synced_history: Vec::new(),
             expanded_seen: std::collections::BTreeSet::new(),
         }
     }
@@ -199,6 +203,7 @@ impl CentreState {
 
     pub fn clear_retained_height(&mut self) {
         self.retained_scene_height = None;
+        self.retained_history = None;
     }
 
     pub fn set_grouping(&mut self, grouping_on: bool) {
@@ -221,6 +226,11 @@ impl CentreState {
     ) {
         self.inhibitors_count = inhibitors_count;
         self.dnd = dnd;
+        if let Some(retained_history) = &self.retained_history
+            && retained_history.as_slice() != history
+        {
+            self.clear_retained_height();
+        }
         let next_groups = compute_groups(history, self.grouping_on);
         for group in &next_groups {
             if group.items.len() <= 1 {
@@ -252,7 +262,9 @@ impl CentreState {
         let layout = crate::v1_render::centre_layout(self, history, style);
         if !layout.cards.is_empty() {
             self.retained_scene_height = None;
+            self.retained_history = None;
         }
+        self.last_synced_history = history.to_vec();
         let (target_width, target_height) =
             crate::v1_render::centre_target_size(layout.scene_height);
         let (sx, sy) = crate::v1_render::centre_scale(layout.scene_height);
@@ -406,10 +418,12 @@ impl CentreState {
         if self.expanded_key.as_deref() == Some(key) {
             self.expanded_key = None;
             self.retained_scene_height = Some(self.scene_height);
+            self.retained_history = Some(self.last_synced_history.clone());
         } else {
             self.expanded_key = Some(key.to_string());
             self.expanded_seen.insert(key.to_string());
             self.retained_scene_height = None;
+            self.retained_history = None;
         }
     }
 
@@ -760,6 +774,51 @@ mod tests {
         assert!(centre.visible_ids().is_empty());
         centre.toggle_group("chat");
         assert_eq!(centre.visible_ids(), vec![2, 1]);
+    }
+
+    #[test]
+    fn collapsed_group_height_updates_when_children_change() {
+        let style = style();
+        let mut centre = CentreState::new(true);
+        let entries: Vec<NotificationEntry> = (1..=3)
+            .map(|id| entry(id, "Chat", 1_000 + i64::from(id)))
+            .collect();
+        centre.sync(&entries, &style, 4_000, 0, false);
+        let expanded_height = centre.panel.height;
+        assert!(expanded_height > 220.0);
+        centre.toggle_group("chat");
+        centre.sync(&entries, &style, 4_000, 0, false);
+        assert_eq!(centre.panel.height, expanded_height);
+
+        let remaining = entries[..2].to_vec();
+        centre.sync(&remaining, &style, 4_000, 0, false);
+        assert_eq!(centre.visible_ids().len(), 0, "group stays collapsed");
+        assert_eq!(centre.panel.height, 220.0);
+        assert!(centre.retained_scene_height().is_none());
+
+        centre.toggle_group("chat");
+        centre.sync(&remaining, &style, 4_000, 0, false);
+        assert_eq!(centre.visible_ids(), vec![1, 2]);
+        let reopened = centre.panel.height;
+        centre.toggle_group("chat");
+        centre.sync(&remaining, &style, 4_000, 0, false);
+        assert_eq!(centre.panel.height, reopened);
+        let changed = vec![entry(2, "Chat", 2_000), entry(1, "Chat", 9_999)];
+        let longer = with_longer_summary(changed);
+        centre.sync(&longer, &style, 4_000, 0, false);
+        assert_eq!(centre.visible_ids().len(), 0, "group stays collapsed");
+        assert_eq!(centre.panel.height, 220.0);
+        assert!(centre.retained_scene_height().is_none());
+    }
+
+    fn with_longer_summary(entries: Vec<NotificationEntry>) -> Vec<NotificationEntry> {
+        entries
+            .into_iter()
+            .map(|mut entry| {
+                entry.summary = "A much longer group summary that changes the child layout".into();
+                entry
+            })
+            .collect()
     }
 
     #[test]

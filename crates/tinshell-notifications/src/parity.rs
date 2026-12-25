@@ -487,20 +487,6 @@ pub(crate) fn painted_backdrop_blur(canvas: &Canvas, rect: Rect, radius: f64, se
     let _ = cr.restore();
 }
 
-pub(crate) fn draw_icon_clipped(
-    canvas: &Canvas,
-    rect: Rect,
-    icon: &crate::svg_icon::SvgIcon,
-    radius: f64,
-) {
-    let cr = canvas.context();
-    let _ = cr.save();
-    canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(radius));
-    cr.clip();
-    crate::svg_icon::draw_icon(canvas, rect, icon);
-    let _ = cr.restore();
-}
-
 pub(crate) fn draw_circle(canvas: &Canvas, rect: Rect, colour: Paint) {
     let cr = canvas.context();
     let _ = cr.save();
@@ -909,23 +895,43 @@ pub(crate) fn centre_group_header(
     style: &NotificationStyle,
     name: &str,
     count: &str,
+    app_icon: &str,
+    desktop_entry: &str,
 ) {
-    centre_group_header_at(canvas, style, 60.0, name, count, true, false);
+    centre_group_header_at(
+        canvas,
+        style,
+        60.0,
+        name,
+        count,
+        app_icon,
+        desktop_entry,
+        true,
+        false,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn centre_group_header_at(
     canvas: &Canvas,
     style: &NotificationStyle,
     y: f64,
     name: &str,
     count: &str,
+    app_icon: &str,
+    desktop_entry: &str,
     chevron_down: bool,
     clear_hovered: bool,
 ) {
     let ink = paint(style, style.ink);
     let muted = paint(style, style.muted);
     let row_y = y + 6.0;
-    fill_group_icon(canvas, Rect::new(28.0, row_y, 36.0, 36.0));
+    fill_group_icon(
+        canvas,
+        Rect::new(28.0, row_y, 36.0, 36.0),
+        app_icon,
+        desktop_entry,
+    );
     draw_text_fitted(
         canvas,
         Rect::new(72.0, row_y, 320.0, 36.0),
@@ -1517,7 +1523,14 @@ pub fn render_scenario(
                             });
                         }
                         NotificationScenario::CentreGroupedApp => {
-                            centre_group_header(canvas, style, "Harness", "2");
+                            centre_group_header(
+                                canvas,
+                                style,
+                                "Harness",
+                                "2",
+                                "utilities-terminal",
+                                "harness-fixture.desktop",
+                            );
                             centre_card(
                                 canvas,
                                 style,
@@ -1557,7 +1570,14 @@ pub fn render_scenario(
                             cr.rectangle(8.0, 60.0, scene_w - 16.0, scene_h - 68.0);
                             cr.clip();
                             cr.translate(0.0, -160.0);
-                            centre_group_header(canvas, style, "Harness", "12");
+                            centre_group_header(
+                                canvas,
+                                style,
+                                "Harness",
+                                "12",
+                                "utilities-terminal",
+                                "harness-fixture.desktop",
+                            );
                             let heights = [128.0, 77.0, 89.0];
                             let mut y = 108.0;
                             for index in 0..12 {
@@ -1637,7 +1657,14 @@ pub fn render_scenario(
                             );
                         }
                         NotificationScenario::CentrePersistedRestored => {
-                            centre_group_header(canvas, style, "Harness", "2");
+                            centre_group_header(
+                                canvas,
+                                style,
+                                "Harness",
+                                "2",
+                                "utilities-terminal",
+                                "harness-fixture.desktop",
+                            );
                             centre_card(
                                 canvas,
                                 style,
@@ -1670,7 +1697,14 @@ pub fn render_scenario(
                             );
                         }
                         _ => {
-                            centre_group_header(canvas, style, "Harness", "3");
+                            centre_group_header(
+                                canvas,
+                                style,
+                                "Harness",
+                                "3",
+                                "utilities-terminal",
+                                "harness-fixture.desktop",
+                            );
                             centre_card(
                                 canvas,
                                 style,
@@ -1744,12 +1778,16 @@ pub fn render_scenario(
     })
 }
 
-pub(crate) fn fill_group_icon(canvas: &Canvas, rect: Rect) {
-    let icon = crate::svg_icon::lookup("Harness", 28)
-        .or_else(|| crate::svg_icon::lookup("image-missing", 28));
-    if let Some(icon) = icon {
-        draw_icon_clipped(canvas, rect, &icon, rect.width / 2.0);
-    }
+pub(crate) fn group_header_icon(
+    app_icon: &str,
+    desktop_entry: &str,
+) -> crate::svg_icon::HeaderIcon {
+    crate::svg_icon::resolve_header_icon(app_icon, desktop_entry, None, 28)
+}
+
+pub(crate) fn fill_group_icon(canvas: &Canvas, rect: Rect, app_icon: &str, desktop_entry: &str) {
+    let icon = group_header_icon(app_icon, desktop_entry);
+    crate::svg_icon::draw_header_icon(canvas, rect, &icon);
 }
 
 #[cfg(test)]
@@ -1831,5 +1869,42 @@ mod tests {
             assert_eq!(scenario.name(), name);
         }
         assert!(NotificationScenario::parse("notifications-centre-unknown").is_none());
+    }
+
+    #[test]
+    fn group_header_icon_resolves_entry_metadata_and_card_fallbacks() {
+        let file = format!(
+            "{}/../../harness/fixtures/clipboard/fixture-image.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        match group_header_icon(&file, "") {
+            crate::svg_icon::HeaderIcon::Raster(path) => {
+                assert_eq!(path, std::path::PathBuf::from(&file));
+            }
+            _ => panic!("existing app_icon file should resolve as raster artwork"),
+        }
+        match group_header_icon("", "firefox") {
+            crate::svg_icon::HeaderIcon::Svg(icon) => assert_eq!(
+                icon.path.file_name().and_then(|name| name.to_str()),
+                Some("firefox.svg")
+            ),
+            _ => panic!("desktop_entry theme name should resolve to its icon"),
+        }
+        match group_header_icon("missing-icon-name", "") {
+            crate::svg_icon::HeaderIcon::Svg(icon) => assert_eq!(
+                icon.path.file_name().and_then(|name| name.to_str()),
+                Some("image-missing.svg")
+            ),
+            _ => panic!("named but unresolved icon should use image-missing"),
+        }
+        match group_header_icon("", "") {
+            crate::svg_icon::HeaderIcon::Svg(icon) => assert_eq!(
+                icon.path,
+                std::path::PathBuf::from(
+                    "/org/gtk/libgtk/icons/application-x-executable-symbolic.svg"
+                )
+            ),
+            _ => panic!("empty icon metadata should use the generic executable icon"),
+        }
     }
 }

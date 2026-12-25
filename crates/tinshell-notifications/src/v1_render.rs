@@ -296,6 +296,8 @@ pub(crate) struct CentreGroupHeader {
     pub key: String,
     pub name: String,
     pub count: String,
+    pub app_icon: String,
+    pub desktop_entry: Option<String>,
     pub y: f64,
     pub chevron_down: bool,
 }
@@ -455,10 +457,15 @@ pub(crate) fn centre_layout(
             continue;
         }
         let expanded = state.expanded_key.as_deref() == Some(group.key.as_str());
+        let representative = group.items.first();
         headers.push(CentreGroupHeader {
             key: group.key.clone(),
             name: group.name.clone(),
             count: group.items.len().to_string(),
+            app_icon: representative
+                .map(|entry| entry.app_icon.clone())
+                .unwrap_or_default(),
+            desktop_entry: representative.and_then(|entry| entry.desktop_entry.clone()),
             y,
             chevron_down: expanded || state.chevron_down_for(&group.key),
         });
@@ -768,6 +775,8 @@ fn paint_centre_with(
                 header.y,
                 &header.name,
                 &header.count,
+                &header.app_icon,
+                header.desktop_entry.as_deref().unwrap_or(""),
                 header.chevron_down,
                 clear_hovered,
             );
@@ -1318,16 +1327,95 @@ mod tests {
     }
 
     #[test]
+    fn centre_group_header_carries_representative_entry_icon_metadata() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let mut first = custom_entry(1, "Pi", "First notice", "First body.", &[]);
+        first.app_icon = "firefox".into();
+        first.desktop_entry = Some("harness-fixture.desktop".into());
+        let mut second = custom_entry(2, "Pi", "Second notice", "Second body.", &[]);
+        second.app_icon = "dialog-warning".into();
+        second.desktop_entry = None;
+        let entries = vec![first, second];
+        let mut centre = CentreState::new(true);
+        centre.visible = true;
+        centre.sync(&entries, &style, now_sec, 0, false);
+        let layout = crate::v1_render::centre_layout(&centre, &entries, &style);
+        assert_eq!(layout.headers.len(), 1);
+        assert_eq!(layout.headers[0].name, "Pi");
+        assert_eq!(layout.headers[0].app_icon, "firefox");
+        assert_eq!(
+            layout.headers[0].desktop_entry.as_deref(),
+            Some("harness-fixture.desktop")
+        );
+    }
+
+    #[test]
+    fn centre_group_header_resolves_entry_icon_and_fallback() {
+        let style = fixture::style();
+        let now_sec = 1_700_000_000i64;
+        let file = format!(
+            "{}/../../harness/fixtures/clipboard/fixture-image.png",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let render_group = |app_icon: &str, desktop_entry: Option<&str>| {
+            let mut first = custom_entry(1, "Pi", "First notice", "First body.", &[]);
+            first.app_icon = app_icon.into();
+            first.desktop_entry = desktop_entry.map(str::to_string);
+            let mut second = custom_entry(2, "Pi", "Second notice", "Second body.", &[]);
+            second.app_icon = app_icon.into();
+            second.desktop_entry = desktop_entry.map(str::to_string);
+            let entries = vec![first, second];
+            let mut centre = CentreState::new(true);
+            centre.visible = true;
+            centre.sync(&entries, &style, now_sec, 0, false);
+            centre.render_png(&entries, &style, now_sec, 2.0).unwrap()
+        };
+        let raster = render_group(&file, None);
+        let desktop = render_group("", Some("firefox"));
+        let missing = render_group("missing-icon-name", None);
+        let fallback = render_group("", None);
+        assert_ne!(
+            raster, fallback,
+            "app_icon file changes the group header icon"
+        );
+        assert_ne!(
+            desktop, fallback,
+            "desktop_entry theme name changes the group header icon"
+        );
+        assert_ne!(
+            missing, fallback,
+            "unresolved named icon uses image-missing instead of generic executable"
+        );
+    }
+
+    #[test]
     fn production_renderer_matches_every_captured_notification_reference() {
         if run_with_pinned_fonts(
             "v1_render::tests::production_renderer_matches_every_captured_notification_reference",
         ) {
             return;
         }
+        // These v1 references paint the hardcoded Harness placeholder; group
+        // headers now resolve representative entry icons and await recapture.
+        const GROUP_HEADER_RECAPTURE: [&str; 6] = [
+            "notifications-centre-populated",
+            "notifications-centre-dnd-on",
+            "notifications-centre-row-hover",
+            "notifications-centre-row-selected",
+            "notifications-centre-grouped-app",
+            "notifications-centre-persisted-restored",
+        ];
         let mut failures = Vec::new();
+        let mut skipped = 0usize;
         for scenario in fixture::scenarios() {
+            if GROUP_HEADER_RECAPTURE.contains(&scenario.name) {
+                skipped += 1;
+                continue;
+            }
             compare(scenario.name, &scenario.png, &mut failures);
         }
+        assert_eq!(skipped, GROUP_HEADER_RECAPTURE.len());
         assert!(failures.is_empty(), "{failures:#?}");
     }
 

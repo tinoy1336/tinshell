@@ -819,8 +819,8 @@ impl PopupSurfaceState {
         frame
     }
 
-    /// Stable layer-shell height for the popup stack: top margin, active cards
-    /// and full collapsing slots until they are dropped.
+    /// Layer-shell height for the current popup content: top margin, active
+    /// cards and the visible part of any collapsing slots.
     pub fn layer_surface_height(
         &self,
         entries: &[NotificationEntry],
@@ -829,14 +829,7 @@ impl PopupSurfaceState {
         surface_width: f64,
     ) -> u32 {
         let frame = self.frame(entries, style, now_ms, surface_width);
-        let mut height = POPUP_MARGIN_TOP;
-        for card in &frame.cards {
-            height += card.layout.card.height + style.popup_spacing;
-        }
-        for card in &self.exiting {
-            height += card.slot_height;
-        }
-        height.ceil().max(1.0) as u32
+        frame.column.bottom().ceil().max(1.0) as u32
     }
 
     /// Map one pointer position to a popup target.
@@ -953,28 +946,45 @@ pub fn popup_blur_region(frame: &PopupFrame, radius: f64) -> InputRegion {
         add_rounded_rect_region(&mut region, card.layout.card, radius);
     }
     for exiting in &frame.exiting {
-        // Keep the opening slot region while the card collapses and translates
-        // so the blur region stays stable across exit frames.
-        add_rounded_rect_region(&mut region, exiting.layout.card, radius);
+        // Blur only the part of the collapsing card still inside its slot so
+        // the vacated area below the shrinking card stays unblurred.
+        let rect = Rect2::new(
+            exiting.layout.card.x,
+            exiting.layout.card.y + exiting.visual.translate_y,
+            exiting.layout.card.width,
+            exiting.layout.card.height,
+        );
+        add_rounded_rect_region_clipped(&mut region, rect, radius, exiting.slot_rect);
     }
     region
 }
 
 fn add_rounded_rect_region(region: &mut InputRegion, rect: Rect2, radius: f64) {
+    add_rounded_rect_region_clipped(region, rect, radius, rect);
+}
+
+fn add_rounded_rect_region_clipped(
+    region: &mut InputRegion,
+    rect: Rect2,
+    radius: f64,
+    clip: Rect2,
+) {
     let left = rect.x;
     let right = rect.right();
     let top = rect.y;
     let bottom = rect.bottom();
-    if right <= left || bottom <= top {
+    if right <= left || bottom <= top || clip.right() <= clip.x || clip.bottom() <= clip.y {
         return;
     }
     let radius = radius.clamp(0.0, rect.width.min(rect.height) / 2.0);
+    let clip_left = clip.x.ceil() as i32;
+    let clip_right = clip.right().floor() as i32;
     let first_row = top.floor() as i32;
     let last_row = bottom.ceil() as i32;
     let mut run: Option<(i32, i32, i32, i32)> = None;
     for row in first_row..last_row {
         let cy = f64::from(row) + 0.5;
-        if cy <= top || cy >= bottom {
+        if cy <= top || cy >= bottom || cy <= clip.y || cy >= clip.bottom() {
             continue;
         }
         let d = (cy - top).min(bottom - cy);
@@ -984,8 +994,8 @@ fn add_rounded_rect_region(region: &mut InputRegion, rect: Rect2, radius: f64) {
         } else {
             0.0
         };
-        let l = (left + inset).ceil() as i32;
-        let rgt = (right - inset).floor() as i32;
+        let l = ((left + inset).ceil() as i32).max(clip_left);
+        let rgt = ((right - inset).floor() as i32).min(clip_right);
         if rgt <= l {
             continue;
         }
@@ -1654,8 +1664,9 @@ mod tests {
         assert!(mid.exiting[0].slot_rect.height < exiting.exiting[0].slot_rect.height);
         assert_eq!(
             state.layer_surface_height(&remaining, &style, 3_100, 800.0),
-            exit_height
+            mid.column.bottom().ceil() as u32
         );
+        assert!(state.layer_surface_height(&remaining, &style, 3_100, 800.0) < exit_height);
         let later = 3_000 + style.transition_ms.max(0.0).round() as u64 + COLLAPSE_LINGER_MS;
         state.reconcile(&remaining, &style, later);
         assert!(state.exiting_ids().is_empty());
@@ -1666,6 +1677,70 @@ mod tests {
             state.layer_surface_height(&remaining, &style, later, 800.0),
             86
         );
+    }
+
+    #[test]
+    fn removal_reflows_remaining_cards_and_shrinks_layer_blur_and_input_regions() {
+        let style = style();
+        let mut state = PopupSurfaceState::new();
+        let top = with_body(entry(2, "top"), "one line", false);
+        let bottom = with_body(entry(1, "bottom"), "line one\nline two\nline three", false);
+        let entries = vec![top.clone(), bottom.clone()];
+        state.reconcile(&entries, &style, 1_000);
+        let before = state.frame(&entries, &style, 1_000, 800.0);
+        assert_eq!(before.cards[0].layout.card.y, POPUP_MARGIN_TOP);
+        assert_eq!(before.cards[1].layout.card.y, 86.0);
+        let layer_before = state.layer_surface_height(&entries, &style, 1_000, 800.0);
+        assert_eq!(layer_before, 198);
+
+        let remaining = vec![bottom.clone()];
+        state.reconcile(&remaining, &style, 2_000);
+        let start = state.frame(&remaining, &style, 2_000, 800.0);
+        assert_eq!(start.cards[0].layout.card.y, POPUP_MARGIN_TOP);
+        assert_eq!(start.cards[0].layout.card.height, 104.0);
+        assert_eq!(start.exiting[0].slot_rect.y, 120.0);
+        assert_eq!(
+            state.layer_surface_height(&remaining, &style, 2_000, 800.0),
+            198
+        );
+
+        let mid = state.frame(&remaining, &style, 2_100, 800.0);
+        assert_eq!(mid.cards[0].layout.card.y, POPUP_MARGIN_TOP);
+        assert_eq!(mid.exiting[0].slot_rect.y, 120.0);
+        let slot_height = mid.exiting[0].slot_rect.height;
+        assert!(slot_height > 0.0 && slot_height < 78.0);
+        let layer_mid = state.layer_surface_height(&remaining, &style, 2_100, 800.0);
+        assert_eq!(f64::from(layer_mid), 120.0 + slot_height);
+        assert!(layer_mid < layer_before);
+        let region = mid.input_region.unwrap();
+        assert_eq!(region.height, layer_mid as i32 - POPUP_MARGIN_TOP as i32);
+        assert_eq!(region.y + region.height, layer_mid as i32);
+
+        let blur = popup_blur_region(&mid, style.radius);
+        let active = mid.cards[0].layout.card;
+        let cx = (active.x + active.width / 2.0) as i32;
+        assert!(blur.contains(cx, (active.y + active.height / 2.0) as i32));
+        let exiting = &mid.exiting[0];
+        let visible_bottom =
+            (exiting.layout.card.y + exiting.visual.translate_y + exiting.layout.card.height)
+                .min(exiting.slot_rect.bottom());
+        assert!(visible_bottom < exiting.slot_rect.bottom());
+        let vacated_y = (visible_bottom + 1.0).floor() as i32;
+        assert!(
+            !blur.contains(cx, vacated_y),
+            "blur kept vacated exit space at row {vacated_y}"
+        );
+        assert!(blur.contains(cx, (exiting.slot_rect.y + 2.0) as i32));
+
+        state.reconcile(&remaining, &style, 2_200);
+        let settled = state.frame(&remaining, &style, 2_200, 800.0);
+        assert!(settled.exiting[0].slot_rect.height < 0.5);
+        assert_eq!(
+            state.layer_surface_height(&remaining, &style, 2_200, 800.0),
+            120
+        );
+        let blur = popup_blur_region(&settled, style.radius);
+        assert!(!blur.contains(cx, 150));
     }
 
     #[test]

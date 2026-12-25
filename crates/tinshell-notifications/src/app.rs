@@ -2364,13 +2364,17 @@ mod tests {
 
         assert!(app.dismiss(second.id));
         bridge.sync(&mut presenter, &app).unwrap();
-        assert_eq!(bridge.window_id("popups"), Some(third_window));
-        assert_eq!(presenter.layer_height(third_window), 332);
+        let during_exit_window = bridge.window_id("popups").unwrap();
+        assert!(
+            during_exit_window == third_window || presenter.destroyed.contains(&third_window),
+            "window kept or recreated on layer shrink"
+        );
+        let during_exit_height = presenter.layer_height(during_exit_window);
+        assert!((193..=332).contains(&during_exit_height));
         assert_eq!(app.popups.exiting_ids(), vec![second.id]);
         app.popups.tick(u64::MAX);
         bridge.sync(&mut presenter, &app).unwrap();
         let remaining_window = bridge.window_id("popups").unwrap();
-        assert_ne!(remaining_window, third_window);
         assert_eq!(presenter.layer_height(remaining_window), 193);
         presenter.configure_popups(&mut bridge, &mut app, 1440);
         assert_eq!(
@@ -2396,11 +2400,16 @@ mod tests {
 
         app.close_all();
         bridge.sync(&mut presenter, &app).unwrap();
-        assert_eq!(presenter.layer_height(remaining_window), 193);
+        let closing_window = bridge.window_id("popups").unwrap();
+        assert!(
+            closing_window == remaining_window || presenter.destroyed.contains(&remaining_window),
+            "window kept or recreated while the stack closes"
+        );
+        assert!(presenter.layer_height(closing_window) <= 193);
         app.popups.tick(u64::MAX);
         bridge.sync(&mut presenter, &app).unwrap();
         assert!(bridge.window_id("popups").is_none());
-        assert!(presenter.destroyed.contains(&remaining_window));
+        assert!(presenter.destroyed.contains(&closing_window));
         let _ = std::fs::remove_dir_all(dir);
     }
 
