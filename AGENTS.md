@@ -308,8 +308,10 @@ paths, names or machine state.
   map time because MDI glyphs overflow the label cell.
 - `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
   focusable hit regions. `TextBuffer` owns multi-line editing with selection and
-  line navigation. `TextInput` carries selection, a configurable mask character
-  and masked rendering.
+  line navigation; `TextBuffer::{select_range, move_cursor_to}` select a
+  character range and move with optional selection extension, and `word_range_at`
+  returns the word or whitespace run under a cursor character index. `TextInput`
+  carries selection, a configurable mask character and masked rendering.
 - `HeadlessSurface::render` and `render_png` render logical frames at a chosen
   scale to ARGB32 with stable PNG bytes for the pixel harness.
 
@@ -911,7 +913,15 @@ Notes, files, annotate and media:
   basename; the restore rule is registered before map and session poll does not
   sample before restore applies. Window configure dimensions update per-window
   pointer, menu and render geometry so the card background and rounded rect
-  fill the live window size across resizes.
+  fill the live window size across resizes. Note clicks map through freshly
+  built wrapped layout and clamped scroll, include Pango's trailing edge so
+  clicking past the last glyph places the caret at end-of-text, and a second
+  primary click within 400 ms selects the word under the pointer. Typing,
+  navigation, paste, undo/redo and context edits autoscroll the least amount
+  that keeps the caret inside the viewport; unfocused notes draw no caret. The
+  note wheel uses the raw surface-local logical delta with no multiplier,
+  matching the v1 GTK scrolled window. Up/Down move one wrapped visual line and
+  preserve horizontal offset across wraps and paragraph boundaries.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch

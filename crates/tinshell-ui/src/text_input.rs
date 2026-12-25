@@ -36,6 +36,30 @@ pub fn next_word_boundary(text: &str, cursor: usize) -> usize {
     index
 }
 
+/// Character range of the word or whitespace run under `cursor`.
+pub fn word_range_at(text: &str, cursor: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let mut index = cursor.min(chars.len());
+    if index == chars.len()
+        || (index > 0 && chars[index].is_whitespace() && !chars[index - 1].is_whitespace())
+    {
+        index -= 1;
+    }
+    let whitespace = chars[index].is_whitespace();
+    let mut start = index;
+    while start > 0 && chars[start - 1].is_whitespace() == whitespace {
+        start -= 1;
+    }
+    let mut end = index + 1;
+    while end < chars.len() && chars[end].is_whitespace() == whitespace {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 /// Character index after the word removed by Ctrl+Delete at `cursor`.
 pub fn delete_word_forward_boundary(text: &str, cursor: usize) -> usize {
     let chars: Vec<char> = text.chars().collect();
@@ -631,6 +655,16 @@ mod tests {
         masked.select_all();
         assert!(masked.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
         assert_eq!(masked.text(), "secret ");
+    }
+
+    #[test]
+    fn word_range_at_covers_the_word_under_a_clicked_boundary() {
+        assert_eq!(word_range_at("alpha beta gamma", 7), Some((6, 10)));
+        assert_eq!(word_range_at("alpha beta gamma", 10), Some((6, 10)));
+        assert_eq!(word_range_at("alpha beta gamma", 14), Some((11, 16)));
+        assert_eq!(word_range_at("alpha beta gamma", 16), Some((11, 16)));
+        assert_eq!(word_range_at("alpha\nbeta", 5), Some((0, 5)));
+        assert_eq!(word_range_at("", 0), None);
     }
 
     #[test]

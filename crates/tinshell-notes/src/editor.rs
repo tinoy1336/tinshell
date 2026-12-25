@@ -21,6 +21,11 @@ use crate::session::{SessionTracker, run_bounded};
 use crate::state::NotesState;
 use crate::store;
 
+/// Window between two primary clicks that selects the word under the pointer.
+const DOUBLE_CLICK_MS: u64 = 400;
+/// Pointer travel allowed between the two clicks of a double click.
+const DOUBLE_CLICK_SLOP: f64 = 4.0;
+
 /// Save-as prompt payload passed to the promptd input dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SaveAsPrompt {
@@ -244,6 +249,7 @@ pub struct NoteEditor {
     scrollbar_hovered: bool,
     saving_token: Option<u64>,
     drag_anchor: Option<usize>,
+    last_click: Option<(u64, f64, f64)>,
     blink_origin_ms: u64,
     context_menu: Option<TextEditMenuState>,
 }
@@ -298,6 +304,7 @@ impl NoteEditor {
             scrollbar_hovered: false,
             saving_token: None,
             drag_anchor: None,
+            last_click: None,
             blink_origin_ms: now_ms,
             context_menu: None,
         }
@@ -474,7 +481,8 @@ impl NoteEditor {
 
     pub fn scroll_by(&mut self, delta: f64, content_height: f64, viewport_height: f64) {
         let max = (content_height - viewport_height).max(0.0);
-        self.scroll_offset = (self.scroll_offset + delta).clamp(0.0, max);
+        let current = self.scroll_offset.clamp(0.0, max);
+        self.scroll_offset = (current + delta).clamp(0.0, max);
     }
 
     /// Scroll and show the overlay scrollbar for the GTK hide window.
@@ -485,7 +493,8 @@ impl NoteEditor {
         viewport_height: f64,
         now_ms: u64,
     ) -> bool {
-        let before = self.scroll_offset;
+        let max = (content_height - viewport_height).max(0.0);
+        let before = self.scroll_offset.clamp(0.0, max);
         self.scroll_by(delta, content_height, viewport_height);
         let changed = (self.scroll_offset - before).abs() > f64::EPSILON;
         if changed {
@@ -537,6 +546,22 @@ impl NoteEditor {
 
     pub fn blur_text(&mut self) {
         self.focused = false;
+        self.last_click = None;
+    }
+
+    /// Scroll the least amount that keeps the caret inside the viewport.
+    pub fn reveal_caret(&mut self, style: &crate::style::NotesStyle, width: f64, height: f64) {
+        if self.torn || !self.focused {
+            return;
+        }
+        self.scroll_offset = crate::render::reveal_caret_offset(
+            style,
+            self.buffer.text(),
+            self.buffer.cursor(),
+            width,
+            height,
+            self.scroll_offset,
+        );
     }
 
     /// Reveal a restored note, starting the pad fade-in.
@@ -625,6 +650,13 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
+        self.scroll_offset = crate::render::clamp_scroll_offset(
+            style,
+            self.buffer.text(),
+            width,
+            height,
+            self.scroll_offset,
+        );
         let Some(index) = crate::render::caret_index_for_point(
             style,
             self.buffer.text(),
@@ -643,7 +675,8 @@ impl NoteEditor {
         true
     }
 
-    /// Place the caret and open a pointer selection anchor.
+    /// Place the caret and open a pointer selection anchor. A second primary
+    /// click on the same point selects the word under the pointer.
     pub fn begin_drag_select(
         &mut self,
         style: &crate::style::NotesStyle,
@@ -651,10 +684,18 @@ impl NoteEditor {
         height: f64,
         x: f64,
         y: f64,
+        now_ms: u64,
     ) -> bool {
         if self.torn {
             return false;
         }
+        self.scroll_offset = crate::render::clamp_scroll_offset(
+            style,
+            self.buffer.text(),
+            width,
+            height,
+            self.scroll_offset,
+        );
         let Some(index) = crate::render::caret_index_for_point(
             style,
             self.buffer.text(),
@@ -666,6 +707,27 @@ impl NoteEditor {
         ) else {
             return false;
         };
+        let double_click = self.last_click.is_some_and(|(at, last_x, last_y)| {
+            now_ms >= at
+                && now_ms - at <= DOUBLE_CLICK_MS
+                && (x - last_x).abs() <= DOUBLE_CLICK_SLOP
+                && (y - last_y).abs() <= DOUBLE_CLICK_SLOP
+        });
+        if double_click {
+            self.last_click = None;
+            self.drag_anchor = None;
+            if let Some((start, end)) = tinshell_ui::word_range_at(self.buffer.text(), index) {
+                self.buffer.select_range(start, end);
+                self.last_caret = self.buffer.cursor();
+            } else {
+                self.buffer.set_cursor(index);
+                self.buffer.clear_selection();
+                self.last_caret = index;
+            }
+            self.focus_text();
+            return true;
+        }
+        self.last_click = Some((now_ms, x, y));
         self.buffer.set_cursor(index);
         self.buffer.clear_selection();
         self.drag_anchor = Some(index);
@@ -689,6 +751,7 @@ impl NoteEditor {
         let Some(anchor) = self.drag_anchor else {
             return false;
         };
+        self.last_click = None;
         let Some(index) = crate::render::caret_index_for_point(
             style,
             self.buffer.text(),
@@ -725,6 +788,47 @@ impl NoteEditor {
 
     pub fn is_dragging_text(&self) -> bool {
         self.drag_anchor.is_some()
+    }
+
+    /// Handle one key press with the current wrapped view for vertical navigation.
+    pub fn handle_key_in_view(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        now_ms: u64,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> NoteKeyAction {
+        if self.torn {
+            return NoteKeyAction::Ignored;
+        }
+        let vertical = matches!(key, Key::Up | Key::Down)
+            && !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key;
+        if vertical {
+            self.reset_blink(now_ms);
+            let target = crate::render::visual_caret_move(
+                style,
+                self.buffer.text(),
+                self.buffer.cursor(),
+                width,
+                height,
+                key == Key::Up,
+            );
+            let Some(target) = target else {
+                return NoteKeyAction::Ignored;
+            };
+            if self.buffer.move_cursor_to(target, modifiers.shift) {
+                self.last_caret = self.buffer.cursor();
+                NoteKeyAction::Handled
+            } else {
+                NoteKeyAction::Ignored
+            }
+        } else {
+            self.handle_key(key, modifiers, now_ms)
+        }
     }
 
     /// Handle one key press, applying note chords and buffer editing.

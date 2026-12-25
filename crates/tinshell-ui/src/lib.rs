@@ -59,7 +59,7 @@ pub use text_edit_menu::{
 };
 pub use text_input::{
     TextInput, delete_word_forward_boundary, entry_scroll_offset, next_word_boundary,
-    prev_word_boundary,
+    prev_word_boundary, word_range_at,
 };
 pub use tinshell_draw::{
     Canvas, CornerRadii, Frost, GlyphExtents, GradientStop, GskShadow, LayoutMetrics, LineCapStyle,

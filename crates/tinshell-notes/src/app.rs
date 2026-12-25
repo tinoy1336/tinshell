@@ -597,8 +597,21 @@ impl NotesApp {
                 self.windows[index].frame.set_title(title.clone());
                 self.session.update_title(path, &title);
             }
+            self.reveal_caret(path);
         }
         handled
+    }
+
+    fn reveal_caret(&mut self, path: &str) {
+        let (width, height) = self.window_dimensions(path);
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        if let Some(window) = self
+            .windows
+            .iter_mut()
+            .find(|window| window.path == path && !window.editor.is_torn())
+        {
+            window.editor.reveal_caret(&style, width, height);
+        }
     }
 
     fn window_dimensions(&self, path: &str) -> (f64, f64) {
@@ -732,13 +745,18 @@ impl NotesApp {
         let Some(index) = self.window_index(path) else {
             return NoteKeyAction::Ignored;
         };
+        let (width, height) = self.window_dimensions(path);
+        let style = crate::style::NotesStyle::from_store(&self.config);
         let action = self.windows[index]
             .editor
-            .handle_key(key, modifiers, now_ms);
+            .handle_key_in_view(key, modifiers, now_ms, &style, width, height);
         let title = self.windows[index].editor.title().to_string();
         if self.windows[index].frame.title() != title {
             self.windows[index].frame.set_title(title.clone());
             self.session.update_title(path, &title);
+        }
+        if action != NoteKeyAction::Ignored {
+            self.reveal_caret(path);
         }
         match action {
             NoteKeyAction::SaveAs => {
@@ -766,6 +784,7 @@ impl NotesApp {
             self.windows[index].frame.set_title(title.clone());
             self.session.update_title(path, &title);
         }
+        self.reveal_caret(path);
         true
     }
 
@@ -1019,7 +1038,7 @@ impl WindowApplication for NotesApp {
                             let geometry =
                                 crate::render::note_geometry(&style, &input, width, height);
                             self.windows[index].editor.scroll_by_at(
-                                dy * 48.0,
+                                *dy,
                                 geometry.content_height,
                                 geometry.viewport.height,
                                 self.now,
@@ -1045,7 +1064,7 @@ impl WindowApplication for NotesApp {
                             let style = crate::style::NotesStyle::from_store(&self.config);
                             self.windows[index]
                                 .editor
-                                .begin_drag_select(&style, width, height, *x, *y);
+                                .begin_drag_select(&style, width, height, *x, *y, self.now);
                             self.focus_note(path);
                             self.windows[index].editor.reset_blink(self.now);
                         }
@@ -1077,7 +1096,7 @@ impl WindowApplication for NotesApp {
                             let geometry =
                                 crate::render::note_geometry(&style, &input, width, height);
                             self.windows[index].editor.scroll_by_at(
-                                dy * 48.0,
+                                *dy,
                                 geometry.content_height,
                                 geometry.viewport.height,
                                 self.now,
@@ -1544,7 +1563,7 @@ mod tests {
         app.window_event(
             &path,
             &pointer_event(
-                PointerKind::Axis { dx: 0.0, dy: 48.0 },
+                PointerKind::Axis { dx: 0.0, dy: -48.0 },
                 width / 2.0,
                 height / 2.0,
             ),
@@ -1580,6 +1599,145 @@ mod tests {
             &pointer_event(PointerKind::Leave, width - 10.0, height / 2.0),
         );
         assert!(!app.editor_for(&path).unwrap().scrollbar_hovered());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn double_click_selects_the_word_under_the_pointer() {
+        let dir = scratch("double-click");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, "alpha beta gamma", 0);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_cursor(8);
+        let input = crate::render::NoteRenderInput::from_editor(app.editor_for(&path).unwrap(), 0);
+        let geometry = crate::render::note_geometry(&style, &input, width, height);
+        let caret = geometry.caret.expect("caret geometry");
+        let y = caret.y + caret.height / 2.0;
+        let x = caret.x;
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), x, y));
+        app.window_event(&path, &pointer_event(PointerKind::Release(0x110), x, y));
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), x, y));
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((6, 10))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn typing_autoscrolls_to_keep_the_caret_visible() {
+        let dir = scratch("autoscroll");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let long = (0..80)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &long, 0);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let editor = app.editor_for(&path).unwrap();
+        assert!(editor.scroll_offset() > 0.0, "caret stayed below viewport");
+        let input = crate::render::NoteRenderInput::from_editor(editor, 0);
+        let geometry = crate::render::note_geometry(&style, &input, width, height);
+        let caret = geometry.caret.expect("visible caret");
+        assert!(caret.y >= geometry.viewport.y - 0.01);
+        assert!(caret.y + caret.height <= geometry.viewport.bottom() + 1.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wheel_scroll_uses_raw_pointer_delta_pixels() {
+        let dir = scratch("scroll-rate");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let long = (0..80)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &long, 0);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        let (width, height) = config::window_size(&app.config);
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Axis { dx: 0.0, dy: 15.0 },
+                width / 2.0,
+                height / 2.0,
+            ),
+        );
+        assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), 15.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn click_maps_through_current_wrap_after_lines_shrink() {
+        let dir = scratch("stale-click");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(
+            &path,
+            &(0..80)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            0,
+        );
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let editor = app.editor_for_mut(&path).unwrap();
+        editor.buffer_mut().set_text("alpha\nbeta\ngamma");
+        editor.buffer_mut().set_cursor(6);
+        editor.set_scroll_offset(9999.0);
+        let input = crate::render::NoteRenderInput::from_editor(editor, 0);
+        let geometry = crate::render::note_geometry(&style, &input, width, height);
+        let caret = geometry.caret.expect("caret geometry");
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Press(0x110),
+                caret.x,
+                caret.y + caret.height / 2.0,
+            ),
+        );
+        assert_eq!(app.editor_for(&path).unwrap().buffer().cursor(), 6);
+        assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn up_and_down_move_through_wrapped_visual_lines() {
+        let dir = scratch("visual-lines");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
+        app.type_note_text(&path, text, 0);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_cursor(0);
+        let mods = Modifiers::default();
+        assert_eq!(
+            app.handle_note_key(&path, Key::Down, mods, 1),
+            NoteKeyAction::Handled
+        );
+        let down = app.editor_for(&path).unwrap().buffer().cursor();
+        assert!(down > 0, "down did not leave the first line");
+        assert_eq!(
+            app.handle_note_key(&path, Key::Up, mods, 2),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(app.editor_for(&path).unwrap().buffer().cursor(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

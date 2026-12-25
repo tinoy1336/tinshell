@@ -68,6 +68,30 @@ impl TextBuffer {
         self.cursor = self.char_count();
     }
 
+    /// Select a character range with the cursor at the end.
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        let count = self.char_count();
+        let start = start.min(count);
+        let end = end.min(count);
+        self.anchor = Some(start);
+        self.cursor = end.max(start);
+    }
+
+    /// Move the cursor to a character index, optionally extending selection.
+    pub fn move_cursor_to(&mut self, index: usize, extend: bool) -> bool {
+        let target = index.min(self.char_count());
+        let before = (self.cursor, self.anchor);
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = target;
+        (self.cursor, self.anchor) != before
+    }
+
     /// Selected text in character order.
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selection()?;
@@ -534,6 +558,20 @@ mod tests {
         assert_eq!(buffer.text(), "");
         assert!(buffer.handle_key_with_clipboard(&Key::Character('v'), &ctrl, &mut clipboard));
         assert_eq!(buffer.text(), "alpha gamma");
+    }
+
+    #[test]
+    fn absolute_cursor_moves_select_ranges_and_extend_selection() {
+        let mut buffer = TextBuffer::with_text("alpha beta");
+        buffer.select_range(6, 10);
+        assert_eq!(buffer.cursor(), 10);
+        assert_eq!(buffer.selection(), Some((6, 10)));
+        assert!(buffer.move_cursor_to(9, true));
+        assert_eq!(buffer.selection(), Some((6, 9)));
+        assert!(buffer.move_cursor_to(2, false));
+        assert_eq!(buffer.cursor(), 2);
+        assert_eq!(buffer.selection(), None);
+        assert!(!buffer.move_cursor_to(2, false));
     }
 
     #[test]

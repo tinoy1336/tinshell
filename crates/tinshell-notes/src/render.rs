@@ -146,6 +146,21 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+fn byte_to_char(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+fn advance_trailing(text: &str, byte: usize, trailing: bool) -> usize {
+    let mut index = byte.min(text.len());
+    if trailing
+        && index < text.len()
+        && let Some(ch) = text[index..].chars().next()
+    {
+        index += ch.len_utf8();
+    }
+    index
+}
+
 fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
     let (surface, cr) = Canvas::new_surface(1, 1).expect("measurement surface");
     let canvas = Canvas::new(&cr);
@@ -330,6 +345,126 @@ pub fn scrollbar_hit_rect(style: &NotesStyle, width: f64, height: f64) -> Rect {
     )
 }
 
+/// Clamp a scroll offset to the current wrapped content bounds.
+pub fn clamp_scroll_offset(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let (_, content_height) =
+            build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let max_scroll = (content_height - viewport.height).max(0.0);
+        scroll_offset.clamp(0.0, max_scroll)
+    })
+}
+
+/// Scroll offset that keeps the caret inside the viewport.
+pub fn reveal_caret_offset(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let caret_height = line_height.ceil();
+        let (paragraphs, content_height) =
+            build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let caret = caret_rect(&paragraphs, text, cursor, caret_height);
+        let max_scroll = (content_height - viewport.height).max(0.0);
+        let mut scroll = scroll_offset.clamp(0.0, max_scroll);
+        if caret.y < scroll {
+            scroll = caret.y;
+        } else if caret.y + caret.height > scroll + viewport.height {
+            scroll = caret.y + caret.height - viewport.height;
+        }
+        scroll.clamp(0.0, max_scroll)
+    })
+}
+
+/// Move the caret one visual line up or down, preserving its horizontal
+/// offset where the target line reaches it.
+pub fn visual_caret_move(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let (paragraphs, _) = build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let cursor_byte = char_to_byte(text, cursor);
+        let current_para = paragraphs
+            .iter()
+            .position(|para| cursor_byte <= para.end_byte)
+            .or_else(|| paragraphs.len().checked_sub(1))?;
+        let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+        for (para_index, paragraph) in paragraphs.iter().enumerate() {
+            let para_lines = paragraph.layout.lines();
+            if para_lines.is_empty() {
+                lines.push((para_index, 0, 0));
+                continue;
+            }
+            for line in para_lines.iter() {
+                lines.push((
+                    para_index,
+                    line.start_index().max(0) as usize,
+                    line.length().max(0) as usize,
+                ));
+            }
+        }
+        let paragraph = &paragraphs[current_para];
+        let local_byte = cursor_byte
+            .saturating_sub(paragraph.start_byte)
+            .min(paragraph.end_byte - paragraph.start_byte);
+        let mut current_line = paragraphs
+            .iter()
+            .take(current_para)
+            .map(|para| para.layout.lines().len().max(1))
+            .sum::<usize>();
+        let mut para_line_index = 0usize;
+        for (index, line) in paragraph.layout.lines().iter().enumerate() {
+            if line.start_index().max(0) as usize <= local_byte {
+                para_line_index = index;
+            }
+        }
+        current_line += para_line_index;
+        let pos = paragraph.layout.index_to_pos(local_byte as i32);
+        let x = f64::from(pos.x());
+        let target_line = if up {
+            current_line.checked_sub(1)?
+        } else {
+            current_line
+                .checked_add(1)
+                .filter(|index| *index < lines.len())?
+        };
+        let (target_para_index, target_start, target_len) = lines[target_line];
+        let target_para = &paragraphs[target_para_index];
+        let target_pos = target_para.layout.index_to_pos(target_start as i32);
+        let target_y = target_pos.y() + target_pos.height() / 2;
+        let (_inside, index, trailing) = target_para.layout.xy_to_index(x.round() as i32, target_y);
+        let local_text = &text[target_para.start_byte..target_para.end_byte];
+        let mut local = (index.max(0) as usize).min(local_text.len());
+        local = advance_trailing(local_text, local, trailing != 0);
+        let target_end =
+            target_start + target_len.min(local_text.len().saturating_sub(target_start));
+        local = local.clamp(target_start, target_end);
+        let absolute = (target_para.start_byte + local).min(text.len());
+        Some(byte_to_char(text, absolute))
+    })
+}
+
 /// Map one window-local pointer point to a buffer character index.
 pub fn caret_index_for_point(
     style: &NotesStyle,
@@ -341,11 +476,13 @@ pub fn caret_index_for_point(
     y: f64,
 ) -> Option<usize> {
     let (_, viewport) = viewport_rects(width, height, style.padding);
-    let scroll = scroll_offset.max(0.0);
     let scale = f64::from(tinshell_ui::pango::SCALE);
     measure_canvas(|canvas| {
         let line_height = line_height_for(canvas, style);
-        let (paragraphs, _) = build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let (paragraphs, content_height) =
+            build_paragraphs(canvas, text, style, viewport.width, line_height);
+        let max_scroll = (content_height - viewport.height).max(0.0);
+        let scroll = scroll_offset.clamp(0.0, max_scroll);
         let local_x = (x - viewport.x).max(0.0);
         let local_y = y - viewport.y + scroll;
         let paragraph = paragraphs
@@ -354,11 +491,12 @@ pub fn caret_index_for_point(
             .or_else(|| paragraphs.last())?;
         let rel_y = ((local_y - paragraph.top).max(0.0) * scale) as i32;
         let rel_x = (local_x * scale) as i32;
-        let (_inside, index, _trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
-        let max_local = (paragraph.end_byte - paragraph.start_byte) as i32;
-        let local = index.clamp(0, max_local) as usize;
+        let (_inside, index, trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
+        let local_text = &text[paragraph.start_byte..paragraph.end_byte];
+        let mut local = (index.max(0) as usize).min(local_text.len());
+        local = advance_trailing(local_text, local, trailing != 0);
         let absolute = (paragraph.start_byte + local).min(text.len());
-        Some(text[..absolute].chars().count())
+        Some(byte_to_char(text, absolute))
     })
 }
 
@@ -390,18 +528,20 @@ pub fn note_geometry(
         )
     };
     let has_selection = input.selection.is_some_and(|(start, end)| start < end);
-    let caret_opacity = if input.restoring || has_selection {
+    let caret_opacity = if !input.focused || input.restoring || has_selection {
         0.0
     } else {
         caret_blink_alpha(input.now_ms, input.blink_origin_ms)
     };
-    let caret = (!input.restoring && caret_opacity > 0.0).then(|| {
-        transform(
-            metrics
-                .caret
-                .unwrap_or(Rect::new(0.0, 0.0, CARET_WIDTH, metrics.line_height)),
-        )
-    });
+    let caret =
+        (input.focused && !input.restoring && !has_selection && caret_opacity > 0.0).then(|| {
+            transform(metrics.caret.unwrap_or(Rect::new(
+                0.0,
+                0.0,
+                CARET_WIDTH,
+                metrics.line_height,
+            )))
+        });
     let menu = if input.restoring {
         None
     } else {
@@ -1004,6 +1144,104 @@ mod tests {
         assert_eq!(
             plain,
             render_note_png(&style, &input(&long), RenderTarget::new(250.0, 250.0, 2.0)).unwrap()
+        );
+    }
+
+    #[test]
+    fn click_at_end_of_text_places_caret_after_last_character() {
+        let style = style();
+        assert_eq!(
+            caret_index_for_point(&style, "hello", 250.0, 250.0, 0.0, 200.0, 15.0),
+            Some(5)
+        );
+        assert_eq!(
+            caret_index_for_point(&style, "abc\ndef", 250.0, 250.0, 0.0, 200.0, 45.0),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn unfocused_note_draws_no_caret_line() {
+        let style = style();
+        let mut frame = input("");
+        frame.focused = false;
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(geometry.caret.is_none());
+        assert_eq!(geometry.caret_opacity, 0.0);
+        let unfocused =
+            render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 1.0)).unwrap();
+        frame.focused = true;
+        let focused =
+            render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 1.0)).unwrap();
+        assert_ne!(focused, unfocused);
+    }
+
+    #[test]
+    fn click_mapping_clamps_scroll_after_content_shrinks() {
+        let style = style();
+        let text = "alpha\nbeta\ngamma";
+        let clamped = clamp_scroll_offset(&style, text, 250.0, 250.0, 9999.0);
+        assert_eq!(clamped, 0.0);
+        let mut frame = input(text);
+        frame.cursor = 6;
+        let caret = note_geometry(&style, &frame, 250.0, 250.0).caret.unwrap();
+        assert_eq!(
+            caret_index_for_point(
+                &style,
+                text,
+                250.0,
+                250.0,
+                clamped,
+                caret.x,
+                caret.y + caret.height / 2.0,
+            ),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn visual_up_down_moves_across_wrapped_rows_and_keeps_column() {
+        let style = style();
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau";
+        let down = visual_caret_move(&style, text, 0, 250.0, 250.0, false).unwrap();
+        assert!(down > 0);
+        assert_eq!(
+            visual_caret_move(&style, text, down, 250.0, 250.0, true),
+            Some(0)
+        );
+        let start = 10usize.min(text.chars().count());
+        let moved = visual_caret_move(&style, text, start, 250.0, 250.0, false).unwrap();
+        assert_ne!(moved, start);
+        let mut first = input(text);
+        first.cursor = start;
+        let mut second = input(text);
+        second.cursor = moved;
+        let first_caret = note_geometry(&style, &first, 250.0, 250.0).caret.unwrap();
+        let second_caret = note_geometry(&style, &second, 250.0, 250.0).caret.unwrap();
+        assert!(second_caret.y > first_caret.y);
+        assert!((first_caret.x - second_caret.x).abs() < 12.0);
+    }
+
+    #[test]
+    fn reveal_caret_scrolls_caret_into_viewport() {
+        let style = style();
+        let text = (0..80)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cursor = text.chars().count();
+        let scroll = reveal_caret_offset(&style, &text, cursor, 250.0, 250.0, 0.0);
+        assert!(scroll > 0.0);
+        let mut frame = input(&text);
+        frame.cursor = cursor;
+        frame.scroll_offset = scroll;
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        let caret = geometry.caret.unwrap();
+        assert!(caret.y >= geometry.viewport.y - 0.01);
+        assert!(caret.y + caret.height <= geometry.viewport.bottom() + 1.0);
+        assert_eq!(
+            reveal_caret_offset(&style, &text, cursor, 250.0, 250.0, scroll),
+            scroll
         );
     }
 

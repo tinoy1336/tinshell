@@ -295,6 +295,13 @@
 - Screengrab hover glow: screengrab settings option rows set the hovered row
   flag for every clickable row, and pointer hover routes every settings option.
   Crate tests cover row flags, pixel changes and pointer motion per row.
+- Notes editor interaction fixes: clicks use the Pango trailing edge so clicking
+  past the last glyph places the caret at end-of-text, double-click within
+  400 ms selects the word under the pointer, typing and edits autoscroll the
+  caret into the viewport, unfocused notes draw no caret, wheel scrolling uses
+  the raw surface-local delta, click mapping clamps the scroll offset against
+  freshly built wrapped layout, and Up/Down move across wrapped visual lines
+  preserving column and selection. Crate tests cover each behaviour.
 
 ## Remaining gaps
 

@@ -139,6 +139,13 @@ Verification run results:
   hovered flag and tracks the row hit geometry. Tests:
   `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`
   and `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`.
+- Notes editor interaction fixes: clicks map through wrapped layout and clamped
+  scroll with Pango's trailing edge, double-click selects a word, edits
+  autoscroll the caret into the viewport, unfocused notes draw no caret, the
+  wheel uses the raw surface-local delta, click mapping clamps scroll after
+  content shrinks, and Up/Down move across wrapped visual lines preserving
+  column and selection. Tests cover each behaviour in `tinshell-notes` and
+  `tinshell-ui`.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG
