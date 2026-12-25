@@ -325,6 +325,10 @@
   are cached per thread in a bounded LRU keyed by path, cap dimensions, file
   length and modification time (16 entries, 32 MiB). Crate tests cover cache
   hits, stale-identity replacement and LRU eviction.
+- Files preview decode: the preview stores the decoded `Rc<ImageSurface>` keyed
+  on entry path, size and modification time, so frames reuse it without a PNG
+  encode or per-frame decode and a changed entry replaces it. Crate test covers
+  surface reuse and replacement.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries

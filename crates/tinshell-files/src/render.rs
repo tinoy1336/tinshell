@@ -4,7 +4,7 @@ use tinshell_draw::{
     Canvas, CornerRadii, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
-use tinshell_ui::image::{decode_still, fit_rect, paint_image};
+use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::{HitMap, HitRegion, LIVE_INHERITED_FONT_SIZE, UiStyle, WidgetId};
@@ -1604,11 +1604,12 @@ fn draw_preview_view(
         PreviewContent::Placeholder { glyph, note } => {
             placeholder_text(canvas, ui_style, view, glyph, note, note_size, window);
         }
-        PreviewContent::Still { png, width, height } => {
-            if *width > 0
-                && *height > 0
-                && let Ok(surface) = decode_still(png)
-            {
+        PreviewContent::Still {
+            surface,
+            width,
+            height,
+        } => {
+            if *width > 0 && *height > 0 {
                 let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
                 let top = Rect::new(
                     fitted.x.floor(),
@@ -1616,7 +1617,7 @@ fn draw_preview_view(
                     fitted.width.round().max(1.0),
                     fitted.height.round().min(view.height),
                 );
-                paint_image(canvas, &surface, top, 1.0);
+                paint_image(canvas, surface.as_ref(), top, 1.0);
             }
         }
     }

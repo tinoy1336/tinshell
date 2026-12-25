@@ -943,6 +943,9 @@ Notes, files, annotate and media:
   width to the card minimum rather than the initial configured width, so
   shrinking repaints at the configured extent. Regression test:
   `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
+  The preview stores the decoded `Rc<ImageSurface>` keyed on the entry's path,
+  size and modification time, so frames reuse it without a PNG encode or decode
+  and a changed entry replaces it.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.

@@ -2,9 +2,10 @@
 //! preview content.
 
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
+use std::rc::Rc;
 
+use cairo::ImageSurface;
 use tinshell_ui::load_still;
 
 use crate::fs::{
@@ -64,7 +65,7 @@ pub struct DetailRow {
 pub enum PreviewContent {
     Empty,
     Still {
-        png: Vec<u8>,
+        surface: Rc<ImageSurface>,
         width: u32,
         height: u32,
     },
@@ -159,17 +160,11 @@ impl PreviewView {
                 Ok(surface) => {
                     let width = surface.width().max(0) as u32;
                     let height = surface.height().max(0) as u32;
-                    let mut png = Vec::new();
-                    let encoded = surface.write_to_png(&mut Cursor::new(&mut png)).is_ok();
-                    if !encoded {
-                        self.content = PreviewContent::Placeholder {
-                            glyph: PREVIEW_GLYPH_IMAGE,
-                            note: "cannot preview",
-                        };
-                        self.details = file_details(&entry.path, kind, None);
-                        return;
-                    }
-                    self.content = PreviewContent::Still { png, width, height };
+                    self.content = PreviewContent::Still {
+                        surface: Rc::new(surface),
+                        width,
+                        height,
+                    };
                     self.details = file_details(&entry.path, kind, Some((width, height)));
                     // A decoded still fills the pane's action slot, matching
                     // the shared media pane that hides the open row.
@@ -534,6 +529,93 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "note" && row.value == "animated — first frame shown")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn still_preview_reuses_decoded_surface_and_evicts_previous_selection() {
+        let dir = scratch("cache");
+        let sample_png = |width: f64, height: f64| {
+            tinshell_ui::HeadlessSurface::render_png(
+                tinshell_ui::RenderTarget::new(width, height, 1.0),
+                |canvas| {
+                    canvas.fill_rect(
+                        tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                        tinshell_draw::Paint::new(0.3, 0.6, 0.9, 1.0),
+                    );
+                },
+            )
+            .unwrap()
+        };
+        let entry_for = |name: &str, bytes: &[u8], modified_ms: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            DirEntry {
+                name: name.into(),
+                display_name: name.into(),
+                path: path.to_string_lossy().into_owned(),
+                kind: crate::fs::EntryKind::File,
+                is_dir: false,
+                is_symlink: false,
+                is_executable: false,
+                hidden: false,
+                size: bytes.len() as u64,
+                modified_ms,
+            }
+        };
+        let first_entry = entry_for("first.png", &sample_png(3.0, 2.0), 1000);
+        let second_entry = entry_for("second.png", &sample_png(5.0, 4.0), 1000);
+        let mut view = PreviewView::new();
+        view.sync_layout(
+            PreviewSession { enabled: true },
+            PreviewSettings {
+                enabled: true,
+                mode: PreviewMode::Pane,
+                width: 260,
+            },
+        );
+        view.follow(Some(&first_entry));
+        let first_surface = match &view.content {
+            PreviewContent::Still {
+                surface,
+                width,
+                height,
+            } => {
+                assert_eq!((*width, *height), (3, 2));
+                surface.clone()
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        };
+        let first_weak = Rc::downgrade(&first_surface);
+        view.follow(Some(&first_entry));
+        match &view.content {
+            PreviewContent::Still { surface, .. } => {
+                assert!(
+                    Rc::ptr_eq(surface, &first_surface),
+                    "same identity keeps the decoded surface"
+                );
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        }
+        drop(first_surface);
+        view.follow(Some(&second_entry));
+        let second_weak = match &view.content {
+            PreviewContent::Still {
+                surface,
+                width,
+                height,
+            } => {
+                assert_eq!((*width, *height), (5, 4));
+                assert!(
+                    first_weak.upgrade().is_none(),
+                    "selection change releases the old surface"
+                );
+                Rc::downgrade(surface)
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        };
+        view.clear();
+        assert!(second_weak.upgrade().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
