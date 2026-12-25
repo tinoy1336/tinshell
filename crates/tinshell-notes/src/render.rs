@@ -1,10 +1,14 @@
 //! Deterministic layout and Cairo/Pango rendering for note windows.
 
+use std::path::{Path, PathBuf};
+
 use cairo::ImageSurface;
 use tinshell_draw::{Canvas, CornerRadii, Frost, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_ui::image::paint_image;
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextEditMenu, TextEditMenuState, UiError};
 
 use crate::editor::NoteEditor;
+use crate::images::{self, IMAGE_BLOCK_MARGIN};
 use crate::style::NotesStyle;
 
 /// Scrollbar track width in logical pixels.
@@ -36,6 +40,7 @@ pub struct NoteRenderInput {
     pub now_ms: u64,
     pub blink_origin_ms: u64,
     pub context_menu: Option<TextEditMenuState>,
+    pub note_path: Option<PathBuf>,
 }
 
 impl NoteRenderInput {
@@ -52,6 +57,7 @@ impl NoteRenderInput {
             now_ms,
             blink_origin_ms: editor.blink_origin_ms(),
             context_menu: editor.context_menu().cloned(),
+            note_path: Some(PathBuf::from(editor.path())),
         }
     }
 }
@@ -228,6 +234,260 @@ fn build_paragraphs(
     (paragraphs, content_height)
 }
 
+/// Pointer hit result for a note viewport point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteHit {
+    Caret(usize),
+    Image { start: usize, end: usize },
+}
+
+struct ImageBlock {
+    start_char: usize,
+    end_char: usize,
+    top: f64,
+    height: f64,
+    rect: Rect,
+    surface: ImageSurface,
+}
+
+enum Block {
+    Text(Paragraph),
+    Image(ImageBlock),
+}
+
+impl Block {
+    fn top(&self) -> f64 {
+        match self {
+            Self::Text(para) => para.top,
+            Self::Image(image) => image.top,
+        }
+    }
+
+    fn height(&self) -> f64 {
+        match self {
+            Self::Text(para) => para.height,
+            Self::Image(image) => image.height,
+        }
+    }
+}
+
+struct BlockLayout {
+    blocks: Vec<Block>,
+    content_height: f64,
+    line_count: usize,
+}
+
+fn build_blocks(
+    canvas: &Canvas,
+    text: &str,
+    style: &NotesStyle,
+    wrap_width: f64,
+    line_height: f64,
+    note_path: Option<&Path>,
+) -> BlockLayout {
+    let mut blocks = Vec::new();
+    let mut resolved = images::resolved_images(note_path, text)
+        .into_iter()
+        .peekable();
+    let mut start_byte = 0usize;
+    let mut start_char = 0usize;
+    let mut top = 0.0;
+    let mut line_count = 0usize;
+    loop {
+        let end_byte = text[start_byte..]
+            .find('\n')
+            .map(|offset| start_byte + offset)
+            .unwrap_or(text.len());
+        let line = &text[start_byte..end_byte];
+        let end_char = start_char + line.chars().count();
+        let take_image = resolved
+            .peek()
+            .is_some_and(|image| image.token_start == start_char && image.token_end == end_char);
+        if take_image {
+            let image = resolved.next().expect("peeked resolved image");
+            let natural_w = f64::from(image.surface.width());
+            let natural_h = f64::from(image.surface.height());
+            let avail = wrap_width.max(0.0);
+            let scale = if avail > 0.0 && natural_w > avail {
+                avail / natural_w
+            } else {
+                1.0
+            };
+            let display_w = (natural_w * scale).max(0.0);
+            let display_h = (natural_h * scale).max(0.0);
+            let height = display_h + 2.0 * IMAGE_BLOCK_MARGIN;
+            let rect = Rect::new(0.0, top + IMAGE_BLOCK_MARGIN, display_w, display_h);
+            blocks.push(Block::Image(ImageBlock {
+                start_char,
+                end_char,
+                top,
+                height,
+                rect,
+                surface: image.surface,
+            }));
+            top += height.round();
+            line_count += 1;
+        } else {
+            let layout = canvas.pango_layout_logical(line, &text_style(style, wrap_width));
+            let height = canvas
+                .layout_metrics(&layout)
+                .logical_height
+                .max(line_height);
+            line_count += layout.lines().len().max(1);
+            blocks.push(Block::Text(Paragraph {
+                layout,
+                start_byte,
+                end_byte,
+                top,
+                height,
+            }));
+            top += height.round();
+        }
+        if end_byte == text.len() {
+            break;
+        }
+        start_byte = end_byte + 1;
+        start_char = end_char + 1;
+    }
+    let content_height = blocks
+        .last()
+        .map(|block| block.top() + block.height())
+        .unwrap_or(line_height);
+    BlockLayout {
+        blocks,
+        content_height,
+        line_count,
+    }
+}
+
+fn selection_rects_blocks(
+    layout: &BlockLayout,
+    text: &str,
+    selection: Option<(usize, usize)>,
+    wrap_width: f64,
+) -> Vec<Rect> {
+    let Some((start_char, end_char)) = selection else {
+        return Vec::new();
+    };
+    if start_char >= end_char {
+        return Vec::new();
+    }
+    let start_byte = char_to_byte(text, start_char);
+    let end_byte = char_to_byte(text, end_char);
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let mut rects = Vec::new();
+    for block in &layout.blocks {
+        match block {
+            Block::Text(paragraph) => {
+                let seg_start_byte = start_byte.max(paragraph.start_byte);
+                let seg_end_byte = end_byte.min(paragraph.end_byte);
+                if seg_end_byte <= seg_start_byte {
+                    continue;
+                }
+                let seg_start = (seg_start_byte - paragraph.start_byte) as i32;
+                let seg_end = (seg_end_byte - paragraph.start_byte) as i32;
+                for line in paragraph.layout.lines().iter() {
+                    let line_start = line.start_index();
+                    let line_length = line.length();
+                    let line_end = line_start + line_length;
+                    if line_end <= seg_start || line_start >= seg_end {
+                        continue;
+                    }
+                    let part_start = seg_start.max(line_start);
+                    let part_end = seg_end.min(line_end);
+                    if part_end <= part_start {
+                        continue;
+                    }
+                    let start_pos = paragraph.layout.index_to_pos(part_start);
+                    let last_pos = paragraph.layout.index_to_pos(part_end - 1);
+                    let x_start = f64::from(start_pos.x()) / scale;
+                    let mut x_end = f64::from(last_pos.x() + last_pos.width()) / scale;
+                    if seg_end > line_end {
+                        x_end = x_end.max((wrap_width - 1.0).max(x_start));
+                    }
+                    let y = paragraph.top + f64::from(start_pos.y()) / scale;
+                    let height = f64::from(start_pos.height()) / scale;
+                    let width = (x_end - x_start).max(0.0);
+                    if width > 0.0 && height > 0.0 {
+                        rects.push(Rect::new(x_start, y, width, height));
+                    }
+                }
+            }
+            Block::Image(image) => {
+                if start_char < image.end_char && end_char > image.start_char {
+                    rects.push(Rect::new(
+                        0.0,
+                        image.top,
+                        image.rect.width.max(0.0),
+                        image.height.max(0.0),
+                    ));
+                }
+            }
+        }
+    }
+    rects
+}
+
+fn caret_rect_blocks(
+    layout: &BlockLayout,
+    text: &str,
+    cursor_char: usize,
+    line_height: f64,
+) -> Rect {
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    let byte = char_to_byte(text, cursor_char);
+    for block in &layout.blocks {
+        match block {
+            Block::Image(image) => {
+                if cursor_char >= image.start_char && cursor_char <= image.end_char {
+                    let x = if cursor_char <= image.start_char {
+                        0.0
+                    } else {
+                        image.rect.width.max(0.0)
+                    };
+                    return Rect::new(x, image.rect.y, CARET_WIDTH, line_height);
+                }
+            }
+            Block::Text(paragraph) => {
+                if byte <= paragraph.end_byte {
+                    let local = byte
+                        .saturating_sub(paragraph.start_byte)
+                        .min(paragraph.end_byte - paragraph.start_byte);
+                    let pos = paragraph.layout.index_to_pos(local as i32);
+                    let x = f64::from(pos.x()) / scale;
+                    let y = paragraph.top + f64::from(pos.y()) / scale;
+                    let height = f64::from(pos.height()) / scale;
+                    return Rect::new(x, y, CARET_WIDTH, line_height.max(height));
+                }
+            }
+        }
+    }
+    layout
+        .blocks
+        .last()
+        .map(|block| match block {
+            Block::Text(paragraph) => {
+                let local = byte
+                    .saturating_sub(paragraph.start_byte)
+                    .min(paragraph.end_byte - paragraph.start_byte);
+                let pos = paragraph.layout.index_to_pos(local as i32);
+                Rect::new(
+                    f64::from(pos.x()) / scale,
+                    paragraph.top + f64::from(pos.y()) / scale,
+                    CARET_WIDTH,
+                    line_height,
+                )
+            }
+            Block::Image(image) => Rect::new(
+                image.rect.width.max(0.0),
+                image.rect.y,
+                CARET_WIDTH,
+                line_height,
+            ),
+        })
+        .unwrap_or(Rect::new(0.0, 0.0, CARET_WIDTH, line_height))
+}
+
 fn selection_rects(
     paragraphs: &[Paragraph],
     text: &str,
@@ -308,6 +568,28 @@ fn metrics_with_canvas(
 ) -> TextMetrics {
     let natural_line_height = line_height_for(canvas, style);
     let caret_height = natural_line_height.ceil();
+    let note_path = input.note_path.as_deref();
+    if images::has_resolved_images(note_path, &input.text) {
+        let layout = build_blocks(
+            canvas,
+            &input.text,
+            style,
+            wrap_width,
+            natural_line_height,
+            note_path,
+        );
+        let selection = selection_rects_blocks(&layout, &input.text, input.selection, wrap_width);
+        let has_selection = input.selection.is_some_and(|(start, end)| start < end);
+        let caret = (input.focused && !has_selection)
+            .then(|| caret_rect_blocks(&layout, &input.text, input.cursor, caret_height));
+        return TextMetrics {
+            content_height: layout.content_height,
+            line_height: natural_line_height,
+            line_count: layout.line_count.max(1),
+            caret,
+            selection,
+        };
+    }
     let (paragraphs, content_height) =
         build_paragraphs(canvas, &input.text, style, wrap_width, natural_line_height);
     let selection = selection_rects(&paragraphs, &input.text, input.selection, wrap_width);
@@ -355,6 +637,16 @@ pub fn clamp_scroll_offset(
     height: f64,
     scroll_offset: f64,
 ) -> f64 {
+    clamp_scroll_offset_in(style, text, None, width, height, scroll_offset)
+}
+
+fn clamp_scroll_offset_text(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
     let (_, viewport) = viewport_rects(width, height, style.padding);
     measure_canvas(|canvas| {
         let line_height = line_height_for(canvas, style);
@@ -365,8 +657,39 @@ pub fn clamp_scroll_offset(
     })
 }
 
+pub(crate) fn clamp_scroll_offset_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    if !images::has_resolved_images(note_path, text) {
+        return clamp_scroll_offset_text(style, text, width, height, scroll_offset);
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let layout = build_blocks(canvas, text, style, viewport.width, line_height, note_path);
+        let max_scroll = (layout.content_height - viewport.height).max(0.0);
+        scroll_offset.clamp(0.0, max_scroll)
+    })
+}
+
 /// Scroll offset that keeps the caret inside the viewport.
 pub fn reveal_caret_offset(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    reveal_caret_offset_in(style, text, None, cursor, width, height, scroll_offset)
+}
+
+fn reveal_caret_offset_text(
     style: &NotesStyle,
     text: &str,
     cursor: usize,
@@ -392,9 +715,49 @@ pub fn reveal_caret_offset(
     })
 }
 
+pub(crate) fn reveal_caret_offset_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+) -> f64 {
+    if !images::has_resolved_images(note_path, text) {
+        return reveal_caret_offset_text(style, text, cursor, width, height, scroll_offset);
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let caret_height = line_height.ceil();
+        let layout = build_blocks(canvas, text, style, viewport.width, line_height, note_path);
+        let caret = caret_rect_blocks(&layout, text, cursor, caret_height);
+        let max_scroll = (layout.content_height - viewport.height).max(0.0);
+        let mut scroll = scroll_offset.clamp(0.0, max_scroll);
+        if caret.y < scroll {
+            scroll = caret.y;
+        } else if caret.y + caret.height > scroll + viewport.height {
+            scroll = caret.y + caret.height - viewport.height;
+        }
+        scroll.clamp(0.0, max_scroll)
+    })
+}
+
 /// Move the caret one visual line up or down, preserving its horizontal
 /// offset where the target line reaches it.
 pub fn visual_caret_move(
+    style: &NotesStyle,
+    text: &str,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    visual_caret_move_in(style, text, None, cursor, width, height, up)
+}
+
+fn visual_caret_move_text(
     style: &NotesStyle,
     text: &str,
     cursor: usize,
@@ -467,8 +830,166 @@ pub fn visual_caret_move(
     })
 }
 
+enum VisualLine {
+    Text {
+        block_index: usize,
+        start: usize,
+        len: usize,
+    },
+    Image {
+        start_char: usize,
+    },
+}
+
+fn visual_caret_move_blocks(
+    layout: &BlockLayout,
+    text: &str,
+    cursor: usize,
+    up: bool,
+) -> Option<usize> {
+    let cursor_byte = char_to_byte(text, cursor);
+    let mut lines = Vec::new();
+    let mut block_line_offsets = Vec::with_capacity(layout.blocks.len());
+    for (block_index, block) in layout.blocks.iter().enumerate() {
+        block_line_offsets.push(lines.len());
+        match block {
+            Block::Text(paragraph) => {
+                let para_lines = paragraph.layout.lines();
+                if para_lines.is_empty() {
+                    lines.push(VisualLine::Text {
+                        block_index,
+                        start: 0,
+                        len: 0,
+                    });
+                } else {
+                    for line in para_lines.iter() {
+                        lines.push(VisualLine::Text {
+                            block_index,
+                            start: line.start_index().max(0) as usize,
+                            len: line.length().max(0) as usize,
+                        });
+                    }
+                }
+            }
+            Block::Image(image) => lines.push(VisualLine::Image {
+                start_char: image.start_char,
+            }),
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let image_block = layout.blocks.iter().enumerate().find_map(|(index, block)| {
+        if let Block::Image(image) = block
+            && cursor >= image.start_char
+            && cursor <= image.end_char
+        {
+            Some(index)
+        } else {
+            None
+        }
+    });
+    let (current_line, x) = if let Some(block_index) = image_block {
+        (block_line_offsets[block_index], 0.0)
+    } else {
+        let current_para_index = layout
+            .blocks
+            .iter()
+            .position(|block| match block {
+                Block::Text(paragraph) => cursor_byte <= paragraph.end_byte,
+                Block::Image(_) => false,
+            })
+            .or_else(|| {
+                layout
+                    .blocks
+                    .iter()
+                    .rposition(|block| matches!(block, Block::Text(_)))
+            })?;
+        let Block::Text(paragraph) = &layout.blocks[current_para_index] else {
+            return None;
+        };
+        let local_byte = cursor_byte
+            .saturating_sub(paragraph.start_byte)
+            .min(paragraph.end_byte - paragraph.start_byte);
+        let mut para_line_index = 0usize;
+        for (index, line) in paragraph.layout.lines().iter().enumerate() {
+            if line.start_index().max(0) as usize <= local_byte {
+                para_line_index = index;
+            }
+        }
+        let pos = paragraph.layout.index_to_pos(local_byte as i32);
+        (
+            block_line_offsets[current_para_index] + para_line_index,
+            f64::from(pos.x()),
+        )
+    };
+    let target_line = if up {
+        current_line.checked_sub(1)?
+    } else {
+        current_line
+            .checked_add(1)
+            .filter(|index| *index < lines.len())?
+    };
+    match lines[target_line] {
+        VisualLine::Image { start_char, .. } => Some(start_char),
+        VisualLine::Text {
+            block_index,
+            start: target_start,
+            len: target_len,
+        } => {
+            let Block::Text(target_para) = &layout.blocks[block_index] else {
+                return None;
+            };
+            let target_pos = target_para.layout.index_to_pos(target_start as i32);
+            let target_y = target_pos.y() + target_pos.height() / 2;
+            let (_inside, index, trailing) =
+                target_para.layout.xy_to_index(x.round() as i32, target_y);
+            let local_text = &text[target_para.start_byte..target_para.end_byte];
+            let mut local = (index.max(0) as usize).min(local_text.len());
+            local = advance_trailing(local_text, local, trailing != 0);
+            let target_end =
+                target_start + target_len.min(local_text.len().saturating_sub(target_start));
+            local = local.clamp(target_start, target_end);
+            let absolute = (target_para.start_byte + local).min(text.len());
+            Some(byte_to_char(text, absolute))
+        }
+    }
+}
+
+pub(crate) fn visual_caret_move_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    cursor: usize,
+    width: f64,
+    height: f64,
+    up: bool,
+) -> Option<usize> {
+    if !images::has_resolved_images(note_path, text) {
+        return visual_caret_move_text(style, text, cursor, width, height, up);
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let layout = build_blocks(canvas, text, style, viewport.width, line_height, note_path);
+        visual_caret_move_blocks(&layout, text, cursor, up)
+    })
+}
+
 /// Map one window-local pointer point to a buffer character index.
 pub fn caret_index_for_point(
+    style: &NotesStyle,
+    text: &str,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<usize> {
+    caret_index_for_point_text(style, text, width, height, scroll_offset, x, y)
+}
+
+fn caret_index_for_point_text(
     style: &NotesStyle,
     text: &str,
     width: f64,
@@ -499,6 +1020,56 @@ pub fn caret_index_for_point(
         local = advance_trailing(local_text, local, trailing != 0);
         let absolute = (paragraph.start_byte + local).min(text.len());
         Some(byte_to_char(text, absolute))
+    })
+}
+
+/// Hit-test a window-local pointer point, returning an image block selection
+/// or a text caret index.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hit_test_point_in(
+    style: &NotesStyle,
+    text: &str,
+    note_path: Option<&Path>,
+    width: f64,
+    height: f64,
+    scroll_offset: f64,
+    x: f64,
+    y: f64,
+) -> Option<NoteHit> {
+    if !images::has_resolved_images(note_path, text) {
+        return caret_index_for_point_text(style, text, width, height, scroll_offset, x, y)
+            .map(NoteHit::Caret);
+    }
+    let (_, viewport) = viewport_rects(width, height, style.padding);
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    measure_canvas(|canvas| {
+        let line_height = line_height_for(canvas, style);
+        let layout = build_blocks(canvas, text, style, viewport.width, line_height, note_path);
+        let max_scroll = (layout.content_height - viewport.height).max(0.0);
+        let scroll = scroll_offset.clamp(0.0, max_scroll);
+        let local_x = (x - viewport.x).max(0.0);
+        let local_y = y - viewport.y + scroll;
+        let block = layout
+            .blocks
+            .iter()
+            .find(|block| local_y < block.top() + block.height())
+            .or_else(|| layout.blocks.last())?;
+        match block {
+            Block::Image(image) => Some(NoteHit::Image {
+                start: image.start_char,
+                end: image.end_char,
+            }),
+            Block::Text(paragraph) => {
+                let rel_y = ((local_y - paragraph.top).max(0.0) * scale) as i32;
+                let rel_x = (local_x * scale) as i32;
+                let (_inside, index, trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
+                let local_text = &text[paragraph.start_byte..paragraph.end_byte];
+                let mut local = (index.max(0) as usize).min(local_text.len());
+                local = advance_trailing(local_text, local, trailing != 0);
+                let absolute = (paragraph.start_byte + local).min(text.len());
+                Some(NoteHit::Caret(byte_to_char(text, absolute)))
+            }
+        }
     })
 }
 
@@ -728,19 +1299,51 @@ pub fn render_note(
         context.rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
         context.clip();
         let natural_line_height = line_height_for(group, style);
-        let (paragraphs, _) = build_paragraphs(
-            group,
-            &input.text,
-            style,
-            viewport.width,
-            natural_line_height,
-        );
-        for paragraph in &paragraphs {
-            group.draw_layout(
-                viewport.x,
-                viewport.y + paragraph.top - scroll,
-                &paragraph.layout,
+        let note_path = input.note_path.as_deref();
+        if images::has_resolved_images(note_path, &input.text) {
+            let layout = build_blocks(
+                group,
+                &input.text,
+                style,
+                viewport.width,
+                natural_line_height,
+                note_path,
             );
+            for block in &layout.blocks {
+                match block {
+                    Block::Text(paragraph) => {
+                        group.draw_layout(
+                            viewport.x,
+                            viewport.y + paragraph.top - scroll,
+                            &paragraph.layout,
+                        );
+                    }
+                    Block::Image(image) => {
+                        let dest = Rect::new(
+                            viewport.x + image.rect.x,
+                            viewport.y + image.rect.y - scroll,
+                            image.rect.width,
+                            image.rect.height,
+                        );
+                        paint_image(group, &image.surface, dest, 1.0);
+                    }
+                }
+            }
+        } else {
+            let (paragraphs, _) = build_paragraphs(
+                group,
+                &input.text,
+                style,
+                viewport.width,
+                natural_line_height,
+            );
+            for paragraph in &paragraphs {
+                group.draw_layout(
+                    viewport.x,
+                    viewport.y + paragraph.top - scroll,
+                    &paragraph.layout,
+                );
+            }
         }
         if !geometry.selection.is_empty() {
             let clip_x0 = viewport.x.max(geometry.card.x + SELECTION_EDGE_INSET);
@@ -845,6 +1448,7 @@ mod tests {
             now_ms: 0,
             blink_origin_ms: 0,
             context_menu: None,
+            note_path: None,
         }
     }
 
@@ -1324,5 +1928,153 @@ mod tests {
         let padded = note_geometry(&base, &frame, 250.0, 250.0);
         assert_eq!(padded.viewport.x, 16.0);
         assert_eq!(padded.viewport.width, 218.0);
+    }
+
+    fn fixture_png(width: i32, height: i32) -> Vec<u8> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
+        {
+            let context = cairo::Context::new(&surface).unwrap();
+            context.set_source_rgb(1.0, 0.0, 0.0);
+            let _ = context.paint();
+        }
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn image_note_fixture(name: &str, width: i32, height: i32) -> (PathBuf, String, usize, usize) {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-render-image-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "").unwrap();
+        let asset = images::save_image_asset(&note, &fixture_png(width, height)).unwrap();
+        let markdown = images::image_markdown("pic", &asset.relative_link);
+        let text = format!("head\n{markdown}\ntail");
+        let start = 5usize;
+        let end = start + markdown.chars().count();
+        (note, text, start, end)
+    }
+
+    #[test]
+    fn image_block_layout_paints_fits_width_and_missing_falls_back() {
+        let style = style();
+        let (note, text, start, end) = image_note_fixture("layout", 100, 50);
+        let mut frame = input(&text);
+        frame.note_path = Some(note.clone());
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert_eq!(geometry.line_count, 3);
+        assert!(geometry.content_height > geometry.line_height * 3.0);
+        frame.selection = Some((start, end));
+        let selected = note_geometry(&style, &frame, 250.0, 250.0);
+        assert_eq!(selected.selection.len(), 1);
+        assert!((selected.selection[0].width - 100.0).abs() < 0.01);
+        assert!((selected.selection[0].height - 58.0).abs() < 0.01);
+        let hit_y = selected.selection[0].y + selected.selection[0].height / 2.0;
+        assert_eq!(
+            hit_test_point_in(
+                &style,
+                &text,
+                Some(note.as_path()),
+                250.0,
+                250.0,
+                0.0,
+                20.0,
+                hit_y,
+            ),
+            Some(NoteHit::Image { start, end })
+        );
+
+        frame.selection = None;
+        frame.cursor = start;
+        let before = note_geometry(&style, &frame, 250.0, 250.0).caret.unwrap();
+        assert_eq!(before.x, selected.viewport.x);
+        frame.cursor = end;
+        let after = note_geometry(&style, &frame, 250.0, 250.0).caret.unwrap();
+        assert!((after.x - (selected.viewport.x + 100.0)).abs() < 0.01);
+
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let first = render_note_png(&style, &frame, target).unwrap();
+        let second = render_note_png(&style, &frame, target).unwrap();
+        assert_eq!(first, second);
+        let mut surface = render_note_surface(&style, &frame, target).unwrap();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let sample_x = (selected.viewport.x + 10.0) as usize;
+        let sample_y = hit_y as usize;
+        let offset = sample_y * stride + sample_x * 4;
+        assert!(data[offset + 2] > 200, "image paint missing at sample");
+
+        let missing = "![pic](gone.png)";
+        let mut missing_frame = input(missing);
+        missing_frame.note_path = Some(note.clone());
+        let mut plain_frame = input(missing);
+        plain_frame.note_path = None;
+        assert_eq!(
+            render_note_png(&style, &missing_frame, target).unwrap(),
+            render_note_png(&style, &plain_frame, target).unwrap()
+        );
+
+        let wide = style.clone();
+        let (wide_note, wide_text, wide_start, wide_end) = image_note_fixture("wide", 400, 100);
+        let mut wide_frame = input(&wide_text);
+        wide_frame.note_path = Some(wide_note.clone());
+        wide_frame.selection = Some((wide_start, wide_end));
+        let wide_geometry = note_geometry(&wide, &wide_frame, 250.0, 250.0);
+        assert!((wide_geometry.selection[0].width - 234.0).abs() < 0.01);
+        assert!((wide_geometry.selection[0].height - 66.5).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(note.parent().unwrap());
+        let _ = std::fs::remove_dir_all(wide_note.parent().unwrap());
+    }
+
+    #[test]
+    fn image_block_vertical_scroll_reveal_and_visual_navigation() {
+        let style = style();
+        let (note, text, start, end) = image_note_fixture("scroll", 100, 400);
+        let mut frame = input(&text);
+        frame.note_path = Some(note.clone());
+        let geometry = note_geometry(&style, &frame, 250.0, 250.0);
+        assert!(geometry.max_scroll > 0.0);
+        let tail_start = end + 1;
+        assert_eq!(
+            visual_caret_move_in(&style, &text, Some(note.as_path()), 4, 250.0, 250.0, false,),
+            Some(start)
+        );
+        assert_eq!(
+            visual_caret_move_in(
+                &style,
+                &text,
+                Some(note.as_path()),
+                end,
+                250.0,
+                250.0,
+                false,
+            ),
+            Some(tail_start)
+        );
+        let scroll = reveal_caret_offset_in(
+            &style,
+            &text,
+            Some(note.as_path()),
+            text.chars().count(),
+            250.0,
+            250.0,
+            0.0,
+        );
+        assert!(scroll > 0.0);
+        assert_eq!(
+            clamp_scroll_offset_in(&style, &text, Some(note.as_path()), 250.0, 250.0, 10_000.0,),
+            geometry.max_scroll
+        );
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let top = render_note_png(&style, &frame, target).unwrap();
+        frame.scroll_offset = scroll;
+        let scrolled = render_note_png(&style, &frame, target).unwrap();
+        assert_ne!(top, scrolled);
+        let _ = std::fs::remove_dir_all(note.parent().unwrap());
     }
 }

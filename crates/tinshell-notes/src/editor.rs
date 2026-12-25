@@ -17,6 +17,7 @@ use crate::history::{
     redo as redo_step, undo as undo_step,
 };
 use crate::history_store;
+use crate::images::{self, ClipboardImage};
 use crate::session::{SessionTracker, run_bounded};
 use crate::state::NotesState;
 use crate::store;
@@ -433,13 +434,45 @@ impl NoteEditor {
 
     /// Delete the current selection and record the edit.
     pub fn delete_selection(&mut self, now_ms: u64) -> bool {
-        if self.torn || !self.buffer.delete_selection() {
+        if self.torn {
+            return false;
+        }
+        if let Some((start, end)) = self.buffer.selection()
+            && images::image_for_selection(Path::new(&self.path), self.buffer.text(), (start, end))
+                .is_some()
+        {
+            return self.delete_image_range(start, end, now_ms);
+        }
+        if !self.buffer.delete_selection() {
             return false;
         }
         self.on_user_edit(now_ms);
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
+    }
+
+    fn delete_image_range(&mut self, start: usize, end: usize, now_ms: u64) -> bool {
+        if self.torn {
+            return false;
+        }
+        let before = self.buffer.text().to_string();
+        let (remove_start, remove_end) =
+            images::image_removal_range(self.buffer.text(), start, end);
+        self.buffer.select_range(remove_start, remove_end);
+        if !self.buffer.delete_selection() || self.buffer.text() == before {
+            return false;
+        }
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        true
+    }
+
+    /// Exact image block currently selected by the buffer.
+    pub fn selected_image_for_copy(&self) -> Option<ClipboardImage> {
+        let selection = self.buffer.selection()?;
+        images::image_for_selection(Path::new(&self.path), self.buffer.text(), selection)
     }
 
     /// Insert clipboard text at the caret and record the edit.
@@ -449,6 +482,61 @@ impl NoteEditor {
         }
         let before = self.buffer.text().to_string();
         self.buffer.insert_str(text);
+        if self.buffer.text() == before {
+            return false;
+        }
+        self.on_user_edit(now_ms);
+        self.arm_save_timer(now_ms);
+        self.reset_blink(now_ms);
+        true
+    }
+
+    /// Save clipboard image bytes in the note sidecar and insert a block image
+    /// markdown line at the caret.
+    pub fn paste_image(&mut self, image: &ClipboardImage, now_ms: u64) -> bool {
+        if self.torn {
+            return false;
+        }
+        let asset = match images::save_image_asset(Path::new(&self.path), &image.bytes) {
+            Ok(asset) => asset,
+            Err(error) => {
+                eprintln!("tinshell-notes: image paste rejected: {error}");
+                return false;
+            }
+        };
+        let markdown = images::image_markdown("image", &asset.relative_link);
+        self.insert_image_block(&markdown, now_ms)
+    }
+
+    fn insert_image_block(&mut self, markdown: &str, now_ms: u64) -> bool {
+        if self.torn || markdown.is_empty() {
+            return false;
+        }
+        let before = self.buffer.text().to_string();
+        let chars: Vec<char> = self.buffer.text().chars().collect();
+        let (start, end) = self
+            .buffer
+            .selection()
+            .unwrap_or((self.buffer.cursor(), self.buffer.cursor()));
+        let start = start.min(chars.len());
+        let end = end.min(chars.len()).max(start);
+        let before_text: String = chars[..start].iter().collect();
+        let after_text: String = chars[end..].iter().collect();
+        let mut insertion = String::new();
+        if !before_text.is_empty() && !before_text.ends_with('\n') {
+            insertion.push('\n');
+        }
+        let prefix_chars = insertion.chars().count();
+        insertion.push_str(markdown);
+        if !after_text.starts_with('\n') {
+            insertion.push('\n');
+        }
+        if self.buffer.splice(start, end, &insertion).is_none() {
+            return false;
+        }
+        let cursor =
+            (start + prefix_chars + markdown.chars().count() + 1).min(self.buffer.char_count());
+        self.buffer.set_cursor(cursor);
         if self.buffer.text() == before {
             return false;
         }
@@ -554,9 +642,11 @@ impl NoteEditor {
         if self.torn || !self.focused {
             return;
         }
-        self.scroll_offset = crate::render::reveal_caret_offset(
+        let note_path = PathBuf::from(&self.path);
+        self.scroll_offset = crate::render::reveal_caret_offset_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             self.buffer.cursor(),
             width,
             height,
@@ -638,7 +728,8 @@ impl NoteEditor {
         true
     }
 
-    /// Place the caret at a window-local pointer point.
+    /// Place the caret at a window-local pointer point. Clicking an image block
+    /// selects its markdown token.
     pub fn click_caret(
         &mut self,
         style: &crate::style::NotesStyle,
@@ -650,16 +741,19 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
-        self.scroll_offset = crate::render::clamp_scroll_offset(
+        let note_path = PathBuf::from(&self.path);
+        self.scroll_offset = crate::render::clamp_scroll_offset_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             width,
             height,
             self.scroll_offset,
         );
-        let Some(index) = crate::render::caret_index_for_point(
+        let Some(hit) = crate::render::hit_test_point_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             width,
             height,
             self.scroll_offset,
@@ -668,9 +762,17 @@ impl NoteEditor {
         ) else {
             return false;
         };
-        self.buffer.set_cursor(index);
-        self.buffer.clear_selection();
-        self.last_caret = index;
+        match hit {
+            crate::render::NoteHit::Caret(index) => {
+                self.buffer.set_cursor(index);
+                self.buffer.clear_selection();
+                self.last_caret = index;
+            }
+            crate::render::NoteHit::Image { start, end } => {
+                self.buffer.select_range(start, end);
+                self.last_caret = self.buffer.cursor();
+            }
+        }
         self.focus_text();
         true
     }
@@ -689,16 +791,19 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
-        self.scroll_offset = crate::render::clamp_scroll_offset(
+        let note_path = PathBuf::from(&self.path);
+        self.scroll_offset = crate::render::clamp_scroll_offset_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             width,
             height,
             self.scroll_offset,
         );
-        let Some(index) = crate::render::caret_index_for_point(
+        let Some(hit) = crate::render::hit_test_point_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             width,
             height,
             self.scroll_offset,
@@ -716,22 +821,41 @@ impl NoteEditor {
         if double_click {
             self.last_click = None;
             self.drag_anchor = None;
-            if let Some((start, end)) = tinshell_ui::word_range_at(self.buffer.text(), index) {
-                self.buffer.select_range(start, end);
-                self.last_caret = self.buffer.cursor();
-            } else {
-                self.buffer.set_cursor(index);
-                self.buffer.clear_selection();
-                self.last_caret = index;
+            match hit {
+                crate::render::NoteHit::Caret(index) => {
+                    if let Some((start, end)) =
+                        tinshell_ui::word_range_at(self.buffer.text(), index)
+                    {
+                        self.buffer.select_range(start, end);
+                        self.last_caret = self.buffer.cursor();
+                    } else {
+                        self.buffer.set_cursor(index);
+                        self.buffer.clear_selection();
+                        self.last_caret = index;
+                    }
+                }
+                crate::render::NoteHit::Image { start, end } => {
+                    self.buffer.select_range(start, end);
+                    self.last_caret = self.buffer.cursor();
+                }
             }
             self.focus_text();
             return true;
         }
         self.last_click = Some((now_ms, x, y));
-        self.buffer.set_cursor(index);
-        self.buffer.clear_selection();
-        self.drag_anchor = Some(index);
-        self.last_caret = index;
+        match hit {
+            crate::render::NoteHit::Caret(index) => {
+                self.buffer.set_cursor(index);
+                self.buffer.clear_selection();
+                self.drag_anchor = Some(index);
+                self.last_caret = index;
+            }
+            crate::render::NoteHit::Image { start, end } => {
+                self.buffer.select_range(start, end);
+                self.drag_anchor = Some(start);
+                self.last_caret = self.buffer.cursor();
+            }
+        }
         self.focus_text();
         true
     }
@@ -752,9 +876,11 @@ impl NoteEditor {
             return false;
         };
         self.last_click = None;
-        let Some(index) = crate::render::caret_index_for_point(
+        let note_path = PathBuf::from(&self.path);
+        let Some(hit) = crate::render::hit_test_point_in(
             style,
             self.buffer.text(),
+            Some(note_path.as_path()),
             width,
             height,
             self.scroll_offset,
@@ -762,6 +888,16 @@ impl NoteEditor {
             y,
         ) else {
             return false;
+        };
+        let index = match hit {
+            crate::render::NoteHit::Caret(index) => index,
+            crate::render::NoteHit::Image { start, end } => {
+                if anchor <= start {
+                    end
+                } else {
+                    start
+                }
+            }
         };
         self.buffer.set_cursor(anchor);
         self.buffer.clear_selection();
@@ -809,9 +945,11 @@ impl NoteEditor {
             && !modifiers.super_key;
         if vertical {
             self.reset_blink(now_ms);
-            let target = crate::render::visual_caret_move(
+            let note_path = PathBuf::from(&self.path);
+            let target = crate::render::visual_caret_move_in(
                 style,
                 self.buffer.text(),
+                Some(note_path.as_path()),
                 self.buffer.cursor(),
                 width,
                 height,
@@ -864,6 +1002,12 @@ impl NoteEditor {
             }
         }
         self.reset_blink(now_ms);
+        if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key {
+            let note_path = PathBuf::from(&self.path);
+            if self.handle_image_key(&note_path, key, modifiers.shift, now_ms) {
+                return NoteKeyAction::Handled;
+            }
+        }
         let before = self.buffer.text().to_string();
         let changed = self.buffer.handle_key(&key, &modifiers);
         if !changed {
@@ -874,6 +1018,44 @@ impl NoteEditor {
             self.arm_save_timer(now_ms);
         }
         NoteKeyAction::Handled
+    }
+
+    fn handle_image_key(&mut self, note_path: &Path, key: Key, shift: bool, now_ms: u64) -> bool {
+        if matches!(key, Key::Backspace | Key::Delete)
+            && let Some((start, end)) = self.buffer.selection()
+            && images::image_for_selection(note_path, self.buffer.text(), (start, end)).is_some()
+        {
+            return self.delete_image_range(start, end, now_ms);
+        }
+        let cursor = self.buffer.cursor();
+        let Some((start, end)) =
+            images::image_range_at_cursor(note_path, self.buffer.text(), cursor)
+        else {
+            return false;
+        };
+        match key {
+            Key::Right if cursor == start => {
+                let changed = self.buffer.move_cursor_to(end, shift);
+                if changed {
+                    self.last_caret = self.buffer.cursor();
+                }
+                changed
+            }
+            Key::Left if cursor == end => {
+                let changed = self.buffer.move_cursor_to(start, shift);
+                if changed {
+                    self.last_caret = self.buffer.cursor();
+                }
+                changed
+            }
+            Key::Backspace if cursor == end && self.buffer.selection().is_none() => {
+                self.delete_image_range(start, end, now_ms)
+            }
+            Key::Delete if cursor == start && self.buffer.selection().is_none() => {
+                self.delete_image_range(start, end, now_ms)
+            }
+            _ => false,
+        }
     }
 
     fn apply_replay(&mut self, text: &str, cursor: usize, now_ms: u64) {
@@ -1017,7 +1199,16 @@ impl NoteEditor {
         let Some(named) = self.named_path.clone() else {
             return false;
         };
-        store::write_note_sync(Path::new(&named), self.buffer.text())
+        let contents = self.buffer.text().to_string();
+        let exported =
+            match images::prepare_export(Path::new(&self.path), Path::new(&named), &contents) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    eprintln!("tinshell-notes: export failed: {error}");
+                    return false;
+                }
+            };
+        store::write_note_sync(Path::new(&named), &exported)
     }
 
     /// Prompt payload for save-as.
@@ -1074,7 +1265,18 @@ impl NoteEditor {
                 let _ = store::ensure_dir(parent);
             }
             let contents = self.buffer.text().to_string();
-            if !store::write_note_async(&self.paths, store, Path::new(&target), &contents) {
+            let exported = match images::prepare_export(
+                Path::new(&self.path),
+                Path::new(&target),
+                &contents,
+            ) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    eprintln!("tinshell-notes: export failed: {error}");
+                    return Some(SaveAsOutcome::Failed);
+                }
+            };
+            if !store::write_note_async(&self.paths, store, Path::new(&target), &exported) {
                 return Some(SaveAsOutcome::Failed);
             }
             self.named_path = Some(target.clone());
@@ -1656,5 +1858,170 @@ mod tests {
         let _ = HistoryStatus::Loaded;
         assert_eq!(css_ease_out(0.0), 0.0);
         assert_eq!(css_ease_out(1.0), 1.0);
+    }
+
+    fn fixture_png(width: i32, height: i32) -> Vec<u8> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn image_paste_creates_sidecar_markdown_and_undo_keeps_assets() {
+        let scratch = scratch("image-paste");
+        let mut editor = editor_at(&scratch, "pic.md", "head");
+        editor.buffer_mut().set_cursor(4);
+        let image = ClipboardImage {
+            bytes: fixture_png(10, 5),
+            format: images::ImageFormat::Png,
+        };
+        assert!(editor.paste_image(&image, 1000));
+        let text = editor.text().to_string();
+        assert!(text.starts_with("head\n![image](pic.assets/image-"));
+        assert!(text.ends_with(".png)\n"));
+        let asset = images::assets_dir_for_note(Path::new(editor.path()));
+        let count = std::fs::read_dir(&asset).unwrap().count();
+        assert_eq!(count, 1);
+        assert_eq!(editor.buffer().cursor(), text.chars().count());
+        assert_eq!(editor.save_deadline(), Some(1400));
+
+        let selection = editor
+            .buffer()
+            .text()
+            .lines()
+            .nth(1)
+            .map(|line| {
+                let start = 5usize;
+                (start, start + line.chars().count())
+            })
+            .unwrap();
+        editor.buffer_mut().select_range(selection.0, selection.1);
+        let copied = editor.selected_image_for_copy().unwrap();
+        assert_eq!(copied.bytes, image.bytes);
+        assert!(editor.delete_selection(1100));
+        assert_eq!(editor.text(), "head\n");
+        assert!(!images::has_resolved_images(
+            Some(Path::new(editor.path())),
+            editor.text()
+        ));
+        assert!(editor.undo(1200));
+        assert!(editor.text().contains("![image](pic.assets/image-"));
+        assert!(images::has_resolved_images(
+            Some(Path::new(editor.path())),
+            editor.text()
+        ));
+        assert_eq!(std::fs::read_dir(&asset).unwrap().count(), 1);
+
+        let bad = ClipboardImage {
+            bytes: b"not an image".to_vec(),
+            format: images::ImageFormat::Png,
+        };
+        let before = editor.text().to_string();
+        assert!(!editor.paste_image(&bad, 1300));
+        assert_eq!(editor.text(), before);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn image_navigation_skips_token_and_backspace_delete_remove_whole_line() {
+        let scratch = scratch("image-keys");
+        let mut editor = editor_at(&scratch, "keys.md", "");
+        let image = ClipboardImage {
+            bytes: fixture_png(8, 4),
+            format: images::ImageFormat::Png,
+        };
+        assert!(editor.paste_image(&image, 1000));
+        let text = editor.text().to_string();
+        assert!(text.starts_with("![image](keys.assets/"));
+        let markdown_len = text.trim_end_matches('\n').chars().count();
+        editor.buffer_mut().set_cursor(0);
+        let mods = Modifiers::default();
+        assert_eq!(
+            editor.handle_key(Key::Right, mods, 1100),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().cursor(), markdown_len);
+        assert_eq!(
+            editor.handle_key(Key::Left, mods, 1200),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.buffer().cursor(), 0);
+        editor.buffer_mut().set_cursor(markdown_len);
+        assert_eq!(
+            editor.handle_key(Key::Backspace, mods, 1300),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "");
+        assert!(editor.undo(1400));
+        assert_eq!(editor.text(), text);
+        editor.buffer_mut().set_cursor(0);
+        assert_eq!(
+            editor.handle_key(Key::Delete, mods, 1500),
+            NoteKeyAction::Handled
+        );
+        assert_eq!(editor.text(), "");
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn image_export_copies_assets_and_rewrites_links_for_save_as_and_ctrl_s() {
+        struct Fake {
+            answer: Option<String>,
+            notified: Vec<String>,
+        }
+        impl NotePrompter for Fake {
+            fn ask_input(&mut self, _prompt: &SaveAsPrompt) -> Option<String> {
+                self.answer.clone()
+            }
+            fn notify_saved(&mut self, target: &str) {
+                self.notified.push(target.to_string());
+            }
+        }
+        let mut scratch = scratch("image-export");
+        let mut editor = editor_at(&scratch, "work.md", "");
+        let first = ClipboardImage {
+            bytes: fixture_png(4, 2),
+            format: images::ImageFormat::Png,
+        };
+        assert!(editor.paste_image(&first, 1000));
+        let target = scratch.dir.join("out/Exported.md");
+        let mut fake = Fake {
+            answer: Some(target.to_string_lossy().into_owned()),
+            notified: Vec::new(),
+        };
+        let outcome = editor.save_as_with(&mut scratch.state, &scratch.store, &mut fake, 1100);
+        assert_eq!(
+            outcome,
+            SaveAsOutcome::Saved(target.to_string_lossy().into_owned())
+        );
+        let exported = std::fs::read_to_string(&target).unwrap();
+        assert!(exported.contains("![image](Exported.assets/image-"));
+        assert!(!exported.contains("work.assets"));
+        let target_assets = images::assets_dir_for_note(&target);
+        assert_eq!(std::fs::read_dir(&target_assets).unwrap().count(), 1);
+
+        let second = ClipboardImage {
+            bytes: fixture_png(6, 3),
+            format: images::ImageFormat::Png,
+        };
+        assert!(editor.paste_image(&second, 1200));
+        assert!(editor.save_named());
+        let exported_again = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            exported_again
+                .matches("![image](Exported.assets/image-")
+                .count(),
+            2
+        );
+        assert_eq!(std::fs::read_dir(&target_assets).unwrap().count(), 2);
+        assert!(
+            std::fs::read_to_string(editor.path()).unwrap().is_empty(),
+            "working note not flushed yet"
+        );
+        editor.teardown(&mut scratch.state, 1300);
+        let working = std::fs::read_to_string(editor.path()).unwrap();
+        assert!(working.contains("![image](work.assets/image-"));
+        let _ = std::fs::remove_dir_all(scratch.dir);
     }
 }

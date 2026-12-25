@@ -1,11 +1,13 @@
 //! Notes app: note windows, session state, edit history, rendering and commands.
 
 pub mod app;
+pub(crate) mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod editor;
 pub mod history;
 pub mod history_store;
+pub(crate) mod images;
 pub mod notes;
 pub mod render;
 pub mod session;

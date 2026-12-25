@@ -8,7 +8,7 @@ use tinshell_app::{
     WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
-use tinshell_paths::Paths;
+use tinshell_paths::{Deployment, Paths};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
 use tinshell_ui::{
     Key, Modifiers, RenderTarget, SystemTextClipboard, TextClipboard, TextEditCommand,
@@ -16,6 +16,7 @@ use tinshell_ui::{
 };
 use tinshell_window::{WindowAppId, WindowSpec};
 
+use crate::clipboard::{ImageClipboard, SystemImageClipboard};
 use crate::commands;
 use crate::config;
 use crate::editor::{
@@ -63,6 +64,7 @@ pub struct NotesApp {
     pub hypr: Box<dyn HyprlandBridge>,
     pub prompter: Box<dyn NotePrompter>,
     pub clipboard: Box<dyn TextClipboard>,
+    image_clipboard: Box<dyn ImageClipboard>,
     pub quit_when_empty: bool,
     pub quit_requested: bool,
     unload_requested: bool,
@@ -76,6 +78,16 @@ impl NotesApp {
         let config = config::open(&env.paths);
         let state = NotesState::for_paths(&env.paths);
         let prompter = RoutePrompter::new(env.paths.home.clone());
+        let image_deployment = if env.paths.deployment == Deployment::Production
+            && env.identity.deployment() == Deployment::Production
+        {
+            Deployment::Production
+        } else {
+            Deployment::Development
+        };
+        if image_deployment != Deployment::Production {
+            eprintln!("tinshell-notes: image clipboard disabled (development-isolation)");
+        }
         let app_id = env.identity.app_id(WindowAppId::Notes);
         let mut app = Self {
             env,
@@ -88,6 +100,7 @@ impl NotesApp {
             hypr: Box::new(SystemHyprland::default()),
             prompter: Box::new(prompter),
             clipboard: Box::new(SystemTextClipboard),
+            image_clipboard: Box::new(SystemImageClipboard::new(image_deployment)),
             quit_when_empty: false,
             quit_requested: false,
             unload_requested: false,
@@ -147,6 +160,11 @@ impl NotesApp {
 
     pub fn set_clipboard(&mut self, clipboard: Box<dyn TextClipboard>) {
         self.clipboard = clipboard;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_image_clipboard(&mut self, image_clipboard: Box<dyn ImageClipboard>) {
+        self.image_clipboard = image_clipboard;
     }
 
     pub fn app_id(&self) -> String {
@@ -563,14 +581,21 @@ impl NotesApp {
         let mut handled = false;
         match command {
             TextEditCommand::Cut => {
-                if let Some(text) = self.windows[index].editor.cut_selection(now_ms) {
+                if let Some(image) = self.windows[index].editor.selected_image_for_copy() {
+                    let _ = self.image_clipboard.write_image(&image);
+                    changed = self.windows[index].editor.delete_selection(now_ms);
+                    handled = changed;
+                } else if let Some(text) = self.windows[index].editor.cut_selection(now_ms) {
                     self.clipboard.write_text(&text);
                     changed = true;
                     handled = true;
                 }
             }
             TextEditCommand::Copy => {
-                if let Some(text) = self.windows[index].editor.selected_text() {
+                if let Some(image) = self.windows[index].editor.selected_image_for_copy() {
+                    let _ = self.image_clipboard.write_image(&image);
+                    handled = true;
+                } else if let Some(text) = self.windows[index].editor.selected_text() {
                     self.clipboard.write_text(&text);
                     handled = true;
                 }
@@ -578,6 +603,9 @@ impl NotesApp {
             TextEditCommand::Paste => {
                 if let Some(text) = self.clipboard.read_text() {
                     changed = self.windows[index].editor.paste_text(&text, now_ms);
+                    handled = changed;
+                } else if let Some(image) = self.image_clipboard.read_image() {
+                    changed = self.windows[index].editor.paste_image(&image, now_ms);
                     handled = changed;
                 }
             }
@@ -1051,7 +1079,8 @@ impl WindowApplication for NotesApp {
                 if let Some(index) = self.window_index(path) {
                     match kind {
                         PointerKind::Press(button) if is_secondary_button(*button) => {
-                            let can_paste = self.clipboard.read_text().is_some();
+                            let can_paste = self.clipboard.read_text().is_some()
+                                || self.image_clipboard.has_image();
                             self.windows[index]
                                 .editor
                                 .open_context_menu(width, height, *x, *y, can_paste);
@@ -1758,6 +1787,180 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "pending body");
         assert!(app.editor_for(&path).unwrap().save_deadline().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct SharedImageClipboard(
+        std::rc::Rc<std::cell::RefCell<crate::clipboard::FakeImageClipboard>>,
+    );
+
+    impl crate::clipboard::ImageClipboard for SharedImageClipboard {
+        fn has_image(&mut self) -> bool {
+            self.0.borrow_mut().has_image()
+        }
+
+        fn read_image(&mut self) -> Option<crate::images::ClipboardImage> {
+            self.0.borrow_mut().read_image()
+        }
+
+        fn write_image(&mut self, image: &crate::images::ClipboardImage) -> bool {
+            self.0.borrow_mut().write_image(image)
+        }
+    }
+
+    fn fixture_png(width: i32, height: i32) -> Vec<u8> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).unwrap();
+        surface.flush();
+        let mut bytes = Vec::new();
+        surface.write_to_png(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn image_paste_copy_cut_delete_and_text_precedence_use_injected_clipboard() {
+        use crate::clipboard::FakeImageClipboard;
+        use crate::images::{ClipboardImage, ImageFormat, MAX_PASTE_BYTES};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = scratch("image-clipboard");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        let text_clipboard = Rc::new(RefCell::new(None::<String>));
+        struct FakeText(Rc<RefCell<Option<String>>>);
+        impl TextClipboard for FakeText {
+            fn read_text(&mut self) -> Option<String> {
+                self.0.borrow().clone()
+            }
+            fn write_text(&mut self, text: &str) {
+                *self.0.borrow_mut() = Some(text.to_string());
+            }
+        }
+        app.set_clipboard(Box::new(FakeText(Rc::clone(&text_clipboard))));
+        let image_state = Rc::new(RefCell::new(FakeImageClipboard {
+            available: Some(ClipboardImage {
+                bytes: fixture_png(8, 4),
+                format: ImageFormat::Png,
+            }),
+            writes: Vec::new(),
+            allow_writes: true,
+        }));
+        app.set_image_clipboard(Box::new(SharedImageClipboard(Rc::clone(&image_state))));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+
+        // Text wins when both flavours are offered.
+        *text_clipboard.borrow_mut() = Some("hello".to_string());
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "hello");
+        assert!(image_state.borrow().writes.is_empty());
+
+        // Image-only selection pastes a markdown block and writes the asset.
+        *text_clipboard.borrow_mut() = None;
+        app.type_note_text(&path, "", 11);
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 20));
+        let patched = app.editor_for(&path).unwrap().text().to_string();
+        assert!(
+            patched.starts_with("hello\n![image]("),
+            "patched: {patched}"
+        );
+        let image_line = patched.lines().nth(1).unwrap();
+        let start = "hello\n".chars().count();
+        let end = start + image_line.chars().count();
+        let assets = crate::images::assets_dir_for_note(Path::new(&path));
+        assert_eq!(std::fs::read_dir(&assets).unwrap().count(), 1);
+
+        // Right-click Paste is enabled for image-only selection.
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x111), 60.0, 40.0));
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let menu = app.windows[0]
+            .editor
+            .context_menu_layout(&style, width, height)
+            .expect("menu open");
+        assert!(menu.rows[2].enabled);
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), 1.0, 1.0));
+
+        // Pointer press on the image block selects its token.
+        let mut input =
+            crate::render::NoteRenderInput::from_editor(app.editor_for(&path).unwrap(), 21);
+        input.selection = Some((start, end));
+        let geometry = crate::render::note_geometry(&style, &input, width, height);
+        let rect = geometry.selection[0];
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Press(0x110),
+                rect.x + 4.0,
+                rect.y + rect.height / 2.0,
+            ),
+        );
+        assert_eq!(
+            app.editor_for(&path).unwrap().buffer().selection(),
+            Some((start, end))
+        );
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Release(0x110),
+                rect.x + 4.0,
+                rect.y + rect.height / 2.0,
+            ),
+        );
+
+        // Copy and Cut of an exact image selection write image bytes, not text.
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Copy, 22));
+        assert_eq!(image_state.borrow().writes.len(), 1);
+        assert!(text_clipboard.borrow().is_none());
+        assert_eq!(
+            image_state.borrow().writes[0].bytes,
+            image_state.borrow().available.as_ref().unwrap().bytes
+        );
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Cut, 23));
+        assert_eq!(image_state.borrow().writes.len(), 2);
+        assert!(text_clipboard.borrow().is_none());
+        assert_eq!(app.editor_for(&path).unwrap().text(), "hello\n");
+        assert!(std::fs::read_dir(&assets).unwrap().count() == 1);
+        assert!(app.editor_for_mut(&path).unwrap().undo(24));
+        assert_eq!(app.editor_for(&path).unwrap().text(), patched);
+
+        // A mixed text+image selection still copies markdown text.
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(start - 1, end);
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Copy, 241));
+        assert_eq!(image_state.borrow().writes.len(), 2);
+        assert!(
+            text_clipboard
+                .borrow()
+                .as_deref()
+                .unwrap()
+                .starts_with('\n')
+        );
+        *text_clipboard.borrow_mut() = None;
+
+        // Delete and large/corrupt payload rejection leave assets intact.
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .select_range(start, end);
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Delete, 25));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "hello\n");
+        assert!(std::fs::read_dir(&assets).unwrap().count() == 1);
+
+        image_state.borrow_mut().available = Some(ClipboardImage {
+            bytes: b"not an image".to_vec(),
+            format: ImageFormat::Png,
+        });
+        let before = app.editor_for(&path).unwrap().text().to_string();
+        assert!(!app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 26));
+        assert_eq!(app.editor_for(&path).unwrap().text(), before);
+        image_state.borrow_mut().available = Some(ClipboardImage {
+            bytes: vec![0u8; MAX_PASTE_BYTES + 1],
+            format: ImageFormat::Png,
+        });
+        assert!(!app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 27));
+        assert_eq!(app.editor_for(&path).unwrap().text(), before);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

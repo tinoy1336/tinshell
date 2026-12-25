@@ -209,7 +209,9 @@ pub fn prune_storage_dir(paths: &Paths, store: &ConfigStore) -> usize {
     files.sort_by_key(|left| left.2);
     let victims = files.len() - max;
     for (path, _, _) in files.iter().take(victims) {
-        let _ = fs::remove_file(path);
+        if fs::remove_file(path).is_ok() {
+            crate::images::remove_assets_for_note(path);
+        }
     }
     victims
 }
@@ -542,5 +544,49 @@ mod tests {
         );
         assert_eq!(read_note(&storage.join("missing.md")), "");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_deletes_sidecar_assets_for_pruned_notes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-store-{}-prune-assets",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = paths_at(&dir);
+        let mut store = crate::config::open(&paths);
+        store.set("storage.maxFiles", serde_json::json!(1)).unwrap();
+        let storage = storage_dir(&paths, &store);
+        fs::create_dir_all(&storage).unwrap();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 2, 2).unwrap();
+        let mut png = Vec::new();
+        surface.write_to_png(&mut png).unwrap();
+
+        let old = storage.join("old.md");
+        fs::write(&old, "old").unwrap();
+        let old_asset = crate::images::save_image_asset(&old, &png).unwrap();
+        let old_assets_dir = crate::images::assets_dir_for_note(&old);
+        let new = storage.join("new.md");
+        fs::write(&new, "new").unwrap();
+        let new_asset = crate::images::save_image_asset(&new, &png).unwrap();
+        let old_time = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let new_time = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
+        for (path, time) in [(&old, old_time), (&new, new_time)] {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_accessed(time).set_modified(time))
+                .unwrap();
+        }
+        assert_eq!(prune_storage_dir(&paths, &store), 1);
+        assert!(!old.exists());
+        assert!(!old_asset.path.exists());
+        assert!(!old_assets_dir.exists());
+        assert!(new_assets_dir_exists(&new));
+        assert!(new_asset.path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn new_assets_dir_exists(note: &Path) -> bool {
+        crate::images::assets_dir_for_note(note).is_dir()
     }
 }
