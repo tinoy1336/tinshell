@@ -7,12 +7,14 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import sys
 import tempfile
 from pathlib import Path
 
 STAMP_VERSION = 1
 EXCLUDED_DIRS = {".git", "target", "node_modules", "__pycache__"}
+USER_CARGO_CONFIG_KEY = "user-cargo-config.toml"
 
 
 def input_files(root: Path) -> list[str]:
@@ -32,12 +34,45 @@ def input_files(root: Path) -> list[str]:
     return sorted(set(files))
 
 
+def user_cargo_config_path() -> Path | None:
+    cargo_home = os.environ.get("CARGO_HOME")
+    if cargo_home:
+        base = Path(cargo_home)
+    else:
+        user = os.environ.get("SUDO_USER")
+        home: Path | None = None
+        if user:
+            try:
+                home = Path(pwd.getpwnam(user).pw_dir)
+            except KeyError:
+                home = None
+        if home is None:
+            try:
+                home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+            except KeyError:
+                home = Path(os.environ.get("HOME", ""))
+        base = home / ".cargo"
+    candidate = base / "config.toml"
+    return candidate if candidate.is_file() else None
+
+
+def stamp_inputs(root: Path) -> list[tuple[str, Path]]:
+    inputs = [(rel, root / rel) for rel in input_files(root)]
+    project_config = root / ".cargo" / "config.toml"
+    if project_config.is_file():
+        inputs.append((".cargo/config.toml", project_config))
+    user_config = user_cargo_config_path()
+    if user_config is not None:
+        inputs.append((USER_CARGO_CONFIG_KEY, user_config))
+    return sorted(inputs, key=lambda item: item[0])
+
+
 def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def build_stamp(root: Path) -> dict:
-    entries = {rel: file_digest(root / rel) for rel in input_files(root)}
+    entries = {rel: file_digest(path) for rel, path in stamp_inputs(root)}
     combined = hashlib.sha256()
     for rel in sorted(entries):
         combined.update(rel.encode("utf-8"))

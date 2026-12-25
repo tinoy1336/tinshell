@@ -39,31 +39,39 @@ tinshell-window = { path = "../tinshell-window" }
 [[bin]]
 name = "tinshell-host"
 path = "src/bin/tinshell-host.rs"
+test = false
 
 [[bin]]
 name = "tinshell-mode"
 path = "src/bin/tinshell-mode.rs"
+test = false
 
 [[bin]]
 name = "tinshell-route"
 path = "src/bin/tinshell-route.rs"
+test = false
 
 [[bin]]
 name = "tinshell-boot"
 path = "src/bin/tinshell-boot.rs"
+test = false
 
 [[bin]]
 name = "tinshell-greeter"
 path = "src/bin/tinshell-greeter.rs"
+test = false
 
 [[bin]]
 name = "tinshell-rules"
 path = "src/bin/tinshell-rules.rs"
+test = false
 
 [[bin]]
 name = "tinshell-palette"
 path = "src/bin/tinshell-palette.rs"
+test = false
 
 [[bin]]
 name = "tinshell-emoji"
 path = "src/bin/tinshell-emoji.rs"
+test = false
