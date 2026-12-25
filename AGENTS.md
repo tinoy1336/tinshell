@@ -1118,8 +1118,11 @@ Dock and applets:
   falling back to the node properties, so Bluetooth sinks map to
   `volumeByType.bluetooth` blue instead of the speaker green.
 - Screengrab settings option rows carry the hovered row flag for every clickable
-  row, so row highlight tracks the same row hit geometry as clicks; inline entry
-  rows brighten only their right-aligned value.
+  row, so row highlight and muted right-hand status labels track the same row
+  hit geometry as clicks; hovered non-active rows paint muted status labels in
+  the menu text colour, active rows keep their active paint, and inline entry
+  rows brighten only their right-aligned value. Save folder renders at the emoji
+  label size, matching the v1 reference.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
   rebase after a missed frame deadline, matching the v1 smoother frame callback
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143

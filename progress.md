@@ -294,8 +294,12 @@
   to `volumeByType.bluetooth` blue. Crate tests cover parser and classifier
   shapes, the volume applet ring and the overflow dial transient.
 - Screengrab hover glow: screengrab settings option rows set the hovered row
-  flag for every clickable row, and pointer hover routes every settings option.
-  Crate tests cover row flags, pixel changes and pointer motion per row.
+  flag for every clickable row, pointer hover routes every settings option, and
+  hovered non-active rows brighten muted right-hand status labels while active
+  rows keep their active paint and inline entry rows brighten only their value.
+  The Save folder label renders at the emoji size like v1, matching the
+  committed reference. Crate tests cover row flags, status-label hover, the row
+  after Save folder, pixel changes and pointer motion per row.
 - Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
   power state while the background mutation is in flight, ignore stale cached
   status polls and mismatched pushed status events until a matching pushed

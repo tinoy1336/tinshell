@@ -136,9 +136,16 @@ Verification run results:
   and
   `tinshell-dock/src/app.rs::overflow_volume_transient_uses_bluetooth_ring_colour`.
 - Screengrab hover glow: every clickable screengrab settings row carries the
-  hovered flag and tracks the row hit geometry. Tests:
-  `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`
-  and `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`.
+  hovered flag and tracks the row hit geometry; hovered non-active rows paint
+  muted right-hand status labels in the menu text colour while active rows keep
+  their active paint and inline entry rows brighten only their right-aligned
+  value. Save folder renders at the emoji size like v1 and matches the committed
+  reference. Tests:
+  `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`,
+  `tinshell-dock/src/menu.rs::screengrab_settings_status_labels_brighten_on_hover`,
+  `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`
+  and
+  `tinshell-dock/src/host.rs::screengrab_settings_row_after_save_folder_glows_without_scrolling`.
 - Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
   power state while the mutation is in flight, ignore stale cached status polls
   and mismatched pushed status events until a matching pushed status confirms

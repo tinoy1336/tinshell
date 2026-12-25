@@ -482,6 +482,7 @@ fn draw_menu_row(
     action: &Option<String>,
     status_role: Role,
     row_hovered: bool,
+    row_active: bool,
     clip_runs: bool,
     spinner_angle: f64,
 ) {
@@ -561,7 +562,11 @@ fn draw_menu_row(
                 4.0
             };
             let right_edge = right - margin_end;
-            let status_colour = colour(config, status_role);
+            let status_colour = if row_hovered && !row_active && status_role == Role::Muted {
+                colour(config, Role::Text)
+            } else {
+                colour(config, status_role)
+            };
             draw_label_centered(
                 canvas,
                 config,
@@ -928,6 +933,7 @@ fn draw_row(
                 action,
                 *status_role,
                 row.hovered,
+                *active,
                 clip_runs,
                 spinner_angle,
             );
@@ -2381,6 +2387,82 @@ mod tests {
                 assert!(
                     row_diff_count(&base_pixels, &hovered_pixels) > 0,
                     "row {index} hover changes painted pixels"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn screengrab_settings_status_labels_brighten_on_hover() {
+        let mut config = DockConfig::default();
+        config.appearance.menu.row_highlight.alpha = 0.0;
+        let plain = screengrab_settings_model(&config, None, None);
+        let save_folder = plain
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, RowKind::Entry { .. }))
+            .expect("save folder entry row");
+        let option_after_save_folder = save_folder + 1;
+        assert!(
+            matches!(
+                plain.rows[option_after_save_folder].kind,
+                RowKind::Menu { .. }
+            ),
+            "clickable option row follows the save folder entry"
+        );
+        let panel = shell_menu_panel(&config, &plain.rows).unwrap();
+        let mut labelled = Vec::new();
+        for (index, (row, binding)) in plain.rows.iter().zip(&plain.bindings).enumerate() {
+            if (binding.body.is_some() || binding.trailing.is_some())
+                && matches!(
+                    row.kind,
+                    RowKind::Menu {
+                        status: Status::Label(_),
+                        ..
+                    }
+                )
+            {
+                labelled.push(index);
+            }
+        }
+        assert!(labelled.contains(&option_after_save_folder));
+        assert!(
+            labelled.len() >= 8,
+            "settings menu exposes labelled options"
+        );
+        for &index in &labelled {
+            let model = screengrab_settings_model(&config, Some(index), None);
+            assert!(model.rows[index].hovered, "row {index} tracks hover");
+            let scroll = index as f64 * ROW_HEIGHT;
+            let base =
+                render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let (width, _, base_pixels) = surface_rgba(&base);
+            let hovered =
+                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let (_, _, hovered_pixels) = surface_rgba(&hovered);
+            let x0 = ((panel.x + panel.width / 2.0) * 2.0).round().max(0.0) as usize;
+            let x1 = ((panel.right() - MENU_PAD) * 2.0).round().max(0.0) as usize;
+            let y0 = ((panel.y + MENU_PAD) * 2.0).round().max(0.0) as usize;
+            let y1 = ((panel.y + MENU_PAD + ROW_HEIGHT) * 2.0).round().max(0.0) as usize;
+            let mut differing = 0;
+            for y in y0..y1.min(592) {
+                for x in x0..x1.min(1120) {
+                    let offset = (y * width as usize + x) * 4;
+                    if base_pixels[offset..offset + 4] != hovered_pixels[offset..offset + 4] {
+                        differing += 1;
+                    }
+                }
+            }
+            let active = matches!(model.rows[index].kind, RowKind::Menu { active: true, .. });
+            if active {
+                assert_eq!(
+                    differing, 0,
+                    "active row {index} keeps its active value paint on hover"
+                );
+            } else {
+                assert!(
+                    differing > 0,
+                    "row {index} right-hand status value brightens on hover"
                 );
             }
         }
