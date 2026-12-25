@@ -37,7 +37,10 @@ pub use geometry::{Insets, Size};
 pub use headless::{HeadlessSurface, RenderTarget, UiError};
 pub use hit::{HitMap, HitRegion, WidgetId};
 pub use icon::{draw_icon, find_icon, find_icon_in};
-pub use image::{ImageError, decode_still, fit_rect, load_still, paint_image, paint_image_region};
+pub use image::{
+    ImageError, decode_still, fit_rect, load_still, paint_image, paint_image_region,
+    try_paint_rgba_gpu,
+};
 pub use input::{
     FocusCycle, InputEffect, InputEvent, InputSource, Key, KeyEvent, Modifiers, PointerButton,
     UiInput,

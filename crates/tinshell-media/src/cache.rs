@@ -2,11 +2,96 @@
 //! shown stills and the preloaded neighbour stay decoded until evicted.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::rc::Rc;
 
 use cairo::ImageSurface;
 
 use crate::window::{STILL_CACHE_MAX, STILL_CACHE_PX};
+
+/// One cached premultiplied frame slot in a media window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSlot {
+    Video,
+    Art,
+    Animation,
+}
+
+/// Identity of one decoded frame for cache reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameKey {
+    pub source: usize,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub owner: u64,
+    pub index: u32,
+}
+
+struct CachedFrameSurface {
+    key: FrameKey,
+    surface: Rc<ImageSurface>,
+}
+
+/// Current premultiplied surface per frame slot. Replacing a slot drops the
+/// previous surface, so memory stays bounded to one frame per slot.
+#[derive(Default)]
+pub struct FrameSurfaceCache {
+    video: Option<CachedFrameSurface>,
+    art: Option<CachedFrameSurface>,
+    animation: Option<CachedFrameSurface>,
+}
+
+impl fmt::Debug for FrameSurfaceCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameSurfaceCache")
+            .field("video", &self.video.as_ref().map(|entry| entry.key))
+            .field("art", &self.art.as_ref().map(|entry| entry.key))
+            .field("animation", &self.animation.as_ref().map(|entry| entry.key))
+            .finish()
+    }
+}
+
+impl FrameSurfaceCache {
+    fn slot_mut(&mut self, slot: FrameSlot) -> &mut Option<CachedFrameSurface> {
+        match slot {
+            FrameSlot::Video => &mut self.video,
+            FrameSlot::Art => &mut self.art,
+            FrameSlot::Animation => &mut self.animation,
+        }
+    }
+
+    /// Return the cached surface for `key`, building it on a miss.
+    pub fn surface(
+        &mut self,
+        slot: FrameSlot,
+        key: FrameKey,
+        build: impl FnOnce() -> Option<ImageSurface>,
+    ) -> Option<Rc<ImageSurface>> {
+        let entry = self.slot_mut(slot);
+        if let Some(cached) = entry.as_ref()
+            && cached.key == key
+        {
+            return Some(Rc::clone(&cached.surface));
+        }
+        let surface = Rc::new(build()?);
+        *entry = Some(CachedFrameSurface {
+            key,
+            surface: Rc::clone(&surface),
+        });
+        Some(surface)
+    }
+
+    pub fn clear_slot(&mut self, slot: FrameSlot) {
+        *self.slot_mut(slot) = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.video = None;
+        self.art = None;
+        self.animation = None;
+    }
+}
 
 /// Still decode failure returned by the app cache helper.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

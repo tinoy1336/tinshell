@@ -1,13 +1,17 @@
 //! Media window kinds, titles, path resolution, rings and per-window state.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use cairo::ImageSurface;
 use tinshell_ui::card::CardKeys;
 use tinshell_ui::{CardKeyBinding, Key, Modifiers};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSizeRules, WindowSpec};
 
 use crate::animated::AnimatedPlayer;
+use crate::cache::{FrameKey, FrameSlot, FrameSurfaceCache};
 use crate::classify::{MediaKind, is_still_image, media_kind};
 use crate::path::{AutofillResult, PathAutofill, expand_path, is_path_shaped};
 use crate::pipeline::{Frame, format_time, is_stream_url};
@@ -262,6 +266,9 @@ pub struct MediaWindowState {
     autofill: PathAutofill,
     home: PathBuf,
     pub animation: Option<AnimatedPlayer>,
+    frame_cache: RefCell<FrameSurfaceCache>,
+    video_serial: u64,
+    art_serial: u64,
     pub prompted: bool,
     pub torn: bool,
     pub hover_name: bool,
@@ -305,6 +312,9 @@ impl MediaWindowState {
             autofill: PathAutofill::new(home.clone()),
             home,
             animation: None,
+            frame_cache: RefCell::new(FrameSurfaceCache::default()),
+            video_serial: 0,
+            art_serial: 0,
             prompted: false,
             torn: false,
             hover_name: false,
@@ -314,6 +324,23 @@ impl MediaWindowState {
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    pub(crate) fn frame_serial(&self, slot: FrameSlot) -> u64 {
+        match slot {
+            FrameSlot::Video => self.video_serial,
+            FrameSlot::Art => self.art_serial,
+            FrameSlot::Animation => 0,
+        }
+    }
+
+    pub(crate) fn cached_frame_surface(
+        &self,
+        slot: FrameSlot,
+        key: FrameKey,
+        build: impl FnOnce() -> Option<ImageSurface>,
+    ) -> Option<Rc<ImageSurface>> {
+        self.frame_cache.borrow_mut().surface(slot, key, build)
     }
 
     pub fn configure(&mut self, width: f64, height: f64, scale: f64) {
@@ -370,6 +397,7 @@ impl MediaWindowState {
         self.img_h = 0;
         self.video_frame = None;
         self.art_frame = None;
+        self.frame_cache.borrow_mut().clear();
         if let Ok(surface) = tinshell_ui::load_still(Path::new(target)) {
             self.img_w = surface.width().max(0) as u32;
             self.img_h = surface.height().max(0) as u32;
@@ -425,6 +453,7 @@ impl MediaWindowState {
             self.zoom = Zoom::Fit;
             self.video_frame = None;
             self.art_frame = None;
+            self.frame_cache.borrow_mut().clear();
             self.time_pos = Some(0.0);
             self.duration = None;
         }
@@ -582,6 +611,8 @@ impl MediaWindowState {
     }
 
     pub fn apply_video_frame(&mut self, frame: Option<Frame>) {
+        self.video_serial = self.video_serial.wrapping_add(1);
+        self.frame_cache.borrow_mut().clear_slot(FrameSlot::Video);
         match frame {
             Some(frame) if frame.width > 0 && frame.height > 0 => {
                 self.vid_w = frame.width;
@@ -593,6 +624,8 @@ impl MediaWindowState {
     }
 
     pub fn apply_art_frame(&mut self, frame: Option<Frame>) {
+        self.art_serial = self.art_serial.wrapping_add(1);
+        self.frame_cache.borrow_mut().clear_slot(FrameSlot::Art);
         match frame {
             Some(frame) if frame.width > 0 && frame.height > 0 => {
                 self.vid_w = frame.width;

@@ -4,8 +4,15 @@
 
 use std::fs;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::{AnimationDecoder, ImageDecoder};
+
+static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_player_id() -> u64 {
+    NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Longest edge an animation frame is scaled to for small inline surfaces.
 pub const FRAME_PX: f64 = 96.0;
@@ -465,6 +472,7 @@ fn read_code(data: &[u8], bit_pos: usize, code_size: u8) -> Option<u16> {
 /// clock; `tick` advances when the accumulated time passes a frame delay.
 #[derive(Debug, Clone)]
 pub struct AnimatedPlayer {
+    id: u64,
     state: AnimatedPlayerState,
     frames: Vec<AnimationFrame>,
     current: usize,
@@ -496,6 +504,7 @@ impl AnimatedPlayer {
             })
             .collect();
         Ok(Self {
+            id: next_player_id(),
             state,
             frames,
             current: 0,
@@ -511,12 +520,18 @@ impl AnimatedPlayer {
         }
         let state = AnimatedPlayerState::new(max_px);
         Ok(Self {
+            id: next_player_id(),
             state,
             frames,
             current: 0,
             elapsed_ms: 0,
             pending_delay_ms: MIN_DELAY_MS,
         })
+    }
+
+    /// Stable identity for per-player frame caches.
+    pub fn identity(&self) -> u64 {
+        self.id
     }
 
     /// Start the clock and paint the first frame immediately.

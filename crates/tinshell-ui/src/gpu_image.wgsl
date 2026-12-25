@@ -19,10 +19,27 @@ fn clamp_index(value: i32, limit: i32) -> i32 {
     return value;
 }
 
+fn premultiply(channel: u32, alpha: u32) -> u32 {
+    return (channel * alpha + 127u) / 255u;
+}
+
 fn load_pixel(x: i32, y: i32, width: i32, height: i32) -> u32 {
     let px = clamp_index(x, width);
     let py = clamp_index(y, height);
-    return source[u32(py * width + px)];
+    let pixel = source[u32(py * width + px)];
+    if params[18] == 0 {
+        return pixel;
+    }
+    let r = pixel & 0xffu;
+    let g = (pixel >> 8u) & 0xffu;
+    let b = (pixel >> 16u) & 0xffu;
+    let a = (pixel >> 24u) & 0xffu;
+    return pack(
+        premultiply(b, a),
+        premultiply(g, a),
+        premultiply(r, a),
+        a,
+    );
 }
 
 fn pack(b: u32, g: u32, r: u32, a: u32) -> u32 {

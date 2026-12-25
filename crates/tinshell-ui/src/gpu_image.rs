@@ -301,6 +301,7 @@ fn sampler_params(
     temp_size: (i32, i32),
     source_size: (i32, i32),
     center: (f64, f64),
+    straight: bool,
 ) -> Option<SamplerParams> {
     if is_pixel_exact(t) {
         return None;
@@ -349,6 +350,7 @@ fn sampler_params(
     header[9] = off_y;
     header[10] = ix;
     header[11] = iy;
+    header[18] = i32::from(straight);
     let mut table = Vec::new();
     match filter {
         Filter::Bilinear => {}
@@ -398,6 +400,16 @@ fn pop_error_scopes(device: &wgpu::Device) -> bool {
     let out_of_memory = block_on(device.pop_error_scope());
     let validation = block_on(device.pop_error_scope());
     internal.is_none() && out_of_memory.is_none() && validation.is_none()
+}
+
+#[derive(Clone, Copy)]
+enum RunSource<'a> {
+    Surface(&'a ImageSurface),
+    Rgba {
+        width: i32,
+        height: i32,
+        bytes: &'a [u8],
+    },
 }
 
 struct DeviceState {
@@ -558,7 +570,7 @@ impl DeviceState {
 
     fn run(
         &mut self,
-        surface: &ImageSurface,
+        source: RunSource<'_>,
         params: &SamplerParams,
         temp_width: i32,
         temp_height: i32,
@@ -569,7 +581,7 @@ impl DeviceState {
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let result = self.run_scoped(surface, params, temp_width, temp_height);
+        let result = self.run_scoped(source, params, temp_width, temp_height);
         let scoped_ok = pop_error_scopes(&self.device);
         if !scoped_ok || self.faulted.load(Ordering::Acquire) {
             self.faulted.store(true, Ordering::Release);
@@ -580,17 +592,27 @@ impl DeviceState {
 
     fn run_scoped(
         &mut self,
-        surface: &ImageSurface,
+        source: RunSource<'_>,
         params: &SamplerParams,
         temp_width: i32,
         temp_height: i32,
     ) -> Option<Vec<u8>> {
-        let source_width = surface.width();
-        let source_height = surface.height();
+        let (source_width, source_height) = match source {
+            RunSource::Surface(surface) => (surface.width(), surface.height()),
+            RunSource::Rgba { width, height, .. } => (width, height),
+        };
+        if source_width <= 0 || source_height <= 0 {
+            return None;
+        }
         let source_len = (source_width as u64)
             .checked_mul(source_height as u64)?
             .checked_mul(4)?;
-        if surface.stride() as u64 != source_width as u64 * 4 {
+        if source_len == 0 {
+            return None;
+        }
+        if let RunSource::Surface(surface) = source
+            && surface.stride() as u64 != source_width as u64 * 4
+        {
             return None;
         }
         let output_len = (temp_width as u64)
@@ -627,16 +649,27 @@ impl DeviceState {
         }
         self.queue.write_buffer(&self.params, 0, &header_bytes);
         let mut write_ok = false;
-        surface
-            .with_data(|data| {
-                if data.len() >= source_len as usize {
+        match source {
+            RunSource::Surface(surface) => {
+                surface
+                    .with_data(|data| {
+                        if data.len() >= source_len as usize {
+                            self.queue
+                                .write_buffer(input, 0, &data[..source_len as usize]);
+                            write_ok = true;
+                        }
+                    })
+                    .ok()?;
+            }
+            RunSource::Rgba { bytes, .. } => {
+                if bytes.len() >= source_len as usize {
                     self.queue
-                        .write_buffer(input, 0, &data[..source_len as usize]);
+                        .write_buffer(input, 0, &bytes[..source_len as usize]);
                     write_ok = true;
                 }
-            })
-            .ok()?;
-        if !write_ok || source_len == 0 {
+            }
+        }
+        if !write_ok {
             return None;
         }
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -764,6 +797,27 @@ pub fn warm_gpu_images() -> bool {
     warm_gpu_images_for(gate())
 }
 
+fn gate_allows(gate: Gate, pixels: i64) -> bool {
+    match gate {
+        Gate::Off => false,
+        Gate::LargeSources => pixels >= MIN_SOURCE_PIXELS,
+        Gate::All => true,
+    }
+}
+
+fn region_pattern_matrix(source: Rect, dest: Rect) -> Matrix {
+    let sx = source.width / dest.width;
+    let sy = source.height / dest.height;
+    Matrix::new(
+        sx,
+        0.0,
+        0.0,
+        sy,
+        source.x - dest.x * sx,
+        source.y - dest.y * sy,
+    )
+}
+
 pub(crate) fn try_paint_region(
     canvas: &Canvas,
     surface: &ImageSurface,
@@ -771,16 +825,27 @@ pub(crate) fn try_paint_region(
     dest: Rect,
     alpha: f64,
 ) -> bool {
-    let gate = gate();
-    if gate == Gate::Off {
-        return false;
-    }
-    if gate == Gate::LargeSources
-        && i64::from(surface.width()) * i64::from(surface.height()) < MIN_SOURCE_PIXELS
-    {
+    if !gate_allows(
+        gate(),
+        i64::from(surface.width()) * i64::from(surface.height()),
+    ) {
         return false;
     }
     try_paint_region_with(canvas, surface, source, dest, alpha, |_| true)
+}
+
+pub(crate) fn try_paint_straight_region(
+    canvas: &Canvas,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dest: Rect,
+    alpha: f64,
+) -> bool {
+    if !gate_allows(gate(), i64::from(width) * i64::from(height)) {
+        return false;
+    }
+    try_paint_straight_region_with(canvas, width, height, rgba, dest, alpha, |_| true)
 }
 
 fn try_paint_region_with(
@@ -791,11 +856,90 @@ fn try_paint_region_with(
     alpha: f64,
     allow: impl FnOnce(&SamplerParams) -> bool,
 ) -> bool {
+    if dest.width <= 0.0 || dest.height <= 0.0 {
+        return false;
+    }
     if surface.format() != Format::ARgb32 {
         return false;
     }
-    let source_width = surface.width();
-    let source_height = surface.height();
+    let pattern_matrix = region_pattern_matrix(source, dest);
+    try_paint_source_with(
+        canvas,
+        PaintSource::Surface(surface),
+        pattern_matrix,
+        dest,
+        alpha,
+        allow,
+        false,
+    )
+}
+
+fn try_paint_straight_region_with(
+    canvas: &Canvas,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dest: Rect,
+    alpha: f64,
+    allow: impl FnOnce(&SamplerParams) -> bool,
+) -> bool {
+    let Some(source_width) = i32::try_from(width).ok() else {
+        return false;
+    };
+    let Some(source_height) = i32::try_from(height).ok() else {
+        return false;
+    };
+    if source_width <= 0 || source_height <= 0 {
+        return false;
+    }
+    let Some(source_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return false;
+    };
+    if rgba.len() < source_len || dest.width <= 0.0 || dest.height <= 0.0 {
+        return false;
+    }
+    let source = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+    let pattern_matrix = region_pattern_matrix(source, dest);
+    try_paint_source_with(
+        canvas,
+        PaintSource::Straight {
+            width: source_width,
+            height: source_height,
+            rgba,
+        },
+        pattern_matrix,
+        dest,
+        alpha,
+        allow,
+        true,
+    )
+}
+
+enum PaintSource<'a> {
+    Surface(&'a ImageSurface),
+    Straight {
+        width: i32,
+        height: i32,
+        rgba: &'a [u8],
+    },
+}
+
+fn try_paint_source_with(
+    canvas: &Canvas,
+    source: PaintSource<'_>,
+    pattern_matrix: Matrix,
+    dest: Rect,
+    alpha: f64,
+    allow: impl FnOnce(&SamplerParams) -> bool,
+    straight: bool,
+) -> bool {
+    let (source_width, source_height) = match source {
+        PaintSource::Surface(surface) => (surface.width(), surface.height()),
+        PaintSource::Straight { width, height, .. } => (width, height),
+    };
     if source_width <= 0 || source_height <= 0 {
         return false;
     }
@@ -813,16 +957,6 @@ fn try_paint_region_with(
     let Ok(inv_ctm) = ctm.try_invert() else {
         return false;
     };
-    let sx = source.width / dest.width;
-    let sy = source.height / dest.height;
-    let pattern_matrix = Matrix::new(
-        sx,
-        0.0,
-        0.0,
-        sy,
-        source.x - dest.x * sx,
-        source.y - dest.y * sy,
-    );
     let transform = Affine::from_matrix(Matrix::multiply(&inv_ctm, &pattern_matrix));
     let (device_x0, device_y0) = transform_point_plain(&ctm, dest.x, dest.y);
     let (device_x1, device_y1) =
@@ -841,13 +975,28 @@ fn try_paint_region_with(
     if i64::from(temp_width) * i64::from(temp_height) > MAX_TEMP_PIXELS {
         return false;
     }
-    let center = transform_point_plain(&ctm, dest.x + dest.width / 2.0, dest.y + dest.height / 2.0);
+    // Cairo converts the pattern matrix relative to the integer extents of
+    // the clipped painted area, which can differ from the fractional rect.
+    let (cx0, cy0, cx1, cy1) = cr.clip_extents().unwrap_or((left, top, right, bottom));
+    let (clip_x0, clip_y0) = transform_point_plain(&ctm, cx0, cy0);
+    let (clip_x1, clip_y1) = transform_point_plain(&ctm, cx1, cy1);
+    let (clip_left, clip_right) = (clip_x0.min(clip_x1), clip_x0.max(clip_x1));
+    let (clip_top, clip_bottom) = (clip_y0.min(clip_y1), clip_y0.max(clip_y1));
+    let ext_left = left.max(clip_left).floor() as i32;
+    let ext_right = right.min(clip_right).ceil() as i32;
+    let ext_top = top.max(clip_top).floor() as i32;
+    let ext_bottom = bottom.min(clip_bottom).ceil() as i32;
+    let center = (
+        f64::from(ext_left + ext_right) * 0.5,
+        f64::from(ext_top + ext_bottom) * 0.5,
+    );
     let Some(params) = sampler_params(
         transform,
         (x0, y0),
         (temp_width, temp_height),
         (source_width, source_height),
         center,
+        straight,
     ) else {
         return false;
     };
@@ -860,8 +1009,20 @@ fn try_paint_region_with(
     let Ok(mut state) = state.lock() else {
         return false;
     };
+    let run_source = match source {
+        PaintSource::Surface(surface) => RunSource::Surface(surface),
+        PaintSource::Straight {
+            width,
+            height,
+            rgba,
+        } => RunSource::Rgba {
+            width,
+            height,
+            bytes: rgba,
+        },
+    };
     let Some(bytes) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.run(surface, &params, temp_width, temp_height)
+        state.run(run_source, &params, temp_width, temp_height)
     }))
     .ok()
     .flatten() else {
@@ -1184,4 +1345,137 @@ mod tests {
             );
         }
     }
+
+    fn straight_rgba(width: i32, height: i32) -> Vec<u8> {
+        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let a = if (x * 7 + y * 3) % 11 == 0 {
+                    128u8
+                } else if (x + y) % 5 == 0 {
+                    200
+                } else {
+                    255
+                };
+                let r = ((x * 13 + y * 5) % 256) as u8;
+                let g = ((x * 3 + y * 17) % 256) as u8;
+                let b = (((x * 11) ^ (y * 9)) % 256) as u8;
+                data.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        data
+    }
+
+    fn premultiplied_rgba_surface(width: i32, height: i32, rgba: &[u8]) -> ImageSurface {
+        let stride = Format::ARgb32.stride_for_width(width as u32).unwrap();
+        let mut data = vec![0u8; stride as usize * height as usize];
+        for index in 0..(width * height) as usize {
+            let source = index * 4;
+            let a = rgba[source + 3];
+            let premultiply = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+            let (r, g, b) = (
+                premultiply(rgba[source]),
+                premultiply(rgba[source + 1]),
+                premultiply(rgba[source + 2]),
+            );
+            let offset = index * 4;
+            if cfg!(target_endian = "little") {
+                data[offset] = b;
+                data[offset + 1] = g;
+                data[offset + 2] = r;
+                data[offset + 3] = a;
+            } else {
+                data[offset] = a;
+                data[offset + 1] = r;
+                data[offset + 2] = g;
+                data[offset + 3] = b;
+            }
+        }
+        ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride).unwrap()
+    }
+
+    fn render_straight(gpu: bool, sw: i32, sh: i32, dest: Rect, scale: f64, alpha: f64) -> Vec<u8> {
+        let rgba = straight_rgba(sw, sh);
+        let surface = premultiplied_rgba_surface(sw, sh, &rgba);
+        let target_width = ((dest.x + dest.width) * scale + 4.0) as i32;
+        let target_height = ((dest.y + dest.height) * scale + 4.0) as i32;
+        let (target, cr) = Canvas::new_surface(target_width, target_height).unwrap();
+        let canvas = Canvas::new(&cr);
+        canvas.clear(crate::Paint::new(0.0, 0.0, 0.0, 0.0));
+        cr.scale(scale, scale);
+        if gpu {
+            assert!(
+                try_paint_straight_region_with(
+                    &canvas,
+                    sw as u32,
+                    sh as u32,
+                    &rgba,
+                    dest,
+                    alpha,
+                    |_| true,
+                ),
+                "straight GPU path declined"
+            );
+        } else {
+            let source = Rect::new(0.0, 0.0, f64::from(sw), f64::from(sh));
+            let pattern = cairo::SurfacePattern::create(&surface);
+            pattern.set_extend(cairo::Extend::Pad);
+            pattern.set_filter(cairo::Filter::Good);
+            pattern.set_matrix(region_pattern_matrix(source, dest));
+            crate::image::paint_pattern(&canvas, &pattern, dest, alpha);
+        }
+        target.flush();
+        let mut bytes = Vec::new();
+        target
+            .with_data(|data| bytes.extend_from_slice(data))
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn straight_rgba_gpu_premultiply_matches_cpu_reference() {
+        if wait_for_device().is_none() {
+            return;
+        }
+        let cases = [
+            (
+                "straight-bilinear",
+                640,
+                480,
+                Rect::new(3.0, 2.0, 500.0, 375.0),
+                2.0,
+                1.0,
+            ),
+            (
+                "straight-convolve",
+                640,
+                480,
+                Rect::new(5.0, 4.0, 333.0, 250.0),
+                2.0,
+                1.0,
+            ),
+            (
+                "straight-alpha",
+                320,
+                240,
+                Rect::new(1.0, 1.0, 300.0, 225.0),
+                2.0,
+                0.5,
+            ),
+            (
+                "straight-up",
+                128,
+                96,
+                Rect::new(3.0, 2.0, 320.0, 200.0),
+                2.0,
+                1.0,
+            ),
+        ];
+        for (name, sw, sh, dest, scale, alpha) in cases {
+            let reference = render_straight(false, sw, sh, dest, scale, alpha);
+            let gpu = render_straight(true, sw, sh, dest, scale, alpha);
+            assert_eq!(reference, gpu, "{name}: premultiplied frame differs");
+        }
+    }
+
 }

@@ -336,6 +336,11 @@
   identity (path, length, modification time) into a per-thread bounded LRU (4
   entries, 64 MiB) reused across lock frames and outputs. Crate tests cover
   cache hits, stale-identity replacement and LRU eviction.
+- Media frame offload: video, album-art and animated frames try
+  `try_paint_rgba_gpu` before the CPU premultiply path, and the CPU fallback
+  caches one premultiplied ARGB32 surface per slot keyed by frame identity and
+  cleared when frames are replaced. Tests cover shader premultiply parity, the
+  integer premultiply formula and frame cache reuse.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries

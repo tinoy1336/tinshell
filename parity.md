@@ -177,6 +177,11 @@ Verification run results:
   identity (path, length, modification time) into a per-thread bounded LRU (4
   entries, 64 MiB) reused across lock frames and outputs. Crate tests cover
   cache hits, stale-identity replacement and LRU eviction.
+- Media frame offload: video, album-art and animated frames try
+  `try_paint_rgba_gpu` before the CPU premultiply path, and the CPU fallback
+  caches one premultiplied ARGB32 surface per slot keyed by frame identity and
+  cleared when frames are replaced. Tests cover shader premultiply parity, the
+  integer premultiply formula and frame cache reuse.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG

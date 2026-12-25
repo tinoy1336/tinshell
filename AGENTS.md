@@ -154,7 +154,9 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
   exactness checks. It reproduces Cairo's default GOOD filter: pixman bilinear
   for scale up to 1.333 and Cairo's separable box convolution for larger
   downscales, including the fixed-point matrix conversion and a 1/256 pixel
-  compositing nudge so Cairo's mask rounding matches a scaled pattern. The
+  compositing nudge so Cairo's mask rounding matches a scaled pattern. It also
+  accepts straight RGBA frames, premultiplying each source pixel in the shader
+  before filtering. The
   shader writes a temporary ARGB32 surface that Cairo composites through the
   normal path. Resident host startup warms the wgpu device and pipelines on a
   background thread, and an eligible image arriving before warm-up completes
@@ -314,6 +316,10 @@ paths, names or machine state.
   carries selection, a configurable mask character and masked rendering.
 - `HeadlessSurface::render` and `render_png` render logical frames at a chosen
   scale to ARGB32 with stable PNG bytes for the pixel harness.
+- `tinshell_ui::image::try_paint_rgba_gpu` uploads straight RGBA bytes and
+  premultiplies each source pixel in the shader before filtering; the GPU
+  pattern-matrix centre uses integer clipped painted extents so fractional
+  destination rectangles and clips match Cairo.
 
 ## Commands and IPC
 
@@ -954,7 +960,10 @@ Notes, files, annotate and media:
 - Media: `open` loads exactly the named file; `ring` is the only folder ring;
   refused targets build no window and add no queue entry. Window titles stay
   `media` or `media-N` matching the cascade rule; natural artwork size does not
-  resize the window.
+  resize the window. Video, album-art and animated frames try
+  `try_paint_rgba_gpu` before the CPU premultiply path; CPU fallback caches one
+  premultiplied ARGB32 surface per slot (video, art, current animation frame)
+  keyed by frame identity and cleared when frames are replaced.
 - Annotate: every open maps one window and registers one editor; every close
   path restores the registry and window list; invalid paths mount nothing.
 

@@ -269,6 +269,19 @@ pub fn paint_image_region(
     paint_pattern(canvas, &pattern, dest, alpha);
 }
 
+/// Paint straight RGBA pixels through the GPU image path when it is enabled
+/// and the frame qualifies. Returns false when the caller must paint on CPU.
+pub fn try_paint_rgba_gpu(
+    canvas: &Canvas,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dest: Rect,
+    alpha: f64,
+) -> bool {
+    crate::gpu_image::try_paint_straight_region(canvas, width, height, rgba, dest, alpha)
+}
+
 pub(crate) fn paint_pattern(
     canvas: &Canvas,
     pattern: &cairo::SurfacePattern,

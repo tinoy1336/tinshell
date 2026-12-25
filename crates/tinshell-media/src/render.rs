@@ -6,10 +6,11 @@ use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, Text
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, fit_rect, paint_image,
+    WidgetId, fit_rect, paint_image, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
+use crate::cache::{FrameKey, FrameSlot};
 use crate::pipeline::Frame;
 use crate::style::MediaStyle;
 use crate::window::{MediaWindowMode, MediaWindowState};
@@ -537,7 +538,15 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
             surface_rect,
         );
         layout.picture = Some(dest);
-        paint_animation_frame(canvas, frame, dest, surface_rect);
+        paint_animation_frame(
+            canvas,
+            state,
+            animation.identity(),
+            animation.current_index(),
+            frame,
+            dest,
+            surface_rect,
+        );
     } else if let Some(still) = input.still {
         let dest = picture_dest(
             f64::from(state.img_w),
@@ -668,6 +677,11 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
         };
         let dest = picture_dest(source_w, source_h, state, surface_rect);
         layout.picture = Some(dest);
+        let slot = if state.video_frame.is_some() {
+            FrameSlot::Video
+        } else {
+            FrameSlot::Art
+        };
         let _ = canvas.context().save();
         canvas.context().rectangle(
             surface_rect.x,
@@ -676,7 +690,7 @@ fn draw_transport(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Me
             surface_rect.height,
         );
         canvas.context().clip();
-        paint_frame(canvas, frame, dest);
+        paint_frame(canvas, state, slot, frame, dest);
         let _ = canvas.context().restore();
     } else if state.placeholder_visible() {
         let placeholder = style_text(input.ui, 56.0, input.style.text, TextStyleWeight::Normal);
@@ -839,23 +853,66 @@ fn premultiplied_surface(width: u32, height: u32, rgba: &[u8]) -> Option<ImageSu
     ImageSurface::create_for_data(data, Format::ARgb32, width as i32, height as i32, stride).ok()
 }
 
-fn paint_frame(canvas: &Canvas, frame: &Frame, dest: Rect) {
-    let Some(surface) = premultiplied_surface(frame.width, frame.height, &frame.rgba) else {
+fn paint_pixels(
+    canvas: &Canvas,
+    state: &MediaWindowState,
+    slot: FrameSlot,
+    key: FrameKey,
+    rgba: &[u8],
+    dest: Rect,
+) {
+    if try_paint_rgba_gpu(canvas, key.width, key.height, rgba, dest, 1.0) {
+        return;
+    }
+    let Some(surface) = state.cached_frame_surface(slot, key, || {
+        premultiplied_surface(key.width, key.height, rgba)
+    }) else {
         return;
     };
-    paint_image(canvas, &surface, dest, 1.0);
+    paint_image(canvas, surface.as_ref(), dest, 1.0);
 }
 
-fn paint_animation_frame(canvas: &Canvas, frame: &AnimationFrame, dest: Rect, viewport: Rect) {
-    let Some(surface) = premultiplied_surface(frame.width, frame.height, &frame.rgba) else {
-        return;
+fn paint_frame(
+    canvas: &Canvas,
+    state: &MediaWindowState,
+    slot: FrameSlot,
+    frame: &Frame,
+    dest: Rect,
+) {
+    let key = FrameKey {
+        source: frame.rgba.as_ptr() as usize,
+        len: frame.rgba.len(),
+        width: frame.width,
+        height: frame.height,
+        owner: state.frame_serial(slot),
+        index: 0,
     };
+    paint_pixels(canvas, state, slot, key, &frame.rgba, dest);
+}
+
+fn paint_animation_frame(
+    canvas: &Canvas,
+    state: &MediaWindowState,
+    owner: u64,
+    index: usize,
+    frame: &AnimationFrame,
+    dest: Rect,
+    viewport: Rect,
+) {
     let _ = canvas.context().save();
     canvas
         .context()
         .rectangle(viewport.x, viewport.y, viewport.width, viewport.height);
     canvas.context().clip();
-    paint_image(canvas, &surface, dest, 1.0);
+    let key = FrameKey {
+        source: frame.rgba.as_ptr() as usize,
+        len: frame.rgba.len(),
+        width: frame.width,
+        height: frame.height,
+        owner,
+        index: index as u32,
+    };
+    paint_pixels(canvas, state, FrameSlot::Animation, key, &frame.rgba, dest);
     let _ = canvas.context().restore();
 }
 
@@ -1460,4 +1517,67 @@ mod tests {
         surface.write_to_png(&mut cursor).unwrap();
         bytes
     }
+
+    #[test]
+    fn premultiplied_surface_uses_integer_premultiply_formula() {
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            rgba: vec![200, 100, 50, 128, 10, 20, 30, 0],
+        };
+        let surface = premultiplied_surface(frame.width, frame.height, &frame.rgba).unwrap();
+        assert_eq!(pixel(&surface, 0, 0), (100, 50, 25, 128));
+        assert_eq!(pixel(&surface, 1, 0), (0, 0, 0, 0));
+
+        let partial = premultiplied_surface(1, 1, &[255, 128, 7, 200]).unwrap();
+        let expected = |channel: u8| ((u32::from(channel) * 200 + 127) / 255) as u8;
+        assert_eq!(
+            pixel(&partial, 0, 0),
+            (expected(255), expected(128), expected(7), 200)
+        );
+    }
+
+    #[test]
+    fn frame_premultiply_cache_reuses_matching_frame_and_rebuilds_after_apply() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut state =
+            MediaWindowState::new(MediaWindowSpec::new(0, 670.0, 380.0), PathBuf::from("/tmp"));
+        state.apply_video_frame(Some(Frame::solid(8, 6, [100, 150, 200, 128])));
+        let builds = Cell::new(0);
+        let key = |state: &MediaWindowState, frame: &Frame| FrameKey {
+            source: frame.rgba.as_ptr() as usize,
+            len: frame.rgba.len(),
+            width: frame.width,
+            height: frame.height,
+            owner: state.frame_serial(FrameSlot::Video),
+            index: 0,
+        };
+        let frame = state.video_frame.as_ref().unwrap();
+        let first_key = key(&state, frame);
+        let build = |frame: &Frame| {
+            builds.set(builds.get() + 1);
+            premultiplied_surface(frame.width, frame.height, &frame.rgba)
+        };
+        let first = state
+            .cached_frame_surface(FrameSlot::Video, first_key, || build(frame))
+            .unwrap();
+        let second = state
+            .cached_frame_surface(FrameSlot::Video, first_key, || build(frame))
+            .unwrap();
+        assert_eq!(builds.get(), 1);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        state.apply_video_frame(Some(Frame::solid(8, 6, [1, 2, 3, 255])));
+        let frame = state.video_frame.as_ref().unwrap();
+        let second_key = key(&state, frame);
+        let third = state
+            .cached_frame_surface(FrameSlot::Video, second_key, || build(frame))
+            .unwrap();
+        assert_eq!(builds.get(), 2);
+        assert!(!Rc::ptr_eq(&first, &third));
+        assert_ne!(pixel(&first, 0, 0), pixel(&third, 0, 0));
+    }
+
 }
