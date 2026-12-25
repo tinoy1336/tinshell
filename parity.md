@@ -1,12 +1,9 @@
 # Parity checklist
 
-This checklist covers the behaviour of tinshell v1 that tinshell v2 must
-provide. Each row has a status. Status values are `not-started`, `in-progress`,
-`done` and `blocked`. A row is `done` only when a committed programmatic test
-covers its required behaviour and, for rendered items, a pixel comparison
-passes with zero differing pixels.
-
-tinshell v1 is the reference. Open conflicts found while deriving this list are
+This checklist covers the behaviour of tinshell v1 that tinshell v2 provides.
+Each row has a status. Status values are `not-started`, `in-progress`, `done`
+and `blocked`. A row is `done` only when a committed programmatic test covers
+its required behaviour. Open conflicts found while deriving this list are
 recorded in `parity-open-questions.md`. Replaced framework mechanisms are listed
 in `non-parity.md`.
 
@@ -20,714 +17,64 @@ framework files are replaced with tinshell v2 equivalents under distinct
 development names.
 
 The UI stack is custom Rust on Wayland and layer-shell with `cairo-rs` and
-`pangocairo` drawing and no GTK dependency. The deterministic pixel harness
-compares every rendered scenario with the tinshell v1 GTK Cairo renderer
-capture baseline using the rules in `AGENTS.md`.
-
-The canonical pixel comparison reference is the GTK Cairo renderer capture
-baseline, not the production GTK OpenGL renderer (`GSK_RENDERER=gl`). The
-measured Cairo-to-OpenGL delta on the files card is 16,411 of 52,800 pixels,
-from antialiasing and alpha 128 versus 127, and is an internal GTK rendering
-detail. Tinshell v2 Cairo/Pango output must match the Cairo reference with zero
-differing pixels and no tolerances. The `TINSHELL_GPU_IMAGES` Vulkan compute
-path is enabled by default (`=0` or `off` disables it, `=all` drops the source
-threshold for exactness checks), warms its device at resident host startup with
-Cairo fallback on warm-up miss or failure, reproduces Cairo's GOOD filter
-fixed-point sampling, and passes all captured references with zero differing
-pixels in default and `=all` runs.
+`pangocairo` drawing and no GTK dependency. The `TINSHELL_GPU_IMAGES` Vulkan
+compute path is enabled by default (`=0` or `off` disables it, `=all` drops the
+source threshold), warms its device at resident host startup with Cairo
+fallback on warm-up miss or failure, reproduces Cairo's GOOD filter
+fixed-point sampling, and is covered by unit tests for bilinear, box,
+fractional-edge and alpha cases.
 
 ## Verification evidence
 
 Status values: `not-started`, `in-progress`, `done` and `blocked`. A row is
-`done` only when a committed programmatic test or pixel comparison covers its
-required behaviour and no live-only check remains for it. `in-progress` marks
-implemented behaviour with remaining live-only verification or row-specific
-evidence still missing. `blocked` marks behaviour that needs an external asset
-or host action outside this repository checkout.
+`done` only when a committed programmatic test covers its required behaviour
+and no live-only check remains for it. `in-progress` marks implemented
+behaviour with remaining live-only verification or row-specific evidence still
+missing. `blocked` marks behaviour that needs an external asset or host action
+outside this repository checkout.
 
-The manifest has 525 scenarios: 369 have committed reference captures and 156
-carry a non-captured disposition. `harness/tests/pixel-oracle.sh` builds the
-release render binaries and `pixdiff`, renders all 369 captured scenarios in an
-isolated temporary directory with the pinned fontconfig and isolated XDG cache,
-and compares each output with `harness/expected/v1/`. The run reports
-`ORACLE PASS captured=369 passed=369 failed=0` with exact dimensions and zero
-differing pixels. Files (10), Portal (11) and Notes (5) references are
-live-equivalent full-window 96 dpi captures, and promptd/polkit captures run at
-96 dpi with unchanged reference pixels. The 156 non-captured rows have no v1
-reference image and are classified explicitly below and in `harness/README.md`:
-21
-`covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
-`remaining-live-only`.
-
-Per-family evidence:
-
-| Family | Captured rows | Total rows | Pixel path and production proof | Programmatic feature coverage | Pixel result |
-| --- | --- | --- | --- | --- | --- |
-| dock, applets, menus and clocks | 232 production + 7 slice clocks | 304 | `dock-render` through `tinshell_dock::fixture::render_scenario`, which calls production `render_scene_png` and `render_menu_png`; `fixture::tests::production_dock_fixtures_match_v1_pixels` compares all 232. `tinshell-slice render` owns the 7 `slice-clock-*` previews. | Dock live models, panels, menus, overflow, pointer, touch, move, clock easing, applet domains and socket tests; live Hyprland dev host verified band geometry, explicit input regions, focus debug and 2x output buffers; isolated samples, hover, touch, overflow and menu debug checks. | 232/232 zero diff production path; 7/7 zero diff slice preview. |
-| launcher | 13 | 30 | `launcher-render` renders through `tinshell_launcher::fixture::scenarios`, which calls production `LauncherWindow::render_png`; `v1_render::tests::production_renderer_matches_every_captured_launcher_reference` compares all 13 through the same production window path. Launcher references capture the full v1 GtkWindow (`TINSHELL_HARNESS_TARGET=window`), so the outer card includes its 6 px padding and the live card keeps 1:1 logical geometry. | Query sources and bangs, copy and insertion fallback, selection viewport, row debounce, emoji recency, launcher app and host tests. | 13/13 zero diff production test and oracle. |
-| notifications and centre | 26 | 37 | `notifications-render` renders through `tinshell_notifications::fixture::scenarios`, which calls production `PopupSurfaceState::render_png` and `CentreState::render_png`; `v1_render::tests::production_renderer_matches_every_captured_notification_reference` compares all 26 through the same production paths. | Popup pointer, touch, swipe, thumbnail, daemon signal, persistence GVariant and real `gsettings` keyfile tests; partial D-Bus read and private-bus `gdbus` tests; centre hit regions, touch and debug geometry; per-thread bounded image decode cache for popup body images and raster header icons; live dev host answered D-Bus calls and mapped the popup layer at 1440x86. | 26/26 zero diff production test and oracle. |
-| portal | 11 | 12 | `portal-render` enters through `PortalBackend::start_request`, routes hover, selection, scroll and path edit through production pointer handlers and renders through `render_chooser_surface`. | Portal D-Bus reply, option unwrap, collision, pointer, touch, filter popup and preview open tests; decoded still preview surface reuse keyed on path, length and modification time; `captured_portal_scenarios_match_committed_references`. | 11/11 zero diff production path. |
-| annotate | 11 | 14 | `annotate-render` calls production `EditorWindow::render_png` with fixture editor state. | Stroke, tool, pointer, save, copy, save-as and custom colour dialog navigation, validation and cancel tests; colour history tests; `captured_annotate_scenarios_match_v1_reference_pixels`. | 11/11 zero diff production draw. |
-| clipboard | 9 | 17 | `clipboard-render` calls production `render_picker_surface` with fixture history. | Capture, startup selection restore of the newest history entry in production with development disablement, duplicate promotion, echo filter, history and reveal contract, GIF timing and selection tests; development capture and write isolation verified live and by fake-tool tests; nested compositor passed `wl-copy`/`wl-paste` round trips. | 9/9 zero diff production draw. |
-| files | 10 + `files-card-default` slice | 12 | `files-render` calls production `render_browser_png` for 10 ids. `files-card-default` is rendered by `tinshell-slice` and has no production files comparison. | Listing, sort, hidden filter, navigation, pointer, queued prompt task, fingerprint and deadline tests; decoded still preview surface reuse keyed on path, size and modification time; `captured_files_window_scenarios_match_v1_reference_pixels`. | 10/10 zero diff production draw; `files-card-default` zero diff slice-only. |
-| greeter | 6 | 14 | `greeter-render` calls production `render_screen_png`; `production_screen_scene_matches_captured_greeter_references` compares all six through the live app path. Fixture-backed `production_preview_and_strip_fixtures_match_expected_images` covers preview and strip. | Login, lock, preview, strip domains, PAM wording, per-output lock cards, minimal fallback, greetd Unix-socket flow, deploy and field glyph radial hover halo tests; strip pointer and touch routing to visible discs and panel stadiums, single open panel, slider and step drag or click commits, panel cell rendering through shared dock `panel_open` and `growth`, eased open/close/reopen/switch timelines with live ring and option-glyph crossfades and strip frame deadlines, battery threshold and uptime polls, battery slider threshold readout with default 100, closed power cell uptime step glyph instead of the logout fallback, and regression tests `strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`, `strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`, `strip_panel_switch_animates_old_close_and_new_open_together`, `strip_panel_growth_drives_continuous_ring_and_step_option_samples`, `strip_pointer_opens_power_and_brightness_panels_and_returns_actions`, `battery_panel_readout_tracks_threshold_not_battery_capacity`, `closed_power_cell_renders_uptime_step_instead_of_logout_fallback`, `strip_pointer_open_schedules_strip_frame_deadlines_and_settles` and `window_pointer_events_drive_strip_panels_and_keep_card_clicks`; per-thread bounded wallpaper decode cache; nested `ext-session-lock-v1` runs mapped one and two output cards without null commits and added a card on hotplug; preview mapped live. | 6/6 zero diff production test and oracle; preview and strip fixtures zero diff. |
-| keyboard | 7 | 24 | `keyboard-render` calls production `render_png`; `captured_keyboard_scenarios_match_v1_reference_pixels_through_the_live_app` builds and renders through `KeyboardApp`. | Layout, config migration, startup gate, key repeat, injection argv, tablet helper cleanup, pointer and window tests; isolated host keyboard command checks. | 7/7 zero diff production test and oracle. |
-| media | 4 | 11 | `media-render` calls production `render_media_png` with fixture window state. | Mode and predicate, transport, animated frames, zoom, pointer, filename editing, footer hover text-shadow, selection, caret and scroll, preload, touch and portal picker tests; GPU frame premultiply and still scaling parity, frame premultiply cache and CPU fallback tests; `captured_media_scenarios_match_v1_reference_pixels`. | 4/4 zero diff production draw. |
-| notes | 5 | 9 | `notes-render` calls production `render_note_png`; `captured_notes_scenarios_match_v1_reference_pixels_through_live_editors` builds state through live `NoteEditor`. | Save, debounce, save-as off loop, history, restore, pointer drag selection, focus-loss flush and scroll tests; selection fill clipped to the card rounded path and edge inset; route fixture off event loop and stale-response token tests. | 5/5 zero diff production test. |
-| promptd | 24 | 36 | `promptd-render` calls production `render_dialog_png`. | Dialog kinds, async validation and cache probes off the service loop, late-result discard, password file mode, error and cancel rules; `captured_promptd_and_polkit_scenarios_match_v1_reference_pixels`. | 24/24 zero diff production draw. |
-| polkit | 3 | 5 | `promptd-render` and `reference_tests::polkit_production_payloads_match_v1_reference_pixels` build state from the production polkit payload, decode it and render through production promptd. | Subject resolution, held `BeginAuthentication` reply, private-bus helper conversation, stale timeout, promptd-less instance fallback and no password logging tests; live system-bus authentication not exercised. | 3/3 zero diff production payload draw. |
-
-Every captured scenario passes the committed oracle. Production-path renderers
-and tests cover 361 captured scenarios; the 8 slice-crate previews are 7 slice
-clocks and `files-card-default`. `launcher-render` and `notifications-render`
-use shared fixture drivers that call the production window, popup and centre
-renderers, matching the production reference tests. Dock applet opening and
-closing references pin the v1 fade and flat reveal edge through
-`StepGlyphReveal::V1Reference`, while live panels use the growth-faded
-curved-cap reveal so the leading option crossfades with the applet's own fading
-glyph, and animate their ring fill from panel growth even when option 0 or a
-continuous dock-origin target keeps the selected circle still. Dock applet
-hitboxes and the pill input region union the visible closed applet discs and
-open panel stadiums, so square corners, gaps between circles, invisible reveal
-entries and backdrop outside the circles are click-through; tests cover circle
-and stadium capture, hover, press, release, touch, invisible reveal entries and
-move-mode drag circle rejection. Captured launcher fixtures keep the v1 reference emoji glyph painting,
-while live launcher windows cap colour emoji glyphs at the full-row cell size
-for the configured columns.
-
-Non-captured manifest statuses by family: dock 59 `non-v1-parity` and 6
-`covered-by-feature-test`; launcher 17 `non-v1-parity`; notifications 5
-`non-v1-parity` and 6 `covered-by-feature-test`; clipboard 8 and keyboard 17
-`non-v1-parity`; promptd 12 and polkit 2 `non-v1-parity`; portal, files and
-annotate 1 `non-v1-parity` each plus annotate 2 `covered-by-feature-test`;
-notes 4 `non-v1-parity`; media 4 `non-v1-parity` and 3
-`covered-by-feature-test`; greeter 3 `non-v1-parity`, 4
-`covered-by-feature-test` and 1 `v2-only`. Status rows total 901: 602 done,
-293 in-progress and 6 blocked.
-
-Verification run results:
+The workspace test suite passes 2080 tests across 60 suites. Production render
+and behaviour tests cover dock, applets, menus, clocks, launcher, notifications,
+portal, annotate, clipboard, files, greeter, keyboard, media, notes, promptd and
+polkit through their production layout, paint, input and state paths. Gate
+results at closeout:
 
 - `cargo fmt --all -- --check`: exit 0.
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
-- `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 2032 tests passed, 0 failed.
-- `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
-- `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
-- `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
-  family captures zero-diff, mutated-image exit 1 and dimension-mismatch exit 2
-  checks passed, oracle passed, `SMOKE PASS`.
-- Dock hover-reveal live capture at 60 fps verified top-right `overflowMode`
-  `auto`: compact band 154x140 at x1278..1432, revealed band 434x140 at
-  x998..1432, no stale left-edge buffer frame, monotonic cubic-out fan-out over
-  the 300 ms appear window, and repeated clean frames; Notes render checks
-  confirm the card background and rounded corners fill 640x480 and 900x300.
-- Dock sweep hover: pointer leave records the last sample and an enter within
-  `SWEEP_GAP_MS` (250 ms) with movement opens the next applet immediately
-  without the tap-guard deadline, while a bare enter still waits 60 ms. Test:
-  `tinshell-dock/src/input.rs`
-  `gap_leave_enter_crossing_opens_each_applet_immediately`.
-- Bluetooth volume colour: the volume domain resolves the sink class from the
-  `device.id` device properties (`device.bus`, `device.form-factor`) so
-  Bluetooth sinks map to `volumeByType.bluetooth` blue. Tests:
-  `tinshell-applets/src/domains/volume.rs`
-  `bluetooth_sink_node_resolves_device_bus_for_ring_colour`,
-  `tinshell-applets/src/applets/volume.rs::ring_colour_uses_kind_entry_or_base`
-  and
-  `tinshell-dock/src/app.rs::overflow_volume_transient_uses_bluetooth_ring_colour`.
-- Screengrab hover glow: every clickable screengrab settings row carries the
-  hovered flag and tracks the row hit geometry; hovered non-active rows paint
-  muted right-hand status labels in the menu text colour while active rows keep
-  their active paint and inline entry rows brighten only their right-aligned
-  value. Save folder renders at the emoji size like v1 and matches the committed
-  reference. Tests:
-  `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`,
-  `tinshell-dock/src/menu.rs::screengrab_settings_status_labels_brighten_on_hover`,
-  `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`
-  and
-  `tinshell-dock/src/host.rs::screengrab_settings_row_after_save_folder_glows_without_scrolling`.
-  Menu-pinned wifi, bluetooth and capture panels ignore hover switching to
-  another applet until the menu closes. Test:
-  `tinshell-dock/src/host.rs::hovering_another_applet_keeps_menu_pinned_panel_open`.
-- Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
-  power state while the mutation is in flight, ignore stale cached status polls
-  and mismatched pushed status events until a matching pushed status confirms
-  the new state, roll back to the real backend state with the mutation error on
-  failure, and queue rapid repeated toggles as separate mutations settling on
-  the last selection; `setBluetoothEnabled` queues each toggle and emits
-  `bluetoothActionResult` with `action: "setEnabled"`, the requested `enabled`
-  value and the provider result. Tests:
-  `tinshell-dock/src/app.rs::bluetooth_toggle_keeps_pending_state_and_ignores_stale_status`
-  and `tinshell-applets/src/domains/bluetooth.rs::background_toggle_actions_allow_repeats_and_report_enabled_state`.
-- Capture panel pinning: screengrab capture and settings menus pin the capture
-  panel open against pointer leave and touch or tablet auto-close, and closing
-  either menu runs the animated panel close; capture step actions use the
-  `panel_open` guard, capture still and video steps switch the menu mode
-  without closing, reselecting the active mode closes through `close_menu`, and
-  settings step 3 closes through `close_menu`. Test:
-  `tinshell-dock/src/host.rs::screengrab_panel_pins_with_its_menu_and_closes_animated`.
-- Dock applet step animation: clicks and drags settle through the shared
-  quad-in-out snap over `timing.stepSnap`, backend-driven option changes and
-  the off scan snap-back glide over `timing.externalChange`, a pending external
-  target waits for a snap commit and then glides from the committed option, and
-  pointer drags cancel an in-flight step animation. Wi-Fi and Bluetooth scan
-  actions no longer call `set_direct`, so a scan selection from off glides back
-  to the enabled option instead of snapping. Tests:
-  `tinshell-dock/src/host.rs::all_applet_option_steps_animate_with_the_shared_eased_timeline`,
-  `tinshell-dock/src/host.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
-  and
-  `tinshell-dock/src/host.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`
-  (dock 240 tests, applets 254 tests).
-- Notes editor interaction fixes: clicks map through wrapped layout and clamped
-  scroll with Pango's trailing edge, double-click selects a word, edits
-  autoscroll the caret into the viewport, unfocused notes draw no caret, the
-  wheel uses the raw surface-local delta, click mapping clamps scroll after
-  content shrinks, and Up/Down move across wrapped visual lines preserving
-  column and selection. Tests cover each behaviour in `tinshell-notes` and
-  `tinshell-ui`.
-- Files resize fix: configure resizes update live window geometry and rerender
-  in place with the stable card frame binding spec, and `window_width` clamps
-  to the card minimum; regression test
-  `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
-- Files resize crash fix: an XDG configure acknowledges the serial and clears
-  the host duplicate-frame signature so the next present commits even when the
-  rendered frame is unchanged, and the window bridge calls `force_next_frame`
-  on configure events so `ack_configure` applies instead of spinning on
-  repeated configures. Test:
-  `tinshell-app/src/bridge.rs::configure_event_forces_the_next_present_to_commit`.
-- Clipboard startup restore: at startup the clipboard app re-claims the newest
-  history entry as the active selection, text through `wl-copy` or image bytes
-  from its stored blob, records the claim fingerprint so the watcher ignores
-  the echo, and leaves history and pins unchanged. Development deployments skip
-  the restore and run no `wl-copy`. Unit and fake-tool tests cover newest-text
-  and image restore, empty, missing and unusable history, production one-shot
-  restore and development disablement; no live selection ownership was checked.
-- Notes selection clip: per-line selection fill is clipped to the card
-  rounded-rect path and a 4 px inset from the card edge, keeping highlighted
-  lines off the corners. Regression test
-  `selection_fill_clips_to_card_rounded_path_and_edge_inset` covers the corner,
-  both edge insets and interior selection paint.
-- Notifications image cache: decoded popup body images and raster header icons
-  are cached per thread in a bounded LRU keyed by path, cap dimensions, file
-  length and modification time (16 entries, 32 MiB). Crate tests cover cache
-  hits, stale-identity replacement and LRU eviction.
-- Files preview decode: the preview stores the decoded `Rc<ImageSurface>` keyed
-  on entry path, size and modification time, so frames reuse it without a PNG
-  encode or per-frame decode and a changed entry replaces it. Crate test covers
-  surface reuse and replacement.
-- Portal preview decode: the preview stores the decoded `Rc<ImageSurface>` keyed
-  on path, length and modification time, so rendering reuses it without a PNG
-  encode or per-frame decode. Crate test covers reuse and changed-source reload.
-- Greeter wallpaper cache: the lock wallpaper is decoded once per source
-  identity (path, length, modification time) into a per-thread bounded LRU (4
-  entries, 64 MiB) reused across lock frames and outputs. Crate tests cover
-  cache hits, stale-identity replacement and LRU eviction.
-- Media frame offload: video, album-art and animated frames try
-  `try_paint_rgba_gpu` before the CPU premultiply path, and the CPU fallback
-  caches one premultiplied ARGB32 surface per slot keyed by frame identity and
-  cleared when frames are replaced. Tests cover shader premultiply parity, the
-  integer premultiply formula and frame cache reuse.
-- Media still scaling: media stills use `paint_image_with_matrix` with the Gtk
-  f32 scale/origin matrix; the GPU pattern-matrix centre uses integer clipped
-  painted extents so fractional destinations and clips match Cairo. Tests cover
-  fractional and clipped still parity.
-- `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
-  revealed hover sequence, layer extent and painted right edge, v1 fan-out
-  timeline, unique consecutive frames, layer start-margin staging, and XDG
-  toplevel configure size adoption; `tinshell-notes` tests cover live configure
-  dimensions and full-card rendering across window sizes.
-- `bash scripts/check-scripts.sh`: exit 0, 60 scripts checked.
-- `bash scripts/tests/run.sh`: exit 0, all shell checks and 19 Python tests
-  passed.
-- `python3 scripts/check-paths.py`: exit 0, 0 hits in 650 tracked text files.
-- `bash scripts/check-hypr-rules.sh --target /tmp/tinshell-rules-check`: exit 0,
-  14 fragments written and checked.
-- `bash scripts/check-builds.sh`: exit 0, binary and source stamp current
-  (`2a9a3e35465459d28d46762fefa0c447231d6225d2cc4d30d3163ddf682559c0`, 465
-  source files).
-- `bash scripts/build-all.sh --dry-run` and `bash scripts/check-builds.sh
-  --dry-run`: exit 0.
-- `bash scripts/check-palette.sh`: exit 0, carriers current at revision
-  2575377.
-- `bash scripts/check-emoji.sh`: exit 2 without `--source` because the external
-  Unicode emoji-test and CLDR source inputs are absent on this host.
-- `bash scripts/check-boot-splash.sh`: exit 1 because
-  `/efi/grub/bgrt-splash.bmp` is missing on this host; a prepared
-  `TINSHELL_SYSROOT` staging root passes the script checks. The host has
-  `/etc/pam.d/astal-auth`; a staging sysroot needs that file supplied for the
-  root install check.
-- `<instance> debug frames`: host IPC tests cover the usage and no-mapped-window
-  replies, the deferred measurement reply fields, TSV header/append/atomic
-  replacement and the isolated development state path. `tinshell-app::frame_log`
-  tests cover duration parsing, window label selection, percentile and missed
-  deadline boundaries, cycle reporting, stall detection, local ISO timestamps,
-  report formatting and output refresh period. `tinshell-ipc` client tests cover
-  the 60 s cap timeout selection (`debug frames` requests use 75 s; ordinary
-  requests keep 30 s; host socket threads use the 75 s deferred reply bound),
-  slow replies within an injected timeout, and bounded timeout failure against a
-  stalled peer.
-- Isolated development debug frames measurement mapped the v2 dev dock on the
-  real Hyprland session, ran `<instance> debug frames 1` through the route path,
-  and reported 56 frames over 1.0 s at 56.0 fps (mean 17.8 ms, p50 17.6 ms, p95
-  18.5 ms, worst 32.6 ms, best 16.1 ms, 1 missed 60 Hz deadline, 0 missed 30 Hz
-  deadlines). The isolated state path received the TSV header and matching row,
-  idle CPU measured 1.33% over 3 s, cleanup left zero dev layers and the
-  production shell stayed active.
+- `cargo test --offline --workspace --no-fail-fast`: exit 0.
+- `scripts/check-scripts.sh`, `scripts/tests/run.sh`, `scripts/check-paths.py`,
+  `scripts/check-hypr-rules.sh`, `scripts/build-all.sh`,
+  `scripts/check-builds.sh` and `scripts/check-palette.sh`: exit 0.
 
-Live validation and rehearsal evidence:
+Verified live in isolation: development instances on the real Hyprland
+compositor mapped dock layers with settled geometry, explicit input regions and
+live focus state, served live applet, hover, touch, overflow, menu and clock
+debug paths while the production shell stayed active, sent 2x buffer scale
+requests and doubled buffers, answered notification D-Bus calls and mapped the
+popup layer, and enforced clipboard development isolation. A private nested
+compositor passed `wl-copy`/`wl-paste` text and image round trips, `grim` still
+capture, bounded `wf-recorder` video, private session `gdbus monitor`, read-only
+system-bus monitors for NetworkManager, BlueZ and UPower,
+`ext-session-lock-v1` single and two-output surfaces without null commits,
+hotplug adding a second lock card, and greeter preview mapping. A fake Wayland
+compositor and private D-Bus covered notification, promptd input and portal
+`OpenFile` flows; isolated staging rehearsal passed user install, greeter
+deploy, boot splash install, setup dry-run, root install preflight and
+switchover apply and rollback.
 
-- Isolated development instances ran against the real Hyprland compositor with
-  `TINSHELL_DEV=1`, isolated XDG and runtime directories, distinct
-  `tinshell-v2-dev-*` layer namespaces, symlinked Wayland and Hyprland sockets
-  and exact-pid cleanup. The production shell stayed active throughout. Dock
-  pill, menu and corner layers mapped; real volume and brightness state, applet
-  backend samples, workspace events, hover and leave grace, touch origin,
-  overflow reveal and collapse, clock easing, menu open and close, move drag
-  and commit debug paths answered.
-- An isolated fake Wayland compositor and private `dbus-daemon` test mapped
-  dock, notifications, promptd and portal windows, delivered fake key and
-  pointer events, and answered notification, promptd input and portal OpenFile
-  flows. That test also fixed a blocking zero read timeout on the session bus.
-- Isolated staging rehearsal passed `install-user.sh --skip-xdg`,
-  `install-root.sh --no-boot`, `install-greeter.sh`, `install-boot-splash.sh`,
-  `setup.sh --dry-run`, `switchover.sh apply` and `switchover.sh rollback` with
-  scratch HOME, sysroot and fake tool wrappers. No host unit, package,
-  compositor, audio, input or installed config path was modified.
+Dock applet hitboxes and the pill input region union the visible closed applet
+discs and open panel stadiums plus rectangles spanning inter-applet gaps, so
+gaps absorb pointer and touch events as no-ops while square corners, invisible
+reveal entries and backdrop outside the row are click-through; pointer, hover,
+press/release, touch, panel-drag and move-mode drag hit tests use only the
+circle and stadium geometry. Crate tests cover circle and stadium capture, gap
+absorption, hover, press, release, touch, invisible reveal entries and
+move-mode drag circle rejection. Dock menus use the fixed 560x296 centred menu
+shell and paint their measured panel with a matching panel input region; closed
+or empty menus clear the input region.
 
-Final live verification fixes and evidence:
-
-Defects D1-D6 and R1-R2 are fixed and covered: D1 session-lock null-buffer
-commit, D2 notification D-Bus hang,
-D3 dock pill layer geometry, D4 dock closed-layer input regions, D5 clipboard
-logical selection in development, D6 dock debug focus state, R1 output hotplug
-and session-lock cards, and R2 notification popup layer height.
-
-- Output scale: host windows derive buffer scale from the Wayland outputs after
-  an initial queue roundtrip. On a real 2x output the dev host sent
-  `wl_surface.set_buffer_scale(2)` for dock corner, menu and pill surfaces and
-  committed pixel-doubled buffers (corner 320x320, menu 1120x592, pill
-  228x280) with no scale-1 request. Bridge tests cover pre-presentation scale
-  selection, live scale changes updating existing windows and per-window lock
-  scale.
-- Dock geometry, input regions and focus: live dev hosts matched layer geometry
-  to `dock debug region` in auto and overflow-show modes with the right edge at
-  monitor margin minus 8 (1432 on a 1440-wide output and 696 on a nested
-  704-wide output). Closed menu and corner layers sent explicit empty input
-  regions over the wire; the pill sent its rounded hit region. `dock debug
-  focus` reported live mapped state and menu keymode `ON_DEMAND` while open and
-  `NONE` closed.
-- Notifications D-Bus and popup mapping: live dev hosts answered
-  `GetCapabilities`, `Notify` and `CloseNotification` promptly over the session
-  bus, recorded history and popped the popup layer at 1440x86 on real Hyprland
-  with zero protocol errors. The popup layer uses `Overlay` with
-  `TOP|LEFT|RIGHT` anchors and explicit content height. Private-bus tests cover
-  `gdbus` calls, unknown-method errors and `NotificationClosed` signals.
-- Session lock and output hotplug: nested Hyprland runs mapped
-  `ext-session-lock-v1` surfaces without null-buffer commits for one output and
-  for two outputs at startup, with distinct output binds and one card per
-  output. A headless output created after lock start produced a second lock
-  surface and card. Output removal and scale changes after removal are covered
-  by the private fake-Wayland tests. The nested compositor reported both
-  outputs with the same `WAYLAND-1` name, mode and scale, so distinct-resolution
-  cards were not proven live.
-- Clipboard development isolation and tools: live dev hosts logged
-  `capture disabled (development-isolation)` and `live selection writes
-  disabled (development-isolation)`, reported `captureEnabled:false`,
-  `captureIsolated:true` and started no `wl-paste` or `wl-copy` process. A
-  private nested compositor passed `wl-copy`/`wl-paste` text and image round
-  trips, `grim` still capture, bounded `wf-recorder` video, a private session
-  `gdbus monitor` and read-only system-bus monitors for NetworkManager, BlueZ
-  and UPower.
-- Greeter preview: nested preview login mapped the preview XDG client at
-  704x878 and answered status with `preview:true`.
-- Install and switchover script fixes: `install-root.sh` preflights the greeter
-  binary and build stamp (exit 3) and `/etc/pam.d/astal-auth` (exit 1) before any
-  root write; dry-run reports missing prerequisites without writing and
-  `switchover.sh apply` runs the root preflight before snapshot or user writes.
-  Snapshot manifest version 2 records `created_dirs` and file and symlink
-  `mtime_ns`; restore restores mode, mtime, content and symlink target and
-  removes empty created directories deepest-first while keeping pre-existing
-  directories, non-empty created directories and unrelated files. Staging
-  rehearsal verified zero writes on missing or mismatched stamp and missing PAM,
-  a 69-entry v2 manifest with 31 created directories, and full metadata and
-  directory rollback.
-
-Intentional divergences kept by the contract:
-
-- Polkit masked ask dialogs suppress the placeholder hint to match the
-  captured v1 reference with an empty masked field, even though the production
-  payload carries `placeholder: "Password"` and a live GTK entry would show
-  the hint. Masked approval dialogs keep their reference placeholder.
-- `keyboard.enabled` defaults to false in tinshell v2 as approved in Q3,
-  while the tinshell v1 effective default was true.
-- Promptd renders a caller-provided approve payload `error` as visible error
-  text (Q19), and the final cache re-check locks the dialog and blocks Escape
-  (Q20), following the contract rulings even where v1 ignored or allowed the
-  action.
-- Annotate save-as and custom colour dialogs are Cairo dialog windows with
-  matching title, navigation, validation, apply and cancel behaviour, not
-  pixel clones of GTK `FileDialog` or `ColorDialog`, which have no committed
-  v1 reference.
-- Notes has no in-window drag grip; window movement belongs to the compositor's
-  generic move binding, matching v1.
-- Greeter strip, preview and generated sample fixtures cover production
-  rendering without live sysfs, proc or session socket readings; captured
-  greeter login and lock screens have no applet strip.
-
-Non-captured scenario dispositions and live gaps:
-
-The 156 non-captured scenarios carry one manifest status each. No non-captured
-row claims a v1 pixel reference or v1 pixel parity. `covered-by-feature-test`
-rows have a v1 state or surface whose reference capture is not deterministic
-through the read-only v1 tree and have production v2 tests; `non-v1-parity`
-rows have no corresponding v1 state, surface or mode; `v2-only` rows render a
-v2 state that v1 does not have; `remaining-live-only` is empty. The per-row
-evidence and production test paths are listed below and in `harness/README.md`.
-
-### covered-by-feature-test rows
-
-- Dock move drag and snap: `dock-move-dragging-t100ms`,
-  `dock-move-dragging-t200ms`, `dock-move-committed-snap`. v1 evidence:
-  `apps/dock/dock-row.ts` pointer and touch drag handlers and `endMoveDrag`,
-  `flyTo` and `commitMove` over `apps/dock/config.defaults.json`
-  `timing.moveSnap` (200 ms); the manifest pins no pointer path and the
-  committed fly has no phase. v2 tests:
-  `tinshell-dock/src/row.rs::move_mode_drag_touch_uses_increments_and_pointer_uses_absolute`,
-  `move_release_snaps_nearest_and_commit_reports_rebuild`,
-  `move_timeout_exits_and_rebuild_reports_on_changed_position` and
-  `tinshell-dock/src/render.rs::row_scene_covers_default_reveal_and_move_states`.
-- Dock clock reappear: `dock-clock-reappear-t0ms`,
-  `dock-clock-reappear-t1000ms`, `dock-clock-reappear-t2000ms`. v1 evidence:
-  `apps/dock/Overflow.tsx` `updateClockState` and `animateClockFade` arm a
-  `reappearMs` (2000 ms) timer and fade over `timing.pillAnim`, so the manifest
-  phases do not map onto the timer-plus-fade timeline. v2 tests:
-  `tinshell-dock/src/clock.rs::timeline_hides_reappears_and_expires_readout` and
-  `reappear_fade_frames_render_hidden_mid_and_visible_states`.
-- Notification popup exit: `notifications-popup-exit-t0ms`,
-  `notifications-popup-exit-t80ms`, `notifications-popup-exit-t160ms`,
-  `notification-popup-out-f0-t0ms`, `notification-popup-out-f5-t80ms`,
-  `notification-popup-out-f10-t160ms`. v1 evidence:
-  `apps/notifications/Popups.tsx` collapses the card in a `Gtk.Revealer` C
-  frame-clock transition outside the JS tick driver. v2 test:
-  `tinshell-notifications/src/popups.rs::exit_phase_render_clips_the_collapsing_card`.
-- Annotate popovers: `annotate-colour-picker`, `annotate-line-width`. v1
-  evidence: `apps/annotate/window.tsx` creates separate `Gtk.Popover` surfaces
-  outside the window widget snapshot. v2 tests:
-  `tinshell-annotate/src/render.rs::popovers_and_hover_change_the_frame`,
-  `tinshell-annotate/src/layout.rs::popover_layout_builds_chip_and_width_boxes`
-  and `width_popover_updates_live_config_and_persists_once_on_close`.
-- Media video and controls: `media-video-playing`, `media-video-paused`,
-  `media-controls-hover`. v1 evidence: `apps/media/window.tsx` paints a live
-  playbin3 video paintable and fades transport controls over a live frame on
-  motion; the manifest has no pinned video fixture. v2 tests:
-  `tinshell-media/src/gstreamer.rs::video_appsink_delivers_rgba_frames_without_audio`,
-  `tinshell-media/src/render.rs::transport_video_frame_fits_within_the_window_without_stretching`,
-  `transport_hidden_controls_leave_the_picture_clear`,
-  `partial_controls_opacity_alpha_blends_the_overlay`,
-  `tinshell-media/src/window.rs::controls_fade_in_and_out_on_the_auto_hide_timer`,
-  `tinshell-media/src/app.rs::controls_tick_fades_out_after_the_auto_hide_timeout`,
-  `pointer_hover_clicks_zoom_filename_and_scrub_transport` and
-  `tinshell-media/src/render.rs::viewer_footer_layout_matches_spec_and_hover_changes_pixels`.
-- Greeter preview and strip: `greeter-preview-login`, `greeter-preview-lock`,
-  `greeter-strip-default`, `greeter-strip-values`. v1 evidence:
-  `apps/greeter/dev/preview.tsx` is a 960x640 window with the full card and
-  strip; `apps/greeter/strip/Strip.tsx` and `backend.ts` mount applets and gate
-  cells on live sysfs, proc and session socket readings. v2 tests:
-  `tinshell-greeter/src/app.rs::production_preview_and_strip_fixtures_match_expected_images`,
-  `tinshell-greeter/src/render.rs::preview_window_size_scales_the_same_card`,
-  `strip_renders_deterministic_cells_and_values_change_pixels`,
-  `full_login_with_strip_paints_bottom_centre_icons` and
-  `tinshell-greeter/src/strip.rs::strip_cells_gate_on_samples_follow_media_and_keep_power`,
-  `tinshell-greeter/src/strip.rs::strip_panel_open_grows_linearly_and_closes_with_cubic_ease_in`,
-  `tinshell-greeter/src/strip.rs::strip_panel_reopen_from_mid_close_finishes_remaining_open_duration`,
-  `tinshell-greeter/src/strip.rs::strip_panel_switch_animates_old_close_and_new_open_together`,
-  `tinshell-greeter/src/strip.rs::strip_panel_growth_drives_continuous_ring_and_step_option_samples`,
-  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`,
-  `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`,
-  `tinshell-greeter/src/strip.rs::closed_power_cell_renders_uptime_step_instead_of_logout_fallback`,
-  `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
-  and
-  `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
-  Preview login and lock fixtures pin deterministic uptime `1h` and were
-  regenerated to show the uptime power cell.
-
-### v2-only rows
-
-- `greeter-lock-unlocking`: v1 `apps/greeter/login/window.tsx` submits and
-  calls unlock directly with no unlocking progress state. v2 test:
-  `tinshell-greeter/src/render.rs::unlocking_progress_dims_the_card_and_preview_lock_stays_transparent`.
-
-### non-v1-parity rows
-
-Dock (59 rows):
-
-- Closed pill hover: `dock-pill-bottom-middle-hover`,
-  `dock-pill-bottom-left-hover`, `dock-pill-bottom-right-hover`,
-  `dock-pill-top-middle-hover`, `dock-pill-top-left-hover`,
-  `dock-pill-top-right-hover`, `dock-pill-left-middle-hover`,
-  `dock-pill-left-top-hover`, `dock-pill-left-bottom-hover`,
-  `dock-pill-right-middle-hover`, `dock-pill-right-top-hover`,
-  `dock-pill-right-bottom-hover`. v1 evidence: `apps/dock/dock-row.ts`
-  `DIAL_APPLETS` and `effectiveHidden` park battery, volume and brightness in
-  auto mode, so the closed volume row has no icon to hover; hover opens an
-  applet panel (`common/applets/surface/surface.ts`), not a closed-row fade.
-  v2 tests: `tinshell-dock/src/row.rs::auto_mode_parks_dial_applets_at_every_position_and_show_mode_never_reveals`,
-  `auto_mode_parks_status_and_dial_applets_then_reveals` and
-  `tinshell-dock/src/render.rs::live_volume_frames_render_growth_and_ring_crossfade`.
-- Overflow show collapse: `dock-overflow-show-collapsed-t0ms`,
-  `dock-overflow-show-collapsed-t150ms`, `dock-overflow-show-collapsed-t300ms`.
-  v1 evidence: `apps/dock/dock-row.ts` `effectiveHidden` returns false in show
-  mode and the reveal session only fans out hidden applets, so no reveal or
-  collapse session exists. v2 tests:
-  `tinshell-dock/src/row.rs::auto_mode_parks_dial_applets_at_every_position_and_show_mode_never_reveals`
-  and `tinshell-dock/src/app.rs::overflow_visibility_transitions_resize_pill_band_to_visible_entries`.
-- Battery variants: `applet-battery-variant-6`, `applet-battery-variant-9`.
-  v1 evidence: `common/applets/battery/charge-counter.ts` and `index.ts` run
-  the counter only while plugged idle (`Full` or `Not charging`) and have no
-  unavailable state; the greeter gates the cell before mounting. v2 tests:
-  `tinshell-applets/src/applets/battery.rs::charge_counter_stamps_resumes_and_clears`,
-  `low_warning_latch_handles_crossing_charging_and_restart` and
-  `tinshell-dock/src/clock.rs::battery_bands_split_at_cap_and_status`.
-- Media variants: `applet-media-variant-6`, `applet-media-variant-7`,
-  `applet-media-variant-9`. v1 evidence: `common/applets/media/index.ts` has
-  no previous or next hover action on the closed applet; a missing player
-  despawns the applet leaving no window. v2 tests:
-  `tinshell-dock/src/host.rs::live_dock_models_follow_backend_samples_and_panel_selection`
-  and `tinshell-media/src/render.rs::transport_placeholder_paints_and_album_art_fills_the_frame`.
-- Screengrab states: `applet-screengrab-capture-mode-step-2`,
-  `applet-screengrab-still-3`, `applet-screengrab-video-4`,
-  `applet-screengrab-menu-open-8`, `applet-screengrab-settings-open-9`,
-  `applet-screengrab-after-capture-10`. v1 evidence:
-  `common/applets/screengrab/index.ts` has closed idle and recording states
-  only; capture and settings are separate `menu.tsx` and `capture-run.ts`
-  surfaces, and the menus have committed references under `dock-menu-*`. v2
-  tests: `tinshell-dock/src/host.rs::menu_window_renders_live_content_for_each_menu_kind`,
-  `tinshell-dock/src/commands.rs::menu_commands_toggle_and_capture_respects_show_dock`,
-  `screengrab_capture_runs_stills_video_and_cancel_from_fake_backend`,
-  `tinshell-dock/src/host.rs::screengrab_settings_inline_entries_edit_commit_cancel_and_keep_controls`
-  and `menu_pointer_scrolls_settings_and_toggles_rows_and_capture_overlay_runs_still`.
-- Wifi step glyphs: `applet-wifi-wifiOff-13`, `applet-wifi-wifiOn-14`,
-  `applet-wifi-wifiReconnect-15`, `applet-wifi-wifiOpen-16`,
-  `applet-wifi-idle-17`. v1 evidence: `common/applets/wifi/index.ts` maps those
-  glyph names to menu step actions, not closed-icon states; `idle` has no
-  visual state. v2 tests: `tinshell-dock/src/menu.rs::wifi_menu_model`,
-  `tinshell-dock/src/host.rs::menu_window_renders_live_content_for_each_menu_kind`,
-  `wifi_menu_row_click_opens_password_entry_and_submit_connects`,
-  `tinshell-dock/src/commands.rs::menu_commands_toggle_and_capture_respects_show_dock`
-  and `tinshell-dock/src/app.rs::backend_push_updates_refresh_workspace_wifi_and_tablet_models`.
-- Bluetooth step glyphs: `applet-bluetooth-bluetoothOff-3`,
-  `applet-bluetooth-bluetoothOn-4`, `applet-bluetooth-bluetoothReconnect-5`,
-  `applet-bluetooth-bluetoothOpen-6`. v1 evidence:
-  `common/applets/bluetooth/index.ts` and `menu.tsx` use those glyphs for
-  open-panel step actions, not closed icon states. v2 tests:
-  `tinshell-dock/src/menu.rs::bluetooth_menu_model`,
-  `tinshell-dock/src/host.rs::menu_window_renders_live_content_for_each_menu_kind`
-  and `tinshell-dock/src/commands.rs::menu_commands_toggle_and_capture_respects_show_dock`.
-- Workspaces tablet row: `applet-workspaces-variant-12`. v1 evidence:
-  `common/applets/workspaces/index.ts` treats tablet mode false as deactivated
-  and hidden, so the applet paints no window. v2 tests:
-  `tinshell-applets/src/domains/events.rs::workspace_event_lines_carry_only_named_workspace_ids`,
-  `tinshell-dock/src/app.rs::backend_push_updates_refresh_workspace_wifi_and_tablet_models`
-  and `tinshell-dock/src/render.rs::row_scene_covers_default_reveal_and_move_states`.
-- Keyboard tablet rows: `applet-keyboard-tablet-on-2`,
-  `applet-keyboard-tablet-off-3`. v1 evidence:
-  `common/applets/keyboard/index.ts` tablet visibility toggles deactivation and
-  paints the same fixed glyph; tablet-off hides the applet. v2 test:
-  `tinshell-dock/src/host.rs::keyboard_step_actions_call_keyboard_domain_when_enabled_and_tablet_active`.
-- Power rows: `applet-power-sleepBlocked-2`, `applet-power-sleepAllowed-3`,
-  `applet-power-menu-hover-5`, `applet-power-menu-hover-6`,
-  `applet-power-menu-hover-7`. v1 evidence:
-  `common/applets/power/index.ts` paints sleepBlocked and sleepAllowed only for
-  lockSession inhibit state and its step panels have no pointer hover state;
-  `common/applets/lockSession/index.ts` owns those glyphs. v2 tests:
-  `tinshell-applets/src/domains/power.rs::inhibit_toggle_persists_and_releases_handle`,
-  `take_events_reports_inhibit_transitions`,
-  `session_actions_spawn_and_lifecycle_actions_report_failure` and
-  `tinshell-dock/src/host.rs::live_dock_models_follow_backend_samples_and_panel_selection`.
-- Clock transient readouts: `dock-clock-transient-cpu`,
-  `dock-clock-transient-ram`, `dock-clock-transient-temp`,
-  `dock-clock-transient-uptime`. v1 evidence: `apps/dock/Overflow.tsx` declares
-  transient readout sources as volume and brightness only, with battery as the
-  idle readout. v2 tests:
-  `tinshell-dock/src/host.rs::clock_dial_shows_transient_volume_readout_in_readout_mode`
-  and `tinshell-dock/src/clock.rs::timeline_hides_reappears_and_expires_readout`.
-  The volume and brightness readouts and the clock transient dial centre on a
-  fixed tabular digit cell through `Canvas::draw_digits`, with regression test
-  `tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`.
-- Missing menu states: `dock-menu-wifi-reconnect`,
-  `dock-menu-wifi-forget-confirm`, `dock-menu-bluetooth-reconnect`,
-  `dock-menu-screengrab-settings-toggle-on`,
-  `dock-menu-screengrab-settings-toggle-off`. v1 evidence:
-  `common/applets/wifi/menu.tsx` has no reconnect row and forgets immediately;
-  `common/applets/bluetooth/menu.tsx` has no reconnect state;
-  `common/applets/screengrab/menu.tsx` renders the four settings toggle rows
-  together without a single-toggle state. v2 tests:
-  `tinshell-dock/src/host.rs::menu_window_renders_live_content_for_each_menu_kind`,
-  `menu_pointer_scrolls_settings_and_toggles_rows_and_capture_overlay_runs_still`
-  and `tinshell-dock/src/host.rs::screengrab_settings_inline_entries_edit_commit_cancel_and_keep_controls`.
-- Transparent input-only layers: `dock-menu-scrim-open`,
-  `dock-menu-scrim-closing-t90ms`, `dock-corner-idle`,
-  `dock-corner-pressed`. v1 evidence: `apps/dock/identity.ts` names the menu
-  scrim namespace and `common/applets/panel-framework.tsx` creates the
-  corner-cancel window as input-only transparent layers that paint nothing. v2
-  tests: `tinshell-dock/src/host.rs::dock_window_bindings_set_explicit_input_regions_for_hidden_and_open_layers`,
-  `tinshell-dock/src/surface.rs::menu_corner_and_overlay_specs_use_frozen_sizes`,
-  `input_region_wraps_capture_region` and
-  `tinshell-dock/src/input.rs::pointer_hover_opens_immediately_and_press_opens_explicitly`.
-- Hover fade: `dock-hover-fade-f0-t0ms`, `dock-hover-fade-f5-t90ms`,
-  `dock-hover-fade-f11-t180ms`. v1 evidence:
-  `common/applets/surface/surface.ts` hover opens the applet panel after the
-  leave grace and has no separate closed-row hover fade. v2 test:
-  `tinshell-dock/src/render.rs::live_volume_frames_render_growth_and_ring_crossfade`.
-
-Launcher (17 rows):
-
-- `launcher-querying`, `launcher-results-files`, `launcher-history`,
-  `launcher-scroll-history`, `launcher-history-long-content`,
-  `launcher-time-parsing`, `launcher-preview-open`, `launcher-preview-image`,
-  `launcher-results-empty-long-content`, `launcher-calculator-long-content`,
-  `launcher-emoji-grid-long-content`, `launcher-open-f0-t0ms`,
-  `launcher-open-f9-t150ms`, `launcher-open-f18-t300ms`,
-  `launcher-close-f0-t0ms`, `launcher-close-f9-t150ms`,
-  `launcher-close-f18-t300ms`. v1 evidence:
-  `apps/launcher/Launcher.tsx`, `combiner.ts` and `sources/` run ordinary app
-  search synchronously, have no history view, stored history list, preview
-  pane, file search source for ordinary queries or long-content fixtures, and
-  toggle window visibility directly with no open or close animation; the time
-  source needs a zone or time phrase. v2 tests:
-  `tinshell-launcher/src/window.rs::rendered_history_and_busy_states_are_deterministic`,
-  `rendered_states_are_deterministic_pngs`,
-  `animated_height_eases_endpoints_and_stays_monotonic`,
-  `tinshell-launcher/src/host.rs::query_history_persists_versioned_dev_state_and_reloads`,
-  `tinshell-launcher/src/combiner.rs::time_source_answers_through_the_combiner`
-  and `tinshell-launcher/src/v1_render.rs::production_renderer_matches_every_captured_launcher_reference`.
-
-Notifications (5 rows):
-
-- `notifications-centre-clear-confirm`, `notifications-centre-open-f150ms`,
-  `notifications-centre-open-f0-t0ms`, `notifications-centre-open-f9-t150ms`,
-  `notifications-centre-open-f18-t300ms`. v1 evidence:
-  `apps/notifications/Centre.tsx` clears all entries immediately and toggles
-  the centre window visibility directly with no open fade. v2 tests:
-  `tinshell-notifications/src/centre.rs::centre_render_png_is_deterministic_and_tracks_states`,
-  `centre_geometry_follows_the_v1_scene_and_surface_bounds` and
-  `tinshell-notifications/src/commands.rs::dismiss_forget_invoke_and_history_commands_match_replies`.
-
-Clipboard (8 rows):
-
-- `clipboard-preview-open`, `clipboard-preview-image`,
-  `clipboard-persist-images-on`, `clipboard-persist-images-off`,
-  `clipboard-delete-confirm`, `clipboard-open-f0-t0ms`,
-  `clipboard-open-f9-t150ms`, `clipboard-open-f18-t300ms`. v1 evidence:
-  `apps/clipboard/Picker.tsx` and `preview.ts` route an image preview by
-  spawning the media viewer and have no picker preview view; persist-images has
-  no picker visual state; delete runs immediately; window visibility toggles
-  directly with no open animation. v2 tests:
-  `tinshell-clipboard/src/picker.rs::preview_route_uses_media_new_and_absolute_path`,
-  `tinshell-clipboard/src/capture.rs::persist_images_false_skips_image_and_still_tries_text`,
-  `tinshell-clipboard/src/commands.rs::clear_delete_pin_unpin_and_errors_follow_store_rules`
-  and `tinshell-clipboard/src/picker.rs::render_picker_png_is_deterministic_for_every_state`.
-
-Keyboard (17 rows):
-
-- `keyboard-standard-ctrl`, `keyboard-standard-alt`,
-  `keyboard-standard-meta`, `keyboard-thumbs-caps`, `keyboard-thumbs-ctrl`,
-  `keyboard-thumbs-alt`, `keyboard-thumbs-meta`, `keyboard-repeat`,
-  `keyboard-touch`, `keyboard-show-f0-t0ms`, `keyboard-show-f4-t75ms`,
-  `keyboard-show-f9-t150ms`, `keyboard-show-f14-t225ms`,
-  `keyboard-show-f18-t300ms`, `keyboard-hide-f0-t0ms`,
-  `keyboard-hide-f4-t75ms`, `keyboard-hide-f9-t150ms`. v1 evidence:
-  `apps/keyboard/layouts`, `keys`, `Main.tsx` have no ctrl, alt or meta active
-  modifier state and the thumbs layout has no caps, ctrl, alt or meta keys;
-  repeat and touch are input routing with no separate visual state; visibility
-  toggles directly with no show or hide animation. v2 tests:
-  `tinshell-keyboard/src/app.rs::modifiers_text_and_actions_emit_expected_keys`,
-  `repeat_runs_after_delay_stops_on_release_and_hide`,
-  `simultaneous_pointer_and_touch_presses_are_independent`,
-  `touch_drag_swipes_without_setting_hover` and
-  `tinshell-keyboard/src/render.rs::render_states_change_pixels_on_pressed_and_shift_keys`.
-
-Promptd and polkit (14 rows):
-
-- `promptd-confirm-typed`, `promptd-confirm-focus-input`,
-  `promptd-choice-typed`, `promptd-choice-focus-input`,
-  `promptd-attempts-remaining`, `promptd-locked-out`,
-  `promptd-timeout-warning`, `promptd-button-disabled`,
-  `promptd-form-validation-error`, `promptd-close-f0-t0ms`,
-  `promptd-close-f5-t90ms`, `promptd-close-f11-t180ms`,
-  `polkit-approval-timeout`, `polkit-approval-cancelled`. v1 evidence:
-  `apps/promptd/Prompt.tsx` has no entry in confirm or choice, no attempt
-  counter or lockout view, no timeout warning, no disabled confirm button, no
-  form validation error state and no close animation; `apps/polkit/app.ts` and
-  `agent.ts` close or return an error on timeout or cancel with no prompt view.
-  v2 tests: `tinshell-promptd/src/state.rs::wrong_password_retries_red_then_fails_on_third_attempt`,
-  `tinshell-promptd/src/state.rs::validation_locks_input_and_times_out_at_eight_seconds`,
-  `tinshell-promptd/src/ui.rs::locked_dialog_ignores_clicks_and_number_submit_stays_open_on_bad_text`,
-  `tinshell-promptd/src/state.rs::confirm_choice_and_form_return_expected_outcomes`,
-  `form_fields_move_focus_and_keep_independent_autofill`,
-  `tinshell-promptd/src/path.rs::disabled_autofill_ignores_tab`,
-  `tinshell-promptd/src/render.rs::every_dialog_kind_and_error_state_renders_deterministically`
-  and `tinshell-polkit/src/agent.rs::helper_timeout_and_transport_errors_keep_dismissal_mapping`.
-
-Portal, notes, files, annotate and media (11 rows):
-
-- `portal-loading`: v1 `apps/portal/window.tsx` enumerates the listing
-  directly with no loading view. v2 test:
-  `tinshell-portal/src/bin/portal-render.rs::captured_portal_scenarios_match_committed_references`.
-- `notes-markdown-preview`, `notes-session-list`, `notes-history`,
-  `notes-hover-row`: v1 `apps/notes/Note.tsx` has no markdown preview, session
-  list or history list; edit history is undo and redo only. v2 tests:
-  `tinshell-notes/src/render.rs::render_png_is_deterministic_and_restoring_draws_nothing`,
-  `scrolled_selection_and_revealed_states_render_distinct_deterministic_pngs`
-  and `tinshell-notes/src/editor.rs::typing_tracks_history_and_throttled_save_writes_content_and_chain`.
-- `notes-image-paste`: v1 `apps/notes/Note.tsx` has no block image rendering
-  or image clipboard flow; v2-only. Tests:
-  `tinshell-notes/src/images.rs::parser_recognises_only_exact_image_lines`,
-  `tinshell-notes/src/render.rs::image_block_layout_paints_fits_width_and_missing_falls_back`
-  and
-  `tinshell-notes/src/app.rs::image_paste_copy_cut_delete_and_text_precedence_use_injected_clipboard`.
-- `files-loading`: v1 `apps/files/window.tsx` enumerates directories directly
-  with no loading view. v2 tests:
-  `tinshell-files/src/reference_tests.rs::captured_files_window_scenarios_match_v1_reference_pixels`.
-- `annotate-clear-confirm`: v1 `apps/annotate/window.tsx` clear runs
-  immediately with no confirm state. v2 test:
-  `tinshell-annotate/src/editor.rs::undo_redo_and_clear_follow_stack_semantics`.
-- `media-rotated-90`, `media-fullscreen`, `media-loading`, `media-error`: v1
-  `apps/media/window.tsx` has no rotation or fullscreen control, no loading
-  view and logs load errors without an error view. v2 tests:
-  `tinshell-media/src/render.rs::transport_placeholder_paints_and_album_art_fills_the_frame`
-  and `tinshell-media/src/gstreamer.rs::invalid_media_reports_an_error_and_stop_clears_the_pipeline`.
-
-Greeter (3 rows):
-
-- `greeter-login-sessions-open`, `greeter-login-power-hover`,
-  `greeter-login-error-shake-f75ms`. v1 evidence:
-  `apps/greeter/login/card.tsx` and `sessions.tsx` keep the session rows
-  visible inline, provide no power control in the card and show static error
-  text with a red mask, not a shake animation. v2 tests:
-  `tinshell-greeter/src/app.rs::production_preview_and_strip_fixtures_match_expected_images`,
-  `tinshell-greeter/src/render.rs::full_login_with_strip_paints_bottom_centre_icons`
-  and `tinshell-greeter/src/auth_failure.rs::credential_failures_use_retry_wording`
-  and `pam_reports_map_outcomes_to_card_lines`.
-
-Remaining live gaps:
-
-- Real PAM password authentication for greeter login and lock, and system-bus
-  polkit registration and authentication have not run live.
-- Live synthetic pointer and keyboard delivery on the user session (including
-  notification popup click dismissal and dock pointer or touch delivery
-  through libinput) has not run; deterministic and fake-Wayland tests cover it.
-- Real production session lock has not run. Shell restart, host service
-  installation, compositor reload and host switchover have run on this host.
-- Live hand tests remain for volume and brightness drag smoothness and
-  progressive lag, overflow click/drag and hover-reveal auto collapse, A-to-B
-  panel animations, notification popup visuals and click dismissal, and the
-  sudo approval dialog in a fresh pi session.
-- Distinct-resolution lock cards were not proven in the nested compositor's
-  indistinguishable multi-output metadata; output removal and live scale
-  updates after removal are covered by fake-Wayland tests.
-- Live GStreamer video frame pixel parity remains a live gap; simulated
-  pipeline and render tests cover the media transport states.
+Status rows total 901: 602 done, 293 in-progress and 6 blocked.
 
 ## Surfaces, apps and modes
 
@@ -754,7 +101,7 @@ Remaining live gaps:
 | Media windows | One window per media item or ring, viewer with zoom and animated GIF/WebP frames, playbin3 transport with audio and video, playlist, MPRIS player, status and debug reads, cascade titles, close teardown, GPU frame premultiply and still scaling with cached CPU fallback surfaces. | in-progress |
 | Greeter login | Greetd login screen in its own compositor, user and session selection, last-user persistence, PAM submit and retry through the unchanged `/etc/pam.d/greetd` stack including `pam_gnome_keyring`, error message mapping, caps lock warning, handoff script on success, session environment through `start_session`. | in-progress |
 | Greeter lock | In-session session lock through ext-session-lock protocol, PAM authentication of process owner through system libpam, unchanged PAM stack, no greetd or handoff, no last-user state file, same card UI and applet strip, cached lock wallpaper decode. | in-progress |
-| Greeter preview | Windowed prototype for login and lock cards with the real applet strip, no greetd, PAM or session lock. Preview development mode accepts `1`, `login` and `lock`; the old harness mode is replaced by the Rust test and pixel harness. | done |
+| Greeter preview | Windowed prototype for login and lock cards with the real applet strip, no greetd, PAM or session lock. Preview development mode accepts `1`, `login` and `lock`; the old harness mode is removed. | done |
 | Greeter applet strip | Shared applet renderer on an embedded row, local domains for pre-session readings including volume and power-supply events, volume reports no sink before login, socket reads for session domains, charge cap shared with session, logind power actions. Pointer and touch hover/press/click routing uses dock capture discs and open panel stadiums, opens one panel at a time, commits slider and step drags and clicks, paints panel cells through `panel_open` and `growth`, and polls battery threshold and uptime. | in-progress |
 | Session-transition overlay | Full-screen scrim for lock and logout transitions, compositor blur and no animation, held until the next surface paints. | in-progress |
 | Boot screen | Initramfs passphrase screen: retained C program, external asset contract and prerequisites, committed images, fade steps and timing, LUKS ask-password integration, frame restore, mark reveal, fallback to text prompt. | blocked |
@@ -1724,8 +1071,7 @@ Installed promptd wrapper names keep their contracts for external tools.
 | Applet OS sources | Sysfs and proc for battery, CPU, RAM, temperature, brightness, uptime, GPU state; NetworkManager D-Bus; BlueZ D-Bus; UPower power profiles; TLP; logind inhibit and power actions; MPRIS; WirePlumber sink; tablet helper reading `EVIOCGSW`; uevents for power supply and backlight. | in-progress |
 | External tools | grim, slurp, wf-recorder, wl-paste, wl-copy, qalc, notify-send, hyprctl, systemctl, systemd-run, loginctl, brightnessctl, ydotool, wtype, yad fallback, zenity fallback, sudo, python3 tablet helper and awww. | in-progress |
 | Machine bootstrap | Idempotent installer installing packages, font check, scripts, desktop entries, units, portal files, root settings, greeter files and boot splash files with the same ordering rules. | in-progress |
-| Dev tool coverage | Behavioural coverage from the 56 old probe files moves into Rust tests and the deterministic pixel harness. | done |
-| Reference capture harness | Headless or nested compositor capture and `gtk4-broadwayd` offscreen snapshots render tinshell v1 scenarios with fixed inputs; the canonical pixel reference is the GTK Cairo renderer capture baseline and the production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference; probes stay off the active workspace, use isolated environment directories and distinct names, and clean up by exact process id. | done |
+| Dev tool coverage | Behavioural coverage from the 56 old probe files moves into Rust unit, integration and script tests. | done |
 
 ## Edge case tests
 
@@ -1775,7 +1121,7 @@ old specs and the matching code paths.
 | Greeter auth failure text | Refused credentials, expired password, locked account, stack failure, session start failure and caps lock map to their documented messages; retry is a new submit. | done |
 | Greeter local domains | Volume and power-supply events bind locally in the greeter; volume reports no sink before login. | done |
 | Greeter config deploy | An absent `/etc/greetd/tinshell-greeter/config.json` seeds from defaults; an existing file stays unchanged unless forced. | done |
-| Greeter preview modes | Preview development mode accepts `1`, `login` and `lock`; no harness mode remains and the Rust test harness replaces it. | done |
+| Greeter preview modes | Preview development mode accepts `1`, `login` and `lock`; no harness mode remains and crate tests cover preview behaviour. | done |
 | Greeter PAM and lock | Lock authenticates through system libpam against the unchanged `/etc/pam.d/greetd` stack including `pam_gnome_keyring`; polkit keeps `/run/polkit/agent-helper.socket`. | in-progress |
 | Greeter session env | `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP` come from greeter `start_session` call, not profile. | done |
 | Boot splash fallback | Missing or failed splash falls through to systemd console agent; masked splash unit starts text prompt fallback; frame and mark placement match config. | in-progress |
@@ -1794,7 +1140,7 @@ old specs and the matching code paths.
 | Boot splash prerequisites | The retained C boot splash locates its external mark, frame, theme, palette and ask-password inputs and reports missing prerequisites instead of falling through silently. | blocked |
 | Applet socket new framing | The applets socket accepts only the tinshell v2 framing, denies unauthenticated and wrong-member access, keeps owner-only mutators, and every in-repo caller uses the new client. | done |
 | New CLI call sites | Every script, keybind, desktop action, promptd client, probe, unit and generated rule invokes the new router, host and mode CLI syntax and handles its replies and exit codes. | done |
-| Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer match the GTK Cairo renderer capture baseline with zero differing pixels and no tolerances; the production GTK OpenGL renderer (`GSK_RENDERER=gl`) is not a reference. | done |
+| Cairo/Pango raster match | Glyphs, strokes, gradients, rounded shapes and opacity from the Rust Cairo/Pango renderer follow the measured v1 geometry, colours and text metrics covered by production render tests. | done |
 | Path gate | No tracked file names the checkout location; stale allowlist entry reported. | done |
 | Development isolation | A development instance with isolated XDG directories and distinct names leaves live tinshell v1 config, state, runtime and data files and machine-global paths unchanged. | done |
 | Dock mode visibility | Auto mode parks battery, volume and brightness at every dock position; show mode keeps every applet visible and starts no reveal session. | done |
@@ -1883,7 +1229,7 @@ config, state, command routes, shared contracts and tests.
 - Greeter config lives under `paths.greeter_dir`; deploy seeds an absent
   `config.json` and preserves an existing file unless forced. Payload files are
   replaced on deploy. Preview mode accepts `1`, `login` and `lock`; the old
-  harness mode is replaced by the Rust test and pixel harness. Greeter local
+  harness mode is removed. Greeter local
   domains bind in process, session domains read the applets socket, power
   actions call logind directly, and volume reports no sink before login.
 

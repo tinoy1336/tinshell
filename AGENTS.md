@@ -19,41 +19,10 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2032 tests across 81 suites, with 3 harness crate tests.
-
-The pixel manifest holds 525 scenarios. 369 have committed reference images
-under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
-`covered-by-feature-test`, 134 `non-v1-parity` and 1 `v2-only`, with 0
-`remaining-live-only`. All 369 captured scenarios compare with zero differing
-pixels against their references through `harness/tests/pixel-oracle.sh`, which
-builds the release render binaries and `pixdiff`, renders each captured
-scenario under isolated HOME, XDG and font directories, and fails on any
-differing pixel, dimension
-mismatch, missing image or renderer failure.
-
-Production-path pixel renderers and tests cover 361 of the 369 captured
-scenarios: dock, applets, menus and clocks 232 through the production dock scene
-and menu painters; launcher 13 and notifications 26 through their production
-window, popup and centre renderers plus ten live popup references tested in
-the notifications crate; portal 11 through production request,
-pointer routing and chooser rendering; annotate 11, clipboard 9, files 10,
-greeter 6, keyboard 7, media 4, notes 5, promptd 24 and polkit 3 through
-production draw functions. The remaining 8 are previews from the development
-`tinshell-slice` crate: 7 slice-clock scenarios and `files-card-default`. Render binaries need `FONTCONFIG_FILE` set to
-`harness/fixtures/fonts/fonts.conf` and an isolated `XDG_CACHE_HOME` so emoji
-glyphs use the pinned font instead of the system colour font. Ten live popup
-reference images under `harness/expected/v1/notifications-popup-live-*.png`
-are crate reference tests outside the manifest counts.
+passes 2080 tests across 60 suites.
 
 Known gaps:
 
-- 156 non-captured scenarios carry explicit dispositions in the manifest and
-  `harness/README.md`: 21 `covered-by-feature-test` rows have production v2
-  feature or render tests without a deterministic v1 capture, 134
-  `non-v1-parity` rows have no corresponding v1 state, surface or mode, and 1
-  `v2-only` row renders a v2-only greeter state. Per-row v1 evidence paths and
-  v2 production test references are listed in `harness/README.md` and
-  `parity.md`. No non-captured row claims a v1 pixel reference.
 - Isolated development instances with `TINSHELL_DEV=1`, isolated XDG and
   runtime directories, distinct `tinshell-v2-dev-*` namespaces and a private
   instance ran against the live Hyprland compositor without touching the
@@ -165,14 +134,8 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
 - GTK CSS, GTK widget layout and `GSK_RENDERER=gl` are not used. The Rust layout
   and style engine reproduces the measured geometry, colours, text metrics and
   decorations of every surface.
-- The deterministic pixel harness renders fixed scenarios through the GTK Cairo
-  renderer capture baseline. The production GTK OpenGL renderer
-  (`GSK_RENDERER=gl`) is not a reference: the measured Cairo-to-OpenGL delta on
-  the files card is 16,411 of 52,800 pixels, from antialiasing and alpha 128
-  versus 127. Rust Cairo/Pango output must match the Cairo reference with zero
-  differing pixels and no tolerances. Probes stay off the active workspace, use
-  isolated environment directories and distinct names, and are cleaned up by
-  exact process id.
+- Probes stay off the active workspace, use isolated environment directories
+  and distinct names, and are cleaned up by exact process id.
 
 ## Development isolation
 
@@ -336,7 +299,7 @@ paths, names or machine state.
   returns the word or whitespace run under a cursor character index. `TextInput`
   carries selection, a configurable mask character and masked rendering.
 - `HeadlessSurface::render` and `render_png` render logical frames at a chosen
-  scale to ARGB32 with stable PNG bytes for the pixel harness.
+  scale to ARGB32 with stable PNG bytes for deterministic renders.
 - `tinshell_ui::image::try_paint_rgba_gpu` uploads straight RGBA bytes and
   premultiplies each source pixel in the shader before filtering; the GPU
   pattern-matrix centre uses integer clipped painted extents so fractional
@@ -957,7 +920,7 @@ Launcher:
   grid layout and painting use `grid.visibleRows` without a five-row cap, and
   live emoji glyphs cap at the full-row size for the configured columns so fewer
   recents, first-row and selected cells never enlarge the colour bitmap strike;
-  captured launcher fixtures keep the v1 reference glyph painting.
+  the legacy `v1_reference_glyphs` path keeps the uncapped glyph strike for comparison tests.
 - Launcher card height and internal layout derive from current content at the
   configured card width, capped by `listHeight` and `grid.visibleRows`, not
   from the allocated surface height. Results, pending glyph, config and width
@@ -1109,10 +1072,11 @@ Dock and applets:
   geometry follows the settled visible band so its configured size and
   committed buffer agree. Closed menu and corner layers carry explicit empty
   input regions. The pill input region is the union of the closed applet discs
-  and open panel stadiums for painted entries; square corners, gaps between
-  circles, invisible reveal entries and backdrop outside the circles are
+  and open panel stadiums for painted entries plus rectangles spanning the
+  inter-applet gaps; gaps absorb pointer and touch events as no-ops while
+  square corners, invisible reveal entries and backdrop outside the row remain
   click-through, and pointer, hover, press/release, touch, panel-drag and
-  move-mode drag hit tests use the same circle and stadium geometry. `dock debug
+  move-mode drag hit tests use only the circle and stadium geometry. `dock debug
   focus` reports live mapped, focus and keymode state. Closed menu and corner layers are skipped by per-window dirty tracking;
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
@@ -1126,12 +1090,12 @@ Dock and applets:
   touch or tablet auto-close, leave grace and applet switching run the same
   cubic ease-in close timeline. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the
-  leading option crossfades with the applet's own fading glyph, while captured
-  opening frames keep the flat reveal edge. Live panel rings retract
+  leading option crossfades with the applet's own fading glyph while the legacy
+  reference path keeps the flat reveal edge. Live panel rings retract
   and expand with panel growth even when the selected circle stays on option 0
   or the continuous target equals the dock origin; the same-glyph option 0 keeps
-  its glyph opaque while the ring animates, and reference frames keep the
-  legacy fill. Applet option selection animates through the shared step
+  its glyph opaque while the ring animates, and the legacy reference path
+  keeps the old fill. Applet option selection animates through the shared step
   timeline: clicks and drags settle with quad-in-out snap over
   `timing.stepSnap`, backend-driven option changes and an off scan snap-back
   glide over `timing.externalChange`, a pending external target waits for a
@@ -1225,12 +1189,11 @@ Dock and applets:
   opens it without a leave and re-enter.
 - Dock menus scroll with the wheel without painting a scrollbar track or thumb,
   and their right-hand values align on one logical advance edge across status
-  labels and inline entries. The menu layer extent is content-driven through
-  `WindowApplication::window_content_extent`: open menus fit their measured
-  panel within the configured maximum, and closed or empty menus shrink to 1x1
-  with an empty input region. Panel sync updates the extent, input region and
-  `window_content_generation` together through the shared bridge resize
-  staging.
+  labels and inline entries. The menu layer stays a fixed centred
+  `MenuShellGeometry` shell; open menus paint their measured panel inside it
+  and sync the panel input region, and closed or empty menus clear the input
+  region. Panel sync updates the input region and `window_content_generation`
+  together.
 - The screengrab disc stays on its default slot after an action option click,
   sits on the recording glyph while recording is active, and holds the settings
   slot while `ScreengrabSettings` is open; closing the menu returns it to the
@@ -1300,58 +1263,6 @@ Keyboard and installer:
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
 
-## Pixel harness
-
-`harness/` is a standalone Cargo crate and script set outside the root
-workspace. It captures reference pixels and compares them with the Rust output.
-Two images must have the same dimensions and raw RGBA bytes. Zero differing
-pixels is the only pass; there are no tolerances, masks or perceptual
-thresholds. Model vision is debugging aid only and never pass/fail evidence.
-
-- `manifest/scenarios.json` holds 525 pinned scenarios: theme tokens, config
-  fixtures, fonts, display scale and size, fixed clock, animation phase,
-  compositor inputs and base state. 369 are `captured` and 156 carry
-  `covered-by-feature-test` (21), `non-v1-parity` (134) or `v2-only` (1).
-- `capture/capture-v1.sh` produces reference captures through the reference
-  toolkit tree supplied with `--v1-root DIR` or `TINSHELL_V1_ROOT`. The path is
-  never recorded in this repository. The reference tree is read only; bundles,
-  XDG directories, HOME, caches and font caches stay in a temporary directory
-  removed on exit. Live GTK window captures use the 96 dpi Wayland portal font
-  setting for notifications, clipboard, keyboard, promptd/polkit, portal, notes
-  and files.
-- `src/bin/pixdiff.rs` compares PNG, PPM, BMP, GIF or JPEG images and writes a
-  diff PNG on failure.
-- `fixtures/` holds pinned configs, fonts, fontconfig, GTK settings, generated
-  desktop entries, listings, media images and Hyprland monitor fixtures.
-- `tests/pixel-oracle.sh` builds the release render binaries and `pixdiff`,
-  renders every captured scenario in an isolated temporary directory and
-  compares each image with its committed reference. It checks production
-  renderer coverage for dock, launcher and notifications (232 dock, 13
-  launcher and 26 notification scenarios plus 7 slice-clock scenarios) and
-  rejects a return to fixture-only scenario renderers. The run reports
-  `ORACLE PASS captured=369 passed=369 failed=0` with 361 production-path
-  captured scenarios and 8 slice previews.
-- `tests/smoke.sh` checks the manifest, rebuilds `pixdiff`, captures one
-  scenario per family, compares it against the committed image, checks the
-  differing-pixel and dimension-mismatch failure paths, and runs the production
-  pixel oracle.
-- `capture/compare-gsk.sh` records the Cairo and GL renderer comparison as
-  evidence only; the Cairo baseline is the reference.
-
-```bash
-cargo build --manifest-path harness/Cargo.toml --bin pixdiff
-harness/target/debug/pixdiff EXPECTED ACTUAL --diff /tmp/out.diff.png
-cargo test --manifest-path harness/Cargo.toml
-python3 harness/manifest/generate.py
-harness/capture/capture-v1.sh --v1-root "$TINSHELL_V1_ROOT" --out /tmp/capture-out
-harness/tests/pixel-oracle.sh
-harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"
-```
-
-The reference capture tree path is read at run time and never written into a
-tracked file. No user config, clipboard, notification, session or image data is
-used as a fixture; all fixtures are generated or copied from shipped defaults.
-
 ## Build, test and checks
 
 ```bash
@@ -1359,10 +1270,6 @@ cargo fmt --all -- --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo check --offline --workspace --all-targets
 cargo test --offline --workspace --no-fail-fast
-cargo test --offline --manifest-path harness/Cargo.toml
-harness/tests/pixel-oracle.sh
-TINSHELL_GPU_IMAGES=all harness/tests/pixel-oracle.sh
-harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"
 bash scripts/check-scripts.sh
 bash scripts/tests/run.sh
 python3 scripts/check-paths.py

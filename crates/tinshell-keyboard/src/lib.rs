@@ -16,9 +16,6 @@ pub mod style;
 pub mod tablet;
 pub mod window;
 
-#[cfg(test)]
-mod reference_tests;
-
 pub use app::{ActiveWindowInfo, HyprctlProbe, KeyboardApp, MonitorInfo, WindowProbe};
 pub use backend::{KeyBackend, YdotoolBackend};
 pub use config::{ShowMode, defaults, enabled_default, open, schema};

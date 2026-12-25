@@ -502,10 +502,7 @@ mod tests {
             missing.file_name().and_then(|name| name.to_str()),
             Some("image-missing.svg")
         );
-        let file = format!(
-            "{}/../../harness/fixtures/clipboard/fixture-image.png",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let file = format!("{}/testdata/fixture-image.png", env!("CARGO_MANIFEST_DIR"));
         match resolve_header_icon(&file, "", None, 18) {
             HeaderIcon::Raster(path) => assert_eq!(path, PathBuf::from(&file)),
             _ => panic!("existing app icon file should resolve as raster artwork"),

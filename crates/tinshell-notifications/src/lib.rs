@@ -10,7 +10,6 @@ pub mod centre;
 pub mod commands;
 pub mod config;
 pub mod daemon;
-pub mod fixture;
 pub mod identity;
 mod image_cache;
 pub mod notifd;

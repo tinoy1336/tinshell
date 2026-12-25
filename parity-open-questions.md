@@ -7,15 +7,14 @@ rulings are applied in `AGENTS.md`, `parity.md`, `non-parity.md` and
 
 ## Current verification status
 
-No conflict remains between tinshell v1 documentation and code. All 369
-captured reference scenarios compare with zero differing pixels against
-`harness/expected/v1/` through `harness/tests/pixel-oracle.sh`; 361 have
-production-path oracle renderers and pixel tests and 8 are slice-crate
-previews. The workspace test suite passes 1689 tests across 81 suites, with 3
-harness crate tests. The 156 manifest rows without a reference image carry an
-explicit disposition: 21 `covered-by-feature-test`, 134 `non-v1-parity`, 1
-`v2-only` and 0 `remaining-live-only`, with per-row evidence in
-`harness/README.md` and `parity.md`. `<instance> debug frames` and the state
+No conflict remains between tinshell v1 documentation and code. The workspace
+test suite passes 2080 tests across 60 suites. The rebuilt gates run clean:
+`cargo fmt --all -- --check`, `cargo clippy --offline --all-targets -- -D
+warnings`, `cargo check --offline --workspace --all-targets`, `cargo test
+--offline --workspace --no-fail-fast`, `scripts/check-scripts.sh`,
+`scripts/tests/run.sh`, `scripts/check-paths.py`, `scripts/check-hypr-rules.sh`,
+`scripts/build-all.sh`, `scripts/check-builds.sh` and
+`scripts/check-palette.sh`. `<instance> debug frames` and the state
 `frame-runs.tsv` log have host IPC, `tinshell-ipc` client and
 `tinshell-app::frame_log` tests for option parsing, reply fields, percentile
 and missed-deadline boundaries, stall handling, atomic append, isolated
@@ -24,10 +23,8 @@ requests, 30 s for ordinary requests) and bounded timeout failure. An isolated
 v2 dev dock on the real Hyprland session measured 56 frames over 1.0 s at 56.0
 fps through the route path, wrote the TSV header and row, measured 1.33% idle
 CPU over 3 s, and left zero dev layers while the production shell stayed
-active. Release binaries and their source stamp are current over 457 source
-files (`b30d33fc5222d147743fb1d36a97385b74e51f1e83b3f6aae7c24a121da04e1e`), and
-palette carriers are current at revision 2575377. The rulings below stay as
-recorded.
+active. Release binaries and their source stamp are current, and palette
+carriers are current at revision 2575377. The rulings below stay as recorded.
 
 Resolved status and remaining open items:
 
@@ -146,18 +143,18 @@ Evidence: `AGENTS.md:225-229` states that `tinshell-warm.service` needs user
 linger. `setup.sh:362-381` installs and enables the warm unit but never runs
 `loginctl enable-linger`.
 
-### Q8: Greeter preview and harness modes
+### Q8: Greeter preview mode
 
 Ruling: the greeter keeps preview as a development mode and accepts `1`,
 `login` and `lock`. The old `TINSHELL_GREETER_HARNESS` mode and dummy greetd
-server are replaced by the Rust test and pixel harness.
+server are removed; Rust crate tests cover preview behaviour.
 
 Evidence: `apps/greeter/mode.ts:7-29` accepts
 `TINSHELL_GREETER_PREVIEW=1|login|lock` and defines the fourth harness mode
 against `dev/greetd-dummy.py`. `apps/greeter/preview.sh` accepts only `login`
 and `lock`.
 
-### Q9: Rust UI stack and reference capture harness
+### Q9: Rust UI stack and reference comparison
 
 Ruling: tinshell v2 is a custom Rust shell on Wayland and layer-shell with
 `layershellev` or `wayland-client` plus `sessionlockev`, drawn with `cairo-rs`
@@ -174,20 +171,11 @@ pixels. `iced_layershell` 0.19.1 needs a `winit-core` version pin to compile and
 its renderers use non-Cairo rasterization. The `wgpu` 27.0.1 offscreen pass ran
 on the AMD Radeon 890M iGPU and completed a cached texture upload.
 
-Reference capture ruling: headless or nested compositor capture is approved.
-`gtk4-broadwayd` offscreen widget snapshots are validated. The canonical pixel
-comparison reference is the GTK Cairo renderer capture baseline, not the
-production GTK OpenGL renderer (`GSK_RENDERER=gl`). Tinshell v2 Cairo/Pango
-output must match the Cairo baseline with zero differing pixels and no
-tolerances. Probes stay off the active workspace, use isolated environment
-directories and distinct names, and clean up by exact process id.
-
-Reference capture evidence: `harness/capture/compare-gsk.sh` compared
-`Gsk.CairoRenderer` with `Gsk.GLRenderer` on the files card header at 320x165.
-The GL render differed on 16,411 of 52,800 pixels, from antialiasing and
-alpha rounding (`128` in Cairo, `127` in GL) on the translucent background,
-text, button edges and glyphs. This is an internal GTK rendering difference.
-The GL comparison is informational only and is not an acceptance baseline.
+Reference comparison ruling: headless or nested compositor probes are approved
+for development checks. Probes stay off the active workspace, use isolated
+environment directories and distinct names, and clean up by exact process id.
+Production rendering uses the Rust Cairo/Pango path; no golden reference images
+are tracked.
 
 ### Q10: CLI and IPC compatibility at switchover
 

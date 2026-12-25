@@ -1492,10 +1492,7 @@ mod tests {
     fn live_notification_layout_matches_v1_metrics() {
         let style = style();
         let now_ms = 1_000_000;
-        let image = format!(
-            "{}/../../harness/fixtures/clipboard/fixture-image.png",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let image = format!("{}/testdata/fixture-image.png", env!("CARGO_MANIFEST_DIR"));
         type LiveCase<'a> = (
             &'a str,
             &'a str,

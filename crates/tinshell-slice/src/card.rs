@@ -57,7 +57,7 @@ pub struct CardState {
 impl CardState {
     pub fn sample() -> Self {
         Self {
-            title: "harness".to_string(),
+            title: "card".to_string(),
             status: "3 items".to_string(),
             cancel: "Cancel".to_string(),
             open: "Open".to_string(),

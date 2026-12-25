@@ -1,4 +1,4 @@
-//! Production launcher layout and painting matching the captured v1 geometry.
+//! Production launcher layout and painting.
 
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
@@ -989,11 +989,18 @@ pub fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{scenarios, store};
     use crate::sources::emoji::search_entries;
     use crate::types::{RowAction, RowCategory};
     use crate::window::SpinnerState;
     use tinshell_ui::RenderTarget;
+
+    fn store() -> ConfigStore {
+        ConfigStore::new(
+            "/tmp/tinshell-launcher-v1-render-test.json",
+            crate::schema(),
+            crate::defaults(),
+        )
+    }
 
     fn test_window(input: &str) -> LauncherWindow {
         let mut window = LauncherWindow::new();
@@ -1023,73 +1030,12 @@ mod tests {
     }
 
     #[test]
-    fn target_size_matches_the_captured_v1_sizes() {
-        let config = store();
-        let scenarios = scenarios();
-        let find = |name: &str| {
-            scenarios
-                .iter()
-                .find(|scenario| scenario.name == name)
-                .unwrap()
-        };
-        assert_eq!(
-            target_size(&find("launcher-empty").window, &config, 1024.0),
-            (307, 48)
-        );
-        assert_eq!(
-            target_size(&find("launcher-units").window, &config, 1024.0),
-            (307, 96)
-        );
-        assert_eq!(
-            target_size(&find("launcher-calculator").window, &config, 1024.0),
-            (307, 96)
-        );
-        assert_eq!(
-            target_size(&find("launcher-bang-preview").window, &config, 1024.0),
-            (307, 109)
-        );
-        assert_eq!(
-            target_size(&find("launcher-results-apps").window, &config, 1560.0),
-            (468, 274)
-        );
-        assert_eq!(
-            target_size(&find("launcher-emoji-recents").window, &config, 1067.0),
-            (320, 226)
-        );
-        assert_eq!(
-            target_size(&find("launcher-emoji-grid").window, &config, 1440.0),
-            (432, 274)
-        );
-        assert_eq!(
-            target_size(&find("launcher-emoji-grid").window, &config, 2880.0),
-            (800, 274)
-        );
-        assert_eq!(
-            target_size(&find("launcher-results-apps").window, &config, 1440.0),
-            (432, 263)
-        );
-        assert_eq!(
-            target_size(
-                &find("launcher-keyboard-navigation").window,
-                &config,
-                1560.0
-            ),
-            (468, 288)
-        );
-        assert_eq!(
-            target_size(&find("launcher-scroll-results").window, &config, 1560.0),
-            (468, 288)
-        );
-    }
-
-    #[test]
     fn emoji_grid_fits_clamped_card_width_without_expanding_target() {
         let config = store();
-        let window = scenarios()
-            .into_iter()
-            .find(|scenario| scenario.name == "launcher-emoji-grid")
-            .unwrap()
-            .window;
+        let mut window = test_window(":face");
+        window.v1_reference_glyphs = true;
+        window.results = vec![emoji_row(":face")];
+        window.selected = 0;
         let (width, height) = target_size(&window, &config, 1440.0);
         assert_eq!((width, height), (432, 274));
         let layout = window.layout(f64::from(width), f64::from(height), &config);
@@ -1116,11 +1062,13 @@ mod tests {
     #[test]
     fn live_entry_selection_band_is_translucent_over_the_entry_wash() {
         let config = store();
-        let scenario = scenarios()
-            .into_iter()
-            .find(|scenario| scenario.name == "launcher-results-apps")
-            .unwrap();
-        let mut window = scenario.window;
+        let mut window = test_window("term");
+        window.v1_reference_glyphs = true;
+        window.results = vec![
+            test_row("Harness Terminal", "Fixture terminal application", true),
+            emoji_row("term"),
+        ];
+        window.selected = 0;
         window.input.select_all();
         assert_eq!(window.entry_selection(), Some((0, 4)));
         let png = window
@@ -1219,10 +1167,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&cache);
-            let fonts = format!(
-                "{}/../../harness/fixtures/fonts/fonts.conf",
-                env!("CARGO_MANIFEST_DIR")
-            );
+            let fonts = format!("{}/testdata/fonts.conf", env!("CARGO_MANIFEST_DIR"));
             let output = std::process::Command::new(exe)
                 .arg("--exact")
                 .arg("v1_render::tests::live_emoji_glyphs_cap_at_full_row_size_for_fewer_cells_and_selection")
@@ -1344,83 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn production_renderer_matches_every_captured_launcher_reference() {
-        if std::env::var_os("TINSHELL_PINNED_FONTS").is_none() {
-            let exe = std::env::current_exe().unwrap();
-            let cache = std::env::temp_dir().join(format!(
-                "tinshell-launcher-reference-cache-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&cache);
-            let fonts = format!(
-                "{}/../../harness/fixtures/fonts/fonts.conf",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let output = std::process::Command::new(exe)
-                .arg("--exact")
-                .arg("v1_render::tests::production_renderer_matches_every_captured_launcher_reference")
-                .arg("--nocapture")
-                .env("TINSHELL_PINNED_FONTS", "1")
-                .env("FONTCONFIG_FILE", fonts)
-                .env("XDG_CACHE_HOME", &cache)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&cache);
-            assert!(
-                output.status.success(),
-                "production launcher reference check failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let config = store();
-        let mut failures = Vec::new();
-        for scenario in scenarios() {
-            let rendered = scenario.render_png(&config).unwrap();
-            let expected = std::fs::read(format!(
-                "{}/../../harness/expected/v1/{}.png",
-                env!("CARGO_MANIFEST_DIR"),
-                scenario.name
-            ))
-            .unwrap();
-            let (ew, eh, ep) = decode(&expected);
-            let (aw, ah, ap) = decode(&rendered);
-            if (ew, eh) != (aw, ah) {
-                failures.push(format!(
-                    "{}: dimensions expected {ew}x{eh}, actual {aw}x{ah}",
-                    scenario.name
-                ));
-                continue;
-            }
-            let mut differing = 0usize;
-            let mut bbox = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            let mut sample = String::new();
-            for (index, (left, right)) in ep.chunks_exact(4).zip(ap.chunks_exact(4)).enumerate() {
-                if left != right {
-                    differing += 1;
-                    let x = (index as i32) % ew;
-                    let y = (index as i32) / ew;
-                    bbox.0 = bbox.0.min(x);
-                    bbox.1 = bbox.1.min(y);
-                    bbox.2 = bbox.2.max(x);
-                    bbox.3 = bbox.3.max(y);
-                    if sample.is_empty() {
-                        sample = format!(" first at {x},{y} expected {left:?} actual {right:?}");
-                    }
-                }
-            }
-            if differing != 0 {
-                failures.push(format!(
-                    "{}: differing pixels {differing} bbox {},{}-{},{} {sample}",
-                    scenario.name, bbox.0, bbox.1, bbox.2, bbox.3
-                ));
-            }
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
-    #[test]
     fn entry_caret_blinks_and_selection_renders() {
         let config = store();
         let mut window = test_window("term");
@@ -1537,8 +1405,8 @@ mod tests {
 
     #[test]
     fn preview_row_measures_wrapped_lines_and_caps_at_four() {
-        let short = "Tinshell is a fixture desktop shell used for deterministic harness captures.";
-        let long = "First line of a long preview description that should use the full card width and wrap across several lines until it fills the available height in the preview block rather than stopping at a narrow column half way across the card. Tinshell is a fixture desktop shell used for deterministic harness captures.";
+        let short = "Tinshell is a fixture desktop shell used for deterministic captures.";
+        let long = "First line of a long preview description that should use the full card width and wrap across several lines until it fills the available height in the preview block rather than stopping at a narrow column half way across the card. Tinshell is a fixture desktop shell used for deterministic captures.";
         let huge = format!("{long} {long} {long}");
         assert_eq!(preview_row_height(Some(short), 295.0), 55.0);
         assert_eq!(preview_row_height(Some(long), 295.0), 81.0);

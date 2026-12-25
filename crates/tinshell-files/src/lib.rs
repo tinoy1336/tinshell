@@ -14,9 +14,6 @@ pub mod state;
 pub mod style;
 pub mod window;
 
-#[cfg(test)]
-mod reference_tests;
-
 pub use app::FilesApp;
 pub use browser::{BrowserRegistry, BrowserWindow};
 pub use config::{defaults, open, schema};

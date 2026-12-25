@@ -16,9 +16,6 @@ pub mod store;
 pub mod style;
 pub mod window;
 
-#[cfg(test)]
-mod reference_tests;
-
 pub use app::{CloseMode, NotesApp, OpenWindow};
 pub use config::{defaults, open, schema};
 pub use editor::{

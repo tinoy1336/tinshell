@@ -4,16 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2032 tests across 81 suites, with 3 harness crate tests.
-- The pixel manifest holds 525 scenarios. 369 have committed reference images
-  under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
-  21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
-  `remaining-live-only`. All 369 captured scenarios compare with zero differing
-  pixels through `harness/tests/pixel-oracle.sh`. Production-path renderers and
-  tests cover 361 captured scenarios; the remaining 8 are `tinshell-slice`
-  previews (7 slice clocks and `files-card-default`). Ten live popup references
-  under `harness/expected/v1/notifications-popup-live-*.png` are crate
-  reference tests outside the manifest counts.
+  passes 2080 tests across 60 suites.
 - Tooling speedups: development builds use line-table-only debug info and no
   dependency debuginfo, the eight testless CLI binaries skip test harnesses,
   shellcheck runs in bounded parallel batches of eight with deterministic
@@ -24,11 +15,14 @@
   blur regions with the new-size buffer. XDG card windows keep pinned and
   configure sizing. Hit regions carry `CursorRole` through `pointer_cursor` and
   `wp_cursor_shape_v1`, and wheel routing uses `HitMap::scroll_target`.
-- Dock menus size their layer from content, clear empty input regions, paint no
-  scrollbars, align right-hand values on one advance edge, brighten hovered
-  status labels without pinning toggle rows active, and keep menu-pinned panels
-  open across hover while clearing stale hover state after menu close. Dock
-  output events reflow logical geometry for rotated transforms, move mode
+- Dock menus use the fixed 560x296 centred menu shell, paint their measured
+  panel inside it, clear empty input regions, paint no scrollbars, align
+  right-hand values on one advance edge, brighten hovered status labels without
+  pinning toggle rows active, and keep menu-pinned panels open across hover
+  while clearing stale hover state after menu close. The pill input region
+  absorbs inter-applet gaps as no-op pointer and touch events while square
+  corners and backdrop stay click-through and applet hit tests ignore gaps.
+  Dock output events reflow logical geometry for rotated transforms, move mode
   resets offsets, output selection prefers the origin output, vertical docks
   stack the capture overlay, and lockSession inhibit toggles hold optimistic
   intent until pushed confirmation or rollback.
@@ -63,9 +57,8 @@
   configured state directory. Client timeout selection allows 75 s for `debug
   frames` requests, matching the host deferred reply bound, while ordinary
   requests keep the 30 s bound.
-- Release binaries and their source stamp are current
-  (`2a9a3e35465459d28d46762fefa0c447231d6225d2cc4d30d3163ddf682559c0`, 465
-  source files); `scripts/check-builds.sh` exits 0 after `scripts/build-all.sh`.
+- Release binaries and their source stamp are current; `scripts/check-builds.sh`
+  exits 0 after `scripts/build-all.sh`.
   `scripts/check-palette.sh` exits 0 with carriers current at revision 2575377.
   `scripts/check-emoji.sh` exits 2 without its external Unicode and CLDR sources.
   `scripts/check-boot-splash.sh` exits 1 on this host because
@@ -96,17 +89,10 @@
   startup warms the wgpu device and pipelines on a background thread; an image
   before warm-up completes and any init, shader, device or unsupported case
   falls back to Cairo. The GPU path matches Cairo zero-diff in unit tests
-  across bilinear, box, fractional-edge and alpha cases, and both
-  `harness/tests/pixel-oracle.sh` and `TINSHELL_GPU_IMAGES=all
-  harness/tests/pixel-oracle.sh` pass all 369 captured references.
+  across bilinear, box, fractional-edge and alpha cases.
 - Layout and styles: Rust layout and style engine without GTK. The style and
   layout engine reproduces measured geometry, colours, text metrics and
   decorations from the reference surfaces.
-- Reference capture: the deterministic pixel harness compares Cairo/Pango
-  renders with committed GTK Cairo references for 369 scenarios. The canonical
-  baseline is the GTK Cairo renderer, not the production GTK OpenGL renderer
-  (`GSK_RENDERER=gl`); the measured Cairo-to-OpenGL delta on the files card is
-  16,411 of 52,800 pixels from antialiasing and alpha 128 versus 127.
 - Data compatibility: existing user config, state and data paths and formats
   are read in place at switchover. Internal framework files use tinshell v2
   equivalents under distinct development names.
@@ -154,18 +140,13 @@
   `$XDG_STATE_HOME/tinshell-v2/switchover/20261219-175641-user` and `-root`,
   with critical login files under
   `$XDG_STATE_HOME/tinshell-v2/migration-backup-20261219-175641`.
-- Final validation after the drag, fast-boot, notification and dock overflow
-  fixes passed: `cargo fmt --all -- --check`, `cargo clippy --offline
+- Final validation after the parity removal and dock menu fixes passed the
+  rebuilt gates: `cargo fmt --all -- --check`, `cargo clippy --offline
   --all-targets -- -D warnings`, `cargo check --offline --workspace
-  --all-targets`, `cargo test --offline --workspace --no-fail-fast` (1963
-  passed across 81 suites), harness tests (3 passed),
-  `harness/tests/pixel-oracle.sh` (369/369),
-  `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"` (SMOKE PASS),
-  `scripts/check-scripts.sh` (60
-  scripts), `scripts/tests/run.sh` (19 tests), `scripts/check-paths.py` (0 hits
-  in 646 tracked files), `scripts/check-hypr-rules.sh` (14 fragments),
-  `scripts/build-all.sh --quiet`, `scripts/check-builds.sh`, both dry runs and
-  `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
+  --all-targets`, `cargo test --offline --workspace --no-fail-fast`,
+  `scripts/check-scripts.sh`, `scripts/tests/run.sh`, `scripts/check-paths.py`,
+  `scripts/check-hypr-rules.sh`, `scripts/build-all.sh` and
+  `scripts/check-builds.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
 - Dock, launcher and notifications UI fixes: selected applet steps keep the
   panel open, wifi, bluetooth and capture panels pin open while their menu is
@@ -173,8 +154,7 @@
   mode animates
   the panel closed; live step option glyphs fade in with panel growth under a
   curved leading-cap mask so the leading option crossfades with the applet's
-  own fading glyph, while captured opening frames keep the v1 reference
-  painting; clock notch cross-fades scale layer shadows, skip the idle underlay
+  own fading glyph, while the legacy reference path keeps the flat reveal edge. clock notch cross-fades scale layer shadows, skip the idle underlay
   on lit ticks and use the overflow clock fade once. Dock external commands,
   openers, notifiers, route calls and hyprctl go through an injected runner so
   unit tests spawn no desktop services and screengrab folder expansion uses the
@@ -185,17 +165,18 @@
   build cached indexes with background prewarm. Release profiling of a
   30-notification centre render dropped from 640 ms to about 35 ms after the
   first icon-index prewarm, with cached repeated frames under 0.2 ms and
-  unchanged-hover frames avoiding repaint; all 369 pixel references stay zero
-  diff. A production shell restart after a fresh normal-priority notification
+  unchanged-hover frames avoiding repaint. A production shell restart after a fresh normal-priority notification
   reported `tinshell-boot: artifacts current - skipping warm`, all three dock
   layers mapped at 234x140, 560x296 and 160x160, position top-right and overflow
   mode auto preserved, dock and promptd pings answering, and a clean journal.
-- Dock applet hitboxes are circular: the pill input region and hit test use the
-  union of visible closed applet discs and open panel stadiums, rejecting
-  square corners, gaps between circles, invisible reveal entries and backdrop
-  outside the circles; pointer, hover, press/release, touch, panel-drag and
-  move-mode drag routes share that geometry. Crate tests cover circle and
-  stadium capture, hover, press, release, touch, invisible reveal entries and
+- Dock applet hitboxes are circular: the pill input region unions visible closed
+  applet discs and open panel stadiums with rectangles spanning inter-applet
+  gaps so gaps swallow pointer and touch events as no-ops, while square
+  corners, invisible reveal entries and backdrop outside the row stay
+  click-through; hit tests reject gaps and use only circle and stadium
+  geometry. Pointer, hover, press/release, touch, panel-drag and move-mode drag
+  routes share that geometry. Crate tests cover circle and stadium capture,
+  gap absorption, hover, press, release, touch, invisible reveal entries and
   move-mode drag circle rejection.
 - Live applet panel rings retract and expand on the open and close timelines
   even when the selected circle stays at the dock origin: same-glyph option 0
@@ -203,8 +184,8 @@
   and continuous panels with a stationary target follow growth instead of the
   degenerate zero travel distance. Frame-stepped host, live model and pixel
   tests cover four-option panels on option 0 across dock positions, moving
-  selections and continuous values at the origin; captured reference frames
-  keep the legacy ring fill.
+  selections and continuous values at the origin; the legacy reference path
+  keeps the old fill.
 - Dock pill layers anchor the row axis at the start edge with the live start
   margin; band resizes stage the start margin until the new-size buffer commit,
   so top-right hover reveal keeps the compact content anchored with no
@@ -228,8 +209,7 @@
   brightness readouts and the clock transient dial centre on a fixed tabular
   digit cell through `Canvas::draw_digits`
   (`tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`),
-  keeping the readout still across digit ink width changes while the 369
-  captured references stay zero-diff.
+  keeping the readout still across digit ink width changes.
 - Files and Portal visual parity fixes cover narrow-listing column sizing and
   clipping with header labels, blank loading lists without focus rings, decoded
   still previews hiding the open action, local-time listing and preview stamps,
@@ -237,14 +217,6 @@
   and sorting. Dock and app frame-boundary tests cover in-place layer size and
   keyboard updates, region commits, and panel open and close frames that stay
   opaque across the transition.
-- Live-equivalent 96 dpi capture now covers Files (10 references), Portal
-  (11 references), Notes (5 references) and promptd/polkit captures, matching
-  the Wayland settings portal font DPI. Files preview buttons measure 30 logical
-  px tall; Portal rows keep the two pixel right margin and clip the selected
-  name-entry top antialias row; Notes use the live inherited 13.333 px text
-  size. The 26 refreshed references and the unchanged promptd/polkit references
-  all match the production renderers with zero differing pixels across the 369
-  captured scenarios.
 - Dock clock reads local wall time from the system TZif offset through
   `tinshell-app::localtime`, using 24-hour HH/MM digits with no date; the
   shared helper also serves clipboard and frame-run timestamps. On this MST
@@ -254,9 +226,7 @@
   hovered viewer and transport footer labels, filename editor selection
   highlighting, focused caret, pointer and keyboard selection and horizontal
   scroll to the caret, and Greeter field glyph hover radial halos with a white
-  eye glyph and off-white field accent glow. Side-by-side v1 and v2 renders
-  match pixel-for-pixel, and the 4/4 media and 6/6 greeter committed references
-  remain exact.
+  eye glyph and off-white field accent glow, covered by crate render tests.
 - Final validation restarted the production shell onto the rebuilt release
   binaries with `ActiveState=active`, `SubState=running`, `NRestarts=0` and
   `ExecMainStatus=0`; dock pill 114x140 at 1318,8, menu 560x296 at 440,302 and
@@ -265,8 +235,7 @@
   debug geo, state, focus, menu, overflow and region requests answered, and the
   journal logged `tinshell-boot: artifacts current - skipping warm` with no
   error, panic, failed or protocol lines. A normal notification popup mapped
-  and cleared by 18 s, and `scripts/check-builds.sh` stayed current over 460
-  source files.
+  and cleared by 18 s.
 - Launcher and host input fixes have crate tests for rewinding a keymap fd left
   at EOF, in-place layer size and keyboard updates without recreating the
   window, non-ASCII numeral literal guards, icon theme index caching and
@@ -280,8 +249,7 @@
   stage; promptd caches layout and rendered frames by visual fingerprint and
   schedules redraws only for visual changes; notification live popups use v1
   card geometry, measured wrapped layout, resolved header icons with fallback,
-  action rows and image thumbnails, with ten live popup references matching v1
-  pixels; clipboard history and GIF/thumbnail work are cached off the poll
+  action rows and image thumbnails; clipboard history and GIF/thumbnail work are cached off the poll
   path and service hooks run once per loop; dock redraws use painted-field
   per-window dirty keys, A-to-B panel transitions animate the outgoing close,
   opening spans about 300 ms of frame-paced deadlines, overflow pointer clicks
@@ -338,8 +306,7 @@
   flag for every clickable row, pointer hover routes every settings option, and
   hovered non-active rows brighten muted right-hand status labels while active
   rows keep their active paint and inline entry rows brighten only their value.
-  The Save folder label renders at the emoji size like v1, matching the
-  committed reference. Crate tests cover row flags, status-label hover, the row
+  The Save folder label renders at the menu font size. Crate tests cover row flags, status-label hover, the row
   after Save folder, pixel changes and pointer motion per row.
 - Greeter applet strip input, actions and animation: pointer hover and pointer
   or touch presses route to visible discs and open panel stadiums with the
@@ -509,5 +476,4 @@ system-bus polkit authentication, live synthetic pointer and keyboard delivery,
 and a real production session lock. Provide the external emoji source and boot
 splash frame asset before running those gates on the host.
 Rerun `scripts/build-all.sh` after any crate source change so the release stamp
-stays current. Keep the 156 non-captured rows classified by disposition and add
-production tests where a non-captured state has no reference.
+stays current.

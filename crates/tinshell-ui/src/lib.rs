@@ -5,7 +5,7 @@
 //! [`input::UiInput`] and [`hit::HitMap`] implement hover, focus, press,
 //! release, scroll and key routing without a toolkit dependency. Headless
 //! rendering multiplies logical sizes by the scale factor and produces stable
-//! ARGB32 PNG bytes for the comparison harness.
+//! ARGB32 PNG bytes for deterministic headless rendering.
 
 pub mod button;
 pub mod card;

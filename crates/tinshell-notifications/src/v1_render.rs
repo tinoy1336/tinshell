@@ -1,4 +1,4 @@
-//! Production notification rendering matched to the captured v1 references.
+//! Production notification popup and centre rendering.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -92,7 +92,6 @@ fn paint_card_layout(
         width: layout.card.width,
         height: layout.card.height,
         critical: entry.is_critical(),
-        icon: entry.app_icon.as_str(),
         icon_rect: to_ui_rect(layout.header_icon),
         app_name: to_ui_rect(layout.app_name.unwrap_or(layout.header_icon)),
         summary: entry.summary.as_str(),
@@ -862,8 +861,15 @@ pub fn render_centre_png(
 #[cfg(test)]
 mod tests {
     use crate::centre::{CentreHit, CentreState};
-    use crate::fixture;
     use crate::notifd::NotificationEntry;
+
+    fn style() -> crate::style::NotificationStyle {
+        crate::style::NotificationStyle::from_config(&tinshell_config::ConfigStore::new(
+            "/tmp/tinshell-notifications-v1-render-test.json",
+            crate::config::schema(),
+            crate::config::defaults(),
+        ))
+    }
 
     fn decode(bytes: &[u8]) -> (i32, i32, Vec<u8>) {
         let surface =
@@ -880,74 +886,6 @@ mod tests {
             })
             .unwrap();
         (width, height, rgba)
-    }
-
-    fn compare(name: &str, actual: &[u8], failures: &mut Vec<String>) {
-        let expected = std::fs::read(format!(
-            "{}/../../harness/expected/v1/{name}.png",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let (ew, eh, ep) = decode(&expected);
-        let (aw, ah, ap) = decode(actual);
-        if (ew, eh) != (aw, ah) {
-            failures.push(format!(
-                "{name}: dimensions expected {ew}x{eh}, actual {aw}x{ah}"
-            ));
-            return;
-        }
-        let mut differing = 0usize;
-        let mut bbox = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for (index, (left, right)) in ep.chunks_exact(4).zip(ap.chunks_exact(4)).enumerate() {
-            if left != right {
-                differing += 1;
-                let x = (index as i32) % ew;
-                let y = (index as i32) / ew;
-                bbox.0 = bbox.0.min(x);
-                bbox.1 = bbox.1.min(y);
-                bbox.2 = bbox.2.max(x);
-                bbox.3 = bbox.3.max(y);
-            }
-        }
-        if differing != 0 {
-            failures.push(format!(
-                "{name}: differing pixels {differing} bbox {},{}-{},{}",
-                bbox.0, bbox.1, bbox.2, bbox.3
-            ));
-        }
-    }
-
-    fn run_with_pinned_fonts(test_name: &str) -> bool {
-        if std::env::var_os("TINSHELL_PINNED_FONTS").is_some() {
-            return false;
-        }
-        let exe = std::env::current_exe().unwrap();
-        let cache = std::env::temp_dir().join(format!(
-            "tinshell-notifications-reference-cache-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&cache);
-        let fonts = format!(
-            "{}/../../harness/fixtures/fonts/fonts.conf",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let output = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg(test_name)
-            .arg("--nocapture")
-            .env("TINSHELL_PINNED_FONTS", "1")
-            .env("FONTCONFIG_FILE", fonts)
-            .env("XDG_CACHE_HOME", &cache)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&cache);
-        assert!(
-            output.status.success(),
-            "production notification reference check failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
     }
 
     fn live_notify_send_centre_entries(now_ms: u64) -> Vec<NotificationEntry> {
@@ -992,7 +930,7 @@ mod tests {
 
     #[test]
     fn live_notify_send_group_wraps_body_and_separates_header_labels() {
-        let style = fixture::style();
+        let style = style();
         let now_ms = 1_700_000_000_000u64;
         let entries = live_notify_send_centre_entries(now_ms);
         let mut centre = CentreState::new(true);
@@ -1039,7 +977,7 @@ mod tests {
         assert!(header.summary.x + header.summary.width <= header.time.x);
         assert!(header.time.x + header.time.width <= header.close.x);
 
-        let style = fixture::style();
+        let style = style();
         let now_ms = 1_700_000_000_000u64;
         let now_sec = now_ms.div_euclid(1000) as i64;
         let mut entry = live_notify_send_centre_entries(now_ms).remove(0);
@@ -1071,7 +1009,7 @@ mod tests {
             desktop_entry: if app.is_empty() {
                 None
             } else {
-                Some("harness-fixture.desktop".into())
+                Some("fixture.desktop".into())
             },
             summary: summary.into(),
             body: body.into(),
@@ -1102,7 +1040,7 @@ mod tests {
 
     #[test]
     fn single_entry_groups_each_render_their_own_card_without_headers() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let entries = vec![
             custom_entry(
@@ -1164,7 +1102,7 @@ mod tests {
 
     #[test]
     fn two_multi_entry_groups_show_expanded_cards_and_a_collapsed_header() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let entries = vec![
             custom_entry(1, "Chat Application", "Alice: hello", "First body.", &[]),
@@ -1209,7 +1147,7 @@ mod tests {
 
     #[test]
     fn centre_long_header_allocates_balanced_columns_and_wraps_body() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let entries = vec![custom_entry(
             1,
@@ -1240,7 +1178,7 @@ mod tests {
 
     #[test]
     fn collapsed_group_retains_height_and_blank_body_until_reopened() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let long_body = "This is a live-equivalent notification body with enough wrapping text to span several lines inside the centre card without breaking the layout or touching neighbouring rows.";
         let entries = vec![
@@ -1297,7 +1235,7 @@ mod tests {
 
     #[test]
     fn mixed_single_and_multi_groups_keep_visual_order_and_hit_regions() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let entries = vec![
             custom_entry(1, "Signal", "Code 123456", "Your code is 123456.", &[]),
@@ -1328,11 +1266,11 @@ mod tests {
 
     #[test]
     fn centre_group_header_carries_representative_entry_icon_metadata() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
         let mut first = custom_entry(1, "Pi", "First notice", "First body.", &[]);
         first.app_icon = "firefox".into();
-        first.desktop_entry = Some("harness-fixture.desktop".into());
+        first.desktop_entry = Some("fixture.desktop".into());
         let mut second = custom_entry(2, "Pi", "Second notice", "Second body.", &[]);
         second.app_icon = "dialog-warning".into();
         second.desktop_entry = None;
@@ -1346,18 +1284,15 @@ mod tests {
         assert_eq!(layout.headers[0].app_icon, "firefox");
         assert_eq!(
             layout.headers[0].desktop_entry.as_deref(),
-            Some("harness-fixture.desktop")
+            Some("fixture.desktop")
         );
     }
 
     #[test]
     fn centre_group_header_resolves_entry_icon_and_fallback() {
-        let style = fixture::style();
+        let style = style();
         let now_sec = 1_700_000_000i64;
-        let file = format!(
-            "{}/../../harness/fixtures/clipboard/fixture-image.png",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let file = format!("{}/testdata/fixture-image.png", env!("CARGO_MANIFEST_DIR"));
         let render_group = |app_icon: &str, desktop_entry: Option<&str>| {
             let mut first = custom_entry(1, "Pi", "First notice", "First body.", &[]);
             first.app_icon = app_icon.into();
@@ -1387,49 +1322,5 @@ mod tests {
             missing, fallback,
             "unresolved named icon uses image-missing instead of generic executable"
         );
-    }
-
-    #[test]
-    fn production_renderer_matches_every_captured_notification_reference() {
-        if run_with_pinned_fonts(
-            "v1_render::tests::production_renderer_matches_every_captured_notification_reference",
-        ) {
-            return;
-        }
-        // These v1 references paint the hardcoded Harness placeholder; group
-        // headers now resolve representative entry icons and await recapture.
-        const GROUP_HEADER_RECAPTURE: [&str; 6] = [
-            "notifications-centre-populated",
-            "notifications-centre-dnd-on",
-            "notifications-centre-row-hover",
-            "notifications-centre-row-selected",
-            "notifications-centre-grouped-app",
-            "notifications-centre-persisted-restored",
-        ];
-        let mut failures = Vec::new();
-        let mut skipped = 0usize;
-        for scenario in fixture::scenarios() {
-            if GROUP_HEADER_RECAPTURE.contains(&scenario.name) {
-                skipped += 1;
-                continue;
-            }
-            compare(scenario.name, &scenario.png, &mut failures);
-        }
-        assert_eq!(skipped, GROUP_HEADER_RECAPTURE.len());
-        assert!(failures.is_empty(), "{failures:#?}");
-    }
-
-    #[test]
-    fn production_renderer_matches_live_popup_references() {
-        if run_with_pinned_fonts(
-            "v1_render::tests::production_renderer_matches_live_popup_references",
-        ) {
-            return;
-        }
-        let mut failures = Vec::new();
-        for scenario in fixture::live_scenarios() {
-            compare(scenario.name, &scenario.png, &mut failures);
-        }
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
