@@ -135,6 +135,10 @@ Verification run results:
   `tinshell-applets/src/applets/volume.rs::ring_colour_uses_kind_entry_or_base`
   and
   `tinshell-dock/src/app.rs::overflow_volume_transient_uses_bluetooth_ring_colour`.
+- Screengrab hover glow: every clickable screengrab settings row carries the
+  hovered flag and tracks the row hit geometry. Tests:
+  `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`
+  and `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG

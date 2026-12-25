@@ -292,6 +292,9 @@
   device properties (`device.bus`, `device.form-factor`) so Bluetooth sinks map
   to `volumeByType.bluetooth` blue. Crate tests cover parser and classifier
   shapes, the volume applet ring and the overflow dial transient.
+- Screengrab hover glow: screengrab settings option rows set the hovered row
+  flag for every clickable row, and pointer hover routes every settings option.
+  Crate tests cover row flags, pixel changes and pointer motion per row.
 
 ## Remaining gaps
 

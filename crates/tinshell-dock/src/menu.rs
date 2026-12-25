@@ -1882,6 +1882,7 @@ pub(crate) fn screengrab_settings_model(
         action,
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -1892,7 +1893,7 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgCycle {
             key: "format".into(),
@@ -1918,6 +1919,7 @@ pub(crate) fn screengrab_settings_model(
             None,
         );
     }
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -1928,7 +1930,7 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgCycle {
             key: "codec".into(),
@@ -1952,6 +1954,7 @@ pub(crate) fn screengrab_settings_model(
         action,
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -1962,13 +1965,14 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgCycle {
             key: "videoQuality".into(),
         }),
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -1979,13 +1983,14 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgToggle {
             key: "audio".into(),
         }),
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -1996,7 +2001,7 @@ pub(crate) fn screengrab_settings_model(
             true,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgToggle {
             key: "hwEncode".into(),
@@ -2045,6 +2050,7 @@ pub(crate) fn screengrab_settings_model(
         None,
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -2055,7 +2061,7 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgToggle {
             key: "cursor".into(),
@@ -2074,6 +2080,7 @@ pub(crate) fn screengrab_settings_model(
         None,
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -2084,13 +2091,14 @@ pub(crate) fn screengrab_settings_model(
             true,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgToggle {
             key: "notify".into(),
         }),
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -2101,13 +2109,14 @@ pub(crate) fn screengrab_settings_model(
             true,
             None,
             Role::Muted,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgToggle {
             key: "showDock".into(),
         }),
         None,
     );
+    let index = model.rows.len();
     push_menu_row(
         &mut model,
         row_menu(
@@ -2118,7 +2127,7 @@ pub(crate) fn screengrab_settings_model(
             false,
             None,
             Role::Danger,
-            false,
+            hovered_row == Some(index),
         ),
         Some(MenuAction::SgReset),
         None,
@@ -2334,6 +2343,47 @@ mod tests {
         assert!(!state.near() && !state.hover());
         state.tick(480.0);
         assert_eq!(state.factor(), 0.0);
+    }
+
+    #[test]
+    fn screengrab_settings_every_option_glows_on_hover() {
+        let config = DockConfig::default();
+        let plain = screengrab_settings_model(&config, None, None);
+        let clickable: Vec<usize> = plain
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| binding.body.is_some() || binding.trailing.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(clickable.len() >= 10, "settings menu exposes option rows");
+        for &index in &clickable {
+            let model = screengrab_settings_model(&config, Some(index), None);
+            assert!(model.rows[index].hovered, "row {index} tracks hover");
+            for (other, row) in model.rows.iter().enumerate() {
+                assert_eq!(row.hovered, other == index, "row {other} hover flag");
+            }
+            let scroll = index as f64 * ROW_HEIGHT;
+            let base =
+                render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let base_pixels = surface_rgba(&base).2;
+            let active = matches!(model.rows[index].kind, RowKind::Menu { active: true, .. });
+            let hovered =
+                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let hovered_pixels = surface_rgba(&hovered).2;
+            if active {
+                assert_eq!(
+                    row_diff_count(&base_pixels, &hovered_pixels),
+                    0,
+                    "active row {index} keeps its active paint on hover"
+                );
+            } else {
+                assert!(
+                    row_diff_count(&base_pixels, &hovered_pixels) > 0,
+                    "row {index} hover changes painted pixels"
+                );
+            }
+        }
     }
 
     #[test]

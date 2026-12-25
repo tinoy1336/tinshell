@@ -6148,6 +6148,34 @@ mod tests {
     }
 
     #[test]
+    fn screengrab_settings_pointer_hover_tracks_every_option_row() {
+        let mut app = app("settings-hover");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        let clickable: Vec<usize> = app
+            .live_menu_model()
+            .unwrap()
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| binding.body.is_some() || binding.trailing.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(clickable.len() >= 10, "settings menu exposes option rows");
+        for (step, index) in clickable.into_iter().enumerate() {
+            scroll_menu_to_row(&mut app, index);
+            let (x, y) = menu_row_point(&app, index);
+            menu_motion(&mut app, x, y, 1_000 + step as u64 * 20);
+            assert_eq!(app.menus.hovered_row, Some(index), "pointer row {index}");
+            let model = app.live_menu_model().expect("settings model");
+            assert!(model.rows[index].hovered, "row {index} glow flag");
+        }
+    }
+
+    #[test]
     fn menu_pointer_motion_tracks_scrollbar_proximity_hover_and_frames() {
         let mut app = long_wifi_menu_app("menu-scrollbar");
         let model = app.live_menu_model().expect("menu model");
