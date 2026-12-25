@@ -1,9 +1,11 @@
 //! Preview pane content for one chooser window.
 
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::UNIX_EPOCH;
 
+use cairo::ImageSurface;
 use tinshell_ui::load_still;
 
 use crate::fs::{basename, format_bytes_compact, format_modified, guess_mime};
@@ -61,7 +63,7 @@ fn is_still_image(path: &str) -> bool {
 pub enum PreviewContent {
     Empty,
     Still {
-        png: Vec<u8>,
+        surface: Rc<ImageSurface>,
         width: u32,
         height: u32,
     },
@@ -75,6 +77,7 @@ pub enum PreviewContent {
 #[derive(Debug)]
 pub struct PortalPreview {
     pub current_path: Option<String>,
+    pub identity: String,
     pub content: PreviewContent,
     pub details: Vec<DetailRow>,
     pub openable: bool,
@@ -90,6 +93,7 @@ impl PortalPreview {
     pub fn new() -> Self {
         Self {
             current_path: None,
+            identity: String::new(),
             content: PreviewContent::Empty,
             details: Vec::new(),
             openable: false,
@@ -99,6 +103,7 @@ impl PortalPreview {
     /// Release the decoded still and detail rows.
     pub fn clear(&mut self) {
         self.current_path = None;
+        self.identity.clear();
         self.content = PreviewContent::Empty;
         self.details.clear();
         self.openable = false;
@@ -114,9 +119,11 @@ impl PortalPreview {
             self.clear();
             return;
         };
-        if self.current_path.as_deref() == Some(path) {
+        let identity = source_identity(path);
+        if self.current_path.as_deref() == Some(path) && self.identity == identity {
             return;
         }
+        self.identity = identity;
         self.current_path = Some(path.to_string());
         self.details.clear();
         self.openable = true;
@@ -125,15 +132,16 @@ impl PortalPreview {
             if let Ok(surface) = load_still(Path::new(path)) {
                 let width = surface.width().max(0) as u32;
                 let height = surface.height().max(0) as u32;
-                let mut png = Vec::new();
-                if surface.write_to_png(&mut Cursor::new(&mut png)).is_ok() {
-                    self.content = PreviewContent::Still { png, width, height };
-                    self.details = file_details(path, kind, Some((width, height)));
-                    // A decoded still fills the pane; only kinds the pane
-                    // cannot render keep the open action.
-                    self.openable = false;
-                    return;
-                }
+                self.content = PreviewContent::Still {
+                    surface: Rc::new(surface),
+                    width,
+                    height,
+                };
+                self.details = file_details(path, kind, Some((width, height)));
+                // A decoded still fills the pane; only kinds the pane
+                // cannot render keep the open action.
+                self.openable = false;
+                return;
             }
             self.content = PreviewContent::Placeholder {
                 glyph: GLYPH_PREVIEW_IMAGE,
@@ -155,6 +163,19 @@ impl PortalPreview {
         self.content = PreviewContent::Placeholder { glyph, note };
         self.details = file_details(path, kind, None);
     }
+}
+
+fn source_identity(path: &str) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return path.to_string();
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| format!("{}.{}", duration.as_secs(), duration.subsec_nanos()))
+        .unwrap_or_default();
+    format!("{path}\0{}\0{modified}", meta.len())
 }
 
 fn file_details(path: &str, kind: MediaKind, still: Option<(u32, u32)>) -> Vec<DetailRow> {
@@ -372,6 +393,71 @@ mod tests {
             rows.iter()
                 .any(|row| row.label == "note" && row.value == "animated — first frame shown")
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn still_preview_reuses_decoded_surface_and_reloads_changed_source() {
+        let dir = fixture("cache");
+        let image_path = dir.join("shot.png");
+        let sample_png = |width: f64, height: f64| {
+            tinshell_ui::HeadlessSurface::render_png(
+                tinshell_ui::RenderTarget::new(width, height, 1.0),
+                |canvas| {
+                    canvas.fill_rect(
+                        tinshell_draw::Rect::new(0.0, 0.0, width, height),
+                        tinshell_draw::Paint::new(0.2, 0.5, 0.8, 1.0),
+                    );
+                },
+            )
+            .unwrap()
+        };
+        fs::write(&image_path, sample_png(40.0, 20.0)).unwrap();
+        let path = image_path.to_string_lossy().into_owned();
+        let mut preview = PortalPreview::new();
+        preview.follow(true, Some(&path));
+        let first_surface = match &preview.content {
+            PreviewContent::Still {
+                surface,
+                width,
+                height,
+            } => {
+                assert_eq!((*width, *height), (40, 20));
+                surface.clone()
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        };
+        let first_weak = Rc::downgrade(&first_surface);
+        preview.follow(true, Some(&path));
+        match &preview.content {
+            PreviewContent::Still { surface, .. } => {
+                assert!(
+                    Rc::ptr_eq(surface, &first_surface),
+                    "same path and metadata keep the decoded surface"
+                );
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        }
+        drop(first_surface);
+        fs::write(&image_path, sample_png(60.0, 30.0)).unwrap();
+        preview.follow(true, Some(&path));
+        let second_weak = match &preview.content {
+            PreviewContent::Still {
+                surface,
+                width,
+                height,
+            } => {
+                assert_eq!((*width, *height), (60, 30));
+                assert!(
+                    first_weak.upgrade().is_none(),
+                    "changed source metadata replaces the cached surface"
+                );
+                Rc::downgrade(surface)
+            }
+            other => panic!("expected decoded still, got {other:?}"),
+        };
+        preview.clear();
+        assert!(second_weak.upgrade().is_none());
         let _ = fs::remove_dir_all(dir);
     }
 }

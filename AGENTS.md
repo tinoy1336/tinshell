@@ -897,7 +897,9 @@ Portal:
   preview-pane open button through `WindowApplication` and the host bridge.
   External shared preview store writes mark open chooser windows dirty through
   a per-window preview revision folded into the host fingerprint, and the
-  chooser syncs preview settings before render.
+  chooser syncs preview settings before render. The preview stores the decoded
+  `Rc<ImageSurface>` with its path, length and modification time identity, so
+  rendering reuses it without a per-selection PNG encode or per-frame decode.
 
 Launcher:
 

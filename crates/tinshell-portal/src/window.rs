@@ -561,10 +561,8 @@ impl ChooserWindow {
             return;
         }
         let path = self.current_item_path();
-        if path != self.preview_path {
-            self.preview_path = path.clone();
-            self.preview.follow(true, path.as_deref());
-        }
+        self.preview_path = path.clone();
+        self.preview.follow(true, path.as_deref());
     }
 
     fn clear_preview(&mut self) {

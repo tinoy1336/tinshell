@@ -2,7 +2,7 @@
 
 use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
 use tinshell_theme::{Colour, FONT_FAMILY};
-use tinshell_ui::image::{decode_still, fit_rect, paint_image};
+use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::scroll::draw_overlay_scrollbar;
 use tinshell_ui::text::{TextAlign, style_text};
 use tinshell_ui::{LIVE_INHERITED_FONT_SIZE, UiStyle};
@@ -1880,11 +1880,12 @@ fn draw_preview_view(
         PreviewContent::Placeholder { glyph, note } => draw_preview_placeholder(
             canvas, style, palette, view, glyph, note, note_size, icon_size,
         ),
-        PreviewContent::Still { png, width, height } => {
-            if *width > 0
-                && *height > 0
-                && let Ok(surface) = decode_still(png)
-            {
+        PreviewContent::Still {
+            surface,
+            width,
+            height,
+        } => {
+            if *width > 0 && *height > 0 {
                 let fitted = fit_rect(f64::from(*width), f64::from(*height), view);
                 let top = Rect::new(
                     fitted.x.floor(),
@@ -1892,7 +1893,7 @@ fn draw_preview_view(
                     fitted.width.round().max(1.0),
                     fitted.height.round().min(view.height),
                 );
-                paint_image(canvas, &surface, top, 1.0);
+                paint_image(canvas, surface.as_ref(), top, 1.0);
             }
         }
     }

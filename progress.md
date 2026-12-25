@@ -329,6 +329,9 @@
   on entry path, size and modification time, so frames reuse it without a PNG
   encode or per-frame decode and a changed entry replaces it. Crate test covers
   surface reuse and replacement.
+- Portal preview decode: the preview stores the decoded `Rc<ImageSurface>` keyed
+  on path, length and modification time, so rendering reuses it without a PNG
+  encode or per-frame decode. Crate test covers reuse and changed-source reload.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
