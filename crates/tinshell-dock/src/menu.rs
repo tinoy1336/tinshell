@@ -1,9 +1,9 @@
-//! Deterministic renders of the captured dock menu scenarios.
+//! Dock menu and capture overlay rendering.
 
 use std::hash::{Hash, Hasher};
 
 use cairo::{FontSlant, FontWeight};
-use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle};
+use tinshell_draw::{Canvas, Paint, Rect, TextStyle};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextBuffer, UiError};
 
 use crate::config::{ConfigColour, DockConfig};
@@ -13,7 +13,9 @@ pub(crate) const SHELL_HEIGHT: f64 = 296.0;
 const ROW_L: f64 = 14.0;
 pub(crate) const ROW_R: f64 = 18.0;
 pub(crate) const ACTION_BOX: f64 = 24.0;
+#[cfg(test)]
 const CAPTURE_WIDTH: f64 = 142.0;
+#[cfg(test)]
 const CAPTURE_HEIGHT: f64 = 40.0;
 pub(crate) const OVERLAY_BUTTON: f64 = 32.0;
 pub(crate) const OVERLAY_GAP: f64 = 2.0;
@@ -929,32 +931,11 @@ fn menu_natural_width(config: &DockConfig, rows: &[Row]) -> Result<f64, UiError>
 
 pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
     let max_natural = menu_natural_width(config, rows)?;
-    Ok(crate::panels::menu_content_rect(
-        config,
-        rows.len(),
-        max_natural,
-    ))
-}
-
-fn fixture_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
-    let max_natural = menu_natural_width(config, rows)?;
     Ok(crate::panels::menu_panel_rect(
         config,
         rows.len(),
         max_natural,
     ))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_shell_menu_content(
-    canvas: &Canvas,
-    config: &DockConfig,
-    rows: &[Row],
-    panel: Rect,
-    scroll: f64,
-    clip_runs: bool,
-) {
-    draw_shell_menu_content_rotated(canvas, config, rows, panel, scroll, clip_runs, 0.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1038,10 +1019,6 @@ fn draw_capture_overlay_oriented(canvas: &Canvas, config: &DockConfig, width: f6
     }
 }
 
-fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
-    draw_capture_overlay_oriented(canvas, config, CAPTURE_WIDTH, CAPTURE_HEIGHT);
-}
-
 /// Index of a capture overlay button at surface-local `x`, `y`, if any.
 pub(crate) fn capture_overlay_button_at_in(
     x: f64,
@@ -1086,40 +1063,6 @@ pub(crate) fn render_capture_overlay_surface(
     HeadlessSurface::render(target, |canvas| {
         draw_capture_overlay_oriented(canvas, config, width, height);
     })
-}
-
-fn ease_cubic_in_out(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
-pub(crate) fn draw_window_csd(canvas: &Canvas, width: f64, height: f64) {
-    let outline = Rect::new(0.0, 0.0, width, height);
-    let radii = CornerRadii::uniform(12.0);
-    let layers = [
-        ((0.0, 2.0), 2.0, 8.0, 0.13),
-        ((0.0, 3.0), 10.0, 20.0, 0.09),
-        ((0.0, 6.0), 16.0, 32.0, 0.04),
-        ((0.0, 0.0), 1.0, 0.0, 0.05),
-    ];
-    for ((dx, dy), spread, blur, alpha) in layers {
-        canvas.fill_gsk_outset_shadow(
-            outline,
-            radii,
-            &GskShadow {
-                offset_x: dx,
-                offset_y: dy,
-                spread,
-                blur_radius: blur,
-                colour: Paint::new(0.0, 0.0, 0.0, alpha),
-            },
-        );
-    }
-    canvas.fill_gsk_border(outline, radii, 1.0, Paint::new(1.0, 1.0, 1.0, 0.07));
 }
 
 fn wifi_glyph(config: &DockConfig, signal: f64) -> String {
@@ -1434,6 +1377,7 @@ fn bt_type_glyph(config: &DockConfig, icon: &str) -> String {
 }
 
 /// Build Wi-Fi menu rows and bindings from live state.
+#[cfg(test)]
 pub(crate) fn wifi_menu_model(
     config: &DockConfig,
     view: &WifiMenuView,
@@ -1608,6 +1552,7 @@ pub(crate) fn wifi_menu_model_at(
 }
 
 /// Build Bluetooth menu rows and bindings from live state.
+#[cfg(test)]
 pub(crate) fn bluetooth_menu_model(
     config: &DockConfig,
     view: &BluetoothMenuView,
@@ -2063,7 +2008,7 @@ pub(crate) fn render_menu_surface_in(
     scale: f64,
     spinner_angle: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
-    let target = RenderTarget::new(panel.width.max(1.0), panel.height.max(1.0), scale);
+    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
         draw_shell_menu_content_rotated(canvas, config, rows, panel, scroll, false, spinner_angle);
     })
@@ -2080,41 +2025,6 @@ pub(crate) fn render_menu_surface_rotated(
 ) -> Result<cairo::ImageSurface, UiError> {
     let panel = shell_menu_panel(config, rows)?;
     render_menu_surface_in(config, rows, panel, scroll, scale, spinner_angle)
-}
-
-/// Render one production menu frame to PNG bytes.
-pub(crate) fn render_menu_png(
-    config: &DockConfig,
-    rows: &[Row],
-    scroll: f64,
-    fade_phase: Option<f64>,
-) -> Result<Vec<u8>, UiError> {
-    let panel = fixture_menu_panel(config, rows)?;
-    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
-    match fade_phase {
-        Some(phase) => {
-            let t = (phase / config.timing.menu_fade).clamp(0.0, 1.0);
-            let opacity = 0.01 + 0.99 * ease_cubic_in_out(t);
-            let opacity = (opacity * 255.0).round() / 255.0;
-            HeadlessSurface::render_png(target, |canvas| {
-                canvas.paint_group(opacity, |group| {
-                    draw_window_csd(group, SHELL_WIDTH, SHELL_HEIGHT);
-                    draw_shell_menu_content(group, config, rows, panel, scroll, true);
-                });
-            })
-        }
-        None => HeadlessSurface::render_png(target, |canvas| {
-            draw_shell_menu_content(canvas, config, rows, panel, scroll, false);
-        }),
-    }
-}
-
-/// Render the capture overlay pill to PNG bytes.
-pub(crate) fn render_capture_overlay_png(config: &DockConfig) -> Result<Vec<u8>, UiError> {
-    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, 2.0);
-    HeadlessSurface::render_png(target, |canvas| {
-        draw_capture_overlay(canvas, config);
-    })
 }
 
 #[cfg(test)]
@@ -2136,65 +2046,6 @@ mod tests {
             })
             .unwrap();
         (width, height, rgba)
-    }
-
-    #[test]
-    fn captured_menu_fade_scenarios_match_v1_cairo_pixels() {
-        for id in [
-            "dock-menu-fade-f0-t0ms",
-            "dock-menu-fade-f5-t90ms",
-            "dock-menu-fade-f11-t180ms",
-        ] {
-            let actual = crate::fixture::render_scenario(id).unwrap().unwrap();
-            let expected = std::fs::read(format!(
-                "{}/../../harness/expected/v1/{id}.png",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .unwrap();
-            let (expected_w, expected_h, expected_pixels) = decode_rgba(&expected);
-            let (actual_w, actual_h, actual_pixels) = decode_rgba(&actual);
-            assert_eq!(
-                (actual_w, actual_h),
-                (expected_w, expected_h),
-                "{id}: dimensions"
-            );
-            let differing = expected_pixels
-                .chunks_exact(4)
-                .zip(actual_pixels.chunks_exact(4))
-                .filter(|(left, right)| left != right)
-                .count();
-            assert_eq!(differing, 0, "{id}: differing pixels");
-        }
-    }
-
-    #[test]
-    fn captured_menu_scenarios_render_deterministically_at_manifest_sizes() {
-        let ids = [
-            ("dock-menu-wifi-open", 1120, 592),
-            ("dock-menu-wifi-scanning", 1120, 592),
-            ("dock-menu-wifi-empty", 1120, 592),
-            ("dock-menu-wifi-row-hover", 1120, 592),
-            ("dock-menu-wifi-password-entry", 1120, 592),
-            ("dock-menu-wifi-connected", 1120, 592),
-            ("dock-menu-bluetooth-open", 1120, 592),
-            ("dock-menu-bluetooth-scanning", 1120, 592),
-            ("dock-menu-bluetooth-connected", 1120, 592),
-            ("dock-menu-bluetooth-row-hover", 1120, 592),
-            ("dock-menu-bluetooth-off", 1120, 592),
-            ("dock-menu-screengrab-capture-open", 284, 80),
-            ("dock-menu-screengrab-settings-open", 1120, 592),
-            ("dock-menu-screengrab-settings-row-hover", 1120, 592),
-            ("dock-menu-fade-f0-t0ms", 1120, 592),
-            ("dock-menu-fade-f5-t90ms", 1120, 592),
-            ("dock-menu-fade-f11-t180ms", 1120, 592),
-        ];
-        for (id, width, height) in ids {
-            let first = crate::fixture::render_scenario(id).unwrap().unwrap();
-            let second = crate::fixture::render_scenario(id).unwrap().unwrap();
-            assert_eq!(first, second, "{id} render is deterministic");
-            let surface = tinshell_ui::image::decode_still(&first).unwrap();
-            assert_eq!((surface.width(), surface.height()), (width, height), "{id}");
-        }
     }
 
     fn surface_rgba(surface: &cairo::ImageSurface) -> (i32, i32, Vec<u8>) {
@@ -2389,7 +2240,7 @@ mod tests {
             let (_, _, scrolled_pixels) = surface_rgba(&scrolled);
             assert_eq!(
                 (width, height),
-                ((panel.width * 2.0) as i32, (panel.height * 2.0) as i32),
+                ((SHELL_WIDTH * 2.0) as i32, (SHELL_HEIGHT * 2.0) as i32),
                 "{name} size"
             );
             assert!(

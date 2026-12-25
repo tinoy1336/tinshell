@@ -35,7 +35,7 @@ use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
 use crate::live::{ElementFade, LiveApplet, LiveState, growth_oh};
-use crate::panels::{content_height, menu_content_rect};
+use crate::panels::{content_height, menu_panel_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
 use crate::row::DockRow;
@@ -88,7 +88,7 @@ impl MenuState {
             return false;
         }
         self.open = Some(kind);
-        self.panel_rect = Some(menu_content_rect(config, rows, max_natural_width));
+        self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.scroll = 0.0;
@@ -368,7 +368,11 @@ impl DockApp {
                     let overlay = self.capture_overlay_geometry();
                     crate::surface::capture_overlay_spec(&self.env.identity, overlay)
                 }
-                _ => menu_layer_spec(&self.env.identity, self.menus.open.is_some()),
+                _ => menu_layer_spec(
+                    &self.env.identity,
+                    &self.typed_config,
+                    self.menus.open.is_some(),
+                ),
             },
             corner_layer_spec(&self.env.identity),
         ]

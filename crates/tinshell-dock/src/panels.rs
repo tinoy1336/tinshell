@@ -221,8 +221,7 @@ pub fn menu_panel_width(config: &DockConfig, max_natural_width: f64) -> f64 {
     floor.max(cap.min((max_natural_width + 2.0 * MENU_PAD).round()))
 }
 
-/// Painted menu panel rect centred inside the fixed maximum shell used by
-/// fixed-size reference renders.
+/// Painted menu panel rect centred inside the shell window.
 pub fn menu_panel_rect(config: &DockConfig, rows: usize, max_natural_width: f64) -> Rect {
     let shell = MenuShellGeometry::for_config(config);
     let width = menu_panel_width(config, max_natural_width);
@@ -233,29 +232,6 @@ pub fn menu_panel_rect(config: &DockConfig, rows: usize, max_natural_width: f64)
         width,
         height,
     )
-}
-
-/// Smallest layer extent kept for a closed or empty menu surface.
-pub const MENU_EMPTY_EXTENT: f64 = 1.0;
-
-/// Content-driven menu layer extent bounded by the configured maximum shell.
-pub fn menu_content_size(config: &DockConfig, rows: usize, max_natural_width: f64) -> (f64, f64) {
-    if rows == 0 {
-        return (MENU_EMPTY_EXTENT, MENU_EMPTY_EXTENT);
-    }
-    let shell = MenuShellGeometry::for_config(config);
-    let width = menu_panel_width(config, max_natural_width).min(shell.shell_width);
-    let height = content_height(config, rows).min(shell.shell_height);
-    (
-        width.max(MENU_EMPTY_EXTENT).round(),
-        height.max(MENU_EMPTY_EXTENT).round(),
-    )
-}
-
-/// Painted menu panel rect filling the content-driven menu layer.
-pub fn menu_content_rect(config: &DockConfig, rows: usize, max_natural_width: f64) -> Rect {
-    let (width, height) = menu_content_size(config, rows, max_natural_width);
-    Rect::new(0.0, 0.0, width, height)
 }
 
 /// Capture overlay pill for the screengrab mode picker.
@@ -469,12 +445,6 @@ mod tests {
         assert_eq!(rect.width, 416.0);
         assert_eq!(rect.height, 136.0);
         assert_eq!(rect.y, 80.0);
-        assert_eq!(menu_content_size(&config, 0, 0.0), (1.0, 1.0));
-        assert_eq!(menu_content_size(&config, 3, 400.0), (416.0, 136.0));
-        assert_eq!(menu_content_size(&config, 20, 5000.0), (560.0, 296.0));
-        let content = menu_content_rect(&config, 3, 400.0);
-        assert_eq!((content.x, content.y), (0.0, 0.0));
-        assert_eq!((content.width, content.height), (416.0, 136.0));
         let region = menu_input_region(rect);
         assert!(region.contains(100, 100));
         assert!(!region.contains(0, 0));

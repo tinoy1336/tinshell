@@ -98,24 +98,8 @@ impl WindowApplication for DockApp {
         self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
-    fn window_content_extent(&self, key: &str) -> Option<ContentExtent> {
-        if key != "menu" || self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
-            return None;
-        }
-        let (width, height) = self
-            .menus
-            .panel_rect
-            .map(|rect| {
-                (
-                    rect.width.round().max(1.0) as u32,
-                    rect.height.round().max(1.0) as u32,
-                )
-            })
-            .unwrap_or((
-                crate::panels::MENU_EMPTY_EXTENT as u32,
-                crate::panels::MENU_EMPTY_EXTENT as u32,
-            ));
-        Some(ContentExtent::new(width, height))
+    fn window_content_extent(&self, _key: &str) -> Option<ContentExtent> {
+        None
     }
 
     fn window_content_generation(&self, key: &str) -> u64 {
@@ -218,12 +202,15 @@ impl WindowApplication for DockApp {
             if let Some(model) = self.live_menu_model()
                 && !model.rows.is_empty()
             {
-                let panel = tinshell_draw::Rect::new(
-                    0.0,
-                    0.0,
-                    f64::from(width.max(1)),
-                    f64::from(height.max(1)),
-                );
+                let panel = crate::menu::shell_menu_panel(&self.typed_config, &model.rows)
+                    .unwrap_or_else(|_| {
+                        tinshell_draw::Rect::new(
+                            0.0,
+                            0.0,
+                            f64::from(width.max(1)),
+                            f64::from(height.max(1)),
+                        )
+                    });
                 return crate::menu::render_menu_surface_in(
                     &self.typed_config,
                     &model.rows,
@@ -2234,17 +2221,14 @@ mod tests {
         let bindings = <DockApp as WindowApplication>::window_bindings(&app);
         let menu = bindings[1].input_region.as_ref().unwrap();
         let panel = app.menus.panel_rect.unwrap();
-        assert_eq!((panel.x, panel.y), (0.0, 0.0));
-        assert_eq!(
-            menu_extent(&app),
-            (panel.width.round() as u32, panel.height.round() as u32)
-        );
-        assert!(menu.contains(0, 0));
+        assert!(panel.x > 0.0 && panel.y > 0.0);
+        assert_eq!(menu_extent(&app), (560, 296));
+        assert!(menu.contains(panel.x.round() as i32 + 1, panel.y.round() as i32 + 1));
         assert!(menu.contains(
-            panel.width.round() as i32 - 1,
-            panel.height.round() as i32 - 1
+            (panel.x + panel.width).round() as i32 - 1,
+            (panel.y + panel.height).round() as i32 - 1
         ));
-        assert!(!menu.contains(panel.width.round() as i32, 0));
+        assert!(!menu.contains(0, 0));
 
         app.menus.open = Some(MenuKind::ScreengrabCapture);
         let bindings = <DockApp as WindowApplication>::window_bindings(&app);
@@ -2282,8 +2266,9 @@ mod tests {
         app.menus.open = Some(MenuKind::Wifi);
         app.sync_open_menu_panel();
         assert_ne!(app.window_content_generation("menu"), generation);
-        let one_row = menu_extent(&app);
-        assert_eq!(one_row.1, 56);
+        let one_row = app.menus.panel_rect.unwrap();
+        assert_eq!(one_row.height, 56.0);
+        assert_eq!(menu_extent(&app), (560, 296));
         app.models.wifi.enabled = true;
         app.models.wifi.connected = false;
         app.models.wifi.scanned = true;
@@ -2297,20 +2282,19 @@ mod tests {
             .collect();
         app.sync_open_menu_panel();
         let overflow = menu_extent(&app);
-        assert_eq!(overflow.1, 296, "menu layer grows to the row cap");
-        assert!(overflow.0 >= 320);
+        assert_eq!(overflow, (560, 296));
         let panel = app.menus.panel_rect.unwrap();
         assert_eq!(panel.height, 296.0);
         let menu_region = <DockApp as WindowApplication>::window_bindings(&app)[1]
             .input_region
             .clone()
             .unwrap();
-        assert!(menu_region.contains(0, 0));
-        assert!(!menu_region.contains(overflow.0 as i32, 0));
+        assert!(menu_region.contains(panel.x.round() as i32 + 1, panel.y.round() as i32 + 1));
+        assert!(!menu_region.contains(0, 0));
 
         app.menus.panel_rect = None;
         let bindings = <DockApp as WindowApplication>::window_bindings(&app);
-        assert_eq!(menu_extent(&app), (1, 1));
+        assert_eq!(app.window_content_extent("menu"), None);
         app.menus.open = Some(MenuKind::ScreengrabCapture);
         assert_eq!(app.window_content_extent("menu"), None);
         assert!(
@@ -4605,10 +4589,11 @@ mod tests {
     }
 
     fn menu_extent(app: &DockApp) -> (u32, u32) {
-        let extent = app
-            .window_content_extent("menu")
-            .expect("menu content extent");
-        (extent.width.unwrap_or(1), extent.height.unwrap_or(1))
+        let shell = crate::panels::MenuShellGeometry::for_config(&app.typed_config);
+        (
+            shell.shell_width.round() as u32,
+            shell.shell_height.round() as u32,
+        )
     }
 
     fn render_menu_frame(app: &mut DockApp, scale: f64) -> Vec<u8> {

@@ -9,7 +9,7 @@ use tinshell_window::{
 use crate::config::DockConfig;
 use crate::input::SurfaceRouter;
 use crate::layout::{Axis, DockGeometry};
-use crate::panels::{CORNER_SIZE, MENU_EMPTY_EXTENT, OverlayGeometry, PanelPillGeometry};
+use crate::panels::{CORNER_SIZE, MenuShellGeometry, OverlayGeometry, PanelPillGeometry};
 use crate::row::DockRow;
 
 fn row_len_floor(config: &DockConfig, band_len: f64) -> f64 {
@@ -136,9 +136,13 @@ fn dock_layer_spec_for_margins(
     .exclusive_zone(-1)
 }
 
-/// Layer shell descriptor for the menu layer. Its content-driven extent comes
-/// from `WindowApplication::window_content_extent`; the base size stays minimal.
-pub fn menu_layer_spec(identity: &AppIdentity, open: bool) -> LayerSurfaceSpec {
+/// Layer shell descriptor for the pre-created centred menu shell.
+pub fn menu_layer_spec(
+    identity: &AppIdentity,
+    config: &DockConfig,
+    open: bool,
+) -> LayerSurfaceSpec {
+    let shell = MenuShellGeometry::for_config(config);
     LayerSurfaceSpec::new(
         identity.layer_namespace(LayerNamespace::DockMenu),
         Layer::Overlay,
@@ -150,8 +154,8 @@ pub fn menu_layer_spec(identity: &AppIdentity, open: bool) -> LayerSurfaceSpec {
         KeyboardInteractivity::None
     })
     .size(
-        SurfaceDimension::Px(MENU_EMPTY_EXTENT as u32),
-        SurfaceDimension::Px(MENU_EMPTY_EXTENT as u32),
+        SurfaceDimension::Px(shell.shell_width.round() as u32),
+        SurfaceDimension::Px(shell.shell_height.round() as u32),
     )
     .exclusive_zone(-1)
 }
@@ -302,17 +306,13 @@ mod tests {
     fn menu_corner_and_overlay_specs_use_frozen_sizes() {
         let config = DockConfig::default();
         let identity = AppIdentity::development("dock", "dock");
-        let menu = menu_layer_spec(&identity, false);
+        let menu = menu_layer_spec(&identity, &config, false);
         assert_eq!(menu.namespace, "tinshell-v2-dev-dock-dock-menu");
         assert_eq!(menu.anchors, Anchors::NONE);
-        assert_eq!(menu.wire_size(), (1, 1));
+        assert_eq!(menu.wire_size(), (560, 296));
         assert_eq!(menu.keyboard, KeyboardInteractivity::None);
-        let open = menu_layer_spec(&identity, true);
+        let open = menu_layer_spec(&identity, &config, true);
         assert_eq!(open.keyboard, KeyboardInteractivity::OnDemand);
-        assert_eq!(
-            crate::panels::menu_content_size(&config, 3, 400.0),
-            (416.0, 136.0)
-        );
 
         let corner = corner_layer_spec(&identity);
         assert_eq!(corner.namespace, "tinshell-v2-dev-dock-dock-corner");

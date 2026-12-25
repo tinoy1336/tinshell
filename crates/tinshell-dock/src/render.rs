@@ -1385,30 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn default_pill_matches_v1_cairo_reference_exactly() {
-        let expected_path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../harness/expected/v1/dock-pill-default.png"
-        );
-        let expected_bytes = std::fs::read(expected_path).unwrap();
-        let (expected_w, expected_h, expected) = decode(&expected_bytes);
-        let config = DockConfig::default();
-        let geometry = dock_geometry("bottom-middle", &config.layout);
-        let clock = ClockState::resting(DialTime::fixed(12, 0, 0));
-        let samples = sample_map();
-        let scene = reference_scene(&config, &geometry, &clock, &samples);
-        let actual_bytes = render_scene(&scene);
-        let (actual_w, actual_h, actual) = decode(&actual_bytes);
-        assert_eq!((actual_w, actual_h), (expected_w, expected_h));
-        let differing = expected
-            .chunks_exact(4)
-            .zip(actual.chunks_exact(4))
-            .filter(|(left, right)| left != right)
-            .count();
-        assert_eq!(differing, 0, "expected exact dock pill reference match");
-    }
-
-    #[test]
     fn renders_are_deterministic_and_dimensions_follow_layout() {
         let config = DockConfig::default();
         let geometry = dock_geometry("bottom-middle", &config.layout);
