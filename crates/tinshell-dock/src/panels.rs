@@ -221,7 +221,8 @@ pub fn menu_panel_width(config: &DockConfig, max_natural_width: f64) -> f64 {
     floor.max(cap.min((max_natural_width + 2.0 * MENU_PAD).round()))
 }
 
-/// Painted menu panel rect centred inside the shell window.
+/// Painted menu panel rect centred inside the fixed maximum shell used by
+/// fixed-size reference renders.
 pub fn menu_panel_rect(config: &DockConfig, rows: usize, max_natural_width: f64) -> Rect {
     let shell = MenuShellGeometry::for_config(config);
     let width = menu_panel_width(config, max_natural_width);
@@ -232,6 +233,29 @@ pub fn menu_panel_rect(config: &DockConfig, rows: usize, max_natural_width: f64)
         width,
         height,
     )
+}
+
+/// Smallest layer extent kept for a closed or empty menu surface.
+pub const MENU_EMPTY_EXTENT: f64 = 1.0;
+
+/// Content-driven menu layer extent bounded by the configured maximum shell.
+pub fn menu_content_size(config: &DockConfig, rows: usize, max_natural_width: f64) -> (f64, f64) {
+    if rows == 0 {
+        return (MENU_EMPTY_EXTENT, MENU_EMPTY_EXTENT);
+    }
+    let shell = MenuShellGeometry::for_config(config);
+    let width = menu_panel_width(config, max_natural_width).min(shell.shell_width);
+    let height = content_height(config, rows).min(shell.shell_height);
+    (
+        width.max(MENU_EMPTY_EXTENT).round(),
+        height.max(MENU_EMPTY_EXTENT).round(),
+    )
+}
+
+/// Painted menu panel rect filling the content-driven menu layer.
+pub fn menu_content_rect(config: &DockConfig, rows: usize, max_natural_width: f64) -> Rect {
+    let (width, height) = menu_content_size(config, rows, max_natural_width);
+    Rect::new(0.0, 0.0, width, height)
 }
 
 /// Capture overlay pill for the screengrab mode picker.
@@ -248,18 +272,63 @@ pub struct OverlayGeometry {
     pub margin_left: i32,
 }
 
-/// Placement of the four-button capture overlay for the configured edge.
+fn overlay_dimensions(buttons: usize, vertical: bool) -> (f64, f64) {
+    let count = buttons.max(1) as f64;
+    let strip = count * OVERLAY_BUTTON + (count - 1.0) * OVERLAY_GAP + 2.0 * OVERLAY_PAD;
+    let thickness = OVERLAY_BUTTON + 2.0 * OVERLAY_PAD;
+    if vertical {
+        (thickness, strip)
+    } else {
+        (strip, thickness)
+    }
+}
+
+/// Placement of the capture overlay; vertical docks stack the buttons vertically.
+pub fn screengrab_overlay_geometry_for_dock(
+    config: &DockConfig,
+    dock: &DockGeometry,
+    screen_width: f64,
+    screen_height: f64,
+    buttons: usize,
+) -> OverlayGeometry {
+    let vertical = dock.row_axis == Axis::Y;
+    let (width, height) = overlay_dimensions(buttons, vertical);
+    let offset = config.screengrab.overlay_offset.max(0.0).round() as i32;
+    let margin_left = ((screen_width - width) / 2.0).round().max(0.0) as i32;
+    let top = config.screengrab.overlay_pos == "top";
+    let anchors = if top {
+        Anchors::TOP.union(Anchors::LEFT)
+    } else {
+        Anchors::BOTTOM.union(Anchors::LEFT)
+    };
+    let y = if top {
+        offset as f64
+    } else {
+        screen_height - height - offset as f64
+    };
+    OverlayGeometry {
+        x: margin_left as f64,
+        y,
+        width,
+        height,
+        radius: width.min(height) / 2.0,
+        anchors,
+        margin_top: if top { offset } else { 0 },
+        margin_bottom: if top { 0 } else { offset },
+        margin_left,
+    }
+}
+
+/// Placement of the horizontal four-button capture overlay for the configured edge.
 pub fn screengrab_overlay_geometry(
     config: &DockConfig,
     screen_width: f64,
     screen_height: f64,
     buttons: usize,
 ) -> OverlayGeometry {
-    let count = buttons.max(1) as f64;
-    let width = count * OVERLAY_BUTTON + (count - 1.0) * OVERLAY_GAP + 2.0 * OVERLAY_PAD;
-    let height = OVERLAY_BUTTON + 2.0 * OVERLAY_PAD;
+    let (width, height) = overlay_dimensions(buttons, false);
     let offset = config.screengrab.overlay_offset.max(0.0).round() as i32;
-    let margin_left = ((screen_width - width) / 2.0).round() as i32;
+    let margin_left = ((screen_width - width) / 2.0).round().max(0.0) as i32;
     let top = config.screengrab.overlay_pos == "top";
     let anchors = if top {
         Anchors::TOP.union(Anchors::LEFT)
@@ -400,9 +469,34 @@ mod tests {
         assert_eq!(rect.width, 416.0);
         assert_eq!(rect.height, 136.0);
         assert_eq!(rect.y, 80.0);
+        assert_eq!(menu_content_size(&config, 0, 0.0), (1.0, 1.0));
+        assert_eq!(menu_content_size(&config, 3, 400.0), (416.0, 136.0));
+        assert_eq!(menu_content_size(&config, 20, 5000.0), (560.0, 296.0));
+        let content = menu_content_rect(&config, 3, 400.0);
+        assert_eq!((content.x, content.y), (0.0, 0.0));
+        assert_eq!((content.width, content.height), (416.0, 136.0));
         let region = menu_input_region(rect);
         assert!(region.contains(100, 100));
         assert!(!region.contains(0, 0));
+    }
+
+    #[test]
+    fn capture_overlay_follows_vertical_dock_and_portrait_screen() {
+        let config = DockConfig::default();
+        let vertical = dock_geometry("left-middle", &config.layout);
+        let overlay = screengrab_overlay_geometry_for_dock(&config, &vertical, 900.0, 1440.0, 4);
+        assert_eq!((overlay.width, overlay.height), (40.0, 142.0));
+        assert_eq!(overlay.margin_left, 430);
+        assert_eq!(overlay.margin_top, 40);
+        assert_eq!(overlay.y, 40.0);
+        assert!(overlay.anchors.contains(Anchors::TOP));
+        assert!(overlay.anchors.contains(Anchors::LEFT));
+
+        let horizontal = dock_geometry("top-right", &config.layout);
+        let top = screengrab_overlay_geometry_for_dock(&config, &horizontal, 900.0, 1440.0, 4);
+        assert_eq!((top.width, top.height), (142.0, 40.0));
+        assert_eq!(top.margin_left, 379);
+        assert_eq!(top.y, 40.0);
     }
 
     #[test]

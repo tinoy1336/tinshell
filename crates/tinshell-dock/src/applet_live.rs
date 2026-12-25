@@ -1033,6 +1033,8 @@ impl Default for KeyboardLive {
 #[derive(Debug, Clone)]
 pub struct LockSessionLive {
     pub inhibit: bool,
+    pub pending_inhibit: Option<bool>,
+    pub pending_inhibit_previous: Option<bool>,
     pub step: StepLive,
 }
 
@@ -1040,8 +1042,73 @@ impl Default for LockSessionLive {
     fn default() -> Self {
         Self {
             inhibit: false,
+            pending_inhibit: None,
+            pending_inhibit_previous: None,
             step: StepLive::new(0),
         }
+    }
+}
+
+impl LockSessionLive {
+    pub fn pending_inhibit(&self) -> Option<bool> {
+        self.pending_inhibit
+    }
+
+    /// Apply an inhibit reading. A mismatching poll or push is stale while a
+    /// toggle is pending; only a pushed confirmation clears the intent.
+    pub fn apply_inhibit_status(&mut self, active: bool, confirm: bool) -> bool {
+        if let Some(desired) = self.pending_inhibit {
+            if active != desired {
+                return false;
+            }
+            if confirm {
+                self.pending_inhibit = None;
+                self.pending_inhibit_previous = None;
+            }
+        }
+        self.inhibit = active;
+        true
+    }
+
+    pub fn accept_inhibit_state(&mut self, active: bool) -> bool {
+        if let Some(desired) = self.pending_inhibit
+            && active != desired
+        {
+            return false;
+        }
+        self.inhibit = active;
+        true
+    }
+
+    pub fn resolve_inhibit_result(&mut self, ok: bool, reported: Option<bool>) -> bool {
+        if let Some(desired) = self.pending_inhibit {
+            if reported.is_some_and(|active| active != desired) {
+                return false;
+            }
+            if ok {
+                if let Some(active) = reported {
+                    self.inhibit = active;
+                }
+                self.pending_inhibit = None;
+                self.pending_inhibit_previous = None;
+            } else {
+                self.rollback_inhibit();
+            }
+            return ok;
+        }
+        if ok && let Some(active) = reported {
+            self.inhibit = active;
+        }
+        ok
+    }
+
+    pub fn rollback_inhibit(&mut self) -> Option<bool> {
+        self.pending_inhibit = None;
+        let previous = self.pending_inhibit_previous.take();
+        if let Some(previous) = previous {
+            self.inhibit = previous;
+        }
+        previous
     }
 }
 
@@ -2691,8 +2758,9 @@ impl LiveModels {
     }
 
     fn refresh_lock_session(&mut self, backend: &mut Backend, _now: f64) {
-        self.lock_session.inhibit =
-            call_bool(backend, "power", "isInhibitActive", &[]).unwrap_or(false);
+        if let Some(active) = call_bool(backend, "power", "isInhibitActive", &[]) {
+            self.lock_session.apply_inhibit_status(active, false);
+        }
     }
 
     fn refresh_tablet(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
@@ -2916,13 +2984,24 @@ pub fn execute_step_action(
         },
         "lockSession" => match step {
             0 => {
-                let _ = backend.call(
+                let desired = !models.lock_session.inhibit;
+                if models.lock_session.pending_inhibit == Some(desired) {
+                    return;
+                }
+                if models.lock_session.pending_inhibit.is_none() {
+                    models.lock_session.pending_inhibit_previous =
+                        Some(models.lock_session.inhibit);
+                }
+                models.lock_session.pending_inhibit = Some(desired);
+                models.lock_session.inhibit = desired;
+                let result = backend.call(
                     "power",
                     "executePowerAction",
                     &[Value::String("inhibit".to_string()), Value::Bool(true)],
                 );
-                models.lock_session.inhibit =
-                    call_bool(backend, "power", "isInhibitActive", &[]).unwrap_or(false);
+                if matches!(result, AppletEnvelope::Error(_)) {
+                    models.lock_session.rollback_inhibit();
+                }
             }
             1 => {
                 let _ = backend.call("notifications", "toggleCentre", &[]);

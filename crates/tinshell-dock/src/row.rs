@@ -375,9 +375,29 @@ impl DockRow {
     pub fn set_screen_size(&mut self, screen_w: f64, screen_h: f64) {
         self.screen_w = screen_w;
         self.screen_h = screen_h;
-        if self.laid_out && !self.move_mode {
-            self.apply_offsets(self.revealed);
+        if self.laid_out {
+            if self.move_mode {
+                self.reset_move_for_screen();
+            } else {
+                self.apply_offsets(self.revealed);
+            }
         }
+    }
+
+    /// Re-anchor the move-mode disc to the current placement after the output
+    /// size or orientation changes, dropping any stale drag and snap offsets.
+    fn reset_move_for_screen(&mut self) {
+        self.move_dragging = false;
+        self.move_snap_pos = None;
+        self.fly_from = None;
+        self.fly_to = None;
+        self.move_drag_last_x = 0.0;
+        self.move_drag_last_y = 0.0;
+        let geometry = self.geometry.clone();
+        let centre = self.overflow_disc_centre_for(&geometry);
+        let (x, y) = self.free_margins_for_disc_centre(centre.0, centre.1);
+        self.move_x = x;
+        self.move_y = y;
     }
 
     /// Visibility policy for one applet.
@@ -2612,6 +2632,43 @@ mod tests {
         let revealed = row.compute_offsets_for(row.geometry(), true);
         assert!(revealed["volume"] < revealed["overflow"]);
         assert!(revealed["wifi"] > revealed["overflow"]);
+    }
+
+    #[test]
+    fn move_mode_margin_resets_to_current_placement_after_screen_size_change() {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec!["volume".into(), "wifi".into()],
+            "top-right",
+            OverflowMode::Show,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        row.enter_move_mode(0.0);
+        row.set_free_margins(200.0, 100.0);
+        assert_eq!(row.free_margins(), (200.0, 100.0));
+        row.set_screen_size(900.0, 1440.0);
+        assert!(row.is_move_mode());
+        assert_eq!(
+            row.geometry().position,
+            "top-right",
+            "position stays user-set"
+        );
+        let geometry = row.geometry().clone();
+        let centre = row.overflow_disc_centre_for(&geometry);
+        let expected = row.free_margins_for_disc_centre(centre.0, centre.1);
+        assert_eq!(row.free_margins(), expected);
+        assert_ne!(
+            row.free_margins(),
+            (200.0, 100.0),
+            "stale drag offset dropped"
+        );
+        row.exit_move_mode();
+        let offsets = row.compute_offsets_for(&row.geometry().clone(), false);
+        assert_eq!(row.entry("wifi").unwrap().slot, offsets["wifi"]);
+        assert!(row.entry("wifi").unwrap().slot < 900.0);
     }
 
     #[test]

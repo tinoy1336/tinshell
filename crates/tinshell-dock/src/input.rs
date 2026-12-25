@@ -618,6 +618,15 @@ impl SurfaceRouter {
             .is_some_and(|(px, py)| (x - px).abs() >= 0.5 || (y - py).abs() >= 0.5)
     }
 
+    /// Drop the hover target and pointer sample so the next motion over the
+    /// same applet can open it after a menu releases its pinned panel.
+    pub fn clear_hover_target(&mut self) {
+        self.cancel_enter_open();
+        self.pending_open = None;
+        self.hover_target = None;
+        self.last_pointer = None;
+    }
+
     fn force_leave(&mut self) -> Vec<RouteEvent> {
         self.cancel_enter_open();
         self.pending_open = None;

@@ -11,7 +11,7 @@ use tinshell_app::{
 };
 use tinshell_ui::InputSource;
 use tinshell_ui::{HeadlessSurface, RenderTarget};
-use tinshell_window::{InputRegion, WindowSpec};
+use tinshell_window::{ContentExtent, InputRegion, WindowSpec};
 
 use crate::app::DockApp;
 use crate::applet_live::StepAction;
@@ -35,15 +35,11 @@ pub enum DockWindowRole {
     Corner,
 }
 
-/// Logical output size in surface coordinates.
-pub fn logical_output_size(info: &OutputInfo) -> Option<(f64, f64)> {
-    let (mode_width, mode_height) = if info.mode_width > 0 && info.mode_height > 0 {
-        (info.mode_width, info.mode_height)
-    } else if info.physical_width > 0 && info.physical_height > 0 {
-        (info.physical_width as u32, info.physical_height as u32)
-    } else {
+/// Logical output size in surface coordinates at an explicit scale.
+pub fn logical_output_size_at_scale(info: &OutputInfo, scale: f64) -> Option<(f64, f64)> {
+    if info.mode_width == 0 || info.mode_height == 0 {
         return None;
-    };
+    }
     let rotated = matches!(
         info.transform,
         OutputTransform::Rotate90
@@ -52,16 +48,28 @@ pub fn logical_output_size(info: &OutputInfo) -> Option<(f64, f64)> {
             | OutputTransform::Flipped270
     );
     let (width, height) = if rotated {
-        (mode_height, mode_width)
+        (info.mode_height, info.mode_width)
     } else {
-        (mode_width, mode_height)
+        (info.mode_width, info.mode_height)
     };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else if info.scale > 0 {
+        info.scale as f64
+    } else {
+        1.0
+    };
+    Some((f64::from(width) / scale, f64::from(height) / scale))
+}
+
+/// Logical output size in surface coordinates.
+pub fn logical_output_size(info: &OutputInfo) -> Option<(f64, f64)> {
     let scale = if info.scale > 0 {
         info.scale as f64
     } else {
         1.0
     };
-    Some((width as f64 / scale, height as f64 / scale))
+    logical_output_size_at_scale(info, scale)
 }
 
 /// Wall-clock reading in the system's local timezone.
@@ -90,6 +98,34 @@ impl WindowApplication for DockApp {
         self.bindings_revision = self.bindings_revision.wrapping_add(1);
     }
 
+    fn window_content_extent(&self, key: &str) -> Option<ContentExtent> {
+        if key != "menu" || self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
+            return None;
+        }
+        let (width, height) = self
+            .menus
+            .panel_rect
+            .map(|rect| {
+                (
+                    rect.width.round().max(1.0) as u32,
+                    rect.height.round().max(1.0) as u32,
+                )
+            })
+            .unwrap_or((
+                crate::panels::MENU_EMPTY_EXTENT as u32,
+                crate::panels::MENU_EMPTY_EXTENT as u32,
+            ));
+        Some(ContentExtent::new(width, height))
+    }
+
+    fn window_content_generation(&self, key: &str) -> u64 {
+        if key == "menu" {
+            self.menu_content_generation
+        } else {
+            0
+        }
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         let specs = self.layer_specs();
         let mut bindings = Vec::with_capacity(specs.len());
@@ -107,27 +143,13 @@ impl WindowApplication for DockApp {
                 ),
                 1 => match self.menus.open {
                     Some(crate::app::MenuKind::ScreengrabCapture) => {
-                        let overlay = crate::panels::screengrab_overlay_geometry(
-                            &self.typed_config,
-                            self.screen_size.0,
-                            self.screen_size.1,
-                            4,
-                        );
+                        let overlay = self.capture_overlay_geometry();
                         full_input_region(overlay.width, overlay.height)
                     }
-                    Some(_) => {
-                        let rect = self.menus.panel_rect.unwrap_or_else(|| {
-                            let shell =
-                                crate::panels::MenuShellGeometry::for_config(&self.typed_config);
-                            tinshell_draw::Rect::new(
-                                0.0,
-                                0.0,
-                                shell.shell_width,
-                                shell.shell_height,
-                            )
-                        });
-                        crate::panels::menu_input_region(rect)
-                    }
+                    Some(_) => match self.menus.panel_rect {
+                        Some(rect) => crate::panels::menu_input_region(rect),
+                        None => InputRegion::new(),
+                    },
                     None => InputRegion::new(),
                 },
                 _ => {
@@ -184,19 +206,31 @@ impl WindowApplication for DockApp {
         }
         if _key == "menu" {
             if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
-                return crate::menu::render_capture_overlay_surface(&self.typed_config, scale)
-                    .map_err(|error| error.to_string());
+                let overlay = self.capture_overlay_geometry();
+                return crate::menu::render_capture_overlay_surface(
+                    &self.typed_config,
+                    overlay.width,
+                    overlay.height,
+                    scale,
+                )
+                .map_err(|error| error.to_string());
             }
             if let Some(model) = self.live_menu_model()
                 && !model.rows.is_empty()
             {
-                return crate::menu::render_menu_surface_rotated(
+                let panel = tinshell_draw::Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(width.max(1)),
+                    f64::from(height.max(1)),
+                );
+                return crate::menu::render_menu_surface_in(
                     &self.typed_config,
                     &model.rows,
+                    panel,
                     self.menus.scroll,
                     scale,
                     model.spinner_angle,
-                    self.menus.scrollbar.factor(),
                 )
                 .map_err(|error| error.to_string());
             }
@@ -230,18 +264,43 @@ impl DockApp {
         for info in outputs {
             self.outputs.insert(info.id, info.clone());
         }
-        if self.selected_output.is_none() {
-            self.selected_output = self.outputs.keys().next().copied();
-        }
+        self.select_output_if_needed();
         self.refresh_output();
     }
 
     pub fn handle_output_event(&mut self, event: OutputEvent) {
-        self.outputs.insert(event.output.id, event.output);
-        if self.selected_output.is_none() {
-            self.selected_output = self.outputs.keys().next().copied();
+        match event.change {
+            tinshell_app::event::OutputChange::Removed => {
+                self.outputs.remove(&event.output.id);
+            }
+            _ => {
+                self.outputs.insert(event.output.id, event.output);
+            }
         }
+        self.select_output_if_needed();
         self.refresh_output();
+    }
+
+    fn select_output_if_needed(&mut self) {
+        if self
+            .selected_output
+            .is_some_and(|id| self.outputs.contains_key(&id))
+        {
+            return;
+        }
+        // OutputInfo has no focused/primary flag yet. Prefer the output at the
+        // layout origin, then the largest logical area, then the lowest id.
+        self.selected_output = self
+            .outputs
+            .iter()
+            .filter_map(|(&id, info)| {
+                let (width, height) = logical_output_size(info)?;
+                let origin_rank = if info.x == 0 && info.y == 0 { 0u8 } else { 1 };
+                let area = width * height;
+                Some((origin_rank, -area, id.0, id))
+            })
+            .min_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, _, _, id)| id);
     }
 
     fn refresh_output(&mut self) {
@@ -259,6 +318,11 @@ impl DockApp {
             let now = self.host_now_ms as f64;
             self.set_screen_size(width, height);
             self.router.attach(&self.row, &self.typed_config, now);
+            self.move_pointer_down = false;
+            self.move_drag_origin = None;
+            self.move_last_press_ms = None;
+            self.scene_dirty = true;
+            self.bindings_revision = self.bindings_revision.wrapping_add(1);
         }
     }
 
@@ -770,6 +834,48 @@ impl DockApp {
         }
     }
 
+    fn screengrab_resting_step(&self) -> usize {
+        if self.models.screengrab.recording {
+            1
+        } else if self.menus.open == Some(crate::app::MenuKind::ScreengrabSettings) {
+            3
+        } else {
+            0
+        }
+    }
+
+    fn sync_power_step(&mut self, now_ms: u64) {
+        let now = now_ms as f64;
+        let dur = self.typed_config.timing.external_change.max(0.0);
+        let step = &mut self.models.power.step;
+        if (step.target).abs() > 0.001 || (step.display).abs() > 0.001 {
+            step.start_external(0, now, dur);
+        }
+    }
+
+    fn sync_lock_session_step(&mut self, now_ms: u64) {
+        let now = now_ms as f64;
+        let dur = self.typed_config.timing.external_change.max(0.0);
+        let step = &mut self.models.lock_session.step;
+        if (step.target).abs() > 0.001 || (step.display).abs() > 0.001 {
+            step.start_external(0, now, dur);
+        }
+    }
+
+    /// Keep the screengrab disc on the recording or settings slot while that
+    /// state requires it, and return it to the default slot otherwise.
+    pub(crate) fn sync_screengrab_step(&mut self, now_ms: u64) {
+        let target = self.screengrab_resting_step();
+        let now = now_ms as f64;
+        let dur = self.typed_config.timing.external_change.max(0.0);
+        let step = &mut self.models.screengrab.step;
+        if (step.target - target as f64).abs() > 0.001
+            || (step.display - target as f64).abs() > 0.001
+        {
+            step.start_external(target, now, dur);
+        }
+    }
+
     /// Run one selected step's action and apply its panel close rule.
     pub fn run_step_action(&mut self, key: &str, step: usize, now_ms: u64) {
         let config = self.typed_config.clone();
@@ -866,6 +972,7 @@ impl DockApp {
                             1,
                             320.0,
                         );
+                        self.sync_open_menu_panel();
                     }
                 }
                 _ => {}
@@ -899,6 +1006,9 @@ impl DockApp {
             },
             _ => {}
         }
+        self.sync_screengrab_step(now_ms);
+        self.sync_power_step(now_ms);
+        self.sync_lock_session_step(now_ms);
         self.sync_model_visibility();
         self.refresh_live_samples();
     }
@@ -956,13 +1066,10 @@ impl DockApp {
     }
 
     fn menu_row_width(&self, rows_len: usize, panel: tinshell_draw::Rect) -> f64 {
-        let has_scrollbar = rows_len > self.typed_config.appearance.menu.max_rows;
-        let (bar_width, _, _) = crate::menu::scrollbar_metrics(self.menus.scrollbar.factor());
-        (panel.width - 2.0 * crate::menu::MENU_PAD - if has_scrollbar { bar_width } else { 0.0 })
-            .max(0.0)
+        crate::menu::menu_row_width(&self.typed_config, rows_len, panel)
     }
 
-    /// Resolve the hovered row, scrollbar proximity and eye hover for a menu point.
+    /// Resolve the hovered row and eye hover for a menu point.
     fn update_menu_hover(
         &mut self,
         rows: &[crate::menu::Row],
@@ -970,21 +1077,14 @@ impl DockApp {
         x: f64,
         y: f64,
         pointer: bool,
-        now: f64,
+        _now: f64,
     ) -> Option<usize> {
         let clip_top = panel.y + crate::menu::MENU_PAD;
         let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
         let row_width = self.menu_row_width(rows.len(), panel);
         let viewport_left = panel.x + crate::menu::MENU_PAD;
-        let viewport_right = panel.x + panel.width - crate::menu::MENU_PAD;
-        let (bar_width, _, _) = crate::menu::scrollbar_metrics(self.menus.scrollbar.factor());
         let inside_x = x >= viewport_left && x <= viewport_left + row_width;
         let inside_y = y >= clip_top && y <= clip_top + inner_h;
-        let inside_scrolled = pointer && inside_y && x >= viewport_left && x <= viewport_right;
-        let near = inside_scrolled && viewport_right - x <= crate::menu::SCROLLBAR_NEAR_PX;
-        let hover = inside_scrolled
-            && x >= viewport_right - bar_width.max(crate::menu::SCROLLBAR_THIN_WIDTH);
-        self.menus.scrollbar.set_pointer(near, hover, now);
         let scroll = self.menus.scroll;
         let row_at = if inside_x && inside_y {
             let offset = y - clip_top + scroll;
@@ -1029,8 +1129,10 @@ impl DockApp {
             return;
         };
         if open == crate::app::MenuKind::ScreengrabCapture {
+            let overlay = self.capture_overlay_geometry();
             if matches!(kind, PointerKind::Press(PRIMARY_POINTER_BUTTON))
-                && let Some(index) = crate::menu::capture_overlay_button_at(x, y)
+                && let Some(index) =
+                    crate::menu::capture_overlay_button_at_in(x, y, overlay.width, overlay.height)
             {
                 let choices = ["fullscreen", "window", "select", "cancel"];
                 let mode = choices[index].to_string();
@@ -1055,7 +1157,6 @@ impl DockApp {
             PointerKind::Leave => {
                 self.menus.hovered_row = None;
                 self.menus.hovered_eye_row = None;
-                self.menus.scrollbar.set_pointer(false, false, now);
                 self.refresh_live_samples();
             }
             PointerKind::Axis { dy, .. } => {
@@ -1102,8 +1203,15 @@ impl DockApp {
         let Some(model) = self.live_menu_model() else {
             return;
         };
-        if let Ok(panel) = crate::menu::shell_menu_panel(&self.typed_config, &model.rows) {
-            self.menus.panel_rect = Some(panel);
+        let panel = if model.rows.is_empty() {
+            None
+        } else {
+            crate::menu::shell_menu_panel(&self.typed_config, &model.rows).ok()
+        };
+        if self.menus.panel_rect != panel {
+            self.menus.panel_rect = panel;
+            self.scene_dirty = true;
+            self.bindings_revision = self.bindings_revision.wrapping_add(1);
         }
         if let Some(hovered) = self.menus.hovered_row
             && hovered >= model.rows.len()
@@ -1444,6 +1552,9 @@ impl DockApp {
                 self.models.workspaces.slider.drag_to(raw);
             }
             other => {
+                if matches!(other, "screengrab" | "power" | "lockSession") {
+                    return;
+                }
                 let count = self.models.step_emojis(other, &config).len().max(2);
                 let display = crate::applet_live::step_value_from_coord(
                     &config,
@@ -1537,7 +1648,33 @@ impl DockApp {
                 }
                 .round()
                 .clamp(0.0, (count - 1) as f64) as usize;
-                if let Some(step) = self.models.step_live_mut(other) {
+                if matches!(other, "screengrab" | "power" | "lockSession") {
+                    if other == "screengrab" && target == 3 {
+                        if let Some(step) = self.models.step_live_mut(other) {
+                            step.start_snap(3, now, config.timing.step_snap.max(0.0));
+                        }
+                    } else {
+                        let target = if drag.dragging {
+                            if other == "screengrab" {
+                                self.screengrab_resting_step()
+                            } else {
+                                0
+                            }
+                        } else {
+                            target
+                        };
+                        if drag.dragging {
+                            let now_ms = now.max(0.0) as u64;
+                            match other {
+                                "screengrab" => self.sync_screengrab_step(now_ms),
+                                "power" => self.sync_power_step(now_ms),
+                                _ => self.sync_lock_session_step(now_ms),
+                            }
+                        } else {
+                            self.run_step_action(other, target, now.max(0.0) as u64);
+                        }
+                    }
+                } else if let Some(step) = self.models.step_live_mut(other) {
                     step.start_snap(target, now, config.timing.step_snap.max(0.0));
                 }
             }
@@ -1773,13 +1910,6 @@ impl DockApp {
         {
             push(deadline.ceil().max(0.0) as u64);
         }
-        if let Some(deadline) = self
-            .menus
-            .scrollbar
-            .next_deadline_ms(now, self.typed_config.timing.framerate)
-        {
-            push(deadline.ceil().max(0.0) as u64);
-        }
         earliest
     }
 
@@ -1885,7 +2015,8 @@ impl DockApp {
             self.run_step_action(&key, step, now_ms);
         }
         self.update_menu_spinner(now_ms);
-        self.menus.scrollbar.tick(now);
+        self.sync_screengrab_step(now_ms);
+        self.sync_lock_session_step(now_ms);
         if recording_before && !self.models.screengrab.recording && self.capture_active {
             self.capture_active = false;
             self.sync_capture_visibility(now);
@@ -2103,11 +2234,17 @@ mod tests {
         let bindings = <DockApp as WindowApplication>::window_bindings(&app);
         let menu = bindings[1].input_region.as_ref().unwrap();
         let panel = app.menus.panel_rect.unwrap();
+        assert_eq!((panel.x, panel.y), (0.0, 0.0));
+        assert_eq!(
+            menu_extent(&app),
+            (panel.width.round() as u32, panel.height.round() as u32)
+        );
+        assert!(menu.contains(0, 0));
         assert!(menu.contains(
-            (panel.x + panel.width / 2.0).round() as i32,
-            (panel.y + panel.height / 2.0).round() as i32
+            panel.width.round() as i32 - 1,
+            panel.height.round() as i32 - 1
         ));
-        assert!(!menu.contains(0, 0));
+        assert!(!menu.contains(panel.width.round() as i32, 0));
 
         app.menus.open = Some(MenuKind::ScreengrabCapture);
         let bindings = <DockApp as WindowApplication>::window_bindings(&app);
@@ -2134,6 +2271,54 @@ mod tests {
                 .as_ref()
                 .is_some_and(InputRegion::is_empty),
             "ghosted pill must not intercept pointer input"
+        );
+    }
+
+    #[test]
+    fn menu_layer_reflows_with_rows_and_shrinks_empty_without_stale_region() {
+        let mut app = app("menu-layer-size");
+        assert_eq!(app.window_content_extent("pill"), None);
+        let generation = app.window_content_generation("menu");
+        app.menus.open = Some(MenuKind::Wifi);
+        app.sync_open_menu_panel();
+        assert_ne!(app.window_content_generation("menu"), generation);
+        let one_row = menu_extent(&app);
+        assert_eq!(one_row.1, 56);
+        app.models.wifi.enabled = true;
+        app.models.wifi.connected = false;
+        app.models.wifi.scanned = true;
+        app.models.wifi.networks = (0..10)
+            .map(|index| crate::menu::WifiNet {
+                ssid: format!("Net{index}"),
+                signal: 50,
+                security: "wpa".into(),
+                in_use: false,
+            })
+            .collect();
+        app.sync_open_menu_panel();
+        let overflow = menu_extent(&app);
+        assert_eq!(overflow.1, 296, "menu layer grows to the row cap");
+        assert!(overflow.0 >= 320);
+        let panel = app.menus.panel_rect.unwrap();
+        assert_eq!(panel.height, 296.0);
+        let menu_region = <DockApp as WindowApplication>::window_bindings(&app)[1]
+            .input_region
+            .clone()
+            .unwrap();
+        assert!(menu_region.contains(0, 0));
+        assert!(!menu_region.contains(overflow.0 as i32, 0));
+
+        app.menus.panel_rect = None;
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert_eq!(menu_extent(&app), (1, 1));
+        app.menus.open = Some(MenuKind::ScreengrabCapture);
+        assert_eq!(app.window_content_extent("menu"), None);
+        assert!(
+            bindings[1]
+                .input_region
+                .as_ref()
+                .is_some_and(InputRegion::is_empty),
+            "empty menu layer keeps no stale clickable area"
         );
     }
 
@@ -3091,6 +3276,202 @@ mod tests {
     }
 
     #[test]
+    fn output_transform_reflows_layers_offsets_and_input_end_to_end() {
+        let mut app = app("output-reflow");
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            0,
+        );
+        let before_spec = app.layer_specs()[0].clone();
+        let before_offsets = app.row.compute_offsets();
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Rotate90,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            100,
+        );
+        assert_eq!(app.screen_size, (900.0, 1440.0));
+        assert_eq!(app.row.screen_size(), (900.0, 1440.0));
+        assert_eq!(app.row.geometry().position, "top-right");
+        let after_spec = app.layer_specs()[0].clone();
+        assert_eq!(after_spec.anchors, before_spec.anchors);
+        assert_eq!(after_spec.margins.right, before_spec.margins.right);
+        let (pill_w, pill_h) = after_spec.wire_size();
+        assert_eq!(pill_h, 140);
+        assert!(pill_w <= 900);
+        assert_ne!(app.row.compute_offsets(), before_offsets);
+        let extents = app
+            .router
+            .capture_region(&app.row, &app.typed_config)
+            .extents()
+            .expect("pill capture extents");
+        assert!(extents.x >= 0 && extents.y >= 0);
+        assert!(f64::from(extents.x) + f64::from(extents.width) <= 900.0 + 1.0);
+        assert!(f64::from(extents.y) + f64::from(extents.height) <= 1440.0 + 1.0);
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        assert!(
+            bindings[0]
+                .input_region
+                .as_ref()
+                .is_some_and(|region| !region.is_empty())
+        );
+        let mut surface = app
+            .render_window("pill", pill_w.max(1), pill_h.max(1), 1.0)
+            .unwrap();
+        assert_eq!((surface.width(), surface.height()), (pill_w as i32, 140));
+        assert!(rendered_alpha_sum(&mut surface) > 0);
+
+        app.commit_position("left-middle");
+        app.sync_model_visibility();
+        app.tick(200);
+        let vertical = app.layer_specs()[0].clone();
+        assert!(vertical.anchors.contains(tinshell_window::Anchors::LEFT));
+        assert_eq!(vertical.wire_size().0, 140);
+        assert!(vertical.wire_size().1 <= 1440);
+
+        app.menus.open = Some(MenuKind::ScreengrabCapture);
+        app.menus.capture_video = false;
+        let overlay = app.layer_specs()[1].clone();
+        assert_eq!(overlay.wire_size(), (40, 142));
+        let bindings = <DockApp as WindowApplication>::window_bindings(&app);
+        let region = bindings[1].input_region.as_ref().unwrap();
+        assert!(region.contains(0, 0));
+        assert!(region.contains(39, 141));
+        assert!(!region.contains(40, 142));
+    }
+
+    #[test]
+    fn output_rotation_during_move_mode_resets_drag_offsets() {
+        let mut app = app("move-output-rotate");
+        app.apply_overflow_mode(OverflowMode::Show);
+        app.commit_position("top-right");
+        app.sync_model_visibility();
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Normal,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            100,
+        );
+        app.run_step_action("overflow", 3, 200);
+        assert!(app.row.is_move_mode());
+        app.row.set_free_margins(120.0, 80.0);
+        app.move_pointer_down = true;
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: OutputInfo {
+                    id: OutputId(1),
+                    x: 0,
+                    y: 0,
+                    mode_width: 2880,
+                    mode_height: 1800,
+                    scale: 2,
+                    transform: OutputTransform::Rotate90,
+                    ..OutputInfo::default()
+                },
+                change: Default::default(),
+            }),
+            300,
+        );
+        assert!(app.row.is_move_mode());
+        assert_eq!(app.row.geometry().position, "top-right");
+        assert_ne!(app.row.free_margins(), (120.0, 80.0));
+        assert!(!app.move_pointer_down);
+        assert_eq!(app.screen_size, (900.0, 1440.0));
+    }
+
+    #[test]
+    fn output_selection_prefers_origin_output_and_falls_back_after_removal() {
+        let mut app = app("output-select");
+        let external = OutputInfo {
+            id: OutputId(2),
+            x: 1920,
+            y: 0,
+            mode_width: 2560,
+            mode_height: 1440,
+            scale: 1,
+            ..OutputInfo::default()
+        };
+        let laptop = OutputInfo {
+            id: OutputId(5),
+            x: 0,
+            y: 0,
+            mode_width: 1920,
+            mode_height: 1200,
+            scale: 1,
+            ..OutputInfo::default()
+        };
+        app.apply_outputs(&[external.clone(), laptop.clone()]);
+        assert_eq!(app.selected_output, Some(OutputId(5)));
+        assert_eq!(app.screen_size, (1920.0, 1200.0));
+        app.handle_runtime_event(
+            RuntimeEvent::Output(OutputEvent {
+                output: laptop,
+                change: tinshell_app::event::OutputChange::Removed,
+            }),
+            10,
+        );
+        assert_eq!(app.selected_output, Some(OutputId(2)));
+        assert_eq!(app.screen_size, (2560.0, 1440.0));
+    }
+
+    #[test]
+    fn logical_output_size_handles_fractional_scale_and_ignores_physical_mm_fallback() {
+        let info = OutputInfo {
+            mode_width: 2880,
+            mode_height: 1800,
+            scale: 2,
+            transform: OutputTransform::Rotate90,
+            ..OutputInfo::default()
+        };
+        assert_eq!(logical_output_size(&info), Some((900.0, 1440.0)));
+        assert_eq!(
+            logical_output_size_at_scale(&info, 1.5),
+            Some((1200.0, 1920.0))
+        );
+        let millimetres_only = OutputInfo {
+            physical_width: 344,
+            physical_height: 194,
+            ..OutputInfo::default()
+        };
+        assert_eq!(logical_output_size(&millimetres_only), None);
+    }
+
+    #[test]
     fn wall_dial_time_applies_the_system_offset() {
         let seconds = 1_767_268_800; // 2026-01-01 12:00:00 UTC
         let offset = i64::from(tinshell_app::localtime::local_offset_seconds(seconds));
@@ -3734,7 +4115,15 @@ mod tests {
             MenuKind::ScreengrabSettings,
         ] {
             app.menus.open = Some(kind);
-            let mut surface = app.render_window("menu", 560, 296, 1.0).unwrap();
+            app.sync_open_menu_panel();
+            let (width, height) = if kind == MenuKind::ScreengrabCapture {
+                (142, 40)
+            } else {
+                menu_extent(&app)
+            };
+            let mut surface = app
+                .render_window("menu", width.max(1), height.max(1), 1.0)
+                .unwrap();
             assert!(
                 rendered_alpha_sum(&mut surface) > 0,
                 "{kind:?} menu painted nothing"
@@ -4215,6 +4604,21 @@ mod tests {
         surface.data().unwrap().to_vec()
     }
 
+    fn menu_extent(app: &DockApp) -> (u32, u32) {
+        let extent = app
+            .window_content_extent("menu")
+            .expect("menu content extent");
+        (extent.width.unwrap_or(1), extent.height.unwrap_or(1))
+    }
+
+    fn render_menu_frame(app: &mut DockApp, scale: f64) -> Vec<u8> {
+        let (width, height) = menu_extent(app);
+        surface_bytes(
+            app.render_window("menu", width.max(1), height.max(1), scale)
+                .unwrap(),
+        )
+    }
+
     fn long_wifi_menu_app(label: &str) -> DockApp {
         let mut app = app(label);
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4232,16 +4636,6 @@ mod tests {
         app.register_window(WindowId(9), DockWindowRole::Menu);
         app.refresh_live_samples();
         app
-    }
-
-    fn advance_scrollbar(app: &mut DockApp) {
-        let mut guard = 0;
-        while app.menus.scrollbar.is_active() {
-            let deadline = app.next_deadline_ms().expect("scrollbar frame deadline");
-            app.tick(deadline);
-            guard += 1;
-            assert!(guard < 40, "scrollbar transition did not settle");
-        }
     }
 
     fn settings_row(app: &DockApp, label: &str) -> usize {
@@ -6228,6 +6622,323 @@ mod tests {
     }
 
     #[test]
+    fn screengrab_disc_stays_default_on_action_clicks_and_tracks_recording_and_menu() {
+        use std::sync::{Arc, Mutex};
+        struct RecordingDomain(Arc<Mutex<bool>>);
+        impl tinshell_applets::domains::Domain for RecordingDomain {
+            fn name(&self) -> &'static str {
+                "screengrab"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["isRecording", "startRecording", "stopRecording"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                match member {
+                    "isRecording" => Ok(serde_json::json!(*self.0.lock().unwrap())),
+                    "startRecording" => {
+                        *self.0.lock().unwrap() = true;
+                        Ok(serde_json::Value::Null)
+                    }
+                    "stopRecording" => {
+                        *self.0.lock().unwrap() = false;
+                        Ok(serde_json::Value::Null)
+                    }
+                    _ => Ok(serde_json::Value::Null),
+                }
+            }
+        }
+        let recording = Arc::new(Mutex::new(false));
+        let mut app = volume_app("screengrab-disc");
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(RecordingDomain(recording.clone())));
+        app.backend = backend;
+        app.models.screengrab.hidden = false;
+        app.sync_model_visibility();
+        app.tick(1_000);
+        pointer_enter(&mut app, "screengrab", 1_000);
+        app.tick(1_300);
+        assert_eq!(app.panel_hub.current(), Some("screengrab"));
+        let step_state = |app: &DockApp| {
+            let step = app.models.step_live("screengrab").unwrap();
+            (step.display, step.target)
+        };
+        assert_eq!(step_state(&app), (0.0, 0.0));
+
+        let (x2, y2) = step_point(&app, "screengrab", 2.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x2,
+            y2,
+            1_400,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x2,
+            y2,
+            1_410,
+        );
+        app.tick(1_500);
+        assert_eq!(
+            step_state(&app),
+            (0.0, 0.0),
+            "action click leaves the disc on the default slot"
+        );
+
+        *recording.lock().unwrap() = true;
+        app.models.screengrab.recording = true;
+        app.tick(2_000);
+        let settled = 2_000 + app.typed_config.timing.external_change.ceil() as u64 + 20;
+        app.tick(settled);
+        assert_eq!(
+            step_state(&app),
+            (1.0, 1.0),
+            "recording active moves the disc to the recording glyph"
+        );
+        let (xs, ys) = step_point(&app, "screengrab", 2.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            xs,
+            ys,
+            settled + 10,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            xs,
+            ys,
+            settled + 20,
+        );
+        app.tick(settled + 200);
+        assert_eq!(
+            step_state(&app),
+            (1.0, 1.0),
+            "action click during recording keeps the recording glyph"
+        );
+
+        *recording.lock().unwrap() = false;
+        app.models.screengrab.recording = false;
+        app.tick(3_000);
+        app.tick(3_000 + app.typed_config.timing.external_change.ceil() as u64 + 20);
+        assert_eq!(
+            step_state(&app),
+            (0.0, 0.0),
+            "stopping recording returns the disc to the default slot"
+        );
+
+        let (x3, y3) = step_point(&app, "screengrab", 3.0);
+        send_pointer(
+            &mut app,
+            PointerKind::Press(PRIMARY_POINTER_BUTTON),
+            x3,
+            y3,
+            4_000,
+        );
+        send_pointer(
+            &mut app,
+            PointerKind::Release(PRIMARY_POINTER_BUTTON),
+            x3,
+            y3,
+            4_010,
+        );
+        app.tick(4_010 + app.typed_config.timing.step_snap.ceil() as u64 + 10);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert_eq!(
+            step_state(&app),
+            (3.0, 3.0),
+            "open settings menu holds the disc on the menu slot"
+        );
+        app.close_menu(4_500);
+        assert_eq!(app.menus.open, None);
+        app.tick(4_500 + app.typed_config.timing.external_change.ceil() as u64 + 20);
+        assert_eq!(
+            step_state(&app),
+            (0.0, 0.0),
+            "closing the menu never latches the menu or action slot"
+        );
+    }
+
+    #[test]
+    fn power_action_click_keeps_disc_at_default_without_skipping_the_action() {
+        use std::sync::{Arc, Mutex};
+        struct PowerDomain(Arc<Mutex<Vec<serde_json::Value>>>);
+        impl tinshell_applets::domains::Domain for PowerDomain {
+            fn name(&self) -> &'static str {
+                "power"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["executePowerAction", "isInhibitActive"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "executePowerAction" {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::Value::Array(args.to_vec()));
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut app = volume_app("power-disc");
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(PowerDomain(calls.clone())));
+        app.backend = backend;
+        let geometry = app.row.geometry().clone();
+        let (x, y) = step_point(&app, "power", 2.0);
+        let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
+        app.models.pointer_drag = Some(crate::applet_live::PanelPointer {
+            name: "power".into(),
+            press_coord: coord,
+            anchor_value: 0.0,
+            anchor_centre: coord,
+            start_display: 0.0,
+            start_muted: false,
+            dragging: false,
+            from_touch: false,
+            origin: PanelOrigin::Pointer,
+        });
+        app.finish_panel_drag(x, y, 1_000.0);
+        assert!(calls.lock().unwrap().iter().any(|call| {
+            call.as_array().is_some_and(|args| {
+                args.first().and_then(serde_json::Value::as_str) == Some("reboot")
+            })
+        }));
+        let step = app.models.step_live("power").expect("power step");
+        assert_eq!(
+            (step.display, step.target),
+            (0.0, 0.0),
+            "power action click leaves the disc at its default slot"
+        );
+        app.tick(1_500);
+        let step = app.models.step_live("power").expect("power step");
+        assert_eq!((step.display, step.target), (0.0, 0.0));
+    }
+
+    #[test]
+    fn menu_open_hover_reaches_other_applets_while_pinned_panel_stays() {
+        for (pinned, menu_kind, step) in [
+            ("wifi", MenuKind::Wifi, 3usize),
+            ("bluetooth", MenuKind::Bluetooth, 3),
+            ("screengrab", MenuKind::ScreengrabSettings, 3),
+        ] {
+            let mut app = volume_app(&format!("menu-hover-reach-{pinned}"));
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, pinned, 1_000);
+            app.tick(1_300);
+            assert_eq!(app.panel_hub.current(), Some(pinned));
+            app.run_step_action(pinned, step, 1_300);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            assert_eq!(app.panel_hub.current(), Some(pinned));
+            let (x, y) = point_for(&app, "volume");
+            send_pointer(&mut app, PointerKind::Motion, x, y, 1_400);
+            assert_eq!(
+                app.router.hover_target.as_deref(),
+                Some("volume"),
+                "{menu_kind:?}: pointer route reaches the hovered applet"
+            );
+            assert!(
+                app.row.cursor_inside().contains("volume"),
+                "{menu_kind:?}: hover state reaches the hovered applet"
+            );
+            app.tick(1_500);
+            assert_eq!(app.menus.open, Some(menu_kind));
+            assert_eq!(
+                app.panel_hub.current(),
+                Some(pinned),
+                "{menu_kind:?}: pinned panel stays"
+            );
+            app.close_menu(1_600);
+            let mut now = 1_600u64;
+            let mut guard = 0;
+            while app.panel_hub.is_open() {
+                now = app.next_deadline_ms().expect("panel close deadline");
+                app.tick(now);
+                guard += 1;
+                assert!(guard < 60, "{menu_kind:?}: panel close did not settle");
+            }
+            send_pointer(&mut app, PointerKind::Motion, x, y, now + 10);
+            app.tick(now + 20);
+            assert_eq!(
+                app.panel_hub.current(),
+                Some("volume"),
+                "{menu_kind:?}: hover resumes without a leave after the menu closes"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_session_action_click_keeps_disc_at_default_without_skipping_notifications() {
+        use std::sync::{Arc, Mutex};
+        struct NotificationsDomain(Arc<Mutex<u32>>);
+        impl tinshell_applets::domains::Domain for NotificationsDomain {
+            fn name(&self) -> &'static str {
+                "notifications"
+            }
+            fn members(&self) -> &'static [&'static str] {
+                &["toggleCentre"]
+            }
+            fn call(
+                &mut self,
+                member: &str,
+                _args: &[serde_json::Value],
+            ) -> Result<serde_json::Value, tinshell_ipc::applets::AppletError> {
+                if member == "toggleCentre" {
+                    *self.0.lock().unwrap() += 1;
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+        let calls = Arc::new(Mutex::new(0));
+        let mut app = volume_app("lock-session-disc");
+        let mut backend = tinshell_applets::Backend::empty();
+        backend.register_domain(Box::new(NotificationsDomain(calls.clone())));
+        app.backend = backend;
+        let geometry = app.row.geometry().clone();
+        let (x, y) = step_point(&app, "lockSession", 1.0);
+        let coord = crate::applet_live::panel_value_coord(&geometry, x, y);
+        app.models.pointer_drag = Some(crate::applet_live::PanelPointer {
+            name: "lockSession".into(),
+            press_coord: coord,
+            anchor_value: 0.0,
+            anchor_centre: coord,
+            start_display: 0.0,
+            start_muted: false,
+            dragging: false,
+            from_touch: false,
+            origin: PanelOrigin::Pointer,
+        });
+        app.finish_panel_drag(x, y, 1_000.0);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        let step = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step");
+        assert_eq!(
+            (step.display, step.target),
+            (0.0, 0.0),
+            "lockSession action click leaves the disc at its default slot"
+        );
+        app.tick(1_500);
+        let step = app
+            .models
+            .step_live("lockSession")
+            .expect("lockSession step");
+        assert_eq!((step.display, step.target), (0.0, 0.0));
+    }
+
+    #[test]
     fn hovering_another_applet_keeps_menu_pinned_panel_open() {
         for (pinned, menu_kind) in [("wifi", MenuKind::Wifi), ("bluetooth", MenuKind::Bluetooth)] {
             let mut app = volume_app(&format!("menu-pin-hover-{pinned}"));
@@ -6474,64 +7185,85 @@ mod tests {
             matches!(model.rows[option].kind, crate::menu::RowKind::Menu { .. }),
             "clickable option row follows the save folder entry"
         );
-        let plain = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let plain = render_menu_frame(&mut app, 2.0);
         let (x0, y0) = menu_row_point(&app, save_folder);
         menu_motion(&mut app, x0, y0, 1_000);
         assert_eq!(app.menus.hovered_row, Some(save_folder));
-        let entry_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let entry_frame = render_menu_frame(&mut app, 2.0);
         let (x1, y1) = menu_row_point(&app, option);
         menu_motion(&mut app, x1, y1, 1_020);
         assert_eq!(app.menus.hovered_row, Some(option));
         let model = app.live_menu_model().expect("settings model");
         assert!(model.rows[option].hovered, "row after save folder hovered");
         assert!(!model.rows[save_folder].hovered);
-        let option_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let option_frame = render_menu_frame(&mut app, 2.0);
         assert_ne!(option_frame, plain, "option row changes painted pixels");
         assert_ne!(option_frame, entry_frame, "option row paints its own glow");
     }
 
     #[test]
-    fn menu_pointer_motion_tracks_scrollbar_proximity_hover_and_frames() {
-        let mut app = long_wifi_menu_app("menu-scrollbar");
-        let model = app.live_menu_model().expect("menu model");
-        assert!(model.rows.len() > app.typed_config.appearance.menu.max_rows);
-        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
-        let clip_top = panel.y + crate::menu::MENU_PAD;
-        let right = panel.x + panel.width - crate::menu::MENU_PAD;
-        let y = clip_top + 20.0;
-        let thin_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
-        let initial_fp = app.menu_fingerprint;
+    fn overflowing_menus_scroll_by_wheel_without_painted_or_hover_scrollbar() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut wifi = long_wifi_menu_app("menu-wheel-wifi");
+        let mut bluetooth = app("menu-wheel-bluetooth");
+        bluetooth.backend = fake_menu_backend(&calls);
+        bluetooth.menus.open = Some(MenuKind::Bluetooth);
+        bluetooth.models.bluetooth.enabled = true;
+        bluetooth.models.bluetooth.devices = (0..10)
+            .map(|index| crate::menu::BtDevice {
+                path: format!("/dev/device{index}"),
+                name: format!("Device{index}"),
+                icon: "audio-headset".into(),
+                connected: false,
+                paired: true,
+                trusted: true,
+            })
+            .collect();
+        bluetooth.menus.panel_rect = None;
+        bluetooth.sync_open_menu_panel();
+        bluetooth.register_window(WindowId(9), DockWindowRole::Menu);
+        let mut settings = app("menu-wheel-settings");
+        settings.backend = fake_menu_backend(&calls);
+        settings.menus.open = Some(MenuKind::ScreengrabSettings);
+        settings.sync_open_menu_panel();
+        settings.register_window(WindowId(9), DockWindowRole::Menu);
 
-        menu_motion(&mut app, right - 25.0, y, 1_000);
-        assert!(!app.menus.scrollbar.near());
-        assert!(!app.menus.scrollbar.hover());
-        menu_motion(&mut app, right - crate::menu::SCROLLBAR_NEAR_PX, y, 1_010);
-        assert!(app.menus.scrollbar.near());
-        assert!(!app.menus.scrollbar.hover());
-        let deadline = app
-            .next_deadline_ms()
-            .expect("near transition schedules frames");
-        assert!(deadline <= 1_030, "unexpected deadline {deadline}");
-        advance_scrollbar(&mut app);
-        assert_eq!(app.menus.scrollbar.factor(), 1.0);
-        assert_ne!(app.menu_fingerprint, initial_fp);
-        let wide_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
-        assert_ne!(wide_frame, thin_frame, "widened scrollbar changes paint");
-
-        menu_motion(&mut app, right - 1.0, y, 2_000);
-        assert!(app.menus.scrollbar.near());
-        assert!(app.menus.scrollbar.hover());
-        menu_motion(&mut app, right - 40.0, y, 2_010);
-        assert!(!app.menus.scrollbar.near());
-        assert!(!app.menus.scrollbar.hover());
-        advance_scrollbar(&mut app);
-        assert_eq!(app.menus.scrollbar.factor(), 0.0);
-
-        menu_motion(&mut app, right - 4.0, y, 3_000);
-        assert!(app.menus.scrollbar.near());
-        menu_leave(&mut app, 3_010);
-        assert!(!app.menus.scrollbar.near());
-        assert!(!app.menus.scrollbar.hover());
+        for app in [&mut wifi, &mut bluetooth, &mut settings] {
+            app.refresh_live_samples();
+            let model = app.live_menu_model().expect("menu model");
+            assert!(model.rows.len() > app.typed_config.appearance.menu.max_rows);
+            let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+            let clip_top = panel.y + crate::menu::MENU_PAD;
+            let right = panel.x + panel.width - crate::menu::MENU_PAD;
+            let before = render_menu_frame(app, 2.0);
+            let fingerprint = app.menu_fingerprint;
+            menu_motion(app, right - 1.0, clip_top + 20.0, 1_000);
+            assert_eq!(
+                app.menu_fingerprint, fingerprint,
+                "gutter hover repaints nothing"
+            );
+            assert_eq!(
+                render_menu_frame(app, 2.0),
+                before,
+                "gutter hover paints no scrollbar"
+            );
+            app.handle_window_event(
+                &WindowEvent::Pointer {
+                    window: WindowId(9),
+                    kind: PointerKind::Axis { dx: 0.0, dy: 90.0 },
+                    source: RuntimeInputSource::Pointer,
+                    x: panel.x + crate::menu::MENU_PAD + 40.0,
+                    y: clip_top + 20.0,
+                },
+                1_100,
+            );
+            assert!(app.menus.scroll > 0.0, "wheel scrolls the overflowing menu");
+            assert_ne!(
+                render_menu_frame(app, 2.0),
+                before,
+                "wheel scroll changes the painted rows"
+            );
+        }
     }
 
     #[test]
@@ -6567,7 +7299,7 @@ mod tests {
         menu_motion(&mut app, body.0, body.1, 1_000);
         assert_eq!(app.menus.hovered_row, Some(index));
         assert_eq!(app.menus.hovered_eye_row, None);
-        let body_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let body_frame = render_menu_frame(&mut app, 2.0);
         let body_fp = app.menu_fingerprint;
         let body_eye_hover = app.live_menu_model().unwrap().rows.iter().any(|row| {
             matches!(
@@ -6584,7 +7316,7 @@ mod tests {
         assert_eq!(app.menus.hovered_row, Some(index));
         assert_eq!(app.menus.hovered_eye_row, Some(index));
         assert_ne!(app.menu_fingerprint, body_fp);
-        let eye_frame = surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap());
+        let eye_frame = render_menu_frame(&mut app, 2.0);
         assert_ne!(eye_frame, body_frame, "eye hover changes eye paint only");
         let eye_eye_hover = app.live_menu_model().unwrap().rows.iter().any(|row| {
             matches!(
@@ -6600,7 +7332,7 @@ mod tests {
         menu_motion(&mut app, body.0, body.1, 1_040);
         assert_eq!(app.menus.hovered_eye_row, None);
         assert_eq!(
-            surface_bytes(app.render_window("menu", 1120, 592, 2.0).unwrap()),
+            render_menu_frame(&mut app, 2.0),
             body_frame,
             "row hover leaves the eye glyph at rest"
         );

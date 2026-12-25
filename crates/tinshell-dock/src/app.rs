@@ -35,7 +35,7 @@ use crate::host::DockWindowRole;
 use crate::input::{PanelAutoClose, PanelHub, SurfaceRouter};
 use crate::layout::row_offsets;
 use crate::live::{ElementFade, LiveApplet, LiveState, growth_oh};
-use crate::panels::{content_height, menu_panel_rect};
+use crate::panels::{content_height, menu_content_rect};
 use crate::region::CaptureAxes;
 use crate::render::AppletSample;
 use crate::row::DockRow;
@@ -71,7 +71,6 @@ pub struct MenuState {
     pub hovered_row: Option<usize>,
     pub hovered_eye_row: Option<usize>,
     pub scroll: f64,
-    pub scrollbar: crate::menu::MenuScrollbarState,
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
 }
@@ -89,11 +88,10 @@ impl MenuState {
             return false;
         }
         self.open = Some(kind);
-        self.panel_rect = Some(menu_panel_rect(config, rows, max_natural_width));
+        self.panel_rect = Some(menu_content_rect(config, rows, max_natural_width));
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.scroll = 0.0;
-        self.scrollbar = crate::menu::MenuScrollbarState::default();
         self.capture_video = false;
         self.edit = None;
         true
@@ -105,7 +103,6 @@ impl MenuState {
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.scroll = 0.0;
-        self.scrollbar = crate::menu::MenuScrollbarState::default();
         self.capture_video = false;
         self.edit = None;
     }
@@ -175,6 +172,7 @@ pub struct DockApp {
     pub scene_fingerprint: u64,
     pub pill_fingerprint: u64,
     pub menu_fingerprint: u64,
+    pub menu_content_generation: u64,
     pub corner_fingerprint: u64,
     pub scene_dirty: bool,
     pub config_generation: u64,
@@ -275,6 +273,7 @@ impl DockApp {
             scene_fingerprint: 0,
             pill_fingerprint: 0,
             menu_fingerprint: 0,
+            menu_content_generation: 0,
             corner_fingerprint: 0,
             scene_dirty: false,
             config_generation: 0,
@@ -342,6 +341,16 @@ impl DockApp {
         Ok(service)
     }
 
+    pub(crate) fn capture_overlay_geometry(&self) -> crate::panels::OverlayGeometry {
+        crate::panels::screengrab_overlay_geometry_for_dock(
+            &self.typed_config,
+            self.row.geometry(),
+            self.screen_size.0,
+            self.screen_size.1,
+            4,
+        )
+    }
+
     /// Layer-surface descriptors for the current dock generation.
     pub fn layer_specs(&self) -> Vec<LayerSurfaceSpec> {
         let panel_open = !self.row.panel_open_set().is_empty();
@@ -356,19 +365,10 @@ impl DockApp {
             ),
             match self.menus.open {
                 Some(MenuKind::ScreengrabCapture) => {
-                    let overlay = crate::panels::screengrab_overlay_geometry(
-                        &self.typed_config,
-                        self.screen_size.0,
-                        self.screen_size.1,
-                        4,
-                    );
+                    let overlay = self.capture_overlay_geometry();
                     crate::surface::capture_overlay_spec(&self.env.identity, overlay)
                 }
-                _ => menu_layer_spec(
-                    &self.env.identity,
-                    &self.typed_config,
-                    self.menus.open.is_some(),
-                ),
+                _ => menu_layer_spec(&self.env.identity, self.menus.open.is_some()),
             },
             corner_layer_spec(&self.env.identity),
         ]
@@ -711,7 +711,22 @@ impl DockApp {
             }
             ("power", "isInhibitActive") => {
                 if let Some(active) = update.value.as_bool() {
-                    self.models.lock_session.inhibit = active;
+                    self.models.lock_session.apply_inhibit_status(active, true);
+                    let _ = self.sync_model_visibility();
+                    self.refresh_live_samples();
+                }
+                return;
+            }
+            ("power", "powerActionResult") => {
+                if update.value.get("action").and_then(Value::as_str) == Some("inhibit") {
+                    let ok = update
+                        .value
+                        .get("ok")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let inhibit = update.value.get("inhibit").and_then(Value::as_bool);
+                    self.models.lock_session.resolve_inhibit_result(ok, inhibit);
+                    let _ = self.sync_model_visibility();
                     self.refresh_live_samples();
                 }
                 return;
@@ -976,6 +991,9 @@ impl DockApp {
     pub fn refresh_scene_fingerprints(&mut self) {
         let pill = self.pill_fingerprint();
         let menu = self.menu_fingerprint();
+        if menu != self.menu_fingerprint {
+            self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
+        }
         let corner = CORNER_FINGERPRINT;
         self.pill_fingerprint = pill;
         self.menu_fingerprint = menu;
@@ -1059,9 +1077,6 @@ impl DockApp {
         self.config_generation.hash(&mut hasher);
         if kind != MenuKind::ScreengrabCapture {
             hash_f64(&mut hasher, self.menus.scroll);
-            self.menus.scrollbar.near().hash(&mut hasher);
-            self.menus.scrollbar.hover().hash(&mut hasher);
-            hash_f64(&mut hasher, self.menus.scrollbar.factor());
             if let Some(model) = self.live_menu_model() {
                 model.painted_fingerprint().hash(&mut hasher);
             }
@@ -1672,6 +1687,8 @@ impl DockApp {
             _ => {}
         }
         self.sync_open_menu_panel();
+        self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
+        self.sync_screengrab_step(now_ms);
     }
 
     /// Close the open menu and stop discovery the menu started.
@@ -1695,6 +1712,9 @@ impl DockApp {
         self.backend_poll_deadlines.remove("bluetoothMenu");
         self.menus.close();
         self.update_menu_spinner(now_ms);
+        self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
+        self.router.clear_hover_target();
+        self.sync_screengrab_step(now_ms);
         let paired = match was {
             Some(MenuKind::Wifi) => "wifi",
             Some(MenuKind::Bluetooth) => "bluetooth",
@@ -1706,18 +1726,22 @@ impl DockApp {
         }
     }
 
-    /// Update the input-region panel rect from the current menu model.
+    /// Update the content-driven panel rect from the current menu model.
     pub fn sync_open_menu_panel(&mut self) {
         self.scene_dirty = true;
         let Some(model) = self.live_menu_model() else {
             return;
         };
-        if model.rows.is_empty() {
-            return;
+        let panel = if model.rows.is_empty() {
+            None
+        } else {
+            crate::menu::shell_menu_panel(&self.typed_config, &model.rows).ok()
+        };
+        if self.menus.panel_rect != panel {
+            self.menus.panel_rect = panel;
+            self.bindings_revision = self.bindings_revision.wrapping_add(1);
         }
-        if let Ok(panel) = crate::menu::shell_menu_panel(&self.typed_config, &model.rows) {
-            self.menus.panel_rect = Some(panel);
-        }
+        self.menu_content_generation = self.menu_content_generation.wrapping_add(1);
     }
 
     /// Refresh live data for the open data-backed menu.
@@ -3137,6 +3161,104 @@ mod tests {
             allowed
         );
         assert!(off_log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lock_session_inhibit_pending_holds_intent_and_confirms_or_rolls_back() {
+        let env = test_env("lock-pending");
+        let state_path = env.paths.state_file("power", "state.json");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = power_mount(env, &state_path, &log);
+        let blocked = app.typed_config.appearance.icons.sleep_blocked.clone();
+        let allowed = app.typed_config.appearance.icons.sleep_allowed.clone();
+        let external = app.external.clone();
+        let select_sleep = |app: &mut DockApp, now_ms: u64| {
+            crate::applet_live::execute_step_action(
+                &mut app.backend,
+                &mut app.models,
+                &app.typed_config,
+                "lockSession",
+                0,
+                now_ms,
+                &external,
+                &app.env.paths.home,
+            );
+            app.refresh_live_samples();
+        };
+
+        select_sleep(&mut app, 100);
+        assert!(app.models.lock_session.inhibit);
+        assert_eq!(app.models.lock_session.pending_inhibit(), Some(true));
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[0],
+            blocked
+        );
+        assert_eq!(log.lock().unwrap().as_slice(), &["acquire"]);
+
+        app.apply_backend_update(
+            &BackendUpdate {
+                domain: "power".to_string(),
+                member: "isInhibitActive".to_string(),
+                value: Value::Bool(false),
+            },
+            200,
+        );
+        assert!(app.models.lock_session.inhibit, "stale poll ignored");
+        assert_eq!(app.models.lock_session.pending_inhibit(), Some(true));
+
+        app.apply_backend_update(
+            &BackendUpdate {
+                domain: "power".to_string(),
+                member: "isInhibitActive".to_string(),
+                value: Value::Bool(true),
+            },
+            300,
+        );
+        assert!(app.models.lock_session.inhibit);
+        assert_eq!(app.models.lock_session.pending_inhibit(), None);
+
+        select_sleep(&mut app, 400);
+        assert!(!app.models.lock_session.inhibit);
+        assert_eq!(app.models.lock_session.pending_inhibit(), Some(false));
+        assert_eq!(
+            app.models.step_emojis("lockSession", &app.typed_config)[0],
+            allowed
+        );
+        select_sleep(&mut app, 500);
+        assert!(app.models.lock_session.inhibit);
+        assert_eq!(app.models.lock_session.pending_inhibit(), Some(true));
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &["acquire", "release=42", "acquire"]
+        );
+        app.apply_backend_update(
+            &BackendUpdate {
+                domain: "power".to_string(),
+                member: "isInhibitActive".to_string(),
+                value: Value::Bool(true),
+            },
+            600,
+        );
+        assert_eq!(app.models.lock_session.pending_inhibit(), None);
+
+        app.models.lock_session.pending_inhibit = Some(true);
+        app.models.lock_session.pending_inhibit_previous = Some(false);
+        app.models.lock_session.inhibit = true;
+        app.apply_backend_update(
+            &BackendUpdate {
+                domain: "power".to_string(),
+                member: "powerActionResult".to_string(),
+                value: serde_json::json!({
+                    "ok": false,
+                    "action": "inhibit",
+                    "inhibit": true,
+                    "error": "Inhibit DBus call failed",
+                }),
+            },
+            700,
+        );
+        assert!(!app.models.lock_session.inhibit, "failure rolls back");
+        assert_eq!(app.models.lock_session.pending_inhibit(), None);
     }
 
     struct FakeWifiDomain {

@@ -20,126 +20,7 @@ pub(crate) const OVERLAY_GAP: f64 = 2.0;
 pub(crate) const OVERLAY_PAD: f64 = 4.0;
 pub(crate) const ROW_HEIGHT: f64 = 40.0;
 pub(crate) const MENU_PAD: f64 = 8.0;
-pub(crate) const SCROLLBAR_NEAR_PX: f64 = 24.0;
-pub const SCROLLBAR_THIN_WIDTH: f64 = 2.0;
-pub const SCROLLBAR_WIDE_WIDTH: f64 = 7.0;
-pub const SCROLLBAR_THIN_ALPHA: f64 = 0.22;
-pub const SCROLLBAR_WIDE_ALPHA: f64 = 0.3;
-pub const SCROLLBAR_TRANSITION_MS: f64 = 160.0;
-
-fn css_ease(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return 0.0;
-    }
-    if t >= 1.0 {
-        return 1.0;
-    }
-    let x = |u: f64| {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * 0.25 + 3.0 * inv * u * u * 0.25 + u * u * u
-    };
-    let y = |u: f64| {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * 0.1 + 3.0 * inv * u * u + u * u * u
-    };
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..30 {
-        let mid = (low + high) / 2.0;
-        if x(mid) < t {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    y((low + high) / 2.0)
-}
-
-/// Hover and proximity transition for the shared menu scrollbar.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MenuScrollbarState {
-    near: bool,
-    hover: bool,
-    factor: f64,
-    from: f64,
-    to: f64,
-    start_ms: f64,
-    done: bool,
-}
-
-impl Default for MenuScrollbarState {
-    fn default() -> Self {
-        Self {
-            near: false,
-            hover: false,
-            factor: 0.0,
-            from: 0.0,
-            to: 0.0,
-            start_ms: 0.0,
-            done: true,
-        }
-    }
-}
-
-impl MenuScrollbarState {
-    pub fn near(&self) -> bool {
-        self.near
-    }
-
-    pub fn hover(&self) -> bool {
-        self.hover
-    }
-
-    pub fn factor(&self) -> f64 {
-        self.factor
-    }
-
-    pub fn is_active(&self) -> bool {
-        !self.done
-    }
-
-    pub fn set_pointer(&mut self, near: bool, hover: bool, now_ms: f64) {
-        self.near = near;
-        self.hover = hover;
-        let target = if near || hover { 1.0 } else { 0.0 };
-        if (target - self.to).abs() <= f64::EPSILON {
-            return;
-        }
-        self.from = self.factor;
-        self.to = target;
-        self.start_ms = now_ms;
-        self.done = false;
-    }
-
-    pub fn tick(&mut self, now_ms: f64) {
-        if self.done {
-            self.factor = self.to;
-            return;
-        }
-        let t = ((now_ms - self.start_ms) / SCROLLBAR_TRANSITION_MS).clamp(0.0, 1.0);
-        self.factor = self.from + (self.to - self.from) * css_ease(t);
-        if t >= 1.0 {
-            self.factor = self.to;
-            self.done = true;
-        }
-    }
-
-    pub fn next_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
-        if self.done {
-            return None;
-        }
-        crate::live::frame_deadline_ms(self.start_ms, SCROLLBAR_TRANSITION_MS, now_ms, framerate)
-    }
-}
-
-pub(crate) fn scrollbar_metrics(factor: f64) -> (f64, f64, f64) {
-    let factor = factor.clamp(0.0, 1.0);
-    (
-        SCROLLBAR_THIN_WIDTH + (SCROLLBAR_WIDE_WIDTH - SCROLLBAR_THIN_WIDTH) * factor,
-        SCROLLBAR_THIN_ALPHA + (SCROLLBAR_WIDE_ALPHA - SCROLLBAR_THIN_ALPHA) * factor,
-        1.0 + 2.0 * factor,
-    )
-}
+const MENU_OVERFLOW_GUTTER: f64 = 2.0;
 
 pub(crate) fn password_eye_rect(row_rect: Rect, config: &DockConfig) -> Rect {
     let size = config.appearance.menu.emoji_size;
@@ -312,6 +193,27 @@ fn measure_text(canvas: &Canvas, config: &DockConfig, text: &str, size: f64) -> 
     canvas.layout_metrics(&layout).logical_width.ceil()
 }
 
+fn text_advance_width(canvas: &Canvas, config: &DockConfig, text: &str, size: f64) -> f64 {
+    let layout = label_layout(
+        canvas,
+        config,
+        text,
+        size,
+        Paint::from_rgb8(255, 255, 255, 1.0),
+    );
+    canvas.layout_metrics(&layout).logical_width
+}
+
+fn right_aligned_label_x(
+    canvas: &Canvas,
+    config: &DockConfig,
+    right_edge: f64,
+    text: &str,
+    size: f64,
+) -> f64 {
+    right_edge - text_advance_width(canvas, config, text, size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_label_centered(
     canvas: &Canvas,
@@ -426,15 +328,10 @@ fn row_trailing_widths(
         }
         Status::Label(text) => {
             let width = measure_text(canvas, config, text, font_size);
-            let margin_end = if text.chars().count() <= 2 || action {
-                0.0
-            } else {
-                4.0
-            };
             if action {
-                (10.0 + ACTION_BOX + 8.0 + width, margin_end)
+                (10.0 + ACTION_BOX + 8.0 + width, 0.0)
             } else {
-                (10.0 + width, margin_end)
+                (10.0 + width, 0.0)
             }
         }
     }
@@ -462,7 +359,7 @@ fn natural_row_width(canvas: &Canvas, config: &DockConfig, row: &Row) -> f64 {
         RowKind::Info { text, .. } => ROW_L + measure_text(canvas, config, text, menu.font_size),
         RowKind::Spinner => ROW_L + 20.0,
         RowKind::Entry { label, value, .. } => {
-            let leading = measure_text(canvas, config, label, menu.emoji_size) + 12.0;
+            let leading = measure_text(canvas, config, label, menu.font_size) + 12.0;
             let entry = measure_text(canvas, config, value, menu.font_size);
             ROW_L + leading + entry + ROW_R
         }
@@ -555,13 +452,8 @@ fn draw_menu_row(
             right = box_rect.x;
         }
         Status::Label(value) => {
-            let width = measure_text(canvas, config, value, menu.font_size);
-            let margin_end = if value.chars().count() <= 2 || action.is_some() {
-                0.0
-            } else {
-                4.0
-            };
-            let right_edge = right - margin_end;
+            let right_edge = right;
+            let x = right_aligned_label_x(canvas, config, right_edge, value, menu.font_size);
             let status_colour = if row_hovered && !row_active && status_role == Role::Muted {
                 colour(config, Role::Text)
             } else {
@@ -570,7 +462,7 @@ fn draw_menu_row(
             draw_label_centered(
                 canvas,
                 config,
-                right_edge - width,
+                x,
                 row_rect,
                 value,
                 menu.font_size,
@@ -578,7 +470,7 @@ fn draw_menu_row(
                 None,
                 clip_runs,
             );
-            right = right_edge - width;
+            right = x;
         }
     }
     if let Some(glyph) = action {
@@ -625,7 +517,7 @@ fn draw_inline_entry_row(
     config: &DockConfig,
     row_rect: Rect,
     label: &str,
-    label_is_emoji: bool,
+    _label_is_emoji: bool,
     value: &str,
     placeholder: Option<&str>,
     hovered: bool,
@@ -636,11 +528,7 @@ fn draw_inline_entry_row(
     let menu = &config.appearance.menu;
     let content_left = row_rect.x + ROW_L;
     let content_right = row_rect.right() - ROW_R;
-    let label_size = if label_is_emoji {
-        menu.emoji_size
-    } else {
-        menu.font_size
-    };
+    let label_size = menu.font_size;
     let leading_paint = paint(menu.text, menu.text.alpha.min(1.0));
     let layout = label_layout(canvas, config, label, label_size, leading_paint);
     let metrics = canvas.layout_metrics(&layout);
@@ -690,7 +578,7 @@ fn draw_inline_entry_row(
     let value_x = if scroll > 0.0 {
         field_x - scroll
     } else {
-        (content_right - metrics.logical_width.round()).max(field_x)
+        (content_right - metrics.logical_width).max(field_x)
     };
     let cr = canvas.context();
     let _ = cr.save();
@@ -1022,7 +910,13 @@ fn draw_row(
     }
 }
 
-pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
+/// Row width inside a menu panel, reserving the overflow gutter when rows exceed max_rows.
+pub(crate) fn menu_row_width(config: &DockConfig, rows: usize, panel: Rect) -> f64 {
+    let overflow = rows > config.appearance.menu.max_rows;
+    (panel.width - 2.0 * MENU_PAD - if overflow { MENU_OVERFLOW_GUTTER } else { 0.0 }).max(0.0)
+}
+
+fn menu_natural_width(config: &DockConfig, rows: &[Row]) -> Result<f64, UiError> {
     let measure = |canvas: &Canvas| -> f64 {
         rows.iter()
             .map(|row| natural_row_width(canvas, config, row))
@@ -1030,7 +924,20 @@ pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect
     };
     let (_, cr) = Canvas::new_surface(8, 8).map_err(|e| UiError::Cairo(e.to_string()))?;
     let canvas = Canvas::new(&cr);
-    let max_natural = measure(&canvas);
+    Ok(measure(&canvas))
+}
+
+pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
+    let max_natural = menu_natural_width(config, rows)?;
+    Ok(crate::panels::menu_content_rect(
+        config,
+        rows.len(),
+        max_natural,
+    ))
+}
+
+fn fixture_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect, UiError> {
+    let max_natural = menu_natural_width(config, rows)?;
     Ok(crate::panels::menu_panel_rect(
         config,
         rows.len(),
@@ -1045,22 +952,9 @@ pub(crate) fn draw_shell_menu_content(
     rows: &[Row],
     panel: Rect,
     scroll: f64,
-    scrollbar: bool,
-    scrollbar_range: (f64, f64),
     clip_runs: bool,
 ) {
-    draw_shell_menu_content_rotated(
-        canvas,
-        config,
-        rows,
-        panel,
-        scroll,
-        scrollbar,
-        scrollbar_range,
-        clip_runs,
-        0.0,
-        0.0,
-    );
+    draw_shell_menu_content_rotated(canvas, config, rows, panel, scroll, clip_runs, 0.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,11 +964,8 @@ pub(crate) fn draw_shell_menu_content_rotated(
     rows: &[Row],
     panel: Rect,
     scroll: f64,
-    scrollbar: bool,
-    scrollbar_range: (f64, f64),
     clip_runs: bool,
     spinner_angle: f64,
-    scrollbar_factor: f64,
 ) {
     let menu = &config.appearance.menu;
     fill_rounded(
@@ -1084,9 +975,7 @@ pub(crate) fn draw_shell_menu_content_rotated(
         paint(menu.bg, menu.bg.alpha),
     );
     let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
-    let (bar_width, bar_alpha, bar_radius) = scrollbar_metrics(scrollbar_factor);
-    let row_width =
-        (panel.width - 2.0 * MENU_PAD - if scrollbar { bar_width } else { 0.0 }).max(0.0);
+    let row_width = menu_row_width(config, rows.len(), panel);
     let clip_top = panel.y + MENU_PAD;
     let cr = canvas.context();
     let _ = cr.save();
@@ -1101,28 +990,9 @@ pub(crate) fn draw_shell_menu_content_rotated(
         draw_row(canvas, config, row_rect, row, clip_runs, spinner_angle);
     }
     let _ = cr.restore();
-    if scrollbar {
-        let (value, content) = scrollbar_range;
-        let track = Rect::new(
-            panel.x + panel.width - MENU_PAD - bar_width,
-            clip_top,
-            bar_width,
-            inner_h,
-        );
-        let thumb_h = 140.0_f64.min(track.height);
-        let max_offset = (content - inner_h).max(1.0);
-        let travel = (track.height - thumb_h).max(0.0);
-        let offset = ((value.clamp(0.0, max_offset) / max_offset) * travel).round();
-        let thumb = Rect::new(track.x, track.y + offset, bar_width, thumb_h);
-        canvas.fill_rounded_rect_masked(
-            thumb,
-            CornerRadii::uniform(bar_radius),
-            Paint::new(1.0, 1.0, 1.0, bar_alpha),
-        );
-    }
 }
 
-fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
+fn draw_capture_overlay_oriented(canvas: &Canvas, config: &DockConfig, width: f64, height: f64) {
     let icons = &config.appearance.icons;
     let menu = &config.appearance.menu;
     let glyphs = [
@@ -1133,14 +1003,29 @@ fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
     ];
     fill_rounded(
         canvas,
-        Rect::new(0.0, 0.0, CAPTURE_WIDTH, CAPTURE_HEIGHT),
-        CAPTURE_HEIGHT / 2.0,
+        Rect::new(0.0, 0.0, width, height),
+        width.min(height) / 2.0,
         paint(menu.bg, menu.bg.alpha),
     );
+    let vertical = height > width;
     let rest = config.appearance.glyph_colour;
     for (index, glyph) in glyphs.iter().enumerate() {
-        let x = OVERLAY_PAD + index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
-        let rect = Rect::new(x, OVERLAY_PAD, OVERLAY_BUTTON, OVERLAY_BUTTON);
+        let step = index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+        let rect = if vertical {
+            Rect::new(
+                OVERLAY_PAD,
+                OVERLAY_PAD + step,
+                OVERLAY_BUTTON,
+                OVERLAY_BUTTON,
+            )
+        } else {
+            Rect::new(
+                OVERLAY_PAD + step,
+                OVERLAY_PAD,
+                OVERLAY_BUTTON,
+                OVERLAY_BUTTON,
+            )
+        };
         draw_glyph_box(
             canvas,
             config,
@@ -1153,25 +1038,53 @@ fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
     }
 }
 
-/// Index of the capture overlay button at surface-local `x`, `y`, if any.
-pub(crate) fn capture_overlay_button_at(x: f64, y: f64) -> Option<usize> {
-    if !(OVERLAY_PAD..=OVERLAY_PAD + OVERLAY_BUTTON).contains(&y) {
-        return None;
+fn draw_capture_overlay(canvas: &Canvas, config: &DockConfig) {
+    draw_capture_overlay_oriented(canvas, config, CAPTURE_WIDTH, CAPTURE_HEIGHT);
+}
+
+/// Index of a capture overlay button at surface-local `x`, `y`, if any.
+pub(crate) fn capture_overlay_button_at_in(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Option<usize> {
+    let vertical = height > width;
+    if vertical {
+        if !(OVERLAY_PAD..=OVERLAY_PAD + OVERLAY_BUTTON).contains(&x) {
+            return None;
+        }
+        (0..4).find(|index| {
+            let top = OVERLAY_PAD + *index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+            y >= top && y <= top + OVERLAY_BUTTON
+        })
+    } else {
+        if !(OVERLAY_PAD..=OVERLAY_PAD + OVERLAY_BUTTON).contains(&y) {
+            return None;
+        }
+        (0..4).find(|index| {
+            let left = OVERLAY_PAD + *index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
+            x >= left && x <= left + OVERLAY_BUTTON
+        })
     }
-    (0..4).find(|index| {
-        let left = OVERLAY_PAD + *index as f64 * (OVERLAY_BUTTON + OVERLAY_GAP);
-        x >= left && x <= left + OVERLAY_BUTTON
-    })
+}
+
+/// Index of the horizontal capture overlay button at surface-local `x`, `y`.
+#[cfg(test)]
+pub(crate) fn capture_overlay_button_at(x: f64, y: f64) -> Option<usize> {
+    capture_overlay_button_at_in(x, y, CAPTURE_WIDTH, CAPTURE_HEIGHT)
 }
 
 /// Render the capture-mode overlay pill into a surface at `scale`.
 pub(crate) fn render_capture_overlay_surface(
     config: &DockConfig,
+    width: f64,
+    height: f64,
     scale: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
-    let target = RenderTarget::new(CAPTURE_WIDTH, CAPTURE_HEIGHT, scale);
+    let target = RenderTarget::new(width.max(1.0), height.max(1.0), scale);
     HeadlessSurface::render(target, |canvas| {
-        draw_capture_overlay(canvas, config);
+        draw_capture_overlay_oriented(canvas, config, width, height);
     })
 }
 
@@ -2004,7 +1917,7 @@ pub(crate) fn screengrab_settings_model(
             "Hardware encode (VAAPI)",
             Status::Label(on_off(sg.hw_encode)),
             false,
-            true,
+            false,
             None,
             Role::Muted,
             hovered_row == Some(index),
@@ -2094,7 +2007,7 @@ pub(crate) fn screengrab_settings_model(
             "Notify on capture",
             Status::Label(on_off(sg.notify)),
             false,
-            true,
+            false,
             None,
             Role::Muted,
             hovered_row == Some(index),
@@ -2112,7 +2025,7 @@ pub(crate) fn screengrab_settings_model(
             "Show dock",
             Status::Label(on_off(sg.show_dock)),
             false,
-            true,
+            false,
             None,
             Role::Muted,
             hovered_row == Some(index),
@@ -2141,39 +2054,32 @@ pub(crate) fn screengrab_settings_model(
     model
 }
 
-fn scrollbar_range(config: &DockConfig, rows: usize) -> (bool, (f64, f64)) {
-    let max_rows = config.appearance.menu.max_rows;
-    let visible = rows > max_rows;
-    let content = rows as f64 * ROW_HEIGHT - 280.0;
-    (visible, (0.0, content.max(0.0)))
+/// Render a menu panel into a surface sized to the live layer extent.
+pub(crate) fn render_menu_surface_in(
+    config: &DockConfig,
+    rows: &[Row],
+    panel: Rect,
+    scroll: f64,
+    scale: f64,
+    spinner_angle: f64,
+) -> Result<cairo::ImageSurface, UiError> {
+    let target = RenderTarget::new(panel.width.max(1.0), panel.height.max(1.0), scale);
+    HeadlessSurface::render(target, |canvas| {
+        draw_shell_menu_content_rotated(canvas, config, rows, panel, scroll, false, spinner_angle);
+    })
 }
 
 /// Render one live menu panel with scroll offset into a surface.
+#[cfg(test)]
 pub(crate) fn render_menu_surface_rotated(
     config: &DockConfig,
     rows: &[Row],
     scroll: f64,
     scale: f64,
     spinner_angle: f64,
-    scrollbar_factor: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let panel = shell_menu_panel(config, rows)?;
-    let (scrollbar, range) = scrollbar_range(config, rows.len());
-    let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
-    HeadlessSurface::render(target, |canvas| {
-        draw_shell_menu_content_rotated(
-            canvas,
-            config,
-            rows,
-            panel,
-            scroll,
-            scrollbar,
-            range,
-            false,
-            spinner_angle,
-            scrollbar_factor,
-        );
-    })
+    render_menu_surface_in(config, rows, panel, scroll, scale, spinner_angle)
 }
 
 /// Render one production menu frame to PNG bytes.
@@ -2183,8 +2089,7 @@ pub(crate) fn render_menu_png(
     scroll: f64,
     fade_phase: Option<f64>,
 ) -> Result<Vec<u8>, UiError> {
-    let panel = shell_menu_panel(config, rows)?;
-    let (scrollbar, range) = scrollbar_range(config, rows.len());
+    let panel = fixture_menu_panel(config, rows)?;
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, 2.0);
     match fade_phase {
         Some(phase) => {
@@ -2194,14 +2099,12 @@ pub(crate) fn render_menu_png(
             HeadlessSurface::render_png(target, |canvas| {
                 canvas.paint_group(opacity, |group| {
                     draw_window_csd(group, SHELL_WIDTH, SHELL_HEIGHT);
-                    draw_shell_menu_content(
-                        group, config, rows, panel, scroll, scrollbar, range, true,
-                    );
+                    draw_shell_menu_content(group, config, rows, panel, scroll, true);
                 });
             })
         }
         None => HeadlessSurface::render_png(target, |canvas| {
-            draw_shell_menu_content(canvas, config, rows, panel, scroll, scrollbar, range, false);
+            draw_shell_menu_content(canvas, config, rows, panel, scroll, false);
         }),
     }
 }
@@ -2324,34 +2227,6 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_metrics_widen_and_brighten_from_thin_to_hover() {
-        assert_eq!(
-            scrollbar_metrics(0.0),
-            (SCROLLBAR_THIN_WIDTH, SCROLLBAR_THIN_ALPHA, 1.0)
-        );
-        assert_eq!(
-            scrollbar_metrics(1.0),
-            (SCROLLBAR_WIDE_WIDTH, SCROLLBAR_WIDE_ALPHA, 3.0)
-        );
-        let mut state = MenuScrollbarState::default();
-        state.set_pointer(true, false, 100.0);
-        assert!(state.near() && !state.hover());
-        assert!((state.factor() - 0.0).abs() < 1e-9);
-        assert_eq!(
-            state.next_deadline_ms(100.0, 60.0),
-            Some(100.0 + 1000.0 / 60.0)
-        );
-        state.tick(260.0);
-        assert_eq!(state.factor(), 1.0);
-        assert!(!state.is_active());
-        state.set_pointer(true, true, 300.0);
-        state.set_pointer(false, false, 320.0);
-        assert!(!state.near() && !state.hover());
-        state.tick(480.0);
-        assert_eq!(state.factor(), 0.0);
-    }
-
-    #[test]
     fn screengrab_settings_every_option_glows_on_hover() {
         let config = DockConfig::default();
         let plain = screengrab_settings_model(&config, None, None);
@@ -2370,12 +2245,11 @@ mod tests {
                 assert_eq!(row.hovered, other == index, "row {other} hover flag");
             }
             let scroll = index as f64 * ROW_HEIGHT;
-            let base =
-                render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let base = render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0).unwrap();
             let base_pixels = surface_rgba(&base).2;
             let active = matches!(model.rows[index].kind, RowKind::Menu { active: true, .. });
             let hovered =
-                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0).unwrap();
             let hovered_pixels = surface_rgba(&hovered).2;
             if active {
                 assert_eq!(
@@ -2434,11 +2308,10 @@ mod tests {
             let model = screengrab_settings_model(&config, Some(index), None);
             assert!(model.rows[index].hovered, "row {index} tracks hover");
             let scroll = index as f64 * ROW_HEIGHT;
-            let base =
-                render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+            let base = render_menu_surface_rotated(&config, &plain.rows, scroll, 2.0, 0.0).unwrap();
             let (width, _, base_pixels) = surface_rgba(&base);
             let hovered =
-                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0, 0.0).unwrap();
+                render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0).unwrap();
             let (_, _, hovered_pixels) = surface_rgba(&hovered);
             let x0 = ((panel.x + panel.width / 2.0) * 2.0).round().max(0.0) as usize;
             let x1 = ((panel.right() - MENU_PAD) * 2.0).round().max(0.0) as usize;
@@ -2468,38 +2341,192 @@ mod tests {
         }
     }
 
+    fn long_bluetooth_view() -> BluetoothMenuView {
+        BluetoothMenuView {
+            enabled: true,
+            devices: (0..10)
+                .map(|index| BtDevice {
+                    path: format!("/dev/device{index}"),
+                    name: format!("Device{index}"),
+                    icon: "audio-headset".into(),
+                    connected: false,
+                    paired: true,
+                    trusted: true,
+                })
+                .collect(),
+            ..BluetoothMenuView::default()
+        }
+    }
+
     #[test]
-    fn scrollbar_thumb_widens_and_brightens_when_widened() {
+    fn overflowing_dock_menus_paint_no_scrollbar_thumb_and_keep_scrolling() {
         let config = DockConfig::default();
-        let model = wifi_menu_model(&config, &long_wifi_view(), None);
-        let thin = render_menu_surface_rotated(&config, &model.rows, 0.0, 2.0, 0.0, 0.0).unwrap();
-        let wide = render_menu_surface_rotated(&config, &model.rows, 0.0, 2.0, 0.0, 1.0).unwrap();
-        let (width, height, thin_pixels) = surface_rgba(&thin);
-        let (_, _, wide_pixels) = surface_rgba(&wide);
-        assert!(row_diff_count(&thin_pixels, &wide_pixels) > 0);
-        let panel = shell_menu_panel(&config, &model.rows).unwrap();
-        let clip_top = panel.y + MENU_PAD;
-        let right = panel.x + panel.width - MENU_PAD;
-        let sample = |pixels: &[u8], logical_x: f64, logical_y: f64| -> [u8; 4] {
-            let x = (logical_x * 2.0).round() as usize;
-            let y = (logical_y * 2.0).round() as usize;
-            let index = (y * width as usize + x) * 4;
-            [
-                pixels[index],
-                pixels[index + 1],
-                pixels[index + 2],
-                pixels[index + 3],
-            ]
+        let cases = [
+            (
+                "wifi",
+                wifi_menu_model(&config, &long_wifi_view(), None).rows,
+            ),
+            (
+                "bluetooth",
+                bluetooth_menu_model(&config, &long_bluetooth_view(), None).rows,
+            ),
+            (
+                "screengrab-settings",
+                screengrab_settings_model(&config, None, None).rows,
+            ),
+        ];
+        for (name, rows) in cases {
+            assert!(
+                rows.len() > config.appearance.menu.max_rows,
+                "{name} overflows"
+            );
+            let panel = shell_menu_panel(&config, &rows).unwrap();
+            let clip_top = panel.y + MENU_PAD;
+            let gutter_x = panel.x + panel.width - MENU_PAD - 1.0;
+            let top = render_menu_surface_rotated(&config, &rows, 0.0, 2.0, 0.0).unwrap();
+            let scrolled = render_menu_surface_rotated(&config, &rows, 40.0, 2.0, 0.0).unwrap();
+            let (width, height, top_pixels) = surface_rgba(&top);
+            let (_, _, scrolled_pixels) = surface_rgba(&scrolled);
+            assert_eq!(
+                (width, height),
+                ((panel.width * 2.0) as i32, (panel.height * 2.0) as i32),
+                "{name} size"
+            );
+            assert!(
+                row_diff_count(&top_pixels, &scrolled_pixels) > 0,
+                "{name} scrolls"
+            );
+            let sample = |pixels: &[u8], logical_x: f64, logical_y: f64| -> [u8; 4] {
+                let x = (logical_x * 2.0).round() as usize;
+                let y = (logical_y * 2.0).round() as usize;
+                let index = (y * width as usize + x) * 4;
+                [
+                    pixels[index],
+                    pixels[index + 1],
+                    pixels[index + 2],
+                    pixels[index + 3],
+                ]
+            };
+            let thumb_location = sample(&top_pixels, gutter_x, clip_top + 70.0);
+            let below_thumb = sample(&top_pixels, gutter_x, clip_top + 200.0);
+            assert_eq!(
+                thumb_location, below_thumb,
+                "{name} gutter keeps the panel background with no painted thumb"
+            );
+        }
+    }
+
+    #[test]
+    fn toggle_rows_use_normal_row_style_and_keep_values_and_actions() {
+        let config = DockConfig::default();
+        let model = screengrab_settings_model(&config, None, None);
+        for (label, key) in [
+            ("Hardware encode (VAAPI)", "hwEncode"),
+            ("Notify on capture", "notify"),
+            ("Show dock", "showDock"),
+        ] {
+            let index = model
+                .rows
+                .iter()
+                .position(|row| matches!(&row.kind, RowKind::Menu { text, .. } if text == label))
+                .unwrap_or_else(|| panic!("missing toggle row {label}"));
+            match &model.rows[index].kind {
+                RowKind::Menu { status, active, .. } => {
+                    assert!(!active, "{label} paints as an ordinary row at rest");
+                    assert!(
+                        matches!(status, Status::Label(value) if value == "On"),
+                        "{label} keeps its toggle readout"
+                    );
+                }
+                _ => panic!("{label} is a menu row"),
+            }
+            assert!(matches!(
+                model.bindings[index].body,
+                Some(MenuAction::SgToggle { key: ref actual }) if actual == key
+            ));
+            let scroll = index as f64 * ROW_HEIGHT;
+            let resting = surface_rgba(
+                &render_menu_surface_rotated(&config, &model.rows, scroll, 2.0, 0.0).unwrap(),
+            )
+            .2;
+            let mut active_rows = model.rows.clone();
+            if let RowKind::Menu { active, .. } = &mut active_rows[index].kind {
+                *active = true;
+            }
+            let active = surface_rgba(
+                &render_menu_surface_rotated(&config, &active_rows, scroll, 2.0, 0.0).unwrap(),
+            )
+            .2;
+            assert_ne!(
+                row_diff_count(&resting, &active),
+                0,
+                "{label} resting row does not paint as active"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_entry_labels_paint_at_menu_font_size() {
+        let config = DockConfig::default();
+        let entry_row = |label_is_emoji: bool| Row {
+            kind: RowKind::Entry {
+                label: "Save folder".into(),
+                label_is_emoji,
+                value: "~/Pictures/ScreenCaptures".into(),
+                placeholder: Some("~/Pictures/ScreenCaptures".into()),
+                hovered: false,
+                focused: false,
+                cursor: None,
+                selection: None,
+            },
+            hovered: false,
         };
-        let y = clip_top + 70.0;
-        let wide_only = sample(&wide_pixels, right - 4.5, y);
-        let thin_only = sample(&thin_pixels, right - 4.5, y);
-        assert_ne!(wide_only, thin_only, "7px thumb reaches past the 2px edge");
-        let wide_mid = sample(&wide_pixels, right - 1.5, y);
-        let thin_mid = sample(&thin_pixels, right - 1.5, y);
-        assert_ne!(wide_mid, thin_mid, "hover thumb is brighter");
-        assert!(wide_mid[3] >= thin_mid[3]);
-        assert_eq!((width, height), (1120, 592));
+        let emoji = vec![entry_row(true)];
+        let text = vec![entry_row(false)];
+        let emoji_image = render_menu_surface_rotated(&config, &emoji, 0.0, 2.0, 0.0).unwrap();
+        let text_image = render_menu_surface_rotated(&config, &text, 0.0, 2.0, 0.0).unwrap();
+        assert_eq!(
+            surface_rgba(&emoji_image).2,
+            surface_rgba(&text_image).2,
+            "entry label size does not depend on label_is_emoji"
+        );
+        let (_, cr) = Canvas::new_surface(8, 8).unwrap();
+        let canvas = Canvas::new(&cr);
+        let menu = &config.appearance.menu;
+        let expected = ROW_L
+            + measure_text(&canvas, &config, "Save folder", menu.font_size)
+            + 12.0
+            + measure_text(
+                &canvas,
+                &config,
+                "~/Pictures/ScreenCaptures",
+                menu.font_size,
+            )
+            + ROW_R;
+        assert_eq!(natural_row_width(&canvas, &config, &emoji[0]), expected);
+    }
+
+    #[test]
+    fn right_hand_settings_values_share_one_right_edge() {
+        let config = DockConfig::default();
+        let (_, cr) = Canvas::new_surface(8, 8).unwrap();
+        let canvas = Canvas::new(&cr);
+        let value_size = config.appearance.menu.font_size;
+        let right_edge = 320.0 - ROW_R;
+        for value in ["PNG", "H.264 (.mp4)", "60", "Medium", "Off", "On"] {
+            let x = right_aligned_label_x(&canvas, &config, right_edge, value, value_size);
+            let width = text_advance_width(&canvas, &config, value, value_size);
+            assert!((x + width - right_edge).abs() < 1e-6, "{value} right edge");
+        }
+        let entry_values = ["~/Pictures/ScreenCaptures", "capture-%Y%m%d-%H%M%S"];
+        for value in entry_values {
+            let x = right_aligned_label_x(&canvas, &config, right_edge, value, value_size);
+            let width = text_advance_width(&canvas, &config, value, value_size);
+            assert!(
+                (x + width - right_edge).abs() < 1e-6,
+                "{value} entry right edge"
+            );
+        }
     }
 
     #[test]
@@ -2517,7 +2544,7 @@ mod tests {
             hovered: false,
         }];
         let render = |rows: &[Row], angle: f64| {
-            render_menu_surface_rotated(&config, rows, 0.0, 2.0, angle, 0.0).unwrap()
+            render_menu_surface_rotated(&config, rows, 0.0, 2.0, angle).unwrap()
         };
         let zero = surface_rgba(&render(&spinner, 0.0));
         let empty = surface_rgba(&render(&blank, 0.0));
@@ -2551,8 +2578,7 @@ mod tests {
             let mut view = view.clone();
             view.password_focused = focused;
             let model = wifi_menu_model(config, &view, None);
-            let surface =
-                render_menu_surface_rotated(config, &model.rows, 0.0, 2.0, 0.0, 0.0).unwrap();
+            let surface = render_menu_surface_rotated(config, &model.rows, 0.0, 2.0, 0.0).unwrap();
             surface_rgba(&surface)
         };
         let focused = render(&base_config, true);
@@ -2579,6 +2605,30 @@ mod tests {
             row_diff_count(&caret_only.2, &blank_entry.2) > 0,
             "caret keeps its own colour when text is transparent"
         );
+    }
+
+    #[test]
+    fn capture_overlay_vertical_hits_and_render_dimensions() {
+        let config = DockConfig::default();
+        assert_eq!(
+            capture_overlay_button_at_in(20.0, 4.0, 40.0, 142.0),
+            Some(0)
+        );
+        assert_eq!(
+            capture_overlay_button_at_in(20.0, 26.0, 40.0, 142.0),
+            Some(0)
+        );
+        assert_eq!(capture_overlay_button_at_in(20.0, 37.0, 40.0, 142.0), None);
+        assert_eq!(
+            capture_overlay_button_at_in(20.0, 40.0, 40.0, 142.0),
+            Some(1)
+        );
+        assert_eq!(
+            capture_overlay_button_at_in(20.0, 138.0, 40.0, 142.0),
+            Some(3)
+        );
+        let surface = render_capture_overlay_surface(&config, 40.0, 142.0, 2.0).unwrap();
+        assert_eq!((surface.width(), surface.height()), (80, 284));
     }
 
     #[test]
