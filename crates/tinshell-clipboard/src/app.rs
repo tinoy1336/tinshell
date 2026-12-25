@@ -21,7 +21,8 @@ use tinshell_window::{
 };
 
 use crate::capture::{
-    CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveCapture,
+    CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveBackend,
+    LiveCapture, RestoreOutcome,
 };
 use crate::commands;
 use crate::config;
@@ -55,6 +56,7 @@ pub struct ClipboardApp {
     pub capture_enabled: bool,
     pub capture_configured: bool,
     pub capture_isolated: bool,
+    selection_restore_done: bool,
     pub monitor_width: f64,
     pub monitor_height: f64,
     next_store_check_ms: i64,
@@ -103,6 +105,7 @@ impl ClipboardApp {
             capture_enabled,
             capture_configured,
             capture_isolated,
+            selection_restore_done: false,
             monitor_width: 1280.0,
             monitor_height: 800.0,
             next_store_check_ms: 0,
@@ -205,6 +208,24 @@ impl ClipboardApp {
             .handle_watch(backend, &self.store, settings, clock, id)
     }
 
+    /// Re-own the newest history entry as the active selection once at
+    /// startup. Development deployments skip selection writes.
+    pub fn restore_selection(
+        &mut self,
+        backend: &mut dyn CaptureBackend,
+        clock: CaptureClock,
+    ) -> RestoreOutcome {
+        if self.selection_restore_done {
+            return RestoreOutcome::AlreadyDone;
+        }
+        self.selection_restore_done = true;
+        if self.capture_isolated {
+            return RestoreOutcome::Disabled;
+        }
+        self.capture
+            .restore_from_history(&self.store, backend, clock)
+    }
+
     /// Start the live capture backend when `capture` was enabled at mount.
     /// Returns the orphan image count removed by the start-time sweep.
     pub fn start_capture(&mut self, clock: CaptureClock) -> usize {
@@ -293,6 +314,10 @@ impl ClipboardApp {
     }
 
     fn poll_hook(&mut self, clock: CaptureClock) {
+        if !self.selection_restore_done {
+            let mut backend = LiveBackend::new(self.env.paths.deployment);
+            let _ = self.restore_selection(&mut backend, clock);
+        }
         if self.capture_enabled && self.live_capture.is_none() {
             let _ = self.start_capture(clock);
         }
@@ -795,8 +820,11 @@ cat >/dev/null
         )
     }
 
+    #[derive(Default)]
     struct Stub {
         text: Option<String>,
+        claimed_text: Vec<String>,
+        claimed_images: Vec<(ImageExt, Vec<u8>)>,
     }
 
     fn fixture_png(width: i32, height: i32) -> Vec<u8> {
@@ -864,9 +892,13 @@ cat >/dev/null
             None
         }
 
-        fn claim_text(&mut self, _text: &str) {}
+        fn claim_text(&mut self, text: &str) {
+            self.claimed_text.push(text.to_string());
+        }
 
-        fn claim_image(&mut self, _bytes: &[u8], _kind: ImageExt) {}
+        fn claim_image(&mut self, bytes: &[u8], kind: ImageExt) {
+            self.claimed_images.push((kind, bytes.to_vec()));
+        }
     }
 
     #[test]
@@ -920,6 +952,7 @@ cat >/dev/null
         app.capture.start(&app.store, clock);
         let mut stub = Stub {
             text: Some("fixture".to_string()),
+            ..Default::default()
         };
         let outcome = app.probe_capture(&mut stub, clock, "id1");
         assert!(matches!(outcome, CaptureOutcome::Captured { .. }));
@@ -1182,6 +1215,7 @@ cat >/dev/null
         live.machine.start(&app.store, clock);
         live.backend = Box::new(Stub {
             text: Some("fresh text".to_string()),
+            ..Default::default()
         });
         live.watcher = Some(crate::capture::WatchProcess::with_lines(vec![
             "changed".to_string(),
@@ -1742,5 +1776,152 @@ cat >/dev/null
             marker_exists,
             "production capture did not invoke fake tools"
         );
+    }
+
+    fn seed_restore_history(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let clipboard_dir = dir.join("data/clipboard");
+        std::fs::create_dir_all(&clipboard_dir).unwrap();
+        let history = clipboard_dir.join("history.jsonl");
+        let pinned = clipboard_dir.join("pinned.json");
+        let legacy = "{\"id\":\"old\",\"ts\":100,\"mime\":\"text\",\"text\":\"older\"}\n";
+        let newer = "{\"id\":\"new\",\"ts\":200,\"mime\":\"text\",\"text\":\"newest\"}\n";
+        std::fs::write(&history, format!("{legacy}{newer}")).unwrap();
+        std::fs::write(&pinned, "[\"old\"]").unwrap();
+        (history, pinned)
+    }
+
+    #[test]
+    fn production_restore_selection_claims_newest_once_and_preserves_history() {
+        let dir = scratch("restore-once");
+        let (history, pinned) = seed_restore_history(&dir);
+        let history_before = std::fs::read(&history).unwrap();
+        let pinned_before = std::fs::read(&pinned).unwrap();
+        let mut app = production_app_at(&dir);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        let mut stub = Stub {
+            text: Some("newest".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.restore_selection(&mut stub, clock),
+            RestoreOutcome::RestoredText {
+                id: "new".to_string()
+            }
+        );
+        assert_eq!(stub.claimed_text, vec!["newest"]);
+        assert_eq!(
+            app.restore_selection(&mut stub, clock),
+            RestoreOutcome::AlreadyDone
+        );
+        assert_eq!(stub.claimed_text, vec!["newest"]);
+        assert_eq!(std::fs::read(&history).unwrap(), history_before);
+        assert_eq!(std::fs::read(&pinned).unwrap(), pinned_before);
+        assert_eq!(app.store.all().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_restore_selection_is_disabled_without_tools() {
+        let dir = scratch("restore-dev");
+        let (history, pinned) = seed_restore_history(&dir);
+        let history_before = std::fs::read(&history).unwrap();
+        let pinned_before = std::fs::read(&pinned).unwrap();
+        let mut app = app_at(&dir);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        app.poll_hook(clock);
+        let mut stub = Stub {
+            text: Some("newest".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.restore_selection(&mut stub, clock),
+            RestoreOutcome::AlreadyDone
+        );
+        assert!(stub.claimed_text.is_empty());
+        assert_eq!(std::fs::read(&history).unwrap(), history_before);
+        assert_eq!(std::fs::read(&pinned).unwrap(), pinned_before);
+        assert!(app.live_capture.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_restore_selection_returns_disabled_before_startup_hook() {
+        let dir = scratch("restore-dev-direct");
+        let (history, _) = seed_restore_history(&dir);
+        let history_before = std::fs::read(&history).unwrap();
+        let mut app = app_at(&dir);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        let mut stub = Stub {
+            text: Some("newest".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.restore_selection(&mut stub, clock),
+            RestoreOutcome::Disabled
+        );
+        assert!(stub.claimed_text.is_empty());
+        assert_eq!(std::fs::read(&history).unwrap(), history_before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn production_startup_restore_child_probe() {
+        let dir = std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_TEST_DIR").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var("TINSHELL_CLIPBOARD_FAKE_MARKER").unwrap());
+        set_capture_config(&dir, false);
+        let (history, pinned) = seed_restore_history(&dir);
+        let history_before = std::fs::read(&history).unwrap();
+        let pinned_before = std::fs::read(&pinned).unwrap();
+        let mut app = production_app_at(&dir);
+        assert!(!app.capture_enabled);
+        assert!(!app.capture_isolated);
+        let clock = CaptureClock {
+            monotonic_us: 1_000_000,
+            epoch_ms: 2_000,
+        };
+        app.poll_hook(clock);
+        let calls = std::fs::read_to_string(&marker).unwrap();
+        assert!(calls.contains("wl-copy"), "startup restore missed: {calls}");
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "restore ran more than once: {calls}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), history_before);
+        assert_eq!(std::fs::read(&pinned).unwrap(), pinned_before);
+        app.poll_hook(CaptureClock {
+            monotonic_us: 2_000_000,
+            epoch_ms: 3_000,
+        });
+        let calls_after = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(calls_after, calls);
+    }
+
+    #[test]
+    fn production_startup_hook_restores_selection_with_fake_tools() {
+        if std::env::var("TINSHELL_CLIPBOARD_PROD_RESTORE_CHILD").as_deref() == Ok("1") {
+            production_startup_restore_child_probe();
+            return;
+        }
+        let dir = scratch("prod-restore");
+        write_fake_clipboard_tools(&dir);
+        let marker = dir.join("calls.log");
+        let (ok, stdout, stderr) = spawn_child_test(
+            "app::tests::production_startup_hook_restores_selection_with_fake_tools",
+            "TINSHELL_CLIPBOARD_PROD_RESTORE_CHILD",
+            &dir,
+            &marker,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "child failed:\n{stdout}\n{stderr}");
     }
 }

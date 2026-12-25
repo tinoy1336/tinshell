@@ -200,6 +200,17 @@ pub struct CaptureEvent {
     pub note: Option<String>,
 }
 
+/// Result of restoring the active selection from history at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Disabled,
+    AlreadyDone,
+    NoHistory,
+    MissingPayload,
+    RestoredText { id: String },
+    RestoredImage { id: String, ext: ImageExt },
+}
+
 /// Result of one watch-triggered probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureOutcome {
@@ -299,6 +310,56 @@ impl CaptureMachine {
             true
         } else {
             false
+        }
+    }
+
+    /// Re-claim the newest history entry as the active selection. Records the
+    /// claim fingerprint so the watcher treats its echo as ours. History and
+    /// pins are left untouched.
+    pub fn restore_from_history(
+        &mut self,
+        store: &ClipboardStore,
+        backend: &mut dyn CaptureBackend,
+        clock: CaptureClock,
+    ) -> RestoreOutcome {
+        let entries = store.all();
+        let Some(entry) = entries
+            .iter()
+            .reduce(|newest, entry| if entry.ts > newest.ts { entry } else { newest })
+        else {
+            return RestoreOutcome::NoHistory;
+        };
+        match entry.mime {
+            EntryMime::Text => {
+                let Some(text) = entry.text.as_deref().filter(|text| !text.is_empty()) else {
+                    return RestoreOutcome::MissingPayload;
+                };
+                backend.claim_text(text);
+                self.last_own_at_us = Some(clock.monotonic_us);
+                self.last_own_fingerprint = Some(content_hash(text.as_bytes()));
+                RestoreOutcome::RestoredText {
+                    id: entry.id.clone(),
+                }
+            }
+            EntryMime::Image => {
+                let ext = entry.image_ext.unwrap_or(ImageExt::Png);
+                let Some(image_path) = entry.image_path.as_deref() else {
+                    return RestoreOutcome::MissingPayload;
+                };
+                let Ok(bytes) = std::fs::read(store.dir().join(image_path)) else {
+                    return RestoreOutcome::MissingPayload;
+                };
+                if bytes.is_empty() {
+                    return RestoreOutcome::MissingPayload;
+                }
+                backend.claim_image(&bytes, ext);
+                self.last_own_at_us = Some(clock.monotonic_us);
+                self.last_own_fingerprint = Some(content_hash(&bytes));
+                RestoreOutcome::RestoredImage {
+                    id: entry.id.clone(),
+                    ext,
+                }
+            }
         }
     }
 
@@ -1088,6 +1149,126 @@ mod tests {
         assert!(store.write_history(&entries));
         assert_eq!(store.gc_images(), 1);
         assert!(!store.image_path("img1").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restore_claims_newest_text_and_filters_own_echo() {
+        let dir = scratch("restore-text");
+        let store = ClipboardStore::new(&dir);
+        assert!(
+            store
+                .append(ClipboardEntry::text("old", 100, "older"), 10)
+                .ok
+        );
+        assert!(store.toggle_pin("old"));
+        assert!(
+            store
+                .append(ClipboardEntry::text("new", 200, "newest"), 10)
+                .ok
+        );
+        let pinned = store.pinned();
+        let rows = store.all();
+        assert_eq!(rows[0].id, "old");
+        assert_eq!(rows[1].id, "new");
+        let settings = CaptureSettings {
+            persist_images: true,
+            max_entries: 10,
+        };
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["text/plain"]);
+        let restore_clock = clock(1_000_000, 2_000);
+        let outcome = machine.restore_from_history(&store, &mut backend, restore_clock);
+        assert_eq!(
+            outcome,
+            RestoreOutcome::RestoredText {
+                id: "new".to_string()
+            }
+        );
+        assert_eq!(backend.claimed_text, vec!["newest"]);
+        assert_eq!(store.all(), rows);
+        assert_eq!(store.pinned(), pinned);
+        assert_eq!(machine.last_own_fingerprint, Some(content_hash(b"newest")));
+
+        machine.start(&store, restore_clock);
+        backend.text = Some("newest".to_string());
+        let echo = machine.handle_watch(
+            &mut backend,
+            &store,
+            settings,
+            clock(9_000_000, 9_000),
+            "echo",
+        );
+        assert!(matches!(
+            echo,
+            CaptureOutcome::Echo {
+                kind: ProbeKind::Text,
+                ..
+            }
+        ));
+        assert_eq!(store.all(), rows);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restore_claims_newest_image_blob() {
+        let dir = scratch("restore-image");
+        let store = ClipboardStore::new(&dir);
+        assert!(
+            store
+                .append(ClipboardEntry::text("old", 100, "older"), 10)
+                .ok
+        );
+        assert!(store.save_image("img1", b"gif-bytes", ImageExt::Gif));
+        assert!(
+            store
+                .append(ClipboardEntry::image("img1", 200, ImageExt::Gif, None), 10)
+                .ok
+        );
+        let rows = store.all();
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["image/gif"]);
+        let outcome = machine.restore_from_history(&store, &mut backend, clock(1_000_000, 2_000));
+        assert_eq!(
+            outcome,
+            RestoreOutcome::RestoredImage {
+                id: "img1".to_string(),
+                ext: ImageExt::Gif,
+            }
+        );
+        assert_eq!(
+            backend.claimed_images,
+            vec![(ImageExt::Gif, b"gif-bytes".to_vec())]
+        );
+        assert_eq!(store.all(), rows);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_restore_reports_empty_missing_and_unusable_history() {
+        let dir = scratch("restore-empty");
+        let store = ClipboardStore::new(&dir);
+        let mut machine = CaptureMachine::new();
+        let mut backend = StubBackend::new(&["text/plain"]);
+        assert_eq!(
+            machine.restore_from_history(&store, &mut backend, clock(0, 1)),
+            RestoreOutcome::NoHistory
+        );
+        assert!(
+            store
+                .append(
+                    ClipboardEntry::image("missing", 100, ImageExt::Png, None),
+                    10
+                )
+                .ok
+        );
+        assert_eq!(
+            machine.restore_from_history(&store, &mut backend, clock(0, 2)),
+            RestoreOutcome::MissingPayload
+        );
+        assert!(backend.claimed_text.is_empty());
+        assert!(backend.claimed_images.is_empty());
+        assert_eq!(store.all().len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 }

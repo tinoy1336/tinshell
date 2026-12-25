@@ -309,6 +309,13 @@
   `configure_resize_updates_geometry_without_recreating_window` covers
   820x520 and 560x400 configure events with stable host window id.
 
+- Clipboard startup restore: at startup the clipboard app re-claims the newest
+  history entry as the active selection, text through `wl-copy` or image bytes
+  from its stored blob, records the claim fingerprint so the watcher ignores
+  the echo, and leaves history and pins unchanged. Development deployments skip
+  the restore and run no `wl-copy`. Unit and fake-tool tests cover newest-text
+  and image restore, empty, missing and unusable history, production one-shot
+  restore and development disablement; no live selection ownership was checked.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries

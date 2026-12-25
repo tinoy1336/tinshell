@@ -814,6 +814,11 @@ Clipboard:
   spawn. The poll hook serves parsed history from cache and refreshes the
   history file only on capture or store change; backfill and GIF thumbnail
   work runs on bounded intervals, not every host wake.
+- At startup the clipboard app re-claims the newest history entry as the active
+  selection, text through `wl-copy` or image bytes from its stored blob, and
+  records the claim fingerprint so the watcher ignores the echo; history and
+  pins are left unchanged. Development deployments skip the restore and run no
+  `wl-copy`.
 
 Notifications:
 

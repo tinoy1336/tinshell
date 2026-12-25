@@ -17,7 +17,7 @@ pub mod time;
 pub use app::ClipboardApp;
 pub use capture::{
     CaptureBackend, CaptureClock, CaptureMachine, CaptureOutcome, CaptureSettings, LiveBackend,
-    ProbeKind, probe_order,
+    ProbeKind, RestoreOutcome, probe_order,
 };
 pub use config::{defaults, open, schema};
 pub use picker::{PickerRenderState, PickerState, RowControl, compute_rows, render_picker_png};
