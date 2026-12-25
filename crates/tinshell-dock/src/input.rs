@@ -254,6 +254,10 @@ impl TouchDevices {
 /// Delay before a hover enter opens a panel; a press inside this window cancels it.
 pub const ENTER_OPEN_DELAY_MS: f64 = 60.0;
 
+/// A leave and re-enter inside this span is a sweep across the gaps between
+/// circular capture regions, not a fresh pointer enter.
+pub const SWEEP_GAP_MS: f64 = 250.0;
+
 /// Routed surface events the host forwards to applets and panels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteEvent {
@@ -290,6 +294,7 @@ pub struct SurfaceRouter {
     pub band_frozen: bool,
     pub last_pointer: Option<(f64, f64)>,
     pub hover_target: Option<String>,
+    pub last_leave: Option<(f64, f64, f64)>,
     pub pending_open: Option<String>,
     pub last_geometry_commit_ms: f64,
     pub last_in_bounds_motion_ms: f64,
@@ -311,6 +316,7 @@ impl SurfaceRouter {
             band_frozen: false,
             last_pointer: None,
             hover_target: None,
+            last_leave: None,
             pending_open: None,
             last_geometry_commit_ms: -1_000_000.0,
             last_in_bounds_motion_ms: -1_000_000.0,
@@ -638,7 +644,17 @@ impl SurfaceRouter {
             return self.force_leave();
         }
         let from_touch = source == InputSource::Touch;
-        let prev = self.last_pointer;
+        let leave = self.last_leave.take().filter(|(_, _, at)| {
+            !from_touch && now_ms - *at >= 0.0 && now_ms - *at <= SWEEP_GAP_MS
+        });
+        let crossing =
+            leave.is_some_and(|(lx, ly, _)| (x - lx).abs() >= 0.5 || (y - ly).abs() >= 0.5);
+        if crossing {
+            self.last_in_bounds_motion_ms = now_ms;
+        }
+        let prev = self
+            .last_pointer
+            .or_else(|| leave.map(|(lx, ly, _)| (lx, ly)));
         let allow_open = self.hover_open_allowed(config, x, y, prev, from_touch);
         self.hover_target = self.hit(row, config, x, y);
         if !from_touch {
@@ -654,7 +670,9 @@ impl SurfaceRouter {
             if self.indicators_may_latch(config, x, y) {
                 events.push(RouteEvent::HoverEnter(target.clone()));
             }
-            if allow_open {
+            if crossing && allow_open {
+                events.push(RouteEvent::Enter(target));
+            } else if allow_open {
                 self.schedule_enter_open(&target, x, y, now_ms);
             } else {
                 events.push(RouteEvent::Motion(target));
@@ -683,6 +701,7 @@ impl SurfaceRouter {
         }
         self.last_in_bounds_motion_ms = now_ms;
         let target = self.hit(row, config, x, y);
+        self.last_leave = None;
         let mut events = Vec::new();
         if target != self.hover_target {
             if let Some(old) = self.hover_target.take() {
@@ -718,6 +737,9 @@ impl SurfaceRouter {
         self.now_ms = now_ms;
         if source == InputSource::Touch {
             return Vec::new();
+        }
+        if let Some((x, y)) = self.last_pointer {
+            self.last_leave = Some((x, y, now_ms));
         }
         self.force_leave()
     }
@@ -1228,6 +1250,62 @@ mod tests {
             assert!(router.tick(&row, &config, 500.0).is_empty());
         }
         assert_eq!(entered, vec!["wifi".to_string(), "workspaces".to_string()]);
+    }
+
+    #[test]
+    fn gap_leave_enter_crossing_opens_each_applet_immediately() {
+        let (config, row, mut router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let y = config.layout.pill_height - icon_size / 2.0;
+        let names = ["wifi", "workspaces"];
+        let band_start = router.band_start;
+        let x_of = |name: &str| row.entry(name).unwrap().slot - band_start + icon_size / 2.0;
+
+        router.route_enter(
+            &row,
+            &config,
+            x_of(names[0]),
+            y,
+            InputSource::Pointer,
+            100.0,
+        );
+        for (index, name) in names.iter().enumerate().skip(1) {
+            let leave = router.route_leave(InputSource::Pointer, 108.0 + index as f64 * 8.0);
+            assert!(
+                leave.iter().any(
+                    |event| matches!(event, RouteEvent::Leave(old) if old == names[index - 1])
+                ),
+                "leave before {name}: {leave:?} hover={:?}",
+                router.hover_target
+            );
+            let events = router.route_enter(
+                &row,
+                &config,
+                x_of(name),
+                y,
+                InputSource::Pointer,
+                114.0 + index as f64 * 8.0,
+            );
+            assert!(events.contains(&RouteEvent::HoverEnter(name.to_string())));
+            assert!(events.contains(&RouteEvent::Enter(name.to_string())));
+            assert!(router.next_deadline_ms().is_none());
+        }
+
+        router.route_leave(InputSource::Pointer, 1_000.0);
+        let bare = router.route_enter(
+            &row,
+            &config,
+            x_of(names[1]),
+            y,
+            InputSource::Pointer,
+            2_000.0,
+        );
+        assert!(
+            !bare
+                .iter()
+                .any(|event| matches!(event, RouteEvent::Enter(_)))
+        );
+        assert_eq!(router.next_deadline_ms(), Some(2_060.0));
     }
 
     #[test]

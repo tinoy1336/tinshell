@@ -284,6 +284,10 @@
   `tinshell-host warm --set shell` first and keep the existing warm-failure
   per-app fallback. `scripts/build-all.sh` serializes concurrent builds with a
   lock at `target/.build-all.lock`.
+- Dock sweep hover: pointer leave records the last sample and an enter within
+  `SWEEP_GAP_MS` (250 ms) with movement opens the crossed applet immediately
+  instead of waiting the 60 ms tap guard. Crate tests cover gap leave/enter
+  crossing and the bare-enter delay.
 
 ## Remaining gaps
 

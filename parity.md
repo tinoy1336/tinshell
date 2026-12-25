@@ -122,6 +122,11 @@ Verification run results:
   x998..1432, no stale left-edge buffer frame, monotonic cubic-out fan-out over
   the 300 ms appear window, and repeated clean frames; Notes render checks
   confirm the card background and rounded corners fill 640x480 and 900x300.
+- Dock sweep hover: pointer leave records the last sample and an enter within
+  `SWEEP_GAP_MS` (250 ms) with movement opens the next applet immediately
+  without the tap-guard deadline, while a bare enter still waits 60 ms. Test:
+  `tinshell-dock/src/input.rs`
+  `gap_leave_enter_crossing_opens_each_applet_immediately`.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG

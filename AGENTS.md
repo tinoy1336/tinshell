@@ -1025,8 +1025,11 @@ Dock and applets:
   router so the applet under the stationary cursor opens immediately instead
   of waiting for a leave and re-entry.
 - Pointer motion crossing applet slots opens the new target immediately, while
-  a bare enter still waits the 60 ms tap guard; a fast sweep across the row
-  activates each crossed applet. Continuous sliders track the raw drag value
+  a bare enter still waits the 60 ms tap guard; a circular capture-region gap
+  delivers leave then enter, and a pointer moved between applets within
+  `SWEEP_GAP_MS` (250 ms) opens the new applet immediately like motion. A fast
+  sweep across the row activates each crossed applet. Continuous sliders track
+  the raw drag value
   in display while the committed target stays quantized by the applet step;
   volume and brightness drags keep fractional display, subpixel pill and icon
   geometry, and quantized readouts and commands under pointer control, with
