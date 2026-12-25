@@ -10,6 +10,7 @@ pub mod clock;
 pub mod commands;
 pub mod config;
 pub mod deploy;
+mod image_cache;
 pub mod lock;
 pub mod login;
 pub mod mode;

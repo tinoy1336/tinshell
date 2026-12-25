@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::image_cache::load_still;
 use cairo::ImageSurface;
 use tinshell_dock::clock::{ClockState, DialTime};
 use tinshell_dock::config::DockConfig;
@@ -11,7 +12,7 @@ use tinshell_dock::layout::dock_geometry;
 use tinshell_dock::live::LiveSample;
 use tinshell_dock::render::{AppletSample, DockScene, LiveVisual, SceneEntry, draw_scene};
 use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle, TextStyleWeight};
-use tinshell_ui::image::{load_still, paint_image_region};
+use tinshell_ui::image::paint_image_region;
 use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiError, UiStyle, WidgetId};
 
 use crate::config::GreeterSettings;

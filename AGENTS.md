@@ -977,7 +977,9 @@ Greeter:
   playing, eases values and cell fades, and requests volume only on a five
   second safety poll. Greeter clock ticks align to wall time and recover from
   wall jumps. Deploy seeds an absent greeter config and preserves an existing
-  file unless forced.
+  file unless forced. The lock wallpaper is decoded once per source identity
+  (path, length, modification time) into a bounded per-thread surface cache of
+  4 entries or 64 MiB and reused across lock frames and outputs.
 - Login success kills the greeter compositor tree in order so the last frame
   stays until the session paints.
 

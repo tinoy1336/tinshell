@@ -332,6 +332,10 @@
 - Portal preview decode: the preview stores the decoded `Rc<ImageSurface>` keyed
   on path, length and modification time, so rendering reuses it without a PNG
   encode or per-frame decode. Crate test covers reuse and changed-source reload.
+- Greeter wallpaper cache: the lock wallpaper is decoded once per source
+  identity (path, length, modification time) into a per-thread bounded LRU (4
+  entries, 64 MiB) reused across lock frames and outputs. Crate tests cover
+  cache hits, stale-identity replacement and LRU eviction.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
