@@ -258,6 +258,7 @@ mod tests {
 mod integration_tests {
     use super::*;
     use crate::app::{LauncherApp, LauncherExecutor};
+    use crate::combiner::ResultBatch;
     use crate::config as launcher_config;
     use crate::insert::{InsertSettings, TargetInfo};
     use crate::sources::applications::AppIndex;
@@ -806,6 +807,204 @@ mod integration_tests {
     }
 
     #[test]
+    fn height_eases_on_content_growth_and_shrink_and_settles() {
+        use tinshell_app::WindowApplication;
+        use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};
+
+        let fixture = Fixture::new("height-shrink-grow");
+        let (mut app, _) = fixture.app("height-shrink-grow");
+        app.show();
+        app.window.show_cursor = false;
+        app.tick(0);
+        let height_of = |app: &LauncherApp| {
+            let bindings = app.window_bindings();
+            let WindowKind::Layer(LayerSurfaceSpec {
+                height: SurfaceDimension::Px(height),
+                ..
+            }) = &bindings[0].spec.kind
+            else {
+                panic!("expected layer window");
+            };
+            *height
+        };
+        let row = |index: usize| {
+            LauncherRow::new(
+                format!("row:{index}"),
+                format!("Row {index}"),
+                RowCategory::App,
+            )
+            .action(RowAction::Copy(format!("copy {index}")))
+        };
+        assert_eq!(height_of(&app), 48);
+        app.window.apply_batch(
+            ResultBatch {
+                results: (0..3).map(row).collect(),
+                incremental: false,
+                emoji_mode: false,
+            },
+            &app.config,
+        );
+        assert_eq!(height_of(&app), 48, "growth starts at the current height");
+        let mut heights = vec![height_of(&app)];
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            assert!(deadline > now);
+            now = deadline;
+            app.tick(now);
+            heights.push(height_of(&app));
+            assert!(heights.len() < 50, "growth did not settle");
+        }
+        assert_eq!(now, 180);
+        assert_eq!(*heights.last().unwrap(), 192);
+        assert!(heights.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!(heights.iter().any(|height| *height > 48 && *height < 192));
+
+        app.window.apply_batch(
+            ResultBatch {
+                results: vec![row(0)],
+                incremental: false,
+                emoji_mode: false,
+            },
+            &app.config,
+        );
+        assert_eq!(height_of(&app), 192, "shrink starts at the current height");
+        let mut shrinking = vec![height_of(&app)];
+        while let Some(deadline) = app.next_deadline_ms() {
+            assert!(deadline > now);
+            now = deadline;
+            app.tick(now);
+            shrinking.push(height_of(&app));
+            assert!(shrinking.len() < 50, "shrink did not settle");
+        }
+        assert_eq!(now, 360);
+        assert_eq!(*shrinking.last().unwrap(), 96);
+        assert!(shrinking.windows(2).all(|pair| pair[1] <= pair[0]));
+        assert!(shrinking.iter().any(|height| *height < 192 && *height > 96));
+        assert_eq!(app.next_deadline_ms(), None);
+    }
+
+    #[test]
+    fn config_list_height_change_retargets_the_layer_extent() {
+        use tinshell_app::WindowApplication;
+        use tinshell_window::{LayerSurfaceSpec, SurfaceDimension, WindowKind};
+
+        let fixture = Fixture::new("height-config-retarget");
+        let (mut app, _) = fixture.app("height-config-retarget");
+        app.show();
+        app.window.show_cursor = false;
+        app.tick(0);
+        let height_of = |app: &LauncherApp| {
+            let bindings = app.window_bindings();
+            let WindowKind::Layer(LayerSurfaceSpec {
+                height: SurfaceDimension::Px(height),
+                ..
+            }) = &bindings[0].spec.kind
+            else {
+                panic!("expected layer window");
+            };
+            *height
+        };
+        app.window.apply_batch(
+            ResultBatch {
+                results: (0..3)
+                    .map(|index| {
+                        LauncherRow::new(
+                            format!("row:{index}"),
+                            format!("Row {index}"),
+                            RowCategory::App,
+                        )
+                        .action(RowAction::Copy(format!("copy {index}")))
+                    })
+                    .collect(),
+                incremental: false,
+                emoji_mode: false,
+            },
+            &app.config,
+        );
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            now = deadline;
+            app.tick(now);
+        }
+        assert_eq!(height_of(&app), 192);
+        app.config.set("listHeight", serde_json::json!(1)).unwrap();
+        app.tick(now);
+        assert_eq!(
+            height_of(&app),
+            192,
+            "config change starts from current height"
+        );
+        while let Some(deadline) = app.next_deadline_ms() {
+            now = deadline;
+            app.tick(now);
+            assert!(now <= 360);
+        }
+        assert_eq!(now, 360);
+        assert_eq!(height_of(&app), 96);
+    }
+
+    #[test]
+    fn content_extent_and_generation_track_content_changes() {
+        use tinshell_app::WindowApplication;
+        use tinshell_window::ContentExtent;
+
+        let fixture = Fixture::new("extent-generation");
+        let (mut app, _) = fixture.app("extent-generation");
+        app.show();
+        app.window.focused = false;
+        app.window.show_cursor = false;
+        app.tick(0);
+        assert_eq!(
+            app.window_content_extent("launcher"),
+            Some(ContentExtent::height(48))
+        );
+        assert_eq!(app.window_content_extent("other"), None);
+        let initial_generation = app.window_content_generation("launcher");
+        let row = |title: &str| {
+            LauncherRow::new(title, title, RowCategory::App)
+                .action(RowAction::Copy(title.to_string()))
+        };
+        app.window.apply_batch(
+            ResultBatch {
+                results: vec![row("first")],
+                incremental: false,
+                emoji_mode: false,
+            },
+            &app.config,
+        );
+        app.tick(0);
+        let grown_generation = app.window_content_generation("launcher");
+        assert!(grown_generation > initial_generation);
+        let mut now = 0;
+        while let Some(deadline) = app.next_deadline_ms() {
+            now = deadline;
+            app.tick(now);
+        }
+        assert_eq!(
+            app.window_content_extent("launcher"),
+            Some(ContentExtent::height(96))
+        );
+        let settled_generation = app.window_content_generation("launcher");
+        app.window.apply_batch(
+            ResultBatch {
+                results: vec![row("renamed")],
+                incremental: false,
+                emoji_mode: false,
+            },
+            &app.config,
+        );
+        app.tick(now);
+        assert!(app.window_content_generation("launcher") > settled_generation);
+        assert_eq!(
+            app.window_content_extent("launcher"),
+            Some(ContentExtent::height(96)),
+            "content change with the same extent keeps the extent"
+        );
+        app.hide();
+        assert_eq!(app.window_content_extent("launcher"), None);
+    }
+
+    #[test]
     fn wheel_scroll_eases_offset_over_120ms_and_deadline() {
         let fixture = Fixture::new("scroll-anim");
         let (mut app, _) = fixture.app("scroll-anim");
@@ -826,6 +1025,9 @@ mod integration_tests {
         app.window.selected = 0;
         app.window.scroll_offset = 0.0;
         app.window.scroll_target = Some(0.0);
+        app.window.height = 0.0;
+        app.window.height_initialized = false;
+        app.tick(0);
         assert!(
             app.window
                 .apply_list_scroll(crate::scroll::ScrollUnit::Wheel, 1.0, &app.config)

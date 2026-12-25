@@ -13,8 +13,8 @@ use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::RenderTarget;
 use tinshell_window::{
-    Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
-    WindowSpec,
+    Anchors, ContentExtent, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec,
+    SurfaceDimension, WindowSpec,
 };
 
 use crate::combiner::SourceContext;
@@ -338,6 +338,8 @@ pub struct LauncherApp {
     pub host_now_ms: u64,
     pub async_due_ms: Option<u64>,
     pub async_sequence: Option<u64>,
+    content_generation: u64,
+    content_fingerprint: Option<u64>,
 }
 
 impl LauncherApp {
@@ -373,6 +375,8 @@ impl LauncherApp {
             host_now_ms: 0,
             async_due_ms: None,
             async_sequence: None,
+            content_generation: 0,
+            content_fingerprint: None,
         })
     }
 
@@ -407,6 +411,8 @@ impl LauncherApp {
             host_now_ms: 0,
             async_due_ms: None,
             async_sequence: None,
+            content_generation: 0,
+            content_fingerprint: None,
         }
     }
 
@@ -473,6 +479,37 @@ impl LauncherApp {
 
     pub fn tick(&mut self, now_ms: u64) {
         let _ = self.poll_async(now_ms);
+        if self.window.visible {
+            self.sync_content_height();
+            self.update_content_generation();
+        }
+    }
+
+    fn sync_content_height(&mut self) {
+        self.window.anim_clock_ms = self.host_now_ms;
+        let width = config::card_width(&self.config, self.monitor_width);
+        self.window.set_card_width(width);
+        self.window.retarget_height_for_width(&self.config, width);
+    }
+
+    fn update_content_generation(&mut self) {
+        let fingerprint = self.window.visual_fingerprint(&self.config);
+        if self.content_fingerprint != Some(fingerprint) {
+            self.content_fingerprint = Some(fingerprint);
+            self.content_generation = self.content_generation.wrapping_add(1);
+        }
+    }
+
+    fn extent_size(&self) -> (u32, u32) {
+        let (width, natural_height) =
+            crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
+        let animated = self.window.current_height();
+        let height = if animated > 0.0 {
+            animated.round().max(1.0) as u32
+        } else {
+            natural_height
+        };
+        (width, height)
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -555,7 +592,10 @@ impl LauncherApp {
             root,
             cwd,
         );
-        f(&mut self.window, &ctx)
+        let outcome = f(&mut self.window, &ctx);
+        drop(ctx);
+        self.update_content_generation();
+        outcome
     }
 
     pub fn show(&mut self) {
@@ -568,6 +608,7 @@ impl LauncherApp {
         self.executor.reset_target();
         self.window.anim_clock_ms = self.host_now_ms;
         self.window.hide();
+        self.update_content_generation();
     }
 
     pub fn toggle(&mut self) -> bool {
@@ -903,6 +944,10 @@ impl WindowApplication for LauncherApp {
         let logical = (width / scale).max(1.0);
         if logical.is_finite() {
             self.monitor_width = logical;
+            if self.window.visible {
+                self.sync_content_height();
+                self.update_content_generation();
+            }
         }
     }
 
@@ -910,14 +955,7 @@ impl WindowApplication for LauncherApp {
         if !self.window.visible {
             return Vec::new();
         }
-        let (width, natural_height) =
-            crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
-        let animated = self.window.current_height();
-        let height = if animated > 0.0 {
-            animated.round().max(1.0) as u32
-        } else {
-            natural_height
-        };
+        let (width, height) = self.extent_size();
         let spec = WindowSpec::layer(
             LayerSurfaceSpec::new(
                 self.env.identity.layer_namespace(LayerNamespace::Launcher),
@@ -928,6 +966,22 @@ impl WindowApplication for LauncherApp {
             .size(SurfaceDimension::Px(width), SurfaceDimension::Px(height)),
         );
         vec![WindowBinding::new("launcher", spec)]
+    }
+
+    fn window_content_extent(&self, key: &str) -> Option<ContentExtent> {
+        if key != "launcher" || !self.window.visible {
+            return None;
+        }
+        let (_, height) = self.extent_size();
+        Some(ContentExtent::height(height))
+    }
+
+    fn window_content_generation(&self, key: &str) -> u64 {
+        if key == "launcher" {
+            self.content_generation
+        } else {
+            0
+        }
     }
 
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
@@ -950,14 +1004,7 @@ impl WindowApplication for LauncherApp {
         let (width, height) = if width > 0 && height > 0 {
             (f64::from(width), f64::from(height))
         } else {
-            let (fallback_width, natural_height) =
-                crate::v1_render::target_size(&self.window, &self.config, self.monitor_width);
-            let animated = self.window.current_height();
-            let fallback_height = if animated > 0.0 {
-                animated.round().max(1.0) as u32
-            } else {
-                natural_height
-            };
+            let (fallback_width, fallback_height) = self.extent_size();
             (f64::from(fallback_width), f64::from(fallback_height))
         };
         let target = RenderTarget::new(width.max(1.0), height.max(1.0), scale);

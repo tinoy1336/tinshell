@@ -625,7 +625,15 @@ impl LauncherWindow {
     }
 
     fn retarget_height(&mut self, store: &ConfigStore) {
-        let target = crate::v1_render::target_height(self, store);
+        let width = self
+            .card_width_hint()
+            .unwrap_or_else(|| config::card_width(store, 1280.0));
+        self.retarget_height_for_width(store, width);
+    }
+
+    /// Retarget the animated card height for a known outer card width.
+    pub(crate) fn retarget_height_for_width(&mut self, store: &ConfigStore, width: f64) {
+        let target = crate::v1_render::target_height_for_width(self, store, width);
         let now = self.anim_clock_ms;
         if !self.height_initialized || self.height <= 0.0 {
             self.height = target;
@@ -634,17 +642,17 @@ impl LauncherWindow {
             return;
         }
         let current = self.current_height_at(now);
-        if (target - current).abs() < 1.0 {
-            self.height = target;
-            self.height_anim = None;
-            return;
-        }
         if self
             .height_anim
             .as_ref()
             .is_some_and(|anim| (anim.to - target).abs() < 0.5)
         {
             self.height = current;
+            return;
+        }
+        if (target - current).abs() < 1.0 {
+            self.height = target;
+            self.height_anim = None;
             return;
         }
         self.height = current;
@@ -673,6 +681,51 @@ impl LauncherWindow {
     /// Current animated card height for the live layer surface.
     pub fn current_height(&self) -> f64 {
         self.height
+    }
+
+    /// Fingerprint of every visible field that can change a painted frame.
+    pub fn visual_fingerprint(&self, store: &ConfigStore) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.visible.hash(&mut hasher);
+        self.focused.hash(&mut hasher);
+        self.show_cursor.hash(&mut hasher);
+        self.busy.hash(&mut hasher);
+        self.ctrl_held.hash(&mut hasher);
+        self.v1_reference_glyphs.hash(&mut hasher);
+        self.input.text().hash(&mut hasher);
+        self.input.cursor().hash(&mut hasher);
+        self.entry_selection().hash(&mut hasher);
+        self.selected.hash(&mut hasher);
+        self.emoji_selected.hash(&mut hasher);
+        self.emoji_scroll_row.hash(&mut hasher);
+        self.hovered_row.hash(&mut hasher);
+        self.hovered_prime.hash(&mut hasher);
+        self.hovered_emoji.hash(&mut hasher);
+        self.scroll_offset.to_bits().hash(&mut hasher);
+        self.spinner_angle().to_bits().hash(&mut hasher);
+        self.cursor_blink_visible().hash(&mut hasher);
+        self.pending_glyphs.hash(&mut hasher);
+        self.results.len().hash(&mut hasher);
+        for row in &self.results {
+            row.title.hash(&mut hasher);
+            row.description.hash(&mut hasher);
+            row.icon.hash(&mut hasher);
+            row.preview.hash(&mut hasher);
+            row.run_prime.is_some().hash(&mut hasher);
+            row.emoji_entries.len().hash(&mut hasher);
+            for entry in &row.emoji_entries {
+                entry.glyph.hash(&mut hasher);
+            }
+        }
+        config::hover_colour(store).hash(&mut hasher);
+        config::selection_colour(store).hash(&mut hasher);
+        config::accent_colour(store).hash(&mut hasher);
+        config::list_height(store).hash(&mut hasher);
+        config::emoji_columns(store).hash(&mut hasher);
+        config::emoji_visible_rows(store).hash(&mut hasher);
+        config::emoji_glyph_size(store).to_bits().hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Current spinner rotation in radians.
@@ -1646,12 +1699,13 @@ impl LauncherWindow {
     }
 
     /// Shift+Enter on the active grid: buffer one glyph and stay open.
-    pub fn emoji_append_pending(&mut self) -> bool {
+    pub fn emoji_append_pending(&mut self, store: &ConfigStore) -> bool {
         let Some(glyph) = self.emoji_active_entry() else {
             return false;
         };
         self.pending_glyphs.push(glyph.clone());
         self.pending_records.push(glyph);
+        self.retarget_height(store);
         true
     }
 
@@ -1754,7 +1808,7 @@ impl LauncherWindow {
                     KeyOutcome::Activate(activation)
                 } else if modifiers.shift {
                     if self.emoji_grid_active() {
-                        self.emoji_append_pending();
+                        self.emoji_append_pending(ctx.config);
                         KeyOutcome::Handled
                     } else {
                         let activation = self.activate_selected_with(false, ctx);
@@ -1876,7 +1930,7 @@ impl LauncherWindow {
                 if point_in(*rect, point) {
                     self.emoji_selected = *entry_index;
                     if shift {
-                        self.emoji_append_pending();
+                        self.emoji_append_pending(ctx.config);
                         return None;
                     }
                     self.emoji_confirm();
@@ -2219,7 +2273,7 @@ mod tests {
         let empty = window.layout(620.0, 420.0, &fixture.config);
         assert_eq!(empty.card.width, 620.0);
         assert_eq!(empty.card.x, 0.0);
-        assert_eq!(empty.card.height, 420.0);
+        assert_eq!(empty.card.height, 48.0);
         assert_eq!(empty.list.height, 0.0);
         assert_eq!(empty.card.y, 0.0);
 
@@ -2228,9 +2282,9 @@ mod tests {
         assert_eq!(layout.row_pitch, 48.0);
         assert!(layout.list_viewport_height > 0.0);
         assert!(layout.list.height > 0.0);
-        assert_eq!(layout.card.height, 420.0);
-        assert_eq!(layout.card.x + layout.card.width / 2.0, 310.0);
-        assert_eq!(layout.card.y + layout.card.height / 2.0, 210.0);
+        assert_eq!(layout.card.height, 288.0);
+        assert_eq!(layout.card.x, 0.0);
+        assert_eq!(layout.card.y, 0.0);
         assert!(layout.rows[0].prime_rect.is_some());
     }
 
@@ -2466,7 +2520,7 @@ mod tests {
         window.show(&ctx);
         window.results = vec![emoji_row(4)];
         window.selected = 0;
-        window.emoji_append_pending();
+        window.emoji_append_pending(&fixture.config);
         assert!(window.visible);
         let outcome = window.handle_key(Key::Escape, Modifiers::default(), &ctx);
         assert_eq!(outcome, KeyOutcome::Hide);
@@ -2529,6 +2583,38 @@ mod tests {
         assert!(window.selection_start.is_some());
         let debug: serde_json::Value = serde_json::from_str(&window.debug_entry()).unwrap();
         assert!(debug["selectionEnd"].as_i64().unwrap() > 0);
+    }
+
+    #[test]
+    fn pending_glyph_buffer_retargets_height_and_settles_on_the_animation_deadline() {
+        let fixture = Fixture::new("window-pending-height");
+        let mut window = LauncherWindow::new();
+        window.visible = true;
+        window.focused = false;
+        window.show_cursor = false;
+        window.set_card_width(1208.0);
+        window.results = vec![emoji_row(40)];
+        window.selected = 0;
+        window.retarget_height(&fixture.config);
+        let base = window.current_height();
+        assert_eq!(
+            base,
+            crate::v1_render::target_height_for_width(&window, &fixture.config, 1208.0)
+        );
+        window.anim_clock_ms = 0;
+        assert!(window.emoji_append_pending(&fixture.config));
+        let target = crate::v1_render::target_height_for_width(&window, &fixture.config, 1208.0);
+        assert_eq!(target, base + 22.0);
+        assert_eq!(window.current_height(), base);
+        assert_eq!(window.next_animation_deadline_ms(0), Some(16));
+        let mut now = 0;
+        while let Some(deadline) = window.next_animation_deadline_ms(now) {
+            now = deadline;
+            window.tick(now);
+            assert!(now <= 180);
+        }
+        assert_eq!(now, 180);
+        assert_eq!(window.current_height(), target);
     }
 
     #[test]

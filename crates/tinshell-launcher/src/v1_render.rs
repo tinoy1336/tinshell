@@ -231,7 +231,7 @@ struct NaturalRow {
 fn natural_layout(
     window: &LauncherWindow,
     width: f64,
-    height: f64,
+    content_height: f64,
     store: &ConfigStore,
 ) -> Natural {
     let entry = Rect::new(0.0, 0.0, width, ENTRY_H);
@@ -244,7 +244,9 @@ fn natural_layout(
     for (index, row) in window.results.iter().enumerate() {
         cursor += GAP;
         if !row.emoji_entries.is_empty() {
-            let section_h = (height - cursor).max(0.0);
+            let available = (content_height - cursor).max(0.0);
+            let section_h =
+                row_natural_height(row, store, width, &window.pending_glyphs).min(available);
             let rect = Rect::new(0.0, cursor, width, section_h);
             let metrics = emoji_cell_metrics(width, row.emoji_entries.len().min(columns));
             let scroller = Rect::new(
@@ -297,7 +299,8 @@ pub fn layout(
     store: &ConfigStore,
 ) -> LauncherLayout {
     let content_width = (width - 2.0 * CARD_PAD).max(0.0);
-    let content_height = (height - 2.0 * CARD_PAD).max(0.0);
+    let card_height = target_height_for_width(window, store, width);
+    let content_height = (card_height - 2.0 * CARD_PAD).max(0.0);
     let natural = natural_layout(window, content_width, content_height, store);
     let point = |rect: Rect| {
         Rect::new(
@@ -359,7 +362,7 @@ pub fn layout(
     let content_height: f64 = natural.rows.iter().map(|row| row.rect.height + GAP).sum();
     LauncherLayout {
         surface: Size::new(width, height),
-        card: Rect::new(0.0, 0.0, width, height),
+        card: Rect::new(0.0, 0.0, width, card_height),
         entry_row,
         entry_icon,
         entry_text,
@@ -874,11 +877,18 @@ pub fn paint(
     store: &ConfigStore,
 ) {
     let content_width = (width - 2.0 * CARD_PAD).max(0.0);
-    let content_height = (height - 2.0 * CARD_PAD).max(0.0);
+    let card_height = target_height_for_width(window, store, width);
+    let content_height = (card_height - 2.0 * CARD_PAD).max(0.0);
     let natural = natural_layout(window, content_width, content_height, store);
+    let panel_height = height.min(card_height);
     let cr = canvas.context();
     let _ = cr.save();
-    fill_rounded(canvas, Rect::new(0.0, 0.0, width, height), 14.0, PANEL);
+    fill_rounded(
+        canvas,
+        Rect::new(0.0, 0.0, width, panel_height),
+        14.0,
+        PANEL,
+    );
     cr.translate(CARD_PAD, CARD_PAD);
     draw_entry(canvas, &natural, window, store);
     let list_top = ENTRY_H + GAP;
@@ -1616,6 +1626,157 @@ mod tests {
             );
             assert!(ink.0 >= x0 && ink.2 < x1 && ink.1 >= y0 && ink.3 < y1);
         }
+    }
+
+    #[test]
+    fn layout_content_height_ignores_allocated_height_and_reflows_on_change() {
+        let config = store();
+        let mut window = test_window("content-size");
+        assert_eq!(target_height_for_width(&window, &config, 468.0), 48.0);
+        let empty = layout(&window, 468.0, 500.0, &config);
+        assert_eq!(empty.card.height, 48.0);
+        assert_eq!(empty.list.height, 0.0);
+
+        window.results = vec![
+            test_row("one", "First", false),
+            test_row("two", "Second", false),
+            test_row("three", "Third", false),
+        ];
+        let grown = layout(&window, 468.0, 500.0, &config);
+        let tight = layout(&window, 468.0, 192.0, &config);
+        assert_eq!(target_height_for_width(&window, &config, 468.0), 192.0);
+        assert_eq!(grown.card.height, 192.0);
+        assert_eq!(grown.card, tight.card);
+        assert_eq!(grown.list, tight.list);
+        assert_eq!(grown.rows.len(), 3);
+        for (left, right) in grown.rows.iter().zip(tight.rows.iter()) {
+            assert_eq!(left.rect, right.rect);
+        }
+        assert_eq!(grown.rows[0].rect.y, 48.0);
+
+        window.results.truncate(1);
+        let shrunk = layout(&window, 468.0, 500.0, &config);
+        assert_eq!(target_height_for_width(&window, &config, 468.0), 96.0);
+        assert_eq!(shrunk.card.height, 96.0);
+        assert_eq!(shrunk.list.height, 42.0);
+        assert_eq!(shrunk.rows.len(), 1);
+        assert_eq!(shrunk.rows[0].rect.y, 48.0);
+    }
+
+    #[test]
+    fn preview_and_emoji_content_heights_do_not_follow_allocated_height() {
+        let config = store();
+        let long = "First line of a long preview description that should use the full card width and wrap across several lines until it fills the available height in the preview block rather than stopping at a narrow column half way across the card.";
+        let mut preview = test_window("!w tinshell");
+        preview.results = vec![test_row("Wikipedia: tinshell", long, false).preview()];
+        assert_eq!(target_height_for_width(&preview, &config, 468.0), 135.0);
+        let tall = layout(&preview, 468.0, 600.0, &config);
+        let tight = layout(&preview, 468.0, 135.0, &config);
+        assert_eq!(tall.card.height, 135.0);
+        assert_eq!(tall.rows[0].rect, tight.rows[0].rect);
+        assert_eq!(tall.rows[0].rect.height, 81.0);
+
+        let mut emoji = test_window(":face");
+        emoji.results = vec![emoji_row(":face")];
+        let natural = target_height_for_width(&emoji, &config, 1208.0);
+        let tall = layout(&emoji, 1208.0, 1000.0, &config);
+        let tight = layout(&emoji, 1208.0, natural, &config);
+        assert_eq!(tall.card.height, natural);
+        assert_eq!(tall.card, tight.card);
+        assert_eq!(tall.list, tight.list);
+        assert_eq!(tall.rows[0].rect, tight.rows[0].rect);
+        assert_eq!(tall.rows[0].grid_rect, tight.rows[0].grid_rect);
+        assert_eq!(tall.rows[0].emoji_cells, tight.rows[0].emoji_cells);
+        assert_eq!(
+            tall.rows[0].rect.height,
+            natural - 2.0 * CARD_PAD - ENTRY_H - GAP
+        );
+    }
+
+    #[test]
+    fn shrinking_content_reflows_and_leaves_no_stale_panel_space() {
+        let config = store();
+        let mut window = test_window("shrink");
+        window.results = vec![
+            test_row("one", "First", false),
+            test_row("two", "Second", false),
+            test_row("three", "Third", false),
+        ];
+        let grown = window
+            .render_png(RenderTarget::new(468.0, 192.0, 1.0), &config)
+            .unwrap();
+        let (_, _, grown_pixels) = decode(&grown);
+        let alpha_at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 468 + x) * 4 + 3];
+        assert!(alpha_at(&grown_pixels, 200, 150) > 0);
+
+        window.results.truncate(1);
+        let stale_allocation = window
+            .render_png(RenderTarget::new(468.0, 192.0, 1.0), &config)
+            .unwrap();
+        let (_, _, shrunk_pixels) = decode(&stale_allocation);
+        assert_eq!(alpha_at(&shrunk_pixels, 200, 150), 0);
+        assert!(alpha_at(&shrunk_pixels, 200, 60) > 0);
+        let (_, _, shrunk_again) = decode(
+            &window
+                .render_png(RenderTarget::new(468.0, 192.0, 1.0), &config)
+                .unwrap(),
+        );
+        assert_eq!(shrunk_pixels, shrunk_again);
+
+        let tight = window
+            .render_png(RenderTarget::new(468.0, 96.0, 1.0), &config)
+            .unwrap();
+        let (_, tight_height, tight_pixels) = decode(&tight);
+        assert_eq!(tight_height, 96);
+        for y in 0..96usize {
+            for x in 0..468usize {
+                assert_eq!(
+                    alpha_at(&shrunk_pixels, x, y),
+                    alpha_at(&tight_pixels, x, y),
+                    "stale allocation must paint the same card at {x},{y}"
+                );
+            }
+        }
+
+        window.results = vec![
+            test_row("one", "First", true),
+            test_row("two", "Second", true),
+            test_row("three", "Third", true),
+        ];
+        let regrown = window
+            .render_png(RenderTarget::new(468.0, 192.0, 1.0), &config)
+            .unwrap();
+        assert_ne!(grown, regrown, "result actions change the recomputed frame");
+    }
+
+    #[test]
+    fn content_change_invalidates_layout_and_rendered_frame() {
+        let config = store();
+        let mut window = test_window("cache");
+        window.results = vec![test_row("one", "First", false)];
+        let before_layout = layout(&window, 468.0, 96.0, &config);
+        let before_png = window
+            .render_png(RenderTarget::new(468.0, 96.0, 1.0), &config)
+            .unwrap();
+        window.results = vec![
+            test_row("one", "First", false),
+            test_row("two", "Second", false),
+        ];
+        let after_layout = layout(&window, 468.0, 144.0, &config);
+        assert_ne!(before_layout.card.height, after_layout.card.height);
+        assert_eq!(before_layout.rows.len(), 1);
+        assert_eq!(after_layout.rows.len(), 2);
+        assert_ne!(after_layout.rows[1].rect, before_layout.rows[0].rect);
+        let after_png = window
+            .render_png(RenderTarget::new(468.0, 144.0, 1.0), &config)
+            .unwrap();
+        assert_ne!(before_png, after_png);
+        assert_eq!(
+            after_png,
+            window
+                .render_png(RenderTarget::new(468.0, 144.0, 1.0), &config)
+                .unwrap()
+        );
     }
 
     #[test]
