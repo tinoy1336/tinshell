@@ -942,15 +942,10 @@ impl WindowApplication for FilesApp {
             .iter()
             .filter(|window| !window.destroyed)
             .map(|window| {
-                let spec = tinshell_window::WindowSpec::xdg(
-                    identity.app_id(WindowAppId::Files),
-                    window.frame.title(),
-                    tinshell_window::WindowSizeRules::pinned(
-                        crate::render::window_width(window).round().max(1.0) as u32,
-                        window.height.round().max(1.0) as u32,
-                    ),
-                );
-                WindowBinding::new(format!("files-{}", window.id), spec)
+                WindowBinding::new(
+                    format!("files-{}", window.id),
+                    window.frame.window_spec(identity, WindowAppId::Files),
+                )
             })
             .collect()
     }
@@ -1103,14 +1098,20 @@ mod tests {
     #[derive(Default)]
     struct FakePresenter {
         next: u32,
+        created: Vec<WindowSpec>,
+        destroyed: Vec<WindowId>,
+        presented: Vec<(WindowId, u32, u32)>,
     }
 
     impl WindowPresenter for FakePresenter {
-        fn create_window(&mut self, _spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
+        fn create_window(&mut self, spec: WindowSpec, _scale: i32) -> Result<WindowId, HostError> {
             self.next += 1;
+            self.created.push(spec);
             Ok(WindowId(self.next))
         }
-        fn present(&mut self, _window: WindowId, _surface: &ImageSurface) -> Result<(), HostError> {
+        fn present(&mut self, window: WindowId, surface: &ImageSurface) -> Result<(), HostError> {
+            self.presented
+                .push((window, surface.width() as u32, surface.height() as u32));
             Ok(())
         }
         fn set_input_region(&mut self, _w: WindowId, _r: &InputRegion) -> Result<(), HostError> {
@@ -1126,7 +1127,8 @@ mod tests {
         fn set_visible(&mut self, _w: WindowId, _v: bool) -> Result<(), HostError> {
             Ok(())
         }
-        fn destroy_window(&mut self, _w: WindowId) -> Result<(), HostError> {
+        fn destroy_window(&mut self, w: WindowId) -> Result<(), HostError> {
+            self.destroyed.push(w);
             Ok(())
         }
     }
@@ -1143,6 +1145,56 @@ mod tests {
 
     fn center(rect: Rect) -> (f64, f64) {
         (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    #[test]
+    fn configure_resize_updates_geometry_without_recreating_window() {
+        let dir = scratch("resize");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        assert_eq!(presenter.created.len(), 1);
+        let window_id = bridge.window_id(&key).unwrap();
+        let initial_spec = presenter.created[0].clone();
+
+        for (width, height) in [(820_u32, 520_u32), (560, 400)] {
+            assert!(
+                bridge
+                    .handle_event(
+                        &mut presenter,
+                        &mut app,
+                        &WindowEvent::Configure {
+                            window: window_id,
+                            width,
+                            height,
+                        },
+                    )
+                    .unwrap()
+            );
+            bridge.sync(&mut presenter, &app).unwrap();
+            assert_eq!(bridge.window_id(&key), Some(window_id));
+            assert_eq!(presenter.created.len(), 1);
+            assert!(presenter.destroyed.is_empty());
+            assert_eq!(app.window_bindings()[0].spec, initial_spec);
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(
+                (window.width, window.height),
+                (f64::from(width), f64::from(height))
+            );
+            assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 1);
+            assert_eq!(
+                presenter.presented.last().copied(),
+                Some((window_id, width, height))
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

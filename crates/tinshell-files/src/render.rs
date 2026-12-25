@@ -380,10 +380,7 @@ pub fn window_width(window: &BrowserWindow) -> f64 {
         )
     });
     let status = natural_width(&metrics) + 2.0 * STATUS_PAD_SIDE;
-    let configured = window
-        .width
-        .max(window.frame.spec().default_width)
-        .max(520.0);
+    let configured = window.width.max(window.frame.spec().min_width);
     configured.max(status)
 }
 

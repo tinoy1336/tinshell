@@ -111,7 +111,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 1974 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 1992 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -146,6 +146,10 @@ Verification run results:
   content shrinks, and Up/Down move across wrapped visual lines preserving
   column and selection. Tests cover each behaviour in `tinshell-notes` and
   `tinshell-ui`.
+- Files resize fix: configure resizes update live window geometry and rerender
+  in place with the stable card frame binding spec, and `window_width` clamps
+  to the card minimum; regression test
+  `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG

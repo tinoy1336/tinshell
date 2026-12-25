@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 1974 tests across 81 suites, with 3 harness crate tests.
+  passes 1992 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -302,6 +302,12 @@
   the raw surface-local delta, click mapping clamps the scroll offset against
   freshly built wrapped layout, and Up/Down move across wrapped visual lines
   preserving column and selection. Crate tests cover each behaviour.
+- Files resize fix: `window_bindings` keeps the stable card frame spec so a
+  configure resize updates live geometry and rerenders in place instead of
+  destroying and recreating the XDG window, and `window_width` clamps to the
+  card minimum for shrink repaints. Regression test
+  `configure_resize_updates_geometry_without_recreating_window` covers
+  820x520 and 560x400 configure events with stable host window id.
 
 ## Remaining gaps
 

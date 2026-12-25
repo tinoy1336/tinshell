@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 1974 tests across 81 suites, with 3 harness crate tests.
+passes 1992 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -927,7 +927,12 @@ Notes, files, annotate and media:
   polls on a bounded interval, snapshots directory and child metadata to catch
   in-place writes and directory replacement, and stops when cancelled. `files
   config set view.showHidden` refuses; `files toggle-hidden` writes state and
-  re-filters every open window.
+  re-filters every open window. A configure resize updates live window geometry
+  and rerenders in place without changing the declared binding spec, so the XDG
+  window stays mapped and does not close and reopen. `window_width` clamps live
+  width to the card minimum rather than the initial configured width, so
+  shrinking repaints at the configured extent. Regression test:
+  `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
