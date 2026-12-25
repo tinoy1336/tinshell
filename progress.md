@@ -321,6 +321,10 @@
   `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
   `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
+- Greeter battery slider: the open battery panel slider reads the charge
+  threshold over 0-100 in 5-point steps with default 100 instead of the pack
+  percentage. Regression test:
+  `tinshell-greeter/src/strip.rs::battery_panel_readout_tracks_threshold_not_battery_capacity`.
 - Menu-pinned applet hover guard: wifi, bluetooth and capture panels pinned by an
   open menu ignore hover opens from another applet until the menu closes, then
   hover switching resumes. Crate tests cover hovering while pinned and resume.

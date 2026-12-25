@@ -345,7 +345,7 @@ impl StripState {
                 .into_iter()
                 .map(|name| (name.to_string(), StepLive::new(0)))
                 .collect(),
-            battery_slider: ContinuousLive::new(80.0, 5.0),
+            battery_slider: ContinuousLive::new(100.0, 5.0),
             battery_cap: None,
             uptime: None,
             drag: None,
@@ -1506,6 +1506,11 @@ impl StripState {
                             } else {
                                 motion.eased.value()
                             };
+                            let text_value = if panel_open {
+                                self.battery_slider.text_value(value, 0.0, 100.0)
+                            } else {
+                                motion.eased.value()
+                            };
                             let ring_fill = if panel_open {
                                 ring_fill_for(&self.config, &geometry, oh, value)
                             } else {
@@ -1513,7 +1518,7 @@ impl StripState {
                             };
                             visual = Some(LiveVisual::Battery(BatterySample {
                                 value,
-                                text_value: motion.eased.value(),
+                                text_value,
                                 percentage: motion.reading,
                                 status: self.battery_status.clone(),
                                 wattage: motion.wattage,
@@ -2791,5 +2796,54 @@ mod tests {
         max: f64,
     ) -> f64 {
         tinshell_dock::panels::value_to_icon_centre_y(config, geometry, value, min, max)
+    }
+
+    fn battery_sample(state: &StripState) -> BatterySample {
+        state
+            .render_cells()
+            .into_iter()
+            .find(|cell| cell.name == "battery")
+            .and_then(|cell| match cell.visual {
+                Some(LiveVisual::Battery(sample)) => Some(sample),
+                _ => None,
+            })
+            .expect("battery sample")
+    }
+
+    #[test]
+    fn battery_panel_readout_tracks_threshold_not_battery_capacity() {
+        let config = DockConfig::default();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let applets: Vec<String> = ["battery", "power"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_battery_state(46.0, "Discharging", None);
+        state.set_battery_cap(Some(100.0));
+        state.open_panel("battery");
+        state.advance(1_300, &config);
+        let open = battery_sample(&state);
+        assert_eq!(open.value, 100.0);
+        assert_eq!(open.text_value, 100.0);
+        assert_eq!(open.percentage, 46.0);
+        assert_eq!(open.cap, Some(100.0));
+
+        let width = 1_440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        let battery = disc_centre(&state, &config, "battery", width, height, margin);
+        let target_y = state.strip_origin(width, height, margin).1
+            + value_to_icon_centre_local(&config, &geometry, 35.0, 0.0, 100.0);
+        let target = Point::new(battery.x, target_y);
+        assert!(state.pointer_press(target, width, height, margin, false));
+        let release = state.pointer_release(target, width, height, margin);
+        assert_eq!(release.action, Some(StripAction::Battery(35.0)));
+        state.advance(1_600, &config);
+        let dragged = battery_sample(&state);
+        assert_eq!(dragged.value, 35.0);
+        assert_eq!(dragged.text_value, 35.0);
     }
 }
