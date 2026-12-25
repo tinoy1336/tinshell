@@ -1017,9 +1017,12 @@ Dock and applets:
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
   it; opening growth spans about 300 ms of frame-paced deadlines. Step selection
-  keeps the open panel; wifi and bluetooth panels stay pinned while their menu
-  is open and the menu closing animates the panel closed; overflow mode steps
-  stay open while move mode animates the panel closed. Escape or corner cancel,
+  keeps the open panel; wifi, bluetooth and capture panels stay pinned while
+  their menu is open and the menu closing animates the panel closed; capture
+  step actions use the same `panel_open` guard, capture still and video steps
+  switch the menu mode without closing it, reselecting the active mode closes
+  through `close_menu`, and settings step 3 closes through `close_menu`;
+  overflow mode steps stay open while move mode animates the panel closed. Escape or corner cancel,
   touch or tablet auto-close, leave grace and applet switching run the same
   cubic ease-in close timeline. Live step panels fade option glyphs in with
   panel growth under a clip shaped to the rounded leading pill cap, so the

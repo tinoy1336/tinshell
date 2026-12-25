@@ -1698,6 +1698,7 @@ impl DockApp {
         let paired = match was {
             Some(MenuKind::Wifi) => "wifi",
             Some(MenuKind::Bluetooth) => "bluetooth",
+            Some(MenuKind::ScreengrabCapture | MenuKind::ScreengrabSettings) => "screengrab",
             _ => return,
         };
         if self.panel_hub.current() == Some(paired) && self.live.panel_open(paired) {

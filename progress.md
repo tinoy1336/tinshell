@@ -127,8 +127,9 @@
   `scripts/check-palette.sh`; `scripts/check-emoji.sh` exits 2 and
   `scripts/check-boot-splash.sh` exits 1 for their absent external assets.
 - Dock, launcher and notifications UI fixes: selected applet steps keep the
-  panel open, wifi and bluetooth panels pin open while their menu is on screen
-  and close with the menu, overflow mode steps stay open and move mode animates
+  panel open, wifi, bluetooth and capture panels pin open while their menu is
+  on screen and close with the menu, overflow mode steps stay open and move
+  mode animates
   the panel closed; live step option glyphs fade in with panel growth under a
   curved leading-cap mask so the leading option crossfades with the applet's
   own fading glyph, while captured opening frames keep the v1 reference
@@ -307,6 +308,14 @@
   repeated toggles and failure rollback
   (`bluetooth_toggle_keeps_pending_state_and_ignores_stale_status`,
   `background_toggle_actions_allow_repeats_and_report_enabled_state`).
+- Capture panel pinning: the screen grab capture and settings menus pin the
+  capture panel open against pointer leave and touch or tablet auto-close, and
+  closing either menu animates the panel closed. Capture step actions use the
+  `panel_open` guard; capture still and video steps switch the menu mode
+  without closing, reselecting the active mode closes through `close_menu`, and
+  settings step 3 closes through `close_menu`. Crate test
+  `screengrab_panel_pins_with_its_menu_and_closes_animated` covers pinning,
+  menu mode switching, leave grace and animated close for both capture menus.
 - Notes editor interaction fixes: clicks use the Pango trailing edge so clicking
   past the last glyph places the caret at end-of-text, double-click within
   400 ms selects the word under the pointer, typing and edits autoscroll the

@@ -149,6 +149,13 @@ Verification run results:
   value and the provider result. Tests:
   `tinshell-dock/src/app.rs::bluetooth_toggle_keeps_pending_state_and_ignores_stale_status`
   and `tinshell-applets/src/domains/bluetooth.rs::background_toggle_actions_allow_repeats_and_report_enabled_state`.
+- Capture panel pinning: screengrab capture and settings menus pin the capture
+  panel open against pointer leave and touch or tablet auto-close, and closing
+  either menu runs the animated panel close; capture step actions use the
+  `panel_open` guard, capture still and video steps switch the menu mode
+  without closing, reselecting the active mode closes through `close_menu`, and
+  settings step 3 closes through `close_menu`. Test:
+  `tinshell-dock/src/host.rs::screengrab_panel_pins_with_its_menu_and_closes_animated`.
 - Notes editor interaction fixes: clicks map through wrapped layout and clamped
   scroll with Pango's trailing edge, double-click selects a word, edits
   autoscroll the caret into the viewport, unfocused notes draw no caret, the

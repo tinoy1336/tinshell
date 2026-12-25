@@ -513,12 +513,19 @@ impl DockApp {
         true
     }
 
-    /// A wifi or bluetooth panel pinned open by its own GUI menu ignores
-    /// pointer-leave and tablet/touch auto-close until that menu closes.
+    /// A wifi, bluetooth or capture panel pinned open by its own GUI menu
+    /// ignores pointer-leave and tablet/touch auto-close until that menu closes.
     fn panel_pinned_by_menu(&self, name: &str) -> bool {
         match name {
             "wifi" => self.menus.open == Some(crate::app::MenuKind::Wifi),
             "bluetooth" => self.menus.open == Some(crate::app::MenuKind::Bluetooth),
+            "screengrab" => matches!(
+                self.menus.open,
+                Some(
+                    crate::app::MenuKind::ScreengrabCapture
+                        | crate::app::MenuKind::ScreengrabSettings
+                )
+            ),
             _ => false,
         }
     }
@@ -825,16 +832,8 @@ impl DockApp {
                 );
             }
             "screengrab" => match step {
-                0 => {
-                    let opened = self.menus.toggle(
-                        crate::app::MenuKind::ScreengrabCapture,
-                        &config,
-                        1,
-                        142.0,
-                    );
-                    if opened {
-                        self.menus.capture_video = false;
-                    }
+                0 if panel_open => {
+                    self.toggle_capture_menu(false, now_ms);
                 }
                 1 => {
                     if self.models.screengrab.recording {
@@ -845,22 +844,22 @@ impl DockApp {
                         self.models.screengrab.attention = false;
                         self.capture_active = false;
                         self.sync_capture_visibility(now);
-                    } else {
-                        let opened = self.menus.toggle(
-                            crate::app::MenuKind::ScreengrabCapture,
-                            &config,
-                            1,
-                            142.0,
-                        );
-                        if opened {
-                            self.menus.capture_video = true;
-                        }
+                    } else if panel_open {
+                        self.toggle_capture_menu(true, now_ms);
                     }
                 }
                 2 => {}
-                3 => {
-                    self.menus
-                        .toggle(crate::app::MenuKind::ScreengrabSettings, &config, 1, 320.0);
+                3 if panel_open => {
+                    if self.menus.open == Some(crate::app::MenuKind::ScreengrabSettings) {
+                        self.close_menu(now_ms);
+                    } else {
+                        self.menus.toggle(
+                            crate::app::MenuKind::ScreengrabSettings,
+                            &config,
+                            1,
+                            320.0,
+                        );
+                    }
                 }
                 _ => {}
             },
@@ -895,6 +894,26 @@ impl DockApp {
         }
         self.sync_model_visibility();
         self.refresh_live_samples();
+    }
+
+    fn toggle_capture_menu(&mut self, video: bool, now_ms: u64) {
+        if self.menus.open == Some(crate::app::MenuKind::ScreengrabCapture) {
+            if self.menus.capture_video == video {
+                self.close_menu(now_ms);
+            } else {
+                self.menus.capture_video = video;
+            }
+            return;
+        }
+        let opened = self.menus.toggle(
+            crate::app::MenuKind::ScreengrabCapture,
+            &self.typed_config,
+            1,
+            142.0,
+        );
+        if opened {
+            self.menus.capture_video = video;
+        }
     }
 
     fn close_overflow_panel(&mut self, now_ms: f64) {
@@ -5983,6 +6002,57 @@ mod tests {
             app.tick(3100);
             assert!(!app.panel_hub.is_open());
         }
+    }
+
+    #[test]
+    fn screengrab_panel_pins_with_its_menu_and_closes_animated() {
+        let mut app = volume_app("pin-screengrab");
+        app.models.screengrab.hidden = false;
+        app.sync_model_visibility();
+        app.tick(1000);
+        pointer_enter(&mut app, "screengrab", 1000);
+        app.tick(1300);
+        assert_eq!(app.panel_hub.current(), Some("screengrab"));
+        app.run_step_action("screengrab", 0, 1300);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(!app.menus.capture_video);
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        app.run_step_action("screengrab", 2, 1350);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        app.run_step_action("screengrab", 1, 1400);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(app.menus.capture_video);
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        let (x, y) = point_for(&app, "screengrab");
+        send_pointer(&mut app, PointerKind::Motion, x, y, 1450);
+        pointer_leave(&mut app, 1500);
+        app.tick(1800);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabCapture));
+        assert!(app.panel_hub.is_open());
+        assert!(!app.live.panel.closing);
+        app.run_step_action("screengrab", 1, 1900);
+        assert_eq!(app.menus.open, None);
+        assert!(app.live.panel.closing);
+        app.tick(2050);
+        assert!((app.live.panel.growth - 0.875).abs() < 1e-9);
+        app.tick(2200);
+        assert!(!app.panel_hub.is_open());
+
+        pointer_enter(&mut app, "screengrab", 2300);
+        app.tick(2600);
+        app.run_step_action("screengrab", 3, 2600);
+        assert_eq!(app.menus.open, Some(MenuKind::ScreengrabSettings));
+        assert!(app.panel_hub.is_open() && !app.live.panel.closing);
+        pointer_leave(&mut app, 2700);
+        app.tick(3000);
+        assert!(app.panel_hub.is_open());
+        app.close_menu(3100);
+        assert!(app.live.panel.closing);
+        app.tick(3250);
+        assert!((app.live.panel.growth - 0.875).abs() < 1e-9);
+        app.tick(3400);
+        assert!(!app.panel_hub.is_open());
     }
 
     #[test]
