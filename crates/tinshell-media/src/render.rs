@@ -6,7 +6,7 @@ use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Rect, TextStyle, Text
 use tinshell_ui::text::style_text;
 use tinshell_ui::{
     HeadlessSurface, HitMap, HitRegion, LayoutMetrics, RenderTarget, TextAlign, UiError, UiStyle,
-    WidgetId, fit_rect, paint_image, try_paint_rgba_gpu,
+    WidgetId, fit_rect, paint_image, paint_image_with_matrix, try_paint_rgba_gpu,
 };
 
 use crate::animated::AnimationFrame;
@@ -142,24 +142,20 @@ fn paint_still(canvas: &Canvas, surface: &ImageSurface, dest: Rect) {
     let scale_y = f64::from(source_height as f32 / dest.height as f32);
     let origin_x = f64::from(dest.x as f32);
     let origin_y = f64::from(dest.y as f32);
-    let cr = canvas.context();
-    let _ = cr.save();
-    let pattern = cairo::SurfacePattern::create(surface);
-    pattern.set_extend(cairo::Extend::Pad);
-    pattern.set_filter(cairo::Filter::Good);
-    pattern.set_matrix(cairo::Matrix::new(
-        scale_x,
-        0.0,
-        0.0,
-        scale_y,
-        -origin_x * scale_x,
-        -origin_y * scale_y,
-    ));
-    let _ = cr.set_source(&pattern);
-    cr.new_path();
-    cr.rectangle(dest.x, dest.y, dest.width, dest.height);
-    let _ = cr.fill();
-    let _ = cr.restore();
+    paint_image_with_matrix(
+        canvas,
+        surface,
+        cairo::Matrix::new(
+            scale_x,
+            0.0,
+            0.0,
+            scale_y,
+            -origin_x * scale_x,
+            -origin_y * scale_y,
+        ),
+        dest,
+        1.0,
+    );
 }
 
 fn logical_metrics(canvas: &Canvas, text: &str, style: &TextStyle) -> LayoutMetrics {
@@ -1580,4 +1576,75 @@ mod tests {
         assert_ne!(pixel(&first, 0, 0), pixel(&third, 0, 0));
     }
 
+    fn matte_still(width: i32, height: i32) -> ImageSurface {
+        let stride = Format::ARgb32.stride_for_width(width as u32).unwrap();
+        let mut data = vec![0u8; stride as usize * height as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let a = if (x * 3 + y * 5) % 13 == 0 {
+                    0u8
+                } else if (x + y) % 7 == 0 {
+                    128
+                } else {
+                    255
+                };
+                let r = ((x * 7 + y * 11) % 256) as u8;
+                let g = ((x * 13 + y * 3) % 256) as u8;
+                let b = (((x * 17) ^ (y * 5)) % 256) as u8;
+                let premultiply = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+                let offset = y as usize * stride as usize + x as usize * 4;
+                data[offset] = premultiply(b);
+                data[offset + 1] = premultiply(g);
+                data[offset + 2] = premultiply(r);
+                data[offset + 3] = a;
+            }
+        }
+        ImageSurface::create_for_data(data, Format::ARgb32, width, height, stride).unwrap()
+    }
+
+    #[test]
+    fn still_matrix_and_clip_match_the_cpu_pattern_path() {
+        let still = matte_still(600, 600);
+        let dest = Rect::new(2.5, 1.25, 163.3, 107.7);
+        let paint = |cpu: bool| -> Vec<u8> {
+            let (target, cr) = Canvas::new_surface(320, 200).unwrap();
+            let canvas = Canvas::new(&cr);
+            canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
+            cr.scale(2.0, 2.0);
+            cr.rectangle(0.0, 0.0, 160.0, 100.0);
+            cr.clip();
+            if cpu {
+                let scale_x = f64::from(still.width() as f32 / dest.width as f32);
+                let scale_y = f64::from(still.height() as f32 / dest.height as f32);
+                let origin_x = f64::from(dest.x as f32);
+                let origin_y = f64::from(dest.y as f32);
+                let pattern = cairo::SurfacePattern::create(&still);
+                pattern.set_extend(cairo::Extend::Pad);
+                pattern.set_filter(cairo::Filter::Good);
+                pattern.set_matrix(cairo::Matrix::new(
+                    scale_x,
+                    0.0,
+                    0.0,
+                    scale_y,
+                    -origin_x * scale_x,
+                    -origin_y * scale_y,
+                ));
+                let _ = cr.save();
+                let _ = cr.set_source(&pattern);
+                cr.new_path();
+                cr.rectangle(dest.x, dest.y, dest.width, dest.height);
+                let _ = cr.fill();
+                let _ = cr.restore();
+            } else {
+                paint_still(&canvas, &still, dest);
+            }
+            target.flush();
+            let mut bytes = Vec::new();
+            target
+                .with_data(|data| bytes.extend_from_slice(data))
+                .unwrap();
+            bytes
+        };
+        assert_eq!(paint(true), paint(false));
+    }
 }

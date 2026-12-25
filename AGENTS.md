@@ -156,7 +156,7 @@ The UI is custom Rust on Wayland and layer-shell with Cairo and Pango drawing.
   downscales, including the fixed-point matrix conversion and a 1/256 pixel
   compositing nudge so Cairo's mask rounding matches a scaled pattern. It also
   accepts straight RGBA frames, premultiplying each source pixel in the shader
-  before filtering. The
+  before filtering. An explicit Cairo pattern matrix serves media stills. The
   shader writes a temporary ARGB32 surface that Cairo composites through the
   normal path. Resident host startup warms the wgpu device and pipelines on a
   background thread, and an eligible image arriving before warm-up completes
@@ -320,6 +320,9 @@ paths, names or machine state.
   premultiplies each source pixel in the shader before filtering; the GPU
   pattern-matrix centre uses integer clipped painted extents so fractional
   destination rectangles and clips match Cairo.
+- `tinshell_ui::image::paint_image_with_matrix` paints a surface with an
+  explicit Cairo pattern matrix through the GPU image path and falls back to
+  the same Cairo pattern.
 
 ## Commands and IPC
 
@@ -964,6 +967,8 @@ Notes, files, annotate and media:
   `try_paint_rgba_gpu` before the CPU premultiply path; CPU fallback caches one
   premultiplied ARGB32 surface per slot (video, art, current animation frame)
   keyed by frame identity and cleared when frames are replaced.
+- Media stills use `paint_image_with_matrix` with the Gtk f32 scale/origin
+  matrix, and the CPU fallback uses the same Cairo matrix and filter.
 - Annotate: every open maps one window and registers one editor; every close
   path restores the registry and window list; invalid paths mount nothing.
 

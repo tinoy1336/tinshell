@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use cairo::{Format, ImageSurface};
+use cairo::{Format, ImageSurface, Matrix};
 use tinshell_draw::{Canvas, Rect};
 
 pub use crate::gpu_image::warm_gpu_images;
@@ -266,6 +266,28 @@ pub fn paint_image_region(
         source.x - dest.x * sx,
         source.y - dest.y * sy,
     ));
+    paint_pattern(canvas, &pattern, dest, alpha);
+}
+
+/// Paint a decoded surface with an explicit user-space pattern matrix into
+/// `dest`, clipping to the destination and any active Cairo clip.
+pub fn paint_image_with_matrix(
+    canvas: &Canvas,
+    surface: &ImageSurface,
+    matrix: Matrix,
+    dest: Rect,
+    alpha: f64,
+) {
+    if dest.width <= 0.0 || dest.height <= 0.0 {
+        return;
+    }
+    if crate::gpu_image::try_paint_region_matrix(canvas, surface, matrix, dest, alpha) {
+        return;
+    }
+    let pattern = cairo::SurfacePattern::create(surface);
+    pattern.set_extend(cairo::Extend::Pad);
+    pattern.set_filter(cairo::Filter::Good);
+    pattern.set_matrix(matrix);
     paint_pattern(canvas, &pattern, dest, alpha);
 }
 

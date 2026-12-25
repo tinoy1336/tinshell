@@ -834,6 +834,22 @@ pub(crate) fn try_paint_region(
     try_paint_region_with(canvas, surface, source, dest, alpha, |_| true)
 }
 
+pub(crate) fn try_paint_region_matrix(
+    canvas: &Canvas,
+    surface: &ImageSurface,
+    pattern_matrix: Matrix,
+    dest: Rect,
+    alpha: f64,
+) -> bool {
+    if !gate_allows(
+        gate(),
+        i64::from(surface.width()) * i64::from(surface.height()),
+    ) {
+        return false;
+    }
+    try_paint_region_matrix_with(canvas, surface, pattern_matrix, dest, alpha, |_| true)
+}
+
 pub(crate) fn try_paint_straight_region(
     canvas: &Canvas,
     width: u32,
@@ -859,10 +875,21 @@ fn try_paint_region_with(
     if dest.width <= 0.0 || dest.height <= 0.0 {
         return false;
     }
+    let pattern_matrix = region_pattern_matrix(source, dest);
+    try_paint_region_matrix_with(canvas, surface, pattern_matrix, dest, alpha, allow)
+}
+
+fn try_paint_region_matrix_with(
+    canvas: &Canvas,
+    surface: &ImageSurface,
+    pattern_matrix: Matrix,
+    dest: Rect,
+    alpha: f64,
+    allow: impl FnOnce(&SamplerParams) -> bool,
+) -> bool {
     if surface.format() != Format::ARgb32 {
         return false;
     }
-    let pattern_matrix = region_pattern_matrix(source, dest);
     try_paint_source_with(
         canvas,
         PaintSource::Surface(surface),
@@ -1478,4 +1505,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gpu_still_matrix_matches_cairo_for_gtk_f32_scaling() {
+        if wait_for_device().is_none() {
+            return;
+        }
+        let surface = source_surface(600, 400);
+        let cases = [
+            (Rect::new(2.0, 1.0, 100.0, 60.0), 1.0, true),
+            (Rect::new(2.5, 1.25, 160.0, 100.0), 1.0, true),
+            (Rect::new(2.0, 1.0, 400.0, 267.0), 1.0, true),
+            (Rect::new(2.0, 1.0, 400.5, 267.0), 1.0, true),
+            (Rect::new(2.0, 1.0, 163.3, 107.7), 1.0, false),
+            (Rect::new(2.0, 1.0, 163.3, 107.7), 1.0, true),
+            (Rect::new(2.5, 1.25, 163.3, 107.7), 1.0, true),
+            (Rect::new(12.5, 8.25, 247.0, 165.0), 1.0, true),
+        ];
+        for (dest, alpha, f32_matrix) in cases {
+            let matrix = if f32_matrix {
+                let scale_x = f64::from(surface.width() as f32 / dest.width as f32);
+                let scale_y = f64::from(surface.height() as f32 / dest.height as f32);
+                let origin_x = f64::from(dest.x as f32);
+                let origin_y = f64::from(dest.y as f32);
+                Matrix::new(
+                    scale_x,
+                    0.0,
+                    0.0,
+                    scale_y,
+                    -origin_x * scale_x,
+                    -origin_y * scale_y,
+                )
+            } else {
+                region_pattern_matrix(
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        f64::from(surface.width()),
+                        f64::from(surface.height()),
+                    ),
+                    dest,
+                )
+            };
+            let paint = |gpu: bool| -> Vec<u8> {
+                let (target, cr) = Canvas::new_surface(900, 600).unwrap();
+                let canvas = Canvas::new(&cr);
+                canvas.clear(crate::Paint::new(0.0, 0.0, 0.0, 0.0));
+                cr.scale(2.0, 2.0);
+                cr.rectangle(0.0, 0.0, 450.0, 300.0);
+                cr.clip();
+                if gpu {
+                    assert!(
+                        try_paint_region_matrix_with(
+                            &canvas,
+                            &surface,
+                            matrix,
+                            dest,
+                            alpha,
+                            |_| true
+                        ),
+                        "still GPU path declined"
+                    );
+                } else {
+                    let pattern = cairo::SurfacePattern::create(&surface);
+                    pattern.set_extend(cairo::Extend::Pad);
+                    pattern.set_filter(cairo::Filter::Good);
+                    pattern.set_matrix(matrix);
+                    crate::image::paint_pattern(&canvas, &pattern, dest, alpha);
+                }
+                target.flush();
+                let mut bytes = Vec::new();
+                target
+                    .with_data(|data| bytes.extend_from_slice(data))
+                    .unwrap();
+                bytes
+            };
+            let reference = paint(false);
+            let gpu = paint(true);
+            if reference != gpu {
+                let diffs: Vec<usize> = reference
+                    .iter()
+                    .zip(gpu.iter())
+                    .enumerate()
+                    .filter_map(|(index, (a, b))| (a != b).then_some(index))
+                    .collect();
+                let first = diffs[0];
+                let coords: Vec<(usize, usize, u8, u8)> = diffs
+                    .iter()
+                    .take(8)
+                    .map(|&i| {
+                        let pixel = i / 4;
+                        (pixel % 900, pixel / 900, reference[i], gpu[i])
+                    })
+                    .collect();
+                panic!(
+                    "still matrix differs at {dest:?}: {} bytes, first {first} coords {coords:?}",
+                    diffs.len()
+                );
+            }
+        }
+    }
 }

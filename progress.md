@@ -341,6 +341,10 @@
   caches one premultiplied ARGB32 surface per slot keyed by frame identity and
   cleared when frames are replaced. Tests cover shader premultiply parity, the
   integer premultiply formula and frame cache reuse.
+- Media still scaling: media stills use `paint_image_with_matrix` with the Gtk
+  f32 scale/origin matrix; the GPU pattern-matrix centre uses integer clipped
+  painted extents so fractional destinations and clips match Cairo. Tests cover
+  fractional and clipped still parity.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
