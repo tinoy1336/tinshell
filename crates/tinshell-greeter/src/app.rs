@@ -30,10 +30,12 @@ use crate::render::{
 };
 use crate::sessions::{SessionEntry, load_sessions};
 use crate::state::{read_last_user, write_last_user};
-use crate::strip::{StripHost, StripIconSample, local_backend};
+use crate::strip::{StripAction, StripHost, StripIconSample, StripRelease, local_backend};
 use crate::theme::GreeterPalette;
 use crate::window::{greeter_app_id, lock_window_spec, login_window_spec, preview_window_spec};
 use tinshell_applets::backend::BackendUpdate;
+
+type StripActionSink = Box<dyn FnMut(&StripAction)>;
 
 /// One greeter process: config, run mode, card state, strip backend and lock
 /// lifecycle.
@@ -69,6 +71,7 @@ pub struct GreeterApp {
     pub wallpaper_path: Option<std::path::PathBuf>,
     pub last_local_poll_ms: Option<u64>,
     last_volume_request_ms: Option<u64>,
+    strip_action_sink: Option<StripActionSink>,
 }
 
 impl GreeterApp {
@@ -166,6 +169,7 @@ impl GreeterApp {
             wallpaper_path: None,
             last_local_poll_ms: None,
             last_volume_request_ms: None,
+            strip_action_sink: None,
         })
     }
 
@@ -505,6 +509,165 @@ impl GreeterApp {
         self.card_mut_for_key(window).pointer_leave();
     }
 
+    pub fn strip_pointer_move_for(&mut self, window: &str, point: Point) -> bool {
+        let (width, height) = self.window_size_for(window);
+        self.strip
+            .state
+            .pointer_move(point, width, height, self.settings.dock_margin_bottom)
+    }
+
+    pub fn strip_pointer_press_for(
+        &mut self,
+        window: &str,
+        point: Point,
+        from_touch: bool,
+    ) -> bool {
+        let (width, height) = self.window_size_for(window);
+        self.strip.state.pointer_press(
+            point,
+            width,
+            height,
+            self.settings.dock_margin_bottom,
+            from_touch,
+        )
+    }
+
+    pub fn strip_pointer_release_for(&mut self, window: &str, point: Point) -> StripRelease {
+        let (width, height) = self.window_size_for(window);
+        self.strip
+            .state
+            .pointer_release(point, width, height, self.settings.dock_margin_bottom)
+    }
+
+    pub fn strip_pointer_leave(&mut self) {
+        self.strip.state.pointer_leave();
+    }
+
+    pub fn strip_pointer_cancel(&mut self) {
+        self.strip.state.pointer_cancel();
+    }
+
+    /// Apply one selected strip action through the local domains or logind.
+    pub fn dispatch_strip_action(&mut self, action: StripAction) {
+        if let Some(sink) = self.strip_action_sink.as_mut() {
+            sink(&action);
+            return;
+        }
+        match action {
+            StripAction::Volume(value) => {
+                let _ = self
+                    .backend
+                    .call("volume", "setVolume", &[Value::from(value)]);
+            }
+            StripAction::Brightness(value) => {
+                let _ =
+                    self.backend
+                        .call("brightness", "setScreenBrightness", &[Value::from(value)]);
+            }
+            StripAction::Battery(value) => {
+                let cap = (value.round() as i64).clamp(0, 100);
+                let _ = self.backend.call(
+                    "fs",
+                    "writeFileAsync",
+                    &[
+                        Value::String(
+                            "/sys/class/power_supply/BAT0/charge_control_end_threshold".to_string(),
+                        ),
+                        Value::String(cap.to_string()),
+                    ],
+                );
+                let _ = self.backend.call(
+                    "battery",
+                    "chargeThresholdStore.set",
+                    &[
+                        Value::String("chargeThreshold".to_string()),
+                        Value::from(cap),
+                    ],
+                );
+                self.strip.state.set_battery_cap(Some(cap as f64));
+            }
+            StripAction::Performance(step) => match step {
+                0 => {
+                    let _ = self.backend.call(
+                        "power-profile",
+                        "profileStore.set",
+                        &[Value::String("autoProfile".to_string()), Value::Bool(true)],
+                    );
+                    let on_ac = matches!(
+                        self.backend.call(
+                            "fs",
+                            "readFileAsync",
+                            &[Value::String(
+                                "/sys/class/power_supply/AC0/online".to_string()
+                            )],
+                        ),
+                        tinshell_ipc::applets::AppletEnvelope::Ok(Value::String(ref text))
+                            if text.trim() == "1"
+                    );
+                    let target = if on_ac { "balanced" } else { "power-saver" };
+                    let _ = self.backend.call(
+                        "power-profile",
+                        "writeProfile",
+                        &[Value::String(target.to_string())],
+                    );
+                }
+                other => {
+                    let profile = match other {
+                        1 => "power-saver",
+                        2 => "balanced",
+                        _ => "performance",
+                    };
+                    let _ = self.backend.call(
+                        "power-profile",
+                        "profileStore.set",
+                        &[Value::String("autoProfile".to_string()), Value::Bool(false)],
+                    );
+                    let _ = self.backend.call(
+                        "power-profile",
+                        "profileStore.set",
+                        &[
+                            Value::String("profile".to_string()),
+                            Value::String(profile.to_string()),
+                        ],
+                    );
+                    let _ = self.backend.call(
+                        "power-profile",
+                        "writeProfile",
+                        &[Value::String(profile.to_string())],
+                    );
+                }
+            },
+            StripAction::Media(step) => {
+                let member = match step {
+                    0 => Some("playPause"),
+                    2 => Some("previous"),
+                    3 => Some("next"),
+                    _ => None,
+                };
+                if let Some(member) = member {
+                    let _ = self.session_socket.request("mpris", member, &[]);
+                }
+                if step == 0 {
+                    let playing = self.strip.state.media.playing;
+                    self.strip.state.media.playing = !playing;
+                    let glyph = if !playing { "pause" } else { "play" };
+                    self.strip.state.set_sample(
+                        "media",
+                        StripIconSample {
+                            available: true,
+                            percent: None,
+                            muted: false,
+                            glyph: Some(glyph.to_string()),
+                        },
+                    );
+                }
+            }
+            StripAction::Power(action) => {
+                let _ = crate::strip::execute_power_action(&action);
+            }
+        }
+    }
+
     /// Handle a key event end to end, submitting when the card requests it.
     pub fn handle_key_event(
         &mut self,
@@ -716,29 +879,35 @@ impl GreeterApp {
             Path::new("/proc/stat"),
             Path::new("/proc/meminfo"),
         );
-        let mut calls = Vec::new();
+        let mut calls: Vec<(&str, &str, Vec<Value>)> = Vec::new();
         if battery_ready {
-            calls.push(("battery", "batteryState"));
+            calls.push(("battery", "batteryState", vec![]));
+            calls.push((
+                "battery",
+                "chargeThresholdStore.get",
+                vec![Value::String("chargeThreshold".to_string())],
+            ));
         }
         if brightness_ready {
-            calls.push(("brightness", "brightnessState"));
+            calls.push(("brightness", "brightnessState", vec![]));
         }
         if performance_ready {
-            calls.push(("cpu", "cpuUtilization"));
-            calls.push(("cpu", "ramUtilization"));
-            calls.push(("cpu", "cpuTemperature"));
-            calls.push(("system", "systemTick"));
+            calls.push(("cpu", "cpuUtilization", vec![]));
+            calls.push(("cpu", "ramUtilization", vec![]));
+            calls.push(("cpu", "cpuTemperature", vec![]));
+            calls.push(("system", "systemTick", vec![]));
+            calls.push(("system", "systemUptime", vec![]));
         }
         let volume_due = self
             .last_volume_request_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= crate::strip::VOLUME_SAFETY_POLL_MS);
         if volume_due {
             self.last_volume_request_ms = Some(now_ms);
-            calls.push(("volume", "volumeState"));
+            calls.push(("volume", "volumeState", vec![]));
         }
         let mut results = Vec::with_capacity(calls.len());
-        for (domain, member) in calls {
-            let envelope = self.backend.call(domain, member, &[]);
+        for (domain, member, args) in calls {
+            let envelope = self.backend.call(domain, member, &args);
             results.push((domain, member, envelope));
         }
         for (domain, member, envelope) in results {
@@ -763,6 +932,9 @@ impl GreeterApp {
                     let wattage = value.get("wattage").and_then(Value::as_f64);
                     self.strip.state.set_battery_state(percent, status, wattage);
                 }
+            }
+            ("battery", "chargeThresholdStore.get") => {
+                self.strip.state.set_battery_cap(value.as_f64());
             }
             ("brightness", "brightnessState") => {
                 if let Some(screen) = value.get("screen").and_then(Value::as_f64) {
@@ -790,6 +962,13 @@ impl GreeterApp {
             }
             ("cpu", "cpuTemperature") => {
                 self.strip.state.set_performance_temp(value.as_f64());
+            }
+            ("system", "systemUptime") => {
+                if let Some(seconds) = value.as_f64() {
+                    self.strip.state.set_uptime(Some(
+                        tinshell_applets::applets::power::format_elapsed(seconds),
+                    ));
+                }
             }
             ("system", "systemTick") => {
                 if let Some(status) = value.get("gpuStatus").and_then(Value::as_str) {
@@ -946,11 +1125,25 @@ impl WindowApplication for GreeterApp {
                 let point = Point::new(*x, *y);
                 match kind {
                     PointerKind::Motion | PointerKind::Enter => {
-                        self.route_pointer_move_for(key, point)
+                        if !self.strip_pointer_move_for(key, point) {
+                            self.route_pointer_move_for(key, point);
+                        }
                     }
-                    PointerKind::Leave => self.route_pointer_leave_for(key),
+                    PointerKind::Leave => {
+                        self.route_pointer_leave_for(key);
+                        self.strip_pointer_leave();
+                    }
+                    PointerKind::Press(button) if *button == 0x110 => {
+                        let _ = self.strip_pointer_press_for(key, point, false);
+                    }
                     PointerKind::Release(button) if *button == 0x110 => {
-                        let _ = self.handle_click_event_for(key, point);
+                        let release = self.strip_pointer_release_for(key, point);
+                        if let Some(action) = release.action {
+                            self.dispatch_strip_action(action);
+                        }
+                        if !release.handled {
+                            let _ = self.handle_click_event_for(key, point);
+                        }
                     }
                     PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {}
                 }
@@ -958,13 +1151,29 @@ impl WindowApplication for GreeterApp {
             WindowEvent::Touch { phase, x, y, .. } => {
                 let point = Point::new(*x, *y);
                 match phase {
-                    TouchPhase::Down | TouchPhase::Motion => {
-                        self.route_pointer_move_for(key, point)
+                    TouchPhase::Down => {
+                        if !self.strip_pointer_press_for(key, point, true) {
+                            self.route_pointer_move_for(key, point);
+                        }
+                    }
+                    TouchPhase::Motion => {
+                        if !self.strip_pointer_move_for(key, point) {
+                            self.route_pointer_move_for(key, point);
+                        }
                     }
                     TouchPhase::Up => {
-                        let _ = self.handle_click_event_for(key, point);
+                        let release = self.strip_pointer_release_for(key, point);
+                        if let Some(action) = release.action {
+                            self.dispatch_strip_action(action);
+                        }
+                        if !release.handled {
+                            let _ = self.handle_click_event_for(key, point);
+                        }
                     }
-                    TouchPhase::Cancel => self.route_pointer_leave_for(key),
+                    TouchPhase::Cancel => {
+                        self.route_pointer_leave_for(key);
+                        self.strip_pointer_cancel();
+                    }
                 }
             }
             WindowEvent::Key {
@@ -2131,6 +2340,83 @@ mod tests {
     }
 
     #[test]
+    fn window_pointer_events_drive_strip_panels_and_keep_card_clicks() {
+        let environment = env();
+        let dir = environment
+            .paths
+            .greeter_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut app = GreeterApp::mount_with_sessions(
+            environment,
+            RunMode::PreviewLogin,
+            &[],
+            vec![session()],
+        )
+        .unwrap();
+        let actions: Arc<std::sync::Mutex<Vec<StripAction>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = actions.clone();
+        app.strip_action_sink = Some(Box::new(move |action| {
+            captured.lock().unwrap().push(action.clone());
+        }));
+        let key = app.window_bindings()[0].key.clone();
+        let (width, height) = app.screen_size;
+        let margin = app.settings.dock_margin_bottom;
+        let (origin_x, origin_y) = app.strip.state.strip_origin(width, height, margin);
+        let config = DockConfig::default();
+        let geometry = tinshell_dock::layout::dock_geometry("bottom-middle", &config.layout);
+        let icon_size = config.layout.icon_size;
+        let power_x = origin_x + icon_size / 2.0;
+        let power_y = origin_y + (config.layout.pill_height - icon_size) + icon_size / 2.0;
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        };
+        let closed_frame = app.render_png(1.0).unwrap();
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), power_x, power_y));
+        assert_eq!(app.strip.state.panel.as_deref(), Some("power"));
+        let open_frame = app.render_png(1.0).unwrap();
+        assert_ne!(closed_frame, open_frame);
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), power_x, power_y),
+        );
+        assert!(actions.lock().unwrap().is_empty());
+
+        let shutdown_y = origin_y
+            + tinshell_dock::panels::value_to_icon_centre_y(&config, &geometry, 2.0, 0.0, 3.0);
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Press(0x110), power_x, shutdown_y),
+        );
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), power_x, shutdown_y),
+        );
+        assert_eq!(
+            actions.lock().unwrap().as_slice(),
+            &[StripAction::Power("reboot".into())]
+        );
+
+        let eye_point = crate::render::widget_centre(
+            &app.card_layout(),
+            tinshell_ui::WidgetId(crate::render::ID_EYE),
+        )
+        .unwrap();
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Release(0x110), eye_point.x, eye_point.y),
+        );
+        assert!(app.card.password_visible());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn login_card_ignores_modifier_key_events_and_keeps_typing() {
         let environment = env();
         let dir = environment
@@ -2401,6 +2687,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
             crate::render::StripRenderCell {
                 name: "performance".into(),
@@ -2409,6 +2697,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
             crate::render::StripRenderCell {
                 name: "volume".into(),
@@ -2417,6 +2707,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
             crate::render::StripRenderCell {
                 name: "brightness".into(),
@@ -2425,6 +2717,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
         ];
         let scene = crate::render::StripRenderScene {

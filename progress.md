@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2023 tests across 81 suites, with 3 harness crate tests.
+  passes 2025 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -300,6 +300,19 @@
   The Save folder label renders at the emoji size like v1, matching the
   committed reference. Crate tests cover row flags, status-label hover, the row
   after Save folder, pixel changes and pointer motion per row.
+- Greeter applet strip input and actions: pointer hover and pointer or touch
+  presses route to visible discs and open panel stadiums with the shared dock
+  `CaptureShape` geometry. One panel opens at a time; slider and step drag or
+  click handling commits volume, brightness and battery sliders and
+  performance, media and power steps through the greeter local domains, the
+  session applets socket and direct logind power calls. Panel cells render
+  through the shared dock renderer with per-cell `panel_open` and `growth`,
+  and battery threshold and system uptime are polled locally. Presses over the
+  strip are consumed while outside clicks still reach the login card.
+  Regression tests:
+  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`
+  and
+  `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
 - Menu-pinned applet hover guard: wifi, bluetooth and capture panels pinned by an
   open menu ignore hover opens from another applet until the menu closes, then
   hover switching resumes. Crate tests cover hovering while pinned and resume.

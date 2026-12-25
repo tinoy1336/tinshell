@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2023 tests across 81 suites, with 3 harness crate tests.
+passes 2025 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -998,6 +998,18 @@ Greeter:
   file unless forced. The lock wallpaper is decoded once per source identity
   (path, length, modification time) into a bounded per-thread surface cache of
   4 entries or 64 MiB and reused across lock frames and outputs.
+- The greeter applet strip routes hover and pointer or touch presses to the
+  visible discs and open panel stadiums with the shared dock capture geometry.
+  Hover, press or click opens one panel at a time; dragging or clicking the
+  volume, brightness and battery sliders and the performance, media and power
+  step panels commits through the greeter local domains, the session applets
+  socket and direct logind calls for power actions. Panel cells paint through
+  the shared dock renderer using each cell's `panel_open` and `growth` fields.
+  Battery threshold and system uptime are polled locally so the battery and
+  power panels show real values. Regression tests:
+  `tinshell-greeter/src/strip.rs::strip_pointer_opens_power_and_brightness_panels_and_returns_actions`
+  and
+  `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
 - Login success kills the greeter compositor tree in order so the last frame
   stays until the session paints.
 

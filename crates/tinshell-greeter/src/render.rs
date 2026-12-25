@@ -94,6 +94,8 @@ pub struct StripRenderCell {
     pub visual: Option<LiveVisual>,
     pub live: Option<LiveSample>,
     pub appear: f64,
+    pub panel_open: bool,
+    pub growth: f64,
 }
 
 /// Strip render input.
@@ -1006,7 +1008,6 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
         return;
     }
     let geometry = dock_geometry("bottom-middle", &strip.config.layout);
-    let icon_size = strip.config.layout.icon_size;
     let mut entries = Vec::new();
     let mut samples = BTreeMap::new();
     for (_, cell, slot) in strip.slots() {
@@ -1016,8 +1017,8 @@ pub fn draw_strip(canvas: &Canvas, strip: &StripRenderScene, origin_x: f64, orig
             hidden: false,
             suppressed: false,
             appear: cell.appear.clamp(0.0, 1.0),
-            panel_open: false,
-            panel_oh: icon_size,
+            panel_open: cell.panel_open,
+            panel_oh: tinshell_dock::live::growth_oh(&strip.config, cell.growth),
         });
         if let Some(visual) = &cell.visual {
             samples.insert(cell.name.clone(), AppletSample::visual(visual.clone()));
@@ -1371,6 +1372,8 @@ mod tests {
             visual: None,
             live: None,
             appear: 1.0,
+            panel_open: false,
+            growth: 0.0,
         })
         .collect();
         StripRenderScene {
@@ -1584,6 +1587,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
             StripRenderCell {
                 name: "brightness".into(),
@@ -1597,6 +1602,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
             StripRenderCell {
                 name: "workspaces".into(),
@@ -1610,6 +1617,8 @@ mod tests {
                 visual: None,
                 live: None,
                 appear: 1.0,
+                panel_open: false,
+                growth: 0.0,
             },
         ];
         let scene = StripRenderScene {

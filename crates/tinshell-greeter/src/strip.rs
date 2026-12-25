@@ -19,11 +19,21 @@ use tinshell_applets::domains::system::SystemDomain;
 use tinshell_applets::domains::tlp::TlpDomain;
 use tinshell_applets::domains::volume::{SpeakerKind, VolumeDomain, VolumeState, no_sink_state};
 use tinshell_applets::domains::{Domain, unknown};
+use tinshell_dock::applet_live::{
+    ContinuousLive, StepLive, step_coord_for_value, step_value_from_coord,
+};
 use tinshell_dock::config::DockConfig;
 use tinshell_dock::fade::Fade;
 use tinshell_dock::layout::dock_geometry;
-use tinshell_dock::live::{EasedValue, LiveApplet, StepIcon, ValueTick, frame_interval_ms};
+use tinshell_dock::live::{
+    EasedValue, LiveApplet, StepIcon, ValueTick, frame_interval_ms, growth_oh,
+};
+use tinshell_dock::panels::icon_centre_y_to_value;
+use tinshell_dock::region::{
+    CaptureAxes, CaptureShape, compile_capture_region, panel_capture_shape,
+};
 use tinshell_dock::render::{BatterySample, LiveVisual, StepGlyphReveal, StepSample};
+use tinshell_draw::Point;
 use tinshell_ipc::applets::{
     APPLETS_SOCKET_PROTO, AppletEnvelope, AppletError, ClientFrame, ServerFrame,
 };
@@ -68,6 +78,33 @@ pub const LOGIND_TIMEOUT_MS: u64 = 10_000;
 
 /// Readings a data cell needs before it may leave the parked state.
 pub const DATA_GATED_APPLETS: &[&str] = &["battery", "brightness", "performance", "media"];
+
+/// Action selected through the applet strip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StripAction {
+    Volume(f64),
+    Brightness(f64),
+    Battery(f64),
+    Performance(usize),
+    Media(usize),
+    Power(String),
+}
+
+/// Result of one pointer release over the strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StripRelease {
+    pub handled: bool,
+    pub action: Option<StripAction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StripDrag {
+    name: String,
+    press_coord: f64,
+    anchor_value: f64,
+    start_display: f64,
+    dragging: bool,
+}
 
 /// One applet reading passed into strip rendering.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -234,6 +271,13 @@ pub struct StripState {
     gpu_colour: String,
     motions: BTreeMap<String, CellMotion>,
     appears: BTreeMap<String, Fade>,
+    pub panel: Option<String>,
+    steps: BTreeMap<String, StepLive>,
+    battery_slider: ContinuousLive,
+    battery_cap: Option<f64>,
+    uptime: Option<String>,
+    drag: Option<StripDrag>,
+    press_handled: bool,
 }
 
 impl PartialEq for StripState {
@@ -293,6 +337,16 @@ impl StripState {
             gpu_colour: "none".to_string(),
             motions: BTreeMap::new(),
             appears: BTreeMap::new(),
+            panel: None,
+            steps: ["performance", "media", "power"]
+                .into_iter()
+                .map(|name| (name.to_string(), StepLive::new(0)))
+                .collect(),
+            battery_slider: ContinuousLive::new(80.0, 5.0),
+            battery_cap: None,
+            uptime: None,
+            drag: None,
+            press_handled: false,
         };
         state.recompute();
         state.appears.clear();
@@ -301,6 +355,473 @@ impl StripState {
 
     pub fn set_config(&mut self, config: DockConfig) {
         self.config = config;
+    }
+
+    /// Record the machine charge threshold read from the backend.
+    pub fn set_battery_cap(&mut self, cap: Option<f64>) {
+        self.battery_cap = cap;
+        if let Some(cap) = cap {
+            let snapped = (cap / self.battery_slider.step).round() * self.battery_slider.step;
+            self.battery_slider.reading = cap;
+            self.battery_slider.target = snapped;
+            self.battery_slider.display = snapped;
+        }
+    }
+
+    /// Record the formatted system uptime shown on the power applet.
+    pub fn set_uptime(&mut self, uptime: Option<String>) {
+        self.uptime = uptime;
+    }
+
+    pub fn selected_step(&self, key: &str) -> Option<usize> {
+        self.steps
+            .get(key)
+            .map(|step| step.display.round() as usize)
+    }
+
+    fn visible_slots(&self) -> Vec<(String, f64)> {
+        let icon_size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        let mut slot = 0.0;
+        let mut out = Vec::new();
+        for cell in &self.cells {
+            if !cell.visible {
+                continue;
+            }
+            out.push((cell.name.clone(), slot));
+            slot += icon_size + spacing;
+        }
+        out
+    }
+
+    pub fn row_width(&self) -> f64 {
+        let count = self.cells.iter().filter(|cell| cell.visible).count();
+        if count == 0 {
+            return 0.0;
+        }
+        let icon_size = self.config.layout.icon_size;
+        let spacing = self.config.layout.spacing;
+        count as f64 * icon_size + (count as f64 - 1.0) * spacing
+    }
+
+    pub fn strip_origin(
+        &self,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+    ) -> (f64, f64) {
+        let width = self.row_width();
+        let height = self.config.layout.pill_height;
+        (
+            ((screen_width - width) / 2.0).max(0.0),
+            (screen_height - margin_bottom - height).max(0.0),
+        )
+    }
+
+    fn step_emojis(&self, key: &str) -> Vec<String> {
+        let icons = &self.config.appearance.icons;
+        match key {
+            "performance" => vec![
+                icons.auto_profile.clone(),
+                icons.power_saver.clone(),
+                icons.balanced.clone(),
+                icons.performance_profile.clone(),
+            ],
+            "media" => vec![
+                if self.media.playing {
+                    icons.media_pause.clone()
+                } else {
+                    icons.media_playing.clone()
+                },
+                icons.media_open.clone(),
+                icons.media_prev.clone(),
+                icons.media_next.clone(),
+            ],
+            "power" => vec![
+                icons.sleep.clone(),
+                icons.hibernate.clone(),
+                icons.restart.clone(),
+                icons.shutdown.clone(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Applet under a screen-space point, using the strip's disc and panel shapes.
+    pub fn hit_applet(
+        &self,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+    ) -> Option<String> {
+        let geometry = dock_geometry("bottom-middle", &self.config.layout);
+        let axes = CaptureAxes::from_geometry(&geometry);
+        let icon_size = self.config.layout.icon_size;
+        let pill_height = self.config.layout.pill_height;
+        let (origin_x, origin_y) = self.strip_origin(screen_width, screen_height, margin_bottom);
+        let local_x = point.x - origin_x;
+        let local_y = point.y - origin_y;
+        for (name, slot) in self.visible_slots().into_iter().rev() {
+            let shape = if self.panel.as_deref() == Some(name.as_str()) {
+                panel_capture_shape(
+                    axes,
+                    geometry.grow_dir,
+                    pill_height,
+                    slot,
+                    growth_oh(&self.config, 1.0),
+                    icon_size,
+                )
+            } else {
+                CaptureShape::Disc {
+                    x: slot.round(),
+                    y: (pill_height - icon_size).round(),
+                    d: icon_size,
+                }
+            };
+            if compile_capture_region(&[shape], axes).contains(local_x, local_y) {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    /// Toggle or replace the open applet panel.
+    pub fn open_panel(&mut self, name: &str) {
+        if self.panel.as_deref() == Some(name) {
+            return;
+        }
+        self.close_panel();
+        if !self.cell(name).is_some_and(|cell| cell.visible) {
+            return;
+        }
+        self.panel = Some(name.to_string());
+        let config = self.config.clone();
+        let now = self.now_ms as f64;
+        match name {
+            "volume" => {
+                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
+                    applet.begin_open(now, &config);
+                }
+            }
+            "brightness" => {
+                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
+                    applet.begin_open(now, &config);
+                }
+            }
+            "battery" => self.battery_slider.begin_open(),
+            _ => {}
+        }
+        self.drag = None;
+    }
+
+    /// Close the open applet panel and reset its slider state.
+    pub fn close_panel(&mut self) {
+        let Some(name) = self.panel.take() else {
+            self.drag = None;
+            return;
+        };
+        let config = self.config.clone();
+        let now = self.now_ms as f64;
+        match name.as_str() {
+            "volume" => {
+                if let Some(CellMotion::Volume(applet)) = self.motions.get_mut("volume") {
+                    applet.on_panel_closed(now, &config);
+                }
+            }
+            "brightness" => {
+                if let Some(CellMotion::Brightness(applet)) = self.motions.get_mut("brightness") {
+                    applet.on_panel_closed(now, &config);
+                }
+            }
+            "battery" => self.battery_slider.on_panel_closed(),
+            _ => {}
+        }
+        self.drag = None;
+    }
+
+    pub fn pointer_press(
+        &mut self,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+        from_touch: bool,
+    ) -> bool {
+        if let Some(name) = self.hit_applet(point, screen_width, screen_height, margin_bottom) {
+            if self.panel.as_deref() == Some(name.as_str()) {
+                self.begin_drag(
+                    &name,
+                    point,
+                    screen_width,
+                    screen_height,
+                    margin_bottom,
+                    from_touch,
+                );
+            } else {
+                self.open_panel(&name);
+            }
+            self.press_handled = true;
+            return true;
+        }
+        if self.panel.is_some() {
+            self.close_panel();
+            self.press_handled = true;
+            return true;
+        }
+        self.press_handled = false;
+        false
+    }
+
+    fn begin_drag(
+        &mut self,
+        name: &str,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+        _from_touch: bool,
+    ) {
+        let (_, origin_y) = self.strip_origin(screen_width, screen_height, margin_bottom);
+        let press_coord = point.y - origin_y;
+        let (anchor_value, start_display) = match name {
+            "volume" | "brightness" => {
+                let target = match self.motions.get(name) {
+                    Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) => {
+                        (applet.target, applet.display)
+                    }
+                    _ => (0.0, 0.0),
+                };
+                if let Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) =
+                    self.motions.get_mut(name)
+                {
+                    applet.begin_drag();
+                }
+                target
+            }
+            "battery" => (self.battery_slider.target, self.battery_slider.display),
+            other => {
+                let display = self
+                    .steps
+                    .get(other)
+                    .map(|step| step.display)
+                    .unwrap_or(0.0);
+                (display, display)
+            }
+        };
+        self.drag = Some(StripDrag {
+            name: name.to_string(),
+            press_coord,
+            anchor_value,
+            start_display,
+            dragging: false,
+        });
+    }
+
+    /// Route pointer motion over the strip, opening the hovered applet panel.
+    pub fn pointer_move(
+        &mut self,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+    ) -> bool {
+        if self.drag.is_some() {
+            self.update_drag(point, screen_width, screen_height, margin_bottom);
+            return true;
+        }
+        if let Some(name) = self.hit_applet(point, screen_width, screen_height, margin_bottom) {
+            if self.panel.as_deref() != Some(name.as_str()) {
+                self.open_panel(&name);
+            }
+            return true;
+        }
+        if self.panel.is_some() {
+            self.close_panel();
+        }
+        false
+    }
+
+    fn update_drag(
+        &mut self,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+    ) {
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
+        let (_, origin_y) = self.strip_origin(screen_width, screen_height, margin_bottom);
+        let coord = point.y - origin_y;
+        let off = coord - drag.press_coord;
+        let config = self.config.clone();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let dead_zone = config.appearance.thresholds.drag_dead_zone.max(0.0);
+        if !drag.dragging && off.abs() <= dead_zone {
+            return;
+        }
+        if let Some(pointer) = self.drag.as_mut() {
+            pointer.dragging = true;
+        }
+        let icon_size = config.layout.icon_size;
+        let pill_height = config.layout.pill_height;
+        let range = (pill_height - icon_size).max(1.0) / 100.0;
+        match drag.name.as_str() {
+            "volume" | "brightness" => {
+                let raw =
+                    (drag.anchor_value + geometry.grow_dir as f64 * off / range).clamp(0.0, 100.0);
+                let target = raw.round().clamp(0.0, 100.0);
+                if let Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) =
+                    self.motions.get_mut(&drag.name)
+                {
+                    applet.display = raw;
+                    applet.target = target;
+                }
+            }
+            "battery" => {
+                let raw = drag.anchor_value + geometry.grow_dir as f64 * off / range;
+                self.battery_slider.drag_to(raw);
+            }
+            other => {
+                let count = self.step_emojis(other).len().max(2);
+                let anchor_centre =
+                    step_coord_for_value(&config, &geometry, drag.anchor_value, count);
+                let display = step_value_from_coord(&config, &geometry, anchor_centre + off, count)
+                    .clamp(0.0, (count - 1) as f64);
+                if let Some(step) = self.steps.get_mut(other) {
+                    step.drag_to(display);
+                }
+            }
+        }
+    }
+
+    /// Finish a click or drag over the open panel and return its committed action.
+    pub fn pointer_release(
+        &mut self,
+        point: Point,
+        screen_width: f64,
+        screen_height: f64,
+        margin_bottom: f64,
+    ) -> StripRelease {
+        let handled = self.press_handled || self.drag.is_some();
+        self.press_handled = false;
+        let Some(drag) = self.drag.take() else {
+            return StripRelease {
+                handled,
+                action: None,
+            };
+        };
+        let (_, origin_y) = self.strip_origin(screen_width, screen_height, margin_bottom);
+        let coord = point.y - origin_y;
+        let config = self.config.clone();
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let action = match drag.name.as_str() {
+            "volume" | "brightness" => {
+                let value = if drag.dragging {
+                    match self.motions.get(&drag.name) {
+                        Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) => {
+                            applet.target
+                        }
+                        _ => drag.start_display,
+                    }
+                } else {
+                    icon_centre_y_to_value(&config, &geometry, coord, 0.0, 100.0)
+                        .round()
+                        .clamp(0.0, 100.0)
+                };
+                if let Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) =
+                    self.motions.get_mut(&drag.name)
+                {
+                    applet.end_drag();
+                    applet.display = value;
+                    applet.target = value;
+                }
+                Some(if drag.name == "volume" {
+                    StripAction::Volume(value)
+                } else {
+                    StripAction::Brightness(value)
+                })
+            }
+            "battery" => {
+                let value = if drag.dragging {
+                    self.battery_slider.target
+                } else {
+                    let click = icon_centre_y_to_value(&config, &geometry, coord, 0.0, 100.0);
+                    self.battery_slider.click_value(click);
+                    self.battery_slider.target
+                };
+                self.battery_slider.reading = value;
+                self.battery_cap = Some(value);
+                Some(StripAction::Battery(value))
+            }
+            other => {
+                let count = self.step_emojis(other).len().max(2);
+                let raw = if drag.dragging {
+                    self.steps
+                        .get(other)
+                        .map(|step| step.display)
+                        .unwrap_or(drag.start_display)
+                } else {
+                    step_value_from_coord(&config, &geometry, coord, count)
+                };
+                let target = raw.round().clamp(0.0, (count - 1) as f64) as usize;
+                if let Some(step) = self.steps.get_mut(other) {
+                    step.set_direct(target);
+                }
+                Some(match other {
+                    "performance" => StripAction::Performance(target),
+                    "media" => StripAction::Media(target),
+                    "power" => StripAction::Power(power_action_for_step(target).to_string()),
+                    _ => {
+                        return StripRelease {
+                            handled,
+                            action: None,
+                        };
+                    }
+                })
+            }
+        };
+        StripRelease { handled, action }
+    }
+
+    pub fn pointer_leave(&mut self) {
+        if self.drag.is_none() {
+            self.close_panel();
+        }
+    }
+
+    pub fn pointer_cancel(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            match drag.name.as_str() {
+                "volume" | "brightness" => {
+                    if let Some(CellMotion::Volume(applet) | CellMotion::Brightness(applet)) =
+                        self.motions.get_mut(&drag.name)
+                    {
+                        applet.end_drag();
+                        applet.display = drag.start_display;
+                        applet.target = drag.anchor_value;
+                    }
+                }
+                "battery" => {
+                    self.battery_slider.display = drag.start_display;
+                    self.battery_slider.target = (drag.start_display / 5.0).round() * 5.0;
+                }
+                other => {
+                    if let Some(step) = self.steps.get_mut(other) {
+                        step.drag_to(drag.start_display);
+                    }
+                }
+            }
+        }
+        self.press_handled = false;
+    }
+
+    fn active_panel_visible(&self) -> bool {
+        self.panel
+            .as_deref()
+            .and_then(|name| self.cell(name))
+            .is_some_and(|cell| cell.visible)
     }
 
     pub fn set_now_ms(&mut self, now_ms: u64) {
@@ -355,6 +876,9 @@ impl StripState {
                 }
                 _ => {}
             }
+        }
+        if !self.active_panel_visible() {
+            self.close_panel();
         }
     }
 
@@ -685,6 +1209,7 @@ impl StripState {
         self.now_ms = now_ms;
         self.config = config.clone();
         let now = now_ms as f64;
+        let panel_name = self.panel.clone();
         let mut changed = false;
         for motion in self.motions.values_mut() {
             match motion {
@@ -692,7 +1217,8 @@ impl StripState {
                     let moving = applet.eased.moving()
                         || applet.ring_fade.is_animating()
                         || applet.glyph_fade.is_animating();
-                    applet.advance(now, config, false, false, false);
+                    let open = panel_name.as_deref() == Some(applet.key.as_str());
+                    applet.advance(now, config, open, false, false);
                     changed |= moving;
                 }
                 CellMotion::Battery(motion) => {
@@ -727,6 +1253,10 @@ impl StripState {
                 }
             }
         }
+        self.battery_slider.tick(now, config);
+        for step in self.steps.values_mut() {
+            step.tick(now, config);
+        }
         for fade in self.appears.values() {
             if !fade.is_done(now) {
                 changed = true;
@@ -746,6 +1276,10 @@ impl StripState {
             let ms = value.ceil().max(0.0) as u64;
             next = Some(next.map_or(ms, |current| current.min(ms)));
         };
+        push(self.battery_slider.next_deadline_ms(now, config));
+        for step in self.steps.values() {
+            push(step.next_deadline_ms(now, config));
+        }
         for motion in self.motions.values() {
             match motion {
                 CellMotion::Volume(applet) | CellMotion::Brightness(applet) => {
@@ -783,44 +1317,66 @@ impl StripState {
     /// Render cells for the strip painter.
     pub fn render_cells(&self) -> Vec<StripRenderCell> {
         let geometry = dock_geometry("bottom-middle", &self.config.layout);
-        let icon_size = self.config.layout.icon_size;
+        let panel_name = self.panel.clone();
         self.cells
             .iter()
             .map(|cell| {
                 let sample = self.samples.get(&cell.name).cloned().unwrap_or_default();
                 let mut visual = None;
                 let mut live = None;
+                let panel_open = cell.visible && panel_name.as_deref() == Some(cell.name.as_str());
+                let growth = if panel_open { 1.0 } else { 0.0 };
+                let oh = growth_oh(&self.config, growth);
+                let step_display = self
+                    .steps
+                    .get(&cell.name)
+                    .map(|step| step.display)
+                    .unwrap_or(0.0);
                 match cell.name.as_str() {
                     "volume" => {
                         if let Some(CellMotion::Volume(applet)) = self.motions.get("volume") {
-                            live =
-                                Some(applet.sample(false, 0.0, icon_size, &self.config, &geometry));
+                            live = Some(applet.sample(
+                                panel_open,
+                                growth,
+                                oh,
+                                &self.config,
+                                &geometry,
+                            ));
                         }
                     }
                     "brightness" => {
                         if let Some(CellMotion::Brightness(applet)) = self.motions.get("brightness")
                         {
-                            live =
-                                Some(applet.sample(false, 0.0, icon_size, &self.config, &geometry));
+                            live = Some(applet.sample(
+                                panel_open,
+                                growth,
+                                oh,
+                                &self.config,
+                                &geometry,
+                            ));
                         }
                     }
                     "battery" => {
                         if let Some(CellMotion::Battery(motion)) = self.motions.get("battery") {
-                            let value = motion.eased.value();
+                            let value = if panel_open {
+                                self.battery_slider.current(true)
+                            } else {
+                                motion.eased.value()
+                            };
                             visual = Some(LiveVisual::Battery(BatterySample {
                                 value,
-                                text_value: value,
+                                text_value: motion.eased.value(),
                                 percentage: motion.reading,
                                 status: self.battery_status.clone(),
                                 wattage: motion.wattage,
                                 wattage_readout: motion
                                     .wattage
                                     .map(|_| motion.wattage_tick.value()),
-                                cap: None,
+                                cap: panel_open.then_some(value),
                                 counter: None,
                                 watt_colour: "none".to_string(),
-                                growth: 0.0,
-                                ring_fill: 1.0,
+                                growth,
+                                ring_fill: 1.0 - growth,
                                 level_fade: Vec::new(),
                             }));
                         }
@@ -832,10 +1388,10 @@ impl StripState {
                             let temp = motion.temp.map(|_| motion.temp_tick.value());
                             visual = Some(LiveVisual::Step(StepSample {
                                 key: "performance".to_string(),
-                                steps: Vec::new(),
-                                display: 0.0,
-                                growth: 0.0,
-                                ring_fill: 1.0,
+                                steps: self.step_emojis("performance"),
+                                display: step_display,
+                                growth,
+                                ring_fill: 1.0 - growth,
                                 skip_step0: false,
                                 spin_index: None,
                                 spin_angle: 0.0,
@@ -852,11 +1408,11 @@ impl StripState {
                     "media" if !self.media.no_player && sample.available => {
                         visual = Some(LiveVisual::Step(StepSample {
                             key: "media".to_string(),
-                            steps: Vec::new(),
-                            display: 0.0,
-                            growth: 0.0,
-                            ring_fill: 1.0,
-                            skip_step0: false,
+                            steps: self.step_emojis("media"),
+                            display: step_display,
+                            growth,
+                            ring_fill: 1.0 - growth,
+                            skip_step0: true,
                             spin_index: None,
                             spin_angle: 0.0,
                             glyph_reveal: StepGlyphReveal::Curved,
@@ -864,6 +1420,22 @@ impl StripState {
                                 progress: self.media.progress_at(self.now_ms),
                                 player: self.media.player.clone(),
                                 playing: self.media.playing,
+                            },
+                        }));
+                    }
+                    "power" if panel_open => {
+                        visual = Some(LiveVisual::Step(StepSample {
+                            key: "power".to_string(),
+                            steps: self.step_emojis("power"),
+                            display: step_display,
+                            growth,
+                            ring_fill: 1.0 - growth,
+                            skip_step0: false,
+                            spin_index: None,
+                            spin_angle: 0.0,
+                            glyph_reveal: StepGlyphReveal::Curved,
+                            icon: StepIcon::Power {
+                                uptime: self.uptime.clone(),
                             },
                         }));
                     }
@@ -881,6 +1453,8 @@ impl StripState {
                     visual,
                     live,
                     appear,
+                    panel_open,
+                    growth,
                 }
             })
             .collect()
@@ -982,6 +1556,16 @@ impl StripHost {
     /// True when the domain travels over the session applets socket.
     pub fn is_session_domain(domain: &str) -> bool {
         SESSION_SOCKET_DOMAINS.contains(&domain)
+    }
+}
+
+/// Power applet step to the logind action name.
+pub fn power_action_for_step(step: usize) -> &'static str {
+    match step {
+        0 => "sleep",
+        1 => "hibernate",
+        2 => "reboot",
+        _ => "shutdown",
     }
 }
 
@@ -1670,5 +2254,115 @@ mod tests {
             .map(|cell| cell.appear)
             .unwrap();
         assert_eq!(settled, 1.0);
+    }
+
+    #[test]
+    fn strip_pointer_opens_power_and_brightness_panels_and_returns_actions() {
+        let config = DockConfig::default();
+        let applets: Vec<String> = [
+            "battery",
+            "performance",
+            "media",
+            "volume",
+            "brightness",
+            "power",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut state = StripState::new(&applets);
+        state.set_config(config.clone());
+        state.set_now_ms(1_000);
+        state.set_battery_state(60.0, "Discharging", None);
+        state.set_sample_ready("performance", true);
+        state.set_performance_ram(40.0);
+        state.set_brightness_state(70.0);
+        state.set_media_state(MediaStripState {
+            no_player: false,
+            playing: true,
+            player: "mpv".into(),
+            length_us: 1_000_000,
+            ..MediaStripState::default()
+        });
+        state.set_volume_state(true, 40.0, false, "speaker");
+        assert_eq!(
+            state.visible_names(),
+            vec![
+                "battery".to_string(),
+                "performance".to_string(),
+                "media".to_string(),
+                "volume".to_string(),
+                "brightness".to_string(),
+                "power".to_string(),
+            ]
+        );
+        let width = 1440.0;
+        let height = 900.0;
+        let margin = 8.0;
+        let geometry = dock_geometry("bottom-middle", &config.layout);
+        let icon_size = config.layout.icon_size;
+        let spacing = config.layout.spacing;
+        let (origin_x, origin_y) = state.strip_origin(width, height, margin);
+        let visible = state.visible_names();
+        let slot_of = |name: &str| {
+            let index = visible
+                .iter()
+                .position(|candidate| candidate == name)
+                .unwrap();
+            index as f64 * (icon_size + spacing)
+        };
+        let disc_point = |name: &str| {
+            Point::new(
+                origin_x + slot_of(name) + icon_size / 2.0,
+                origin_y + (config.layout.pill_height - icon_size) + icon_size / 2.0,
+            )
+        };
+        let power = disc_point("power");
+        assert_eq!(
+            state.hit_applet(power, width, height, margin),
+            Some("power".to_string())
+        );
+        assert!(state.pointer_press(power, width, height, margin, false));
+        assert_eq!(state.panel.as_deref(), Some("power"));
+        let release = state.pointer_release(power, width, height, margin);
+        assert!(release.handled);
+        assert!(release.action.is_none());
+
+        let shutdown_y = origin_y + value_to_icon_centre_local(&config, &geometry, 3.0, 0.0, 3.0);
+        let shutdown = Point::new(power.x, shutdown_y);
+        assert!(state.pointer_press(shutdown, width, height, margin, false));
+        let release = state.pointer_release(shutdown, width, height, margin);
+        assert_eq!(release.action, Some(StripAction::Power("shutdown".into())));
+        assert_eq!(state.selected_step("power"), Some(3));
+
+        let brightness = disc_point("brightness");
+        assert!(state.pointer_press(brightness, width, height, margin, false));
+        assert_eq!(state.panel.as_deref(), Some("brightness"));
+        let release = state.pointer_release(brightness, width, height, margin);
+        assert!(release.action.is_none());
+        let target_y = origin_y + value_to_icon_centre_local(&config, &geometry, 60.0, 0.0, 100.0);
+        let target = Point::new(brightness.x, target_y);
+        assert!(state.pointer_press(target, width, height, margin, false));
+        let release = state.pointer_release(target, width, height, margin);
+        match release.action {
+            Some(StripAction::Brightness(value)) => assert!((value - 60.0).abs() <= 1.0),
+            other => panic!("expected brightness action, got {other:?}"),
+        }
+        assert!(
+            state
+                .render_cells()
+                .iter()
+                .any(|cell| cell.name == "brightness" && cell.panel_open)
+        );
+    }
+
+    fn value_to_icon_centre_local(
+        config: &DockConfig,
+        geometry: &tinshell_dock::layout::DockGeometry,
+        value: f64,
+        min: f64,
+        max: f64,
+    ) -> f64 {
+        tinshell_dock::panels::value_to_icon_centre_y(config, geometry, value, min, max)
     }
 }
