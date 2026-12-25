@@ -1056,10 +1056,19 @@ Dock and applets:
   profile, Wi-Fi, Bluetooth) run on background worker threads with cached
   values, request coalescing and completion notification so host ticks do not
   wait on subprocesses. Wi-Fi and Bluetooth mutation calls return pending
-  immediately and deliver final results through action-result events. BlueZ
-  agent registration and the Wi-Fi scan cache run on background workers.
-  Screengrab publishes recording and show-dock state, `startRecording` returns
-  a bool result, and dock reports start failure and restores its visibility.
+  immediately and deliver final results through action-result events;
+  `setBluetoothEnabled` queues each toggle on the Bluetooth worker and reports
+  `bluetoothActionResult` with `action: "setEnabled"`, the requested `enabled`
+  value and the provider result. BlueZ agent registration and the Wi-Fi scan
+  cache run on background workers. Screengrab publishes recording and
+  show-dock state, `startRecording` returns a bool result, and dock reports
+  start failure and restores its visibility.
+- Bluetooth toggles: selecting the on or off step holds the intended power
+  state while the background mutation is in flight, ignores stale cached
+  status polls and mismatched pushed status events until a matching pushed
+  status confirms the new state, and rolls back to the real backend state with
+  the mutation error on failure; rapid repeated toggles queue as separate
+  mutations and settle on the last selection.
 - Overflow mode changes end an active reveal session. Fan-out entries fade out
   in place and queue their appear at the new layout slot after staying entries
   and the overflow icon glide, so mode switches never cross painted applets or

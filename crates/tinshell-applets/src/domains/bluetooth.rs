@@ -167,7 +167,7 @@ pub fn clean_dbus_error(message: &str) -> String {
 pub trait BluetoothProvider: Send {
     fn adapter_exists(&mut self) -> bool;
     fn is_enabled(&mut self) -> bool;
-    fn set_enabled(&mut self, on: bool);
+    fn set_enabled(&mut self, on: bool) -> BluetoothActionResult;
     fn any_connected(&mut self) -> bool;
     fn list_devices(&mut self) -> Vec<BluetoothDevice>;
     fn adapter_discovering(&mut self) -> bool;
@@ -284,9 +284,9 @@ impl BluetoothProvider for SystemBluetoothProvider {
         .unwrap_or(false)
     }
 
-    fn set_enabled(&mut self, on: bool) {
+    fn set_enabled(&mut self, on: bool) -> BluetoothActionResult {
         let value = if on { "true" } else { "false" };
-        let _ = run_bounded(
+        busctl_action(run_bounded(
             "busctl",
             &[
                 "set-property",
@@ -298,7 +298,7 @@ impl BluetoothProvider for SystemBluetoothProvider {
                 value,
             ],
             2000,
-        );
+        ))
     }
 
     fn any_connected(&mut self) -> bool {
@@ -356,10 +356,8 @@ impl BluetoothProvider for SystemBluetoothProvider {
     fn unregister_agent(&mut self) {}
 }
 
-fn bluez_call(path: &str, iface: &str, method: &str, args: &[&str]) -> BluetoothActionResult {
-    let mut argv: Vec<&str> = vec!["call", BLUEZ, path, iface, method];
-    argv.extend_from_slice(args);
-    match run_bounded("busctl", &argv, 5000) {
+fn busctl_action(result: std::io::Result<super::fs::CommandOutput>) -> BluetoothActionResult {
+    match result {
         Ok(output) if output.success => BluetoothActionResult::ok(),
         Ok(output) => {
             let text = if !output.stderr.is_empty() {
@@ -371,6 +369,12 @@ fn bluez_call(path: &str, iface: &str, method: &str, args: &[&str]) -> Bluetooth
         }
         Err(error) => BluetoothActionResult::err(clean_dbus_error(&error.to_string())),
     }
+}
+
+fn bluez_call(path: &str, iface: &str, method: &str, args: &[&str]) -> BluetoothActionResult {
+    let mut argv: Vec<&str> = vec!["call", BLUEZ, path, iface, method];
+    argv.extend_from_slice(args);
+    busctl_action(run_bounded("busctl", &argv, 5000))
 }
 
 /// One incoming BlueZ agent method call.
@@ -697,7 +701,10 @@ enum BtDone {
     Discovering(bool),
     AdapterExists(bool),
     Action(BluetoothActionResult),
-    None,
+    SetEnabled {
+        enabled: bool,
+        result: BluetoothActionResult,
+    },
 }
 
 struct BtJobResult {
@@ -762,8 +769,14 @@ impl BackgroundBluetooth {
                             BtDone::AdapterExists(provider.adapter_exists()),
                         ),
                         BtJob::SetEnabled(on) => {
-                            provider.set_enabled(on);
-                            ("setEnabled", BtDone::None)
+                            let result = provider.set_enabled(on);
+                            (
+                                "setEnabled",
+                                BtDone::SetEnabled {
+                                    enabled: on,
+                                    result,
+                                },
+                            )
                         }
                         BtJob::StartDiscovery => {
                             ("startDiscovery", BtDone::Action(provider.start_discovery()))
@@ -815,7 +828,7 @@ impl BackgroundBluetooth {
     }
 
     fn queue(&mut self, op: &'static str, job: BtJob) {
-        if self.pending.insert(op) {
+        if op == "setEnabled" || self.pending.insert(op) {
             let _ = self.sender.send(job);
         }
     }
@@ -934,6 +947,22 @@ fn to_value<T: Serialize>(value: T, member: &str) -> Result<Value, AppletError> 
     })
 }
 
+fn action_result_value(
+    result: BluetoothActionResult,
+    action: &str,
+    enabled: Option<bool>,
+) -> Value {
+    let mut value =
+        to_value(result, "bluetoothActionResult").unwrap_or_else(|_| json!({"ok": false}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("action".to_string(), Value::String(action.to_string()));
+        if let Some(enabled) = enabled {
+            object.insert("enabled".to_string(), Value::Bool(enabled));
+        }
+    }
+    value
+}
+
 fn string_arg(args: &[Value], index: usize, name: &str) -> Result<String, AppletError> {
     args.get(index)
         .and_then(Value::as_str)
@@ -1043,19 +1072,19 @@ impl Domain for BluetoothDomain {
                     events.push(DomainEvent::new("adapterExists", Value::Bool(exists)));
                 }
                 BtDone::Action(result) => {
-                    let mut value = to_value(result, "bluetoothActionResult")
-                        .unwrap_or_else(|_| json!({"ok": false}));
-                    if let Some(object) = value.as_object_mut() {
-                        object.insert("action".to_string(), Value::String(op.to_string()));
-                    }
-                    events.push(DomainEvent::new("bluetoothActionResult", value));
+                    events.push(DomainEvent::new(
+                        "bluetoothActionResult",
+                        action_result_value(result, op, None),
+                    ));
                     background.refresh();
                 }
-                BtDone::None => {
-                    if op == "setEnabled" {
-                        background.queue("adapterExists", BtJob::AdapterExists);
-                        background.refresh();
-                    }
+                BtDone::SetEnabled { enabled, result } => {
+                    events.push(DomainEvent::new(
+                        "bluetoothActionResult",
+                        action_result_value(result, "setEnabled", Some(enabled)),
+                    ));
+                    background.queue("adapterExists", BtJob::AdapterExists);
+                    background.refresh();
                 }
             }
         }
@@ -1118,11 +1147,11 @@ impl Domain for BluetoothDomain {
                     });
                 };
                 if let Some(state) = self.inline() {
-                    state.provider.set_enabled(on);
-                } else {
-                    self.background().queue("setEnabled", BtJob::SetEnabled(on));
+                    let result = state.provider.set_enabled(on);
+                    return Ok(action_result_value(result, "setEnabled", Some(on)));
                 }
-                Ok(Value::Null)
+                self.background().queue("setEnabled", BtJob::SetEnabled(on));
+                Ok(json!({"ok": true, "pending": true, "action": "setEnabled", "enabled": on}))
             }
             "bluetoothStatus" => {
                 if let Some(state) = self.inline() {
@@ -1268,6 +1297,7 @@ mod tests {
         connected: bool,
         devices: Vec<BluetoothDevice>,
         discovering: bool,
+        toggle_error: Option<String>,
         log: Vec<String>,
     }
 
@@ -1278,9 +1308,13 @@ mod tests {
         fn is_enabled(&mut self) -> bool {
             self.enabled
         }
-        fn set_enabled(&mut self, on: bool) {
+        fn set_enabled(&mut self, on: bool) -> BluetoothActionResult {
             self.log.push(format!("enabled={on}"));
+            if let Some(error) = &self.toggle_error {
+                return BluetoothActionResult::err(error.clone());
+            }
             self.enabled = on;
+            BluetoothActionResult::ok()
         }
         fn any_connected(&mut self) -> bool {
             self.connected
@@ -1662,7 +1696,9 @@ mod tests {
         fn is_enabled(&mut self) -> bool {
             self.status.lock().unwrap().enabled
         }
-        fn set_enabled(&mut self, _on: bool) {}
+        fn set_enabled(&mut self, _on: bool) -> BluetoothActionResult {
+            BluetoothActionResult::ok()
+        }
         fn any_connected(&mut self) -> bool {
             self.status.lock().unwrap().connected
         }
@@ -1779,6 +1815,66 @@ mod tests {
     }
 
     #[test]
+    fn background_toggle_actions_allow_repeats_and_report_enabled_state() {
+        use std::time::{Duration, Instant};
+        let path = test_store_path("toggle-repeat");
+        let store_dir = path.parent().unwrap().to_path_buf();
+        let mut domain =
+            BluetoothDomain::with_background_provider(Box::new(FakeBluetooth::default()), path);
+        assert_eq!(
+            domain.call("setBluetoothEnabled", &[json!(true)]).unwrap()["pending"],
+            json!(true)
+        );
+        assert_eq!(
+            domain.call("setBluetoothEnabled", &[json!(false)]).unwrap()["pending"],
+            json!(true)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut results: Vec<(bool, bool)> = Vec::new();
+        while results.len() < 2 && Instant::now() < deadline {
+            for event in domain.take_events() {
+                if event.member == "bluetoothActionResult" && event.value["action"] == "setEnabled"
+                {
+                    results.push((
+                        event.value["ok"].as_bool().unwrap_or(false),
+                        event.value["enabled"].as_bool().unwrap_or(false),
+                    ));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(results, vec![(true, true), (true, false)]);
+
+        let fail_path = test_store_path("toggle-fail");
+        let fail_dir = fail_path.parent().unwrap().to_path_buf();
+        let mut failing = BluetoothDomain::with_background_provider(
+            Box::new(FakeBluetooth {
+                toggle_error: Some("adapter busy".to_string()),
+                ..FakeBluetooth::default()
+            }),
+            fail_path,
+        );
+        failing.call("setBluetoothEnabled", &[json!(true)]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut failure: Option<Value> = None;
+        while failure.is_none() && Instant::now() < deadline {
+            for event in failing.take_events() {
+                if event.member == "bluetoothActionResult" && event.value["action"] == "setEnabled"
+                {
+                    failure = Some(event.value);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failure = failure.expect("setEnabled failure result");
+        assert_eq!(failure["ok"], json!(false));
+        assert_eq!(failure["enabled"], json!(true));
+        assert_eq!(failure["error"], json!("adapter busy"));
+        let _ = std::fs::remove_dir_all(&store_dir);
+        let _ = std::fs::remove_dir_all(&fail_dir);
+    }
+
+    #[test]
     fn scripted_bluez_signal_refreshes_background_status() {
         use std::sync::Arc;
         use std::sync::Mutex;
@@ -1797,7 +1893,9 @@ mod tests {
             fn is_enabled(&mut self) -> bool {
                 self.0.lock().unwrap().enabled
             }
-            fn set_enabled(&mut self, _on: bool) {}
+            fn set_enabled(&mut self, _on: bool) -> BluetoothActionResult {
+                BluetoothActionResult::ok()
+            }
             fn any_connected(&mut self) -> bool {
                 self.0.lock().unwrap().connected
             }

@@ -4982,6 +4982,189 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_toggle_keeps_pending_state_and_ignores_stale_status() {
+        let mut script = ScriptBackend::new();
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+        script.set("adapterExists", serde_json::json!(true));
+        script.set("adapterDiscovering", serde_json::json!(false));
+        script.set("isBluetoothEnabled", serde_json::json!(false));
+        script.set("bluetoothEnabledStore.get", serde_json::json!(false));
+        script.set("listBluetoothDevices", serde_json::json!([]));
+        script.set(
+            "setBluetoothEnabled",
+            serde_json::json!({"ok": true, "pending": true, "action": "setEnabled"}),
+        );
+        let mut app = app("bt-toggle-bounce");
+        app.backend = script.backend(&[(
+            "bluetooth",
+            &[
+                "bluetoothStatus",
+                "adapterExists",
+                "adapterDiscovering",
+                "isBluetoothEnabled",
+                "bluetoothEnabledStore.get",
+                "bluetoothEnabledStore.set",
+                "setBluetoothEnabled",
+                "listBluetoothDevices",
+            ],
+        )]);
+        hold_all_poll_deadlines(&mut app, 30_000);
+        app.models.bluetooth.enabled = false;
+        app.models.bluetooth.hidden = true;
+        app.models.bluetooth.restore_settled = true;
+
+        // Off -> on: the immediate stale poll must not snap the applet back.
+        app.run_step_action("bluetooth", 1, 100);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        assert!(app.models.bluetooth.enabled);
+        assert!(!app.models.bluetooth.hidden);
+        assert_eq!(app.models.bluetooth.step.target, 1.0);
+
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+        app.tick(200);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        assert!(app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.step.target, 1.0);
+        let config = app.typed_config.clone();
+        app.models
+            .refresh_group(&mut app.backend, &config, "bluetooth", 250, None, None);
+        assert!(app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "setEnabled", "enabled": true}),
+        );
+        app.tick(300);
+        assert!(app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+        app.tick(350);
+        assert!(app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        app.tick(400);
+        assert!(app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, None);
+        assert_eq!(app.models.bluetooth.pending_toggle_previous, None);
+
+        // On -> off: stale true values must not snap the applet back either.
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        app.run_step_action("bluetooth", 0, 500);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        assert!(app.models.bluetooth.hidden);
+        assert_eq!(app.models.bluetooth.step.target, 0.0);
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        app.tick(550);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "setEnabled", "enabled": false}),
+        );
+        app.tick(600);
+        assert!(!app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+        app.tick(650);
+        assert!(!app.models.bluetooth.enabled);
+        assert_eq!(app.models.bluetooth.pending_toggle, None);
+        script.set(
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+
+        // Rapid repeat clicks keep the latest desired state and ignore the
+        // earlier mutation result and status events.
+        let before_repeat = script.calls_for("setBluetoothEnabled");
+        app.run_step_action("bluetooth", 1, 700);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        assert!(app.models.bluetooth.enabled);
+        app.run_step_action("bluetooth", 0, 710);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        assert!(script.calls_for("setBluetoothEnabled") >= before_repeat + 2);
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "setEnabled", "enabled": true}),
+        );
+        app.tick(750);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": true, "connected": false}),
+        );
+        app.tick(800);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(false));
+        assert!(!app.models.bluetooth.enabled);
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": true, "action": "setEnabled", "enabled": false}),
+        );
+        app.tick(850);
+        script.push(
+            "bluetooth",
+            "bluetoothStatus",
+            serde_json::json!({"enabled": false, "connected": false}),
+        );
+        app.tick(900);
+        assert_eq!(app.models.bluetooth.pending_toggle, None);
+        assert!(!app.models.bluetooth.enabled);
+
+        // A failed mutation rolls back to the real backend state and keeps
+        // the existing error text.
+        app.run_step_action("bluetooth", 1, 1000);
+        assert_eq!(app.models.bluetooth.pending_toggle, Some(true));
+        assert!(app.models.bluetooth.enabled);
+        script.push(
+            "bluetooth",
+            "bluetoothActionResult",
+            serde_json::json!({"ok": false, "error": "adapter busy", "action": "setEnabled", "enabled": true}),
+        );
+        app.tick(1050);
+        assert_eq!(app.models.bluetooth.pending_toggle, None);
+        assert!(!app.models.bluetooth.enabled);
+        assert!(app.models.bluetooth.hidden);
+        assert_eq!(
+            app.models.bluetooth.menu_error.as_deref(),
+            Some("adapter busy")
+        );
+    }
+
+    #[test]
     fn battery_store_events_refresh_cap_before_poll_deadline() {
         let mut script = ScriptBackend::new();
         script.set(

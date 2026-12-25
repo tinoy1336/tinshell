@@ -295,6 +295,18 @@
 - Screengrab hover glow: screengrab settings option rows set the hovered row
   flag for every clickable row, and pointer hover routes every settings option.
   Crate tests cover row flags, pixel changes and pointer motion per row.
+- Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
+  power state while the background mutation is in flight, ignore stale cached
+  status polls and mismatched pushed status events until a matching pushed
+  status confirms the new state, and roll back to the real backend state with
+  the mutation error on failure; rapid repeated toggles queue as separate
+  mutations and settle on the last selection. `setBluetoothEnabled` queues each
+  toggle on the Bluetooth worker and reports `bluetoothActionResult` with
+  `action: "setEnabled"`, the requested `enabled` value and the provider
+  result. Crate tests cover off-to-on, on-to-off, stale events and polls,
+  repeated toggles and failure rollback
+  (`bluetooth_toggle_keeps_pending_state_and_ignores_stale_status`,
+  `background_toggle_actions_allow_repeats_and_report_enabled_state`).
 - Notes editor interaction fixes: clicks use the Pango trailing edge so clicking
   past the last glyph places the caret at end-of-text, double-click within
   400 ms selects the word under the pointer, typing and edits autoscroll the

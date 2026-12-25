@@ -857,6 +857,8 @@ pub struct BluetoothLive {
     pub pending_action: Option<String>,
     pub pending_path: Option<String>,
     pub pending_then_connect: bool,
+    pub pending_toggle: Option<bool>,
+    pub pending_toggle_previous: Option<bool>,
     pub menu_error: Option<String>,
     pub we_started_discovery: bool,
 }
@@ -877,6 +879,8 @@ impl Default for BluetoothLive {
             pending_action: None,
             pending_path: None,
             pending_then_connect: false,
+            pending_toggle: None,
+            pending_toggle_previous: None,
             menu_error: None,
             we_started_discovery: false,
         }
@@ -884,6 +888,47 @@ impl Default for BluetoothLive {
 }
 
 impl BluetoothLive {
+    /// Apply a status value unless a pending toggle still holds a different
+    /// state. Only a pushed status event confirms and clears the pending
+    /// toggle; ordinary polls never do.
+    pub fn apply_status(&mut self, value: &Value, confirm_toggle: bool) -> bool {
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            if let Some(desired) = self.pending_toggle {
+                if enabled != desired {
+                    return false;
+                }
+                if confirm_toggle {
+                    self.pending_toggle = None;
+                    self.pending_toggle_previous = None;
+                }
+            }
+            self.enabled = enabled;
+        }
+        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
+            self.connected = connected;
+        }
+        true
+    }
+
+    pub fn accept_enabled(&mut self, enabled: bool) -> bool {
+        if let Some(desired) = self.pending_toggle
+            && enabled != desired
+        {
+            return false;
+        }
+        self.enabled = enabled;
+        true
+    }
+
+    pub fn rollback_toggle(&mut self) -> Option<bool> {
+        self.pending_toggle = None;
+        let previous = self.pending_toggle_previous.take();
+        if let Some(previous) = previous {
+            self.enabled = previous;
+        }
+        previous
+    }
+
     pub fn menu_view(&self) -> crate::menu::BluetoothMenuView {
         crate::menu::BluetoothMenuView {
             enabled: self.enabled,
@@ -2289,12 +2334,7 @@ impl LiveModels {
 
     fn refresh_bluetooth(&mut self, backend: &mut Backend, config: &DockConfig, now: f64) {
         if let AppletEnvelope::Ok(value) = backend.call("bluetooth", "bluetoothStatus", &[]) {
-            if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
-                self.bluetooth.enabled = enabled;
-            }
-            if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
-                self.bluetooth.connected = connected;
-            }
+            let _ = self.bluetooth.apply_status(&value, false);
         }
         if let Some(discovering) = call_bool(backend, "bluetooth", "adapterDiscovering", &[]) {
             self.bluetooth.discovering = discovering;
@@ -2357,12 +2397,7 @@ impl LiveModels {
 
     /// Apply a pushed Bluetooth status without another backend query.
     pub fn apply_bluetooth_status_update(&mut self, value: &Value, config: &DockConfig, now: f64) {
-        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
-            self.bluetooth.enabled = enabled;
-        }
-        if let Some(connected) = value.get("connected").and_then(Value::as_bool) {
-            self.bluetooth.connected = connected;
-        }
+        let _ = self.bluetooth.apply_status(value, true);
         self.finish_bluetooth_refresh(config, now);
     }
 
@@ -2411,7 +2446,9 @@ impl LiveModels {
         self.bluetooth.adapter_exists = Some(exists);
         if !exists {
             self.bluetooth.restore_settled = true;
-            self.bluetooth.enabled = false;
+            if self.bluetooth.pending_toggle.is_none() {
+                self.bluetooth.enabled = false;
+            }
             self.bluetooth.connected = false;
             self.finish_bluetooth_refresh(config, now);
             return;
@@ -2460,6 +2497,33 @@ impl LiveModels {
             .get("error")
             .and_then(Value::as_str)
             .map(str::to_string);
+        if action == "setEnabled" {
+            let reported = value.get("enabled").and_then(Value::as_bool);
+            if let Some(desired) = self.bluetooth.pending_toggle {
+                if reported.is_some_and(|enabled| enabled != desired) {
+                    return;
+                }
+                if ok {
+                    if let Some(enabled) = reported {
+                        self.bluetooth.enabled = enabled;
+                    }
+                    self.bluetooth.menu_error = None;
+                    self.finish_bluetooth_refresh(config, now);
+                } else {
+                    self.bluetooth.rollback_toggle();
+                    self.bluetooth.menu_error =
+                        Some(error.unwrap_or_else(|| "Bluetooth toggle failed".into()));
+                    self.refresh_bluetooth(backend, config, now);
+                }
+                return;
+            }
+            if !ok {
+                self.bluetooth.menu_error =
+                    Some(error.unwrap_or_else(|| "Bluetooth toggle failed".into()));
+            }
+            self.refresh_bluetooth(backend, config, now);
+            return;
+        }
         let pending_path = self.bluetooth.pending_path.take();
         let then_connect = std::mem::take(&mut self.bluetooth.pending_then_connect);
         self.bluetooth.pending_action = None;
@@ -2538,8 +2602,9 @@ impl LiveModels {
 
     /// Refresh Bluetooth menu data from the backend.
     pub fn refresh_bluetooth_menu(&mut self, backend: &mut Backend) {
-        self.bluetooth.enabled =
-            call_bool(backend, "bluetooth", "isBluetoothEnabled", &[]).unwrap_or(false);
+        if let Some(enabled) = call_bool(backend, "bluetooth", "isBluetoothEnabled", &[]) {
+            let _ = self.bluetooth.accept_enabled(enabled);
+        }
         if !self.bluetooth.enabled {
             self.bluetooth.discovering = false;
             self.bluetooth.devices.clear();
@@ -2793,7 +2858,18 @@ pub fn execute_step_action(
         "bluetooth" => match step {
             0 | 1 => {
                 let enable = step == 1;
-                let _ = backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enable)]);
+                if models.bluetooth.pending_toggle == Some(enable) {
+                    return;
+                }
+                if models.bluetooth.pending_toggle.is_none() {
+                    models.bluetooth.pending_toggle_previous = Some(models.bluetooth.enabled);
+                }
+                models.bluetooth.pending_toggle = Some(enable);
+                models.bluetooth.enabled = enable;
+                models.bluetooth.menu_error = None;
+                models.finish_bluetooth_refresh(config, now);
+                let result =
+                    backend.call("bluetooth", "setBluetoothEnabled", &[Value::Bool(enable)]);
                 let _ = backend.call(
                     "bluetooth",
                     "bluetoothEnabledStore.set",
@@ -2802,6 +2878,19 @@ pub fn execute_step_action(
                         Value::Bool(enable),
                     ],
                 );
+                if !crate::app::action_is_pending(&result) {
+                    let (ok, error) = crate::app::connect_result(result);
+                    if ok {
+                        models.bluetooth.pending_toggle = None;
+                        models.bluetooth.pending_toggle_previous = None;
+                        models.finish_bluetooth_refresh(config, now);
+                    } else {
+                        models.bluetooth.rollback_toggle();
+                        models.bluetooth.menu_error =
+                            Some(error.unwrap_or_else(|| "Bluetooth toggle failed".into()));
+                        models.refresh_bluetooth(backend, config, now);
+                    }
+                }
             }
             2 => {
                 if models.bluetooth.enabled {

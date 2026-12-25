@@ -139,6 +139,16 @@ Verification run results:
   hovered flag and tracks the row hit geometry. Tests:
   `tinshell-dock/src/menu.rs::screengrab_settings_every_option_glows_on_hover`
   and `tinshell-dock/src/host.rs::screengrab_settings_pointer_hover_tracks_every_option_row`.
+- Bluetooth toggle bounce: dock Bluetooth step selections hold the intended
+  power state while the mutation is in flight, ignore stale cached status polls
+  and mismatched pushed status events until a matching pushed status confirms
+  the new state, roll back to the real backend state with the mutation error on
+  failure, and queue rapid repeated toggles as separate mutations settling on
+  the last selection; `setBluetoothEnabled` queues each toggle and emits
+  `bluetoothActionResult` with `action: "setEnabled"`, the requested `enabled`
+  value and the provider result. Tests:
+  `tinshell-dock/src/app.rs::bluetooth_toggle_keeps_pending_state_and_ignores_stale_status`
+  and `tinshell-applets/src/domains/bluetooth.rs::background_toggle_actions_allow_repeats_and_report_enabled_state`.
 - Notes editor interaction fixes: clicks map through wrapped layout and clamped
   scroll with Pango's trailing edge, double-click selects a word, edits
   autoscroll the caret into the viewport, unfocused notes draw no caret, the
@@ -719,7 +729,7 @@ Remaining live gaps:
 | Applet: keyboard | Show-mode step, layout cycle step, on-screen keyboard toggle, disabled gate state. | in-progress |
 | Applet: lockSession | Sleep inhibit toggle with logind fd and restore, notifications toggle, lock, logout actions, step menu rows. | in-progress |
 | Applet: power | Uptime disc readout, sleep, hibernate, restart and shutdown step selector, logind confirmation and denial handling. | in-progress |
-| Applet backend domains | Battery, bluetooth, brightness, CPU, fs, media window, MPRIS, network, power, power profile, power-supply events, screengrab, screengrab naming, system, tablet, TLP, volume, wifi and workspaces domains with the same members and error envelope. Domain watchers and background workers queue updates and set the shared backend wake flag; Wi-Fi and Bluetooth mutations return pending immediately and deliver final results through action-result events; screengrab publishes recording and show-dock state. | done |
+| Applet backend domains | Battery, bluetooth, brightness, CPU, fs, media window, MPRIS, network, power, power profile, power-supply events, screengrab, screengrab naming, system, tablet, TLP, volume, wifi and workspaces domains with the same members and error envelope. Domain watchers and background workers queue updates and set the shared backend wake flag; Wi-Fi and Bluetooth mutations return pending immediately and deliver final results through action-result events; `setBluetoothEnabled` queues each toggle and emits `bluetoothActionResult` with action `setEnabled`, the requested enabled value and the provider result; screengrab publishes recording and show-dock state. | done |
 | Applet backend socket | Unix socket `/run/tinshell/applets.sock` in `/run/tinshell` mode 2750, group `tinshell-greeter`, new tinshell v2 typed framing in place of the old line protocol, request ids and hello version equivalent, owner-only mutators and stores, member token resolution, group exception for brightness write, every in-repo caller updated. | in-progress |
 
 ## Commands
