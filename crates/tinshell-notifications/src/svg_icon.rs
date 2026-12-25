@@ -455,7 +455,7 @@ pub fn draw_header_icon(canvas: &Canvas, rect: Rect, icon: &HeaderIcon) {
     match icon {
         HeaderIcon::Svg(svg) => draw_icon(canvas, rect, svg),
         HeaderIcon::Raster(path) => {
-            if let Ok(surface) = tinshell_ui::image::load_still_capped(path, 36, 36) {
+            if let Ok(surface) = crate::image_cache::load_still_capped(path, 36, 36) {
                 let width = f64::from(surface.width());
                 let height = f64::from(surface.height());
                 let side = width.min(height);

@@ -12,6 +12,7 @@ pub mod config;
 pub mod daemon;
 pub mod fixture;
 pub mod identity;
+mod image_cache;
 pub mod notifd;
 pub mod parity;
 pub mod persistence;

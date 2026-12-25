@@ -847,7 +847,10 @@ Notifications:
   rendered centre frames are cached by visual state so repeated hover motion
   reuses pixels, and cards outside the list viewport are skipped. Icon-theme
   lookups index each theme once and cache results and GTK icon resources, with
-  the theme index prewarmed after mount.
+  the theme index prewarmed after mount. Popup body images and raster header
+  icons decode through a per-thread bounded LRU cache keyed by path, cap
+  dimensions, file length and modification time, so repeated paint frames reuse
+  the decoded surface.
 
 Promptd:
 

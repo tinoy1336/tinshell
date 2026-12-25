@@ -500,7 +500,7 @@ impl PopupSurfaceState {
             if self.image_sources.get(&entry.id).map(String::as_str) == Some(path) {
                 continue;
             }
-            match tinshell_ui::image::load_still_capped(Path::new(path), cap, cap) {
+            match crate::image_cache::load_still_capped(Path::new(path), cap, cap) {
                 Ok(surface) => {
                     self.image_sources.insert(entry.id, path.to_string());
                     self.image_sizes.insert(

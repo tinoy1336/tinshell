@@ -651,7 +651,7 @@ pub(crate) fn draw_card_layer_with(
             Paint::new(1.0, 1.0, 1.0, 0.18),
         );
         if let Some(path) = image_path
-            && let Ok(surface) = tinshell_ui::image::load_still_capped(
+            && let Ok(surface) = crate::image_cache::load_still_capped(
                 path,
                 (style.thumbnail_size * 2.0) as i32,
                 (style.thumbnail_size * 2.0) as i32,
@@ -1185,7 +1185,7 @@ pub(crate) fn centre_card_with_actions(
     };
     if let Some(path) = image {
         let rect = Rect::new(36.0, y + 38.0, 48.0, 48.0);
-        if let Ok(surface) = tinshell_ui::image::load_still_capped(path, 96, 96) {
+        if let Ok(surface) = crate::image_cache::load_still_capped(path, 96, 96) {
             let cr = canvas.context();
             let _ = cr.save();
             canvas.gsk_rounded_rect_path(rect, CornerRadii::uniform(24.0));

@@ -321,6 +321,10 @@
   lines off the corners. Regression test
   `selection_fill_clips_to_card_rounded_path_and_edge_inset` covers the corner,
   both edge insets and interior selection paint.
+- Notifications image cache: decoded popup body images and raster header icons
+  are cached per thread in a bounded LRU keyed by path, cap dimensions, file
+  length and modification time (16 entries, 32 MiB). Crate tests cover cache
+  hits, stale-identity replacement and LRU eviction.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
