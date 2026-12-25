@@ -14,6 +14,47 @@
   previews (7 slice clocks and `files-card-default`). Ten live popup references
   under `harness/expected/v1/notifications-popup-live-*.png` are crate
   reference tests outside the manifest counts.
+- Tooling speedups: development builds use line-table-only debug info and no
+  dependency debuginfo, the eight testless CLI binaries skip test harnesses,
+  shellcheck runs in bounded parallel batches of eight with deterministic
+  reporting, and the build stamp includes project and user cargo config files.
+- Shared window sizing core: layer windows report content-derived extents via
+  `window_content_extent` and `window_content_generation`; the bridge resizes in
+  place, preserves dirty frames until configure, and stages margins, input and
+  blur regions with the new-size buffer. XDG card windows keep pinned and
+  configure sizing. Hit regions carry `CursorRole` through `pointer_cursor` and
+  `wp_cursor_shape_v1`, and wheel routing uses `HitMap::scroll_target`.
+- Dock menus size their layer from content, clear empty input regions, paint no
+  scrollbars, align right-hand values on one advance edge, brighten hovered
+  status labels without pinning toggle rows active, and keep menu-pinned panels
+  open across hover while clearing stale hover state after menu close. Dock
+  output events reflow logical geometry for rotated transforms, move mode
+  resets offsets, output selection prefers the origin output, vertical docks
+  stack the capture overlay, and lockSession inhibit toggles hold optimistic
+  intent until pushed confirmation or rollback.
+- Notes image copy/paste renders block lines `![alt](relative-path)` while
+  text-only Pango output stays unchanged. Images live in a sibling
+  `<note-stem>.assets/` sidecar with content-hash names, prune cleanup without
+  symlink following, undo-safe asset retention, and save-as/named-save export
+  copying with rewritten relative links. Clipboard image paste and copy use a
+  production-only bounded adapter with development isolation refusal and
+  fake-backed tests.
+- Notifications resolve centre group headers from the representative entry
+  icon metadata, shrink exiting popup layer height, input and blur regions with
+  the frame content, and drop collapsed centre retained height when children
+  change. Launcher layout and paint derive card and viewport height from
+  content and retarget height on results, pending glyph, config and width
+  changes.
+- Consumer app sizing: annotate editors and portal choosers adopt compositor
+  Configure extents in place, clipboard pickers derive monitor dimensions from
+  output logical size, files clamps render width to the configured window and
+  routes wheel scrolling through rows, keyboard anchors input regions to the
+  configured surface, and files and portal request ew-resize over preview
+  dividers.
+- Greeter strip pointer and touch input opens and drives applet panels, polls
+  the live sysfs charge threshold before the store with verified gliding
+  updates, resets power action slots on panel close, and holds lockSession
+  inhibit intent until pushed confirmation or failure rollback.
 - `<instance> debug frames [seconds] [window-label-prefix]` measures one
   configured window on demand through the host IPC path. It defaults to 5 s and
   caps at 60 s, forces repaints at the fastest output refresh during a bounded

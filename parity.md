@@ -680,6 +680,12 @@ Portal, notes, files, annotate and media (11 rows):
   `tinshell-notes/src/render.rs::render_png_is_deterministic_and_restoring_draws_nothing`,
   `scrolled_selection_and_revealed_states_render_distinct_deterministic_pngs`
   and `tinshell-notes/src/editor.rs::typing_tracks_history_and_throttled_save_writes_content_and_chain`.
+- `notes-image-paste`: v1 `apps/notes/Note.tsx` has no block image rendering
+  or image clipboard flow; v2-only. Tests:
+  `tinshell-notes/src/images.rs::parser_recognises_only_exact_image_lines`,
+  `tinshell-notes/src/render.rs::image_block_layout_paints_fits_width_and_missing_falls_back`
+  and
+  `tinshell-notes/src/app.rs::image_paste_copy_cut_delete_and_text_precedence_use_injected_clipboard`.
 - `files-loading`: v1 `apps/files/window.tsx` enumerates directories directly
   with no loading view. v2 tests:
   `tinshell-files/src/reference_tests.rs::captured_files_window_scenarios_match_v1_reference_pixels`.

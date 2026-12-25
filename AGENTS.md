@@ -281,6 +281,20 @@ paths, names or machine state.
   keyboard, launcher, notifications, clipboard, promptd, polkit, portal and
   greeter implement `WindowApplication`. Notes, files, annotate and media
   expose last-window unload signals.
+- `WindowApplication::window_content_extent` reports a content-derived logical
+  extent for layer windows from layout computed without the current allocation.
+  The bridge reconciles Some axes into the layer spec in place, keeps the old
+  frame and dirty state while a layer resize waits for configure, and replays
+  the dirty frame when the extent settles. Host layer resizes stage new
+  margins, input and blur regions and commit them with the new-size buffer.
+  `window_content_generation` and `render_window_generation` invalidate cached
+  frames on extent or generation changes. XDG card windows keep their pinned
+  and compositor-configure sizing and ignore reported content extents.
+- Hit regions carry a `CursorRole`. `WindowApplication::pointer_cursor` selects
+  the role per window and `WindowPresenter::set_pointer_cursor` forwards it;
+  the Wayland host binds optional `wp_cursor_shape_manager_v1`, tracks the
+  `wl_pointer` enter serial, sends `set_shape` on role changes or enter and
+  resets default on leave, with a no-op fallback when the global is absent.
 - `CommandRegistry<S>` registers longest-prefix command routes with a function
   pointer per route. `Service<S>` handles `Call::Invoke`, `Ping`,
   `ListNamespaces`, `LazyStatus` and `Quit` and sends replies through IPC.
@@ -299,10 +313,13 @@ paths, names or machine state.
 - `UiStyle::from_theme` maps theme values to widget colours, radii and text
   sizes. `geometry`, `layout::Column` and `layout::Row` place widgets in
   logical pixels. `geometry::input_region` converts rectangles to `RectI`
-  input regions.
-- `HitMap` stores ordered interactive regions in topmost-last order.
-  `UiInput::dispatch` routes pointer hover, press, release, click, scroll and
-  key events and drives focus. Touch motion never updates pointer hover.
+  input regions, and `Size::content_extent` rounds a content layout `Size`
+  into a whole logical-pixel `tinshell_window::ContentExtent`.
+- `HitMap` stores ordered interactive regions in topmost-last order, exposes
+  `scroll_target` for the topmost scrollable region under the pointer and
+  carries a `CursorRole` per region. `UiInput::dispatch` routes pointer hover,
+  press, release, click, scroll and key events and drives focus. Touch motion
+  never updates pointer hover.
 - `text`, `icon`, `button`, `row`, `scroll`, `menu`, `text_input`, `text_buffer`
   and `popup` provide the shared widgets and placement arithmetic.
   `ScrollState` exposes offset clamping, visible row ranges and scrollbar thumb
@@ -831,7 +848,9 @@ Clipboard:
   selection, text through `wl-copy` or image bytes from its stored blob, and
   records the claim fingerprint so the watcher ignores the echo; history and
   pins are left unchanged. Development deployments skip the restore and run no
-  `wl-copy`.
+  `wl-copy`. Clipboard picker layout consumes `OutputEvent` logical output
+  dimensions (mode or physical divided by scale) for monitor width and max
+  height, replacing the 1280x800 fallback defaults.
 
 Notifications:
 
@@ -850,9 +869,10 @@ Notifications:
   Header icons resolve `app_icon` then `desktop_entry` as files or theme icons,
   with the missing-image fallback for unresolved names and the generic
   executable fallback with no name; symbolic fallback renders in `#bebebe` and
-  raster icons clip to a circle. The ten live popup reference images cover
-  no-icon, desktop-entry, theme-icon, image, actions, wrapped-body,
-  long-summary, wrapped-action and hover-close states.
+  raster icons clip to a circle. Centre group headers resolve the
+  representative entry's `app_icon` then `desktop_entry` through the same
+  header-icon helper as cards, with `image-missing` for unresolved names and
+  the generic executable fallback when both are empty.
   Non-blocking session-bus reads buffer partial messages across polls, and
   method replies set the destination header. Popup enter and exit transitions
   and exit collapse advance on frame deadlines, and the app exposes its next
@@ -863,7 +883,13 @@ Notifications:
   the theme index prewarmed after mount. Popup body images and raster header
   icons decode through a per-thread bounded LRU cache keyed by path, cap
   dimensions, file length and modification time, so repeated paint frames reuse
-  the decoded surface.
+  the decoded surface. Exiting popup cards shrink their slots while remaining
+  cards reflow to the top; the popup layer height, input region and rounded
+  blur region follow the current frame content, so a collapsing card never
+  holds full-layer space or blurs vacated pixels. Collapsed centre groups keep
+  their mapped height only while their children are unchanged; a child add,
+  remove or content change clears retained height so the centre resizes
+  immediately to current content.
 
 Promptd:
 
@@ -913,6 +939,10 @@ Portal:
   chooser syncs preview settings before render. The preview stores the decoded
   `Rc<ImageSurface>` with its path, length and modification time identity, so
   rendering reuses it without a per-selection PNG encode or per-frame decode.
+  Chooser windows adopt compositor Configure width and height in place for
+  layout, rendering, pointer hit testing and cursor roles while the pinned map
+  spec keeps defaultWidth and defaultHeight; the preview divider requests
+  ew-resize while hovered or dragging.
 
 Launcher:
 
@@ -928,6 +958,14 @@ Launcher:
   live emoji glyphs cap at the full-row size for the configured columns so fewer
   recents, first-row and selected cells never enlarge the colour bitmap strike;
   captured launcher fixtures keep the v1 reference glyph painting.
+- Launcher card height and internal layout derive from current content at the
+  configured card width, capped by `listHeight` and `grid.visibleRows`, not
+  from the allocated surface height. Results, pending glyph, config and width
+  changes retarget the height animation; `window_content_extent` reports the
+  current animated height axis while the binding keeps pinned width, and
+  `window_content_generation` invalidates frames when visible content changes
+  without changing the extent. Rendering at a stale larger allocation paints
+  only the content card, leaving no stale panel space.
 
 Notes, files, annotate and media:
 
@@ -947,6 +985,21 @@ Notes, files, annotate and media:
   preserve horizontal offset across wraps and paragraph boundaries. Selection
   fill is clipped per line to the card rounded-rect path and a 4 px inset from
   the card edge, keeping highlighted lines off the corners.
+- Notes images: a line whose trimmed content is exactly `![alt](relative-path)`
+  renders as a block image; text-only notes keep the existing Pango layout.
+  Pasted image bytes are saved in a sibling `<note-stem>.assets/` directory
+  under content-hash names with atomic writes, and markdown links use
+  percent-encoded relative paths. Missing, corrupt, oversized or escaping
+  image targets fall back to literal markdown text. `storage.maxFiles` pruning
+  removes a note's sidecar without following symlinks; deleted tokens keep
+  assets for undo until prune or delete. Paste is text-first and reads an image
+  only when no `text/plain` is offered through a production-only bounded
+  `wl-paste`/`wl-copy` adapter; development identities refuse image clipboard
+  access and log `tinshell-notes: image clipboard disabled
+  (development-isolation)`. Copy and Cut write image bytes only for an exact
+  image block selection; mixed or text selections copy markdown text. Save-as
+  and Ctrl+S to a named target copy referenced assets beside the target and
+  rewrite links.
 - Files: older async enumeration cannot overwrite a newer view; directory
   monitors are cancelled on destroy; reveal selects after listing. The monitor
   polls on a bounded interval, snapshots directory and child metadata to catch
@@ -958,9 +1011,11 @@ Notes, files, annotate and media:
   width to the card minimum rather than the initial configured width, so
   shrinking repaints at the configured extent. Regression test:
   `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
-  The preview stores the decoded `Rc<ImageSurface>` keyed on the entry's path,
-  size and modification time, so frames reuse it without a PNG encode or decode
-  and a changed entry replaces it.
+  Wheel scrolling routes through the listing's scrollable hit region so rows
+  never swallow the wheel, and the preview divider requests ew-resize during
+  hover and drag. The preview stores the decoded `Rc<ImageSurface>` keyed on
+  the entry's path, size and modification time, so frames reuse it without a
+  PNG encode or decode and a changed entry replaces it.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.
@@ -975,6 +1030,9 @@ Notes, files, annotate and media:
   matrix, and the CPU fallback uses the same Cairo matrix and filter.
 - Annotate: every open maps one window and registers one editor; every close
   path restores the registry and window list; invalid paths mount nothing.
+  Editor windows adopt `WindowEvent::Configure` width and height in place for
+  rendering, layout, hit testing and popovers while keeping the pinned card
+  window spec stable.
 
 Greeter:
 
@@ -1014,7 +1072,13 @@ Greeter:
   settled. Battery threshold and system uptime are polled locally so the
   battery and power panels show real values. The strip battery slider reads the
   charge threshold over 0-100 in 5-point steps with default 100, not the pack
-  percentage. Closed power cells render uptime text through the shared
+  percentage. Battery threshold polling reads the live sysfs charge threshold
+  first, then the charge-cap store, and marks the slider cap verified only
+  after a successful read; the default 100 stays unverified with no cap band,
+  and external threshold changes glide on the strip like the dock. Power action
+  options hold the open panel slot only while open; closing the panel returns
+  the disc to its resting slot instead of latching the last action. Closed
+  power cells render uptime text through the shared
   `StepIcon::Power` step sample (shutdown glyph when uptime is unreadable)
   instead of the logout fallback glyph. Preview login and lock fixtures pin
   deterministic uptime `1h` and show the uptime power cell. Regression tests:
@@ -1028,6 +1092,8 @@ Greeter:
   `tinshell-greeter/src/app.rs::strip_pointer_open_schedules_strip_frame_deadlines_and_settles`
   and
   `tinshell-greeter/src/app.rs::window_pointer_events_drive_strip_panels_and_keep_card_clicks`.
+  Additional strip regressions cover battery threshold gliding and unverified
+  defaults, and live sysfs threshold reads over stale store values.
 - Login success kills the greeter compositor tree in order so the last frame
   stays until the session paints.
 
@@ -1151,10 +1217,39 @@ Dock and applets:
   row, so row highlight and muted right-hand status labels track the same row
   hit geometry as clicks; hovered non-active rows paint muted status labels in
   the menu text colour, active rows keep their active paint, and inline entry
-  rows brighten only their right-aligned value. Save folder renders at the emoji
-  label size, matching the v1 reference. A wifi, bluetooth or capture panel
+  rows brighten only their right-aligned value. Inline entry labels such as
+  Save folder paint at the menu font size. A wifi, bluetooth or capture panel
   pinned by its open menu ignores hover switching to another applet until that
-  menu closes.
+  menu closes; hover routing still updates the hovered applet and closing the
+  menu clears the stale hover target and pointer sample so the next motion
+  opens it without a leave and re-enter.
+- Dock menus scroll with the wheel without painting a scrollbar track or thumb,
+  and their right-hand values align on one logical advance edge across status
+  labels and inline entries. The menu layer extent is content-driven through
+  `WindowApplication::window_content_extent`: open menus fit their measured
+  panel within the configured maximum, and closed or empty menus shrink to 1x1
+  with an empty input region. Panel sync updates the extent, input region and
+  `window_content_generation` together through the shared bridge resize
+  staging.
+- The screengrab disc stays on its default slot after an action option click,
+  sits on the recording glyph while recording is active, and holds the settings
+  slot while `ScreengrabSettings` is open; closing the menu returns it to the
+  recording or default slot. Dock lockSession and power action clicks leave the
+  step disc at its default slot, while the active lockSession inhibit glyph
+  stays on slot 0. LockSession Sleep selection toggles the inhibit glyph
+  optimistically and holds the desired state until a matching pushed
+  `isInhibitActive` confirms it; stale polls and mismatched pushes are ignored
+  while pending, a failed acquire rolls back to the confirmed state, and rapid
+  repeat toggles keep the latest intent.
+- Dock output events recompute pill row offsets, layer specs, capture region
+  and menu or overlay geometry from logical output size, including rotated and
+  flipped transforms, while keeping the persisted dock position unchanged.
+  Move mode resets drag and snap offsets to the current placement when the
+  logical screen size changes. Output selection prefers the layout origin, then
+  largest logical area, then lowest id, and falls back on removal. Vertical dock
+  positions stack the screengrab overlay buttons vertically inside the logical
+  screen. Fractional-scale arithmetic uses `logical_output_size_at_scale` when
+  a fractional scale is available; `OutputInfo.scale` is still integer-only.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
   rebase after a missed frame deadline, matching the v1 smoother frame callback
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143
@@ -1198,7 +1293,10 @@ Keyboard and installer:
 - `keyboard.enabled` defaults to false in config defaults and the keyboard gate
   starts disabled.
 - The keyboard app consumes the shared tablet helper stream and releases its
-  subscription when disabled.
+  subscription when disabled. Keyboard resize bindings keep the input region on
+  the currently configured surface until Configure settles a new frame height,
+  then anchor the region to the configured panel; taller configured surfaces
+  offset pointer and touch coordinates by the panel top.
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
 
@@ -1281,7 +1379,13 @@ while building and writing the release stamp and binary artifacts;
 current sources. Run `scripts/build-all.sh` before installing. Release
 binaries are stale when their stamp no longer matches the tree.
 `scripts/check-paths.py` checks tracked text files for checkout location and
-portability hits and reports stale allowlist entries.
+portability hits and reports stale allowlist entries. Development builds use
+`[profile.dev] debug = "line-tables-only"` with
+`[profile.dev.package."*"] debug = false`; the eight `tinshell-cli` binaries set
+`test = false`; `scripts/check-scripts.sh` runs shellcheck in bounded parallel
+batches of eight with deterministic script-order reporting; and
+`scripts/build_stamp.py` also stamps `.cargo/config.toml` and the invoking
+user's cargo config as `user-cargo-config.toml` when present.
 
 `scripts/check-palette.sh` runs `tinshell-palette` from `TINSHELL_BIN_DIR`,
 target/release or target/debug; it exits 2 when no binary exists.
