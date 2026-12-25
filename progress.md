@@ -288,6 +288,10 @@
   `SWEEP_GAP_MS` (250 ms) with movement opens the crossed applet immediately
   instead of waiting the 60 ms tap guard. Crate tests cover gap leave/enter
   crossing and the bare-enter delay.
+- Bluetooth volume colour: the volume domain reads the sink node's `device.id`
+  device properties (`device.bus`, `device.form-factor`) so Bluetooth sinks map
+  to `volumeByType.bluetooth` blue. Crate tests cover parser and classifier
+  shapes, the volume applet ring and the overflow dial transient.
 
 ## Remaining gaps
 

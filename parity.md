@@ -127,6 +127,14 @@ Verification run results:
   without the tap-guard deadline, while a bare enter still waits 60 ms. Test:
   `tinshell-dock/src/input.rs`
   `gap_leave_enter_crossing_opens_each_applet_immediately`.
+- Bluetooth volume colour: the volume domain resolves the sink class from the
+  `device.id` device properties (`device.bus`, `device.form-factor`) so
+  Bluetooth sinks map to `volumeByType.bluetooth` blue. Tests:
+  `tinshell-applets/src/domains/volume.rs`
+  `bluetooth_sink_node_resolves_device_bus_for_ring_colour`,
+  `tinshell-applets/src/applets/volume.rs::ring_colour_uses_kind_entry_or_base`
+  and
+  `tinshell-dock/src/app.rs::overflow_volume_transient_uses_bluetooth_ring_colour`.
 - `tinshell-dock` and `tinshell-app` frame tests cover the top-right compact to
   revealed hover sequence, layer extent and painted right edge, v1 fan-out
   timeline, unique consecutive frames, layer start-margin staging, and XDG

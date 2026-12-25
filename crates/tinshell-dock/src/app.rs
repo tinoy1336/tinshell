@@ -4237,6 +4237,49 @@ mod tests {
     }
 
     #[test]
+    fn overflow_volume_transient_uses_bluetooth_ring_colour() {
+        let mut app = app("clock-bluetooth-colour");
+        app.apply_overflow_mode(OverflowMode::Hide);
+        app.apply_volume_state(
+            &VolumeState {
+                available: true,
+                volume: 40.0,
+                muted: false,
+                kind: SpeakerKind::Bluetooth,
+            },
+            0.0,
+        );
+        app.seed_clock_lanes();
+        app.update_clock_readouts(0);
+        let update = BackendUpdate {
+            domain: "volume".to_string(),
+            member: "volumeState".to_string(),
+            value: serde_json::json!({
+                "available": true,
+                "volume": 70.0,
+                "muted": false,
+                "kind": "bluetooth"
+            }),
+        };
+        app.apply_backend_update(&update, 500);
+        app.update_clock_readouts(500);
+        let transient = app
+            .clock_lanes
+            .transient
+            .as_ref()
+            .expect("volume transient");
+        let colours = &app.typed_config.appearance.ring_colours;
+        assert_eq!(
+            transient.colour,
+            colours.volume_by_type.get("bluetooth").copied().unwrap()
+        );
+        assert_ne!(
+            transient.colour,
+            colours.volume_by_type.get("speaker").copied().unwrap()
+        );
+    }
+
+    #[test]
     fn overflow_readout_updates_continuously_for_rapid_volume_and_brightness_events() {
         let time = DialTime::fixed(10, 30, 0);
         for mode in [OverflowMode::Hide, OverflowMode::Auto] {

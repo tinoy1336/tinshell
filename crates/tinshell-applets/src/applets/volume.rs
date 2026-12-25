@@ -291,6 +291,10 @@ mod tests {
         let map = default_volume_by_type();
         let base = base_volume_ring_colour();
         assert_eq!(
+            volume_ring_colour(SpeakerKind::Bluetooth, base, &map),
+            Paint::new(0.54, 0.71, 0.97, 1.0)
+        );
+        assert_eq!(
             volume_ring_colour(SpeakerKind::Usb, base, &map),
             Paint::new(1.0, 0.62, 0.15, 1.0)
         );
@@ -303,9 +307,12 @@ mod tests {
             volume_ring_colour(SpeakerKind::Bluetooth, base, &empty),
             base
         );
-        assert_eq!(
-            volume_ring_colour(SpeakerKind::Speaker, base, &map),
-            Paint::new(0.45, 0.78, 0.45, 1.0)
+        let speaker = volume_ring_colour(SpeakerKind::Speaker, base, &map);
+        assert_eq!(speaker, Paint::new(0.45, 0.78, 0.45, 1.0));
+        assert_ne!(
+            volume_ring_colour(SpeakerKind::Bluetooth, base, &map),
+            speaker,
+            "bluetooth keeps the blue ring instead of the wired speaker green"
         );
     }
 

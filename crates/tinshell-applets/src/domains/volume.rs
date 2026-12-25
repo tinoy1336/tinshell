@@ -125,25 +125,56 @@ pub fn parse_wpctl_volume(output: &str) -> Option<(f64, bool)> {
     Some((level, muted))
 }
 
-/// Extract bus and form factor values from `wpctl inspect` output.
-pub fn parse_wpctl_inspect(output: &str) -> (String, String) {
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
+fn parse_wpctl_properties(output: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
     for line in output.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         values.insert(
-            key.trim().to_string(),
+            key.trim().trim_start_matches('*').trim().to_string(),
             value.trim().trim_matches('"').to_string(),
         );
     }
+    values
+}
+
+/// Extract bus and form factor values from `wpctl inspect` output.
+pub fn parse_wpctl_inspect(output: &str) -> (String, String) {
+    let values = parse_wpctl_properties(output);
     let bus = values.get("device.bus").cloned().unwrap_or_default();
     let form_factor = values
-        .get("device.form_factor")
+        .get("device.form-factor")
+        .or_else(|| values.get("device.form_factor"))
         .or_else(|| values.get("form_factor"))
         .cloned()
         .unwrap_or_default();
     (bus, form_factor)
+}
+
+/// Device id carried by a sink node's `wpctl inspect` output.
+pub fn parse_wpctl_device_id(output: &str) -> Option<String> {
+    parse_wpctl_properties(output)
+        .get("device.id")
+        .filter(|id| !id.is_empty())
+        .cloned()
+}
+
+/// Resolve the sink class from a node inspect output and its device output.
+fn classify_sink_inspect(
+    node_output: &str,
+    mut device_output: impl FnMut(&str) -> Option<String>,
+) -> SpeakerKind {
+    if let Some(id) = parse_wpctl_device_id(node_output)
+        && let Some(output) = device_output(&id)
+    {
+        let (bus, form_factor) = parse_wpctl_inspect(&output);
+        if !bus.is_empty() || !form_factor.is_empty() {
+            return classify_output(&bus, &form_factor);
+        }
+    }
+    let (bus, form_factor) = parse_wpctl_inspect(node_output);
+    classify_output(&bus, &form_factor)
 }
 
 fn read_sink() -> VolumeState {
@@ -156,16 +187,21 @@ fn read_sink() -> VolumeState {
     let Some((raw_level, muted)) = parse_wpctl_volume(&get.stdout) else {
         return no_sink_state();
     };
-    let (bus, form_factor) = match run_bounded("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"], 1000)
-    {
-        Ok(inspect) if inspect.success => parse_wpctl_inspect(&inspect.stdout),
-        _ => (String::new(), String::new()),
+    let node_output = match run_bounded("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"], 1000) {
+        Ok(inspect) if inspect.success => inspect.stdout,
+        _ => String::new(),
     };
+    let kind = classify_sink_inspect(&node_output, |id| {
+        match run_bounded("wpctl", &["inspect", id], 1000) {
+            Ok(inspect) if inspect.success => Some(inspect.stdout),
+            _ => None,
+        }
+    });
     VolumeState {
         available: true,
         volume: ((raw_level * 100.0).round()).clamp(0.0, 100.0),
         muted,
-        kind: classify_output(&bus, &form_factor),
+        kind,
     }
 }
 
@@ -502,6 +538,32 @@ mod tests {
         let (bus, form) = parse_wpctl_inspect("  form_factor = \"phone\"\n");
         assert_eq!(bus, "");
         assert_eq!(form, "phone");
+        let (bus, form) = parse_wpctl_inspect(
+            "id 83\n  device.form-factor = \"headphone\"\n  device.bus = \"bluetooth\"\n",
+        );
+        assert_eq!(bus, "bluetooth");
+        assert_eq!(form, "headphone");
+        assert_eq!(
+            parse_wpctl_device_id("id 52\n  * device.id = \"83\"\n"),
+            Some("83".to_string())
+        );
+    }
+
+    #[test]
+    fn bluetooth_sink_node_resolves_device_bus_for_ring_colour() {
+        let node = "id 52, type PipeWire:Interface:Node\n  * device.id = \"83\"\n    device.api = \"bluez5\"\n    media.class = \"Audio/Sink\"\n";
+        let device = "id 83, type PipeWire:Interface:Device\n  * device.bus = \"bluetooth\"\n    device.form-factor = \"headphone\"\n";
+        assert_eq!(
+            classify_sink_inspect(node, |id| (id == "83").then(|| device.to_string())),
+            SpeakerKind::Bluetooth
+        );
+        assert_eq!(classify_sink_inspect(node, |_| None), SpeakerKind::Speaker);
+        assert_eq!(
+            classify_sink_inspect("id 9\n  * device.id = \"12\"\n", |_| Some(
+                "id 12\n  device.bus = \"usb\"\n  device.form_factor = \"speaker\"\n".into()
+            )),
+            SpeakerKind::Usb
+        );
     }
 
     #[test]

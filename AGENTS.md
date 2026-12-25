@@ -1041,6 +1041,10 @@ Dock and applets:
   same-length zero reference, so digit ink width changes do not move the
   readout between values; other glyphs keep Cairo ink centring. Regression
   test: `tinshell-draw/src/lib.rs::digit_readout_origin_stays_equal_across_glyph_ink_widths`.
+  The volume domain resolves the sink class from the sink node's `device.id`
+  and `wpctl inspect <id>` properties (`device.bus`, `device.form-factor`),
+  falling back to the node properties, so Bluetooth sinks map to
+  `volumeByType.bluetooth` blue instead of the speaker green.
 - `ValueTick` and `RingSmoother` advance one eased frame per host tick and
   rebase after a missed frame deadline, matching the v1 smoother frame callback
   instead of catching up multiple steps in one tick. A 40 to 70 walk takes 143
