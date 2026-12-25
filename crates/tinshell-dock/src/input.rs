@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use tinshell_ui::InputSource;
+use tinshell_window::{InputRegion, RectI};
 
 use crate::config::DockConfig;
 use crate::layout::Axis;
@@ -423,6 +424,49 @@ impl SurfaceRouter {
 
     pub fn capture_region(&self, row: &DockRow, config: &DockConfig) -> CaptureRegion {
         compile_capture_region(&self.capture_shapes(row, config), self.axes)
+    }
+
+    /// Input region for the pill: capture shapes plus the inter-applet gaps so
+    /// gaps swallow pointer and touch events without producing applet hits.
+    pub fn input_region(&self, row: &DockRow, config: &DockConfig) -> InputRegion {
+        let mut region = self.capture_region(row, config).input_region();
+        if self.ghosted {
+            return region;
+        }
+        let size = config.layout.icon_size;
+        let thickness = size.round() as i32;
+        let height = config.layout.pill_height;
+        let flush = if row.geometry().grow_dir < 0 {
+            (height - size).round() as i32
+        } else {
+            0
+        };
+        let mut spans: Vec<(i32, i32)> = row
+            .entries()
+            .iter()
+            .filter(|entry| Self::entry_visible(entry))
+            .map(|entry| {
+                let start = (entry.slot - self.band_start).round() as i32;
+                (start, start + thickness)
+            })
+            .collect();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            let gap_start = pair[0].1;
+            let gap_end = pair[1].0;
+            if gap_end <= gap_start {
+                continue;
+            }
+            match row.geometry().grow_axis {
+                Axis::Y => {
+                    region.add(RectI::new(gap_start, flush, gap_end - gap_start, thickness));
+                }
+                Axis::X => {
+                    region.add(RectI::new(flush, gap_start, thickness, gap_end - gap_start));
+                }
+            }
+        }
+        region
     }
 
     pub fn capture_at(
@@ -1064,6 +1108,63 @@ mod tests {
             devices.classify(Some(7), InputSource::Pointer, false),
             InputSource::Pointer
         );
+    }
+
+    #[test]
+    fn surface_input_region_absorbs_inter_applet_gaps_without_hits() {
+        let (config, row, router) = row_fixture();
+        let icon_size = config.layout.icon_size;
+        let slot = row.entry("volume").unwrap().slot - router.band_start;
+        let min_slot = row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+            .map(|entry| entry.slot - router.band_start)
+            .fold(f64::INFINITY, f64::min);
+        let gap_x = min_slot + icon_size + config.layout.spacing / 2.0;
+        let cy = config.layout.pill_height - icon_size / 2.0;
+        let (captured_gap, hit_gap) = router.capture_at(&row, &config, gap_x, cy);
+        assert!(!captured_gap);
+        assert_eq!(hit_gap, None);
+        assert!(!router.capture_region(&row, &config).contains(gap_x, cy));
+
+        let input = router.input_region(&row, &config);
+        let gap_ix = gap_x.floor() as i32;
+        let cy_i = cy.floor() as i32;
+        assert!(input.contains(gap_ix, cy_i));
+        assert!(input.contains(gap_ix, (cy - icon_size / 2.0 + 1.0) as i32));
+        assert!(input.contains(gap_ix, (cy + icon_size / 2.0 - 1.0) as i32));
+        assert!(!input.contains(gap_ix, 10));
+        let corner = ((slot + 2.0) as i32, (cy - icon_size / 2.0 + 2.0) as i32);
+        assert!(!input.contains(corner.0, corner.1));
+        assert!(input.contains((slot + icon_size / 2.0) as i32, cy_i));
+
+        let vertical = DockRow::with_applets(
+            config.clone(),
+            vec!["volume".into(), "wifi".into()],
+            "left-middle",
+            OverflowMode::Show,
+            1440.0,
+            900.0,
+        );
+        let mut vertical = vertical;
+        vertical.initial_layout();
+        let axes = CaptureAxes::from_geometry(vertical.geometry());
+        let mut vrouter = SurfaceRouter::new(axes);
+        vrouter.attach(&vertical, &config, 0.0);
+        let v_min = vertical
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+            .map(|entry| entry.slot - vrouter.band_start)
+            .fold(f64::INFINITY, f64::min);
+        let v_gap_y = v_min + icon_size + config.layout.spacing / 2.0;
+        let v_cx = icon_size / 2.0;
+        let (v_captured, v_hit) = vrouter.capture_at(&vertical, &config, v_cx, v_gap_y);
+        assert!(!v_captured);
+        assert_eq!(v_hit, None);
+        let v_input = vrouter.input_region(&vertical, &config);
+        assert!(v_input.contains(v_cx.floor() as i32, v_gap_y.floor() as i32));
     }
 
     #[test]

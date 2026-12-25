@@ -240,7 +240,7 @@ pub fn surface_input_region(
     row: &DockRow,
     config: &DockConfig,
 ) -> tinshell_window::InputRegion {
-    router.capture_region(row, config).input_region()
+    router.input_region(row, config)
 }
 
 #[cfg(test)]
@@ -353,11 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn input_region_wraps_capture_region() {
+    fn input_region_wraps_capture_region_and_absorbs_gaps() {
         let config = DockConfig::default();
         let mut row = DockRow::with_applets(
             config.clone(),
-            vec!["volume".into()],
+            vec!["volume".into(), "wifi".into()],
             "bottom-middle",
             OverflowMode::Show,
             1440.0,
@@ -372,6 +372,14 @@ mod tests {
         let cx = slot + config.layout.icon_size / 2.0;
         let cy = config.layout.pill_height - config.layout.icon_size / 2.0;
         assert!(region.contains(cx.round() as i32, cy.round() as i32));
+        let gap_x = row
+            .entries()
+            .iter()
+            .map(|entry| entry.slot - router.band_start)
+            .fold(f64::INFINITY, f64::min)
+            + config.layout.icon_size
+            + config.layout.spacing / 2.0;
+        assert!(region.contains(gap_x.floor() as i32, cy.floor() as i32));
         let corner_x = (cx - config.layout.icon_size / 2.0 + 2.0).round() as i32;
         let corner_y = (cy - config.layout.icon_size / 2.0 + 2.0).round() as i32;
         assert!(!region.contains(corner_x, corner_y));
