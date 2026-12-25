@@ -4,7 +4,7 @@
 
 - The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
   the shared crates, every app crate and the greeter. The workspace test suite
-  passes 2017 tests across 81 suites, with 3 harness crate tests.
+  passes 2020 tests across 81 suites, with 3 harness crate tests.
 - The pixel manifest holds 525 scenarios. 369 have committed reference images
   under `harness/expected/v1/` and 156 carry explicit non-captured dispositions:
   21 `covered-by-feature-test`, 134 `non-v1-parity`, 1 `v2-only` and 0
@@ -373,6 +373,18 @@
   f32 scale/origin matrix; the GPU pattern-matrix centre uses integer clipped
   painted extents so fractional destinations and clips match Cairo. Tests cover
   fractional and clipped still parity.
+- Dock applet step animation: clicks and drags settle through the shared
+  quad-in-out snap over `timing.stepSnap`, backend-driven option changes and
+  the off scan snap-back glide over `timing.externalChange`, a pending external
+  target waits for a snap commit and then glides from the committed option, and
+  pointer drags cancel an in-flight step animation. Wi-Fi and Bluetooth scan
+  actions no longer call `set_direct`, so a scan selection from off glides back
+  to the enabled option instead of snapping; keyboard and overflow `set_direct`
+  calls after the snap commit stay because they do not produce a visible snap.
+  Crate tests cover every applet's option steps, the pending external target
+  after a snap commit, drag cancellation and the off-to-scan glide for both
+  radios (dock 237 tests, 3 added); live visual confirmation of the Bluetooth
+  off to scan click path stays for the user.
 ## Remaining gaps
 
 - The production shell service was restarted onto the rebuilt release binaries
@@ -387,8 +399,8 @@
   (2.68-2.73% cgroup) and rchar 16.4-16.7 KB/s over two 60 s samples with no
   MPRIS player. Remaining live hand tests: volume and
   brightness drag smoothness and progressive lag, overflow click/drag and
-  hover-reveal auto collapse, A-to-B panel animations, notification popup
-  visual spacing/icon/close and click dismissal, sudo approval dialog in a
+  hover-reveal auto collapse, A-to-B panel animations, Bluetooth off to scan
+  disc glide, notification popup visual spacing/icon/close and click dismissal, sudo approval dialog in a
   fresh pi session, real PAM password authentication for promptd approval,
   greeter login and lock, system-bus polkit authentication, live synthetic
   pointer and keyboard delivery on the user session, and real production

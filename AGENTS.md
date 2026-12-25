@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2017 tests across 81 suites, with 3 harness crate tests.
+passes 2020 tests across 81 suites, with 3 harness crate tests.
 
 The pixel manifest holds 525 scenarios. 369 have committed reference images
 under `harness/expected/v1/`. The other 156 carry explicit dispositions: 21
@@ -1035,7 +1035,17 @@ Dock and applets:
   and expand with panel growth even when the selected circle stays on option 0
   or the continuous target equals the dock origin; the same-glyph option 0 keeps
   its glyph opaque while the ring animates, and reference frames keep the
-  legacy fill. Clock tick cross-fades
+  legacy fill. Applet option selection animates through the shared step
+  timeline: clicks and drags settle with quad-in-out snap over
+  `timing.stepSnap`, backend-driven option changes and an off scan snap-back
+  glide over `timing.externalChange`, a pending external target waits for a
+  snap commit and then glides from the committed option, and pointer drags
+  cancel an in-flight step animation. Regression tests:
+  `tinshell-dock/src/host.rs::all_applet_option_steps_animate_with_the_shared_eased_timeline`,
+  `tinshell-dock/src/host.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
+  and
+  `tinshell-dock/src/host.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`.
+  Clock tick cross-fades
   composite layer shadows and colours without an idle underlay on lit ticks.
   External openers, notifiers, route calls and hyprctl calls go through an
   injected runner, which tests replace with a recording fake. Status-driven

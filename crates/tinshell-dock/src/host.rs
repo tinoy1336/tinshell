@@ -1445,8 +1445,7 @@ impl DockApp {
                     count,
                 );
                 if let Some(step) = self.models.step_live_mut(other) {
-                    step.display = display.clamp(0.0, (count - 1) as f64);
-                    step.target = step.display;
+                    step.drag_to(display.clamp(0.0, (count - 1) as f64));
                 }
             }
         }
@@ -1532,7 +1531,6 @@ impl DockApp {
                 .round()
                 .clamp(0.0, (count - 1) as f64) as usize;
                 if let Some(step) = self.models.step_live_mut(other) {
-                    step.target = target as f64;
                     step.start_snap(target, now, config.timing.step_snap.max(0.0));
                 }
             }
@@ -1573,8 +1571,7 @@ impl DockApp {
             }
             other => {
                 if let Some(step) = self.models.step_live_mut(other) {
-                    step.display = drag.start_display;
-                    step.target = drag.start_display;
+                    step.drag_to(drag.start_display);
                 }
             }
         }
@@ -5024,6 +5021,174 @@ mod tests {
         assert!(app.live.panel.closing);
         app.tick(4820);
         assert!(!app.row.is_overflow_panel_open());
+    }
+
+    fn step_point(app: &DockApp, key: &str, step: f64) -> (f64, f64) {
+        let count = app.models.step_emojis(key, &app.typed_config).len();
+        let (x, _) = point_for(app, key);
+        let y = crate::applet_live::step_coord_for_value(
+            &app.typed_config,
+            app.row.geometry(),
+            step,
+            count,
+        );
+        (x, y)
+    }
+
+    #[test]
+    fn all_applet_option_steps_animate_with_the_shared_eased_timeline() {
+        let config = crate::config::DockConfig::default();
+        let models = crate::applet_live::LiveModels::new();
+        for key in [
+            "performance",
+            "media",
+            "wifi",
+            "bluetooth",
+            "screengrab",
+            "power",
+            "keyboard",
+            "lockSession",
+            "overflow",
+        ] {
+            let count = models.step_emojis(key, &config).len();
+            assert!(count >= 4, "{key} option count {count}");
+            for from in 0..count {
+                for to in 0..count {
+                    if from == to {
+                        continue;
+                    }
+                    let mut snapping = crate::applet_live::StepLive::new(from);
+                    snapping.start_snap(to, 1_000.0, config.timing.step_snap);
+                    assert_eq!(snapping.display, from as f64);
+                    let mid = 1_000.0 + config.timing.step_snap / 2.0;
+                    snapping.tick(mid, &config);
+                    let expected = (from as f64 + to as f64) / 2.0;
+                    assert!(
+                        (snapping.display - expected).abs() < 1e-9,
+                        "{key} snap {from}->{to} mid {}",
+                        snapping.display
+                    );
+                    assert!(snapping.is_animating(), "{key} snap {from}->{to} stopped");
+                    let commit = snapping.tick(1_000.0 + config.timing.step_snap, &config);
+                    assert_eq!(commit, Some(to));
+                    assert_eq!(snapping.display, to as f64);
+                    assert!(!snapping.is_animating());
+
+                    let mut external = crate::applet_live::StepLive::new(from);
+                    external.start_external(to, 1_000.0, config.timing.external_change);
+                    assert_eq!(external.display, from as f64);
+                    let mid = 1_000.0 + config.timing.external_change / 2.0;
+                    external.tick(mid, &config);
+                    assert!(
+                        (external.display - expected).abs() < 1e-9,
+                        "{key} external {from}->{to} mid {}",
+                        external.display
+                    );
+                    assert!(external.is_animating());
+                    let commit = external.tick(1_000.0 + config.timing.external_change, &config);
+                    assert_eq!(commit, None);
+                    assert_eq!(external.display, to as f64);
+                    assert!(!external.is_animating());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_external_target_glides_after_snap_commit_and_drag_cancels_animation() {
+        let config = crate::config::DockConfig::default();
+        let mut live = crate::applet_live::StepLive::new(0);
+        live.start_snap(2, 1_000.0, config.timing.step_snap);
+        live.start_external(0, 1_050.0, config.timing.external_change);
+        let commit = live.tick(1_000.0 + config.timing.step_snap, &config);
+        assert_eq!(commit, Some(2));
+        assert_eq!(live.display, 2.0);
+        assert!(live.is_animating(), "external return glide did not start");
+        live.tick(
+            1_000.0 + config.timing.step_snap + config.timing.external_change / 2.0,
+            &config,
+        );
+        assert!((live.display - 1.0).abs() < 1e-9);
+        live.tick(
+            1_000.0 + config.timing.step_snap + config.timing.external_change,
+            &config,
+        );
+        assert_eq!(live.display, 0.0);
+        assert!(!live.is_animating());
+
+        let mut dragged = crate::applet_live::StepLive::new(0);
+        dragged.start_snap(2, 1_000.0, config.timing.step_snap);
+        dragged.tick(1_075.0, &config);
+        dragged.drag_to(1.25);
+        assert_eq!(dragged.display, 1.25);
+        assert_eq!(dragged.target, 1.25);
+        assert!(!dragged.is_animating());
+        dragged.tick(1_125.0, &config);
+        assert_eq!(dragged.display, 1.25);
+    }
+
+    #[test]
+    fn bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping() {
+        for key in ["bluetooth", "wifi"] {
+            let mut app = volume_app(&format!("{key}-off-scan"));
+            app.sync_model_visibility();
+            app.tick(1_000);
+            pointer_enter(&mut app, key, 1_000);
+            app.tick(1_300);
+            assert_eq!(app.panel_hub.current(), Some(key));
+            let step = app.models.step_live(key).expect("step live");
+            assert_eq!(step.display, 0.0);
+            assert_eq!(step.target, 0.0);
+
+            let (x, y) = step_point(&app, key, 2.0);
+            send_pointer(
+                &mut app,
+                PointerKind::Press(PRIMARY_POINTER_BUTTON),
+                x,
+                y,
+                1_400,
+            );
+            send_pointer(
+                &mut app,
+                PointerKind::Release(PRIMARY_POINTER_BUTTON),
+                x,
+                y,
+                1_410,
+            );
+            let after_release = app.models.step_live(key).unwrap().display;
+            assert_eq!(after_release, 0.0, "{key}: release snapped the disc");
+            app.tick(1_485);
+            let mid_snap = app.models.step_live(key).unwrap().display;
+            assert!(
+                mid_snap > 0.0 && mid_snap < 2.0,
+                "{key}: off->scan snap jumped to {mid_snap}"
+            );
+            let commit_ms = 1_410 + app.typed_config.timing.step_snap as u64;
+            app.tick(commit_ms);
+            let committed = app.models.step_live(key).unwrap();
+            assert_eq!(committed.display, 2.0, "{key}: scan selection did not land");
+            assert_eq!(committed.target, 0.0);
+            assert!(
+                committed.is_animating(),
+                "{key}: off snap-back did not animate"
+            );
+            let mid_return_ms = commit_ms + app.typed_config.timing.external_change as u64 / 2;
+            app.tick(mid_return_ms);
+            let mid_return = app.models.step_live(key).unwrap().display;
+            assert!(
+                mid_return > 0.0 && mid_return < 2.0,
+                "{key}: scan->off return jumped to {mid_return}"
+            );
+            let done_ms = commit_ms + app.typed_config.timing.external_change as u64;
+            app.tick(done_ms);
+            let settled = app.models.step_live(key).unwrap();
+            assert_eq!(settled.display, 0.0, "{key}: off target did not settle");
+            assert_eq!(settled.target, 0.0);
+            assert!(
+                !settled.is_animating(),
+                "{key}: return glide did not finish"
+            );
+        }
     }
 
     #[test]

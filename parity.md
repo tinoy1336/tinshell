@@ -111,7 +111,7 @@ Verification run results:
 - `cargo clippy --offline --all-targets -- -D warnings`: exit 0.
 - `cargo check --offline --workspace --all-targets`: exit 0.
 - `cargo test --offline --workspace --no-fail-fast` with default parallel
-  execution: exit 0, 81 suites, 2017 tests passed, 0 failed.
+  execution: exit 0, 81 suites, 2020 tests passed, 0 failed.
 - `cargo test --offline --manifest-path harness/Cargo.toml`: exit 0, 3 passed.
 - `harness/tests/pixel-oracle.sh`: exit 0, `ORACLE PASS captured=369 passed=369 failed=0`.
 - `harness/tests/smoke.sh --v1-root "$TINSHELL_V1_ROOT"`: exit 0, 23
@@ -156,6 +156,18 @@ Verification run results:
   without closing, reselecting the active mode closes through `close_menu`, and
   settings step 3 closes through `close_menu`. Test:
   `tinshell-dock/src/host.rs::screengrab_panel_pins_with_its_menu_and_closes_animated`.
+- Dock applet step animation: clicks and drags settle through the shared
+  quad-in-out snap over `timing.stepSnap`, backend-driven option changes and
+  the off scan snap-back glide over `timing.externalChange`, a pending external
+  target waits for a snap commit and then glides from the committed option, and
+  pointer drags cancel an in-flight step animation. Wi-Fi and Bluetooth scan
+  actions no longer call `set_direct`, so a scan selection from off glides back
+  to the enabled option instead of snapping. Tests:
+  `tinshell-dock/src/host.rs::all_applet_option_steps_animate_with_the_shared_eased_timeline`,
+  `tinshell-dock/src/host.rs::pending_external_target_glides_after_snap_commit_and_drag_cancels_animation`
+  and
+  `tinshell-dock/src/host.rs::bluetooth_and_wifi_off_to_scan_glide_back_instead_of_snapping`
+  (dock 237 tests, applets 254 tests).
 - Notes editor interaction fixes: clicks map through wrapped layout and clamped
   scroll with Pango's trailing edge, double-click selects a word, edits
   autoscroll the caret into the viewport, unfocused notes draw no caret, the

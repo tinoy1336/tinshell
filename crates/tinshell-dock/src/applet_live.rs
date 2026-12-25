@@ -101,16 +101,25 @@ impl StepLive {
 
     pub fn start_external(&mut self, step: usize, now_ms: f64, dur_ms: f64) {
         let to = step as f64;
-        if (self.target - to).abs() < 0.001 {
-            return;
-        }
         // A pending snap keeps its commit; external changes wait for it.
         if self.anim.is_some_and(|anim| anim.commit) {
             self.target = to;
             return;
         }
+        let same_target = (self.target - to).abs() < 0.001;
         self.target = to;
-        if dur_ms <= 0.0 {
+        if same_target {
+            if self.anim.is_none() && (self.display - to).abs() > 0.001 {
+                self.start_external_glide(now_ms, dur_ms);
+            }
+            return;
+        }
+        self.start_external_glide(now_ms, dur_ms);
+    }
+
+    fn start_external_glide(&mut self, now_ms: f64, dur_ms: f64) {
+        let to = self.target;
+        if dur_ms <= 0.0 || !now_ms.is_finite() || (self.display - to).abs() <= 0.001 {
             self.display = to;
             self.anim = None;
             return;
@@ -144,6 +153,12 @@ impl StepLive {
     pub fn set_direct(&mut self, step: usize) {
         self.display = step as f64;
         self.target = step as f64;
+        self.anim = None;
+    }
+
+    pub fn drag_to(&mut self, value: f64) {
+        self.display = value;
+        self.target = value;
         self.anim = None;
     }
 
@@ -188,6 +203,9 @@ impl StepLive {
                 if anim.commit {
                     commit = Some(anim.to.round().max(0.0) as usize);
                 }
+                if (self.target - self.display).abs() > 0.001 {
+                    self.start_external_glide(now_ms, config.timing.external_change.max(0.0));
+                }
             }
         }
         if self.spinning {
@@ -206,7 +224,6 @@ impl StepLive {
                 }
             }
         }
-        let _ = config;
         commit
     }
 
@@ -2832,25 +2849,18 @@ pub fn execute_step_action(
             1 => {
                 let _ = backend.call("wifi", "setWifiEnabled", &[Value::Bool(true)]);
             }
-            2 => {
-                if models.wifi.enabled {
-                    if models.wifi.scanning {
-                        models.wifi.scanning = false;
-                        models.wifi.menu_scan = false;
-                        models.wifi.scan_deadline_ms = None;
-                        models.wifi.step.set_spin(2, false, now);
-                    } else {
-                        models.wifi.scanning = true;
-                        let _ = backend.call("wifi", "rescanWifi", &[]);
-                        models.wifi.scan_deadline_ms = Some(now + 2800.0);
-                        models.wifi.step.set_spin(2, true, now);
-                    }
+            2 if models.wifi.enabled => {
+                if models.wifi.scanning {
+                    models.wifi.scanning = false;
+                    models.wifi.menu_scan = false;
+                    models.wifi.scan_deadline_ms = None;
+                    models.wifi.step.set_spin(2, false, now);
+                } else {
+                    models.wifi.scanning = true;
+                    let _ = backend.call("wifi", "rescanWifi", &[]);
+                    models.wifi.scan_deadline_ms = Some(now + 2800.0);
+                    models.wifi.step.set_spin(2, true, now);
                 }
-                models
-                    .wifi
-                    .step
-                    .set_direct(if models.wifi.enabled { 1 } else { 0 });
-                models.wifi.step.target = if models.wifi.enabled { 1.0 } else { 0.0 };
             }
             3 => {}
             _ => {}
@@ -2892,21 +2902,14 @@ pub fn execute_step_action(
                     }
                 }
             }
-            2 => {
-                if models.bluetooth.enabled {
-                    let discovering =
-                        call_bool(backend, "bluetooth", "adapterDiscovering", &[]).unwrap_or(false);
-                    if discovering {
-                        let _ = backend.call("bluetooth", "stopDiscovery", &[]);
-                    } else {
-                        let _ = backend.call("bluetooth", "startDiscovery", &[]);
-                    }
+            2 if models.bluetooth.enabled => {
+                let discovering =
+                    call_bool(backend, "bluetooth", "adapterDiscovering", &[]).unwrap_or(false);
+                if discovering {
+                    let _ = backend.call("bluetooth", "stopDiscovery", &[]);
+                } else {
+                    let _ = backend.call("bluetooth", "startDiscovery", &[]);
                 }
-                models
-                    .bluetooth
-                    .step
-                    .set_direct(if models.bluetooth.enabled { 1 } else { 0 });
-                models.bluetooth.step.target = if models.bluetooth.enabled { 1.0 } else { 0.0 };
             }
             3 => {}
             _ => {}
