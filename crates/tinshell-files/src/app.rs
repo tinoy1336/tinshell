@@ -5854,7 +5854,7 @@ mod tests {
     }
 
     #[test]
-    fn home_path_slash_keeps_navigation_hover_and_tooltip() {
+    fn root_path_slash_keeps_navigation_hover_and_tooltip() {
         let dir = scratch("home-slash");
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();

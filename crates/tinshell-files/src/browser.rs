@@ -633,6 +633,10 @@ impl BrowserWindow {
         !self.forward_stack.is_empty()
     }
 
+    pub fn can_go_up(&self) -> bool {
+        dirname(&self.path) != self.path
+    }
+
     /// Navigate from a typed path after resolving and checking it.
     pub fn commit_typed_path(&mut self, text: &str, hub: &ListingHub) -> bool {
         let target = absolute_path(text, &self.home);
@@ -682,7 +686,7 @@ impl BrowserWindow {
         self.preview.next_deadline_ms()
     }
 
-    /// Reveal a hovered header control or home path tooltip after the delay.
+    /// Reveal a hovered header control or root path tooltip after the delay.
     pub fn update_tooltip(&mut self) {
         if let Some(control) = self.hover_control {
             self.path_tooltip = None;
@@ -2033,6 +2037,19 @@ mod tests {
             size: 1,
             modified_ms: 10,
         }
+    }
+
+    #[test]
+    fn up_is_unavailable_at_filesystem_root() {
+        let hub = ListingHub::new();
+        let mut window = BrowserWindow::new(1, "/", options());
+        assert!(!window.can_go_up());
+        window.up(&hub);
+        assert_eq!(window.path, "/");
+        window.set_path("/tmp/demo", &hub);
+        assert!(window.can_go_up());
+        window.up(&hub);
+        assert_eq!(window.path, "/tmp");
     }
 
     #[test]

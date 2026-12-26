@@ -2135,6 +2135,7 @@ fn control_enabled(window: &BrowserWindow, control: BrowserControl) -> bool {
     match control {
         BrowserControl::Back => window.can_go_back(),
         BrowserControl::Forward => window.can_go_forward(),
+        BrowserControl::Up => window.can_go_up(),
         _ => true,
     }
 }
@@ -2580,10 +2581,10 @@ fn tooltip_anchor_text(
     }
     let index = window.path_tooltip?;
     let segment = layout.segments.get(index)?;
-    (segment.target.as_ref() == "/").then_some((segment.rect, "Home"))
+    (segment.target.as_ref() == "/").then_some((segment.rect, "Root"))
 }
 
-/// Bounds of the visible header or home-path tooltip, if any.
+/// Bounds of the visible header or root-path tooltip, if any.
 pub fn header_tooltip_bounds(window: &BrowserWindow, layout: &BrowserLayout) -> Option<Rect> {
     let (anchor, text) = tooltip_anchor_text(window, layout)?;
     let ui_style = UiStyle::builtin();
@@ -7117,7 +7118,7 @@ mod tests {
     }
 
     #[test]
-    fn home_path_segment_uses_slash_and_home_tooltip() {
+    fn root_path_segment_uses_slash_and_root_tooltip() {
         let mut window = sample_window(false, 620.0, 390.0);
         window.path = "/tmp/demo".into();
         window.path_bar.set_path("/tmp/demo");
@@ -7153,6 +7154,22 @@ mod tests {
         assert!(bounds.right() <= tooltip_layout.surface.right() + 0.001);
         assert!(bounds.bottom() <= tooltip_layout.surface.bottom() + 0.001);
         assert!(bounds.y >= home.rect.bottom());
+        assert_eq!(
+            tooltip_anchor_text(&window, &tooltip_layout),
+            Some((home.rect, "Root"))
+        );
+    }
+
+    #[test]
+    fn up_control_is_disabled_at_filesystem_root_and_enabled_below_it() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        assert!(control_enabled(&window, BrowserControl::Up));
+        window.path = "/".into();
+        window.path_bar.set_path("/");
+        assert!(!control_enabled(&window, BrowserControl::Up));
+        assert!(control_enabled(&window, BrowserControl::Reload));
+        window.up(&crate::listing::ListingHub::new());
+        assert_eq!(window.path, "/");
     }
 
     #[test]

@@ -1120,7 +1120,8 @@ Notes, files, annotate and media:
   `tinshell-files/src/app.rs::configure_resize_updates_geometry_without_recreating_window`.
   Wheel scrolling routes through the listing's scrollable hit region so rows
   never swallow the wheel, and the preview divider requests ew-resize during
-  hover and drag. The preview stores the decoded `Rc<ImageSurface>` keyed on
+  hover and drag. The Up control is disabled and dimmed at the filesystem root
+  and the `/` breadcrumb segment tooltip reads Root. The preview stores the decoded `Rc<ImageSurface>` keyed on
   the entry's path, size and modification time, so frames reuse it without a
   PNG encode or decode and a changed entry replaces it. Files windows snapshot
   view state on change with a 200 ms debounced atomic write and sample geometry
