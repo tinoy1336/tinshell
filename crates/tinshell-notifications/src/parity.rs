@@ -1031,10 +1031,10 @@ mod tests {
             }
             _ => panic!("existing app_icon file should resolve as raster artwork"),
         }
-        match group_header_icon("", "firefox") {
+        match group_header_icon("", "audio-headphones") {
             crate::svg_icon::HeaderIcon::Svg(icon) => assert_eq!(
                 icon.path.file_name().and_then(|name| name.to_str()),
-                Some("firefox.svg")
+                Some("audio-headphones.svg")
             ),
             _ => panic!("desktop_entry theme name should resolve to its icon"),
         }

@@ -1,5 +1,6 @@
 //! Nerd Font glyph drawing and icon-theme lookup.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,8 +66,17 @@ mod svg_ffi {
         pub fn gsk_render_node_draw(node: *mut c_void, cr: *mut c_void);
         pub fn gsk_render_node_unref(node: *mut c_void);
     }
+    #[link(name = "gio-2.0")]
+    unsafe extern "C" {
+        pub fn g_resources_lookup_data(
+            path: *const std::ffi::c_char,
+            lookup_flags: i32,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
+    }
     #[link(name = "glib-2.0")]
     unsafe extern "C" {
+        pub fn g_bytes_get_data(bytes: *mut c_void, size: *mut usize) -> *const c_void;
         pub fn g_bytes_new(data: *const c_void, size: usize) -> *mut c_void;
         pub fn g_bytes_unref(bytes: *mut c_void);
     }
@@ -101,6 +111,9 @@ mod svg_ffi {
 /// concurrently.
 static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+static RESOURCE_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<Vec<u8>>>>> =
+    std::sync::OnceLock::new();
+
 #[allow(unsafe_code)]
 fn gtk_ready() -> bool {
     static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -109,6 +122,57 @@ fn gtk_ready() -> bool {
         // a display was available.
         unsafe { svg_ffi::gtk_init_check() != 0 }
     })
+}
+
+/// Look up bytes from Gtk's compiled-in resources under the shared Gtk lock.
+/// Resources are readable without a display, but the lookup still shares the
+/// Gtk lock so it cannot overlap Gtk initialization or rendering.
+#[allow(unsafe_code)]
+pub fn gtk_resource_bytes(path: &str) -> Option<Vec<u8>> {
+    let cache = RESOURCE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+    {
+        return found.clone();
+    }
+    let output = match std::ffi::CString::new(path) {
+        Ok(resource_path) => {
+            let guard = GTK_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = gtk_ready();
+            // SAFETY: resource_path is a valid C string, a null error pointer
+            // discards lookup failures, and GTK_LOCK serializes GTK state.
+            let output = unsafe {
+                let bytes = svg_ffi::g_resources_lookup_data(
+                    resource_path.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if bytes.is_null() {
+                    None
+                } else {
+                    let mut size = 0usize;
+                    let data = svg_ffi::g_bytes_get_data(bytes, &mut size);
+                    let output = if data.is_null() || size == 0 {
+                        None
+                    } else {
+                        Some(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
+                    };
+                    svg_ffi::g_bytes_unref(bytes);
+                    output
+                }
+            };
+            drop(guard);
+            output
+        }
+        Err(_) => None,
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path.to_string(), output.clone());
+    output
 }
 
 #[allow(unsafe_code)]

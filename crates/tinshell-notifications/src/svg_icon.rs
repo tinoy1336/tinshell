@@ -6,13 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tinshell_ui::icon::draw_svg_file;
+use tinshell_ui::icon::{draw_svg_file, gtk_resource_bytes};
 use tinshell_ui::{Canvas, CornerRadii, Paint, Rect};
 
 const GENERIC_ICON_RESOURCE: &str = "/org/gtk/libgtk/icons/application-x-executable-symbolic.svg";
 
 #[allow(unsafe_code)]
-mod resource_ffi {
+mod rsvg_ffi {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -21,19 +21,6 @@ mod resource_ffi {
         pub y: f64,
         pub width: f64,
         pub height: f64,
-    }
-    #[link(name = "gio-2.0")]
-    unsafe extern "C" {
-        pub fn g_resources_lookup_data(
-            path: *const std::ffi::c_char,
-            lookup_flags: i32,
-            error: *mut *mut c_void,
-        ) -> *mut c_void;
-    }
-    #[link(name = "glib-2.0")]
-    unsafe extern "C" {
-        pub fn g_bytes_get_data(bytes: *mut c_void, size: *mut usize) -> *const c_void;
-        pub fn g_bytes_unref(bytes: *mut c_void);
     }
     #[link(name = "rsvg-2")]
     unsafe extern "C" {
@@ -53,72 +40,19 @@ mod resource_ffi {
     unsafe extern "C" {
         pub fn g_object_unref(object: *mut c_void);
     }
-    #[link(name = "gtk-4")]
-    unsafe extern "C" {
-        pub fn gtk_init_check() -> i32;
-    }
-}
-
-#[allow(unsafe_code)]
-fn ensure_gtk_resources() {
-    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    READY.get_or_init(|| {
-        // SAFETY: gtk_init_check registers Gtk's embedded icon resources; a
-        // missing display makes it return false without side effects.
-        let _ = unsafe { resource_ffi::gtk_init_check() };
-    });
 }
 
 type ThemeIndex = Arc<HashMap<PathBuf, Vec<PathBuf>>>;
 type LookupCache = HashMap<(String, String, i32), Option<SvgIcon>>;
-static RESOURCE_CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
 static THEME_INDEXES: OnceLock<Mutex<HashMap<PathBuf, ThemeIndex>>> = OnceLock::new();
 static LOOKUP_CACHE: OnceLock<Mutex<LookupCache>> = OnceLock::new();
-
-#[allow(unsafe_code)]
-fn gtk_resource_bytes(path: &str) -> Option<Vec<u8>> {
-    let cache = RESOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(found) = cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(path)
-    {
-        return found.clone();
-    }
-    let resource_path = std::ffi::CString::new(path).ok()?;
-    // SAFETY: path is a valid C string and a null error pointer discards
-    // lookup failures with a null result.
-    ensure_gtk_resources();
-    let output = unsafe {
-        let bytes =
-            resource_ffi::g_resources_lookup_data(resource_path.as_ptr(), 0, std::ptr::null_mut());
-        if bytes.is_null() {
-            None
-        } else {
-            let mut size = 0usize;
-            let data = resource_ffi::g_bytes_get_data(bytes, &mut size);
-            let output = if data.is_null() || size == 0 {
-                None
-            } else {
-                Some(std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec())
-            };
-            resource_ffi::g_bytes_unref(bytes);
-            output
-        }
-    };
-    cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(path.to_string(), output.clone());
-    output
-}
 
 #[allow(unsafe_code)]
 fn draw_svg_bytes(canvas: &Canvas, rect: Rect, data: &[u8]) {
     let cr = canvas.context();
     let _ = cr.save();
     cr.translate(rect.x, rect.y);
-    let viewport = resource_ffi::RsvgRectangle {
+    let viewport = rsvg_ffi::RsvgRectangle {
         x: 0.0,
         y: 0.0,
         width: rect.width,
@@ -127,19 +61,16 @@ fn draw_svg_bytes(canvas: &Canvas, rect: Rect, data: &[u8]) {
     // SAFETY: the SVG bytes stay alive for the call and the handle is released
     // before returning.
     unsafe {
-        let handle = resource_ffi::rsvg_handle_new_from_data(
-            data.as_ptr(),
-            data.len(),
-            std::ptr::null_mut(),
-        );
+        let handle =
+            rsvg_ffi::rsvg_handle_new_from_data(data.as_ptr(), data.len(), std::ptr::null_mut());
         if !handle.is_null() {
-            let _ = resource_ffi::rsvg_handle_render_document(
+            let _ = rsvg_ffi::rsvg_handle_render_document(
                 handle,
                 cr.to_raw_none().cast(),
                 &viewport,
                 std::ptr::null_mut(),
             );
-            resource_ffi::g_object_unref(handle);
+            rsvg_ffi::g_object_unref(handle);
         }
     }
     let _ = cr.restore();
@@ -487,15 +418,15 @@ mod tests {
             svg_path(resolve_header_icon("", "", None, 18)),
             Some(PathBuf::from(GENERIC_ICON_RESOURCE))
         );
-        let firefox = svg_path(resolve_header_icon("firefox", "", None, 18)).unwrap();
+        let headset = svg_path(resolve_header_icon("audio-headphones", "", None, 18)).unwrap();
         assert_eq!(
-            firefox.file_name().and_then(|name| name.to_str()),
-            Some("firefox.svg")
+            headset.file_name().and_then(|name| name.to_str()),
+            Some("audio-headphones.svg")
         );
-        let desktop = svg_path(resolve_header_icon("", "firefox", None, 18)).unwrap();
+        let desktop = svg_path(resolve_header_icon("", "audio-headphones", None, 18)).unwrap();
         assert_eq!(
             desktop.file_name().and_then(|name| name.to_str()),
-            Some("firefox.svg")
+            Some("audio-headphones.svg")
         );
         let missing = svg_path(resolve_header_icon("missing-icon-name", "", None, 18)).unwrap();
         assert_eq!(
@@ -507,11 +438,11 @@ mod tests {
             HeaderIcon::Raster(path) => assert_eq!(path, PathBuf::from(&file)),
             _ => panic!("existing app icon file should resolve as raster artwork"),
         }
-        match resolve_header_icon(&file, "firefox", Some(&file), 18) {
+        match resolve_header_icon(&file, "audio-headphones", Some(&file), 18) {
             HeaderIcon::Svg(icon) => {
                 assert_eq!(
                     icon.path.file_name().and_then(|name| name.to_str()),
-                    Some("firefox.svg")
+                    Some("audio-headphones.svg")
                 );
             }
             _ => panic!("skipped image path should fall through to the desktop entry"),

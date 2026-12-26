@@ -33,7 +33,6 @@ jobs:
             curl \
             cantarell-fonts \
             dbus \
-            firefox \
             fontconfig \
             gdk-pixbuf2 \
             git \
@@ -52,7 +51,6 @@ jobs:
             python \
             ttf-dejavu \
             ttf-jetbrains-mono-nerd \
-            xorg-server-xvfb \
             zstd
 
       - name: Install notification GSettings schema
@@ -120,14 +118,9 @@ jobs:
         run: cargo clippy --offline --all-targets -- -D warnings
 
       - name: Run workspace tests
-        env:
-          GDK_BACKEND: x11
-        # GTK icon initialization needs a display under Xvfb. The notification
-        # tests share GTK state between render tests, so run that crate on one
-        # thread while the rest of the workspace keeps parallel test threads.
-        run: |
-          xvfb-run -a cargo test --offline --workspace --exclude tinshell-notifications --no-fail-fast
-          xvfb-run -a cargo test --offline -p tinshell-notifications --no-fail-fast -- --test-threads=1
+        # Icon rendering falls back to librsvg without a display, so the tests
+        # run headless with parallel test threads.
+        run: cargo test --offline --workspace --no-fail-fast
 
   scripts:
     name: script gates

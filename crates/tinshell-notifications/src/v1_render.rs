@@ -1307,7 +1307,7 @@ mod tests {
             centre.render_png(&entries, &style, now_sec, 2.0).unwrap()
         };
         let raster = render_group(&file, None);
-        let desktop = render_group("", Some("firefox"));
+        let desktop = render_group("", Some("audio-headphones"));
         let missing = render_group("missing-icon-name", None);
         let fallback = render_group("", None);
         assert_ne!(
