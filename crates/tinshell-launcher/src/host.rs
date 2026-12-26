@@ -1231,4 +1231,35 @@ mod integration_tests {
         ));
         assert_eq!(app.window.input.cursor(), app.window.input.char_count());
     }
+
+    #[test]
+    fn pointer_cursor_marks_launcher_entry_as_text_and_other_points_default() {
+        use tinshell_app::WindowApplication;
+        let fixture = Fixture::new("entry-cursor");
+        let (mut app, _) = fixture.app("entry-cursor");
+        app.show();
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 620,
+            height: 420,
+        });
+        let layout = app.window.layout(620.0, 420.0, &app.config);
+        let entry = layout.entry_row;
+        assert_eq!(
+            app.pointer_cursor(
+                "launcher",
+                entry.x + entry.width / 2.0,
+                entry.y + entry.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor("launcher", entry.x + 2.0, 2.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            app.pointer_cursor("other", entry.x + entry.width / 2.0, entry.y + 10.0),
+            tinshell_ui::CursorRole::Default
+        );
+    }
 }

@@ -597,6 +597,11 @@ impl SaveAsDialog {
         self.error = None;
     }
 
+    pub fn pointer_cursor(&self, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let layout = save_layout(self.width, self.height);
+        tinshell_ui::text_input_cursor_at(layout.name, x, y)
+    }
+
     fn breadcrumb_hit(&self, x: f64, y: f64) -> Option<usize> {
         let layout = save_layout(self.width, self.height);
         if !contains(layout.breadcrumb, x, y) {
@@ -1502,6 +1507,11 @@ impl ColourDialog {
         self.input.insert_text(text);
         self.error = None;
         self.sync_hsv_from_input();
+    }
+
+    pub fn pointer_cursor(&self, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let layout = colour_layout(self.width, self.height);
+        tinshell_ui::text_input_cursor_at(layout.hex, x, y)
     }
 
     fn hit(&self, x: f64, y: f64) -> ColourHit {

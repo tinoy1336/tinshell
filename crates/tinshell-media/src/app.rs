@@ -1874,6 +1874,23 @@ impl WindowApplication for MediaApp {
             .collect()
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let Some(id) = key
+            .strip_prefix("media-")
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        let Some(layout) = self.layout_for(id) else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        let editing = self.window(id).is_some_and(|window| window.state.editing);
+        match layout.name {
+            Some(name) if editing => tinshell_ui::text_input_cursor_at(name, x, y),
+            _ => tinshell_ui::CursorRole::Default,
+        }
+    }
+
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         let Some(id) = key
             .strip_prefix("media-")
@@ -3345,6 +3362,36 @@ mod tests {
         assert_eq!(
             state.window_state(id).unwrap().edit_cursor,
             long.chars().count()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pointer_cursor_marks_filename_editor_as_text_only_while_editing() {
+        let dir = scratch("edit-cursor");
+        let image = photo(&dir);
+        let mut state = app(&dir);
+        state.open_path(Some(&image)).unwrap();
+        let id = state.active_window_id().unwrap();
+        let key = format!("media-{id}");
+        let name = state.layout_for(id).unwrap().name.unwrap();
+        assert_eq!(
+            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert!(state.window_state_mut(id).unwrap().begin_edit());
+        assert_eq!(
+            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            state.pointer_cursor(&key, 1.0, 1.0),
+            tinshell_ui::CursorRole::Default
+        );
+        let _ = state.finish_edit(false);
+        assert_eq!(
+            state.pointer_cursor(&key, name.x + name.width / 2.0, name.y + name.height / 2.0),
+            tinshell_ui::CursorRole::Default
         );
         let _ = std::fs::remove_dir_all(dir);
     }

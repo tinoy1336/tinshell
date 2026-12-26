@@ -202,11 +202,17 @@ impl DialogLayout {
             map.push(HitRegion::new(WidgetId(ID_LIST), list).scrollable());
         }
         if let Some(entry) = self.entry {
-            map.push(HitRegion::new(WidgetId(ID_ENTRY), entry).focusable());
+            map.push(
+                HitRegion::new(WidgetId(ID_ENTRY), entry)
+                    .focusable()
+                    .cursor(tinshell_ui::text_input_cursor()),
+            );
         }
         for row in &self.form_rows {
             map.push(
-                HitRegion::new(WidgetId(ID_FIELD_BASE + row.index as u64), row.field).focusable(),
+                HitRegion::new(WidgetId(ID_FIELD_BASE + row.index as u64), row.field)
+                    .focusable()
+                    .cursor(tinshell_ui::text_input_cursor()),
             );
         }
         for (index, rect) in self.choice_rows.iter().enumerate() {
@@ -2196,5 +2202,55 @@ mod tests {
         hovered.hovered = Some(TextEditCommand::Cut);
         state.context_menu = Some(hovered);
         assert_ne!(png, render_dialog_png(&state, 2.0).unwrap());
+    }
+
+    #[test]
+    fn editable_prompt_entries_report_text_cursor_and_buttons_default() {
+        let state = ask_state(InputMode::Text, None);
+        let layout = dialog_layout(&state);
+        let entry = layout.entry.unwrap();
+        let hits = layout.hit_map();
+        assert_eq!(
+            hits.cursor_at(Point::new(
+                entry.x + entry.width / 2.0,
+                entry.y + entry.height / 2.0
+            )),
+            tinshell_ui::CursorRole::Text
+        );
+        let cancel = glyph_centre(&state, ID_CANCEL).unwrap();
+        assert_eq!(hits.cursor_at(cancel), tinshell_ui::CursorRole::Default);
+        assert_eq!(
+            hits.cursor_at(Point::new(2.0, 2.0)),
+            tinshell_ui::CursorRole::Default
+        );
+
+        let mut form = DialogState::with_home(PathBuf::from("/tmp"));
+        form.open_form(
+            crate::dialog::FormPayload {
+                title: "Edit".into(),
+                body: None,
+                fields: vec![crate::dialog::FormField {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    masked: false,
+                }],
+            },
+            0,
+        )
+        .unwrap();
+        let layout = dialog_layout(&form);
+        let field = layout.form_rows[0].field;
+        let hits = layout.hit_map();
+        assert_eq!(
+            hits.cursor_at(Point::new(
+                field.x + field.width / 2.0,
+                field.y + field.height / 2.0
+            )),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(2.0, 2.0)),
+            tinshell_ui::CursorRole::Default
+        );
     }
 }

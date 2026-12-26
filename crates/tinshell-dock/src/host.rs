@@ -159,6 +159,69 @@ impl WindowApplication for DockApp {
         bindings
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        if key != "menu" {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let Some(open) = self.menus.open else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        if open == crate::app::MenuKind::ScreengrabCapture {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let Some(model) = self.live_menu_model() else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        let rows = model.rows;
+        let panel = crate::menu::shell_menu_panel(&self.typed_config, &rows)
+            .unwrap_or(tinshell_draw::Rect::new(0.0, 0.0, 320.0, 296.0));
+        let clip_top = panel.y + crate::menu::MENU_PAD;
+        let inner_h = (panel.height - 2.0 * crate::menu::MENU_PAD).max(0.0);
+        let row_width = self.menu_row_width(rows.len(), panel);
+        let viewport_left = panel.x + crate::menu::MENU_PAD;
+        if x < viewport_left
+            || x > viewport_left + row_width
+            || y < clip_top
+            || y > clip_top + inner_h
+        {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let offset = y - clip_top + self.menus.scroll;
+        if offset < 0.0 {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let index = (offset / crate::menu::ROW_HEIGHT).floor() as usize;
+        let Some(row) = rows.get(index) else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        let row_rect = tinshell_draw::Rect::new(
+            viewport_left,
+            clip_top + index as f64 * crate::menu::ROW_HEIGHT - self.menus.scroll,
+            row_width,
+            crate::menu::ROW_HEIGHT,
+        );
+        match &row.kind {
+            crate::menu::RowKind::Entry { label, .. } => {
+                let Ok((_surface, cr)) = tinshell_draw::Canvas::new_surface(1, 1) else {
+                    return tinshell_ui::CursorRole::Default;
+                };
+                let canvas = tinshell_draw::Canvas::new(&cr);
+                let field = crate::menu::inline_entry_field_rect(
+                    &canvas,
+                    &self.typed_config,
+                    row_rect,
+                    label,
+                );
+                tinshell_ui::text_input_cursor_at(field, x, y)
+            }
+            crate::menu::RowKind::PasswordEntry { .. } => {
+                let field = crate::menu::password_entry_field_rect(row_rect, &self.typed_config);
+                tinshell_ui::text_input_cursor_at(field, x, y)
+            }
+            _ => tinshell_ui::CursorRole::Default,
+        }
+    }
+
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         let role = match key {
             "pill" => DockWindowRole::Pill,
@@ -10346,5 +10409,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pointer_cursor_marks_dock_text_entries_and_password_field_as_text() {
+        let mut app = app("text-cursor");
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        let storage_label = app.typed_config.appearance.icons.screengrab_storage.clone();
+        let row = settings_row(&app, &storage_label);
+        scroll_menu_to_row(&mut app, row);
+        let model = app.live_menu_model().unwrap();
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_width = app.menu_row_width(model.rows.len(), panel);
+        let row_rect = tinshell_draw::Rect::new(
+            panel.x + crate::menu::MENU_PAD,
+            panel.y + crate::menu::MENU_PAD + row as f64 * crate::menu::ROW_HEIGHT
+                - app.menus.scroll,
+            row_width,
+            crate::menu::ROW_HEIGHT,
+        );
+        let (_surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).unwrap();
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let field = crate::menu::inline_entry_field_rect(
+            &canvas,
+            &app.typed_config,
+            row_rect,
+            &storage_label,
+        );
+        assert_eq!(
+            app.pointer_cursor(
+                "menu",
+                field.x + field.width / 2.0,
+                field.y + field.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor("menu", row_rect.x + 2.0, row_rect.y + row_rect.height / 2.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            app.pointer_cursor(
+                "pill",
+                field.x + field.width / 2.0,
+                field.y + field.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Default
+        );
+
+        app.menus.open = Some(MenuKind::Wifi);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.models.refresh_wifi_menu(&mut app.backend);
+        app.models.wifi.menu_scan = false;
+        app.models.wifi.scanning = false;
+        app.models.wifi.scan_deadline_ms = None;
+        app.models.wifi.password_for = Some("Cafe0".to_string());
+        app.menus.panel_rect = None;
+        app.sync_open_menu_panel();
+        let model = app.live_menu_model().unwrap();
+        let index = model
+            .rows
+            .iter()
+            .position(|row| matches!(row.kind, crate::menu::RowKind::PasswordEntry { .. }))
+            .expect("password entry row");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let row_width = app.menu_row_width(model.rows.len(), panel);
+        let row_rect = tinshell_draw::Rect::new(
+            panel.x + crate::menu::MENU_PAD,
+            panel.y + crate::menu::MENU_PAD + index as f64 * crate::menu::ROW_HEIGHT
+                - app.menus.scroll,
+            row_width,
+            crate::menu::ROW_HEIGHT,
+        );
+        let field = crate::menu::password_entry_field_rect(row_rect, &app.typed_config);
+        assert_eq!(
+            app.pointer_cursor(
+                "menu",
+                field.x + field.width / 2.0,
+                field.y + field.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Text
+        );
+        let eye = crate::menu::password_eye_rect(row_rect, &app.typed_config);
+        assert_eq!(
+            app.pointer_cursor("menu", eye.x + eye.width / 2.0, eye.y + eye.height / 2.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            app.pointer_cursor("menu", 2.0, 2.0),
+            tinshell_ui::CursorRole::Default
+        );
     }
 }

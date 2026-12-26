@@ -418,6 +418,7 @@ fn cursor_shape_for(role: CursorRole) -> wp_cursor_shape_device_v1::Shape {
     use wp_cursor_shape_device_v1::Shape;
     match role {
         CursorRole::Default => Shape::Default,
+        CursorRole::Text => Shape::Text,
         CursorRole::EwResize => Shape::EwResize,
         CursorRole::NsResize => Shape::NsResize,
         CursorRole::Grab => Shape::Grab,
@@ -2828,6 +2829,44 @@ mod tests {
         assert_eq!(
             cursor_shape_for(CursorRole::Default),
             wp_cursor_shape_device_v1::Shape::Default
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::Text),
+            wp_cursor_shape_device_v1::Shape::Text
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::NsResize),
+            wp_cursor_shape_device_v1::Shape::NsResize
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::Grab),
+            wp_cursor_shape_device_v1::Shape::Grab
+        );
+        assert_eq!(
+            cursor_shape_for(CursorRole::Grabbing),
+            wp_cursor_shape_device_v1::Shape::Grabbing
+        );
+    }
+
+    #[test]
+    fn cursor_shape_text_role_switches_with_default_on_motion_and_leave() {
+        let mut state = CursorShapeState::default();
+        state.enter(3);
+        assert_eq!(state.request(CursorRole::Text), Some((3, CursorRole::Text)));
+        assert_eq!(
+            cursor_shape_for(CursorRole::Text),
+            wp_cursor_shape_device_v1::Shape::Text
+        );
+        assert_eq!(state.request(CursorRole::Text), None);
+        assert_eq!(
+            state.request(CursorRole::Default),
+            Some((3, CursorRole::Default))
+        );
+        state.enter(4);
+        assert_eq!(state.request(CursorRole::Text), Some((4, CursorRole::Text)));
+        assert_eq!(
+            state.request(CursorRole::Default),
+            Some((4, CursorRole::Default))
         );
     }
 

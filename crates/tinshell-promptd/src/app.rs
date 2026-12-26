@@ -251,6 +251,17 @@ impl WindowApplication for PromptdApp {
         let _ = self.handle_window_event(event, now_ms);
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        if key != "dialog" {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let Some(state) = self.backend.window_state() else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        let layout = crate::render::dialog_layout(state);
+        layout.hit_map().cursor_at(tinshell_draw::Point::new(x, y))
+    }
+
     fn render_window(
         &mut self,
         key: &str,

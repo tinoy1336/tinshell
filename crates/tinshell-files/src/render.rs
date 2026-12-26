@@ -583,6 +583,12 @@ impl BrowserLayout {
         if let Some(name) = self.status_name {
             map.push(HitRegion::new(WidgetId(12), name).focusable());
         }
+        if window.status_rename.is_some() {
+            map.push(
+                HitRegion::new(WidgetId(11), status_rename_area(self))
+                    .cursor(tinshell_ui::text_input_cursor()),
+            );
+        }
 
         map.push(HitRegion::new(
             WidgetId(HEADER_ABSORB_HIT_ID),
@@ -638,7 +644,11 @@ impl BrowserLayout {
                 }
             }
         } else {
-            map.push(HitRegion::new(WidgetId(9), self.path_area).focusable());
+            map.push(
+                HitRegion::new(WidgetId(9), self.path_area)
+                    .focusable()
+                    .cursor(tinshell_ui::text_input_cursor()),
+            );
         }
         if let Some(columns) = &self.columns {
             if !window.rows.is_empty() {

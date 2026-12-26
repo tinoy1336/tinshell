@@ -604,7 +604,6 @@ fn inline_entry_text_layout(
 }
 
 /// Field rectangle in surface coordinates for an inline entry row.
-#[cfg(test)]
 pub(crate) fn inline_entry_field_rect(
     canvas: &Canvas,
     config: &DockConfig,

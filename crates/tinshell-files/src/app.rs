@@ -5438,4 +5438,73 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn pointer_cursor_marks_path_edit_and_inline_rename_as_text() {
+        let dir = scratch("text-cursor");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let key = format!("files-{id}");
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.path_bar.begin_edit();
+        }
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let input = crate::render::path_edit_text_rect(&layout);
+        assert_eq!(
+            app.pointer_cursor(
+                &key,
+                input.x + input.width / 2.0,
+                input.y + input.height / 2.0
+            ),
+            CursorRole::Text
+        );
+        let reload = layout.control_rect(BrowserControl::Reload).unwrap();
+        assert_eq!(
+            app.pointer_cursor(&key, center(reload).0, center(reload).1),
+            CursorRole::Default
+        );
+        app.registry.get_mut(id).unwrap().path_bar.end_edit();
+        assert_eq!(
+            app.pointer_cursor(
+                &key,
+                input.x + input.width / 2.0,
+                input.y + input.height / 2.0
+            ),
+            CursorRole::Default
+        );
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            assert!(window.begin_status_rename());
+        }
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let rename = crate::render::status_rename_area(&layout);
+        assert_eq!(
+            app.pointer_cursor(
+                &key,
+                rename.x + rename.width / 2.0,
+                rename.y + rename.height / 2.0
+            ),
+            CursorRole::Text
+        );
+        let reload = layout.control_rect(BrowserControl::Reload).unwrap();
+        assert_eq!(
+            app.pointer_cursor(&key, center(reload).0, center(reload).1),
+            CursorRole::Default
+        );
+        app.registry.get_mut(id).unwrap().cancel_status_rename();
+        assert_eq!(
+            app.pointer_cursor(
+                &key,
+                rename.x + rename.width / 2.0,
+                rename.y + rename.height / 2.0
+            ),
+            CursorRole::Default
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

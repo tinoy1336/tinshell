@@ -1132,6 +1132,12 @@ impl WindowApplication for GreeterApp {
             .collect()
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let layout = self.card_layout_for_key(key);
+        let card = self.card_for_window(key);
+        crate::render::hit_map(&layout, card).cursor_at(tinshell_draw::Point::new(x, y))
+    }
+
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         if !matches!(event, WindowEvent::Configure { .. })
             && let Some(size) = self.window_sizes.get(key)

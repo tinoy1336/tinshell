@@ -1186,6 +1186,45 @@ impl WindowApplication for AnnotateApp {
         bindings
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let default = tinshell_ui::CursorRole::Default;
+        if let Some(id) = key
+            .strip_prefix("annotate-save-")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return self
+                .save_dialogs
+                .iter()
+                .find(|dialog| dialog.editor_id == id)
+                .map(|dialog| dialog.pointer_cursor(x, y))
+                .unwrap_or(default);
+        }
+        if let Some(id) = key
+            .strip_prefix("annotate-colour-")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return self
+                .colour_dialogs
+                .iter()
+                .find(|dialog| dialog.editor_id == id)
+                .map(|dialog| dialog.pointer_cursor(x, y))
+                .unwrap_or(default);
+        }
+        let Some(id) = key
+            .strip_prefix("annotate-")
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return default;
+        };
+        let Some(editor) = self.editors.iter().find(|editor| editor.id == id) else {
+            return default;
+        };
+        let (width, height) = editor.mapped_size(&self.config);
+        editor
+            .hit_map(width, height)
+            .cursor_at(tinshell_draw::Point::new(x, y))
+    }
+
     fn window_event(&mut self, key: &str, event: &WindowEvent) {
         if key.starts_with("annotate-save-") {
             if let Some(id) = key
@@ -1840,6 +1879,20 @@ mod tests {
         app.window_event(&key, &pointer(PointerKind::Press(0x110), bx, by));
         app.window_event(&key, &pointer(PointerKind::Release(0x110), bx, by));
         assert!(app.editor(id).unwrap().text_popover.is_some());
+        let popover = app.editor(id).unwrap().popover_layout(width, height);
+        let text_box = popover.text.unwrap().rect;
+        assert_eq!(
+            app.pointer_cursor(
+                &key,
+                text_box.x + text_box.width / 2.0,
+                text_box.y + text_box.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor(&key, 1.0, 1.0),
+            tinshell_ui::CursorRole::Default
+        );
         app.window_event(
             &key,
             &WindowEvent::Key {
@@ -2801,6 +2854,24 @@ mod tests {
         app.save_dialogs[0].name.set_selection(0, 3);
         let selected = app.render_window(&key, 600, 420, 1.0).unwrap();
         assert!(surface_differs(&focused, &selected));
+        let (name_x, name_y) = app.save_dialogs[0].name_point();
+        assert_eq!(
+            app.pointer_cursor(&key, name_x, name_y),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor(&key, 1.0, 1.0),
+            tinshell_ui::CursorRole::Default
+        );
+        let (_, _, _, _, hex_x, hex_y) = colour.button_points();
+        assert_eq!(
+            colour.pointer_cursor(hex_x, hex_y),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            colour.pointer_cursor(1.0, 1.0),
+            tinshell_ui::CursorRole::Default
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

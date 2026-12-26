@@ -676,6 +676,14 @@ impl WindowApplication for ClipboardApp {
         }
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        if key != "picker" || !self.picker.visible {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let layout = self.picker_layout(crate::time::now_ms());
+        tinshell_ui::text_input_cursor_at(layout.entry_rect, x, y)
+    }
+
     fn render_window(
         &mut self,
         key: &str,
@@ -2268,6 +2276,28 @@ esac
             now,
         );
         assert_eq!(app.picker.input.cursor(), app.picker.input.char_count());
+        let layout = app.picker_layout(now);
+        let entry = layout.entry_rect;
+        assert_eq!(
+            app.pointer_cursor(
+                "picker",
+                entry.x + entry.width / 2.0,
+                entry.y + entry.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor("picker", 1.0, layout.card.height - 1.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            app.pointer_cursor(
+                "other",
+                entry.x + entry.width / 2.0,
+                entry.y + entry.height / 2.0
+            ),
+            tinshell_ui::CursorRole::Default
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

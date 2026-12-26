@@ -1478,4 +1478,75 @@ mod tests {
         assert_eq!(window.preview_width(), 360.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pointer_cursor_marks_path_edit_and_save_name_as_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-portal-app-text-cursor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (mut app, handle) = mount_request(&dir, "text_cursor", &BTreeMap::new());
+        let mut presenter = FakePresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        configure(&mut presenter, &mut bridge, &mut app, &handle, 630, 420);
+        {
+            let window = app.backend.window_mut(&handle).unwrap();
+            window.begin_path_edit();
+        }
+        let (path_point, outside) = {
+            let window = app.backend.window(&handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            let inner = crate::render::path_edit_inner_rect(&layout);
+            (
+                (inner.x + inner.width / 2.0, inner.y + inner.height / 2.0),
+                (layout.listing.x + 10.0, layout.listing.y + 60.0),
+            )
+        };
+        assert_eq!(
+            app.pointer_cursor(&handle, path_point.0, path_point.1),
+            CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor(&handle, outside.0, outside.1),
+            CursorRole::Default
+        );
+        app.backend.window_mut(&handle).unwrap().end_path_edit();
+        assert_eq!(
+            app.pointer_cursor(&handle, path_point.0, path_point.1),
+            CursorRole::Default
+        );
+
+        let save_dir = dir.join("save");
+        std::fs::create_dir_all(save_dir.join("home")).unwrap();
+        let mut save_options = BTreeMap::new();
+        save_options.insert(
+            "current_name".to_string(),
+            DbusValue::String("draft.txt".to_string()),
+        );
+        let (save_app, save_handle) = mount_mode_request(
+            &save_dir,
+            "text_cursor_save",
+            ChooserMode::SaveFile,
+            &save_options,
+        );
+        let name_point = {
+            let window = save_app.backend.window(&save_handle).unwrap();
+            let layout = ChooserLayout::compute(window);
+            let inner = crate::render::name_entry_inner_rect(layout.name_entry.unwrap());
+            (inner.x + inner.width / 2.0, inner.y + inner.height / 2.0)
+        };
+        assert_eq!(
+            save_app.pointer_cursor(&save_handle, name_point.0, name_point.1),
+            CursorRole::Text
+        );
+        assert_eq!(
+            save_app.pointer_cursor(&save_handle, 2.0, 2.0),
+            CursorRole::Default
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

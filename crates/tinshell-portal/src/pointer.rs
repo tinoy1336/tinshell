@@ -228,13 +228,11 @@ pub fn cursor_role(
     x: f64,
     y: f64,
 ) -> CursorRole {
-    if state.dragging_preview
-        || matches!(
-            hit_test(window, state.filter_open, x, y),
-            ChooserHit::PreviewDivider
-        )
-    {
+    let hit = hit_test(window, state.filter_open, x, y);
+    if state.dragging_preview || matches!(hit, ChooserHit::PreviewDivider) {
         CursorRole::EwResize
+    } else if matches!(hit, ChooserHit::PathEntry | ChooserHit::NameEntry) {
+        tinshell_ui::text_input_cursor()
     } else {
         CursorRole::Default
     }

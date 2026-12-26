@@ -566,7 +566,11 @@ pub fn hit_map(
             180.0,
             24.0,
         );
-        map.push(HitRegion::new(ids::TEXT_ENTRY, inner).focusable());
+        map.push(
+            HitRegion::new(ids::TEXT_ENTRY, inner)
+                .focusable()
+                .cursor(tinshell_ui::text_input_cursor()),
+        );
     }
     map
 }

@@ -1,5 +1,6 @@
 //! Single-line text editing state and drawing.
 
+use crate::hit::CursorRole;
 use crate::pango;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 
@@ -148,6 +149,20 @@ pub fn layout_index_at_x(layout: &pango::Layout, text: &str, x: f64) -> usize {
 
 /// Shared caret width for single-line editable text fields.
 pub const ENTRY_CARET_WIDTH: f64 = 1.5;
+
+/// Shared pointer cursor role for editable text inputs.
+pub const fn text_input_cursor() -> CursorRole {
+    CursorRole::Text
+}
+
+/// Shared cursor role for an editable text input rectangle.
+pub fn text_input_cursor_at(rect: Rect, x: f64, y: f64) -> CursorRole {
+    if x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() {
+        text_input_cursor()
+    } else {
+        CursorRole::Default
+    }
+}
 
 /// Painted text geometry and styling for one single-line field overlay.
 #[derive(Debug, Clone, Copy)]
@@ -1235,6 +1250,18 @@ mod tests {
             "focused TextInput draw paints accent caret"
         );
         assert_eq!(unfocused_accent, 0, "unfocused TextInput draw hides caret");
+    }
+
+    #[test]
+    fn shared_text_input_cursor_role_marks_only_field_rect() {
+        assert_eq!(text_input_cursor(), CursorRole::Text);
+        let rect = Rect::new(10.0, 5.0, 80.0, 24.0);
+        assert_eq!(text_input_cursor_at(rect, 10.0, 5.0), CursorRole::Text);
+        assert_eq!(text_input_cursor_at(rect, 50.0, 16.0), CursorRole::Text);
+        assert_eq!(text_input_cursor_at(rect, 89.9, 28.9), CursorRole::Text);
+        assert_eq!(text_input_cursor_at(rect, 9.9, 16.0), CursorRole::Default);
+        assert_eq!(text_input_cursor_at(rect, 90.0, 16.0), CursorRole::Default);
+        assert_eq!(text_input_cursor_at(rect, 50.0, 29.0), CursorRole::Default);
     }
 
     #[test]

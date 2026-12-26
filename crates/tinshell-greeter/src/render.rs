@@ -384,9 +384,17 @@ pub fn hit_map(layout: &CardLayout, state: &LoginCardState) -> HitMap {
     if let Some(user) = layout.user_field
         && !state.lock_mode
     {
-        map.push(HitRegion::new(WidgetId(ID_USER), user).focusable());
+        map.push(
+            HitRegion::new(WidgetId(ID_USER), user)
+                .focusable()
+                .cursor(tinshell_ui::text_input_cursor()),
+        );
     }
-    map.push(HitRegion::new(WidgetId(ID_PASSWORD), layout.password_field).focusable());
+    map.push(
+        HitRegion::new(WidgetId(ID_PASSWORD), layout.password_field)
+            .focusable()
+            .cursor(tinshell_ui::text_input_cursor()),
+    );
     map.push(HitRegion::new(WidgetId(ID_EYE), layout.eye));
     map.push(HitRegion::new(WidgetId(ID_SUBMIT), layout.submit));
     for (index, rect) in layout.session_buttons.iter().enumerate() {
@@ -1793,5 +1801,50 @@ mod tests {
         let selected = render_login_focus(&state, CardFocus::Password);
         let columns = differing_columns(&selected, &focused, inner);
         assert!(!columns.is_empty(), "selection highlight paints");
+    }
+
+    fn rect_center(rect: Rect) -> Point {
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    #[test]
+    fn greeter_fields_report_text_cursor_and_controls_default() {
+        let settings = settings();
+        let state = card_state(false);
+        let palette = GreeterPalette::mirrored_defaults();
+        let render_scene = scene(&state, &settings, &palette);
+        let layout = layout_for_screen(&render_scene.card, 1440.0, 900.0);
+        let hits = hit_map(&layout, &state);
+        assert_eq!(
+            hits.cursor_at(rect_center(layout.user_field.unwrap())),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            hits.cursor_at(rect_center(layout.password_field)),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            hits.cursor_at(rect_center(layout.eye)),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            hits.cursor_at(rect_center(layout.submit)),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            hits.cursor_at(Point::new(2.0, 2.0)),
+            tinshell_ui::CursorRole::Default
+        );
+        let lock = card_state(true);
+        let lock_layout = layout_for_screen(&scene(&lock, &settings, &palette).card, 1440.0, 900.0);
+        let lock_hits = hit_map(&lock_layout, &lock);
+        assert_eq!(
+            lock_hits.cursor_at(rect_center(lock_layout.password_field)),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            lock_hits.cursor_at(rect_center(lock_layout.submit)),
+            tinshell_ui::CursorRole::Default
+        );
     }
 }

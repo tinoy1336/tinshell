@@ -991,6 +991,16 @@ impl WindowApplication for LauncherApp {
         let _ = self.handle_window_event(event);
     }
 
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        if key != "launcher" || !self.window.visible {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let layout = self
+            .window
+            .layout(self.surface_size.0, self.surface_size.1, &self.config);
+        tinshell_ui::text_input_cursor_at(layout.entry_row, x, y)
+    }
+
     fn render_window(
         &mut self,
         key: &str,

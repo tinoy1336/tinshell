@@ -1175,6 +1175,30 @@ impl WindowApplication for NotesApp {
         }
     }
 
+    fn pointer_cursor(&self, path: &str, x: f64, y: f64) -> tinshell_ui::CursorRole {
+        let Some(editor) = self.editor_for(path) else {
+            return tinshell_ui::CursorRole::Default;
+        };
+        if editor.context_menu().is_some() {
+            return tinshell_ui::CursorRole::Default;
+        }
+        let (width, height) = self.window_dimensions(path);
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let pad = style.padding.max(0.0);
+        let viewport = tinshell_draw::Rect::new(
+            pad,
+            pad,
+            (width - 2.0 * pad).max(0.0),
+            (height - 2.0 * pad).max(0.0),
+        );
+        let scrollbar = crate::render::notes_scrollbar_viewport(&style, width, height);
+        let zone = editor.scrollbar().hover_rect(scrollbar);
+        if x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom() {
+            return tinshell_ui::CursorRole::Default;
+        }
+        tinshell_ui::text_input_cursor_at(viewport, x, y)
+    }
+
     fn render_window(
         &mut self,
         key: &str,
@@ -1482,6 +1506,56 @@ mod tests {
         assert_eq!(
             app.editor_for(&path).unwrap().buffer().selection(),
             Some((3, 8))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pointer_cursor_marks_note_text_surface_and_respects_scrollbar_and_menu() {
+        let dir = scratch("cursor");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let (width, height) = config::window_size(&app.config);
+        let pad = style.padding.max(0.0);
+        let viewport = tinshell_draw::Rect::new(
+            pad,
+            pad,
+            (width - 2.0 * pad).max(0.0),
+            (height - 2.0 * pad).max(0.0),
+        );
+        assert_eq!(
+            app.pointer_cursor(&path, viewport.x + 20.0, viewport.y + 20.0),
+            tinshell_ui::CursorRole::Text
+        );
+        assert_eq!(
+            app.pointer_cursor(&path, 0.0, 0.0),
+            tinshell_ui::CursorRole::Default
+        );
+        assert_eq!(
+            app.pointer_cursor("missing-note", viewport.x + 20.0, viewport.y + 20.0),
+            tinshell_ui::CursorRole::Default
+        );
+        let zone = app.editor_for(&path).unwrap().scrollbar().hover_rect(
+            crate::render::notes_scrollbar_viewport(&style, width, height),
+        );
+        assert_eq!(
+            app.pointer_cursor(&path, zone.x + zone.width / 2.0, zone.y + zone.height / 2.0,),
+            tinshell_ui::CursorRole::Default
+        );
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Press(0x111),
+                viewport.x + 20.0,
+                viewport.y + 20.0,
+            ),
+        );
+        assert!(app.editor_for(&path).unwrap().context_menu().is_some());
+        assert_eq!(
+            app.pointer_cursor(&path, viewport.x + 20.0, viewport.y + 20.0),
+            tinshell_ui::CursorRole::Default
         );
         let _ = std::fs::remove_dir_all(dir);
     }
