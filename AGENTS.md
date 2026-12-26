@@ -64,9 +64,9 @@ Known gaps:
   approval, greeter login and lock, system-bus polkit authentication, a fresh
   pi session sudo approval dialog, live synthetic pointer and keyboard
   delivery on the user session (including volume and brightness drags, overflow
-  click/drag and auto-collapse, notification popup click dismissal and dock
-  pointer or touch delivery through libinput), and real production session
-  lock.
+  click/drag and auto-collapse, panel open/close and step animations, Bluetooth
+  off-to-scan glide, notification popup click dismissal and dock pointer or
+  touch delivery through libinput), and real production session lock.
 - Production migration on this host installed v2 user and root configuration,
   greeter payloads and Hyprland rule fragments with `--no-boot`; v2
   `tinshell-shell.service` is active and enabled, greetd remains enabled and
@@ -874,7 +874,8 @@ Promptd:
   re-check locks the dialog and blocks Escape. Caller-provided approve payload
   `error` renders as visible error text and clears between dialogs. Cancel
   returns `error: cancelled` or the approve cancel object. The password file is
-  mode 0600 with trailing newline.
+  mode 0600 with trailing newline. Only text mode seeds a path-shaped
+  placeholder as entry text; masked and number modes never seed.
 
 Polkit:
 
@@ -883,7 +884,8 @@ Polkit:
   active graphical session from `loginctl show-user` fallback, never the first
   `list-sessions` row. The `BeginAuthentication` reply is held until the PAM
   outcome; cancel or failure answers once with the matching polkit error. One
-  authentication runs at a time and no password is logged.
+  authentication runs at a time and no password is logged. Masked ask dialogs
+  suppress the placeholder hint while masked approvals keep it.
 
 Portal:
 
@@ -944,7 +946,8 @@ Notes, files, annotate and media:
   navigation, paste, undo/redo and context edits autoscroll the least amount
   that keeps the caret inside the viewport; unfocused notes draw no caret. The
   note wheel uses the raw surface-local logical delta with no multiplier,
-  matching the v1 GTK scrolled window. Up/Down move one wrapped visual line and
+  matching the v1 GTK scrolled window. Window movement stays with the
+  compositor move binding. Up/Down move one wrapped visual line and
   preserve horizontal offset across wraps and paragraph boundaries. Selection
   fill is clipped per line to the card rounded-rect path and a 4 px inset from
   the card edge, keeping highlighted lines off the corners.
@@ -995,7 +998,8 @@ Notes, files, annotate and media:
   path restores the registry and window list; invalid paths mount nothing.
   Editor windows adopt `WindowEvent::Configure` width and height in place for
   rendering, layout, hit testing and popovers while keeping the pinned card
-  window spec stable.
+  window spec stable. Save-as and custom colour dialogs are custom Cairo
+  windows.
 
 Greeter:
 
@@ -1267,6 +1271,20 @@ Keyboard and installer:
   offset pointer and touch coordinates by the panel top.
 - The installer runs `loginctl enable-linger` for the session user so the boot
   warm service runs at login.
+
+## Approved divergences
+
+These deliberate departures from the v1 product contract stay in the contract:
+
+- `keyboard.enabled` defaults to false and the keyboard gate starts disabled.
+- promptd renders approve payload `error` text and blocks Escape during the
+  final cache re-check.
+- Masked polkit ask dialogs suppress the placeholder hint while masked
+  approvals keep it.
+- Annotate save-as and custom colour dialogs are custom Cairo windows.
+- Notes window movement stays with the compositor move binding.
+- Greeter preview screens render from deterministic fixtures with no live
+  sysfs, proc or session socket reads.
 
 ## Build, test and checks
 
