@@ -1,5 +1,6 @@
 //! Note editor model: buffer, title, history, auto-save, save-as and teardown.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -9,6 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
+use tinshell_ui::scroll::{Scrollbar, ScrollbarSpec};
 use tinshell_ui::{Key, Modifiers, TextBuffer, TextEditMenu, TextEditMenuState};
 
 use crate::config;
@@ -235,6 +237,7 @@ pub struct NoteEditor {
     history: NoteHistory,
     history_writable: bool,
     last_text: String,
+    last_text_valid: bool,
     last_caret: usize,
     applying: bool,
     torn: bool,
@@ -246,13 +249,17 @@ pub struct NoteEditor {
     debounce_ms: u64,
     named_path: Option<String>,
     scroll_offset: f64,
-    scroll_indicator_until_ms: Option<u64>,
+    scrollbar: Scrollbar,
     scrollbar_hovered: bool,
     saving_token: Option<u64>,
     drag_anchor: Option<usize>,
     last_click: Option<(u64, f64, f64)>,
     blink_origin_ms: u64,
     context_menu: Option<TextEditMenuState>,
+    text_revision: u64,
+    history_base_deferred: bool,
+    layout_cache: RefCell<crate::render::NoteLayoutCache>,
+    pending_layout_edit: Cell<Option<(u64, crate::render::NoteEdit)>>,
 }
 
 impl NoteEditor {
@@ -266,20 +273,39 @@ impl NoteEditor {
         instance: &str,
         path: &str,
         name: &str,
-        contents: &str,
+        contents: impl Into<String>,
         options: EditorOptions,
         now_ms: u64,
     ) -> Self {
+        let contents: String = contents.into();
         let _ = store::ensure_dir(&store::storage_dir(paths, store));
         let base_name = name.strip_suffix(".md").unwrap_or(name).to_string();
-        let loaded = history_store::load_for_note(paths, instance, path, contents, now_ms);
+        let loaded = history_store::load_for_note(paths, instance, path, &contents, now_ms);
         let loaded_info = loaded.history;
         let history_writable = !loaded.read_only;
+        let saved = state.notes().into_iter().find(|entry| entry.path == path);
+        let text_large = crate::history::exceeds_text_cap(&contents);
+        let history_base_deferred =
+            text_large && loaded_info.base.is_empty() && !contents.is_empty();
         let mut buffer = TextBuffer::with_text(contents);
-        buffer.set_cursor(0);
+        buffer.set_cursor(saved.as_ref().and_then(|entry| entry.cursor).unwrap_or(0));
+        if let Some((start, end)) = saved.as_ref().and_then(|entry| entry.selection) {
+            buffer.select_range(start, end);
+        }
+        let initial_scroll = saved
+            .as_ref()
+            .and_then(|entry| entry.scroll_offset)
+            .unwrap_or(0.0_f64)
+            .max(0.0);
+        let initial_caret = buffer.cursor();
         let named_path = SessionTracker::named_target_for(state, path);
         let title = base_name.clone();
-        let _ = store::write_note_sync(Path::new(path), contents);
+        let last_text = if text_large {
+            String::new()
+        } else {
+            buffer.text().to_string()
+        };
+        let _ = store::write_note_if_changed(Path::new(path), buffer.text());
         Self {
             paths: paths.clone(),
             instance: instance.to_string(),
@@ -289,8 +315,9 @@ impl NoteEditor {
             buffer,
             history: loaded_info,
             history_writable,
-            last_text: contents.to_string(),
-            last_caret: 0,
+            last_text,
+            last_text_valid: !text_large,
+            last_caret: initial_caret,
             applying: false,
             torn: false,
             saving: false,
@@ -300,14 +327,60 @@ impl NoteEditor {
             save_deadline: None,
             debounce_ms: config::save_debounce_ms(store),
             named_path,
-            scroll_offset: 0.0,
-            scroll_indicator_until_ms: None,
+            scroll_offset: initial_scroll,
+            scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
             scrollbar_hovered: false,
             saving_token: None,
             drag_anchor: None,
             last_click: None,
             blink_origin_ms: now_ms,
             context_menu: None,
+            text_revision: 0,
+            history_base_deferred,
+            layout_cache: RefCell::new(crate::render::NoteLayoutCache::default()),
+            pending_layout_edit: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.text_revision
+    }
+
+    /// Cached note layout geometry for the current buffer and window size.
+    pub fn note_geometry(
+        &self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        now_ms: u64,
+    ) -> crate::render::NoteRenderGeometry {
+        crate::render::editor_note_geometry(self, style, width, height, now_ms)
+    }
+
+    pub(crate) fn layout_cache(&self) -> &RefCell<crate::render::NoteLayoutCache> {
+        &self.layout_cache
+    }
+
+    fn bump_text_revision(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn take_layout_edit(&self) -> Option<crate::render::NoteEdit> {
+        match self.pending_layout_edit.take() {
+            Some((revision, edit)) if revision == self.text_revision => Some(edit),
+            _ => None,
+        }
+    }
+
+    fn record_layout_edit(&mut self, edit: Option<crate::render::NoteEdit>) {
+        if self.pending_layout_edit.take().is_some() {
+            // More than one edit landed before the layout cache synced.
+            self.pending_layout_edit.set(None);
+            return;
+        }
+        if let Some(edit) = edit {
+            self.pending_layout_edit
+                .set(Some((self.text_revision, edit)));
         }
     }
 
@@ -332,6 +405,8 @@ impl NoteEditor {
     }
 
     pub fn buffer_mut(&mut self) -> &mut TextBuffer {
+        self.bump_text_revision();
+        self.pending_layout_edit.set(None);
         &mut self.buffer
     }
 
@@ -425,8 +500,16 @@ impl NoteEditor {
         if self.torn {
             return None;
         }
+        let (start, end) = self.buffer.selection()?;
         let text = self.buffer.cut_selection()?;
-        self.on_user_edit(now_ms);
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: start,
+                removed_chars: end.saturating_sub(start),
+                inserted_chars: 0,
+            }),
+        );
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         Some(text)
@@ -443,10 +526,16 @@ impl NoteEditor {
         {
             return self.delete_image_range(start, end, now_ms);
         }
+        let selection = self.buffer.selection();
         if !self.buffer.delete_selection() {
             return false;
         }
-        self.on_user_edit(now_ms);
+        let edit = selection.map(|(start, end)| crate::render::NoteEdit {
+            start_char: start,
+            removed_chars: end.saturating_sub(start),
+            inserted_chars: 0,
+        });
+        self.on_user_edit_with_edit(now_ms, edit);
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
@@ -456,14 +545,23 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
-        let before = self.buffer.text().to_string();
         let (remove_start, remove_end) =
             images::image_removal_range(self.buffer.text(), start, end);
-        self.buffer.select_range(remove_start, remove_end);
-        if !self.buffer.delete_selection() || self.buffer.text() == before {
+        if remove_end <= remove_start {
             return false;
         }
-        self.on_user_edit(now_ms);
+        self.buffer.select_range(remove_start, remove_end);
+        if !self.buffer.delete_selection() {
+            return false;
+        }
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: remove_start,
+                removed_chars: remove_end - remove_start,
+                inserted_chars: 0,
+            }),
+        );
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
@@ -480,12 +578,22 @@ impl NoteEditor {
         if self.torn || text.is_empty() {
             return false;
         }
-        let before = self.buffer.text().to_string();
+        let selection = self.buffer.selection();
+        let start = selection
+            .map(|(start, _)| start)
+            .unwrap_or_else(|| self.buffer.cursor());
+        let removed = selection
+            .map(|(start, end)| end.saturating_sub(start))
+            .unwrap_or(0);
         self.buffer.insert_str(text);
-        if self.buffer.text() == before {
-            return false;
-        }
-        self.on_user_edit(now_ms);
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: start,
+                removed_chars: removed,
+                inserted_chars: text.chars().count(),
+            }),
+        );
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
@@ -512,7 +620,6 @@ impl NoteEditor {
         if self.torn || markdown.is_empty() {
             return false;
         }
-        let before = self.buffer.text().to_string();
         let chars: Vec<char> = self.buffer.text().chars().collect();
         let (start, end) = self
             .buffer
@@ -537,10 +644,14 @@ impl NoteEditor {
         let cursor =
             (start + prefix_chars + markdown.chars().count() + 1).min(self.buffer.char_count());
         self.buffer.set_cursor(cursor);
-        if self.buffer.text() == before {
-            return false;
-        }
-        self.on_user_edit(now_ms);
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: start,
+                removed_chars: end.saturating_sub(start),
+                inserted_chars: insertion.chars().count(),
+            }),
+        );
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
@@ -561,6 +672,15 @@ impl NoteEditor {
 
     pub fn scroll_offset(&self) -> f64 {
         self.scroll_offset
+    }
+
+    /// Persisted view snapshot: caret, selection endpoints and scroll offset.
+    pub fn view_state(&self) -> (usize, Option<(usize, usize)>, f64) {
+        (
+            self.buffer.cursor(),
+            self.buffer.selection(),
+            self.scroll_offset,
+        )
     }
 
     pub fn set_scroll_offset(&mut self, offset: f64) {
@@ -591,35 +711,56 @@ impl NoteEditor {
         changed
     }
 
-    /// Keep the overlay scrollbar visible until the hide delay elapses.
+    /// Keep the shared overlay scrollbar visible until the hide delay elapses.
     pub fn mark_scroll_activity(&mut self, now_ms: u64) {
-        self.scroll_indicator_until_ms =
-            Some(now_ms.saturating_add(crate::style::SCROLLBAR_HIDE_DELAY_MS));
+        self.scrollbar.note_activity(now_ms as f64);
     }
 
     pub fn set_scrollbar_hovered(&mut self, hovered: bool) {
+        self.set_scrollbar_pointer(hovered, 0);
+    }
+
+    /// Update shared scrollbar hover/proximity state at `now_ms`.
+    pub fn set_scrollbar_pointer(&mut self, hovered: bool, now_ms: u64) {
         self.scrollbar_hovered = hovered;
+        self.scrollbar.set_pointer(hovered, hovered, now_ms as f64);
+    }
+
+    /// Test and update hover/proximity against the shared notes scrollbar strip.
+    pub fn scrollbar_pointer_at(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+        now_ms: u64,
+    ) -> bool {
+        let viewport = crate::render::notes_scrollbar_viewport(style, width, height);
+        let zone = self.scrollbar.hover_rect(viewport);
+        let hovered = x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom();
+        self.set_scrollbar_pointer(hovered, now_ms);
+        hovered
     }
 
     pub fn scrollbar_hovered(&self) -> bool {
         self.scrollbar_hovered
     }
 
-    /// True while the overlay scrollbar is shown by hover or recent scroll.
-    pub fn scroll_indicator_visible(&self, now_ms: u64) -> bool {
-        self.scrollbar_hovered
-            || self
-                .scroll_indicator_until_ms
-                .is_some_and(|until| now_ms < until)
+    pub(crate) fn scrollbar(&self) -> &Scrollbar {
+        &self.scrollbar
     }
 
-    /// Next deadline that hides a timed scrollbar indicator.
+    /// True while the shared overlay scrollbar has visible opacity.
+    pub fn scroll_indicator_visible(&self, _now_ms: u64) -> bool {
+        self.scrollbar_hovered || self.scrollbar.opacity() > 0.001
+    }
+
+    /// Next deadline that advances or hides the shared scrollbar.
     pub fn scroll_indicator_deadline(&self, now_ms: u64) -> Option<u64> {
-        if self.scrollbar_hovered {
-            return None;
-        }
-        self.scroll_indicator_until_ms
-            .filter(|until| *until > now_ms)
+        self.scrollbar
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
     }
 
     pub fn focus_text(&mut self) {
@@ -642,16 +783,8 @@ impl NoteEditor {
         if self.torn || !self.focused {
             return;
         }
-        let note_path = PathBuf::from(&self.path);
-        self.scroll_offset = crate::render::reveal_caret_offset_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            self.buffer.cursor(),
-            width,
-            height,
-            self.scroll_offset,
-        );
+        self.scroll_offset =
+            crate::render::editor_reveal_caret(self, style, width, height, self.scroll_offset);
     }
 
     /// Reveal a restored note, starting the pad fade-in.
@@ -694,21 +827,36 @@ impl NoteEditor {
         }
     }
 
-    fn on_user_edit(&mut self, now_ms: u64) {
+    fn on_user_edit_with_edit(&mut self, now_ms: u64, edit: Option<crate::render::NoteEdit>) {
+        self.bump_text_revision();
+        self.record_layout_edit(edit);
         self.update_title();
-        let prev = self.last_text.clone();
-        let next = self.buffer.text().to_string();
         let caret = self.buffer.cursor();
-        self.history = record_step(
-            &self.history,
-            &prev,
-            &next,
-            self.last_caret,
-            caret,
-            now_ms,
-            HistoryOrigin::User,
-        );
-        self.last_text = next;
+        if crate::history::exceeds_text_cap(self.buffer.text()) {
+            self.history
+                .reanchor_edit_in_place(self.buffer.text(), caret);
+            self.history_base_deferred = false;
+            self.last_text.clear();
+            self.last_text_valid = false;
+        } else {
+            let next = self.buffer.text().to_string();
+            if self.last_text_valid {
+                let prev = self.last_text.clone();
+                self.history = record_step(
+                    &self.history,
+                    &prev,
+                    &next,
+                    self.last_caret,
+                    caret,
+                    now_ms,
+                    HistoryOrigin::User,
+                );
+            } else {
+                self.history.reanchor_edit_in_place(&next, caret);
+            }
+            self.last_text = next;
+            self.last_text_valid = true;
+        }
         self.last_caret = caret;
     }
 
@@ -717,12 +865,22 @@ impl NoteEditor {
         if self.torn || text.is_empty() {
             return false;
         }
-        let before = self.buffer.text().to_string();
+        let selection = self.buffer.selection();
+        let start = selection
+            .map(|(start, _)| start)
+            .unwrap_or_else(|| self.buffer.cursor());
+        let removed = selection
+            .map(|(start, end)| end.saturating_sub(start))
+            .unwrap_or(0);
         self.buffer.insert_str(text);
-        if self.buffer.text() == before {
-            return false;
-        }
-        self.on_user_edit(now_ms);
+        self.on_user_edit_with_edit(
+            now_ms,
+            Some(crate::render::NoteEdit {
+                start_char: start,
+                removed_chars: removed,
+                inserted_chars: text.chars().count(),
+            }),
+        );
         self.arm_save_timer(now_ms);
         self.reset_blink(now_ms);
         true
@@ -741,25 +899,11 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
-        let note_path = PathBuf::from(&self.path);
-        self.scroll_offset = crate::render::clamp_scroll_offset_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            width,
-            height,
-            self.scroll_offset,
-        );
-        let Some(hit) = crate::render::hit_test_point_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            width,
-            height,
-            self.scroll_offset,
-            x,
-            y,
-        ) else {
+        self.scroll_offset =
+            crate::render::editor_clamp_scroll(self, style, width, height, self.scroll_offset);
+        let Some(hit) =
+            crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)
+        else {
             return false;
         };
         match hit {
@@ -791,25 +935,11 @@ impl NoteEditor {
         if self.torn {
             return false;
         }
-        let note_path = PathBuf::from(&self.path);
-        self.scroll_offset = crate::render::clamp_scroll_offset_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            width,
-            height,
-            self.scroll_offset,
-        );
-        let Some(hit) = crate::render::hit_test_point_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            width,
-            height,
-            self.scroll_offset,
-            x,
-            y,
-        ) else {
+        self.scroll_offset =
+            crate::render::editor_clamp_scroll(self, style, width, height, self.scroll_offset);
+        let Some(hit) =
+            crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)
+        else {
             return false;
         };
         let double_click = self.last_click.is_some_and(|(at, last_x, last_y)| {
@@ -876,17 +1006,9 @@ impl NoteEditor {
             return false;
         };
         self.last_click = None;
-        let note_path = PathBuf::from(&self.path);
-        let Some(hit) = crate::render::hit_test_point_in(
-            style,
-            self.buffer.text(),
-            Some(note_path.as_path()),
-            width,
-            height,
-            self.scroll_offset,
-            x,
-            y,
-        ) else {
+        let Some(hit) =
+            crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)
+        else {
             return false;
         };
         let index = match hit {
@@ -945,16 +1067,8 @@ impl NoteEditor {
             && !modifiers.super_key;
         if vertical {
             self.reset_blink(now_ms);
-            let note_path = PathBuf::from(&self.path);
-            let target = crate::render::visual_caret_move_in(
-                style,
-                self.buffer.text(),
-                Some(note_path.as_path()),
-                self.buffer.cursor(),
-                width,
-                height,
-                key == Key::Up,
-            );
+            let target =
+                crate::render::editor_visual_caret_move(self, style, width, height, key == Key::Up);
             let Some(target) = target else {
                 return NoteKeyAction::Ignored;
             };
@@ -1002,19 +1116,76 @@ impl NoteEditor {
             }
         }
         self.reset_blink(now_ms);
-        if !modifiers.ctrl && !modifiers.alt && !modifiers.super_key {
+        if !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.super_key
+            && matches!(key, Key::Backspace | Key::Delete | Key::Left | Key::Right)
+        {
             let note_path = PathBuf::from(&self.path);
             if self.handle_image_key(&note_path, key, modifiers.shift, now_ms) {
                 return NoteKeyAction::Handled;
             }
         }
-        let before = self.buffer.text().to_string();
+        let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.super_key;
+        let edits_text = (matches!(key, Key::Enter | Key::Backspace | Key::Delete)
+            || matches!(&key, Key::Character(ch) if !ch.is_control()))
+            && plain
+            || (modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.super_key
+                && matches!(key, Key::Backspace | Key::Delete));
+        let before_selection = self.buffer.selection();
+        let before_cursor = self.buffer.cursor();
         let changed = self.buffer.handle_key(&key, &modifiers);
         if !changed {
             return NoteKeyAction::Ignored;
         }
-        if self.buffer.text() != before {
-            self.on_user_edit(now_ms);
+        if edits_text {
+            let edit = match key {
+                Key::Character(_) | Key::Enter if plain => Some(crate::render::NoteEdit {
+                    start_char: before_selection
+                        .map(|(start, _)| start)
+                        .unwrap_or(before_cursor),
+                    removed_chars: before_selection
+                        .map(|(start, end)| end.saturating_sub(start))
+                        .unwrap_or(0),
+                    inserted_chars: 1,
+                }),
+                Key::Backspace | Key::Delete => {
+                    if let Some((start, end)) = before_selection {
+                        Some(crate::render::NoteEdit {
+                            start_char: start,
+                            removed_chars: end.saturating_sub(start),
+                            inserted_chars: 0,
+                        })
+                    } else if modifiers.ctrl {
+                        if matches!(key, Key::Backspace) {
+                            let after = self.buffer.cursor();
+                            Some(crate::render::NoteEdit {
+                                start_char: after,
+                                removed_chars: before_cursor.saturating_sub(after),
+                                inserted_chars: 0,
+                            })
+                        } else {
+                            None
+                        }
+                    } else if matches!(key, Key::Backspace) {
+                        Some(crate::render::NoteEdit {
+                            start_char: before_cursor.saturating_sub(1),
+                            removed_chars: usize::from(before_cursor > 0),
+                            inserted_chars: 0,
+                        })
+                    } else {
+                        Some(crate::render::NoteEdit {
+                            start_char: before_cursor,
+                            removed_chars: 1,
+                            inserted_chars: 0,
+                        })
+                    }
+                }
+                _ => None,
+            };
+            self.on_user_edit_with_edit(now_ms, edit);
             self.arm_save_timer(now_ms);
         }
         NoteKeyAction::Handled
@@ -1026,6 +1197,9 @@ impl NoteEditor {
             && images::image_for_selection(note_path, self.buffer.text(), (start, end)).is_some()
         {
             return self.delete_image_range(start, end, now_ms);
+        }
+        if !crate::render::editor_may_have_images(self) {
+            return false;
         }
         let cursor = self.buffer.cursor();
         let Some((start, end)) =
@@ -1064,8 +1238,19 @@ impl NoteEditor {
         let clamped = cursor.min(buffer.char_count());
         buffer.set_cursor(clamped);
         self.buffer = buffer;
+        self.bump_text_revision();
+        self.pending_layout_edit.set(None);
+        self.history_base_deferred = crate::history::exceeds_text_cap(text)
+            && self.history.base.is_empty()
+            && !text.is_empty();
         self.update_title();
-        self.last_text = text.to_string();
+        if crate::history::exceeds_text_cap(text) {
+            self.last_text.clear();
+            self.last_text_valid = false;
+        } else {
+            self.last_text = text.to_string();
+            self.last_text_valid = true;
+        }
         self.last_caret = clamped;
         self.applying = false;
         self.arm_save_timer(now_ms);
@@ -1103,6 +1288,10 @@ impl NoteEditor {
         if !self.history_writable {
             return;
         }
+        if self.history_base_deferred {
+            self.history.set_base(self.buffer.text());
+            self.history_base_deferred = false;
+        }
         self.history.cursor = self.buffer.cursor();
         self.history.owner = history_store::current_owner(&self.instance);
         self.history.updated = (store::now_ms().max(0) / 1000) as u64;
@@ -1130,11 +1319,12 @@ impl NoteEditor {
         );
     }
 
-    /// Advance the throttled auto-save timer. Returns true when a write ran.
+    /// Advance the shared scrollbar and the throttled auto-save timer.
     pub fn tick(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) -> bool {
         if self.torn {
             return false;
         }
+        self.scrollbar.tick(now_ms as f64);
         let Some(deadline) = self.save_deadline else {
             return false;
         };
@@ -2022,6 +2212,142 @@ mod tests {
         editor.teardown(&mut scratch.state, 1300);
         let working = std::fs::read_to_string(editor.path()).unwrap();
         assert!(working.contains("![image](work.assets/image-"));
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn large_note_history_uses_bounded_snapshot_without_duplicate_text_copy() {
+        let scratch = scratch("large-history");
+        let contents = "a".repeat(crate::history::MAX_TEXT_CHARS + 1);
+        let mut editor = editor_at(&scratch, "large.md", &contents);
+        assert!(!editor.last_text_valid);
+        assert!(editor.last_text.is_empty());
+        assert!(editor.history_base_deferred);
+        assert!(editor.history.base.is_empty());
+        assert_eq!(editor.history.steps.len(), 0);
+        let revision = editor.text_revision();
+        assert!(editor.type_text("b", 2000));
+        assert!(editor.text_revision() > revision);
+        assert!(!editor.last_text_valid);
+        assert!(editor.last_text.is_empty());
+        assert!(!editor.history_base_deferred);
+        assert_eq!(editor.history.steps.len(), 0);
+        assert_eq!(editor.history.base.len(), contents.len() + 1);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn existing_large_single_line_note_open_skips_rewrite_and_defers_hidden_layout() {
+        use std::os::unix::fs::MetadataExt;
+        let mut scratch = scratch("open-large-existing");
+        let storage = store::storage_dir(&scratch.paths, &scratch.store);
+        std::fs::create_dir_all(&storage).unwrap();
+        let path = storage.join("huge.md");
+        let contents = "a".repeat(300_000);
+        let length = contents.len();
+        std::fs::write(&path, &contents).unwrap();
+        let inode_before = std::fs::metadata(&path).unwrap().ino();
+        let path_string = path.to_string_lossy().into_owned();
+        let history_path = history_store::history_path_for(&scratch.paths, &path_string);
+        let mut entry =
+            crate::state::OpenNoteEntry::new(path_string.clone(), 2.0, 10.0, 20.0, 250.0, 250.0);
+        entry.cursor = Some(42);
+        entry.scroll_offset = Some(12.0);
+        scratch.state.set_notes(&[entry]);
+        let mut editor = NoteEditor::create(
+            &scratch.paths,
+            &scratch.store,
+            &scratch.state,
+            "notes-test",
+            &path_string,
+            "huge.md",
+            contents,
+            EditorOptions {
+                grab_focus: false,
+                restoring: true,
+            },
+            1000,
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
+        assert!(!history_path.exists());
+        assert!(editor.history_base_deferred);
+        assert!(editor.history.base.is_empty());
+        assert_eq!(editor.text().len(), length);
+        assert_eq!(editor.buffer().cursor(), 42);
+        assert_eq!(editor.scroll_offset(), 12.0);
+        let style = crate::style::NotesStyle::default();
+        let target = tinshell_ui::RenderTarget::new(250.0, 250.0, 1.0);
+        let _ = crate::render::render_editor_surface(&editor, &style, target, 1000).unwrap();
+        let (hidden_lines, hidden_layouts, hidden_builds, _) =
+            editor.layout_cache().borrow().test_stats();
+        assert_eq!(hidden_lines, 0);
+        assert_eq!(hidden_layouts, 0);
+        assert_eq!(hidden_builds, 0);
+        editor.reveal(1000);
+        let geometry = editor.note_geometry(&style, 250.0, 250.0, 1000);
+        assert!(geometry.line_count >= 1);
+        assert!(geometry.content_height > 0.0);
+        let (lines, layouts, builds, _) = editor.layout_cache().borrow().test_stats();
+        assert_eq!(lines, 1);
+        assert_eq!(layouts, 0);
+        assert_eq!(builds, 0);
+        let _ = crate::render::render_editor_surface(&editor, &style, target, 1200).unwrap();
+        let (_, layouts, builds, _) = editor.layout_cache().borrow().test_stats();
+        assert!(layouts > 0 && layouts < 64);
+        assert!(builds > 0);
+        let _ = std::fs::remove_dir_all(scratch.dir);
+    }
+
+    #[test]
+    fn moderate_note_with_assets_open_restores_state_and_renders_image_block() {
+        use std::os::unix::fs::MetadataExt;
+        let mut scratch = scratch("moderate-assets");
+        let storage = store::storage_dir(&scratch.paths, &scratch.store);
+        std::fs::create_dir_all(&storage).unwrap();
+        let path = storage.join("withpic.md");
+        std::fs::write(&path, "").unwrap();
+        let asset = images::save_image_asset(&path, &fixture_png(8, 8)).unwrap();
+        let markdown = images::image_markdown("pic", &asset.relative_link);
+        let contents = format!("intro\n{markdown}\ntail");
+        std::fs::write(&path, &contents).unwrap();
+        let inode_before = std::fs::metadata(&path).unwrap().ino();
+        let path_string = path.to_string_lossy().into_owned();
+        let mut entry =
+            crate::state::OpenNoteEntry::new(path_string.clone(), 1.0, 0.0, 0.0, 250.0, 250.0);
+        entry.cursor = Some(4);
+        entry.scroll_offset = Some(4.0);
+        scratch.state.set_notes(&[entry]);
+        let mut editor = NoteEditor::create(
+            &scratch.paths,
+            &scratch.store,
+            &scratch.state,
+            "notes-test",
+            &path_string,
+            "withpic.md",
+            contents,
+            EditorOptions {
+                grab_focus: false,
+                restoring: true,
+            },
+            1000,
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
+        assert!(asset.path.exists());
+        assert!(!editor.history_base_deferred);
+        assert_eq!(editor.buffer().cursor(), 4);
+        assert_eq!(editor.scroll_offset(), 4.0);
+        editor.reveal(1000);
+        let style = crate::style::NotesStyle::default();
+        let geometry = editor.note_geometry(&style, 250.0, 250.0, 1000);
+        assert!(geometry.line_count >= 3);
+        let _ = crate::render::render_editor_surface(
+            &editor,
+            &style,
+            tinshell_ui::RenderTarget::new(250.0, 250.0, 1.0),
+            1200,
+        )
+        .unwrap();
+        assert!(asset.path.exists());
         let _ = std::fs::remove_dir_all(scratch.dir);
     }
 }

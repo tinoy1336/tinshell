@@ -78,12 +78,21 @@ pub(crate) struct ParsedImageLine {
 }
 
 /// One resolved image block from note markdown.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedImage {
     pub token_start: usize,
     pub token_end: usize,
+}
+
+/// Metadata for one resolved image block without retaining decoded pixels.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedImageMeta {
+    pub token_start: usize,
+    pub token_end: usize,
     pub path: PathBuf,
-    pub surface: ImageSurface,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Stored asset metadata returned after saving clipboard bytes.
@@ -98,8 +107,12 @@ pub(crate) struct StoredAsset {
 /// Parse a single line as `![alt](relative-path)` with optional surrounding
 /// whitespace. Anything else is literal text.
 pub(crate) fn parse_image_line(line: &str) -> Option<ParsedImageLine> {
-    let trimmed = line.trim();
-    let start = line.find(trimmed)?;
+    let left_trimmed = line.trim_start();
+    if !left_trimmed.starts_with("![") {
+        return None;
+    }
+    let start = line.len() - left_trimmed.len();
+    let trimmed = left_trimmed.trim_end();
     let end = start + trimmed.len();
     let leading = line[..start].to_string();
     let trailing = line[end..].to_string();
@@ -372,9 +385,35 @@ pub(crate) fn remove_assets_for_note(note_path: &Path) -> usize {
     removed
 }
 
-/// All valid image blocks in document order. Missing, corrupt, unsupported or
-/// escaping destinations resolve to nothing and render as literal text.
-pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<ResolvedImage> {
+/// Resolve one already-split line as an image block at `start_char`.
+pub(crate) fn resolve_image_line(
+    note_path: Option<&Path>,
+    line: &str,
+    start_char: usize,
+) -> Option<ResolvedImageMeta> {
+    let note_path = note_path?;
+    let parsed = parse_image_line(line)?;
+    let path = resolve_image_path(note_path, &parsed.destination)?;
+    if !fs::metadata(&path)
+        .map(|meta| meta.len() <= MAX_PASTE_BYTES as u64)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let surface = load_image(&path).ok()?;
+    let line_chars = line.chars().count();
+    Some(ResolvedImageMeta {
+        token_start: start_char,
+        token_end: start_char + line_chars,
+        path,
+        width: surface.width(),
+        height: surface.height(),
+    })
+}
+
+/// Valid image block metadata in document order. Decoded pixels are dropped;
+/// callers load surfaces for visible blocks through the bounded image cache.
+pub(crate) fn resolved_image_metas(note_path: Option<&Path>, text: &str) -> Vec<ResolvedImageMeta> {
     let Some(note_path) = note_path else {
         return Vec::new();
     };
@@ -387,7 +426,12 @@ pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<Resol
             .map(|offset| start_byte + offset)
             .unwrap_or(text.len());
         let line = &text[start_byte..end_byte];
-        let end_char = start_char + line.chars().count();
+        let line_chars = if line.is_ascii() {
+            line.len()
+        } else {
+            line.chars().count()
+        };
+        let end_char = start_char + line_chars;
         if let Some(parsed) = parse_image_line(line)
             && let Some(path) = resolve_image_path(note_path, &parsed.destination)
             && fs::metadata(&path)
@@ -395,11 +439,12 @@ pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<Resol
                 .unwrap_or(false)
             && let Ok(surface) = load_image(&path)
         {
-            images.push(ResolvedImage {
+            images.push(ResolvedImageMeta {
                 token_start: start_char,
                 token_end: end_char,
                 path,
-                surface,
+                width: surface.width(),
+                height: surface.height(),
             });
         }
         if end_byte == text.len() {
@@ -411,7 +456,21 @@ pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<Resol
     images
 }
 
+/// All valid image blocks in document order. Missing, corrupt, unsupported or
+/// escaping destinations resolve to nothing and render as literal text.
+#[cfg(test)]
+pub(crate) fn resolved_images(note_path: Option<&Path>, text: &str) -> Vec<ResolvedImage> {
+    resolved_image_metas(note_path, text)
+        .into_iter()
+        .map(|meta| ResolvedImage {
+            token_start: meta.token_start,
+            token_end: meta.token_end,
+        })
+        .collect()
+}
+
 /// True when the document has at least one valid image block.
+#[cfg(test)]
 pub(crate) fn has_resolved_images(note_path: Option<&Path>, text: &str) -> bool {
     !resolved_images(note_path, text).is_empty()
 }
@@ -422,7 +481,7 @@ pub(crate) fn image_range_at_cursor(
     text: &str,
     cursor: usize,
 ) -> Option<(usize, usize)> {
-    resolved_images(Some(note_path), text)
+    resolved_image_metas(Some(note_path), text)
         .into_iter()
         .find(|image| cursor == image.token_start || cursor == image.token_end)
         .map(|image| (image.token_start, image.token_end))
@@ -436,10 +495,10 @@ pub(crate) fn image_for_selection(
     selection: (usize, usize),
 ) -> Option<ClipboardImage> {
     let (start, end) = selection;
-    let image = resolved_images(Some(note_path), text)
+    let meta = resolved_image_metas(Some(note_path), text)
         .into_iter()
         .find(|image| image.token_start == start && image.token_end == end)?;
-    let bytes = fs::read(&image.path).ok()?;
+    let bytes = fs::read(&meta.path).ok()?;
     let format = format_from_bytes(&bytes)?;
     Some(ClipboardImage { bytes, format })
 }

@@ -3,9 +3,11 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use cairo::ImageSurface;
+use tinshell_app::session::PlacementContext;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, PointerKind, Service, ServiceError, ServiceHooks,
-    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind, Service,
+    ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::{Deployment, Paths};
@@ -30,11 +32,7 @@ use crate::store;
 use crate::style::{NOTE_MIN_HEIGHT, NOTE_MIN_WIDTH};
 
 /// How a note window is being closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseMode {
-    User,
-    Unmount,
-}
+pub use tinshell_app::CloseMode;
 
 /// One live note window and its frame descriptor.
 pub struct OpenWindow {
@@ -70,6 +68,7 @@ pub struct NotesApp {
     app_id: String,
     now: u64,
     save_as_inflight: Vec<SaveAsInflight>,
+    outputs: Vec<OutputInfo>,
 }
 
 impl NotesApp {
@@ -107,6 +106,7 @@ impl NotesApp {
             app_id,
             now: 0,
             save_as_inflight: Vec::new(),
+            outputs: Vec::new(),
         };
         let action = args.first().map(String::as_str);
         let name = args.get(1).map(String::as_str);
@@ -128,7 +128,7 @@ impl NotesApp {
     /// Attach deadline and tick callbacks to the shared service loop.
     pub fn host_hooks() -> ServiceHooks<Self> {
         ServiceHooks::new()
-            .with_deadline(|app: &Self| app.next_deadline())
+            .with_deadline(|app: &Self| app.wake_deadline())
             .with_tick(|app, now_ms| {
                 app.tick(now_ms);
             })
@@ -185,20 +185,35 @@ impl NotesApp {
     /// Restore recorded notes once. Focus-free and gated until geometry lands.
     pub fn restore_once(&mut self, now_ms: u64) {
         let enabled = config::session_enabled(&self.config);
+        let app_id = self.app_id.clone();
+        self.session.set_app_id(&app_id);
         let plan = self
             .session
             .restore_begin(&mut self.state, self.hypr.as_mut(), enabled);
         if plan.entries.is_empty() {
             return;
         }
+        let poll_ms = config::session_poll_ms(&self.config);
+        self.session.restore_started(now_ms, poll_ms);
         for entry in &plan.entries {
             self.open_note_silent(&entry.path, now_ms);
         }
-        let poll_ms = config::session_poll_ms(&self.config);
-        self.session.restore_started(now_ms, poll_ms);
+        if let Some(active) = self.session.active().map(str::to_string) {
+            self.present_note(&active);
+        }
     }
 
-    /// Earliest pending app deadline in monotonic milliseconds.
+    fn sync_session_views(&mut self) {
+        for window in &self.windows {
+            let (cursor, selection, scroll) = window.editor.view_state();
+            self.session
+                .set_view(&window.path, cursor, selection, scroll);
+        }
+    }
+
+    /// Earliest pending frame-redraw deadline in monotonic milliseconds.
+    /// Session poll and state-write deadlines are wake-only so an idle note
+    /// does not repaint when a placement poll or debounced write fires.
     pub fn next_deadline(&self) -> Option<u64> {
         let mut next = self.cold_start.deadline();
         for window in &self.windows {
@@ -212,6 +227,16 @@ impl NotesApp {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
         }
+        if !self.save_as_inflight.is_empty() {
+            let poll = self.now.saturating_add(16);
+            next = Some(next.map_or(poll, |current| current.min(poll)));
+        }
+        next
+    }
+
+    /// Earliest wake deadline including placement polls and state writes.
+    pub fn wake_deadline(&self) -> Option<u64> {
+        let mut next = self.next_deadline();
         for deadline in [
             self.session.poll_deadline(),
             self.session.write_deadline(),
@@ -221,10 +246,6 @@ impl NotesApp {
         .flatten()
         {
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
-        }
-        if !self.save_as_inflight.is_empty() {
-            let poll = self.now.saturating_add(16);
-            next = Some(next.map_or(poll, |current| current.min(poll)));
         }
         next
     }
@@ -248,6 +269,7 @@ impl NotesApp {
         for (path, title) in title_updates {
             self.session.update_title(&path, &title);
         }
+        self.sync_session_views();
         let app_id = &self.app_id;
         let poll_ms = config::session_poll_ms(&self.config);
         let session_tick =
@@ -268,6 +290,7 @@ impl NotesApp {
     /// Lazy unmount hook: flush, close every window without dropping session
     /// entries, then reset in-process session state.
     pub fn unmount_lazy(&mut self) {
+        self.sync_session_views();
         let paths: Vec<String> = self
             .windows
             .iter()
@@ -321,7 +344,7 @@ impl NotesApp {
     fn build_window(
         &mut self,
         name: &str,
-        contents: &str,
+        contents: String,
         path: &str,
         options: EditorOptions,
         now_ms: u64,
@@ -374,6 +397,7 @@ impl NotesApp {
         let now = self.now;
         if let Some(window) = self.windows.iter_mut().find(|window| window.path == path) {
             window.editor.focus_text_at(now);
+            self.session.set_active(Some(path));
         }
     }
 
@@ -398,7 +422,13 @@ impl NotesApp {
         let name = store::new_note_name(store::now_ms());
         let path = store::storage_dir(&self.env.paths, &self.config).join(&name);
         let path_string = path.to_string_lossy().into_owned();
-        let window = self.build_window(&name, "", &path_string, EditorOptions::default(), now_ms);
+        let window = self.build_window(
+            &name,
+            String::new(),
+            &path_string,
+            EditorOptions::default(),
+            now_ms,
+        );
         self.register_window(window, now_ms);
         self.present_note(&path_string);
         self.focus_note(&path_string);
@@ -428,7 +458,7 @@ impl NotesApp {
         let contents = store::read_note(&path);
         let window = self.build_window(
             &name,
-            &contents,
+            contents,
             &path_string,
             EditorOptions::default(),
             now_ms,
@@ -453,7 +483,7 @@ impl NotesApp {
         let contents = store::read_note(&path);
         let window = self.build_window(
             &name,
-            &contents,
+            contents,
             &path_string,
             EditorOptions {
                 grab_focus: false,
@@ -503,7 +533,7 @@ impl NotesApp {
                     self.unload_requested = true;
                 }
             }
-            CloseMode::Unmount => {}
+            CloseMode::Unmount | CloseMode::Restart => {}
         }
         if self.windows.is_empty() && self.quit_when_empty {
             self.quit_requested = true;
@@ -1059,16 +1089,17 @@ impl WindowApplication for NotesApp {
                             let Some(index) = self.window_index(path) else {
                                 return;
                             };
-                            let input = crate::render::NoteRenderInput::from_editor(
-                                &self.windows[index].editor,
-                                self.now,
-                            );
-                            let geometry =
-                                crate::render::note_geometry(&style, &input, width, height);
+                            let (content_height, viewport_height) =
+                                crate::render::editor_scroll_extent(
+                                    &self.windows[index].editor,
+                                    &style,
+                                    width,
+                                    height,
+                                );
                             self.windows[index].editor.scroll_by_at(
                                 *dy,
-                                geometry.content_height,
-                                geometry.viewport.height,
+                                content_height,
+                                viewport_height,
                                 self.now,
                             );
                             return;
@@ -1099,10 +1130,9 @@ impl WindowApplication for NotesApp {
                         }
                         PointerKind::Motion | PointerKind::Enter => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
-                            let hit = crate::render::scrollbar_hit_rect(&style, width, height);
-                            let hovered =
-                                *x >= hit.x && *x < hit.right() && *y >= hit.y && *y < hit.bottom();
-                            self.windows[index].editor.set_scrollbar_hovered(hovered);
+                            self.windows[index]
+                                .editor
+                                .scrollbar_pointer_at(&style, width, height, *x, *y, self.now);
                             if self.windows[index].editor.is_dragging_text() {
                                 self.windows[index]
                                     .editor
@@ -1111,23 +1141,26 @@ impl WindowApplication for NotesApp {
                             }
                         }
                         PointerKind::Leave => {
-                            self.windows[index].editor.set_scrollbar_hovered(false);
+                            self.windows[index]
+                                .editor
+                                .set_scrollbar_pointer(false, self.now);
                         }
                         PointerKind::Release(button) if *button == 0x110 => {
                             self.windows[index].editor.end_drag_select();
                         }
                         PointerKind::Axis { dy, .. } => {
                             let style = crate::style::NotesStyle::from_store(&self.config);
-                            let input = crate::render::NoteRenderInput::from_editor(
-                                &self.windows[index].editor,
-                                self.now,
-                            );
-                            let geometry =
-                                crate::render::note_geometry(&style, &input, width, height);
+                            let (content_height, viewport_height) =
+                                crate::render::editor_scroll_extent(
+                                    &self.windows[index].editor,
+                                    &style,
+                                    width,
+                                    height,
+                                );
                             self.windows[index].editor.scroll_by_at(
                                 *dy,
-                                geometry.content_height,
-                                geometry.viewport.height,
+                                content_height,
+                                viewport_height,
                                 self.now,
                             );
                         }
@@ -1153,6 +1186,22 @@ impl WindowApplication for NotesApp {
         let target = RenderTarget::new(f64::from(width.max(1)), f64::from(height.max(1)), scale);
         crate::render::render_editor_surface(editor, &style, target, self.now)
             .map_err(|error| error.to_string())
+    }
+
+    fn output_event(&mut self, event: &OutputEvent) {
+        if event.change == tinshell_app::event::OutputChange::Removed {
+            self.outputs.retain(|output| output.id != event.output.id);
+        } else if let Some(existing) = self
+            .outputs
+            .iter_mut()
+            .find(|output| output.id == event.output.id)
+        {
+            *existing = event.output.clone();
+        } else {
+            self.outputs.push(event.output.clone());
+        }
+        self.session
+            .set_context(PlacementContext::from_outputs(&self.outputs));
     }
 }
 
@@ -1572,6 +1621,12 @@ mod tests {
                 .blink_deadline(10_200)
                 .is_none()
         );
+        assert!(
+            app.next_deadline().is_none(),
+            "idle note still arms a redraw deadline"
+        );
+        assert!(app.session.poll_deadline().is_some());
+        assert!(app.wake_deadline().is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1603,9 +1658,22 @@ mod tests {
         assert_eq!(editor.scroll_indicator_deadline(0), Some(1000));
         app.tick(1000);
         assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_visible(1000),
+            "idle deadline starts the shared scrollbar fade"
+        );
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_deadline(1000),
+            Some(1017)
+        );
+        app.tick(1160);
+        assert!(
             !app.editor_for(&path)
                 .unwrap()
-                .scroll_indicator_visible(1000)
+                .scroll_indicator_visible(1160)
         );
 
         app.window_event(
@@ -1616,13 +1684,25 @@ mod tests {
         assert!(
             app.editor_for(&path)
                 .unwrap()
-                .scroll_indicator_visible(1000)
+                .scroll_indicator_visible(1160)
+        );
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_deadline(1160),
+            None
         );
         app.window_event(
             &path,
             &pointer_event(PointerKind::Motion, width / 2.0, height / 2.0),
         );
         assert!(!app.editor_for(&path).unwrap().scrollbar_hovered());
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_deadline(1160),
+            Some(2160)
+        );
         app.window_event(
             &path,
             &pointer_event(PointerKind::Leave, width - 10.0, height / 2.0),
@@ -2080,6 +2160,54 @@ mod tests {
         let calls = std::fs::read_to_string(&programs.marker).unwrap();
         assert!(calls.contains("--type text/plain"), "calls: {calls}");
         assert!(!calls.contains("--type image/png"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn large_note_render_is_cached_visible_bounded_and_idle_arms_no_redraw() {
+        let dir = scratch("large-note-cache");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let text: String = (0..3000)
+            .map(|index| format!("line {index} sample body text for wrapping measurement"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &text, 0);
+        let (width, height) = config::window_size(&app.config);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let target = tinshell_ui::RenderTarget::new(width, height, 1.0);
+        let editor = app.editor_for(&path).unwrap();
+        let _ = editor.note_geometry(&style, width, height, 0);
+        let _ = crate::render::render_editor_surface(editor, &style, target, 0).unwrap();
+        let (lines, retained, builds, misses) = editor.layout_cache().borrow().test_stats();
+        assert_eq!(lines, 3000);
+        assert_eq!(misses, 3000);
+        assert!(retained > 0 && retained < 200, "retained {retained}");
+        assert!(builds > 0 && builds < 200, "builds {builds}");
+        let _ = crate::render::render_editor_surface(editor, &style, target, 0).unwrap();
+        let (_, retained_repeat, builds_repeat, _) = editor.layout_cache().borrow().test_stats();
+        assert_eq!(builds_repeat, builds);
+        assert_eq!(retained_repeat, retained);
+        let _ = editor.note_geometry(&style, width, height, 0);
+        let (_, _, builds_geometry, _) = editor.layout_cache().borrow().test_stats();
+        assert_eq!(builds_geometry, builds);
+        let full_builds_before = editor.layout_cache().borrow().test_full_builds();
+        assert!(app.editor_for_mut(&path).unwrap().type_text("z", 1));
+        let editor = app.editor_for(&path).unwrap();
+        let _ = crate::render::render_editor_surface(editor, &style, target, 1).unwrap();
+        let (edited_lines, _, _, edit_misses) = editor.layout_cache().borrow().test_stats();
+        assert_eq!(edited_lines, 3000);
+        assert!(edit_misses <= 2, "typing remeasured {edit_misses} lines");
+        assert_eq!(
+            editor.layout_cache().borrow().test_full_builds(),
+            full_builds_before
+        );
+
+        app.tick(10_200);
+        assert!(app.next_deadline().is_none());
+        assert!(app.session.poll_deadline().is_some());
+        assert!(app.wake_deadline().is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tinshell_app::session::{WindowGeometry, window_session_state_key};
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
 
@@ -20,7 +21,7 @@ pub struct NoteGeometry {
 }
 
 /// One open note recorded for session restore.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenNoteEntry {
     pub path: String,
     pub ws: f64,
@@ -28,6 +29,86 @@ pub struct OpenNoteEntry {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_offset: Option<f64>,
+}
+
+impl OpenNoteEntry {
+    pub fn new(path: impl Into<String>, ws: f64, x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self {
+            path: path.into(),
+            ws,
+            x,
+            y,
+            w,
+            h,
+            ..Self::default()
+        }
+    }
+
+    pub fn to_geometry(&self) -> WindowGeometry {
+        let numeric_workspace_name = if self.ws.is_finite() {
+            Some(if self.ws.fract() == 0.0 {
+                format!("{}", self.ws as i64)
+            } else {
+                format!("{}", self.ws)
+            })
+        } else {
+            None
+        };
+        WindowGeometry {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            workspace_id: Some(self.ws),
+            workspace_name: self.workspace_name.clone().or(numeric_workspace_name),
+            output_name: self.output_name.clone(),
+            output_description: self.output_description.clone(),
+        }
+    }
+
+    pub fn apply_geometry(&mut self, geometry: &WindowGeometry) {
+        self.x = geometry.x;
+        self.y = geometry.y;
+        self.w = geometry.w;
+        self.h = geometry.h;
+        if let Some(ws) = geometry.workspace_id {
+            self.ws = ws;
+        }
+        if geometry.workspace_name.is_some() {
+            self.workspace_name = geometry.workspace_name.clone();
+        }
+        if geometry.output_name.is_some() {
+            self.output_name = geometry.output_name.clone();
+        }
+        if geometry.output_description.is_some() {
+            self.output_description = geometry.output_description.clone();
+        }
+    }
+
+    pub fn is_valid_entry(value: &Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if !object.get("path").is_some_and(Value::is_string) {
+            return false;
+        }
+        let Ok(entry) = serde_json::from_value::<OpenNoteEntry>(value.clone()) else {
+            return false;
+        };
+        entry.to_geometry().is_valid()
+    }
 }
 
 /// A closed note: a bare path string or an entry carrying geometry.
@@ -91,7 +172,13 @@ pub struct NotesState {
 impl NotesState {
     pub fn for_paths(paths: &Paths) -> Self {
         let keys = vec![
-            StateKey::new("notes", Value::is_array),
+            window_session_state_key(),
+            StateKey::new("notes", |value| {
+                value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(OpenNoteEntry::is_valid_entry))
+            }),
+            StateKey::new("active", Value::is_string),
             StateKey::new("closed", |value| {
                 value
                     .as_array()
@@ -159,6 +246,32 @@ impl NotesState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn active(&self) -> Option<String> {
+        self.store
+            .get("active")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn set_active(&mut self, active: Option<&str>) -> bool {
+        match active {
+            Some(key) => {
+                if self.store.get("active").and_then(Value::as_str) == Some(key) {
+                    return true;
+                }
+                self.store.set("active", Value::String(key.to_string()))
+            }
+            None => {
+                let current = self.store.get("active").and_then(Value::as_str);
+                if current.is_none() || current == Some("") {
+                    return true;
+                }
+                self.store.set("active", Value::String(String::new()))
+            }
+        }
     }
 
     pub fn set_notes(&mut self, notes: &[OpenNoteEntry]) -> bool {
@@ -262,6 +375,7 @@ mod tests {
             y: 20.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         };
         assert!(state.set_notes(std::slice::from_ref(&entry)));
         assert!(state.set_closed(&[
@@ -346,6 +460,7 @@ mod tests {
             y: 0.0,
             w: 1.0,
             h: 1.0,
+            ..OpenNoteEntry::default()
         }]);
         assert!(!state.restore_signal());
         state.set_notes(&[OpenNoteEntry {
@@ -355,6 +470,7 @@ mod tests {
             y: 0.0,
             w: 1.0,
             h: 1.0,
+            ..OpenNoteEntry::default()
         }]);
         assert!(state.restore_signal());
         state.set_named_pairs(&[

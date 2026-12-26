@@ -114,7 +114,7 @@ mod tests {
     use crate::session::{
         HyprClient, HyprWorkspace, HyprlandBridge, MapPlacement, SessionTracker, map_rule_code,
     };
-    use crate::state::{ClosedNote, NoteGeometry, OpenNoteEntry};
+    use crate::state::{ClosedNote, NoteGeometry, NotesState, OpenNoteEntry};
     use crate::{store, window};
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
@@ -268,7 +268,10 @@ mod tests {
             title: title.to_string(),
             at: vec![10.0, 20.0],
             size: vec![250.0, 250.0],
-            workspace: Some(HyprWorkspace { id: Some(2.0) }),
+            workspace: Some(HyprWorkspace {
+                id: Some(2.0),
+                name: None,
+            }),
             floating: true,
         }
     }
@@ -532,6 +535,49 @@ mod tests {
     }
 
     #[test]
+    fn restore_applies_saved_cursor_selection_and_scroll_and_unmount_persists_view() {
+        let dir = scratch("view-restore");
+        let mut app = app_at(&dir, &[]);
+        let content = "first line\nsecond line\nthird line\nfourth line";
+        let path = write_note_fixture(&app, "view.md", content);
+        let mut entry = OpenNoteEntry::new(path.clone(), 2.0, 10.0, 20.0, 320.0, 260.0);
+        entry.cursor = Some(8);
+        entry.selection = Some((2, 8));
+        entry.scroll_offset = Some(48.0);
+        app.state.set_notes(&[entry]);
+        app.state.set_active(Some(&path));
+        let (hypr, _) = FakeHypr::new(Vec::new());
+        app.set_hyprland(Box::new(hypr));
+        assert!(app.restore_signal());
+        app.mount_lazy().unwrap();
+        assert_eq!(app.windows.len(), 1);
+        let editor = &app.windows[0].editor;
+        assert_eq!(editor.buffer().cursor(), 8);
+        assert_eq!(editor.buffer().selection(), Some((2, 8)));
+        assert_eq!(editor.scroll_offset(), 48.0);
+        assert_eq!(app.session.active(), Some(path.as_str()));
+
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_cursor(15);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(96.0);
+        app.unmount_lazy();
+        let mut reloaded = NotesState::for_paths(&app.env.paths);
+        reloaded.reload();
+        let saved = reloaded
+            .notes()
+            .into_iter()
+            .find(|entry| entry.path == path)
+            .expect("note record preserved");
+        assert_eq!(saved.cursor, Some(15));
+        assert_eq!(saved.selection, None);
+        assert_eq!(saved.scroll_offset, Some(96.0));
+        assert_eq!(reloaded.active().as_deref(), Some(path.as_str()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn close_teardown_flushes_before_destroy_and_unmount_keeps_session_entry() {
         let dir = scratch("teardown");
         let mut app = app_at(&dir, &[]);
@@ -586,6 +632,7 @@ mod tests {
             y: 40.0,
             w: 320.0,
             h: 260.0,
+            ..OpenNoteEntry::default()
         }]);
         let mut fake_client = client("0x5", "restored");
         fake_client.class = app.app_id();
@@ -596,7 +643,8 @@ mod tests {
         {
             let captured = log.borrow();
             assert_eq!(captured.eval.len(), 1);
-            assert!(captured.eval[0].contains("match = { title = \"^restored$\" }"));
+            assert!(captured.eval[0].contains("match = { class = \"^io"));
+            assert!(captured.eval[0].contains("title = \"^restored$\" }"));
             assert!(captured.eval[0].contains("workspace = \"4 silent\""));
             assert!(captured.eval[0].contains("move = { 30, 40 }, size = { 320, 260 }"));
         }
@@ -638,6 +686,7 @@ mod tests {
             y: 2.0,
             w: 3.0,
             h: 4.0,
+            ..OpenNoteEntry::default()
         }]);
         let (hypr, log) = FakeHypr::new(Vec::new());
         log.borrow_mut().eval_error = true;
@@ -661,6 +710,7 @@ mod tests {
             y: 0.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         }]);
         assert!(!stale.restore_signal());
         stale.mount_lazy().unwrap();
@@ -681,6 +731,7 @@ mod tests {
             y: 0.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         }]);
         disabled.mount_lazy().unwrap();
         assert!(disabled.windows.is_empty());
@@ -688,6 +739,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
         let _ = std::fs::remove_dir_all(dir3);
+    }
+
+    #[test]
+    fn restore_large_single_line_note_reveals_at_first_poll_without_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("restore-large");
+        let mut app = app_at(&dir, &[]);
+        let contents = "a".repeat(300_000);
+        let path = write_note_fixture(&app, "huge.md", &contents);
+        let inode_before = std::fs::metadata(&path).unwrap().ino();
+        let history_path = crate::history_store::history_path_for(&app.env.paths, &path);
+        assert!(!history_path.exists());
+        let mut entry = OpenNoteEntry::new(path.clone(), 2.0, 10.0, 20.0, 250.0, 250.0);
+        entry.cursor = Some(42);
+        entry.scroll_offset = Some(12.0);
+        app.state.set_notes(&[entry]);
+        let (hypr, log) = FakeHypr::new(vec![client("0x1", "huge")]);
+        app.set_hyprland(Box::new(hypr));
+        app.mount_lazy().unwrap();
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.windows[0].editor.is_restoring());
+        assert_eq!(app.windows[0].editor.buffer().cursor(), 42);
+        assert_eq!(app.windows[0].editor.scroll_offset(), 12.0);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
+        assert!(!history_path.exists());
+        assert!(app.windows[0].editor.history().base.is_empty());
+        let style = crate::style::NotesStyle::default();
+        let target = tinshell_ui::RenderTarget::new(250.0, 250.0, 1.0);
+        let hidden =
+            crate::render::render_editor_surface(&app.windows[0].editor, &style, target, 0)
+                .unwrap();
+        assert!(hidden.width() > 0);
+        assert_eq!(
+            app.windows[0].editor.layout_cache().borrow().test_stats().0,
+            0
+        );
+        app.tick(250);
+        assert!(
+            !app.windows[0].editor.is_restoring(),
+            "window waited for failsafe instead of first poll"
+        );
+        assert_eq!(log.borrow().eval.len(), 1);
+        let geometry = app.windows[0]
+            .editor
+            .note_geometry(&style, 250.0, 250.0, 250);
+        assert!(geometry.line_count >= 1);
+        assert!(geometry.content_height > 0.0);
+        let _ = crate::render::render_editor_surface(&app.windows[0].editor, &style, target, 250)
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -712,6 +813,7 @@ mod tests {
             y: 2.0,
             w: 3.0,
             h: 4.0,
+            ..OpenNoteEntry::default()
         }]);
         let mut host: LazyHost<NotesApp> =
             LazyHost::with_restore(paths.clone(), "notes", 4242, false);
@@ -880,7 +982,7 @@ mod tests {
                     ws: None,
                 }
             ),
-            "hl.window_rule({ name = \"notes-restore-1\", match = { title = \"^a$\" }, float = true, move = { 10, 20 }, size = { 250, 250 } })"
+            "hl.window_rule({ name = \"notes-restore-1\", match = { class = \"^io\\\\.Astal\\\\.notes$\", title = \"^a$\" }, float = true, move = { 10, 20 }, size = { 250, 250 } })"
         );
         assert_eq!(
             ClosedNote::Entry {

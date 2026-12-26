@@ -126,6 +126,22 @@ pub fn write_note_sync(path: &Path, contents: &str) -> bool {
     write_atomic_text(path, contents).is_ok()
 }
 
+/// Write initial contents unless the note file already holds the same text.
+pub fn write_note_if_changed(path: &Path, contents: &str) -> bool {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.len() == contents.len() as u64
+    {
+        if contents.len() > (1 << 20) {
+            return true;
+        }
+        if fs::read(path).ok().as_deref() == Some(contents.as_bytes()) {
+            return true;
+        }
+    }
+    write_note_sync(path, contents)
+}
+
 /// Auto-save write: persists contents, prunes the storage cap, and bypasses
 /// the async chain for empty text.
 pub fn write_note_async(paths: &Paths, store: &ConfigStore, path: &Path, contents: &str) -> bool {
@@ -144,7 +160,10 @@ pub fn write_note_async(paths: &Paths, store: &ConfigStore, path: &Path, content
 /// Read a note file; missing or unreadable text reads as empty.
 pub fn read_note(path: &Path) -> String {
     match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        },
         Err(_) => String::new(),
     }
 }

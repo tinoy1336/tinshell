@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tinshell_paths::Paths;
 
 use crate::history::{
-    HistoryOwner, HistoryStatus, NoteHistory, agrees, empty_history, history_file_name, hydrate,
-    owner_read_only, parse_history, serialize,
+    HistoryOwner, HistoryStatus, NoteHistory, agrees, deferred_snapshot, empty_history,
+    history_file_name, hydrate, owner_read_only, parse_history, parse_history_tail, serialize,
 };
 use crate::store::write_atomic_text;
 
@@ -18,6 +19,10 @@ use crate::store::write_atomic_text;
 pub const HISTORY_FILE_MAX: usize = 300;
 
 const FILE_PREFIX: &str = "history-";
+/// Histories larger than this are read as metadata tail only; oversized
+/// snapshots must not make a note window wait on JSON parsing.
+const MAX_HISTORY_LOAD_BYTES: u64 = 8 * 1024 * 1024;
+const HISTORY_TAIL_BYTES: usize = 64 * 1024;
 
 static PRUNED_DIRS: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(None);
 
@@ -61,6 +66,16 @@ fn read_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+fn read_history_tail(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(HISTORY_TAIL_BYTES as u64);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buffer = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buffer).ok()?;
+    Some(buffer)
+}
+
 fn prune_once_for_dir(dir: &Path) {
     let inserted = {
         let mut guard = PRUNED_DIRS
@@ -87,10 +102,34 @@ pub fn load_for_note(
         prune_once_for_dir(dir);
     }
     let owner = current_owner(instance);
-    let none = LoadedHistory {
-        history: empty_history(note_path, disk_text, 0, owner, now_ms),
-        status: HistoryStatus::None,
+    let text_large = crate::history::exceeds_text_cap(disk_text);
+    let deferred = LoadedHistory {
+        history: deferred_snapshot(note_path, owner.clone(), now_ms),
+        status: HistoryStatus::Reanchored,
         read_only: false,
+    };
+    let file_len = fs::metadata(&path).ok().map(|meta| meta.len());
+    if text_large && file_len.is_some_and(|len| len > MAX_HISTORY_LOAD_BYTES) {
+        if let Some(tail) = read_history_tail(&path)
+            && let Some(history) = parse_history_tail(&tail, note_path)
+        {
+            let read_only = owner_read_only(Some(&history.owner), &owner, pid_alive);
+            return LoadedHistory {
+                history,
+                status: HistoryStatus::Reanchored,
+                read_only,
+            };
+        }
+        return deferred;
+    }
+    let none = if text_large {
+        deferred
+    } else {
+        LoadedHistory {
+            history: empty_history(note_path, disk_text, 0, owner.clone(), now_ms),
+            status: HistoryStatus::None,
+            read_only: false,
+        }
     };
     let Some(raw) = read_file(&path) else {
         return none;
@@ -98,7 +137,6 @@ pub fn load_for_note(
     let Some(parsed) = parse_history(&raw) else {
         return none;
     };
-    let owner = current_owner(instance);
     let read_only = owner_read_only(Some(&parsed.owner), &owner, pid_alive);
     let cursor = parsed.cursor;
     let hydrated = hydrate(Some(parsed), note_path, disk_text, cursor, owner, now_ms);
@@ -348,6 +386,48 @@ mod tests {
             .count();
         assert_eq!(remaining, HISTORY_FILE_MAX);
         assert!(note_file.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_history_reads_metadata_tail_without_loading_baseline() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-history-{}-oversized",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = paths_at(&dir);
+        let note_path = "/tmp/tinshell-large-single-line.md";
+        let history_path = history_path_for(&paths, note_path);
+        fs::create_dir_all(history_path.parent().unwrap()).unwrap();
+        let size = MAX_HISTORY_LOAD_BYTES as usize + 4096;
+        let mut file = fs::File::create(&history_path).unwrap();
+        write!(file, "{{\"v\":1,\"path\":\"{note_path}\",\"base\":\"").unwrap();
+        let chunk = vec![b'a'; 1 << 20];
+        let mut left = size;
+        while left > 0 {
+            let count = left.min(chunk.len());
+            file.write_all(&chunk[..count]).unwrap();
+            left -= count;
+        }
+        write!(
+            file,
+            "\",\"steps\":[],\"at\":0,\"folded\":20,\"cursor\":3854,\"owner\":{{\"instance\":\"other\",\"pid\":0}},\"updated\":77}}"
+        )
+        .unwrap();
+        drop(file);
+        let disk_text = "a".repeat(size);
+        let loaded = load_for_note(&paths, "mine", note_path, &disk_text, 1234);
+        assert_eq!(loaded.status, HistoryStatus::Reanchored);
+        assert!(loaded.history.base.is_empty());
+        assert!(loaded.history.steps.is_empty());
+        assert_eq!(loaded.history.folded, 20);
+        assert_eq!(loaded.history.cursor, 3854);
+        assert_eq!(loaded.history.updated, 77);
+        assert_eq!(loaded.history.owner.instance, "other");
+        assert!(!loaded.read_only);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

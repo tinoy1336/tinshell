@@ -269,6 +269,77 @@ fn continues(prev: &HistoryStep, head: &HistoryStep, now_ms: u64) -> bool {
     false
 }
 
+/// Snapshot history with its baseline deferred until the buffer is needed.
+pub fn deferred_snapshot(path: &str, owner: HistoryOwner, now_ms: u64) -> NoteHistory {
+    NoteHistory {
+        v: HISTORY_VERSION,
+        path: path.to_string(),
+        base: String::new(),
+        steps: Vec::new(),
+        at: 0,
+        folded: 0,
+        cursor: 0,
+        owner,
+        updated: now_ms / 1000,
+    }
+}
+
+/// True when a note edit exceeds the history snapshot threshold.
+pub fn exceeds_text_cap(text: &str) -> bool {
+    if text.len() <= MAX_TEXT_CHARS {
+        return false;
+    }
+    // UTF-16 code units never exceed UTF-8 bytes, and each unit covers at
+    // most three UTF-8 bytes, so large buffers skip the full scan.
+    if text.len() > MAX_TEXT_CHARS.saturating_mul(3) || text.is_ascii() {
+        return true;
+    }
+    utf16_len(text) > MAX_TEXT_CHARS
+}
+
+/// Replace the chain with a snapshot of `text` at `caret_after`.
+pub fn reanchor_edit(history: &NoteHistory, text: &str, caret_after: usize) -> NoteHistory {
+    NoteHistory {
+        v: history.v,
+        path: history.path.clone(),
+        base: text.to_string(),
+        steps: Vec::new(),
+        at: 0,
+        folded: history.folded + history.steps.len(),
+        cursor: caret_after,
+        owner: history.owner.clone(),
+        updated: history.updated,
+    }
+}
+
+impl NoteHistory {
+    /// Replace the baseline text, reusing its allocation when possible.
+    pub fn set_base(&mut self, text: &str) {
+        if self.base.capacity() < text.len() {
+            let target = text.len().saturating_add(4096);
+            self.base
+                .reserve_exact(target.saturating_sub(self.base.len()));
+        }
+        self.base.clear();
+        self.base.push_str(text);
+    }
+
+    /// Rewrite this chain into one snapshot, reusing the baseline allocation.
+    pub fn reanchor_edit_in_place(&mut self, text: &str, caret_after: usize) {
+        if self.base.capacity() < text.len() {
+            let target = text.len().saturating_add(4096);
+            self.base
+                .reserve_exact(target.saturating_sub(self.base.len()));
+        }
+        self.base.clear();
+        self.base.push_str(text);
+        self.folded += self.steps.len();
+        self.steps.clear();
+        self.at = 0;
+        self.cursor = caret_after;
+    }
+}
+
 /// Record one user edit, coalescing adjacent typing or deletion runs.
 #[allow(clippy::too_many_arguments)]
 pub fn record(
@@ -283,18 +354,15 @@ pub fn record(
     if origin == HistoryOrigin::Replay {
         return history.clone();
     }
+    if exceeds_text_cap(next_text) {
+        return reanchor_edit(history, next_text, caret_after);
+    }
     let Some(diff) = diff_step(prev_text, next_text) else {
         return NoteHistory {
             cursor: caret_after,
             ..history.clone()
         };
     };
-    if utf16_len(next_text) > MAX_TEXT_CHARS {
-        return NoteHistory {
-            cursor: caret_after,
-            ..reanchor(history, next_text)
-        };
-    }
     let mut steps = history.steps[..history.at.min(history.steps.len())].to_vec();
     let head = HistoryStep {
         o: diff.o,
@@ -433,7 +501,12 @@ pub fn hydrate(
             status: HistoryStatus::None,
         };
     };
-    if reconstruct(&parsed) == disk_text {
+    let matches = if parsed.at == 0 && parsed.steps.is_empty() {
+        parsed.base == disk_text
+    } else {
+        reconstruct(&parsed) == disk_text
+    };
+    if matches {
         HydratedHistory {
             history: parsed,
             status: HistoryStatus::Loaded,
@@ -448,6 +521,9 @@ pub fn hydrate(
 
 /// True while the chain still describes `disk_text`.
 pub fn agrees(history: &NoteHistory, disk_text: &str) -> bool {
+    if history.at == 0 && history.steps.is_empty() {
+        return history.base == disk_text;
+    }
     reconstruct(history) == disk_text
 }
 
@@ -535,6 +611,53 @@ pub fn parse_history(raw: &str) -> Option<NoteHistory> {
         v: HISTORY_VERSION,
         path,
         base,
+        steps,
+        at,
+        folded,
+        cursor,
+        owner: HistoryOwner {
+            instance,
+            pid: pid_value as i32,
+        },
+        updated,
+    })
+}
+
+/// Parse the metadata suffix of an oversized snapshot history without loading
+/// its baseline string. `tail` is the final bytes of the history file.
+pub(crate) fn parse_history_tail(tail: &[u8], path: &str) -> Option<NoteHistory> {
+    let text = String::from_utf8_lossy(tail);
+    let marker = "\"steps\":";
+    let index = text.rfind(marker)?;
+    let fragment = format!("{{{}", &text[index..]);
+    let parsed: Value = serde_json::from_str(&fragment).ok()?;
+    let object = parsed.as_object()?;
+    let steps = object
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .map(parse_step)
+        .collect::<Option<Vec<_>>>()?;
+    let at = usize::try_from(nonneg_integer(object.get("at")?)?).ok()?;
+    if at > steps.len() {
+        return None;
+    }
+    let cursor = usize::try_from(nonneg_integer(object.get("cursor")?)?).ok()?;
+    let folded = usize::try_from(nonneg_integer(object.get("folded")?)?).ok()?;
+    let updated = nonneg_integer(object.get("updated")?)?;
+    let owner = object.get("owner")?.as_object()?;
+    let instance = owner.get("instance")?.as_str()?.to_string();
+    let pid_value = finite_number(owner.get("pid")?)?;
+    if pid_value.fract() != 0.0
+        || pid_value < f64::from(i32::MIN)
+        || pid_value > f64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some(NoteHistory {
+        v: HISTORY_VERSION,
+        path: path.to_string(),
+        base: String::new(),
         steps,
         at,
         folded,

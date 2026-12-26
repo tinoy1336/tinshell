@@ -1,31 +1,25 @@
 //! Session tracking, geometry restore, closed-note stack and save targets.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use tinshell_app::session::{
+    self as shared, PlacementConfig, PlacementContext, PlacementTracker, PlacementWindow,
+};
 
 use crate::state::{ClosedNote, NoteGeometry, NotesState, OpenNoteEntry};
 
-/// Delay between the first geometry poll after tracking a note.
-pub const TRACK_POLL_MS: u64 = 250;
-/// Minimum poll cadence.
-pub const POLL_MIN_MS: u64 = 250;
-/// Debounce before a polled geometry write reaches disk.
-pub const STATE_WRITE_DEBOUNCE_MS: u64 = 200;
-/// Failsafe reveal delay after restore opens notes.
-pub const RESTORE_FAILSAFE_MS: u64 = 3000;
+pub(crate) use shared::run_bounded;
+pub use shared::{CommandOutput, HyprClient, HyprWorkspace, HyprlandBridge, SystemHyprland};
+pub use tinshell_app::session::{
+    HYPR_COMMAND_TIMEOUT, POLL_MIN_MS, RESTORE_FAILSAFE_MS, STATE_WRITE_DEBOUNCE_MS, TRACK_POLL_MS,
+};
+
 /// Closed-note stack cap.
 pub const CLOSED_STACK_MAX: usize = 20;
 /// Remembered save-target cap.
 pub const NAMED_TARGET_MAX: usize = 100;
-/// Bound for one Hyprland command execution.
-pub const HYPR_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Title a note window carries at map time: the basename without `.md`.
 pub fn map_title(path: &str) -> String {
     let base = Path::new(path)
@@ -35,35 +29,9 @@ pub fn map_title(path: &str) -> String {
     base.strip_suffix(".md").unwrap_or(&base).to_string()
 }
 
-/// One geometry sample from the compositor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HyprClient {
-    #[serde(default)]
-    pub address: String,
-    #[serde(default)]
-    pub class: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub at: Vec<f64>,
-    #[serde(default)]
-    pub size: Vec<f64>,
-    #[serde(default)]
-    pub workspace: Option<HyprWorkspace>,
-    #[serde(default)]
-    pub floating: bool,
-}
-
-/// Workspace reference inside a client sample.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HyprWorkspace {
-    #[serde(default)]
-    pub id: Option<f64>,
-}
-
 /// Parse `hyprctl -j clients` output. Malformed input returns `None`.
 pub fn parse_clients_json(raw: &str) -> Option<Vec<HyprClient>> {
-    serde_json::from_str::<Vec<HyprClient>>(raw).ok()
+    shared::parse_clients_json(raw)
 }
 
 /// Geometry action sent to the compositor for one map-time placement.
@@ -77,232 +45,37 @@ pub struct MapPlacement {
     pub ws: Option<f64>,
 }
 
-/// Compositor operations the session tracker needs.
-pub trait HyprlandBridge {
-    /// Run one `hyprctl eval` window rule statement.
-    fn eval(&mut self, code: &str) -> Result<(), String>;
-    /// Read current clients.
-    fn clients(&mut self) -> Result<Vec<HyprClient>, String>;
-    /// Fire one geometry dispatch statement.
-    fn dispatch(&mut self, lua: &str) -> Result<(), String>;
-}
-
-/// Output of a bounded subprocess run.
-pub(crate) struct CommandOutput {
-    pub(crate) status: Option<i32>,
-    pub(crate) stdout: Vec<u8>,
-    #[allow(dead_code)]
-    pub(crate) stderr: Vec<u8>,
-}
-
-pub(crate) fn run_bounded(
-    program: impl AsRef<std::ffi::OsStr>,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<CommandOutput, String> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_thread = stdout_pipe.map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = pipe.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let stderr_thread = stderr_pipe.map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = pipe.read_to_end(&mut buffer);
-            buffer
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status.code()),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("command timed out".to_string());
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(error.to_string());
-            }
-        }
-    };
-    let stdout = stdout_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let status = status?;
-    Ok(CommandOutput {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-/// Hyprland bridge that runs bounded `hyprctl` subprocesses.
-#[derive(Debug, Clone)]
-pub struct SystemHyprland {
-    timeout: Duration,
-}
-
-impl Default for SystemHyprland {
-    fn default() -> Self {
-        Self::new(HYPR_COMMAND_TIMEOUT)
-    }
-}
-
-impl SystemHyprland {
-    pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-}
-
-impl HyprlandBridge for SystemHyprland {
-    fn eval(&mut self, code: &str) -> Result<(), String> {
-        let output = run_bounded("hyprctl", &["eval", code], self.timeout)?;
-        if output.status == Some(0) {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
-    }
-
-    fn clients(&mut self) -> Result<Vec<HyprClient>, String> {
-        let output = run_bounded("hyprctl", &["-j", "clients"], self.timeout)?;
-        if output.status != Some(0) {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-        parse_clients_json(&String::from_utf8_lossy(&output.stdout))
-            .ok_or_else(|| "hyprctl clients JSON did not parse".to_string())
-    }
-
-    fn dispatch(&mut self, lua: &str) -> Result<(), String> {
-        let output = run_bounded("hyprctl", &["dispatch", lua], self.timeout)?;
-        if output.status == Some(0) {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
-    }
-}
-
-fn regex_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if matches!(
-            ch,
-            '.' | '*' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// Escape a title for the Lua window-rule string.
 pub fn lua_escape(text: &str) -> String {
-    regex_escape(text)
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
+    shared::lua_escape(text)
 }
 
-fn js_number(value: f64) -> String {
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
-        return format!("{}", value as i64);
-    }
-    format!("{value}")
+fn shared_config() -> PlacementConfig {
+    PlacementConfig::new("io.Astal.notes", "notes-restore")
 }
 
 /// Build one map-time window rule statement.
 pub fn map_rule_code(seq: u64, placement: &MapPlacement) -> String {
-    let title = lua_escape(&map_title(&placement.path));
-    let workspace = placement
-        .ws
-        .map(|ws| format!("workspace = \"{} silent\", ", js_number(ws)))
-        .unwrap_or_default();
-    format!(
-        "hl.window_rule({{ name = \"notes-restore-{seq}\", match = {{ title = \"^{title}$\" }}, float = true, {workspace}move = {{ {}, {} }}, size = {{ {}, {} }} }})",
-        js_number(placement.x),
-        js_number(placement.y),
-        js_number(placement.w),
-        js_number(placement.h)
-    )
+    let mut geometry =
+        shared::WindowGeometry::new(placement.x, placement.y, placement.w, placement.h);
+    geometry.workspace_id = placement.ws;
+    let window = PlacementWindow::new(placement.path.clone(), map_title(&placement.path), geometry);
+    shared::map_rule_code(seq, &window, &shared_config())
 }
 
 /// Build the three geometry dispatch statements for one window address.
 pub fn geometry_dispatches(entry: &OpenNoteEntry, address: &str) -> [String; 3] {
-    [
-        format!(
-            "hl.dsp.window.move({{ workspace = {}, follow = false, window = 'address:{address}' }})",
-            js_number(entry.ws)
-        ),
-        format!(
-            "hl.dsp.window.resize({{ x = {}, y = {}, window = 'address:{address}' }})",
-            js_number(entry.w),
-            js_number(entry.h)
-        ),
-        format!(
-            "hl.dsp.window.move({{ x = {}, y = {}, window = 'address:{address}' }})",
-            js_number(entry.x),
-            js_number(entry.y)
-        ),
-    ]
-}
-
-fn register_map_rule(hypr: &mut dyn HyprlandBridge, seq: u64, placement: &MapPlacement) {
-    let code = map_rule_code(seq, placement);
-    let _ = hypr.eval(&code);
-}
-
-fn apply_geometry(hypr: &mut dyn HyprlandBridge, entry: &OpenNoteEntry, address: &str) {
-    for statement in geometry_dispatches(entry, address) {
-        let _ = hypr.dispatch(&statement);
-    }
-}
-
-#[derive(Debug, Clone)]
-struct TrackedNote {
-    path: String,
-    title: String,
+    shared::geometry_dispatches(&entry.to_geometry(), address)
 }
 
 /// Live open-note session entries keyed by path.
 #[derive(Debug, Clone, Default)]
 pub struct SessionTracker {
-    tracked: Vec<TrackedNote>,
-    addr: BTreeMap<String, String>,
-    applied: BTreeSet<String>,
-    apply_tries: BTreeMap<String, u32>,
+    placement: PlacementTracker,
     entries: BTreeMap<String, OpenNoteEntry>,
     entry_order: Vec<String>,
-    poll_deadline: Option<u64>,
-    poll_initial_ms: Option<u64>,
-    write_deadline: Option<u64>,
-    failsafe_deadline: Option<u64>,
-    restored: bool,
-    rule_seq: u64,
-    poll_in_flight: bool,
+    active: Option<String>,
+    context: PlacementContext,
 }
 
 /// Outcome of one scheduler tick.
@@ -319,7 +92,27 @@ pub struct RestorePlan {
 
 impl SessionTracker {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            placement: PlacementTracker::new(shared_config()),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_app_id(&mut self, app_id: &str) {
+        self.placement
+            .set_config(PlacementConfig::new(app_id, "notes-restore"));
+    }
+
+    pub fn set_context(&mut self, context: PlacementContext) {
+        self.context = context;
+    }
+
+    pub fn set_active(&mut self, path: Option<&str>) {
+        self.active = path.map(str::to_string);
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
     }
 
     pub fn get(&self, path: &str) -> Option<&OpenNoteEntry> {
@@ -334,23 +127,23 @@ impl SessionTracker {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tracked.is_empty() && self.entries.is_empty()
+        self.placement.is_empty() && self.entries.is_empty()
     }
 
     pub fn is_tracked(&self, path: &str) -> bool {
-        self.tracked.iter().any(|note| note.path == path)
+        self.placement.is_tracked(path)
     }
 
     pub fn tracked_paths(&self) -> Vec<String> {
-        self.tracked.iter().map(|note| note.path.clone()).collect()
+        self.placement.tracked_keys()
     }
 
     pub fn address_for(&self, path: &str) -> Option<&str> {
-        self.addr.get(path).map(String::as_str)
+        self.placement.address_for(path)
     }
 
     pub fn is_applied(&self, path: &str) -> bool {
-        self.applied.contains(path)
+        self.placement.is_applied(path)
     }
 
     pub fn entry_for(&self, path: &str) -> Option<&OpenNoteEntry> {
@@ -358,23 +151,23 @@ impl SessionTracker {
     }
 
     pub fn poll_deadline(&self) -> Option<u64> {
-        self.poll_deadline
+        self.placement.poll_deadline()
     }
 
     pub fn write_deadline(&self) -> Option<u64> {
-        self.write_deadline
+        self.placement.write_deadline()
     }
 
     pub fn failsafe_deadline(&self) -> Option<u64> {
-        self.failsafe_deadline
+        self.placement.failsafe_deadline()
     }
 
     pub fn is_restored(&self) -> bool {
-        self.restored
+        self.placement.is_restored()
     }
 
     pub fn rule_seq(&self) -> u64 {
-        self.rule_seq
+        self.placement.rule_seq()
     }
 
     /// Track one metadata entry without filesystem or compositor side effects.
@@ -382,54 +175,93 @@ impl SessionTracker {
         if !self.entries.contains_key(&entry.path) {
             self.entry_order.push(entry.path.clone());
         }
+        self.placement
+            .set_geometry(entry.path.clone(), entry.to_geometry());
         self.entries.insert(entry.path.clone(), entry);
     }
 
     /// Drop one metadata entry without filesystem side effects.
     pub fn untrack(&mut self, path: &str) -> Option<OpenNoteEntry> {
         self.entry_order.retain(|candidate| candidate != path);
+        self.placement.untrack_entry(path);
         self.entries.remove(path)
     }
 
     /// Clear all session state without persisting or sampling geometry.
     pub fn reset(&mut self) {
-        self.tracked.clear();
-        self.addr.clear();
-        self.applied.clear();
-        self.apply_tries.clear();
+        self.placement.reset();
         self.entries.clear();
         self.entry_order.clear();
-        self.poll_deadline = None;
-        self.poll_initial_ms = None;
-        self.write_deadline = None;
-        self.failsafe_deadline = None;
-        self.restored = false;
+        self.active = None;
+    }
+
+    /// Snapshot per-window view state into the session entry.
+    pub fn set_view(
+        &mut self,
+        path: &str,
+        cursor: usize,
+        selection: Option<(usize, usize)>,
+        scroll_offset: f64,
+    ) {
+        if let Some(entry) = self.entries.get_mut(path) {
+            entry.cursor = Some(cursor);
+            entry.selection = selection;
+            entry.scroll_offset = Some(scroll_offset.max(0.0));
+        }
+    }
+
+    fn sync_entries_from_placement(&mut self) {
+        let placement_entries = self.placement.entries();
+        let mut entries = BTreeMap::new();
+        let mut order = Vec::new();
+        for (key, geometry) in placement_entries {
+            let mut entry = self.entries.remove(&key).unwrap_or_else(|| {
+                OpenNoteEntry::new(
+                    key.clone(),
+                    geometry.workspace_id.unwrap_or(1.0),
+                    geometry.x,
+                    geometry.y,
+                    geometry.w,
+                    geometry.h,
+                )
+            });
+            entry.apply_geometry(&geometry);
+            order.push(key.clone());
+            entries.insert(key, entry);
+        }
+        self.entries = entries;
+        self.entry_order = order;
     }
 
     /// Track a live note window and adopt any persisted entry for its path.
     pub fn track_window(&mut self, path: &str, title: String, state: &mut NotesState, now_ms: u64) {
-        if let Some(existing) = self.tracked.iter_mut().find(|note| note.path == path) {
-            existing.title = title;
-        } else {
-            self.tracked.push(TrackedNote {
-                path: path.to_string(),
-                title,
-            });
+        let saved = state.notes().into_iter().find(|entry| entry.path == path);
+        if let Some(saved) = saved {
+            if !self.entries.contains_key(path) {
+                self.entry_order.push(path.to_string());
+                self.entries.insert(path.to_string(), saved.clone());
+            }
+            self.placement
+                .set_geometry(path.to_string(), saved.to_geometry());
         }
-        if !self.entries.contains_key(path)
-            && let Some(saved) = state.notes().into_iter().find(|entry| entry.path == path)
-        {
-            self.entry_order.push(saved.path.clone());
-            self.entries.insert(saved.path.clone(), saved);
+        self.placement.track_window(
+            path,
+            title,
+            state
+                .notes()
+                .into_iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.to_geometry()),
+            now_ms,
+        );
+        if self.active.is_none() {
+            self.active = Some(path.to_string());
         }
-        self.ensure_poll(Some(TRACK_POLL_MS), now_ms, 2000);
     }
 
     /// Update the tracked title used for address matching.
     pub fn update_title(&mut self, path: &str, title: &str) {
-        if let Some(existing) = self.tracked.iter_mut().find(|note| note.path == path) {
-            existing.title = title.to_string();
-        }
+        self.placement.update_title(path, title);
     }
 
     /// Drop a tracked note after sampling its final geometry synchronously.
@@ -440,26 +272,25 @@ impl SessionTracker {
         hypr: &mut dyn HyprlandBridge,
         _now_ms: u64,
     ) -> Option<OpenNoteEntry> {
-        self.sample_geometry_sync(hypr);
-        let sampled = self.entries.get(path).cloned();
-        self.tracked.retain(|note| note.path != path);
-        self.addr.remove(path);
-        self.applied.remove(path);
-        self.apply_tries.remove(path);
+        let geometry = self.placement.untrack_window(path, hypr);
+        let mut removed = self.entries.remove(path);
+        if let Some(entry) = removed.as_mut()
+            && let Some(geometry) = geometry.as_ref()
+        {
+            entry.apply_geometry(geometry);
+        }
         self.entry_order.retain(|candidate| candidate != path);
-        self.entries.remove(path);
-        if self.tracked.is_empty() {
-            self.stop_poll();
+        if self.active.as_deref() == Some(path) {
+            self.active = None;
         }
         self.write_state_now(state);
-        sampled
+        removed
     }
 
     /// Flush final geometry and the state file synchronously.
     pub fn flush(&mut self, state: &mut NotesState, hypr: &mut dyn HyprlandBridge) {
-        self.stop_poll();
-        self.write_deadline = None;
-        self.sample_geometry_sync(hypr);
+        self.placement.flush(hypr);
+        self.sync_entries_from_placement();
         self.write_state_now(state);
     }
 
@@ -537,9 +368,19 @@ impl SessionTracker {
                     h: geometry.h,
                     ws: None,
                 };
-                let seq = self.rule_seq;
-                self.rule_seq += 1;
-                register_map_rule(hypr, seq, &placement);
+                let seq = self.placement.next_rule_seq();
+                let config = self.placement.config().clone();
+                let mut geometry =
+                    shared::WindowGeometry::new(placement.x, placement.y, placement.w, placement.h);
+                geometry.workspace_id = placement.ws;
+                let window = PlacementWindow::new(
+                    placement.path.clone(),
+                    map_title(&placement.path),
+                    geometry,
+                );
+                let name = shared::unique_restore_rule_name(&config.rule_prefix, seq);
+                let code = shared::map_rule_code_named(&name, &window, &config);
+                let _ = hypr.eval(&code);
             }
             reopened = Some(path);
             break;
@@ -578,48 +419,61 @@ impl SessionTracker {
         hypr: &mut dyn HyprlandBridge,
         session_enabled: bool,
     ) -> RestorePlan {
-        if self.restored {
-            return RestorePlan::default();
-        }
-        self.restored = true;
-        if !session_enabled {
+        if self.placement.is_restored() {
             return RestorePlan::default();
         }
         state.reload();
+        if !session_enabled {
+            let plan = self
+                .placement
+                .restore_begin(Vec::new(), false, hypr, &self.context);
+            let _ = plan;
+            return RestorePlan::default();
+        }
         let notes = state.notes();
         let existing: Vec<OpenNoteEntry> = notes
             .iter()
-            .filter(|entry| !entry.path.is_empty() && Path::new(&entry.path).exists())
+            .filter(|entry| shared::path_exists(&entry.path))
             .cloned()
             .collect();
         if existing.is_empty() {
             if !notes.is_empty() {
                 self.entries.clear();
                 self.entry_order.clear();
-                self.write_state_now(state);
+                self.placement.reset();
+                state.set_notes(&[]);
             }
+            let _ = self
+                .placement
+                .restore_begin(Vec::new(), true, hypr, &self.context);
             return RestorePlan::default();
         }
+        self.entries.clear();
+        self.entry_order.clear();
         for entry in &existing {
-            let placement = MapPlacement {
-                path: entry.path.clone(),
-                x: entry.x,
-                y: entry.y,
-                w: entry.w,
-                h: entry.h,
-                ws: Some(entry.ws),
-            };
-            let seq = self.rule_seq;
-            self.rule_seq += 1;
-            register_map_rule(hypr, seq, &placement);
+            self.entries.insert(entry.path.clone(), entry.clone());
+            self.entry_order.push(entry.path.clone());
         }
+        self.active = state.active().filter(|key| self.entries.contains_key(key));
+        let saved: Vec<PlacementWindow> = existing
+            .iter()
+            .map(|entry| {
+                PlacementWindow::new(
+                    entry.path.clone(),
+                    map_title(&entry.path),
+                    entry.to_geometry(),
+                )
+            })
+            .collect();
+        let _ = self
+            .placement
+            .restore_begin(saved, true, hypr, &self.context);
         RestorePlan { entries: existing }
     }
 
     /// Arm the post-restore poll cadence and failsafe reveal deadline.
     pub fn restore_started(&mut self, now_ms: u64, poll_ms: u64) {
-        self.ensure_poll(Some(150), now_ms, poll_ms);
-        self.failsafe_deadline = Some(now_ms.saturating_add(RESTORE_FAILSAFE_MS));
+        self.placement.restore_started(now_ms, poll_ms);
     }
 
     /// Drive due state writes, polls and the failsafe reveal.
@@ -631,94 +485,23 @@ impl SessionTracker {
         app_id: &str,
         poll_ms: u64,
     ) -> SessionTick {
-        let mut out = SessionTick::default();
-        if self
-            .write_deadline
-            .is_some_and(|deadline| deadline <= now_ms)
-        {
-            self.write_deadline = None;
+        self.set_app_id(app_id);
+        let tick = self.placement.tick(now_ms, hypr, poll_ms, &self.context);
+        self.sync_entries_from_placement();
+        if tick.dirty {
             self.write_state_now(state);
         }
-        if self
-            .failsafe_deadline
-            .is_some_and(|deadline| deadline <= now_ms)
-        {
-            self.failsafe_deadline = None;
-            for note in &self.tracked {
-                if !self.applied.contains(&note.path) {
-                    out.revealed.push(note.path.clone());
-                }
-            }
+        SessionTick {
+            revealed: tick.revealed,
         }
-        if self
-            .poll_deadline
-            .is_some_and(|deadline| deadline <= now_ms)
-        {
-            self.poll_deadline = None;
-            if !self.tracked.is_empty() && !self.poll_in_flight {
-                let pending = self.tracked.iter().any(|note| {
-                    !self.applied.contains(&note.path)
-                        && self.addr.contains_key(&note.path)
-                        && self.entries.contains_key(&note.path)
-                });
-                self.poll_in_flight = true;
-                let revealed = self.poll_once(state, hypr, now_ms, app_id);
-                self.poll_in_flight = false;
-                out.revealed.extend(revealed);
-                let accel = self.poll_initial_ms.unwrap_or(150);
-                let interval = if pending { accel } else { poll_ms };
-                self.poll_deadline = Some(now_ms.saturating_add(interval.max(POLL_MIN_MS)));
-            }
-        }
-        out
-    }
-
-    fn ensure_poll(&mut self, initial_ms: Option<u64>, now_ms: u64, poll_ms: u64) {
-        if self.poll_deadline.is_some() {
-            return;
-        }
-        self.poll_initial_ms = initial_ms;
-        let interval = initial_ms.unwrap_or(poll_ms).max(POLL_MIN_MS);
-        self.poll_deadline = Some(now_ms.saturating_add(interval));
-    }
-
-    fn stop_poll(&mut self) {
-        self.poll_deadline = None;
-        self.poll_initial_ms = None;
-    }
-
-    fn write_state_debounced(&mut self, now_ms: u64) {
-        self.write_deadline = Some(now_ms.saturating_add(STATE_WRITE_DEBOUNCE_MS));
     }
 
     fn write_state_now(&mut self, state: &mut NotesState) {
-        self.write_deadline = None;
+        self.sync_entries_from_placement();
         let notes = self.entries();
         state.set_notes(&notes);
-    }
-
-    fn sample_geometry_sync(&mut self, hypr: &mut dyn HyprlandBridge) {
-        let Ok(clients) = hypr.clients() else {
-            return;
-        };
-        for (path, address) in &self.addr {
-            let Some(client) = clients.iter().find(|client| &client.address == address) else {
-                continue;
-            };
-            if client.at.len() < 2 || client.size.len() < 2 {
-                continue;
-            }
-            let Some(entry) = self.entries.get_mut(path) else {
-                continue;
-            };
-            if let Some(ws) = client.workspace.as_ref().and_then(|workspace| workspace.id) {
-                entry.ws = ws;
-            }
-            entry.x = client.at[0];
-            entry.y = client.at[1];
-            entry.w = client.size[0];
-            entry.h = client.size[1];
-        }
+        let active = self.active.clone();
+        state.set_active(active.as_deref());
     }
 
     /// Sample addresses and geometry, then apply saved placement once per note.
@@ -729,141 +512,9 @@ impl SessionTracker {
         now_ms: u64,
         app_id: &str,
     ) -> Vec<String> {
-        let Ok(clients) = hypr.clients() else {
-            return Vec::new();
-        };
-        let mine: Vec<HyprClient> = clients
-            .into_iter()
-            .filter(|client| client.class == app_id)
-            .collect();
-        let claimed: BTreeSet<String> = mine
-            .iter()
-            .filter(|client| self.addr.values().any(|address| address == &client.address))
-            .map(|client| client.address.clone())
-            .collect();
-
-        let stale: Vec<String> = self
-            .entry_order
-            .iter()
-            .filter(|path| !self.is_tracked(path))
-            .cloned()
-            .collect();
-        for path in stale {
-            self.entry_order.retain(|candidate| candidate != &path);
-            self.entries.remove(&path);
-        }
-        let tracked_set: BTreeSet<String> =
-            self.tracked.iter().map(|note| note.path.clone()).collect();
-        self.entries.retain(|path, _| tracked_set.contains(path));
-        self.entry_order
-            .retain(|path| self.entries.contains_key(path));
-
-        let mut free: Vec<HyprClient> = mine
-            .iter()
-            .filter(|client| !claimed.contains(&client.address) && !client.address.is_empty())
-            .cloned()
-            .collect();
-        let unassigned: Vec<(String, String)> = self
-            .tracked
-            .iter()
-            .filter(|note| !self.addr.contains_key(&note.path))
-            .map(|note| (note.path.clone(), note.title.clone()))
-            .collect();
-        for (path, want) in unassigned {
-            let hit_index = free
-                .iter()
-                .position(|client| client.title == want)
-                .or_else(|| {
-                    let want_units: Vec<u16> = want.encode_utf16().collect();
-                    if want_units.len() < 8 {
-                        return None;
-                    }
-                    let prefix_units = &want_units[..want_units.len().min(16)];
-                    let prefix = String::from_utf16_lossy(prefix_units);
-                    free.iter()
-                        .position(|client| client.title.starts_with(&prefix))
-                });
-            if let Some(index) = hit_index {
-                let hit = free.remove(index);
-                self.addr.insert(path, hit.address);
-            }
-        }
-
-        let live: BTreeSet<String> = mine.iter().map(|client| client.address.clone()).collect();
-        self.addr.retain(|_, address| live.contains(address));
-
-        let mut dirty = false;
-        let addresses: Vec<(String, String)> = self
-            .tracked
-            .iter()
-            .filter_map(|note| {
-                self.addr
-                    .get(&note.path)
-                    .map(|address| (note.path.clone(), address.clone()))
-            })
-            .collect();
-        for (path, address) in &addresses {
-            if !self.applied.contains(path) && self.entries.contains_key(path) {
-                continue;
-            }
-            let Some(client) = mine.iter().find(|client| &client.address == address) else {
-                continue;
-            };
-            if client.at.len() < 2 || client.size.len() < 2 {
-                continue;
-            }
-            let ws = client.workspace.as_ref().and_then(|workspace| workspace.id);
-            if !self.entries.contains_key(path) {
-                self.entry_order.push(path.clone());
-                self.entries.insert(
-                    path.clone(),
-                    OpenNoteEntry {
-                        path: path.clone(),
-                        ws: ws.unwrap_or(1.0),
-                        x: client.at[0],
-                        y: client.at[1],
-                        w: client.size[0],
-                        h: client.size[1],
-                    },
-                );
-            }
-            if let Some(entry) = self.entries.get_mut(path) {
-                if let Some(ws) = ws {
-                    entry.ws = ws;
-                }
-                entry.x = client.at[0];
-                entry.y = client.at[1];
-                entry.w = client.size[0];
-                entry.h = client.size[1];
-            }
-            dirty = true;
-        }
-        if dirty {
-            self.write_state_debounced(now_ms);
-        }
-
-        let mut revealed = Vec::new();
-        for (path, address) in &addresses {
-            if self.applied.contains(path) {
-                continue;
-            }
-            let Some(entry) = self.entries.get(path).cloned() else {
-                continue;
-            };
-            let client = mine.iter().find(|client| &client.address == address);
-            let tries = self.apply_tries.get(path).copied().unwrap_or(0);
-            if let Some(client) = client
-                && !client.floating
-                && tries < 10
-            {
-                self.apply_tries.insert(path.clone(), tries + 1);
-                continue;
-            }
-            apply_geometry(hypr, &entry, address);
-            self.applied.insert(path.clone());
-            self.apply_tries.remove(path);
-            revealed.push(path.clone());
-        }
+        self.set_app_id(app_id);
+        let revealed = self.placement.poll_once(hypr, now_ms, &self.context);
+        self.sync_entries_from_placement();
         revealed
     }
 
@@ -871,19 +522,19 @@ impl SessionTracker {
     pub fn debug_state(&self) -> String {
         #[derive(Serialize)]
         struct DebugEntry<'a> {
-            path: &'a str,
+            path: String,
             addr: Option<&'a str>,
             applied: bool,
             entry: Option<&'a OpenNoteEntry>,
         }
-        let items: Vec<DebugEntry<'_>> = self
-            .tracked
+        let paths = self.tracked_paths();
+        let items: Vec<DebugEntry<'_>> = paths
             .iter()
-            .map(|note| DebugEntry {
-                path: &note.path,
-                addr: self.addr.get(&note.path).map(String::as_str),
-                applied: self.applied.contains(&note.path),
-                entry: self.entries.get(&note.path),
+            .map(|path| DebugEntry {
+                path: path.clone(),
+                addr: self.address_for(path),
+                applied: self.is_applied(path),
+                entry: self.entries.get(path),
             })
             .collect();
         serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
@@ -975,7 +626,10 @@ mod tests {
             title: title.to_string(),
             at: vec![10.0, 20.0],
             size: vec![250.0, 250.0],
-            workspace: Some(HyprWorkspace { id: Some(2.0) }),
+            workspace: Some(HyprWorkspace {
+                id: Some(2.0),
+                name: None,
+            }),
             floating,
         }
     }
@@ -996,6 +650,7 @@ mod tests {
             y: 0.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         };
         tracker.track(entry.clone());
         assert_eq!(tracker.get("/tmp/note.md"), Some(&entry));
@@ -1017,7 +672,7 @@ mod tests {
         let code = map_rule_code(0, &placement);
         assert_eq!(
             code,
-            "hl.window_rule({ name = \"notes-restore-0\", match = { title = \"^a\\\\.b \\\\(note\\\\)$\" }, float = true, move = { 10, 20 }, size = { 250, 250 } })"
+            "hl.window_rule({ name = \"notes-restore-0\", match = { class = \"^io\\\\.Astal\\\\.notes$\", title = \"^a\\\\.b \\\\(note\\\\)$\" }, float = true, move = { 10, 20 }, size = { 250, 250 } })"
         );
         let with_ws = map_rule_code(
             7,
@@ -1079,6 +734,7 @@ mod tests {
             y: 110.0,
             w: 300.0,
             h: 280.0,
+            ..OpenNoteEntry::default()
         }]);
         let mut tracker = SessionTracker::new();
         tracker.track_window(&path, "saved".into(), &mut state, 0);
@@ -1112,6 +768,7 @@ mod tests {
             y: 2.0,
             w: 3.0,
             h: 4.0,
+            ..OpenNoteEntry::default()
         };
         assert!(tracker.record_closed(&a_path, Some(&entry), &mut state));
         assert!(tracker.record_closed(&b_path, None, &mut state));
@@ -1203,6 +860,7 @@ mod tests {
             y: 2.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         };
         assert_eq!(
             geometry_dispatches(&entry, "0x9"),
@@ -1224,6 +882,7 @@ mod tests {
             y: 6.0,
             w: 250.0,
             h: 250.0,
+            ..OpenNoteEntry::default()
         }]);
         let mut tracker = SessionTracker::new();
         tracker.track_window(&path, "retry".into(), &mut state, 0);
@@ -1258,7 +917,10 @@ mod tests {
             title: "other".into(),
             at: vec![1.0, 2.0],
             size: vec![250.0, 250.0],
-            workspace: Some(HyprWorkspace { id: Some(1.0) }),
+            workspace: Some(HyprWorkspace {
+                id: Some(1.0),
+                name: None,
+            }),
             floating: true,
         }]);
         tracker.poll_once(&mut state, &mut hypr, 250, "notes");
@@ -1295,7 +957,10 @@ mod tests {
             title: "long title trunc".into(),
             at: vec![1.0, 2.0],
             size: vec![250.0, 250.0],
-            workspace: Some(HyprWorkspace { id: Some(2.0) }),
+            workspace: Some(HyprWorkspace {
+                id: Some(2.0),
+                name: None,
+            }),
             floating: true,
         });
         tracker.poll_once(&mut state, &mut hypr, 750, "notes");
@@ -1343,6 +1008,7 @@ mod tests {
             y: 2.0,
             w: 3.0,
             h: 4.0,
+            ..OpenNoteEntry::default()
         }]);
         let mut tracker = SessionTracker::new();
         let mut hypr = FakeHypr::new(Vec::new());
@@ -1361,6 +1027,89 @@ mod tests {
                 .is_empty()
         );
         assert!(disabled.is_restored());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_places_two_notes_on_different_workspaces_with_unique_rules() {
+        let dir = scratch("restore-two-workspaces");
+        let mut state = state_at(&dir);
+        let first = dir.join("first.md");
+        let second = dir.join("second.md");
+        std::fs::write(&first, "a").unwrap();
+        std::fs::write(&second, "b").unwrap();
+        let first_path = first.to_string_lossy().into_owned();
+        let second_path = second.to_string_lossy().into_owned();
+        let mut entry_a = OpenNoteEntry::new(first_path.clone(), 2.0, 40.0, 60.0, 300.0, 200.0);
+        entry_a.cursor = Some(3);
+        let mut entry_b = OpenNoteEntry::new(second_path.clone(), 5.0, 700.0, 420.0, 400.0, 250.0);
+        entry_b.scroll_offset = Some(24.0);
+        state.set_notes(&[entry_a, entry_b]);
+        let mut tracker = SessionTracker::new();
+        let mut hypr = FakeHypr::new(Vec::new());
+        let plan = tracker.restore_begin(&mut state, &mut hypr, true);
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(hypr.eval.len(), 2);
+        assert_ne!(hypr.eval[0], hypr.eval[1]);
+        assert!(hypr.eval[0].contains("name = \"notes-restore-0-"));
+        assert!(hypr.eval[1].contains("name = \"notes-restore-1-"));
+        assert!(
+            hypr.eval[0]
+                .contains("match = { class = \"^io\\\\.Astal\\\\.notes$\", title = \"^first$\" }")
+        );
+        assert!(
+            hypr.eval[0]
+                .contains("workspace = \"2 silent\", move = { 40, 60 }, size = { 300, 200 }")
+        );
+        assert!(hypr.eval[1].contains("title = \"^second$\""));
+        assert!(
+            hypr.eval[1]
+                .contains("workspace = \"5 silent\", move = { 700, 420 }, size = { 400, 250 }")
+        );
+
+        tracker.track_window(&first_path, "first".into(), &mut state, 0);
+        tracker.track_window(&second_path, "second".into(), &mut state, 0);
+        let mut clients = vec![client("0x1", "first", true), client("0x2", "second", true)];
+        clients[0].workspace = Some(HyprWorkspace {
+            id: Some(2.0),
+            name: Some("2".into()),
+        });
+        clients[1].workspace = Some(HyprWorkspace {
+            id: Some(5.0),
+            name: Some("5".into()),
+        });
+        let mut live = FakeHypr::new(clients);
+        let revealed = tracker.poll_once(&mut state, &mut live, 250, "notes");
+        assert_eq!(revealed, vec![first_path.clone(), second_path.clone()]);
+        assert_eq!(tracker.address_for(&first_path), Some("0x1"));
+        assert_eq!(tracker.address_for(&second_path), Some("0x2"));
+        assert_eq!(live.dispatches.len(), 6);
+        assert!(
+            live.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 2, follow = false, window = 'address:0x1' })"
+                    .to_string()
+            )
+        );
+        assert!(live.dispatches.contains(
+            &"hl.dsp.window.resize({ x = 300, y = 200, window = 'address:0x1' })".to_string()
+        ));
+        assert!(live.dispatches.contains(
+            &"hl.dsp.window.move({ x = 40, y = 60, window = 'address:0x1' })".to_string()
+        ));
+        assert!(
+            live.dispatches.contains(
+                &"hl.dsp.window.move({ workspace = 5, follow = false, window = 'address:0x2' })"
+                    .to_string()
+            )
+        );
+        assert!(live.dispatches.contains(
+            &"hl.dsp.window.resize({ x = 400, y = 250, window = 'address:0x2' })".to_string()
+        ));
+        assert!(live.dispatches.contains(
+            &"hl.dsp.window.move({ x = 700, y = 420, window = 'address:0x2' })".to_string()
+        ));
+        assert_eq!(tracker.get(&first_path).unwrap().cursor, Some(3));
+        assert_eq!(tracker.get(&second_path).unwrap().scroll_offset, Some(24.0));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
