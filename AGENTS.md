@@ -356,10 +356,12 @@ paths, names or machine state.
   map time because MDI glyphs overflow the label cell.
 - `FocusCycle` and `UiInput::{focus_next, focus_previous}` move focus across
   focusable hit regions. `TextBuffer` owns multi-line editing with selection and
-  line navigation; `TextBuffer::{select_range, move_cursor_to}` select a
-  character range and move with optional selection extension, and `word_range_at`
-  returns the word or whitespace run under a cursor character index. `TextInput`
-  carries selection, a configurable mask character and masked rendering.
+  line navigation; Down on the last line moves the caret to the end of that
+  line and Shift extends the selection. `TextBuffer::{select_range,
+  move_cursor_to}` select a character range and move with optional selection
+  extension, and `word_range_at` returns the word or whitespace run under a
+  cursor character index. `TextInput` carries selection, a configurable mask
+  character and masked rendering.
 - `HeadlessSurface::render` and `render_png` render logical frames at a chosen
   scale to ARGB32 with stable PNG bytes for deterministic renders.
 - `tinshell_ui::image::try_paint_rgba_gpu` uploads straight RGBA bytes and
@@ -504,8 +506,9 @@ State rules:
 - `~/.local/state/tinshell/apps/notes/state.json`: `notes` array of
   `{path, ws, x, y, w, h}` with optional workspace/output identity, `cursor`,
   `selection` endpoints and `scrollOffset`; `closed` array of paths or
-  `{path, geometry?: {x, y, w, h}}`; `named` path to save-target map; `active`
-  active note path.
+  `{path, geometry?: {x, y, w, h}}` whose geometry may also carry `ws`,
+  `workspace_name`, `output_name` and `output_description`; `named` path to
+  save-target map; `active` active note path.
 - `~/.local/state/tinshell/apps/media/state.json`: validated `windows`
   `WindowSession` records holding shared geometry/workspace/output and a media
   payload (mode, path/URL, ring path/index, playlist paths and position,
@@ -1079,12 +1082,21 @@ Notes, files, annotate and media:
   retractable thin scrollbar strip inside the right padding gutter without
   overlapping the text edge or changing wrapping. Window movement stays with
   the compositor move binding. Up/Down move one wrapped visual line and
-  preserve horizontal offset across wraps and paragraph boundaries. Selection
-  fill is clipped per line to the card rounded-rect path and a 4 px inset from
-  the card edge, keeping highlighted lines off the corners. Note windows
-  restore persisted cursor, selection endpoints, scroll offset and active
-  note order; `NoteEditor::create` applies them instead of resetting to zero,
-  and the restored active note is presented without stealing focus. A restored
+  preserve horizontal offset across wraps and paragraph boundaries; Down on
+  the last visual line moves the caret to the end of that line. Dragging a
+  primary selection past the top or bottom of the text viewport auto-scrolls
+  on frame deadlines in proportion to the pointer distance beyond the edge,
+  extends the selection as content scrolls, clamps at the content bounds and
+  stops on release, leave, blur or returning inside. Selection fill is clipped
+  per line to the card rounded-rect path and a 4 px inset from the card edge,
+  keeping highlighted lines off the corners. A user-closed note records its
+  workspace and output identity with its geometry; the explicit reopen path
+  clamps that placement through the shared rules, maps the reopened window on
+  its resolved workspace and focuses that workspace while session restore
+  keeps other windows silent. Note windows restore persisted cursor,
+  selection endpoints, scroll offset and active note order; `NoteEditor::create`
+  applies them instead of resetting to zero, and the restored active note is
+  presented without stealing focus. A restored
   window's first presented frame paints the themed card background while
   content stays gated; reveal starts the fade and arms frame deadlines until
   settled.
