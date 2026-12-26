@@ -628,7 +628,8 @@ Systemd units and installed files:
   notes, directory only for files, no mime type for annotate, concrete media
   types for media.
 - `~/.local/bin` links `tinshell-mode`, `tinshell-host`, `tinshell-route`,
-  `tinshell-boot`, `tinshell-restart-shell`, `tinshell-ensure-screengrab`,
+  `tinshell-boot`, `tinshell-restart-shell`, `tinshell-rebuild-restart`,
+  `tinshell-ensure-screengrab`,
   `tinshell-notify-failed` and the promptd wrappers `prompt`, `zenity`,
   `pinentry-promptd`, `ssh-askpass-promptd`, `sudo-approve-askpass` and
   `sudo-approve-password-cat`.
@@ -642,7 +643,7 @@ Script layout:
 | --- | --- |
 | `scripts/tinshell-route`, `tinshell-host`, `tinshell-mode`, `tinshell-boot` | Launchers selecting a compiled binary from `TINSHELL_BIN_DIR`, `target/release` or `target/debug`; exit 127 when missing. |
 | `scripts/route-map.conf` | App to instance map with shell first and island fallback; `applets` stays unlisted and is live-scan only. |
-| `scripts/ensure-*.sh`, `notify-failed.sh`, `restart-shell.sh` | Keybind and desktop handlers. |
+| `scripts/ensure-*.sh`, `notify-failed.sh`, `restart-shell.sh`, `rebuild-shell.sh` | Keybind and desktop handlers; `rebuild-shell.sh` runs `build-all.sh --quiet` then `restart-shell.sh`. |
 | `scripts/clients/` | Promptd client library and the six installed wrappers. Requests use separate tokens `promptd <command> <base64>`. |
 | `scripts/hypr-rules.json`, `gen-hypr-rules.py`, `gen-hypr-rules.sh`, `check-hypr-rules.sh` | Hyprland rule and bind data, renderer and stale check. |
 | `scripts/lib/deploy-config.sh`, `lib/common.sh`, `lib/install.sh`, `lib/tinshell-bin.sh`, `lib/palette_pin_check.py` | Template rendering, binary lookup, install helpers and deploy rules. |
@@ -684,7 +685,8 @@ Current binds:
 | `Print` | `tinshell-ensure-screengrab` |
 | `SUPER + 0` / `SUPER + MINUS` | focus workspace 10 / 11 |
 | `SUPER + SHIFT + 0` / `SUPER + SHIFT + MINUS` | move the window to workspace 10 / 11 |
-| `SUPER + SHIFT + B` | `tinshell-restart-shell` |
+| `SUPER + B` | `tinshell-restart-shell` |
+| `SUPER + SHIFT + B` | `tinshell-rebuild-restart` |
 
 Palette, emoji and boot splash:
 

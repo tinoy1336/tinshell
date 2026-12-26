@@ -19,9 +19,14 @@
       "owner": "shell",
       "bind": [
         {
-          "keys": "SUPER + SHIFT + B",
+          "keys": "SUPER + B",
           "cmd": "tinshell-restart-shell",
           "note": "Restart the live shell, or every live island through the host CLI."
+        },
+        {
+          "keys": "SUPER + SHIFT + B",
+          "cmd": "tinshell-rebuild-restart",
+          "note": "Rebuild the release workspace artifacts and restart the live shell."
         }
       ],
       "start": [

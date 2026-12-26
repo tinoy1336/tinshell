@@ -65,6 +65,7 @@ target_paths() {
     "$bin_dir/tinshell-mode" \
     "$bin_dir/tinshell-boot" \
     "$bin_dir/tinshell-restart-shell" \
+    "$bin_dir/tinshell-rebuild-restart" \
     "$bin_dir/tinshell-ensure-screengrab" \
     "$bin_dir/tinshell-notify-failed" \
     "$bin_dir/prompt" \

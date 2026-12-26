@@ -56,7 +56,8 @@ class RulesGeneratorTests(unittest.TestCase):
         contents = {name: content for name, content in self.fragments}
         self.assertIn('bin .. "/" .. "tinshell-route launcher toggle"', contents["020-launcher.lua"])
         self.assertIn('bin .. "/" .. "tinshell-ensure-screengrab"', contents["010-dock.lua"])
-        self.assertIn('bin .. "/" .. "tinshell-restart-shell"', contents["005-shell.lua"])
+        self.assertIn('hl.bind("SUPER + B", hl.dsp.exec_cmd(bin .. "/" .. "tinshell-restart-shell"))', contents["005-shell.lua"])
+        self.assertIn('hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd(bin .. "/" .. "tinshell-rebuild-restart"))', contents["005-shell.lua"])
         self.assertIn('bin .. "/" .. "tinshell-route notes fresh"', contents["080-notes.lua"])
         self.assertNotIn("ags -i", "\n".join(contents.values()))
         self.assertNotIn("/home/", "\n".join(contents.values()))

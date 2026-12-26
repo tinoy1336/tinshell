@@ -50,6 +50,7 @@ link_file "$script_dir/tinshell-host" "$bin_dir/tinshell-host"
 link_file "$script_dir/tinshell-mode" "$bin_dir/tinshell-mode"
 link_file "$script_dir/tinshell-boot" "$bin_dir/tinshell-boot"
 link_file "$script_dir/restart-shell.sh" "$bin_dir/tinshell-restart-shell"
+link_file "$script_dir/rebuild-shell.sh" "$bin_dir/tinshell-rebuild-restart"
 link_file "$script_dir/ensure-screengrab.sh" "$bin_dir/tinshell-ensure-screengrab"
 link_file "$script_dir/notify-failed.sh" "$bin_dir/tinshell-notify-failed"
 
@@ -176,7 +177,8 @@ else
     hypr_rule_present 'tinshell-route notifications toggle-centre' || missing+=('SUPER+TAB notifications bind')
     hypr_rule_present 'tinshell-route clipboard toggle' || missing+=('SUPER+SHIFT+V clipboard bind')
     hypr_rule_present 'tinshell-route notes fresh' || missing+=('SUPER+N notes bind')
-    hypr_rule_present 'tinshell-restart-shell' || missing+=('SUPER+SHIFT+B restart bind')
+    hypr_rule_present 'tinshell-restart-shell' || missing+=('SUPER+B restart bind')
+    hypr_rule_present 'tinshell-rebuild-restart' || missing+=('SUPER+SHIFT+B rebuild-restart bind')
     if [ "${#missing[@]}" -eq 0 ]; then
       printf 'install-user: Hyprland integration verified\n'
     else

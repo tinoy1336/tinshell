@@ -62,6 +62,21 @@ assert_contains "$out" "tinshell-boot:fleet" "boot wrapper"
 out="$(TINSHELL_BIN_DIR="$fake_bin" "$scripts/restart-shell.sh")"
 assert_contains "$out" "tinshell-host:restart" "restart wrapper"
 
+rebuild_dir="$tmp/rebuild-bin"
+mkdir -p "$rebuild_dir"
+cp "$scripts/rebuild-shell.sh" "$rebuild_dir/rebuild-shell.sh"
+cat >"$rebuild_dir/build-all.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'build-all:%s\n' "$*"
+EOF
+cat >"$rebuild_dir/restart-shell.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'restart-shell\n'
+EOF
+chmod +x "$rebuild_dir/build-all.sh" "$rebuild_dir/restart-shell.sh" "$rebuild_dir/rebuild-shell.sh"
+out="$("$rebuild_dir/rebuild-shell.sh")"
+assert_eq $'build-all:--quiet\nrestart-shell' "$out" "rebuild wrapper rebuilds then restarts"
+
 out="$(TINSHELL_BIN_DIR="$fake_bin" "$scripts/ensure-launcher-toggle.sh")"
 assert_contains "$out" "route:launcher toggle" "launcher toggle handler"
 out="$(TINSHELL_BIN_DIR="$fake_bin" "$scripts/ensure-launcher-emoji.sh")"
