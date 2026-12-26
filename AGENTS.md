@@ -1003,9 +1003,13 @@ Notes, files, annotate and media:
   removes a note's sidecar without following symlinks; deleted tokens keep
   assets for undo until prune or delete. Paste is text-first and reads an image
   only when no `text/plain` is offered through a production-only bounded
-  `wl-paste`/`wl-copy` adapter; development identities refuse image clipboard
-  access and log `tinshell-notes: image clipboard disabled
-  (development-isolation)`. Copy and Cut write image bytes only for an exact
+  `wl-paste`/`wl-copy` adapter; the text read matches the offered `text/plain`
+  MIME type and refuses invalid UTF-8 or NUL payloads so binary clipboard data
+  never becomes note text. Development identities refuse clipboard reads and
+  writes and log `tinshell-notes: image clipboard disabled
+  (development-isolation)`. Logical lines longer than 4096 bytes render a
+  clipped prefix with an ellipsis in layout so corrupted binary notes stay cheap
+  to open and scroll. Copy and Cut write image bytes only for an exact
   image block selection; mixed or text selections copy markdown text. Save-as
   and Ctrl+S to a named target copy referenced assets beside the target and
   rewrite links.

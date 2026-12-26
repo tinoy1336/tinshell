@@ -11,12 +11,11 @@ use tinshell_config::ConfigStore;
 use tinshell_paths::{Deployment, Paths};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
 use tinshell_ui::{
-    Key, Modifiers, RenderTarget, SystemTextClipboard, TextClipboard, TextEditCommand,
-    is_secondary_button,
+    Key, Modifiers, RenderTarget, TextClipboard, TextEditCommand, is_secondary_button,
 };
 use tinshell_window::{WindowAppId, WindowSpec};
 
-use crate::clipboard::{ImageClipboard, SystemImageClipboard};
+use crate::clipboard::{ImageClipboard, SystemClipboard};
 use crate::commands;
 use crate::config;
 use crate::editor::{
@@ -78,16 +77,17 @@ impl NotesApp {
         let config = config::open(&env.paths);
         let state = NotesState::for_paths(&env.paths);
         let prompter = RoutePrompter::new(env.paths.home.clone());
-        let image_deployment = if env.paths.deployment == Deployment::Production
+        let clipboard_deployment = if env.paths.deployment == Deployment::Production
             && env.identity.deployment() == Deployment::Production
         {
             Deployment::Production
         } else {
             Deployment::Development
         };
-        if image_deployment != Deployment::Production {
+        if clipboard_deployment != Deployment::Production {
             eprintln!("tinshell-notes: image clipboard disabled (development-isolation)");
         }
+        let clipboard_backend = SystemClipboard::new(clipboard_deployment);
         let app_id = env.identity.app_id(WindowAppId::Notes);
         let mut app = Self {
             env,
@@ -99,8 +99,8 @@ impl NotesApp {
             cold_start: ColdStart::new(),
             hypr: Box::new(SystemHyprland::default()),
             prompter: Box::new(prompter),
-            clipboard: Box::new(SystemTextClipboard),
-            image_clipboard: Box::new(SystemImageClipboard::new(image_deployment)),
+            clipboard: Box::new(clipboard_backend.clone()),
+            image_clipboard: Box::new(clipboard_backend),
             quit_when_empty: false,
             quit_requested: false,
             unload_requested: false,
@@ -1961,6 +1961,125 @@ mod tests {
         });
         assert!(!app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 27));
         assert_eq!(app.editor_for(&path).unwrap().text(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_image_paste_writes_asset_and_image_markdown_line() {
+        use crate::clipboard::SystemClipboard;
+        use crate::clipboard::test_support::install;
+        use tinshell_paths::Deployment;
+
+        let dir = scratch("production-image-paste");
+        let png = fixture_png(8, 4);
+        let programs = install(&dir.join("fake-image"), "image/png", &[("image/png", &png)]);
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.set_image_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        let text = app.editor_for(&path).unwrap().text().to_string();
+        assert!(text.starts_with("![image]("), "text: {text:?}");
+        assert!(!text.contains('\u{FFFD}'), "binary text inserted: {text:?}");
+        let parsed = crate::images::parse_image_line(text.trim_end()).expect("markdown image");
+        assert_eq!(parsed.alt, "image");
+        let asset = crate::images::resolve_image_path(Path::new(&path), &parsed.destination)
+            .expect("resolved asset path");
+        assert_eq!(std::fs::read(&asset).unwrap(), png);
+        let calls = std::fs::read_to_string(&programs.marker).unwrap();
+        assert!(calls.contains("--list-types"), "calls: {calls}");
+        assert!(calls.contains("--type image/png"), "calls: {calls}");
+        assert!(!calls.contains("--type text/plain"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_text_paste_wins_over_image_flavour() {
+        use crate::clipboard::SystemClipboard;
+        use crate::clipboard::test_support::install;
+        use tinshell_paths::Deployment;
+
+        let dir = scratch("production-text-paste");
+        let png = fixture_png(8, 4);
+        let programs = install(
+            &dir.join("fake-text"),
+            "text/plain;charset=utf-8\nimage/png",
+            &[
+                ("text/plain;charset=utf-8", b"hello text"),
+                ("image/png", &png),
+            ],
+        );
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.set_image_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+
+        assert!(app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "hello text");
+        let assets = crate::images::assets_dir_for_note(Path::new(&path));
+        assert!(!assets.exists());
+        let calls = std::fs::read_to_string(&programs.marker).unwrap();
+        assert!(
+            calls.contains("--type text/plain;charset=utf-8 --no-newline"),
+            "calls: {calls}"
+        );
+        assert!(!calls.contains("--type image/png"), "calls: {calls}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_invalid_utf8_clipboard_payload_never_becomes_note_text() {
+        use crate::clipboard::SystemClipboard;
+        use crate::clipboard::test_support::install;
+        use tinshell_paths::Deployment;
+
+        let dir = scratch("production-binary-paste");
+        let png = fixture_png(8, 4);
+        let programs = install(
+            &dir.join("fake-binary"),
+            "text/plain\nimage/png",
+            &[("text/plain", &png), ("image/png", &png)],
+        );
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.set_image_clipboard(Box::new(SystemClipboard::with_programs(
+            Deployment::Production,
+            &programs.paste,
+            &programs.copy,
+        )));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+
+        assert!(!app.invoke_context_command(&path, tinshell_ui::TextEditCommand::Paste, 10));
+        assert_eq!(app.editor_for(&path).unwrap().text(), "");
+        let assets = crate::images::assets_dir_for_note(Path::new(&path));
+        assert!(!assets.exists());
+        let calls = std::fs::read_to_string(&programs.marker).unwrap();
+        assert!(calls.contains("--type text/plain"), "calls: {calls}");
+        assert!(!calls.contains("--type image/png"), "calls: {calls}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

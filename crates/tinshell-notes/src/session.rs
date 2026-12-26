@@ -96,7 +96,7 @@ pub(crate) struct CommandOutput {
 }
 
 pub(crate) fn run_bounded(
-    program: &str,
+    program: impl AsRef<std::ffi::OsStr>,
     args: &[&str],
     timeout: Duration,
 ) -> Result<CommandOutput, String> {

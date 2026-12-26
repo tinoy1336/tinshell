@@ -1,5 +1,6 @@
 //! Deterministic layout and Cairo/Pango rendering for note windows.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use cairo::ImageSurface;
@@ -25,6 +26,9 @@ pub const CARET_BLINK_CYCLE_MS: u64 = 1200;
 pub const CARET_BLINK_HALF_MS: u64 = 600;
 /// GTK gtk-cursor-blink-timeout stop threshold in milliseconds.
 pub const CARET_BLINK_TIMEOUT_MS: u64 = 10_000;
+/// Longest logical line handed to Pango; longer lines render a clipped prefix
+/// with an ellipsis so corrupted binary text stays cheap to lay out.
+const MAX_LAYOUT_LINE_BYTES: usize = 4096;
 
 /// Text and interaction inputs for one rendered note frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,8 +194,48 @@ struct Paragraph {
     layout: tinshell_ui::pango::Layout,
     start_byte: usize,
     end_byte: usize,
+    render_len: usize,
     top: f64,
     height: f64,
+}
+
+fn bounded_layout_line(line: &str) -> Cow<'_, str> {
+    if line.len() <= MAX_LAYOUT_LINE_BYTES {
+        return Cow::Borrowed(line);
+    }
+    let mut end = MAX_LAYOUT_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut clipped = String::with_capacity(end + '…'.len_utf8());
+    clipped.push_str(&line[..end]);
+    clipped.push('…');
+    Cow::Owned(clipped)
+}
+
+fn paragraph_for_line(
+    canvas: &Canvas,
+    line: &str,
+    style: &NotesStyle,
+    wrap_width: f64,
+    line_height: f64,
+    start_byte: usize,
+    top: f64,
+) -> Paragraph {
+    let bounded = bounded_layout_line(line);
+    let layout = canvas.pango_layout_logical(&bounded, &text_style(style, wrap_width));
+    let height = canvas
+        .layout_metrics(&layout)
+        .logical_height
+        .max(line_height);
+    Paragraph {
+        layout,
+        start_byte,
+        end_byte: start_byte + line.len(),
+        render_len: bounded.len(),
+        top,
+        height,
+    }
 }
 
 fn build_paragraphs(
@@ -209,19 +253,17 @@ fn build_paragraphs(
             .find('\n')
             .map(|offset| start + offset)
             .unwrap_or(text.len());
-        let layout = canvas.pango_layout_logical(&text[start..end], &text_style(style, wrap_width));
-        let height = canvas
-            .layout_metrics(&layout)
-            .logical_height
-            .max(line_height);
-        paragraphs.push(Paragraph {
-            layout,
-            start_byte: start,
-            end_byte: end,
+        let paragraph = paragraph_for_line(
+            canvas,
+            &text[start..end],
+            style,
+            wrap_width,
+            line_height,
+            start,
             top,
-            height,
-        });
-        top += height.round();
+        );
+        top += paragraph.height.round();
+        paragraphs.push(paragraph);
         if end == text.len() {
             break;
         }
@@ -328,20 +370,18 @@ fn build_blocks(
             top += height.round();
             line_count += 1;
         } else {
-            let layout = canvas.pango_layout_logical(line, &text_style(style, wrap_width));
-            let height = canvas
-                .layout_metrics(&layout)
-                .logical_height
-                .max(line_height);
-            line_count += layout.lines().len().max(1);
-            blocks.push(Block::Text(Paragraph {
-                layout,
+            let paragraph = paragraph_for_line(
+                canvas,
+                line,
+                style,
+                wrap_width,
+                line_height,
                 start_byte,
-                end_byte,
                 top,
-                height,
-            }));
-            top += height.round();
+            );
+            line_count += paragraph.layout.lines().len().max(1);
+            top += paragraph.height.round();
+            blocks.push(Block::Text(paragraph));
         }
         if end_byte == text.len() {
             break;
@@ -384,8 +424,13 @@ fn selection_rects_blocks(
                 if seg_end_byte <= seg_start_byte {
                     continue;
                 }
-                let seg_start = (seg_start_byte - paragraph.start_byte) as i32;
-                let seg_end = (seg_end_byte - paragraph.start_byte) as i32;
+                let seg_start =
+                    (seg_start_byte - paragraph.start_byte).min(paragraph.render_len) as i32;
+                let seg_end =
+                    (seg_end_byte - paragraph.start_byte).min(paragraph.render_len) as i32;
+                if seg_end <= seg_start {
+                    continue;
+                }
                 for line in paragraph.layout.lines().iter() {
                     let line_start = line.start_index();
                     let line_length = line.length();
@@ -452,7 +497,8 @@ fn caret_rect_blocks(
                 if byte <= paragraph.end_byte {
                     let local = byte
                         .saturating_sub(paragraph.start_byte)
-                        .min(paragraph.end_byte - paragraph.start_byte);
+                        .min(paragraph.end_byte - paragraph.start_byte)
+                        .min(paragraph.render_len);
                     let pos = paragraph.layout.index_to_pos(local as i32);
                     let x = f64::from(pos.x()) / scale;
                     let y = paragraph.top + f64::from(pos.y()) / scale;
@@ -469,7 +515,8 @@ fn caret_rect_blocks(
             Block::Text(paragraph) => {
                 let local = byte
                     .saturating_sub(paragraph.start_byte)
-                    .min(paragraph.end_byte - paragraph.start_byte);
+                    .min(paragraph.end_byte - paragraph.start_byte)
+                    .min(paragraph.render_len);
                 let pos = paragraph.layout.index_to_pos(local as i32);
                 Rect::new(
                     f64::from(pos.x()) / scale,
@@ -510,8 +557,11 @@ fn selection_rects(
         if seg_end_byte <= seg_start_byte {
             continue;
         }
-        let seg_start = (seg_start_byte - paragraph.start_byte) as i32;
-        let seg_end = (seg_end_byte - paragraph.start_byte) as i32;
+        let seg_start = (seg_start_byte - paragraph.start_byte).min(paragraph.render_len) as i32;
+        let seg_end = (seg_end_byte - paragraph.start_byte).min(paragraph.render_len) as i32;
+        if seg_end <= seg_start {
+            continue;
+        }
         for line in paragraph.layout.lines().iter() {
             let line_start = line.start_index();
             let line_length = line.length();
@@ -552,7 +602,8 @@ fn caret_rect(paragraphs: &[Paragraph], text: &str, cursor_char: usize, line_hei
         .expect("at least one paragraph");
     let local = byte
         .saturating_sub(paragraph.start_byte)
-        .min(paragraph.end_byte - paragraph.start_byte);
+        .min(paragraph.end_byte - paragraph.start_byte)
+        .min(paragraph.render_len);
     let pos = paragraph.layout.index_to_pos(local as i32);
     let x = f64::from(pos.x()) / scale;
     let y = paragraph.top + f64::from(pos.y()) / scale;
@@ -792,7 +843,8 @@ fn visual_caret_move_text(
         let paragraph = &paragraphs[current_para];
         let local_byte = cursor_byte
             .saturating_sub(paragraph.start_byte)
-            .min(paragraph.end_byte - paragraph.start_byte);
+            .min(paragraph.end_byte - paragraph.start_byte)
+            .min(paragraph.render_len);
         let mut current_line = paragraphs
             .iter()
             .take(current_para)
@@ -820,8 +872,10 @@ fn visual_caret_move_text(
         let target_y = target_pos.y() + target_pos.height() / 2;
         let (_inside, index, trailing) = target_para.layout.xy_to_index(x.round() as i32, target_y);
         let local_text = &text[target_para.start_byte..target_para.end_byte];
-        let mut local = (index.max(0) as usize).min(local_text.len());
-        local = advance_trailing(local_text, local, trailing != 0);
+        let mut local = (index.max(0) as usize)
+            .min(local_text.len())
+            .min(target_para.render_len);
+        local = advance_trailing(local_text, local, trailing != 0).min(target_para.render_len);
         let target_end =
             target_start + target_len.min(local_text.len().saturating_sub(target_start));
         local = local.clamp(target_start, target_end);
@@ -910,7 +964,8 @@ fn visual_caret_move_blocks(
         };
         let local_byte = cursor_byte
             .saturating_sub(paragraph.start_byte)
-            .min(paragraph.end_byte - paragraph.start_byte);
+            .min(paragraph.end_byte - paragraph.start_byte)
+            .min(paragraph.render_len);
         let mut para_line_index = 0usize;
         for (index, line) in paragraph.layout.lines().iter().enumerate() {
             if line.start_index().max(0) as usize <= local_byte {
@@ -945,8 +1000,10 @@ fn visual_caret_move_blocks(
             let (_inside, index, trailing) =
                 target_para.layout.xy_to_index(x.round() as i32, target_y);
             let local_text = &text[target_para.start_byte..target_para.end_byte];
-            let mut local = (index.max(0) as usize).min(local_text.len());
-            local = advance_trailing(local_text, local, trailing != 0);
+            let mut local = (index.max(0) as usize)
+                .min(local_text.len())
+                .min(target_para.render_len);
+            local = advance_trailing(local_text, local, trailing != 0).min(target_para.render_len);
             let target_end =
                 target_start + target_len.min(local_text.len().saturating_sub(target_start));
             local = local.clamp(target_start, target_end);
@@ -1016,8 +1073,10 @@ fn caret_index_for_point_text(
         let rel_x = (local_x * scale) as i32;
         let (_inside, index, trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
         let local_text = &text[paragraph.start_byte..paragraph.end_byte];
-        let mut local = (index.max(0) as usize).min(local_text.len());
-        local = advance_trailing(local_text, local, trailing != 0);
+        let mut local = (index.max(0) as usize)
+            .min(local_text.len())
+            .min(paragraph.render_len);
+        local = advance_trailing(local_text, local, trailing != 0).min(paragraph.render_len);
         let absolute = (paragraph.start_byte + local).min(text.len());
         Some(byte_to_char(text, absolute))
     })
@@ -1064,8 +1123,11 @@ pub(crate) fn hit_test_point_in(
                 let rel_x = (local_x * scale) as i32;
                 let (_inside, index, trailing) = paragraph.layout.xy_to_index(rel_x, rel_y);
                 let local_text = &text[paragraph.start_byte..paragraph.end_byte];
-                let mut local = (index.max(0) as usize).min(local_text.len());
-                local = advance_trailing(local_text, local, trailing != 0);
+                let mut local = (index.max(0) as usize)
+                    .min(local_text.len())
+                    .min(paragraph.render_len);
+                local =
+                    advance_trailing(local_text, local, trailing != 0).min(paragraph.render_len);
                 let absolute = (paragraph.start_byte + local).min(text.len());
                 Some(NoteHit::Caret(byte_to_char(text, absolute)))
             }
@@ -2076,5 +2138,61 @@ mod tests {
         let scrolled = render_note_png(&style, &frame, target).unwrap();
         assert_ne!(top, scrolled);
         let _ = std::fs::remove_dir_all(note.parent().unwrap());
+    }
+
+    #[test]
+    fn huge_binary_like_line_layout_and_scroll_stay_bounded() {
+        let style = style();
+        let junk: String = "\u{FFFD}".repeat(80_000);
+        let clipped = bounded_layout_line(&junk);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.len() <= MAX_LAYOUT_LINE_BYTES + '…'.len_utf8());
+        assert_eq!(bounded_layout_line("normal line"), "normal line");
+
+        let mut frame = input(&junk);
+        frame.cursor = junk.chars().count();
+        let geometry = note_geometry(&style, &frame, 600.0, 300.0);
+        assert!(
+            geometry.line_count <= 100,
+            "line_count: {}",
+            geometry.line_count
+        );
+        assert!(geometry.content_height < 4000.0);
+        assert!(frame.cursor > 0);
+        assert!(geometry.caret.is_some());
+
+        frame.selection = Some((0, junk.chars().count()));
+        let selected = note_geometry(&style, &frame, 600.0, 300.0);
+        assert!(!selected.selection.is_empty());
+        frame.selection = None;
+        frame.scroll_offset = 1_000_000.0;
+        let clamped = note_geometry(&style, &frame, 600.0, 300.0);
+        assert!(clamped.scroll <= clamped.max_scroll);
+
+        let bytes = render_note_png(&style, &frame, RenderTarget::new(600.0, 300.0, 1.0)).unwrap();
+        assert!(!bytes.is_empty());
+
+        let dir = std::env::temp_dir().join(format!(
+            "tinshell-notes-render-huge-line-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "").unwrap();
+        let asset = images::save_image_asset(&note, &fixture_png(4, 4)).unwrap();
+        let markdown = images::image_markdown("pic", &asset.relative_link);
+        let mut mixed = input(&format!("{markdown}\n{junk}"));
+        mixed.note_path = Some(note.clone());
+        let mixed_geometry = note_geometry(&style, &mixed, 600.0, 300.0);
+        assert!(
+            mixed_geometry.line_count <= 102,
+            "line_count: {}",
+            mixed_geometry.line_count
+        );
+        let mixed_bytes =
+            render_note_png(&style, &mixed, RenderTarget::new(600.0, 300.0, 1.0)).unwrap();
+        assert!(!mixed_bytes.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
