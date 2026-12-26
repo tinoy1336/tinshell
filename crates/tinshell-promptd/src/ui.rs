@@ -6,9 +6,9 @@ use tinshell_window::{InputRegion, RectI};
 
 use crate::render::{
     DialogLayout, ID_CANCEL, ID_CHOICE_BASE, ID_CONFIRM, ID_ENTRY, ID_EYE, ID_FIELD_BASE, ID_LIST,
-    dialog_layout,
+    dialog_layout, entry_drag_to_x, entry_press_at_x, form_field_drag_to_x, form_field_press_at_x,
 };
-use crate::state::{DialogState, FocusTarget, StateStep};
+use crate::state::{DialogState, FocusTarget, StateStep, TextDragTarget};
 
 /// Popover menu tokens from apps/promptd/style.css.
 pub fn promptd_menu_theme() -> TextEditMenuTheme {
@@ -117,6 +117,18 @@ impl DialogState {
             self.hovered_action = None;
             return;
         }
+        if let Some(target) = self.text_drag {
+            let layout = self.layout();
+            match target {
+                TextDragTarget::Entry => {
+                    entry_drag_to_x(self, &layout, point.x);
+                }
+                TextDragTarget::FormField(index) => {
+                    form_field_drag_to_x(self, &layout, index, point.x);
+                }
+            }
+            return;
+        }
         let map = self.hit_map();
         self.hovered_action = map.hit(point).and_then(|id| {
             if id.0 == ID_EYE
@@ -134,9 +146,15 @@ impl DialogState {
     /// Clear pointer hover state.
     pub fn pointer_leave(&mut self) {
         self.hovered_action = None;
+        self.text_drag = None;
         if let Some(menu) = self.context_menu.as_mut() {
             menu.hovered = None;
         }
+    }
+
+    /// End an active pointer selection drag.
+    pub fn pointer_release(&mut self) {
+        self.text_drag = None;
     }
 
     /// Open the edit menu on an entry or form field under a secondary click.
@@ -190,8 +208,10 @@ impl DialogState {
         }
         let layout = self.layout();
         let Some(id) = layout.hit_map().hit(point) else {
+            self.text_drag = None;
             return StateStep::None;
         };
+        self.text_drag = None;
         match id.0 {
             ID_EYE => {
                 self.toggle_eye();
@@ -201,6 +221,9 @@ impl DialogState {
             ID_CONFIRM => self.submit(now_ms),
             ID_ENTRY => {
                 self.focus = FocusTarget::Entry;
+                if entry_press_at_x(self, &layout, point.x).is_some() {
+                    self.text_drag = Some(TextDragTarget::Entry);
+                }
                 StateStep::None
             }
             ID_LIST => StateStep::None,
@@ -208,6 +231,9 @@ impl DialogState {
                 let index = (value - ID_FIELD_BASE) as usize;
                 if index < self.form_fields.len() {
                     self.focus = FocusTarget::FormField(index);
+                    if form_field_press_at_x(self, &layout, index, point.x).is_some() {
+                        self.text_drag = Some(TextDragTarget::FormField(index));
+                    }
                 }
                 StateStep::None
             }
@@ -521,5 +547,103 @@ mod tests {
             number_state.click(cancel, 0),
             StateStep::Finished(crate::state::PromptOutcome::Cancelled)
         ));
+    }
+
+    #[test]
+    fn entry_and_form_field_clicks_place_caret_and_drag_selection() {
+        let mut state = fresh_state();
+        state
+            .open_ask(
+                PromptRequest {
+                    mode: crate::dialog::InputMode::Text,
+                    title: "Input".into(),
+                    body: None,
+                    placeholder: None,
+                },
+                0,
+            )
+            .unwrap();
+        state.entry.set_text("alpha beta");
+        let layout = state.layout();
+        let entry = layout.entry.unwrap();
+        let y = entry.y + entry.height / 2.0;
+        for target in [0usize, 4, state.entry.char_count()] {
+            state.entry.set_cursor(target);
+            let caret = render::entry_caret_x(&state, &layout, target).unwrap();
+            let x = if target == state.entry.char_count() {
+                (caret - 0.5).min(entry.right() - 2.0)
+            } else {
+                caret + 0.5
+            };
+            assert!(matches!(state.click(Point::new(x, y), 0), StateStep::None));
+            assert_eq!(state.entry.cursor(), target);
+            assert!(state.entry.selection().is_none());
+            state.pointer_release();
+        }
+        state.entry.set_cursor(0);
+        let start = render::entry_caret_x(&state, &layout, 1).unwrap() + 0.5;
+        let end = render::entry_caret_x(&state, &layout, 6).unwrap() + 0.5;
+        state.click(Point::new(start, y), 0);
+        state.pointer_move(Point::new(end, y));
+        assert_eq!(state.entry.selection(), Some((1, 6)));
+        state.pointer_release();
+
+        let mut masked = fresh_state();
+        masked
+            .open_ask(
+                PromptRequest {
+                    mode: crate::dialog::InputMode::Masked,
+                    title: "Password".into(),
+                    body: None,
+                    placeholder: None,
+                },
+                0,
+            )
+            .unwrap();
+        masked.type_text("secret");
+        let layout = masked.layout();
+        let entry = layout.entry.unwrap();
+        let y = entry.y + entry.height / 2.0;
+        masked.entry.set_cursor(2);
+        let x = render::entry_caret_x(&masked, &layout, 4).unwrap() + 0.5;
+        masked.click(Point::new(x, y), 0);
+        assert_eq!(masked.entry.text(), "secret");
+        assert_eq!(masked.entry.cursor(), 4);
+        assert_eq!(masked.entry_display(), "******");
+        masked.pointer_release();
+        masked.entry.set_text("a very long masked secret value");
+        let layout = masked.layout();
+        let entry = layout.entry.unwrap();
+        let end_x = (render::entry_caret_x(&masked, &layout, masked.entry.char_count()).unwrap()
+            - 0.5)
+            .min(entry.right() - 2.0);
+        masked.click(Point::new(end_x, y), 0);
+        assert_eq!(masked.entry.cursor(), masked.entry.char_count());
+        assert!(masked.entry.text().starts_with("a very long"));
+        masked.pointer_release();
+
+        let mut form = fresh_state();
+        form.open_form(
+            crate::dialog::FormPayload {
+                title: "Edit".into(),
+                body: None,
+                fields: vec![crate::dialog::FormField {
+                    key: "name".into(),
+                    label: "Name".into(),
+                    masked: false,
+                }],
+            },
+            0,
+        )
+        .unwrap();
+        form.form_fields[0].input.set_text("form-name.txt");
+        let layout = form.layout();
+        let field = layout.form_rows[0].field;
+        let y = field.y + field.height / 2.0;
+        form.form_fields[0].input.set_cursor(4);
+        let x = render::form_field_caret_x(&form, &layout, 0, 4).unwrap() + 0.5;
+        form.click(Point::new(x, y), 0);
+        assert_eq!(form.form_fields[0].input.cursor(), 4);
+        form.pointer_release();
     }
 }

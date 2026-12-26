@@ -1,6 +1,8 @@
 //! Deterministic Cairo/Pango drawing for the chooser dialog.
 
-use tinshell_draw::{Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyleWeight};
+use tinshell_draw::{
+    Canvas, CornerRadii, GskShadow, Paint, Point, Rect, TextStyle, TextStyleWeight,
+};
 use tinshell_theme::{Colour, FONT_FAMILY};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::scroll::draw_overlay_scrollbar;
@@ -965,6 +967,142 @@ fn breadcrumb_placements(
         .collect()
 }
 
+fn entry_text_style(size: f64, colour: Paint) -> TextStyle {
+    let mut style = TextStyle::new(size, colour);
+    style.family = FONT_FAMILY.to_string();
+    style.weight = TextStyleWeight::Normal;
+    style
+}
+
+fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
+    drop(surface);
+    out
+}
+
+/// Painted text box of the header path editor.
+pub fn path_edit_inner_rect(layout: &ChooserLayout) -> Rect {
+    Rect::new(
+        layout.path_area.x + 9.0,
+        layout.path_area.y + 3.0,
+        (layout.path_area.width - 18.0).max(0.0),
+        28.0,
+    )
+}
+
+/// Painted text box of the save-name entry.
+pub fn name_entry_inner_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x + 9.0,
+        rect.y,
+        (rect.width - 18.0).max(0.0),
+        rect.height,
+    )
+}
+
+fn path_edit_text_style(window: &ChooserWindow) -> TextStyle {
+    let palette = ChooserPalette::from_appearance(&window.settings.appearance);
+    entry_text_style(PATH_FONT_SIZE, palette.ink)
+}
+
+fn name_entry_text_style(window: &ChooserWindow) -> TextStyle {
+    let palette = ChooserPalette::from_appearance(&window.settings.appearance);
+    entry_text_style(ENTRY_FONT_SIZE, palette.ink)
+}
+
+/// Character boundary under pointer x in the header path editor.
+pub fn path_edit_index_at_x(window: &ChooserWindow, layout: &ChooserLayout, x: f64) -> usize {
+    let style = path_edit_text_style(window);
+    let inner = path_edit_inner_rect(layout);
+    measure_canvas(|canvas| window.path_input.index_at_x(canvas, inner, &style, x))
+}
+
+/// Place the path editor caret at pointer x and anchor the drag there.
+pub fn path_edit_press_at_x(window: &mut ChooserWindow, layout: &ChooserLayout, x: f64) -> usize {
+    let style = path_edit_text_style(window);
+    let inner = path_edit_inner_rect(layout);
+    measure_canvas(|canvas| window.path_input.pointer_press_x(canvas, inner, &style, x))
+}
+
+/// Extend the active path editor drag selection to pointer x.
+pub fn path_edit_drag_to_x(
+    window: &mut ChooserWindow,
+    layout: &ChooserLayout,
+    x: f64,
+    anchor: usize,
+) -> usize {
+    let style = path_edit_text_style(window);
+    let inner = path_edit_inner_rect(layout);
+    measure_canvas(|canvas| {
+        let index = window.path_input.index_at_x(canvas, inner, &style, x);
+        window.path_input.set_selection(anchor, index);
+        index
+    })
+}
+
+/// Surface x of one character boundary in the path editor.
+pub fn path_edit_caret_x(window: &ChooserWindow, layout: &ChooserLayout, index: usize) -> f64 {
+    let style = path_edit_text_style(window);
+    let inner = path_edit_inner_rect(layout);
+    measure_canvas(|canvas| window.path_input.char_x(canvas, inner, &style, index))
+}
+
+/// Character boundary under pointer x in the save-name entry.
+pub fn name_entry_index_at_x(window: &ChooserWindow, layout: &ChooserLayout, x: f64) -> usize {
+    let Some(rect) = layout.name_entry else {
+        return window.name_input.cursor();
+    };
+    let style = name_entry_text_style(window);
+    let inner = name_entry_inner_rect(rect);
+    measure_canvas(|canvas| window.name_input.index_at_x(canvas, inner, &style, x))
+}
+
+/// Place the save-name caret at pointer x and anchor the drag there.
+pub fn name_entry_press_at_x(window: &mut ChooserWindow, layout: &ChooserLayout, x: f64) -> usize {
+    let Some(rect) = layout.name_entry else {
+        return window.name_input.cursor();
+    };
+    let style = name_entry_text_style(window);
+    let inner = name_entry_inner_rect(rect);
+    measure_canvas(|canvas| window.name_input.pointer_press_x(canvas, inner, &style, x))
+}
+
+/// Extend the active save-name drag selection to pointer x.
+pub fn name_entry_drag_to_x(
+    window: &mut ChooserWindow,
+    layout: &ChooserLayout,
+    x: f64,
+    anchor: usize,
+) -> usize {
+    let Some(rect) = layout.name_entry else {
+        return window.name_input.cursor();
+    };
+    let style = name_entry_text_style(window);
+    let inner = name_entry_inner_rect(rect);
+    measure_canvas(|canvas| {
+        let index = window.name_input.index_at_x(canvas, inner, &style, x);
+        window.name_input.set_selection(anchor, index);
+        index
+    })
+}
+
+/// Surface x of one character boundary in the save-name entry.
+pub fn name_entry_caret_x(
+    window: &ChooserWindow,
+    layout: &ChooserLayout,
+    index: usize,
+) -> Option<f64> {
+    let rect = layout.name_entry?;
+    let style = name_entry_text_style(window);
+    let inner = name_entry_inner_rect(rect);
+    Some(measure_canvas(|canvas| {
+        window.name_input.char_x(canvas, inner, &style, index)
+    }))
+}
+
 fn draw_path_bar(
     canvas: &Canvas,
     window: &ChooserWindow,
@@ -985,7 +1123,7 @@ fn draw_path_bar(
         let text = window.path_input.text();
         let layout_obj = canvas.pango_layout_logical(text, &text_style);
         let metrics = canvas.layout_metrics(&layout_obj);
-        let (pixel_w, pixel_h) = canvas.layout_pixel_size(&layout_obj);
+        let (_, pixel_h) = canvas.layout_pixel_size(&layout_obj);
         let cursor_text: String = text.chars().take(window.path_input.cursor()).collect();
         let cursor_width = canvas
             .layout_metrics(&canvas.pango_layout_logical(&cursor_text, &text_style))
@@ -1004,31 +1142,22 @@ fn draw_path_bar(
         } else {
             draw_text(canvas, inner, text, &text_style, TextAlign::Left);
         }
-        if let Some((start, end)) = window.path_input.selection() {
-            let chars: Vec<char> = text.chars().collect();
-            let prefix: String = chars[..start.min(chars.len())].iter().collect();
-            let selected: String = chars[start.min(chars.len())..end.min(chars.len())]
-                .iter()
-                .collect();
-            let prefix_layout = canvas.pango_layout_logical(&prefix, &text_style);
-            let prefix_width = canvas.layout_metrics(&prefix_layout).logical_width;
-            let selected_layout = canvas.pango_layout_logical(&selected, &text_style);
-            let selected_width = if start == 0 && end == chars.len() {
-                f64::from(pixel_w)
-            } else {
-                canvas.layout_metrics(&selected_layout).logical_width.ceil()
-            };
-            let x = inner.x - scroll + prefix_width.round();
-            let width = selected_width.min((inner.right() - x).max(0.0));
-            let height = metrics.logical_height.floor();
-            canvas.fill_rect(Rect::new(x, y, width, height), palette.selection);
-        } else {
-            let caret_x = (inner.x + cursor_width - scroll).floor();
-            canvas.fill_rect(
-                Rect::new(caret_x, y, 1.0, metrics.logical_height),
-                palette.accent,
-            );
-        }
+        let _ = y;
+        tinshell_ui::draw_text_caret_and_selection(
+            canvas,
+            &tinshell_ui::TextCaretSpec {
+                text,
+                style: &text_style,
+                inner,
+                cursor: window.path_input.cursor(),
+                selection: window.path_input.selection(),
+                scroll,
+                focused: window.focus == crate::window::Focus::Path,
+                caret_visible: true,
+                caret_colour: palette.accent,
+                selection_colour: palette.selection,
+            },
+        );
         let _ = cr.restore();
         return;
     }
@@ -1465,12 +1594,22 @@ fn draw_name_entry(
         } else {
             canvas.draw_layout(inner.x, y, &hint_layout);
         }
-        if focused {
-            canvas.fill_rect(
-                Rect::new(inner.x, y, 1.0, hint_metrics.logical_height.ceil().max(1.0)),
-                palette.accent,
-            );
-        }
+        let _ = y;
+        tinshell_ui::draw_text_caret_and_selection(
+            canvas,
+            &tinshell_ui::TextCaretSpec {
+                text: "",
+                style: &hint,
+                inner,
+                cursor: 0,
+                selection: None,
+                scroll: 0.0,
+                focused,
+                caret_visible: true,
+                caret_colour: palette.accent,
+                selection_colour: palette.selection,
+            },
+        );
         return;
     }
     let ink = style_text(style, ENTRY_FONT_SIZE, palette.ink, TextStyleWeight::Normal);
@@ -1501,28 +1640,22 @@ fn draw_name_entry(
     } else {
         canvas.draw_layout(inner.x - scroll, y, &layout_obj);
     }
-    if focused && let Some((start, end)) = window.name_input.selection() {
-        let chars: Vec<char> = text.chars().collect();
-        let prefix_text: String = chars[..start.min(chars.len())].iter().collect();
-        let selected: String = chars[start.min(chars.len())..end.min(chars.len())]
-            .iter()
-            .collect();
-        let prefix_w = canvas
-            .layout_metrics(&canvas.pango_layout_logical(&prefix_text, &ink))
-            .logical_width;
-        let selected_w = canvas
-            .layout_metrics(&canvas.pango_layout_logical(&selected, &ink))
-            .logical_width;
-        let sel_x = (inner.x + prefix_w - scroll).floor();
-        canvas.fill_rect(
-            Rect::new(sel_x, y, selected_w.ceil(), (line_height - 1.0).max(1.0)),
-            palette.selection,
-        );
-    }
-    if focused && window.name_input.selection().is_none() {
-        let caret_x = (inner.x + cursor_x - scroll).floor();
-        canvas.fill_rect(Rect::new(caret_x, y, 1.0, line_height), palette.accent);
-    }
+    let _ = y;
+    tinshell_ui::draw_text_caret_and_selection(
+        canvas,
+        &tinshell_ui::TextCaretSpec {
+            text,
+            style: &ink,
+            inner,
+            cursor: window.name_input.cursor(),
+            selection: window.name_input.selection(),
+            scroll,
+            focused,
+            caret_visible: true,
+            caret_colour: palette.accent,
+            selection_colour: palette.selection,
+        },
+    );
     let _ = cr.restore();
 }
 
@@ -2762,7 +2895,41 @@ mod tests {
         window.path_input.clear_selection();
         let unselected = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
         assert_ne!(selected, unselected);
-        assert_eq!(pixel(&selected, 125, 31), pixel(&unselected, 125, 31));
+        assert_ne!(pixel(&selected, 125, 31), pixel(&unselected, 125, 31));
+        window.focus = Focus::List;
+        let unfocused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(unselected, unfocused, "unfocused path editor hides caret");
+        window.focus = Focus::Path;
+        assert_eq!(
+            unselected,
+            render_pixels(&window, &ChooserHover::default(), 630.0, 420.0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_name_entry_paints_focused_caret_and_selection() {
+        let (paths, dir, home) = fixture("save-name-caret");
+        let mut options = crate::chooser::ChooserOptions::default();
+        options.current_folder = Some(home.to_string_lossy().into_owned());
+        options.current_name = Some("alpha.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        window.focus = Focus::Name;
+        window.name_input.set_cursor(3);
+        window.name_input.clear_selection();
+        let focused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        window.focus = Focus::List;
+        let unfocused = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(focused, unfocused, "focused save name paints caret");
+        window.focus = Focus::Name;
+        window.name_input.set_selection(0, 3);
+        let selected = render_pixels(&window, &ChooserHover::default(), 630.0, 420.0);
+        assert_ne!(focused, selected, "selection paints in save name");
         let _ = std::fs::remove_dir_all(dir);
     }
 

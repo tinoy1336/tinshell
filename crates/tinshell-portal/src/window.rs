@@ -1530,4 +1530,99 @@ mod tests {
         assert!(window.path_input.text().ends_with("xy"));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn pointer_clicks_place_caret_in_path_edit_and_save_name() {
+        use crate::pointer::{PortalPointerState, handle_pointer};
+        use crate::render::{
+            ChooserLayout, name_entry_caret_x, path_edit_caret_x, path_edit_inner_rect,
+        };
+        use tinshell_app::{InputSource, PointerKind, WindowEvent};
+        let dir = temp_dir("click-caret");
+        let paths = paths_for(&dir);
+        std::fs::create_dir_all(paths.home.clone()).unwrap();
+        let mut options = ChooserOptions::default();
+        options.current_folder = Some(paths.home.to_string_lossy().into_owned());
+        options.current_name = Some("draft-name.txt".to_string());
+        let mut window = ChooserWindow::new(
+            ChooserMode::SaveFile,
+            options,
+            PortalSettings::defaults(),
+            &paths,
+        );
+        let mut state = PortalPointerState::default();
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+        };
+        window.begin_path_edit();
+        assert!(window.path_editing);
+        let layout = ChooserLayout::compute(&window);
+        let inner = path_edit_inner_rect(&layout);
+        let y = inner.y + inner.height / 2.0;
+        for target in [0usize, 4, window.path_input.char_count()] {
+            window.path_input.set_cursor(target);
+            let x = path_edit_caret_x(&window, &layout, target);
+            let x = if target == window.path_input.char_count() {
+                (x - 0.5).min(inner.right() - 1.0)
+            } else {
+                x + 0.5
+            };
+            handle_pointer(
+                &mut window,
+                &mut state,
+                &pointer(PointerKind::Press(0x110), x, y),
+            );
+            assert_eq!(window.path_input.cursor(), target);
+            handle_pointer(
+                &mut window,
+                &mut state,
+                &pointer(PointerKind::Release(0x110), x, y),
+            );
+        }
+        let layout = ChooserLayout::compute(&window);
+        window.path_input.set_cursor(0);
+        let start_x = path_edit_caret_x(&window, &layout, 1) + 0.5;
+        let end_x = path_edit_caret_x(&window, &layout, 5) + 0.5;
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Press(0x110), start_x, y),
+        );
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Motion, end_x, y),
+        );
+        assert_eq!(window.path_input.selection(), Some((1, 5)));
+        handle_pointer(
+            &mut window,
+            &mut state,
+            &pointer(PointerKind::Release(0x110), end_x, y),
+        );
+        window.end_path_edit();
+        let layout = ChooserLayout::compute(&window);
+        let name_inner = crate::render::name_entry_inner_rect(layout.name_entry.unwrap());
+        let name_y = name_inner.y + name_inner.height / 2.0;
+        for target in [0usize, 5, window.name_input.char_count()] {
+            window.name_input.set_cursor(target);
+            let x = name_entry_caret_x(&window, &layout, target).unwrap();
+            let x = if target == window.name_input.char_count() {
+                (x - 0.5).min(name_inner.right() - 1.0)
+            } else {
+                x + 0.5
+            };
+            handle_pointer(
+                &mut window,
+                &mut state,
+                &pointer(PointerKind::Press(0x110), x, name_y),
+            );
+            assert_eq!(window.name_input.cursor(), target);
+            assert_eq!(window.focus, Focus::Name);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

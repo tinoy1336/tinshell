@@ -29,7 +29,7 @@ use crate::config;
 use crate::gif::GifPlayers;
 use crate::picker::{
     ClipboardWriter, LiveClipboardWriter, PickerLayout, PickerRenderState, PickerState, RowControl,
-    compute_layout, hit_test, render_picker_surface,
+    compute_layout, entry_drag_to_x, entry_hit, entry_press_at_x, hit_test, render_picker_surface,
 };
 use crate::preview::PreviewHost;
 use crate::store::ClipboardStore;
@@ -62,6 +62,7 @@ pub struct ClipboardApp {
     next_store_check_ms: i64,
     next_backfill_ms: i64,
     backfill_active: bool,
+    query_dragging: bool,
     wake: WakeSlot,
 }
 
@@ -112,6 +113,7 @@ impl ClipboardApp {
             next_store_check_ms: 0,
             next_backfill_ms: 0,
             backfill_active: false,
+            query_dragging: false,
             wake: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -412,6 +414,7 @@ impl ClipboardApp {
             pinned: &self.picker.pinned,
             query: self.picker.query(),
             query_cursor: self.picker.input.cursor(),
+            query_selection: self.picker.input.selection(),
             search_focused: self.picker.search_focused,
             selected: self.picker.selected,
             hovered_row: self.picker.hovered_row,
@@ -445,6 +448,7 @@ impl ClipboardApp {
             pinned: &pinned,
             query: self.picker.query(),
             query_cursor: self.picker.input.cursor(),
+            query_selection: self.picker.input.selection(),
             search_focused: self.picker.search_focused,
             selected: self.picker.selected,
             hovered_row: self.picker.hovered_row,
@@ -526,6 +530,11 @@ impl ClipboardApp {
         let layout = self.picker_layout(now_ms);
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
+                if self.query_dragging {
+                    let style = ClipboardStyle::from_config(&self.config);
+                    entry_drag_to_x(&mut self.picker.input, &style, &layout, x);
+                    return true;
+                }
                 let hit = hit_test(&layout, x, y);
                 self.picker.set_hovered_row(hit.and_then(|value| value.row));
                 self.picker.set_hovered_control(hit.and_then(|value| {
@@ -537,11 +546,21 @@ impl ClipboardApp {
                 hit.is_some()
             }
             PointerKind::Leave => {
+                self.query_dragging = false;
                 self.picker.set_hovered_row(None);
                 self.picker.set_hovered_control(None);
                 true
             }
             PointerKind::Press(button) => {
+                if entry_hit(&layout, x, y) {
+                    if button != BTN_LEFT {
+                        return false;
+                    }
+                    let style = ClipboardStyle::from_config(&self.config);
+                    entry_press_at_x(&mut self.picker.input, &style, &layout, x);
+                    self.query_dragging = true;
+                    return true;
+                }
                 let Some(hit) = hit_test(&layout, x, y) else {
                     return false;
                 };
@@ -568,7 +587,10 @@ impl ClipboardApp {
                     }
                 }
             }
-            PointerKind::Release(_) => false,
+            PointerKind::Release(_) => {
+                self.query_dragging = false;
+                false
+            }
             PointerKind::Axis { dy, .. } => self.picker.scroll_by(dy),
         }
     }
@@ -2100,6 +2122,85 @@ esac
         assert_eq!(layout.card.height, 496.0);
         let rendered = app.render_picker_frame_at(1.0, 1_000).unwrap();
         assert_eq!((rendered.width(), rendered.height()), (512, 496));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_entry_click_places_caret_and_drag_selects_query() {
+        let dir = scratch("search-click");
+        let mut app = app_at(&dir);
+        app.set_monitor_size(1280.0, 800.0);
+        app.picker.visible = true;
+        app.picker.search_focused = true;
+        app.picker.input.set_text("alpha beta");
+        let now = 1_000;
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let style = ClipboardStyle::from_config(&app.config);
+        let layout = app.picker_layout(now);
+        let field = crate::picker::entry_field_rect(&layout);
+        let y = field.y + field.height / 2.0;
+        for target in [0usize, 4, app.picker.input.char_count()] {
+            app.picker.input.set_cursor(target);
+            let caret = crate::picker::entry_caret_x(&app.picker.input, &style, &layout, target);
+            let x = if target == 0 {
+                (caret + 0.5).max(field.x + 0.5)
+            } else if caret + 0.5 < field.right() {
+                caret + 0.5
+            } else {
+                caret - 0.5
+            };
+            assert!(app.handle_picker_pointer(
+                PointerKind::Press(BTN_LEFT),
+                x,
+                y,
+                &mut writer,
+                &mut preview,
+                now
+            ));
+            assert_eq!(app.picker.input.cursor(), target);
+            assert!(app.picker.input.selection().is_none());
+            app.handle_picker_pointer(
+                PointerKind::Release(BTN_LEFT),
+                x,
+                y,
+                &mut writer,
+                &mut preview,
+                now,
+            );
+        }
+        app.picker.input.set_cursor(0);
+        let start = crate::picker::entry_caret_x(&app.picker.input, &style, &layout, 1) + 0.5;
+        let end = crate::picker::entry_caret_x(&app.picker.input, &style, &layout, 6) + 0.5;
+        app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            start,
+            y,
+            &mut writer,
+            &mut preview,
+            now,
+        );
+        app.handle_picker_pointer(PointerKind::Motion, end, y, &mut writer, &mut preview, now);
+        assert_eq!(app.picker.input.selection(), Some((1, 6)));
+        app.handle_picker_pointer(
+            PointerKind::Release(BTN_LEFT),
+            end,
+            y,
+            &mut writer,
+            &mut preview,
+            now,
+        );
+        let long = "a very long clipboard search query that scrolls the entry past its viewport";
+        app.picker.input.set_text(long);
+        app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            field.right() - 0.5,
+            y,
+            &mut writer,
+            &mut preview,
+            now,
+        );
+        assert_eq!(app.picker.input.cursor(), app.picker.input.char_count());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

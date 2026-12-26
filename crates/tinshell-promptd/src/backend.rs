@@ -360,6 +360,10 @@ impl PromptBackend for LivePromptBackend {
                         self.controller.state_mut().pointer_move(point);
                         self.controller.state_mut().secondary_click(point)
                     }
+                    PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
+                        self.controller.state_mut().pointer_release();
+                        false
+                    }
                     PointerKind::Axis { dy, .. } if *dy != 0.0 => {
                         self.controller.state_mut().pointer_move(point);
                         let _ = self.controller.scroll(point, *dy);
@@ -378,6 +382,7 @@ impl PromptBackend for LivePromptBackend {
                     }
                     TouchPhase::Up => {
                         let result = self.controller.click(point, now_ms);
+                        self.controller.state_mut().pointer_release();
                         self.record(result)
                     }
                     TouchPhase::Cancel => {

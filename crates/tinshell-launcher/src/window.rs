@@ -272,6 +272,7 @@ pub struct LauncherWindow {
     pub hovered_prime: Option<usize>,
     pub hovered_emoji: Option<usize>,
     pub focused: bool,
+    pub text_dragging: bool,
     pub show_cursor: bool,
     pub pending_insertion: Option<String>,
     pub pending_records: Vec<String>,
@@ -322,6 +323,7 @@ impl LauncherWindow {
             hovered_prime: None,
             hovered_emoji: None,
             focused: true,
+            text_dragging: false,
             show_cursor: true,
             pending_insertion: None,
             pending_records: Vec::new(),
@@ -387,6 +389,7 @@ impl LauncherWindow {
         self.pending_records.clear();
         self.selection_start = None;
         self.selection_end = None;
+        self.text_dragging = false;
         self.shift_held = false;
         self.ctrl_held = false;
         self.cursor_blink_origin_ms = self.anim_clock_ms;
@@ -415,6 +418,7 @@ impl LauncherWindow {
         self.pending_glyphs.clear();
         self.selection_start = None;
         self.selection_end = None;
+        self.text_dragging = false;
         self.target_before = None;
     }
 
@@ -1629,6 +1633,49 @@ impl LauncherWindow {
         self.hovered_row = None;
         self.hovered_prime = None;
         self.hovered_emoji = None;
+        self.text_dragging = false;
+    }
+
+    /// Press inside the entry to place the caret and anchor a drag selection.
+    pub fn pointer_press_text(
+        &mut self,
+        point: tinshell_draw::Point,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> bool {
+        let layout = self.layout(width, height, store);
+        if !point_in(layout.entry_row, point) {
+            return false;
+        }
+        self.selection_start = None;
+        self.selection_end = None;
+        crate::v1_render::entry_press_at_x(self, &layout, point.x);
+        self.text_dragging = true;
+        true
+    }
+
+    /// Extend an active entry drag selection to pointer position.
+    pub fn pointer_drag_text(
+        &mut self,
+        point: tinshell_draw::Point,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> bool {
+        if !self.text_dragging {
+            return false;
+        }
+        let layout = self.layout(width, height, store);
+        crate::v1_render::entry_drag_to_x(self, &layout, point.x);
+        true
+    }
+
+    /// End an active entry drag selection.
+    pub fn pointer_release_text(&mut self) -> bool {
+        let was_dragging = self.text_dragging;
+        self.text_dragging = false;
+        was_dragging
     }
 
     pub fn activate_selected(&mut self, ctx: &SourceContext<'_>) -> Activation {
@@ -1923,6 +1970,12 @@ impl LauncherWindow {
         );
         if !point_in(content, point) {
             self.hide();
+            return None;
+        }
+        if point_in(layout.entry_row, point) {
+            self.selection_start = None;
+            self.selection_end = None;
+            crate::v1_render::entry_press_at_x(self, &layout, point.x);
             return None;
         }
         for slot in &layout.rows {

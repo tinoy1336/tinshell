@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle};
+use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::scroll::ScrollState;
@@ -561,6 +561,7 @@ pub struct PickerRenderState<'a> {
     pub pinned: &'a BTreeSet<String>,
     pub query: &'a str,
     pub query_cursor: usize,
+    pub query_selection: Option<(usize, usize)>,
     pub search_focused: bool,
     pub selected: Option<usize>,
     pub hovered_row: Option<usize>,
@@ -796,6 +797,88 @@ pub fn hit_test(layout: &PickerLayout, x: f64, y: f64) -> Option<PickerHit> {
 
 fn contains(rect: Rect, x: f64, y: f64) -> bool {
     x >= rect.x && y >= rect.y && x < rect.right() && y < rect.bottom()
+}
+
+/// Painted text box of the search entry.
+pub fn entry_field_rect(layout: &PickerLayout) -> Rect {
+    let entry = layout.entry_rect;
+    let icon_box = Rect::new(entry.x + ROW_PADDING_H, entry.y + ROW_PADDING_V, 9.0, 22.0);
+    let field_x = icon_box.right() + ENTRY_SPACING;
+    Rect::new(
+        field_x,
+        entry.y + ROW_PADDING_V,
+        (entry.right() - ROW_PADDING_H - field_x).max(0.0),
+        22.0,
+    )
+}
+
+/// True when a point lies on the search entry row.
+pub fn entry_hit(layout: &PickerLayout, x: f64, y: f64) -> bool {
+    contains(layout.entry_rect, x, y)
+}
+
+fn entry_text_style(style: &ClipboardStyle) -> TextStyle {
+    let mut text_style = TextStyle::new(ENTRY_FONT_SIZE, style.ink);
+    text_style.family = style.font_family.clone();
+    text_style.weight = TextStyleWeight::Normal;
+    text_style
+}
+
+fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
+    drop(surface);
+    out
+}
+
+/// Character boundary under pointer x in the search entry.
+pub fn entry_index_at_x(
+    input: &TextInput,
+    style: &ClipboardStyle,
+    layout: &PickerLayout,
+    x: f64,
+) -> usize {
+    let text_style = entry_text_style(style);
+    let field = entry_field_rect(layout);
+    measure_canvas(|canvas| input.index_at_x(canvas, field, &text_style, x))
+}
+
+/// Place the search caret at pointer x and anchor a selection drag there.
+pub fn entry_press_at_x(
+    input: &mut TextInput,
+    style: &ClipboardStyle,
+    layout: &PickerLayout,
+    x: f64,
+) -> usize {
+    let text_style = entry_text_style(style);
+    let field = entry_field_rect(layout);
+    measure_canvas(|canvas| input.pointer_press_x(canvas, field, &text_style, x))
+}
+
+/// Extend an active search drag selection to pointer x.
+pub fn entry_drag_to_x(
+    input: &mut TextInput,
+    style: &ClipboardStyle,
+    layout: &PickerLayout,
+    x: f64,
+) -> usize {
+    let text_style = entry_text_style(style);
+    let field = entry_field_rect(layout);
+    measure_canvas(|canvas| input.pointer_drag_x(canvas, field, &text_style, x))
+}
+
+/// Surface x of one character boundary in the search entry.
+pub fn entry_caret_x(
+    input: &TextInput,
+    style: &ClipboardStyle,
+    layout: &PickerLayout,
+    index: usize,
+) -> f64 {
+    let text_style = entry_text_style(style);
+    let field = entry_field_rect(layout);
+    measure_canvas(|canvas| input.char_x(canvas, field, &text_style, index))
 }
 
 fn unscale(rect: Rect, sx: f64, sy: f64) -> Rect {
@@ -1049,23 +1132,24 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
             field.y + ((field.height - query_metrics.logical_height.round()) / 2.0).floor(),
         );
     }
-    if state.search_focused {
-        let metrics = if query_scroll > 0.0 {
-            prefix_metrics
-        } else {
-            total_metrics
-        };
-        let caret_h = ENTRY_FONT_SIZE + 4.0;
-        canvas.fill_rect(
-            Rect::new(
-                field.x + metrics.logical_width - query_scroll + 1.0,
-                field.y + (field.height - caret_h) / 2.0,
-                1.5,
-                caret_h,
-            ),
-            style.accent,
-        );
-    }
+    let mut query_style = TextStyle::new(ENTRY_FONT_SIZE, style.ink);
+    query_style.family = style.font_family.clone();
+    query_style.weight = TextStyleWeight::Normal;
+    tinshell_ui::draw_text_caret_and_selection(
+        canvas,
+        &tinshell_ui::TextCaretSpec {
+            text: state.query,
+            style: &query_style,
+            inner: field,
+            cursor: state.query_cursor,
+            selection: state.query_selection,
+            scroll: query_scroll,
+            focused: state.search_focused,
+            caret_visible: true,
+            caret_colour: style.accent,
+            selection_colour: style.accent.with_alpha(0.3),
+        },
+    );
     if query_scroll > 0.0 {
         let _ = cr.restore();
     }
@@ -1634,6 +1718,7 @@ mod tests {
             pinned,
             query: "",
             query_cursor: 0,
+            query_selection: None,
             search_focused: true,
             selected: Some(0),
             hovered_row: None,
@@ -1936,6 +2021,113 @@ mod tests {
         let effect = input.dispatch(&event, &tinshell_ui::HitMap::new());
         assert_eq!(effect, tinshell_ui::InputEffect::None);
         let _ = (PointerButton::Left, now_ms());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn surface_pixel(surface: &cairo::ImageSurface, x: i32, y: i32) -> [u8; 4] {
+        let offset = (y * surface.stride() + x * 4) as usize;
+        let mut out = [0u8; 4];
+        let _ = surface.with_data(|data| {
+            let raw = u32::from_ne_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]);
+            out = [
+                ((raw >> 16) & 0xff) as u8,
+                ((raw >> 8) & 0xff) as u8,
+                (raw & 0xff) as u8,
+                ((raw >> 24) & 0xff) as u8,
+            ];
+        });
+        out
+    }
+
+    fn surface_bytes(surface: &cairo::ImageSurface) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = surface.with_data(|data| out.extend_from_slice(data));
+        out
+    }
+
+    fn accent_columns(surface: &cairo::ImageSurface, field: Rect) -> Vec<i32> {
+        let mut columns = Vec::new();
+        for y in field.y.ceil() as i32..field.bottom().floor() as i32 {
+            for x in field.x.ceil() as i32..field.right().floor() as i32 {
+                let [r, g, b, a] = surface_pixel(surface, x, y);
+                if a > 150
+                    && b > 110
+                    && i32::from(b) > i32::from(r) + 30
+                    && i32::from(g) > i32::from(r) + 10
+                {
+                    columns.push(x);
+                }
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    #[test]
+    fn search_entry_paints_caret_at_cursor_hides_unfocused_and_shows_selection() {
+        let dir = scratch("search-caret");
+        let p = paths(&dir);
+        let store = config::open(&p);
+        let style = ClipboardStyle::from_config(&store);
+        let empty: [ClipboardEntry; 0] = [];
+        let pinned = BTreeSet::new();
+        let mut state = render_state(&style, &empty, &pinned);
+        state.query = "alpha beta";
+        state.query_cursor = 5;
+        state.search_focused = true;
+        let layout = compute_layout(&state);
+        let field = entry_field_rect(&layout);
+        let focused = render_picker_surface(&mut state, 1.0).unwrap();
+        let columns = accent_columns(&focused, field);
+        assert!(!columns.is_empty(), "focused search entry paints caret");
+        let mut input = TextInput::with_text("alpha beta");
+        input.set_cursor(5);
+        let expected = entry_caret_x(&input, &style, &layout, 5);
+        let mid = (*columns.first().unwrap() + *columns.last().unwrap()) as f64 / 2.0;
+        assert!(
+            (mid - expected).abs() <= 3.0,
+            "caret at {mid}, expected middle {expected}"
+        );
+        assert!(expected < field.right() - 20.0);
+        state.search_focused = false;
+        let unfocused = render_picker_surface(&mut state, 1.0).unwrap();
+        assert!(accent_columns(&unfocused, field).is_empty());
+        state.search_focused = true;
+        state.query_selection = Some((0, 5));
+        let selected = render_picker_surface(&mut state, 1.0).unwrap();
+        let selected_bytes = surface_bytes(&selected);
+        assert_ne!(selected_bytes, surface_bytes(&focused));
+        let mut selection_diff = 0usize;
+        let unfocused_bytes = surface_bytes(&unfocused);
+        for y in field.y.ceil() as i32..field.bottom().floor() as i32 {
+            for x in field.x.ceil() as i32..field.right().floor() as i32 {
+                let offset = (y * selected.stride() + x * 4) as usize;
+                if selected_bytes[offset..offset + 4] != unfocused_bytes[offset..offset + 4] {
+                    selection_diff += 1;
+                }
+            }
+        }
+        assert!(
+            selection_diff > 0,
+            "selection highlight paints in search field"
+        );
+        let long = "a very long clipboard search query that scrolls the entry past its viewport";
+        state.query = long;
+        state.query_cursor = long.chars().count();
+        state.query_selection = None;
+        let layout = compute_layout(&state);
+        let field = entry_field_rect(&layout);
+        let scrolled = render_picker_surface(&mut state, 1.0).unwrap();
+        let columns = accent_columns(&scrolled, field);
+        assert!(!columns.is_empty());
+        assert!(*columns.last().unwrap() <= field.right().ceil() as i32);
+        assert!(*columns.last().unwrap() >= field.right().floor() as i32 - 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

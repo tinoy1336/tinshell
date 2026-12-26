@@ -262,11 +262,15 @@ impl LoginCardState {
         match id.0 {
             ID_USER if !self.busy && !self.lock_mode => {
                 self.focus = CardFocus::User;
+                if let Some(rect) = layout.user_field {
+                    crate::render::field_press_at_x(&mut self.user, rect, point.x);
+                }
                 CardAction::FocusChanged(self.focus)
             }
             ID_USER => CardAction::None,
             ID_PASSWORD if !self.busy => {
                 self.focus = CardFocus::Password;
+                crate::render::field_press_at_x(&mut self.password, layout.password_field, point.x);
                 CardAction::FocusChanged(self.focus)
             }
             ID_PASSWORD => CardAction::None,
@@ -543,6 +547,108 @@ mod tests {
         assert_eq!(card.hovered, Some(WidgetId(ID_EYE)));
         card.pointer_leave();
         assert!(card.hovered.is_none());
+    }
+
+    #[test]
+    fn clicks_place_caret_in_username_and_masked_password_fields() {
+        let settings = settings();
+        let mut card = LoginCardState::new(false, "", "", sample_sessions(), Some(0));
+        let layout = layout_for(&card, &settings);
+        let user_rect = layout.user_field.unwrap();
+        let pass_rect = layout.password_field;
+        let user_y = user_rect.y + user_rect.height / 2.0;
+        let pass_y = pass_rect.y + pass_rect.height / 2.0;
+        card.user.set_text("alice");
+        let len = card.user.char_count();
+        for target in [0usize, 2, len] {
+            card.user.set_cursor(target);
+            let caret = crate::render::field_caret_x(&card.user, user_rect, target);
+            let x = if target == len {
+                caret - 0.5
+            } else {
+                caret + 0.5
+            };
+            assert_eq!(
+                card.click(tinshell_draw::Point::new(x, user_y), &layout),
+                CardAction::FocusChanged(CardFocus::User)
+            );
+            assert_eq!(card.user.cursor(), target);
+            assert!(card.user.selection().is_none());
+        }
+        let trailing_x = crate::render::field_caret_x(&card.user, user_rect, len) + 20.0;
+        assert!(trailing_x < user_rect.right());
+        assert_eq!(
+            card.click(tinshell_draw::Point::new(trailing_x, user_y), &layout),
+            CardAction::FocusChanged(CardFocus::User)
+        );
+        assert_eq!(card.user.cursor(), len);
+
+        card.password.set_text("secret pass");
+        let len = card.password.char_count();
+        for target in [0usize, 3, len] {
+            card.password.set_cursor(target);
+            let caret = crate::render::field_caret_x(&card.password, pass_rect, target);
+            let x = if target == len {
+                caret - 0.5
+            } else {
+                caret + 0.5
+            };
+            assert_eq!(
+                card.click(tinshell_draw::Point::new(x, pass_y), &layout),
+                CardAction::FocusChanged(CardFocus::Password)
+            );
+            assert_eq!(card.password.cursor(), target);
+            assert!(card.password.selection().is_none());
+            assert_eq!(card.password.text(), "secret pass");
+            assert_eq!(card.password.visible_text(), "***********");
+        }
+        let trailing_x = crate::render::field_caret_x(&card.password, pass_rect, len) + 20.0;
+        assert!(trailing_x < pass_rect.right());
+        assert_eq!(
+            card.click(tinshell_draw::Point::new(trailing_x, pass_y), &layout),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        assert_eq!(card.password.cursor(), len);
+
+        let long = "a very long password value that scrolls the field horizontally";
+        card.password.set_text(long);
+        let len = card.password.char_count();
+        let end_caret = crate::render::field_caret_x(&card.password, pass_rect, len);
+        assert_eq!(
+            card.click(tinshell_draw::Point::new(end_caret - 0.5, pass_y), &layout),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        assert_eq!(card.password.cursor(), len);
+        assert_eq!(card.password.text(), long);
+        assert_eq!(
+            card.password.visible_text(),
+            "*".repeat(long.chars().count())
+        );
+        card.password.set_cursor(20);
+        let mid_caret = crate::render::field_caret_x(&card.password, pass_rect, 20);
+        assert_eq!(
+            card.click(tinshell_draw::Point::new(mid_caret + 0.5, pass_y), &layout),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        assert_eq!(card.password.cursor(), 20);
+        assert_eq!(card.password.text(), long);
+
+        let mut lock = LoginCardState::new(true, "", "", Vec::new(), None);
+        lock.password.set_text("lock-secret");
+        lock.password.set_cursor(4);
+        let lock_layout = layout_for(&lock, &settings);
+        let lock_rect = lock_layout.password_field;
+        let caret = crate::render::field_caret_x(&lock.password, lock_rect, 6);
+        assert_eq!(
+            lock.click(
+                tinshell_draw::Point::new(caret + 0.5, lock_rect.y + lock_rect.height / 2.0),
+                &lock_layout
+            ),
+            CardAction::FocusChanged(CardFocus::Password)
+        );
+        assert_eq!(lock.password.cursor(), 6);
+        assert_eq!(lock.password.text(), "lock-secret");
+        assert_eq!(lock.password.visible_text(), "***********");
     }
 
     #[test]

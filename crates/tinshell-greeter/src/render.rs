@@ -13,7 +13,9 @@ use tinshell_dock::live::LiveSample;
 use tinshell_dock::render::{AppletSample, DockScene, LiveVisual, SceneEntry, draw_scene};
 use tinshell_draw::{Canvas, CornerRadii, Paint, Point, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::image::paint_image_region;
-use tinshell_ui::{HeadlessSurface, HitMap, HitRegion, RenderTarget, UiError, UiStyle, WidgetId};
+use tinshell_ui::{
+    HeadlessSurface, HitMap, HitRegion, RenderTarget, TextInput, UiError, UiStyle, WidgetId,
+};
 
 use crate::config::GreeterSettings;
 use crate::login::{CardFocus, LoginCardState, StatusKind};
@@ -569,16 +571,83 @@ struct EntrySpec<'a> {
     colour: Paint,
     focused: bool,
     cursor_chars: usize,
+    selection: Option<(usize, usize)>,
 }
 
-fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &EntrySpec<'_>) {
+fn entry_inner_rect(rect: Rect) -> Rect {
     let inner_x = rect.x + 1.0 + FIELD_PAD_X;
     let glyph_zone = rect.width - 2.0 * (1.0 + FIELD_PAD_X) - EYE_BOX - SUBMIT_BOX;
-    let inner = Rect::new(
+    Rect::new(
         inner_x,
         rect.y + 1.0,
         glyph_zone.max(0.0),
         (rect.height - 2.0).max(0.0),
+    )
+}
+
+fn entry_measure_style() -> TextStyle {
+    body_text_style(
+        ENTRY_SIZE,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        TextStyleWeight::Normal,
+    )
+}
+
+fn measure_entry<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (_surface, cr) = Canvas::new_surface(1, 1).expect("measure surface should be creatable");
+    let canvas = Canvas::new(&cr);
+    draw(&canvas)
+}
+
+/// Character boundary under pointer x in a greeter entry field.
+pub fn field_index_at_x(input: &TextInput, rect: Rect, x: f64) -> usize {
+    let style = entry_measure_style();
+    let inner = entry_inner_rect(rect);
+    measure_entry(|canvas| input.index_at_x(canvas, inner, &style, x))
+}
+
+/// Place a greeter field caret at pointer x and anchor the drag there.
+pub fn field_press_at_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
+    let style = entry_measure_style();
+    let inner = entry_inner_rect(rect);
+    measure_entry(|canvas| input.pointer_press_x(canvas, inner, &style, x))
+}
+
+/// Extend an active greeter field drag selection to pointer x.
+pub fn field_drag_to_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
+    let style = entry_measure_style();
+    let inner = entry_inner_rect(rect);
+    measure_entry(|canvas| input.pointer_drag_x(canvas, inner, &style, x))
+}
+
+/// Surface x of one character boundary in a greeter entry field.
+pub fn field_caret_x(input: &TextInput, rect: Rect, index: usize) -> f64 {
+    let style = entry_measure_style();
+    let inner = entry_inner_rect(rect);
+    measure_entry(|canvas| input.char_x(canvas, inner, &style, index))
+}
+
+fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &EntrySpec<'_>) {
+    let inner = entry_inner_rect(rect);
+    let style = style_for(
+        palette,
+        spec.size,
+        if spec.text.is_empty() {
+            palette.text
+        } else {
+            spec.colour
+        },
+        TextStyleWeight::Normal,
+    );
+    let mut plain = style.clone();
+    plain.wrap_width = None;
+    let total = canvas.layout_metrics(&canvas.pango_layout_logical(spec.text, &plain));
+    let prefix: String = spec.text.chars().take(spec.cursor_chars).collect();
+    let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain));
+    let scroll = tinshell_ui::entry_scroll_offset(
+        total.logical_width,
+        inner.width,
+        prefix_metrics.logical_width,
     );
     let _ = canvas.context().save();
     canvas
@@ -587,7 +656,6 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
     canvas.context().clip();
     if spec.text.is_empty() {
         if !spec.placeholder.is_empty() {
-            let style = style_for(palette, spec.size, palette.text, TextStyleWeight::Normal);
             let mut fitted = style.clone();
             fitted.wrap_width = Some(inner.width);
             let layout = canvas.pango_layout_logical(spec.placeholder, &fitted);
@@ -601,17 +669,6 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
             });
         }
     } else {
-        let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
-        let mut plain = style.clone();
-        plain.wrap_width = None;
-        let total = canvas.layout_metrics(&canvas.pango_layout_logical(spec.text, &plain));
-        let prefix: String = spec.text.chars().take(spec.cursor_chars).collect();
-        let prefix_metrics = canvas.layout_metrics(&canvas.pango_layout_logical(&prefix, &plain));
-        let scroll = tinshell_ui::entry_scroll_offset(
-            total.logical_width,
-            inner.width,
-            prefix_metrics.logical_width,
-        );
         let mut fitted = style.clone();
         fitted.wrap_width = if scroll > 0.0 {
             None
@@ -626,29 +683,21 @@ fn entry_text(canvas: &Canvas, rect: Rect, palette: &GreeterPalette, spec: &Entr
         let y = inner.y + (inner.height - text_height) / 2.0;
         canvas.draw_layout(inner.x - scroll, y, &layout);
     }
-    if spec.focused {
-        let visible: String = spec.text.chars().take(spec.cursor_chars).collect();
-        let style = style_for(palette, spec.size, spec.colour, TextStyleWeight::Normal);
-        let mut fitted = style.clone();
-        fitted.wrap_width = None;
-        let layout = canvas.pango_layout_logical(&visible, &fitted);
-        let metrics = canvas.layout_metrics(&layout);
-        let plain_total = canvas.layout_metrics(&{
-            let mut total_style = style.clone();
-            total_style.wrap_width = None;
-            canvas.pango_layout_logical(spec.text, &total_style)
-        });
-        let scroll = tinshell_ui::entry_scroll_offset(
-            plain_total.logical_width,
-            inner.width,
-            metrics.logical_width,
-        );
-        let caret_x = inner.x + metrics.logical_width - scroll;
-        let probe = canvas.pango_layout_logical("Ag", &fitted);
-        let caret_h = canvas.layout_metrics(&probe).logical_height.ceil();
-        let caret_y = inner.y + (inner.height - caret_h) / 2.0;
-        canvas.fill_rect(Rect::new(caret_x, caret_y, 1.0, caret_h), spec.colour);
-    }
+    tinshell_ui::draw_text_caret_and_selection(
+        canvas,
+        &tinshell_ui::TextCaretSpec {
+            text: spec.text,
+            style: &style,
+            inner,
+            cursor: spec.cursor_chars,
+            selection: spec.selection,
+            scroll,
+            focused: spec.focused,
+            caret_visible: true,
+            caret_colour: spec.colour,
+            selection_colour: palette.accent.with_alpha(0.3),
+        },
+    );
     let _ = canvas.context().restore();
 }
 
@@ -890,6 +939,7 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
                 colour: palette.text,
                 focused: focused(card_scene.focus, CardFocus::User),
                 cursor_chars: state.user.cursor(),
+                selection: state.user.selection(),
             },
         );
     }
@@ -921,6 +971,7 @@ pub fn draw_card(canvas: &Canvas, scene: &ScreenScene<'_>, layout: &CardLayout) 
             colour: password_colour,
             focused: focused(card_scene.focus, CardFocus::Password),
             cursor_chars: state.password.cursor(),
+            selection: state.password.selection(),
         },
     );
     let white = Paint::new(1.0, 1.0, 1.0, 1.0);
@@ -1657,5 +1708,90 @@ mod tests {
         assert_eq!((width, height), (1440, 900));
         let bottom = count_pixels(&png, |_, _, _, a| a > 0).unwrap();
         assert!(bottom > 1000);
+    }
+
+    fn render_login_focus(state: &LoginCardState, focus: CardFocus) -> ImageSurface {
+        let settings = settings();
+        let palette = GreeterPalette::mirrored_defaults();
+        let scene = ScreenScene {
+            card: CardScene {
+                state,
+                settings: &settings,
+                palette: &palette,
+                clock_time: "12:00".into(),
+                clock_date: "Sat, Aug 8".into(),
+                focus,
+                hovered: None,
+                password_visible: false,
+                unlocking: 0.0,
+            },
+            width: 1440.0,
+            height: 900.0,
+            lock_background: state.lock_mode,
+            wallpaper_path: None,
+            strip: None,
+        };
+        render_screen_surface(&scene, 1.0).unwrap()
+    }
+
+    fn differing_columns(left: &ImageSurface, right: &ImageSurface, rect: Rect) -> Vec<i32> {
+        let mut columns = Vec::new();
+        for y in rect.y.ceil() as i32..rect.bottom().floor() as i32 {
+            for x in rect.x.ceil() as i32..rect.right().floor() as i32 {
+                if raw_pixel(left, x, y) != raw_pixel(right, x, y) {
+                    columns.push(x);
+                }
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn focused_fields_paint_visible_caret_selection_and_hide_unfocused() {
+        let mut state = card_state(false);
+        state.user.set_text("alice");
+        state.user.set_cursor(0);
+        let settings = settings();
+        let palette = GreeterPalette::mirrored_defaults();
+        let focused_scene = scene(&state, &settings, &palette);
+        let layout = layout_for_screen(&focused_scene.card, 1440.0, 900.0);
+        let fields = [
+            (
+                layout.user_field.unwrap(),
+                CardFocus::User,
+                CardFocus::Password,
+            ),
+            (layout.password_field, CardFocus::Password, CardFocus::User),
+        ];
+        for (field, focus, other) in fields {
+            let focused = render_login_focus(&state, focus);
+            let unfocused = render_login_focus(&state, other);
+            let inner = entry_inner_rect(field);
+            let columns = differing_columns(&focused, &unfocused, inner);
+            assert!(!columns.is_empty(), "focused {focus:?} field paints caret");
+            let min = *columns.iter().min().unwrap();
+            assert!(
+                (min as f64 - inner.x).abs() <= 3.0,
+                "empty/start caret at {min}, field starts {}",
+                inner.x
+            );
+        }
+        state.password.set_text("secret");
+        state.password.set_cursor(3);
+        let focused = render_login_focus(&state, CardFocus::Password);
+        let unfocused = render_login_focus(&state, CardFocus::User);
+        let inner = entry_inner_rect(layout.password_field);
+        let expected = field_caret_x(&state.password, layout.password_field, 3);
+        let columns = differing_columns(&focused, &unfocused, inner);
+        assert!(!columns.is_empty());
+        let min = *columns.iter().min().unwrap() as f64;
+        assert!(
+            (min - expected).abs() <= 3.0,
+            "masked caret at {min}, expected {expected}"
+        );
+        state.password.set_selection(0, 3);
+        let selected = render_login_focus(&state, CardFocus::Password);
+        let columns = differing_columns(&selected, &focused, inner);
+        assert!(!columns.is_empty(), "selection highlight paints");
     }
 }

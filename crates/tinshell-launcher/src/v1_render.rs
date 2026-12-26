@@ -408,6 +408,59 @@ fn style(size: f64, colour: Paint, weight: TextStyleWeight) -> TextStyle {
     style
 }
 
+fn entry_text_style() -> TextStyle {
+    style(16.0, INK, TextStyleWeight::Normal)
+}
+
+fn measure_canvas<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
+    drop(surface);
+    out
+}
+
+/// Character boundary under pointer x in the launcher entry.
+pub fn entry_index_at_x(window: &LauncherWindow, layout: &LauncherLayout, x: f64) -> usize {
+    let style = entry_text_style();
+    measure_canvas(|canvas| {
+        window
+            .input
+            .index_at_x(canvas, layout.entry_text, &style, x)
+    })
+}
+
+/// Place the launcher entry caret at pointer x and anchor a drag there.
+pub fn entry_press_at_x(window: &mut LauncherWindow, layout: &LauncherLayout, x: f64) -> usize {
+    let style = entry_text_style();
+    measure_canvas(|canvas| {
+        window
+            .input
+            .pointer_press_x(canvas, layout.entry_text, &style, x)
+    })
+}
+
+/// Extend the active launcher entry drag selection to pointer x.
+pub fn entry_drag_to_x(window: &mut LauncherWindow, layout: &LauncherLayout, x: f64) -> usize {
+    let style = entry_text_style();
+    measure_canvas(|canvas| {
+        window
+            .input
+            .pointer_drag_x(canvas, layout.entry_text, &style, x)
+    })
+}
+
+/// Surface x of one character boundary in the launcher entry, after scrolling.
+pub fn entry_caret_x(window: &LauncherWindow, layout: &LauncherLayout, index: usize) -> f64 {
+    let style = entry_text_style();
+    measure_canvas(|canvas| {
+        window
+            .input
+            .char_x(canvas, layout.entry_text, &style, index)
+    })
+}
+
 fn draw_text(
     canvas: &Canvas,
     rect: Rect,
@@ -556,11 +609,20 @@ fn draw_entry(canvas: &Canvas, natural: &Natural, window: &LauncherWindow, store
         x += metrics.logical_width;
     }
     if selection.is_none() && window.cursor_blink_visible() {
-        let prefix = window.input.cursor().min(chars.len());
-        let width_before: f64 = advances[..prefix].iter().sum();
-        canvas.fill_rect(
-            Rect::new(text_x + width_before, ENTRY_CARET_Y, 1.0, ENTRY_CARET_H),
-            accent(store),
+        tinshell_ui::draw_text_caret_and_selection(
+            canvas,
+            &tinshell_ui::TextCaretSpec {
+                text: window.input.text(),
+                style: &text_style,
+                inner: Rect::new(ENTRY_TEXT_X, 4.0, viewport_width, 28.0),
+                cursor: window.input.cursor(),
+                selection: None,
+                scroll,
+                focused: true,
+                caret_visible: window.cursor_blink_visible(),
+                caret_colour: accent(store),
+                selection_colour: accent(store).with_alpha(0.3),
+            },
         );
     }
     if scroll > 0.0 {
@@ -1317,6 +1379,17 @@ mod tests {
             .filter(|pixel| pixel[3] > 0 && pixel[0] > pixel[2] + 20)
             .count();
         assert!(band > 100, "selection band pixels: {band}");
+
+        window.input.clear();
+        window.focused = true;
+        window.reset_cursor_blink(0);
+        let empty_caret = window.render_png(target, &config).unwrap();
+        window.focused = false;
+        let empty_unfocused = window.render_png(target, &config).unwrap();
+        assert_ne!(
+            empty_caret, empty_unfocused,
+            "focused empty entry paints caret and unfocused hides it"
+        );
     }
 
     #[test]

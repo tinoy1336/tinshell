@@ -822,6 +822,135 @@ pub fn dialog_layout(state: &DialogState) -> DialogLayout {
     layout
 }
 
+fn content_pointer_x(layout: &DialogLayout, x: f64) -> f64 {
+    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
+    x / sx - CARD_PADDING
+}
+
+fn dialog_content_rect(layout: &DialogLayout, rect: Rect) -> Rect {
+    to_content_rect(rect, layout.width, layout.height)
+}
+
+fn entry_viewport_rect(entry_rect: Rect) -> Rect {
+    Rect::new(
+        entry_rect.x,
+        entry_rect.y,
+        (entry_rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0),
+        entry_rect.height,
+    )
+}
+
+fn entry_level_style(size: f64) -> TextStyle {
+    text_style(size, ink_paint(), TextStyleWeight::Normal)
+}
+
+fn entry_content_inner(layout: &DialogLayout) -> Option<Rect> {
+    let rect = dialog_content_rect(layout, layout.entry?);
+    Some(entry_viewport_rect(rect))
+}
+
+fn form_field_content_inner(layout: &DialogLayout, index: usize) -> Option<Rect> {
+    let row = layout.form_rows.get(index)?;
+    let field = dialog_content_rect(layout, row.field);
+    let entry = Rect::new(
+        field.x + FORM_FIELD_PAD_X,
+        field.y + FORM_FIELD_PAD_Y,
+        (field.width - FORM_FIELD_PAD_X * 2.0).max(0.0),
+        ENTRY_HEIGHT,
+    );
+    Some(entry_viewport_rect(entry))
+}
+
+/// Character boundary under pointer x in the prompt entry.
+pub fn entry_index_at_x(state: &DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
+    let inner = entry_content_inner(layout)?;
+    let style = entry_level_style(ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    measure_canvas(|canvas| Some(state.entry.index_at_x(canvas, inner, &style, px)))
+}
+
+/// Place the prompt entry caret at pointer x and anchor the drag there.
+pub fn entry_press_at_x(state: &mut DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
+    let inner = entry_content_inner(layout)?;
+    let style = entry_level_style(ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    measure_canvas(|canvas| Some(state.entry.pointer_press_x(canvas, inner, &style, px)))
+}
+
+/// Extend the active prompt entry drag selection to pointer x.
+pub fn entry_drag_to_x(state: &mut DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
+    let inner = entry_content_inner(layout)?;
+    let style = entry_level_style(ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    measure_canvas(|canvas| Some(state.entry.pointer_drag_x(canvas, inner, &style, px)))
+}
+
+/// Surface x of one character boundary in the prompt entry.
+pub fn entry_caret_x(state: &DialogState, layout: &DialogLayout, index: usize) -> Option<f64> {
+    let inner = entry_content_inner(layout)?;
+    let style = entry_level_style(ENTRY_SIZE);
+    let content_x = measure_canvas(|canvas| state.entry.char_x(canvas, inner, &style, index));
+    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
+    Some((content_x + CARD_PADDING) * sx)
+}
+
+/// Character boundary under pointer x in one form field.
+pub fn form_field_index_at_x(
+    state: &DialogState,
+    layout: &DialogLayout,
+    index: usize,
+    x: f64,
+) -> Option<usize> {
+    let field = state.form_fields.get(index)?;
+    let inner = form_field_content_inner(layout, index)?;
+    let style = entry_level_style(FORM_ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    measure_canvas(|canvas| Some(field.input.index_at_x(canvas, inner, &style, px)))
+}
+
+/// Place a form field caret at pointer x and anchor the drag there.
+pub fn form_field_press_at_x(
+    state: &mut DialogState,
+    layout: &DialogLayout,
+    index: usize,
+    x: f64,
+) -> Option<usize> {
+    let inner = form_field_content_inner(layout, index)?;
+    let style = entry_level_style(FORM_ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    let field = state.form_fields.get_mut(index)?;
+    measure_canvas(|canvas| Some(field.input.pointer_press_x(canvas, inner, &style, px)))
+}
+
+/// Extend an active form field drag selection to pointer x.
+pub fn form_field_drag_to_x(
+    state: &mut DialogState,
+    layout: &DialogLayout,
+    index: usize,
+    x: f64,
+) -> Option<usize> {
+    let inner = form_field_content_inner(layout, index)?;
+    let style = entry_level_style(FORM_ENTRY_SIZE);
+    let px = content_pointer_x(layout, x);
+    let field = state.form_fields.get_mut(index)?;
+    measure_canvas(|canvas| Some(field.input.pointer_drag_x(canvas, inner, &style, px)))
+}
+
+/// Surface x of one character boundary in one form field.
+pub fn form_field_caret_x(
+    state: &DialogState,
+    layout: &DialogLayout,
+    index: usize,
+    caret: usize,
+) -> Option<f64> {
+    let field = state.form_fields.get(index)?;
+    let inner = form_field_content_inner(layout, index)?;
+    let style = entry_level_style(FORM_ENTRY_SIZE);
+    let content_x = measure_canvas(|canvas| field.input.char_x(canvas, inner, &style, caret));
+    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
+    Some((content_x + CARD_PADDING) * sx)
+}
+
 pub(crate) fn surface_from_frame(frame: &RenderedFrame) -> Result<cairo::ImageSurface, String> {
     cairo::ImageSurface::create_for_data(
         frame.data.clone(),
@@ -884,29 +1013,24 @@ fn draw_entry_text(
     let _ = cr.save();
     cr.rectangle(rect.x, rect.y, rect.width, rect.height);
     cr.clip();
-    let text = if display.is_empty() {
-        placeholder
+    let is_placeholder = display.is_empty();
+    let text = if is_placeholder { placeholder } else { display };
+    let paint = if is_placeholder { ink_paint() } else { colour };
+    let style = text_style(size, paint, TextStyleWeight::Normal);
+    let layout = canvas.pango_layout_logical(text, &style);
+    let metrics = canvas.layout_metrics(&layout);
+    let chars: Vec<char> = text.chars().collect();
+    let offset = if is_placeholder || !focused {
+        0.0
     } else {
-        display
+        let cursor_x = text_prefix_width(canvas, &chars, cursor.min(chars.len()), &style);
+        let viewport = (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0);
+        entry_scroll_offset(metrics.logical_width, viewport, cursor_x)
     };
     if !text.is_empty() {
-        let placeholder = display.is_empty();
-        let paint = if placeholder { ink_paint() } else { colour };
-        let style = text_style(size, paint, TextStyleWeight::Normal);
-        let layout = canvas.pango_layout_logical(text, &style);
-        let metrics = canvas.layout_metrics(&layout);
-        let chars: Vec<char> = text.chars().collect();
-        let offset = if placeholder || !focused {
-            0.0
-        } else {
-            let cursor = cursor.min(chars.len());
-            let cursor_x = text_prefix_width(canvas, &chars, cursor, &style);
-            let viewport = (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0);
-            entry_scroll_offset(metrics.logical_width, viewport, cursor_x)
-        };
         let line_h = metrics.logical_height.ceil();
         let y = rect.y + (((rect.height - line_h).max(0.0)) / 2.0).floor();
-        if placeholder {
+        if is_placeholder {
             let matrix = cr.matrix();
             let clip_y = (matrix.y0() + matrix.yy() * (y + metrics.ink_y)).round();
             let clip_y = (clip_y - matrix.y0()) / matrix.yy() + 0.5 / matrix.yy();
@@ -924,18 +1048,31 @@ fn draw_entry_text(
         } else {
             canvas.draw_layout(rect.x - offset, y, &layout);
         }
-        if let Some((start, end)) = display_selection(selection, chars.len()) {
-            let start_w = text_prefix_width(canvas, &chars, start, &style);
-            let end_w = text_prefix_width(canvas, &chars, end, &style);
-            let sx = rect.x + start_w.round() - offset;
-            let sw = (end_w.round() - start_w.round()).max(0.0);
-            let sh = (metrics.logical_height - 0.2).ceil();
-            cr.new_path();
-            cr.rectangle(sx, y, sw, sh);
-            cr.set_source_rgba(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0);
-            let _ = cr.fill();
-        }
     }
+    tinshell_ui::draw_text_caret_and_selection(
+        canvas,
+        &tinshell_ui::TextCaretSpec {
+            text: if is_placeholder { "" } else { display },
+            style: &style,
+            inner: Rect::new(
+                rect.x,
+                rect.y,
+                (rect.width - ENTRY_TEXT_VIEWPORT_INSET).max(0.0),
+                rect.height,
+            ),
+            cursor: if is_placeholder { 0 } else { cursor },
+            selection: if is_placeholder {
+                None
+            } else {
+                display_selection(selection, display.chars().count())
+            },
+            scroll: offset,
+            focused,
+            caret_visible: true,
+            caret_colour: accent_paint(),
+            selection_colour: Paint::new(51.0 / 255.0, 131.0 / 255.0, 228.0 / 255.0, 76.0 / 255.0),
+        },
+    );
     let _ = cr.restore();
 }
 
@@ -1863,6 +2000,77 @@ mod tests {
             .unwrap();
         let layout = dialog_layout(&state);
         assert!(layout.note.is_none());
+    }
+
+    fn frame_pixel(frame: &RenderedFrame, x: i32, y: i32) -> [u8; 4] {
+        let offset = (y * frame.stride + x * 4) as usize;
+        let raw = u32::from_ne_bytes([
+            frame.data[offset],
+            frame.data[offset + 1],
+            frame.data[offset + 2],
+            frame.data[offset + 3],
+        ]);
+        [
+            ((raw >> 16) & 0xff) as u8,
+            ((raw >> 8) & 0xff) as u8,
+            (raw & 0xff) as u8,
+            ((raw >> 24) & 0xff) as u8,
+        ]
+    }
+
+    fn bright_accent_pixels(frame: &RenderedFrame, rect: Rect) -> usize {
+        let mut count = 0usize;
+        let x0 = rect.x.ceil() as i32;
+        let x1 = rect.right().floor() as i32;
+        let y0 = rect.y.ceil() as i32;
+        let y1 = rect.bottom().floor() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let [r, g, b, a] = frame_pixel(frame, x, y);
+                if a > 150
+                    && b > 110
+                    && i32::from(b) > i32::from(r) + 30
+                    && i32::from(g) > i32::from(r) + 10
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn focused_entry_draws_visible_caret_and_hides_it_unfocused() {
+        let mut state = ask_state(InputMode::Text, None);
+        state.entry.set_text("alpha");
+        state.focus = FocusTarget::Entry;
+        let focused = render_dialog_frame(&state, 1.0).unwrap();
+        let entry = focused.layout.entry.unwrap();
+        assert!(bright_accent_pixels(&focused, entry) > 0);
+        state.focus = FocusTarget::None;
+        let unfocused = render_dialog_frame(&state, 1.0).unwrap();
+        assert_eq!(bright_accent_pixels(&unfocused, entry), 0);
+        state.focus = FocusTarget::Entry;
+        state.entry.select_all();
+        let selected = render_dialog_frame(&state, 1.0).unwrap();
+        assert_ne!(selected.data, unfocused.data);
+        assert_ne!(selected.data, focused.data);
+
+        let mut masked = ask_state(InputMode::Masked, None);
+        masked.entry.set_text("secret");
+        masked.focus = FocusTarget::Entry;
+        let masked_frame = render_dialog_frame(&masked, 1.0).unwrap();
+        let entry = masked_frame.layout.entry.unwrap();
+        assert!(bright_accent_pixels(&masked_frame, entry) > 0);
+        assert_eq!(masked.entry_display(), "******");
+
+        let mut long = ask_state(InputMode::Masked, None);
+        long.entry
+            .set_text("fixture-password-0123456789-abcdefghijklmnopqrstuvwxyz");
+        long.focus = FocusTarget::Entry;
+        let long_frame = render_dialog_frame(&long, 1.0).unwrap();
+        let entry = long_frame.layout.entry.unwrap();
+        assert!(bright_accent_pixels(&long_frame, entry) > 0);
     }
 
     #[test]

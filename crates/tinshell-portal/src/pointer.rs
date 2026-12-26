@@ -9,8 +9,9 @@ use tinshell_ui::{CursorRole, Modifiers};
 use crate::fs::SortKey;
 use crate::render::{
     COLUMN_HEADER_HEIGHT, ChooserHover, ChooserLayout, ROW_HEIGHT, breadcrumb_boxes,
-    filter_option_boxes, filter_popup_rect, modal_button_boxes, place_row_rect, places_max_scroll,
-    preview_open_box,
+    filter_option_boxes, filter_popup_rect, modal_button_boxes, name_entry_drag_to_x,
+    name_entry_press_at_x, path_edit_drag_to_x, path_edit_press_at_x, place_row_rect,
+    places_max_scroll, preview_open_box,
 };
 use crate::window::ChooserWindow;
 
@@ -46,6 +47,13 @@ pub enum ChooserHit {
     None,
 }
 
+/// Text field with an active pointer selection drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextDragField {
+    Path,
+    Name,
+}
+
 /// Per-window pointer state kept between events.
 #[derive(Debug, Clone, Default)]
 pub struct PortalPointerState {
@@ -53,6 +61,7 @@ pub struct PortalPointerState {
     pub modifiers: Modifiers,
     filter_open: bool,
     dragging_preview: bool,
+    text_drag: Option<(TextDragField, usize)>,
     last_row_click: Option<(usize, Instant)>,
 }
 
@@ -250,6 +259,18 @@ pub fn handle_pointer(
                 state.hover = hover_for(&hit, state.filter_open);
                 return true;
             }
+            if let Some((field, anchor)) = state.text_drag {
+                let layout = ChooserLayout::compute(window);
+                match field {
+                    TextDragField::Path => {
+                        path_edit_drag_to_x(window, &layout, *x, anchor);
+                    }
+                    TextDragField::Name => {
+                        name_entry_drag_to_x(window, &layout, *x, anchor);
+                    }
+                }
+                return true;
+            }
             let hit = hit_test(window, state.filter_open, *x, *y);
             state.hover = hover_for(&hit, state.filter_open);
             true
@@ -260,14 +281,16 @@ pub fn handle_pointer(
                 ..ChooserHover::default()
             };
             state.dragging_preview = false;
+            state.text_drag = None;
             true
         }
         PointerKind::Press(button) if *button == 0x110 => {
             let hit = hit_test(window, state.filter_open, *x, *y);
-            begin_press(window, state, hit, now)
+            begin_press(window, state, hit, now, *x)
         }
         PointerKind::Release(button) if *button == 0x110 => {
             state.dragging_preview = false;
+            state.text_drag = None;
             false
         }
         PointerKind::Axis { dy, .. } if *dy != 0.0 => {
@@ -298,17 +321,29 @@ pub fn handle_touch(
     match phase {
         TouchPhase::Down => {
             let hit = hit_test(window, state.filter_open, *x, *y);
-            begin_press(window, state, hit, now)
+            begin_press(window, state, hit, now, *x)
         }
         TouchPhase::Motion => {
             if state.dragging_preview {
                 drag_preview(window, *x)
+            } else if let Some((field, anchor)) = state.text_drag {
+                let layout = ChooserLayout::compute(window);
+                match field {
+                    TextDragField::Path => {
+                        path_edit_drag_to_x(window, &layout, *x, anchor);
+                    }
+                    TextDragField::Name => {
+                        name_entry_drag_to_x(window, &layout, *x, anchor);
+                    }
+                }
+                true
             } else {
                 false
             }
         }
         TouchPhase::Up => {
             state.dragging_preview = false;
+            state.text_drag = None;
             false
         }
         TouchPhase::Cancel => {
@@ -317,6 +352,7 @@ pub fn handle_touch(
                 ..ChooserHover::default()
             };
             state.dragging_preview = false;
+            state.text_drag = None;
             true
         }
     }
@@ -334,6 +370,7 @@ fn begin_press(
     state: &mut PortalPointerState,
     hit: ChooserHit,
     now: Instant,
+    x: f64,
 ) -> bool {
     if state.filter_open
         && !matches!(
@@ -346,7 +383,7 @@ fn begin_press(
         return true;
     }
     state.hover = hover_for(&hit, state.filter_open);
-    press(window, state, hit, now)
+    press(window, state, hit, now, x)
 }
 
 fn press(
@@ -354,6 +391,7 @@ fn press(
     state: &mut PortalPointerState,
     hit: ChooserHit,
     now: Instant,
+    x: f64,
 ) -> bool {
     match hit {
         ChooserHit::ModalPrimary => {
@@ -401,7 +439,13 @@ fn press(
             window.begin_path_edit();
             true
         }
-        ChooserHit::PathEntry => true,
+        ChooserHit::PathEntry => {
+            let layout = ChooserLayout::compute(window);
+            let index = path_edit_press_at_x(window, &layout, x);
+            state.text_drag = Some((TextDragField::Path, index));
+            window.focus = crate::window::Focus::Path;
+            true
+        }
         ChooserHit::Place(index) => {
             if let Some(place) = window.places.get(index).cloned() {
                 window.navigate(&place.path, true);
@@ -464,7 +508,10 @@ fn press(
             true
         }
         ChooserHit::NameEntry => {
-            window.focus_name();
+            let layout = ChooserLayout::compute(window);
+            let index = name_entry_press_at_x(window, &layout, x);
+            state.text_drag = Some((TextDragField::Name, index));
+            window.focus = crate::window::Focus::Name;
             true
         }
         ChooserHit::PreviewToggle => {

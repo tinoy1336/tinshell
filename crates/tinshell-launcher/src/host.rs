@@ -146,9 +146,17 @@ impl LauncherApp {
                             return false;
                         }
                         let size = self.surface_size;
-                        self.window_context(|window, ctx| {
-                            window.pointer_move(point, size.0, size.1, ctx.config)
+                        let dragging = self.window_context(|window, ctx| {
+                            if window.pointer_drag_text(point, size.0, size.1, ctx.config) {
+                                return true;
+                            }
+                            window.pointer_move(point, size.0, size.1, ctx.config);
+                            false
                         });
+                        if dragging {
+                            self.flush_pending_effects();
+                            self.persist_history();
+                        }
                         true
                     }
                     PointerKind::Leave => {
@@ -158,10 +166,23 @@ impl LauncherApp {
                     }
                     PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
                         self.pressed_pointer = Some((*x, *y));
+                        if self.window.visible {
+                            let size = self.surface_size;
+                            self.window_context(|window, ctx| {
+                                window.pointer_press_text(point, size.0, size.1, ctx.config);
+                            });
+                        }
                         true
                     }
                     PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => {
                         let press = self.pressed_pointer.take();
+                        let dragged =
+                            self.window_context(|window, _| window.pointer_release_text());
+                        if dragged {
+                            self.flush_pending_effects();
+                            self.persist_history();
+                            return true;
+                        }
                         if press.is_none() || !self.window.visible {
                             return false;
                         }
@@ -1154,5 +1175,60 @@ mod integration_tests {
                 .any(|row| row.title == "4")
         );
         assert!(service.state.window.combiner.pending_work().is_none());
+    }
+
+    #[test]
+    fn entry_pointer_clicks_place_caret_and_drag_selects() {
+        let fixture = Fixture::new("entry-click");
+        let (mut app, _) = fixture.app("entry-click");
+        app.show();
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 620,
+            height: 420,
+        });
+        let pointer = |kind: PointerKind, x: f64, y: f64| WindowEvent::Pointer {
+            window: WindowId(1),
+            kind,
+            source: InputSource::Pointer,
+            x,
+            y,
+        };
+        app.window.input.set_text("hello world");
+        let layout = app.window.layout(620.0, 420.0, &app.config);
+        let y = layout.entry_text.y + layout.entry_text.height / 2.0;
+        for target in [0usize, 5, app.window.input.char_count()] {
+            app.window.input.set_cursor(target);
+            let caret = crate::v1_render::entry_caret_x(&app.window, &layout, target);
+            let x = if target == 0 || caret + 0.5 < layout.entry_text.right() {
+                caret + 0.5
+            } else {
+                caret - 0.5
+            };
+            app.handle_window_event(&pointer(PointerKind::Press(0x110), x, y));
+            app.handle_window_event(&pointer(PointerKind::Release(0x110), x, y));
+            assert_eq!(app.window.input.cursor(), target);
+            assert!(app.window.input.selection().is_none());
+            assert!(!app.window.text_dragging);
+        }
+        app.window.input.set_cursor(0);
+        let start = crate::v1_render::entry_caret_x(&app.window, &layout, 1) + 0.5;
+        let end = crate::v1_render::entry_caret_x(&app.window, &layout, 6) + 0.5;
+        app.handle_window_event(&pointer(PointerKind::Press(0x110), start, y));
+        app.handle_window_event(&pointer(PointerKind::Motion, end, y));
+        assert_eq!(app.window.input.selection(), Some((1, 6)));
+        app.handle_window_event(&pointer(PointerKind::Release(0x110), end, y));
+        assert!(!app.window.text_dragging);
+        let long = "a very long launcher query that scrolls horizontally past the entry viewport";
+        app.window.input.set_text(long);
+        let layout = app.window.layout(620.0, 420.0, &app.config);
+        let inner = layout.entry_text;
+        app.handle_window_event(&pointer(PointerKind::Press(0x110), inner.right() - 0.5, y));
+        app.handle_window_event(&pointer(
+            PointerKind::Release(0x110),
+            inner.right() - 0.5,
+            y,
+        ));
+        assert_eq!(app.window.input.cursor(), app.window.input.char_count());
     }
 }

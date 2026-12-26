@@ -221,6 +221,7 @@ impl FormFieldState {
     pub fn new(key: String, label: String, masked: bool, home: PathBuf) -> Self {
         let mut input = TextInput::new();
         input.masked = masked;
+        input.mask_char = '*';
         let mut autofill = PathAutofill::new(home);
         autofill.set_enabled(!masked);
         Self {
@@ -307,6 +308,13 @@ impl Pending {
     }
 }
 
+/// Text field with an active pointer selection drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextDragTarget {
+    Entry,
+    FormField(usize),
+}
+
 /// Reused dialog state for every prompt kind.
 pub struct DialogState {
     pub kind: Option<DialogKind>,
@@ -338,6 +346,7 @@ pub struct DialogState {
     pub last_error: Option<String>,
     pub hovered_action: Option<u64>,
     pub selection: Option<(usize, usize)>,
+    pub text_drag: Option<TextDragTarget>,
     pub context_menu: Option<TextEditMenuState>,
     pub clipboard: Box<dyn TextClipboard>,
     pub path_autofill: PathAutofill,
@@ -382,7 +391,11 @@ impl DialogState {
             choice_selected: 0,
             choice_scroll: 0.0,
             form_fields: Vec::new(),
-            entry: TextInput::new(),
+            entry: {
+                let mut entry = TextInput::new();
+                entry.mask_char = '*';
+                entry
+            },
             entry_visible: false,
             entry_masked: false,
             entry_red_error: false,
@@ -401,6 +414,7 @@ impl DialogState {
             last_error: None,
             hovered_action: None,
             selection: None,
+            text_drag: None,
             context_menu: None,
             clipboard: Box::new(SystemTextClipboard),
             path_autofill,
@@ -508,6 +522,7 @@ impl DialogState {
         self.choice_scroll = 0.0;
         self.form_fields.clear();
         self.entry.clear();
+        self.entry.masked = false;
         self.entry_visible = false;
         self.entry_masked = false;
         self.entry_red_error = false;
@@ -527,6 +542,7 @@ impl DialogState {
         self.last_error = None;
         self.hovered_action = None;
         self.selection = None;
+        self.text_drag = None;
         self.context_menu = None;
         self.path_autofill.set_enabled(false);
         self.path_autofill.reset();
@@ -563,6 +579,7 @@ impl DialogState {
         self.cache_mode = false;
         self.cache_trusted = false;
         self.selection = None;
+        self.text_drag = None;
         self.hovered_action = None;
         self.context_menu = None;
         self.focus = FocusTarget::None;
@@ -596,6 +613,7 @@ impl DialogState {
         let masked = request.mode == InputMode::Masked;
         self.entry_masked = masked;
         self.entry.masked = masked;
+        self.entry.mask_char = '*';
         self.entry_visible = true;
         self.eye_visible = masked;
         let declared = request.placeholder.unwrap_or_default();
@@ -691,6 +709,7 @@ impl DialogState {
         self.attempts = 0;
         self.entry_masked = true;
         self.entry.masked = true;
+        self.entry.mask_char = '*';
         self.placeholder = "Password".to_string();
         match payload.cache_valid {
             Some(cached) => {
@@ -726,6 +745,7 @@ impl DialogState {
             self.entry_visible = true;
             self.entry_masked = true;
             self.entry.masked = true;
+            self.entry.mask_char = '*';
             self.placeholder = "Password".to_string();
             self.eye_visible = true;
             self.note = None;
@@ -819,6 +839,7 @@ impl DialogState {
         self.entry_visible = true;
         self.entry_masked = true;
         self.entry.masked = true;
+        self.entry.mask_char = '*';
         self.placeholder = "Password".to_string();
         self.eye_visible = true;
         self.note = Some(NoteLine {
