@@ -37,6 +37,7 @@ use tinshell_polkit::app::PolkitApp;
 use tinshell_portal::app::PortalApp;
 use tinshell_promptd::app::PromptdApp;
 use tinshell_services::systemd;
+use tinshell_window::CursorRole;
 
 use crate::common::{
     ALL_APPS, CANONICAL_ORDER, LAZY_APPS, LONG_RUNNING_APPS, LiveInstance, SESSION_ENV,
@@ -860,6 +861,7 @@ type ForceRedrawCallback<A> = Box<dyn Fn(&A) -> bool>;
 type WindowFingerprintsCallback<A> = Box<dyn Fn(&A) -> Vec<(&'static str, u64)>>;
 type BindingsRevisionCallback<A> = Box<dyn Fn(&A) -> Option<u64>>;
 type CommandCallback<A> = Box<dyn FnMut(&mut A)>;
+type PointerCursorCallback<A> = Box<dyn Fn(&A, &str, f64, f64) -> CursorRole>;
 
 struct HostServiceBox<A> {
     service: Service<A>,
@@ -876,6 +878,7 @@ struct HostServiceBox<A> {
     window_fingerprints: Option<WindowFingerprintsCallback<A>>,
     bindings_revision: Option<BindingsRevisionCallback<A>>,
     command: Option<CommandCallback<A>>,
+    pointer_cursor: Option<PointerCursorCallback<A>>,
     force_redraw: Option<ForceRedrawCallback<A>>,
     wake_pending: Option<WakePendingCallback<A>>,
     wake_attach: Option<WakeAttachCallback<A>>,
@@ -907,6 +910,7 @@ impl<A: 'static> HostServiceBox<A> {
             window_fingerprints: None,
             bindings_revision: None,
             command: None,
+            pointer_cursor: None,
             force_redraw: None,
             wake_pending: None,
             wake_attach: None,
@@ -937,6 +941,15 @@ impl<A: 'static> HostServiceBox<A> {
                 },
             )
             .on_output(|app: &mut A, event: &OutputEvent| app.output_event(event))
+            .on_pointer_cursor(|app: &A, key: &str, x: f64, y: f64| app.pointer_cursor(key, x, y))
+    }
+
+    fn on_pointer_cursor(
+        mut self,
+        callback: impl Fn(&A, &str, f64, f64) -> CursorRole + 'static,
+    ) -> Self {
+        self.pointer_cursor = Some(Box::new(callback));
+        self
     }
 
     fn on_windows(mut self, callback: impl Fn(&A) -> Vec<WindowBinding> + 'static) -> Self {
@@ -1081,6 +1094,9 @@ trait HostService {
         Err("window rendering is not supported for this app".to_string())
     }
     fn output_event(&mut self, _event: &OutputEvent) {}
+    fn pointer_cursor(&self, _key: &str, _x: f64, _y: f64) -> CursorRole {
+        CursorRole::Default
+    }
 }
 
 impl<A: 'static> HostService for HostServiceBox<A> {
@@ -1285,6 +1301,13 @@ impl<A: 'static> HostService for HostServiceBox<A> {
             callback(&mut self.service.state, event);
         }
     }
+
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
+        self.pointer_cursor
+            .as_ref()
+            .map(|callback| callback(&self.service.state, key, x, y))
+            .unwrap_or(CursorRole::Default)
+    }
 }
 
 struct ServiceWindowApp<'a> {
@@ -1316,6 +1339,10 @@ impl WindowApplication for ServiceWindowApp<'_> {
 
     fn output_event(&mut self, event: &OutputEvent) {
         self.service.output_event(event);
+    }
+
+    fn pointer_cursor(&self, key: &str, x: f64, y: f64) -> CursorRole {
+        self.service.pointer_cursor(key, x, y)
     }
 }
 
@@ -3388,6 +3415,7 @@ mod tests {
     struct RecordingPresenter {
         next: u32,
         presented: Vec<WindowId>,
+        cursors: Vec<(WindowId, CursorRole)>,
     }
 
     impl tinshell_app::WindowPresenter for RecordingPresenter {
@@ -3434,6 +3462,15 @@ mod tests {
         }
 
         fn destroy_window(&mut self, _window: WindowId) -> Result<(), tinshell_app::HostError> {
+            Ok(())
+        }
+
+        fn set_pointer_cursor(
+            &mut self,
+            window: WindowId,
+            role: CursorRole,
+        ) -> Result<(), tinshell_app::HostError> {
+            self.cursors.push((window, role));
             Ok(())
         }
     }
@@ -3496,6 +3533,105 @@ mod tests {
         presenter.presented.clear();
         assert_eq!(bridge.present_dirty(&mut presenter, &mut app).unwrap(), 0);
         assert!(presenter.presented.is_empty());
+    }
+
+    struct CursorTestApp;
+
+    impl WindowApplication for CursorTestApp {
+        fn window_bindings(&self) -> Vec<WindowBinding> {
+            let spec = tinshell_window::WindowSpec::layer(
+                tinshell_window::LayerSurfaceSpec::new("main", tinshell_window::Layer::Top).size(
+                    tinshell_window::SurfaceDimension::Px(120),
+                    tinshell_window::SurfaceDimension::Px(64),
+                ),
+            );
+            vec![WindowBinding::new("main", spec)]
+        }
+
+        fn window_event(&mut self, _key: &str, _event: &WindowEvent) {}
+
+        fn render_window(
+            &mut self,
+            _key: &str,
+            width: u32,
+            height: u32,
+            _scale: f64,
+        ) -> Result<ImageSurface, String> {
+            ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)
+                .map_err(|error| error.to_string())
+        }
+
+        fn pointer_cursor(&self, _key: &str, x: f64, _y: f64) -> CursorRole {
+            if x >= 40.0 {
+                CursorRole::EwResize
+            } else {
+                CursorRole::Default
+            }
+        }
+    }
+
+    #[test]
+    fn host_service_forwards_pointer_cursor_through_bridge() {
+        use tinshell_app::{InputSource, PointerKind};
+
+        let service =
+            Service::new(CursorTestApp, tinshell_app::CommandRegistry::new("cursor")).unwrap();
+        let mut boxed = HostServiceBox::new_windowed(service);
+        assert_eq!(
+            boxed.pointer_cursor("main", 50.0, 10.0),
+            CursorRole::EwResize
+        );
+        assert_eq!(boxed.pointer_cursor("main", 5.0, 10.0), CursorRole::Default);
+
+        let mut presenter = RecordingPresenter::default();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut window_app = ServiceWindowApp {
+            service: &mut boxed,
+        };
+        bridge.sync(&mut presenter, &window_app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut window_app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Motion,
+                    source: InputSource::Pointer,
+                    x: 50.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors, vec![(id, CursorRole::EwResize)]);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut window_app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Motion,
+                    source: InputSource::Pointer,
+                    x: 5.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors.last(), Some(&(id, CursorRole::Default)));
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut window_app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Leave,
+                    source: InputSource::Pointer,
+                    x: 50.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors.last(), Some(&(id, CursorRole::Default)));
     }
 
     #[test]
