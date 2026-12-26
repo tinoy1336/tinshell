@@ -771,6 +771,28 @@ mod tests {
             crate::render::render_editor_surface(&app.windows[0].editor, &style, target, 0)
                 .unwrap();
         assert!(hidden.width() > 0);
+        let hidden_stride = hidden.stride() as usize;
+        let mut hidden_center = (0u8, 0u8, 0u8, 0u8);
+        let mut hidden_max_alpha = 0u8;
+        hidden
+            .with_data(|data| {
+                let offset = 125 * hidden_stride + 125 * 4;
+                hidden_center = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+                for y in 0..250 {
+                    for x in 0..250 {
+                        hidden_max_alpha =
+                            hidden_max_alpha.max(data[y * hidden_stride + x * 4 + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        assert!(hidden_center.3 >= 126, "first frame lacks dark card fill");
+        assert!(hidden_max_alpha <= 132, "hidden frame painted content");
         assert_eq!(
             app.windows[0].editor.layout_cache().borrow().test_stats().0,
             0
@@ -781,13 +803,47 @@ mod tests {
             "window waited for failsafe instead of first poll"
         );
         assert_eq!(log.borrow().eval.len(), 1);
+        assert_eq!(app.windows[0].editor.reveal_deadline(250), Some(266));
+        assert_eq!(app.next_deadline(), Some(266));
         let geometry = app.windows[0]
             .editor
             .note_geometry(&style, 250.0, 250.0, 250);
         assert!(geometry.line_count >= 1);
         assert!(geometry.content_height > 0.0);
-        let _ = crate::render::render_editor_surface(&app.windows[0].editor, &style, target, 250)
+        let mut now = 250u64;
+        for _ in 0..16 {
+            let Some(deadline) = app.next_deadline() else {
+                break;
+            };
+            now = deadline;
+            app.tick(now);
+            if app.windows[0].editor.pad_opacity(now) >= 0.999 {
+                break;
+            }
+        }
+        assert!(
+            app.windows[0].editor.pad_opacity(now) >= 0.999,
+            "restore fade did not finish on frame deadlines"
+        );
+        let loaded =
+            crate::render::render_editor_surface(&app.windows[0].editor, &style, target, now)
+                .unwrap();
+        let mut loaded_max_alpha = 0u8;
+        let loaded_stride = loaded.stride() as usize;
+        loaded
+            .with_data(|data| {
+                for y in 0..250 {
+                    for x in 0..250 {
+                        loaded_max_alpha =
+                            loaded_max_alpha.max(data[y * loaded_stride + x * 4 + 3]);
+                    }
+                }
+            })
             .unwrap();
+        assert!(
+            loaded_max_alpha > 140,
+            "restored content missing after fade"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

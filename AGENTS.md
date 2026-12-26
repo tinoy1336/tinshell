@@ -1050,7 +1050,10 @@ Notes, files, annotate and media:
   the card edge, keeping highlighted lines off the corners. Note windows
   restore persisted cursor, selection endpoints, scroll offset and active
   note order; `NoteEditor::create` applies them instead of resetting to zero,
-  and the restored active note is presented without stealing focus.
+  and the restored active note is presented without stealing focus. A restored
+  window's first presented frame paints the themed card background while
+  content stays gated; reveal starts the fade and arms frame deadlines until
+  settled.
 - Notes images: a line whose trimmed content is exactly `![alt](relative-path)`
   renders as a block image; text-only notes keep the existing Pango layout.
   Pasted image bytes are saved in a sibling `<note-stem>.assets/` directory

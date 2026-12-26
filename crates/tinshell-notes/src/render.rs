@@ -1833,7 +1833,13 @@ fn render_with_cache(
     height: f64,
 ) -> NoteRenderGeometry {
     if frame.restoring {
-        return hidden_restoring_geometry(frame, style, width, height);
+        let geometry = hidden_restoring_geometry(frame, style, width, height);
+        canvas.fill_rounded_rect(
+            geometry.card,
+            CornerRadii::uniform(style.panel_radius),
+            style.card,
+        );
+        return geometry;
     }
     let (_, viewport) = viewport_rects(width, height, style.padding);
     let geometry = {
@@ -1841,24 +1847,18 @@ fn render_with_cache(
             cache_parts(cache, frame, style, viewport.width, viewport.height);
         geometry_inner(canvas, model, layouts, cap, frame, style, width, height)
     };
-    let menu_layout = if frame.restoring {
-        None
-    } else {
-        frame.context_menu.map(|state| {
-            TextEditMenu::layout(
-                state,
-                Rect::new(0.0, 0.0, width, height),
-                style.text_edit_menu_theme(),
-            )
-        })
-    };
-    if !frame.restoring {
-        canvas.fill_rounded_rect(
-            geometry.card,
-            CornerRadii::uniform(style.panel_radius),
-            style.card,
-        );
-    }
+    let menu_layout = frame.context_menu.map(|state| {
+        TextEditMenu::layout(
+            state,
+            Rect::new(0.0, 0.0, width, height),
+            style.text_edit_menu_theme(),
+        )
+    });
+    canvas.fill_rounded_rect(
+        geometry.card,
+        CornerRadii::uniform(style.panel_radius),
+        style.card,
+    );
     if geometry.pad_opacity <= 0.0
         || geometry.viewport.width <= 0.0
         || geometry.viewport.height <= 0.0
@@ -2273,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn render_png_is_deterministic_and_restoring_draws_nothing() {
+    fn render_png_is_deterministic_and_restoring_paints_card_without_content() {
         let style = style();
         let target = RenderTarget::new(250.0, 250.0, 2.0);
         let frame = input("hello");
@@ -2329,14 +2329,94 @@ mod tests {
             render_note(canvas, &style, &restoring, 250.0, 250.0);
         })
         .unwrap();
-        let mut restoring_alpha = 255;
+        let mut restoring_centre = (0u8, 0u8, 0u8, 0u8);
+        let mut restoring_max_alpha = 0u8;
         let restoring_stride = restoring_surface.stride();
         restoring_surface
             .with_data(|data| {
-                restoring_alpha = data[(250 * restoring_stride + 250 * 4) as usize + 3];
+                let offset = (250 * restoring_stride + 250 * 4) as usize;
+                restoring_centre = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+                for y in 0..250 {
+                    for x in 0..250 {
+                        let alpha = data[(y * restoring_stride + x * 4) as usize + 3];
+                        restoring_max_alpha = restoring_max_alpha.max(alpha);
+                    }
+                }
             })
             .unwrap();
-        assert_eq!(restoring_alpha, 0);
+        assert_eq!(restoring_centre, centre);
+        assert!(restoring_centre.3 >= 126);
+        assert!(
+            restoring_max_alpha <= 132,
+            "restoring frame painted content above card fill"
+        );
+    }
+
+    #[test]
+    fn restoring_frame_paints_themed_dark_card_before_huge_content() {
+        let mut style = style();
+        style.card = Paint::from_rgb8(28, 46, 64, 0.5);
+        style.panel_radius = 12.0;
+        let mut frame = input(&"line\n".repeat(2000));
+        frame.restoring = true;
+        frame.pad_opacity = 0.0;
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let plain = render_note_surface(&style, &input(""), target).unwrap();
+        let restoring = render_note_surface(&style, &frame, target).unwrap();
+        let pixel = |surface: &ImageSurface, x: usize, y: usize| {
+            let stride = surface.stride() as usize;
+            let mut bytes = [0u8; 4];
+            surface
+                .with_data(|data| {
+                    let offset = y * stride + x * 4;
+                    bytes.copy_from_slice(&data[offset..offset + 4]);
+                })
+                .unwrap();
+            bytes
+        };
+        let expected = pixel(&plain, 125, 125);
+        let got = pixel(&restoring, 125, 125);
+        assert_eq!(got, expected);
+        assert!(got[3] >= 126);
+        assert!(got[0] < 80 && got[1] < 80 && got[2] < 80);
+        for (x, y) in [(0, 0), (249, 0), (0, 249), (249, 249)] {
+            assert_eq!(pixel(&restoring, x, y)[3], 0, "rounded corner {x},{y}");
+        }
+        let mut max_alpha = 0u8;
+        let stride = restoring.stride() as usize;
+        restoring
+            .with_data(|data| {
+                for y in 0..250 {
+                    for x in 0..250 {
+                        max_alpha = max_alpha.max(data[y * stride + x * 4 + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        assert!(
+            max_alpha <= 132,
+            "content painted before reveal: {max_alpha}"
+        );
+
+        frame.restoring = false;
+        frame.pad_opacity = 1.0;
+        let loaded = render_note_surface(&style, &frame, target).unwrap();
+        let mut loaded_max_alpha = 0u8;
+        loaded
+            .with_data(|data| {
+                for y in 0..250 {
+                    for x in 0..250 {
+                        loaded_max_alpha = loaded_max_alpha.max(data[y * stride + x * 4 + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        assert!(loaded_max_alpha > 140, "loaded content missing");
     }
 
     #[test]

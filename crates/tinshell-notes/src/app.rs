@@ -226,6 +226,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.scroll_indicator_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.reveal_deadline(self.now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
         }
         if !self.save_as_inflight.is_empty() {
             let poll = self.now.saturating_add(16);

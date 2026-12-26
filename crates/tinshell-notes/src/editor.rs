@@ -815,6 +815,20 @@ impl NoteEditor {
         css_ease_out(t)
     }
 
+    /// Next frame deadline while the restore fade is still advancing.
+    pub fn reveal_deadline(&self, now_ms: u64) -> Option<u64> {
+        if self.restoring {
+            return None;
+        }
+        let started = self.reveal_started_ms?;
+        let end = started.saturating_add(crate::style::NOTE_REVEAL_FADE_MS.ceil() as u64);
+        if now_ms >= end {
+            return None;
+        }
+        const REVEAL_FRAME_MS: u64 = 16;
+        Some(now_ms.saturating_add(REVEAL_FRAME_MS).min(end))
+    }
+
     fn update_title(&mut self) {
         let first_line = first_line(self.buffer.text());
         let base = if first_line.is_empty() {
@@ -1873,12 +1887,16 @@ mod tests {
         );
         assert!(editor.is_restoring());
         assert_eq!(editor.pad_opacity(1000), 0.0);
+        assert_eq!(editor.reveal_deadline(1000), None);
         editor.reveal(2000);
         assert!(!editor.is_restoring());
         assert!((editor.pad_opacity(2000) - 0.0).abs() < 1e-9);
+        assert_eq!(editor.reveal_deadline(2000), Some(2016));
         let mid = editor.pad_opacity(2075);
         assert!(mid > 0.5 && mid < 1.0);
+        assert_eq!(editor.reveal_deadline(2140), Some(2150));
         assert_eq!(editor.pad_opacity(2150), 1.0);
+        assert_eq!(editor.reveal_deadline(2150), None);
         let _ = std::fs::remove_dir_all(scratch.dir);
     }
 
@@ -2281,7 +2299,30 @@ mod tests {
         assert_eq!(editor.scroll_offset(), 12.0);
         let style = crate::style::NotesStyle::default();
         let target = tinshell_ui::RenderTarget::new(250.0, 250.0, 1.0);
-        let _ = crate::render::render_editor_surface(&editor, &style, target, 1000).unwrap();
+        let hidden_surface =
+            crate::render::render_editor_surface(&editor, &style, target, 1000).unwrap();
+        let mut hidden_center = (0u8, 0u8, 0u8, 0u8);
+        let mut hidden_max_alpha = 0u8;
+        let stride = hidden_surface.stride() as usize;
+        hidden_surface
+            .with_data(|data| {
+                let offset = 125 * stride + 125 * 4;
+                hidden_center = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+                for y in 0..250 {
+                    for x in 0..250 {
+                        hidden_max_alpha = hidden_max_alpha.max(data[y * stride + x * 4 + 3]);
+                    }
+                }
+            })
+            .unwrap();
+        assert!(hidden_center.3 >= 126, "first frame missing card fill");
+        assert!(hidden_center.0 < 40 && hidden_center.1 < 40 && hidden_center.2 < 40);
+        assert!(hidden_max_alpha <= 132, "hidden frame painted content");
         let (hidden_lines, hidden_layouts, hidden_builds, _) =
             editor.layout_cache().borrow().test_stats();
         assert_eq!(hidden_lines, 0);
