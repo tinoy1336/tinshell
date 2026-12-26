@@ -2370,6 +2370,7 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
                             emit = true;
                         }
                     }
+                    wl_output::Event::Name { name } => info.name = Some(name),
                     wl_output::Event::Done => emit = true,
                     _ => {}
                 }

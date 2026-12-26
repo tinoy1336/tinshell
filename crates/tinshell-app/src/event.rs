@@ -72,12 +72,17 @@ pub enum OutputTransform {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputInfo {
     pub id: OutputId,
+    pub name: Option<String>,
     pub x: i32,
     pub y: i32,
     pub physical_width: i32,
     pub physical_height: i32,
     pub mode_width: u32,
     pub mode_height: u32,
+    /// Compositor logical size from zxdg_output_v1, including transform and
+    /// fractional scaling when the compositor advertises it.
+    pub logical_width: Option<f64>,
+    pub logical_height: Option<f64>,
     pub refresh_mhz: i32,
     pub scale: i32,
     pub transform: OutputTransform,
@@ -89,12 +94,15 @@ impl Default for OutputInfo {
     fn default() -> Self {
         Self {
             id: OutputId(0),
+            name: None,
             x: 0,
             y: 0,
             physical_width: 0,
             physical_height: 0,
             mode_width: 0,
             mode_height: 0,
+            logical_width: None,
+            logical_height: None,
             refresh_mhz: 0,
             scale: 1,
             transform: OutputTransform::Normal,

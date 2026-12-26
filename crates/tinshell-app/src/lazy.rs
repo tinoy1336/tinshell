@@ -196,17 +196,21 @@ pub struct RestoreReport {
     pub loaded: Vec<String>,
     pub failed: Vec<String>,
     pub dropped: Vec<String>,
+    /// Candidates skipped because another live process holds the claim.
+    pub claim_busy: Vec<String>,
 }
 
 /// Lazy app registry for one host state type.
 pub struct LazyHost<S> {
     entries: BTreeMap<String, LazyEntry<S>>,
+    registration_order: Vec<String>,
     unload_deadlines: BTreeMap<String, u64>,
     paths: Option<Paths>,
     instance: String,
     pid: i32,
     production_shell: bool,
     restoring: bool,
+    claim_retry: BTreeSet<String>,
     last_error: Option<String>,
 }
 
@@ -222,12 +226,14 @@ impl<S> LazyHost<S> {
     pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            registration_order: Vec::new(),
             unload_deadlines: BTreeMap::new(),
             paths: None,
             instance: "shell".to_string(),
             pid: std::process::id() as i32,
             production_shell: false,
             restoring: false,
+            claim_retry: BTreeSet::new(),
             last_error: None,
         }
     }
@@ -250,6 +256,9 @@ impl<S> LazyHost<S> {
 
     pub fn register(&mut self, spec: LazyAppSpec<S>) {
         self.unload_deadlines.remove(&spec.name);
+        if !self.registration_order.contains(&spec.name) {
+            self.registration_order.push(spec.name.clone());
+        }
         self.entries.insert(
             spec.name.clone(),
             LazyEntry {
@@ -425,32 +434,44 @@ impl<S> LazyHost<S> {
         let read = LoadedMemory::read(&memory_path);
         let mut memory = read.memory.clone();
 
-        let mut candidates = BTreeSet::new();
+        let mut candidates: Vec<String> = Vec::new();
         for name in &memory.loaded {
-            if self.entries.contains_key(name) {
-                candidates.insert(name.clone());
+            if self.entries.contains_key(name) && !candidates.contains(name) {
+                candidates.push(name.clone());
             }
         }
         if self.production_shell || !read.file_existed {
-            for (name, entry) in &self.entries {
-                if (entry.spec.restore_if)(state) {
-                    candidates.insert(name.clone());
+            for name in &self.registration_order {
+                if let Some(entry) = self.entries.get(name)
+                    && (entry.spec.restore_if)(state)
+                    && !candidates.contains(name)
+                {
+                    candidates.push(name.clone());
                 }
             }
         }
+        candidates.sort_by_key(|name| {
+            self.registration_order
+                .iter()
+                .position(|registered| registered == name)
+                .unwrap_or(usize::MAX)
+        });
 
         let claim = RestoreClaim {
             instance: self.instance.clone(),
             pid: self.pid,
         };
         let mut to_restore = Vec::new();
+        let mut report = RestoreReport::default();
         for name in candidates {
             if take_restore_claim(&paths.restore_claim_path(&name), &claim) {
                 to_restore.push(name);
+            } else {
+                self.claim_retry.insert(name.clone());
+                report.claim_busy.push(name);
             }
         }
 
-        let mut report = RestoreReport::default();
         self.restoring = true;
         for name in &to_restore {
             report.attempted.push(name.clone());
@@ -470,21 +491,10 @@ impl<S> LazyHost<S> {
         }
         self.restoring = false;
 
-        let mut final_loaded = if self.production_shell {
-            memory.loaded.clone()
-        } else {
-            let mut union = memory.loaded.clone();
-            for name in self.loaded_apps() {
-                if !union.contains(&name) {
-                    union.push(name);
-                }
-            }
-            union
-        };
+        let final_loaded = union_loaded(&memory.loaded, self.loaded_apps());
         if !self.production_shell && !read.file_existed && final_loaded.is_empty() {
             return report;
         }
-        final_loaded.dedup();
         let written = LoadedMemory {
             loaded: final_loaded,
             fail_counts: memory.fail_counts,
@@ -492,6 +502,77 @@ impl<S> LazyHost<S> {
         let _ = written.write(&memory_path);
         report
     }
+
+    /// True when at least one restorable app waits on another live claim.
+    pub fn has_claim_retry(&self) -> bool {
+        !self.claim_retry.is_empty()
+    }
+
+    /// Retry candidates skipped because another live process held the claim.
+    /// Busy candidates stay queued; a failed load counts toward the drop rule.
+    pub fn retry_claim_busy(&mut self, state: &mut S) -> RestoreReport {
+        let Some(paths) = self.paths.clone() else {
+            return RestoreReport::default();
+        };
+        let mut report = RestoreReport::default();
+        if self.claim_retry.is_empty() {
+            return report;
+        }
+        let memory_path = self.loaded_state_path(&paths);
+        let read = LoadedMemory::read(&memory_path);
+        let mut memory = read.memory.clone();
+        let claim = RestoreClaim {
+            instance: self.instance.clone(),
+            pid: self.pid,
+        };
+        let pending: Vec<String> = self.claim_retry.iter().cloned().collect();
+        self.restoring = true;
+        for name in pending {
+            if !self.entries.contains_key(&name) {
+                self.claim_retry.remove(&name);
+                continue;
+            }
+            if !take_restore_claim(&paths.restore_claim_path(&name), &claim) {
+                report.claim_busy.push(name);
+                continue;
+            }
+            self.claim_retry.remove(&name);
+            report.attempted.push(name.clone());
+            if self.ensure_loaded(state, &name) {
+                memory.fail_counts.remove(&name);
+                report.loaded.push(name);
+            } else {
+                release_restore_claim(&paths.restore_claim_path(&name));
+                let count = memory.fail_counts.entry(name.clone()).or_insert(0);
+                *count += 1;
+                report.failed.push(name.clone());
+                if *count >= 2 {
+                    memory.loaded.retain(|entry| entry != &name);
+                    report.dropped.push(name);
+                }
+            }
+        }
+        self.restoring = false;
+        if !report.loaded.is_empty() || !report.failed.is_empty() {
+            let final_loaded = union_loaded(&memory.loaded, self.loaded_apps());
+            let written = LoadedMemory {
+                loaded: final_loaded,
+                fail_counts: memory.fail_counts,
+            };
+            let _ = written.write(&memory_path);
+        }
+        report
+    }
+}
+
+fn union_loaded(saved: &[String], loaded: Vec<String>) -> Vec<String> {
+    let mut union: Vec<String> = Vec::new();
+    for name in saved.iter().cloned().chain(loaded) {
+        if !union.contains(&name) {
+            union.push(name);
+        }
+    }
+    union
 }
 
 #[cfg(test)]
@@ -671,7 +752,7 @@ mod tests {
             ..AppState::default()
         };
         let report = host.restore(&mut state);
-        assert_eq!(report.loaded, vec!["files", "notes"]);
+        assert_eq!(report.loaded, vec!["notes", "files"]);
         assert_eq!(state.mounts, 2);
         assert!(paths.restore_claim_path("notes").exists());
         assert!(paths.restore_claim_path("files").exists());
@@ -742,5 +823,62 @@ mod tests {
         assert!(!missing_paths.lazy_loaded_path(Some("dock")).exists());
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(fresh_dir);
+    }
+
+    #[test]
+    fn claim_busy_waits_without_failure_count_and_retries_to_union() {
+        let dir = scratch_dir("claim-busy");
+        let paths = paths_at(&dir);
+        let claim_path = paths.restore_claim_path("notes");
+        assert!(take_restore_claim(
+            &claim_path,
+            &RestoreClaim {
+                instance: "other".into(),
+                pid: std::process::id() as i32,
+            }
+        ));
+        let mut host = LazyHost::with_restore(paths.clone(), "shell", 999_999, true);
+        host.register(LazyAppSpec::new("notes", mount, unmount).restore_if(restore_note));
+        let mut state = AppState {
+            restore_note: true,
+            ..AppState::default()
+        };
+        let report = host.restore(&mut state);
+        assert_eq!(report.claim_busy, vec!["notes"]);
+        assert!(report.failed.is_empty());
+        assert_eq!(state.mounts, 0);
+        assert!(host.has_claim_retry());
+        let memory = LoadedMemory::read(&paths.lazy_loaded_path(None));
+        assert!(memory.memory.fail_counts.is_empty());
+
+        release_restore_claim(&claim_path);
+        let retry = host.retry_claim_busy(&mut state);
+        assert_eq!(retry.loaded, vec!["notes"]);
+        assert_eq!(state.mounts, 1);
+        assert!(!host.has_claim_retry());
+        let memory = LoadedMemory::read(&paths.lazy_loaded_path(None));
+        assert_eq!(memory.memory.loaded, vec!["notes"]);
+        assert!(paths.restore_claim_path("notes").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn production_restore_unions_durable_signal_apps_into_loaded_memory() {
+        let dir = scratch_dir("union");
+        let paths = paths_at(&dir);
+        LoadedMemory::default()
+            .write(&paths.lazy_loaded_path(None))
+            .unwrap();
+        let mut host = LazyHost::with_restore(paths.clone(), "shell", 999_999, true);
+        host.register(LazyAppSpec::new("notes", mount, unmount).restore_if(restore_note));
+        let mut state = AppState {
+            restore_note: true,
+            ..AppState::default()
+        };
+        let report = host.restore(&mut state);
+        assert_eq!(report.loaded, vec!["notes"]);
+        let memory = LoadedMemory::read(&paths.lazy_loaded_path(None));
+        assert_eq!(memory.memory.loaded, vec!["notes"]);
+        let _ = fs::remove_dir_all(dir);
     }
 }
