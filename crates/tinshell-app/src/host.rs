@@ -386,29 +386,31 @@ fn is_repeatable_keysym(keysym: u32) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct CursorShapeState {
     desired: CursorRole,
-    applied: CursorRole,
+    applied: Option<CursorRole>,
     enter_serial: Option<u32>,
 }
 
 impl CursorShapeState {
     fn enter(&mut self, serial: u32) {
         self.enter_serial = Some(serial);
+        // Another client can change the compositor cursor before this enter.
+        self.applied = None;
     }
 
     fn reset(&mut self) {
         self.desired = CursorRole::Default;
-        self.applied = CursorRole::Default;
+        self.applied = None;
         self.enter_serial = None;
     }
 
     fn request(&mut self, role: CursorRole) -> Option<(u32, CursorRole)> {
         self.desired = role;
-        if self.desired == self.applied {
+        if self.applied == Some(role) {
             return None;
         }
         let serial = self.enter_serial?;
-        self.applied = self.desired;
-        Some((serial, self.desired))
+        self.applied = Some(role);
+        Some((serial, role))
     }
 }
 
@@ -2419,7 +2421,6 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
                     wl_output::Event::Done => emit = true,
                     _ => {}
                 }
-                }
             }
             if emit {
                 let change = if host.pending_outputs.remove(&id) {
@@ -2440,6 +2441,7 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
                 .events
                 .borrow_mut()
                 .push(RuntimeEvent::Output(OutputEvent { output, change }));
+        }
     }
 }
 
@@ -2507,7 +2509,6 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, OutputId> for LoopData {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::*;
 
     #[test]
@@ -2808,6 +2809,10 @@ mod tests {
         );
         assert_eq!(state.request(CursorRole::EwResize), None);
         state.enter(8);
+        assert_eq!(
+            state.request(CursorRole::EwResize),
+            Some((8, CursorRole::EwResize))
+        );
         assert_eq!(state.request(CursorRole::EwResize), None);
         assert_eq!(
             state.request(CursorRole::Default),
@@ -2824,6 +2829,68 @@ mod tests {
             cursor_shape_for(CursorRole::Default),
             wp_cursor_shape_device_v1::Shape::Default
         );
+    }
+
+    #[test]
+    fn pointer_enter_reapplies_role_after_foreign_text_cursor() {
+        struct FakeCursor {
+            shape: wp_cursor_shape_device_v1::Shape,
+            state: CursorShapeState,
+        }
+
+        impl FakeCursor {
+            fn new() -> Self {
+                Self {
+                    shape: wp_cursor_shape_device_v1::Shape::Default,
+                    state: CursorShapeState::default(),
+                }
+            }
+
+            fn apply(&mut self, role: CursorRole) {
+                if let Some((_, shape)) = self.state.request(role) {
+                    self.shape = cursor_shape_for(shape);
+                }
+            }
+        }
+
+        let mut cursor = FakeCursor::new();
+        cursor.state.enter(7);
+        cursor.apply(CursorRole::EwResize);
+        assert_eq!(cursor.shape, wp_cursor_shape_device_v1::Shape::EwResize);
+
+        cursor.shape = wp_cursor_shape_device_v1::Shape::Text;
+        cursor.state.enter(8);
+        cursor.apply(CursorRole::Default);
+        assert_eq!(cursor.shape, wp_cursor_shape_device_v1::Shape::Default);
+
+        cursor.shape = wp_cursor_shape_device_v1::Shape::Text;
+        cursor.state.enter(9);
+        cursor.apply(CursorRole::EwResize);
+        assert_eq!(cursor.shape, wp_cursor_shape_device_v1::Shape::EwResize);
+    }
+
+    #[test]
+    fn cursor_shape_motion_updates_role_and_leave_resets_default() {
+        let mut state = CursorShapeState::default();
+        state.enter(11);
+        assert_eq!(
+            state.request(CursorRole::EwResize),
+            Some((11, CursorRole::EwResize))
+        );
+        assert_eq!(state.request(CursorRole::EwResize), None);
+        assert_eq!(
+            state.request(CursorRole::Default),
+            Some((11, CursorRole::Default))
+        );
+        assert_eq!(
+            state.request(CursorRole::EwResize),
+            Some((11, CursorRole::EwResize))
+        );
+        assert_eq!(
+            state.request(CursorRole::Default),
+            Some((11, CursorRole::Default))
+        );
+        assert_eq!(state.request(CursorRole::Default), None);
     }
 
     #[test]

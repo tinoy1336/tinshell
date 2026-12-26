@@ -976,6 +976,7 @@ mod tests {
         revision: Option<u64>,
         bindings_calls: std::cell::Cell<usize>,
         cursor: CursorRole,
+        resize_from_x: Option<f64>,
     }
 
     impl FakeApp {
@@ -995,6 +996,7 @@ mod tests {
                 revision: None,
                 bindings_calls: std::cell::Cell::new(0),
                 cursor: CursorRole::Default,
+                resize_from_x: None,
             }
         }
     }
@@ -1097,9 +1099,91 @@ mod tests {
             self.render_window(key, width, height, scale)
         }
 
-        fn pointer_cursor(&self, _key: &str, _x: f64, _y: f64) -> CursorRole {
-            self.cursor
+        fn pointer_cursor(&self, _key: &str, x: f64, _y: f64) -> CursorRole {
+            if self.resize_from_x.is_some_and(|start| x >= start) {
+                CursorRole::EwResize
+            } else {
+                self.cursor
+            }
         }
+    }
+
+    #[test]
+    fn pointer_enter_applies_role_and_motion_updates_it() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        app.resize_from_x = Some(40.0);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Enter,
+                    source: crate::event::InputSource::Pointer,
+                    x: 50.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors, vec![(id, CursorRole::EwResize)]);
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Motion,
+                    source: crate::event::InputSource::Pointer,
+                    x: 10.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            presenter.cursors,
+            vec![(id, CursorRole::EwResize), (id, CursorRole::Default)]
+        );
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Leave,
+                    source: crate::event::InputSource::Pointer,
+                    x: 50.0,
+                    y: 10.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors.last(), Some(&(id, CursorRole::Default)));
+    }
+
+    #[test]
+    fn pointer_enter_with_default_role_applies_default_shape() {
+        let mut presenter = FakePresenter::new();
+        let mut bridge = WindowBridge::new(1.0);
+        let mut app = FakeApp::new(&["main"]);
+        bridge.sync(&mut presenter, &app).unwrap();
+        let id = bridge.window_id("main").unwrap();
+        bridge
+            .handle_event(
+                &mut presenter,
+                &mut app,
+                &WindowEvent::Pointer {
+                    window: id,
+                    kind: PointerKind::Enter,
+                    source: crate::event::InputSource::Pointer,
+                    x: 12.0,
+                    y: 8.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(presenter.cursors, vec![(id, CursorRole::Default)]);
     }
 
     #[test]
