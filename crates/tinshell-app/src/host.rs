@@ -29,6 +29,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use xkbcommon::xkb::{
     self, Context as XkbContext, KEYMAP_COMPILE_NO_FLAGS, KEYMAP_FORMAT_TEXT_V1, KeyDirection,
@@ -449,6 +450,8 @@ pub(crate) struct HostShared {
     modifiers: KeyModifiers,
     key_repeat: KeyRepeat,
     outputs: HashMap<OutputId, wl_output::WlOutput>,
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    xdg_outputs: HashMap<OutputId, zxdg_output_v1::ZxdgOutputV1>,
     output_globals: HashMap<u32, OutputId>,
     pending_outputs: HashSet<OutputId>,
     output_info: HashMap<OutputId, OutputInfo>,
@@ -517,6 +520,9 @@ pub(crate) fn bind_globals(
     let cursor_shape_manager = globals
         .bind::<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, LoopData, ()>(&qh, 1..=1, ())
         .ok();
+    let xdg_output_manager = globals
+        .bind::<zxdg_output_manager_v1::ZxdgOutputManagerV1, LoopData, ()>(&qh, 1..=3, ())
+        .ok();
     let seat = globals
         .bind::<wl_seat::WlSeat, LoopData, ()>(&qh, 1..=7, ())
         .ok();
@@ -546,6 +552,8 @@ pub(crate) fn bind_globals(
         modifiers: KeyModifiers::default(),
         key_repeat: KeyRepeat::default(),
         outputs: HashMap::new(),
+        xdg_output_manager,
+        xdg_outputs: HashMap::new(),
         output_globals: HashMap::new(),
         pending_outputs: HashSet::new(),
         output_info: HashMap::new(),
@@ -562,9 +570,16 @@ pub(crate) fn bind_globals(
         shared.next_output_id += 1;
         let output: wl_output::WlOutput =
             registry.bind(global.name, global.version.min(4), &qh, id);
+        let xdg_output = shared
+            .xdg_output_manager
+            .as_ref()
+            .map(|manager| manager.get_xdg_output(&output, &qh, id));
         shared.output_globals.insert(global.name, id);
         shared.pending_outputs.insert(id);
         shared.outputs.insert(id, output);
+        if let Some(xdg_output) = xdg_output {
+            shared.xdg_outputs.insert(id, xdg_output);
+        }
         shared.output_info.insert(
             id,
             OutputInfo {
@@ -1505,6 +1520,25 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
                 interface,
                 version,
             } => {
+                if interface == "zxdg_output_manager_v1" {
+                    let mut host = state.host.borrow_mut();
+                    if host.xdg_output_manager.is_some() || host.registry.is_none() {
+                        return;
+                    }
+                    let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+                        registry.bind(name, version.min(3), qh, ());
+                    let outputs: Vec<(OutputId, wl_output::WlOutput)> = host
+                        .outputs
+                        .iter()
+                        .map(|(id, output)| (*id, output.clone()))
+                        .collect();
+                    for (id, output) in outputs {
+                        let xdg_output = manager.get_xdg_output(&output, qh, id);
+                        host.xdg_outputs.insert(id, xdg_output);
+                    }
+                    host.xdg_output_manager = Some(manager);
+                    return;
+                }
                 if interface != "wl_output" {
                     return;
                 }
@@ -1515,9 +1549,16 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
                 let id = OutputId(host.next_output_id + 1);
                 host.next_output_id += 1;
                 let output: wl_output::WlOutput = registry.bind(name, version.min(4), qh, id);
+                let xdg_output = host
+                    .xdg_output_manager
+                    .as_ref()
+                    .map(|manager| manager.get_xdg_output(&output, qh, id));
                 host.output_globals.insert(name, id);
                 host.pending_outputs.insert(id);
                 host.outputs.insert(id, output);
+                if let Some(xdg_output) = xdg_output {
+                    host.xdg_outputs.insert(id, xdg_output);
+                }
                 host.output_info.insert(
                     id,
                     OutputInfo {
@@ -1534,6 +1575,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopData {
                         return;
                     };
                     host.pending_outputs.remove(&id);
+                    if let Some(xdg_output) = host.xdg_outputs.remove(&id) {
+                        xdg_output.destroy();
+                    }
                     let output = host.outputs.remove(&id);
                     let info = host.output_info.remove(&id).unwrap_or(OutputInfo {
                         id,
@@ -1581,6 +1625,7 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for LoopData {
     }
 }
 delegate_noop!(LoopData: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(LoopData: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
 delegate_noop!(LoopData: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(LoopData: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
@@ -2374,6 +2419,7 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
                     wl_output::Event::Done => emit = true,
                     _ => {}
                 }
+                }
             }
             if emit {
                 let change = if host.pending_outputs.remove(&id) {
@@ -2394,12 +2440,74 @@ impl Dispatch<wl_output::WlOutput, OutputId> for LoopData {
                 .events
                 .borrow_mut()
                 .push(RuntimeEvent::Output(OutputEvent { output, change }));
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, OutputId> for LoopData {
+    fn event(
+        state: &mut Self,
+        _output: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        data: &OutputId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let id = *data;
+        let snapshot = {
+            let mut host = state.host.borrow_mut();
+            let Some(info) = host.output_info.get_mut(&id) else {
+                return;
+            };
+            let mut emit = false;
+            match event {
+                zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                    let changed = info.x != x || info.y != y;
+                    info.x = x;
+                    info.y = y;
+                    if changed && info.logical_width.is_some() {
+                        emit = true;
+                    }
+                }
+                zxdg_output_v1::Event::LogicalSize { width, height } => {
+                    let logical_width = (width > 0).then_some(f64::from(width));
+                    let logical_height = (height > 0).then_some(f64::from(height));
+                    if info.logical_width != logical_width || info.logical_height != logical_height
+                    {
+                        info.logical_width = logical_width;
+                        info.logical_height = logical_height;
+                        emit = true;
+                    }
+                }
+                zxdg_output_v1::Event::Done => emit = true,
+                _ => {}
+            }
+            if !emit {
+                None
+            } else {
+                host.output_revision = host.output_revision.wrapping_add(1);
+                let change = if host.pending_outputs.remove(&id) {
+                    OutputChange::Added
+                } else {
+                    OutputChange::Updated
+                };
+                host.output_info
+                    .get(&id)
+                    .cloned()
+                    .map(|output| (output, change))
+            }
+        };
+        if let Some((output, change)) = snapshot {
+            state
+                .events
+                .borrow_mut()
+                .push(RuntimeEvent::Output(OutputEvent { output, change }));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::*;
 
     #[test]
