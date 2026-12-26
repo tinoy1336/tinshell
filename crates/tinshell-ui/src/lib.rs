@@ -11,6 +11,7 @@ pub mod button;
 pub mod card;
 pub mod confirm_popup;
 pub mod geometry;
+pub mod glow;
 mod gpu_image;
 pub mod headless;
 pub mod hit;

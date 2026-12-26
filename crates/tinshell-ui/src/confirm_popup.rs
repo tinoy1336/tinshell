@@ -216,7 +216,14 @@ impl ConfirmPopup {
         let hovered = self.hovered == Some(action);
         let family = tinshell_ui_style_family();
         if hovered {
-            draw_hover_glyph(canvas, rect, glyph, &family, GLYPH_HOVER);
+            crate::glow::draw_glyph_hover_glow(
+                canvas,
+                rect,
+                glyph,
+                &family,
+                GLYPH_SIZE,
+                GLYPH_HOVER,
+            );
         } else {
             let _ = canvas.draw_glyph_boxed(
                 rect,
@@ -329,57 +336,6 @@ fn draw_layout_clipped(canvas: &Canvas, x: f64, y: f64, rect: Rect, layout: &cra
     cr.clip();
     canvas.draw_layout(x, y, layout);
     let _ = cr.restore();
-}
-
-fn draw_hover_glyph(canvas: &Canvas, rect: Rect, glyph: &str, family: &str, colour: Paint) {
-    let box_size = rect.width;
-    let half = box_size / 2.0;
-    let (probe_surface, probe_cr) = match Canvas::new_surface(1, 1) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-    let probe = Canvas::new(&probe_cr);
-    probe
-        .context()
-        .select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-    probe.context().set_font_size(GLYPH_SIZE);
-    let extents = match probe.context().text_extents(glyph) {
-        Ok(extents) => extents,
-        Err(_) => return,
-    };
-    drop(probe_cr);
-    drop(probe_surface);
-    let tx = half - extents.width() / 2.0 - extents.x_bearing();
-    let ty = half - extents.height() / 2.0 - extents.y_bearing();
-    let box_y = rect.y + rect.height / 2.0 - half;
-    let recording = match cairo::RecordingSurface::create(
-        cairo::Content::ColorAlpha,
-        Some(cairo::Rectangle::new(0.0, 0.0, box_size, box_size)),
-    ) {
-        Ok(surface) => surface,
-        Err(_) => return,
-    };
-    {
-        let cr = match cairo::Context::new(&recording) {
-            Ok(cr) => cr,
-            Err(_) => return,
-        };
-        let glow = cairo::RadialGradient::new(half, half, 0.5, half, half, half);
-        glow.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.18);
-        glow.add_color_stop_rgba(0.6, 1.0, 1.0, 1.0, 0.18 * 0.36);
-        glow.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
-        let _ = cr.set_source(&glow);
-        cr.arc(half, half, half, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
-        cr.select_font_face(family, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
-        cr.set_font_size(GLYPH_SIZE);
-        cr.set_source_rgba(colour.r, colour.g, colour.b, colour.a);
-        cr.move_to(tx, ty);
-        let _ = cr.show_text(glyph);
-    }
-    let cr = canvas.context();
-    let _ = cr.set_source_surface(&recording, rect.x, box_y);
-    let _ = cr.paint();
 }
 
 #[cfg(test)]
@@ -520,6 +476,100 @@ mod tests {
             glyph_bottom_gap <= CONFIRM_PADDING + 8.0,
             "bottom glyph gap {glyph_bottom_gap} keeps compact padding"
         );
+    }
+
+    #[test]
+    fn popup_button_glow_and_text_stay_inside_panel_without_edge_cutoff() {
+        let bounds = Rect::new(0.0, 0.0, 620.0, 390.0);
+        let mut popup = ConfirmPopup::new(
+            "Move to trash?",
+            Some("Colourful Propeller Hat Rubber Duck.png".into()),
+        );
+        let layout = popup.layout(bounds);
+        let render = |popup: &ConfirmPopup| {
+            HeadlessSurface::render(RenderTarget::new(620.0, 390.0, 1.0), |canvas| {
+                popup.paint(canvas, &layout)
+            })
+            .unwrap()
+        };
+        let rest = render(&popup);
+        popup.set_hover(Some(ConfirmAction::Confirm));
+        let hovered = render(&popup);
+        let mut sides = [false; 4];
+        let cx = layout.confirm.x + layout.confirm.width / 2.0;
+        let cy = layout.confirm.y + layout.confirm.height / 2.0;
+        rest.with_data(|a| {
+            let _ = hovered.with_data(|b| {
+                let stride = rest.stride() as usize;
+                for py in 0..rest.height() as usize {
+                    for px in 0..rest.width() as usize {
+                        let index = py * stride + px * 4;
+                        if a[index..index + 4] == b[index..index + 4] {
+                            continue;
+                        }
+                        let x = px as f64;
+                        let y = py as f64;
+                        assert!(
+                            x >= layout.confirm.x - 1.0
+                                && x <= layout.confirm.right() + 1.0
+                                && y >= layout.confirm.y - 1.0
+                                && y <= layout.confirm.bottom() + 1.0,
+                            "button glow escapes its box at ({x},{y})"
+                        );
+                        if x <= cx - 6.0 && (y - cy).abs() <= 4.0 {
+                            sides[0] = true;
+                        }
+                        if x >= cx + 6.0 && (y - cy).abs() <= 4.0 {
+                            sides[1] = true;
+                        }
+                        if y <= cy - 6.0 && (x - cx).abs() <= 4.0 {
+                            sides[2] = true;
+                        }
+                        if y >= cy + 6.0 && (x - cx).abs() <= 4.0 {
+                            sides[3] = true;
+                        }
+                    }
+                }
+            });
+        })
+        .unwrap();
+        assert_eq!(sides, [true; 4], "hover glow paints on all four sides");
+        assert!(layout.panel.right() - layout.confirm.right() >= CONFIRM_PADDING);
+        assert!(layout.panel.bottom() - layout.confirm.bottom() >= CONFIRM_PADDING);
+
+        let mut text_bbox = [i32::MAX, i32::MIN, i32::MAX, i32::MIN];
+        rest.with_data(|data| {
+            let stride = rest.stride() as usize;
+            for (rect, label) in [(layout.title, "title"), (layout.body.unwrap(), "body")] {
+                let mut min_x = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut min_y = i32::MAX;
+                let mut max_y = i32::MIN;
+                for py in rect.y as usize..rect.bottom() as usize {
+                    for px in rect.x as usize..rect.right() as usize {
+                        if data[py * stride + px * 4 + 3] > 200 {
+                            min_x = min_x.min(px as i32);
+                            max_x = max_x.max(px as i32);
+                            min_y = min_y.min(py as i32);
+                            max_y = max_y.max(py as i32);
+                        }
+                    }
+                }
+                assert!(min_x <= max_x, "{label} paints ink");
+                assert!(min_x >= rect.x as i32 && max_x < rect.right() as i32);
+                assert!(min_y >= rect.y as i32 && max_y < rect.bottom() as i32);
+                assert!(rect.x >= layout.panel.x + CONFIRM_PADDING - 0.001);
+                assert!(rect.right() <= layout.panel.right() - CONFIRM_PADDING + 0.001);
+                text_bbox[0] = text_bbox[0].min(min_x);
+                text_bbox[1] = text_bbox[1].max(max_x);
+                text_bbox[2] = text_bbox[2].min(min_y);
+                text_bbox[3] = text_bbox[3].max(max_y);
+            }
+        })
+        .unwrap();
+        assert!(text_bbox[0] < text_bbox[1] && text_bbox[2] < text_bbox[3]);
+        assert!(text_bbox[0] as f64 >= layout.panel.x + CONFIRM_PADDING - 1.0);
+        assert!(text_bbox[1] as f64 <= layout.panel.right() - CONFIRM_PADDING + 1.0);
     }
 
     #[test]

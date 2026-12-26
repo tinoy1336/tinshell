@@ -11,6 +11,7 @@ use tinshell_draw::{
     Canvas, CornerRadii, Frost, GskShadow, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight,
 };
 use tinshell_ui::confirm_popup::ConfirmPopupLayout;
+use tinshell_ui::glow::{self, HOVER_GLOW_BLUR, HOVER_GLOW_COLOUR};
 use tinshell_ui::headless::{HeadlessSurface, RenderTarget, UiError};
 use tinshell_ui::image::{fit_rect, paint_image};
 use tinshell_ui::pango::Layout;
@@ -69,12 +70,8 @@ const GRAB_RESERVE: f64 = 8.0;
 const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
 const COLUMN_SEPARATOR_HIT_WIDTH: f64 = 10.0;
-const HOVER_GLOW_BLUR: f64 = 10.0;
 const LOADING_GLOW_BLUR: f64 = 8.0;
-const HOVER_GLOW_COLOUR: Paint = Paint::new(1.0, 1.0, 1.0, 0.9);
-const HOVER_GLOW_PEAK_ALPHA: f64 = 0.32;
 const COLUMN_SEPARATOR_INK: Paint = Paint::new(1.0, 1.0, 1.0, 0.12);
-const GAUSSIAN_SCALE: f64 = 1.879_971_205_973_250_4;
 const STATUS_FONT_SIZE: f64 = 12.0;
 const STATUS_PAD_SIDE: f64 = 10.0;
 const STATUS_PAD_TOP: f64 = 4.0;
@@ -87,7 +84,8 @@ const TOOLTIP_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0,
 const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = 24.0;
 const BREADCRUMB_MENU_FONT_SIZE: f64 = 12.0;
-const BREADCRUMB_MENU_PAD_X: f64 = HOVER_GLOW_BLUR + 8.0;
+const BREADCRUMB_MENU_PAD_X: f64 = glow::HOVER_GLOW_EXTENT + 4.0;
+const BREADCRUMB_MENU_GLOW_PAD_Y: f64 = glow::HOVER_GLOW_EXTENT;
 const BREADCRUMB_MENU_OUTER_PAD: f64 = 2.0;
 const BREADCRUMB_MENU_GAP: f64 = 4.0;
 const BREADCRUMB_MENU_MIN_WIDTH: f64 = 96.0;
@@ -423,6 +421,7 @@ pub struct BreadcrumbMenuRowLayout {
 pub struct BreadcrumbMenuLayout {
     pub rect: Rect,
     pub inner: Rect,
+    pub content_clip: Rect,
     pub rows: Vec<BreadcrumbMenuRowLayout>,
     pub content_height: f64,
     pub viewport_height: f64,
@@ -1009,7 +1008,6 @@ fn draw_aligned_with_glow(
     draw_layout_at(canvas, x, y, layout);
 }
 
-/// Gsk draws text shadows as a blurred logical-resolution glyph node.
 fn draw_text_shadow(
     canvas: &Canvas,
     layout: &Layout,
@@ -1018,132 +1016,8 @@ fn draw_text_shadow(
     metrics: &LayoutMetrics,
     shadow: Paint,
     blur: f64,
-) {
-    if shadow.a <= 0.0 {
-        return;
-    }
-    let cr = canvas.context();
-    let radius = blur as i32;
-    let clip_radius = (0.5 * blur * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
-    let child_x = x + metrics.ink_x;
-    let child_y = y + metrics.ink_y;
-    let child_w = metrics.ink_width;
-    let child_h = metrics.ink_height;
-    let origin_x = child_x - clip_radius;
-    let origin_y = child_y - clip_radius;
-    let bounds_w = child_w + clip_radius * 2.0;
-    let bounds_h = child_h + clip_radius * 2.0;
-    let width = bounds_w.ceil().max(1.0) as i32;
-    let height = bounds_h.ceil().max(1.0) as i32;
-    let mut surface = match cairo::ImageSurface::create(cairo::Format::ARgb32, width, height) {
-        Ok(surface) => surface,
-        Err(_) => return,
-    };
-    surface.set_device_offset(-origin_x, -origin_y);
-    {
-        let Ok(mask_cr) = cairo::Context::new(&surface) else {
-            return;
-        };
-        mask_cr.translate(x, y);
-        tinshell_ui::pangocairo::functions::show_layout(&mask_cr, layout);
-    }
-    surface.flush();
-    if radius > 1 {
-        let width_px = width as usize;
-        let height_px = height as usize;
-        let blur_radius = ((0.5 * radius as f64).ceil().max(1.0)) as usize;
-        if let Ok(mut data) = surface.data() {
-            blur_argb32(&mut data, width_px, height_px, blur_radius, 3);
-            let max_alpha = data
-                .chunks_exact(4)
-                .map(|pixel| pixel[3])
-                .max()
-                .unwrap_or(0);
-            if max_alpha > 0 {
-                let target = (HOVER_GLOW_PEAK_ALPHA * 255.0).round() as f32;
-                let scale = target / f32::from(max_alpha);
-                if (scale - 1.0).abs() > 0.01 {
-                    for pixel in data.chunks_exact_mut(4) {
-                        for channel in pixel.iter_mut() {
-                            *channel =
-                                (f32::from(*channel) * scale).round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-            }
-        }
-        surface.mark_dirty();
-    }
-    let _ = cr.save();
-    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-    cr.new_path();
-    cr.rectangle(origin_x, origin_y, bounds_w, bounds_h);
-    let _ = cr.fill();
-    let _ = cr.restore();
-}
-
-fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, iterations: usize) {
-    if width == 0 || height == 0 || radius == 0 {
-        return;
-    }
-    let kernel = 2 * radius + 1;
-    let stride = width * 4;
-    let mut tmp = vec![0u8; stride * height];
-    let max_x = width.saturating_sub(1) as isize;
-    let max_y = height.saturating_sub(1) as isize;
-    for _ in 0..iterations {
-        for y in 0..height {
-            let row = y * stride;
-            let mut sums = [0usize; 4];
-            for offset in -(radius as isize)..=(radius as isize) {
-                let sx = offset.clamp(0, max_x) as usize;
-                let index = row + sx * 4;
-                for c in 0..4 {
-                    sums[c] += usize::from(buffer[index + c]);
-                }
-            }
-            for c in 0..4 {
-                tmp[row + c] = (sums[c] / kernel) as u8;
-            }
-            for x in 1..width {
-                let out_x = (x as isize - radius as isize - 1).clamp(0, max_x) as usize;
-                let in_x = (x as isize + radius as isize).clamp(0, max_x) as usize;
-                let out_index = row + out_x * 4;
-                let in_index = row + in_x * 4;
-                let dest = row + x * 4;
-                for c in 0..4 {
-                    sums[c] -= usize::from(buffer[out_index + c]);
-                    sums[c] += usize::from(buffer[in_index + c]);
-                    tmp[dest + c] = (sums[c] / kernel) as u8;
-                }
-            }
-        }
-        for x in 0..width {
-            let mut sums = [0usize; 4];
-            for offset in -(radius as isize)..=(radius as isize) {
-                let sy = offset.clamp(0, max_y) as usize;
-                let index = sy * stride + x * 4;
-                for c in 0..4 {
-                    sums[c] += usize::from(tmp[index + c]);
-                }
-            }
-            for c in 0..4 {
-                buffer[x * 4 + c] = (sums[c] / kernel) as u8;
-            }
-            for y in 1..height {
-                let out_y = (y as isize - radius as isize - 1).clamp(0, max_y) as usize;
-                let in_y = (y as isize + radius as isize).clamp(0, max_y) as usize;
-                let out_index = out_y * stride + x * 4;
-                let in_index = in_y * stride + x * 4;
-                let dest = y * stride + x * 4;
-                for c in 0..4 {
-                    sums[c] -= usize::from(tmp[out_index + c]);
-                    sums[c] += usize::from(tmp[in_index + c]);
-                    buffer[dest + c] = (sums[c] / kernel) as u8;
-                }
-            }
-        }
-    }
+) -> Option<Rect> {
+    glow::draw_text_glow(canvas, layout, x, y, metrics, shadow, blur)
 }
 
 fn text_metrics(
@@ -1584,7 +1458,9 @@ fn compute_breadcrumb_menu_layout(
     let width = (max_label_width + 2.0 * BREADCRUMB_MENU_PAD_X + 4.0)
         .clamp(min_width, max_width.max(min_width));
     let content_height = menu.entries.len() as f64 * BREADCRUMB_MENU_ROW_HEIGHT;
-    let max_inner = (BREADCRUMB_MENU_MAX_HEIGHT - 2.0 * BREADCRUMB_MENU_OUTER_PAD)
+    let max_inner = (BREADCRUMB_MENU_MAX_HEIGHT
+        - 2.0 * BREADCRUMB_MENU_OUTER_PAD
+        - 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y)
         .max(BREADCRUMB_MENU_ROW_HEIGHT);
     let viewport_height = content_height
         .min(max_inner)
@@ -1602,8 +1478,10 @@ fn compute_breadcrumb_menu_layout(
     } else {
         0.0
     };
-    let panel_height =
-        viewport_height + 2.0 * BREADCRUMB_MENU_OUTER_PAD + horizontal_scrollbar_band;
+    let panel_height = viewport_height
+        + 2.0 * BREADCRUMB_MENU_OUTER_PAD
+        + 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y
+        + horizontal_scrollbar_band;
     let mut x = arrow.x.floor();
     let mut y = (arrow.bottom() + BREADCRUMB_MENU_GAP).round();
     if y + panel_height > surface.bottom() - 4.0 {
@@ -1614,9 +1492,15 @@ fn compute_breadcrumb_menu_layout(
     x = x.clamp(4.0, max_x);
     y = y.clamp(4.0, max_y);
     let rect = Rect::new(x, y, width, panel_height);
-    let inner = Rect::new(
+    let content_clip = Rect::new(
         rect.x + BREADCRUMB_MENU_OUTER_PAD,
         rect.y + BREADCRUMB_MENU_OUTER_PAD,
+        inner_width,
+        viewport_height + 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y,
+    );
+    let inner = Rect::new(
+        rect.x + BREADCRUMB_MENU_OUTER_PAD,
+        rect.y + BREADCRUMB_MENU_OUTER_PAD + BREADCRUMB_MENU_GLOW_PAD_Y,
         inner_width,
         viewport_height,
     );
@@ -1657,6 +1541,7 @@ fn compute_breadcrumb_menu_layout(
     BreadcrumbMenuLayout {
         rect,
         inner,
+        content_clip,
         rows,
         content_height,
         viewport_height,
@@ -2398,7 +2283,7 @@ fn build_backdrop_blur(
     let radius = ((blur * scale).round() as usize)
         .max(1)
         .min((width.min(height) / 2).max(1) as usize);
-    blur_argb32(&mut region, width as usize, height as usize, radius, 3);
+    glow::blur_argb32(&mut region, width as usize, height as usize, radius, 3);
     let fill_alpha = fill.a.clamp(0.0, 1.0);
     let out_alpha = fill_alpha * 255.0;
     let max_channel = out_alpha;
@@ -2524,10 +2409,10 @@ fn draw_breadcrumb_menu(
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
-        menu_layout.inner.x,
-        menu_layout.inner.y,
-        menu_layout.inner.width.max(0.0),
-        menu_layout.inner.height.max(0.0),
+        menu_layout.content_clip.x,
+        menu_layout.content_clip.y,
+        menu_layout.content_clip.width.max(0.0),
+        menu_layout.content_clip.height.max(0.0),
     );
     cr.clip();
     for row in &menu_layout.rows {
@@ -2569,13 +2454,17 @@ fn draw_breadcrumb_menu(
         );
         if glow {
             let (x, y) = aligned_text_xy(label, &metrics, 0.0, 0.5);
-            let _ = cr.save();
-            cr.rectangle(
-                row.rect.x,
-                row.rect.y,
-                row.rect.width.max(0.0),
-                row.rect.height.max(0.0),
+            let padding = glow::glow_padding(HOVER_GLOW_BLUR);
+            let glow_clip = Rect::new(
+                (viewport.x - padding).max(menu_layout.content_clip.x),
+                menu_layout.content_clip.y,
+                ((viewport.right() + padding).min(menu_layout.content_clip.right())
+                    - (viewport.x - padding).max(menu_layout.content_clip.x))
+                .max(0.0),
+                menu_layout.content_clip.height,
             );
+            let _ = cr.save();
+            cr.rectangle(glow_clip.x, glow_clip.y, glow_clip.width, glow_clip.height);
             cr.clip();
             draw_text_shadow(
                 canvas,
@@ -2841,13 +2730,45 @@ fn draw_path_segments(
     if layout.path_scroll.right_indicator.is_some() {
         clip_right = (clip_right - PATH_INDICATOR_WIDTH).max(clip_left);
     }
-    cr.rectangle(
+    let strip = Rect::new(
         clip_left,
         layout.path_area.y,
         (clip_right - clip_left).max(0.0),
         layout.path_area.height,
     );
+    let glow_clip = glow::glow_clip_rect(strip, HOVER_GLOW_BLUR);
+    cr.rectangle(
+        glow_clip.x,
+        glow_clip.y,
+        glow_clip.width.max(0.0),
+        glow_clip.height.max(0.0),
+    );
     cr.clip();
+    let draw_text = |label: Rect, layout: &Layout, metrics: &LayoutMetrics, hovered: bool| {
+        if hovered {
+            let (x, y) = aligned_text_xy(label, metrics, 0.0, 0.5);
+            draw_text_shadow(
+                canvas,
+                layout,
+                x,
+                y,
+                metrics,
+                HOVER_GLOW_COLOUR,
+                HOVER_GLOW_BLUR,
+            );
+        }
+        let inner = canvas.context();
+        let _ = inner.save();
+        inner.rectangle(
+            strip.x,
+            strip.y,
+            strip.width.max(0.0),
+            strip.height.max(0.0),
+        );
+        inner.clip();
+        draw_aligned(canvas, label, layout, metrics, 0.0, 0.5);
+        let _ = inner.restore();
+    };
     for (index, segment) in layout.segments.iter().enumerate() {
         if segment.target.is_empty() {
             let hovered = window.hover_segment == Some(index);
@@ -2875,19 +2796,7 @@ fn draw_path_segments(
                 segment.rect.width,
                 HEADER_CONTENT_HEIGHT,
             );
-            if hovered {
-                draw_aligned_with_glow(
-                    canvas,
-                    label,
-                    &sep_layout,
-                    &metrics,
-                    0.0,
-                    0.5,
-                    Some((&sep_layout, &metrics)),
-                );
-            } else {
-                draw_aligned(canvas, label, &sep_layout, &metrics, 0.0, 0.5);
-            }
+            draw_text(label, &sep_layout, &metrics, hovered);
             continue;
         }
         let hovered = window.hover_segment == Some(index);
@@ -2910,19 +2819,7 @@ fn draw_path_segments(
             (segment.rect.width - 2.0 * PATH_PAD_X).max(0.0),
             PATH_CONTENT_HEIGHT,
         );
-        if hovered {
-            draw_aligned_with_glow(
-                canvas,
-                label,
-                &seg_layout,
-                &metrics,
-                0.0,
-                0.5,
-                Some((&seg_layout, &metrics)),
-            );
-        } else {
-            draw_aligned(canvas, label, &seg_layout, &metrics, 0.0, 0.5);
-        }
+        draw_text(label, &seg_layout, &metrics, hovered);
     }
     let _ = cr.restore();
     draw_path_edge_indicators(canvas, window, layout, ui_style);
@@ -3143,11 +3040,12 @@ fn draw_column_titles(
 ) {
     let header_cr = canvas.context();
     let _ = header_cr.save();
+    let header_clip = glow::glow_clip_rect(columns.header, HOVER_GLOW_BLUR);
     header_cr.rectangle(
-        columns.header.x,
-        columns.header.y,
-        columns.header.width.max(0.0),
-        columns.header.height,
+        header_clip.x,
+        header_clip.y,
+        header_clip.width.max(0.0),
+        header_clip.height.max(0.0),
     );
     header_cr.clip();
     let draw_title =
@@ -3159,10 +3057,6 @@ fn draw_column_titles(
                 (cell.width - border - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
                 (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
             );
-            let cr = canvas.context();
-            let _ = cr.save();
-            cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
-            cr.clip();
             let hovered = window.hover_column == Some(key);
             let colour = if hovered || sorted {
                 window.style.ink
@@ -3200,6 +3094,10 @@ fn draw_column_titles(
                     HOVER_GLOW_BLUR,
                 );
             }
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
+            cr.clip();
             draw_layout_hclip(canvas, title_x, y, &layout);
             if sorted {
                 draw_sort_indicator(canvas, indicator, window.order.ascending);
@@ -6526,10 +6424,25 @@ mod tests {
         let bottom = menu.rect.bottom() - menu.inner.bottom();
         let left = row.rect.x - menu.rect.x;
         let right = menu.rect.right() - row.rect.right();
-        assert_eq!(top, left);
-        assert_eq!(bottom, right);
+        assert_eq!(top, BREADCRUMB_MENU_OUTER_PAD + BREADCRUMB_MENU_GLOW_PAD_Y);
+        assert_eq!(
+            bottom,
+            BREADCRUMB_MENU_OUTER_PAD + BREADCRUMB_MENU_GLOW_PAD_Y
+        );
+        assert_eq!(left, BREADCRUMB_MENU_OUTER_PAD);
+        assert_eq!(right, BREADCRUMB_MENU_OUTER_PAD);
         assert_eq!(top, bottom);
-        assert_eq!(top, BREADCRUMB_MENU_OUTER_PAD);
+        assert_eq!(left, right);
+        assert_eq!(menu.content_clip.y, menu.rect.y + BREADCRUMB_MENU_OUTER_PAD);
+        assert_eq!(
+            menu.content_clip.height,
+            BREADCRUMB_MENU_ROW_HEIGHT + 2.0 * BREADCRUMB_MENU_GLOW_PAD_Y
+        );
+        let text_left = row.rect.x + BREADCRUMB_MENU_PAD_X - menu.rect.x;
+        let text_right =
+            menu.rect.right() - (row.rect.x + BREADCRUMB_MENU_PAD_X + menu.label_viewport_width);
+        assert_eq!(text_left, BREADCRUMB_MENU_OUTER_PAD + BREADCRUMB_MENU_PAD_X);
+        assert_eq!(text_left, text_right);
         assert_eq!(menu.rect.height, BREADCRUMB_MENU_ROW_HEIGHT + top + bottom);
         let shared_style = UiStyle::builtin();
         let palette = tinshell_ui::CardPalette::from_style(&shared_style);
@@ -6733,7 +6646,7 @@ mod tests {
         };
         let plain = make_window(None, None);
         let plain_image = render_rgba(&plain, 1.0);
-        let clip_radius = (0.5 * HOVER_GLOW_BLUR * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
+        let clip_radius = glow::glow_extent(HOVER_GLOW_BLUR);
         for (case, index) in [("first", 0usize), ("widest", 1usize), ("last", 2usize)] {
             for hovered in [false, true] {
                 let window = if hovered {
@@ -6769,60 +6682,59 @@ mod tests {
                     menu.label_viewport_width,
                     row.rect.height,
                 );
-                let (x, _) = aligned_text_xy(label_rect, &metrics, 0.0, 0.5);
+                let (x, y) = aligned_text_xy(label_rect, &metrics, 0.0, 0.5);
                 let ink_left = x + metrics.ink_x;
                 let ink_right = ink_left + metrics.ink_width;
+                let glow_bounds = glow::text_glow_bounds(x, y, &metrics, HOVER_GLOW_BLUR);
+                assert_eq!(clip_radius, glow::glow_extent(HOVER_GLOW_BLUR));
                 assert!(
-                    ink_left - clip_radius >= menu.inner.x - 0.001,
-                    "{case} hover={hovered} glow left {} clips inner {}",
-                    ink_left - clip_radius,
-                    menu.inner.x
+                    glow_bounds.x >= menu.content_clip.x - 0.001,
+                    "{case} hover={hovered} glow left {} clips {}",
+                    glow_bounds.x,
+                    menu.content_clip.x
                 );
                 assert!(
-                    ink_right + clip_radius <= menu.inner.right() + 0.001,
-                    "{case} hover={hovered} glow right {} clips inner {}",
-                    ink_right + clip_radius,
-                    menu.inner.right()
+                    glow_bounds.right() <= menu.content_clip.right() + 0.001,
+                    "{case} hover={hovered} glow right {} clips {}",
+                    glow_bounds.right(),
+                    menu.content_clip.right()
+                );
+                assert!(
+                    glow_bounds.y >= menu.content_clip.y - 0.001,
+                    "{case} hover={hovered} glow top {} clips {}",
+                    glow_bounds.y,
+                    menu.content_clip.y
+                );
+                assert!(
+                    glow_bounds.bottom() <= menu.content_clip.bottom() + 0.001,
+                    "{case} hover={hovered} glow bottom {} clips {}",
+                    glow_bounds.bottom(),
+                    menu.content_clip.bottom()
                 );
                 let active_image = render_rgba(&window, 1.0);
-                let mut left_glow = 0u32;
-                let mut right_glow = 0u32;
-                for y in row.rect.y as i32..row.rect.bottom() as i32 {
-                    for x in menu.rect.x as i32..ink_left.floor() as i32 {
-                        let before = pixel(&plain_image, x, y);
-                        let after = pixel(&active_image, x, y);
-                        for channel in 0..3 {
-                            let before = match channel {
-                                0 => before.0,
-                                1 => before.1,
-                                _ => before.2,
-                            };
-                            let after = match channel {
-                                0 => after.0,
-                                1 => after.1,
-                                _ => after.2,
-                            };
-                            left_glow = left_glow.max(u32::from(after.abs_diff(before)));
+                let max_diff = |x0: i32, x1: i32, y0: i32, y1: i32| -> u32 {
+                    let mut out = 0u32;
+                    for y in y0.max(0)..y1.max(0) {
+                        for x in x0.max(0)..x1.max(0) {
+                            let before = pixel(&plain_image, x, y);
+                            let after = pixel(&active_image, x, y);
+                            out = out.max(u32::from(after.0.abs_diff(before.0)));
+                            out = out.max(u32::from(after.1.abs_diff(before.1)));
+                            out = out.max(u32::from(after.2.abs_diff(before.2)));
                         }
                     }
-                    for x in ink_right.ceil() as i32..menu.rect.right() as i32 {
-                        let before = pixel(&plain_image, x, y);
-                        let after = pixel(&active_image, x, y);
-                        for channel in 0..3 {
-                            let before = match channel {
-                                0 => before.0,
-                                1 => before.1,
-                                _ => before.2,
-                            };
-                            let after = match channel {
-                                0 => after.0,
-                                1 => after.1,
-                                _ => after.2,
-                            };
-                            right_glow = right_glow.max(u32::from(after.abs_diff(before)));
-                        }
-                    }
-                }
+                    out
+                };
+                let clip_left = menu.content_clip.x.floor() as i32;
+                let clip_right = menu.content_clip.right().ceil() as i32;
+                let clip_top = menu.content_clip.y.floor() as i32;
+                let clip_bottom = menu.content_clip.bottom().ceil() as i32;
+                let row_top = row.rect.y.floor() as i32;
+                let row_bottom = row.rect.bottom().ceil() as i32;
+                let left_glow = max_diff(clip_left, ink_left.floor() as i32, row_top, row_bottom);
+                let right_glow = max_diff(ink_right.ceil() as i32, clip_right, row_top, row_bottom);
+                let top_glow = max_diff(clip_left, clip_right, clip_top, row_top);
+                let bottom_glow = max_diff(clip_left, clip_right, row_bottom, clip_bottom);
                 assert!(
                     left_glow > 0,
                     "{case} hover={hovered} paints glow in the left padding"
@@ -6830,6 +6742,14 @@ mod tests {
                 assert!(
                     right_glow > 0,
                     "{case} hover={hovered} paints glow in the right padding"
+                );
+                assert!(
+                    top_glow > 0,
+                    "{case} hover={hovered} paints glow in the top glow padding"
+                );
+                assert!(
+                    bottom_glow > 0,
+                    "{case} hover={hovered} paints glow in the bottom glow padding"
                 );
             }
         }
@@ -8151,7 +8071,7 @@ mod tests {
                 }
             }
         }
-        blur_argb32(&mut buffer, width, height, radius, 1);
+        glow::blur_argb32(&mut buffer, width, height, radius, 1);
         assert_eq!(buffer, reference);
     }
 }
