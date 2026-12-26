@@ -28,6 +28,12 @@ use crate::store;
 const DOUBLE_CLICK_MS: u64 = 400;
 /// Pointer travel allowed between the two clicks of a double click.
 const DOUBLE_CLICK_SLOP: f64 = 4.0;
+/// Frame cadence for pointer drag-selection auto-scroll.
+const DRAG_SCROLL_FRAME_MS: u64 = 16;
+/// Slowest drag-selection auto-scroll step in logical pixels per frame.
+const DRAG_SCROLL_MIN_STEP: f64 = 2.0;
+/// Fastest drag-selection auto-scroll step in logical pixels per frame.
+const DRAG_SCROLL_MAX_STEP: f64 = 24.0;
 
 /// Save-as prompt payload passed to the promptd input dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -254,6 +260,8 @@ pub struct NoteEditor {
     scrollbar_hovered: bool,
     saving_token: Option<u64>,
     drag_anchor: Option<usize>,
+    drag_pointer: Option<(f64, f64)>,
+    drag_scroll_deadline: Option<u64>,
     last_click: Option<(u64, f64, f64)>,
     blink_origin_ms: u64,
     context_menu: Option<TextEditMenuState>,
@@ -334,6 +342,8 @@ impl NoteEditor {
             scrollbar_hovered: false,
             saving_token: None,
             drag_anchor: None,
+            drag_pointer: None,
+            drag_scroll_deadline: None,
             last_click: None,
             blink_origin_ms: now_ms,
             context_menu: None,
@@ -846,6 +856,7 @@ impl NoteEditor {
     pub fn blur_text(&mut self) {
         self.focused = false;
         self.last_click = None;
+        self.end_drag_select();
     }
 
     /// Scroll the least amount that keeps the caret inside the viewport.
@@ -1035,6 +1046,7 @@ impl NoteEditor {
         if double_click {
             self.last_click = None;
             self.drag_anchor = None;
+            self.cancel_drag_scroll();
             match hit {
                 crate::render::NoteHit::Caret(index) => {
                     if let Some((start, end)) =
@@ -1057,6 +1069,8 @@ impl NoteEditor {
             return true;
         }
         self.last_click = Some((now_ms, x, y));
+        self.drag_pointer = Some((x, y));
+        self.drag_scroll_deadline = self.drag_scroll_due(style, width, height, now_ms);
         match hit {
             crate::render::NoteHit::Caret(index) => {
                 self.buffer.set_cursor(index);
@@ -1082,14 +1096,30 @@ impl NoteEditor {
         height: f64,
         x: f64,
         y: f64,
+        now_ms: u64,
     ) -> bool {
-        if self.torn {
+        if self.torn || self.drag_anchor.is_none() {
             return false;
         }
+        self.last_click = None;
+        self.drag_pointer = Some((x, y));
+        self.scroll_drag_step(style, width, height, now_ms);
+        let extended = self.extend_drag_selection(style, width, height, x, y);
+        self.drag_scroll_deadline = self.drag_scroll_due(style, width, height, now_ms);
+        extended
+    }
+
+    fn extend_drag_selection(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        x: f64,
+        y: f64,
+    ) -> bool {
         let Some(anchor) = self.drag_anchor else {
             return false;
         };
-        self.last_click = None;
         let Some(hit) =
             crate::render::editor_hit_test(self, style, width, height, self.scroll_offset, x, y)
         else {
@@ -1124,8 +1154,105 @@ impl NoteEditor {
         true
     }
 
+    fn drag_scroll_delta(
+        &self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> Option<f64> {
+        let (_, y) = self.drag_pointer?;
+        let viewport = crate::render::notes_viewport(style, width, height);
+        let overflow = if y < viewport.y {
+            viewport.y - y
+        } else if y >= viewport.bottom() {
+            y - viewport.bottom()
+        } else {
+            return None;
+        };
+        let step = (overflow * 0.5).clamp(DRAG_SCROLL_MIN_STEP, DRAG_SCROLL_MAX_STEP);
+        Some(if y < viewport.y { -step } else { step })
+    }
+
+    fn scroll_drag_step(
+        &mut self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        now_ms: u64,
+    ) -> bool {
+        let Some(delta) = self.drag_scroll_delta(style, width, height) else {
+            return false;
+        };
+        let (content_height, viewport_height) =
+            crate::render::editor_scroll_extent(self, style, width, height);
+        self.scroll_by_at(delta, content_height, viewport_height, now_ms)
+    }
+
+    fn drag_scroll_due(
+        &self,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let delta = self.drag_scroll_delta(style, width, height)?;
+        let (content_height, viewport_height) =
+            crate::render::editor_scroll_extent(self, style, width, height);
+        let max = (content_height - viewport_height).max(0.0);
+        let scroll = self.scroll_offset.clamp(0.0, max);
+        let can_scroll = if delta < 0.0 {
+            scroll > 0.0
+        } else {
+            scroll < max
+        };
+        can_scroll.then_some(now_ms.saturating_add(DRAG_SCROLL_FRAME_MS))
+    }
+
+    /// Next frame deadline while drag selection scrolls past an editor edge.
+    pub fn drag_scroll_deadline(&self) -> Option<u64> {
+        self.drag_scroll_deadline
+    }
+
+    /// Stop pending drag auto-scroll while keeping the selection anchor.
+    pub fn cancel_drag_scroll(&mut self) {
+        self.drag_pointer = None;
+        self.drag_scroll_deadline = None;
+    }
+
+    /// Advance one drag-selection auto-scroll frame and extend the selection.
+    pub fn advance_drag_scroll(
+        &mut self,
+        now_ms: u64,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> bool {
+        if self.torn {
+            return false;
+        }
+        let Some(deadline) = self.drag_scroll_deadline else {
+            return false;
+        };
+        if now_ms < deadline {
+            return false;
+        }
+        self.drag_scroll_deadline = None;
+        if self.drag_anchor.is_none() {
+            self.drag_pointer = None;
+            return false;
+        }
+        let changed = self.scroll_drag_step(style, width, height, now_ms);
+        if changed && let Some((x, y)) = self.drag_pointer {
+            self.extend_drag_selection(style, width, height, x, y);
+        }
+        self.drag_scroll_deadline = self.drag_scroll_due(style, width, height, now_ms);
+        changed
+    }
+
     pub fn end_drag_select(&mut self) -> bool {
-        self.drag_anchor.take().is_some()
+        let was_dragging = self.drag_anchor.take().is_some();
+        self.cancel_drag_scroll();
+        was_dragging
     }
 
     pub fn is_dragging_text(&self) -> bool {
@@ -1427,6 +1554,7 @@ impl NoteEditor {
     /// Flush pending edits and history on focus loss.
     pub fn focus_lost(&mut self, now_ms: u64, state: &mut NotesState, store: &ConfigStore) {
         self.focused = false;
+        self.end_drag_select();
         if self.torn {
             return;
         }

@@ -899,6 +899,11 @@ fn viewport_rects(width: f64, height: f64, padding: f64) -> (Rect, Rect) {
     (pad_rect, viewport)
 }
 
+/// Rectangular text viewport inside the card padding.
+pub(crate) fn notes_viewport(style: &NotesStyle, width: f64, height: f64) -> Rect {
+    viewport_rects(width, height, style.padding).1
+}
+
 /// Viewport handed to the shared notes scrollbar. The notes spec carries the
 /// canonical 8 px inset/margin; translating the viewport centres the thin rail
 /// in the right padding gutter so it never consumes text width.

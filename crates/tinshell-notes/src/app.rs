@@ -233,6 +233,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.reveal_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.drag_scroll_deadline() {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
         }
         if !self.save_as_inflight.is_empty() {
             let poll = self.now.saturating_add(16);
@@ -270,6 +273,9 @@ impl NotesApp {
             let _ = window
                 .editor
                 .advance_flick(now_ms, &style, window.width, window.height);
+            let _ = window
+                .editor
+                .advance_drag_scroll(now_ms, &style, window.width, window.height);
             let _ = window.editor.tick(now_ms, &mut self.state, &self.config);
             if window.frame.title() != window.editor.title() {
                 let title = window.editor.title().to_string();
@@ -1217,7 +1223,7 @@ impl WindowApplication for NotesApp {
                             if self.windows[index].editor.is_dragging_text() {
                                 self.windows[index]
                                     .editor
-                                    .drag_select_to(&style, width, height, *x, *y);
+                                    .drag_select_to(&style, width, height, *x, *y, self.now);
                                 self.windows[index].editor.reset_blink(self.now);
                             }
                         }
@@ -1225,6 +1231,7 @@ impl WindowApplication for NotesApp {
                             self.windows[index]
                                 .editor
                                 .set_scrollbar_pointer(false, self.now);
+                            self.windows[index].editor.end_drag_select();
                         }
                         PointerKind::Release(button) if *button == 0x110 => {
                             self.windows[index].editor.end_drag_select();
@@ -1559,6 +1566,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    struct StubHyprland;
+
+    impl HyprlandBridge for StubHyprland {
+        fn eval(&mut self, _code: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn clients(&mut self) -> Result<Vec<crate::session::HyprClient>, String> {
+            Ok(Vec::new())
+        }
+
+        fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn long_note_lines(count: usize) -> String {
+        (0..count)
+            .map(|index| format!("line {index} with enough words to fill the row"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn pointer_drag_selects_text_between_anchor_and_pointer() {
         let dir = scratch("drag");
@@ -1599,6 +1629,252 @@ mod tests {
         assert_eq!(
             app.editor_for(&path).unwrap().buffer().selection(),
             Some((3, 8))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_select_past_bottom_edge_autoscrolls_extends_selection_and_clamps() {
+        let dir = scratch("drag-bottom");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(StubHyprland));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let text = long_note_lines(80);
+        app.type_note_text(&path, &text, 1);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_cursor(0);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        app.set_now_ms(100);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let (width, height) = config::window_size(&app.config);
+        let viewport = crate::render::notes_viewport(&style, width, height);
+        let start_x = viewport.x + 24.0;
+        let start_y = viewport.y + 12.0;
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), start_x, start_y),
+        );
+        assert!(app.editor_for(&path).unwrap().is_dragging_text());
+        let anchor = app.editor_for(&path).unwrap().buffer().cursor();
+        let below_y = height + 48.0;
+        app.window_event(&path, &pointer_event(PointerKind::Motion, start_x, below_y));
+        let after_motion = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(after_motion > 0.0, "pointer motion past bottom scrolls");
+        let first_end = app
+            .editor_for(&path)
+            .unwrap()
+            .buffer()
+            .selection()
+            .map(|(_, end)| end)
+            .unwrap_or(anchor);
+        assert!(first_end > anchor);
+        let deadline = app
+            .editor_for(&path)
+            .unwrap()
+            .drag_scroll_deadline()
+            .expect("pending drag scroll frame");
+        assert_eq!(deadline, 116);
+        app.tick(deadline);
+        let after_tick = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(after_tick > after_motion);
+        let second_end = app
+            .editor_for(&path)
+            .unwrap()
+            .buffer()
+            .selection()
+            .map(|(_, end)| end)
+            .unwrap_or(anchor);
+        assert!(
+            second_end > first_end,
+            "selection extends as content scrolls"
+        );
+        let (content_height, viewport_height) = crate::render::editor_scroll_extent(
+            app.editor_for(&path).unwrap(),
+            &style,
+            width,
+            height,
+        );
+        let max_scroll = (content_height - viewport_height).max(0.0);
+        for _ in 0..1000 {
+            let Some(deadline) = app.editor_for(&path).unwrap().drag_scroll_deadline() else {
+                break;
+            };
+            app.tick(deadline);
+        }
+        let clamped = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(clamped <= max_scroll + 0.001);
+        assert!((clamped - max_scroll).abs() < 0.001);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_none()
+        );
+        app.tick(app.now_ms() + 100);
+        assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), clamped);
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Release(0x110), start_x, below_y),
+        );
+        assert!(!app.editor_for(&path).unwrap().is_dragging_text());
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .buffer()
+                .selection()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_select_past_top_edge_autoscrolls_up_and_clamps_to_zero() {
+        let dir = scratch("drag-top");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(StubHyprland));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let text = long_note_lines(80);
+        app.type_note_text(&path, &text, 1);
+        app.set_now_ms(200);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let (width, height) = config::window_size(&app.config);
+        let viewport = crate::render::notes_viewport(&style, width, height);
+        let (content_height, viewport_height) = crate::render::editor_scroll_extent(
+            app.editor_for(&path).unwrap(),
+            &style,
+            width,
+            height,
+        );
+        let max_scroll = (content_height - viewport_height).max(0.0);
+        assert!(max_scroll > 0.0);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .set_scroll_offset(max_scroll);
+        let x = viewport.x + 24.0;
+        let start_y = viewport.bottom() - 12.0;
+        app.window_event(&path, &pointer_event(PointerKind::Press(0x110), x, start_y));
+        let anchor = app.editor_for(&path).unwrap().buffer().cursor();
+        let above_y = -40.0;
+        app.window_event(&path, &pointer_event(PointerKind::Motion, x, above_y));
+        let after_motion = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(after_motion < max_scroll);
+        for _ in 0..1000 {
+            let Some(deadline) = app.editor_for(&path).unwrap().drag_scroll_deadline() else {
+                break;
+            };
+            app.tick(deadline);
+        }
+        assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), 0.0);
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_none()
+        );
+        let selection = app.editor_for(&path).unwrap().buffer().selection();
+        assert!(selection.is_some_and(|(start, end)| start < anchor && end == anchor));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn drag_autoscroll_stops_on_release_leave_blur_and_inside_motion() {
+        let dir = scratch("drag-stop");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.set_hyprland(Box::new(StubHyprland));
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        app.type_note_text(&path, &long_note_lines(80), 1);
+        app.editor_for_mut(&path)
+            .unwrap()
+            .buffer_mut()
+            .set_cursor(0);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        app.set_now_ms(300);
+        let style = crate::style::NotesStyle::from_store(&app.config);
+        let (width, height) = config::window_size(&app.config);
+        let viewport = crate::render::notes_viewport(&style, width, height);
+        let x = viewport.x + 24.0;
+        let inside_y = viewport.y + 20.0;
+        let below_y = height + 40.0;
+
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), x, inside_y),
+        );
+        app.window_event(&path, &pointer_event(PointerKind::Motion, x, below_y));
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_some()
+        );
+        app.window_event(&path, &pointer_event(PointerKind::Motion, x, inside_y));
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_none()
+        );
+        let inside_scroll = app.editor_for(&path).unwrap().scroll_offset();
+        app.tick(app.now_ms() + 100);
+        assert_eq!(
+            app.editor_for(&path).unwrap().scroll_offset(),
+            inside_scroll
+        );
+
+        app.window_event(&path, &pointer_event(PointerKind::Motion, x, below_y));
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_some()
+        );
+        app.window_event(&path, &pointer_event(PointerKind::Leave, 0.0, 0.0));
+        assert!(!app.editor_for(&path).unwrap().is_dragging_text());
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_none()
+        );
+        let left_scroll = app.editor_for(&path).unwrap().scroll_offset();
+        app.tick(app.now_ms() + 100);
+        assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), left_scroll);
+
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), x, inside_y),
+        );
+        app.window_event(&path, &pointer_event(PointerKind::Motion, x, below_y));
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_some()
+        );
+        app.window_event(
+            &path,
+            &WindowEvent::Focus {
+                window: tinshell_app::WindowId(1),
+                focused: false,
+            },
+        );
+        assert!(!app.editor_for(&path).unwrap().is_dragging_text());
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .drag_scroll_deadline()
+                .is_none()
+        );
+        let blurred_scroll = app.editor_for(&path).unwrap().scroll_offset();
+        app.tick(app.now_ms() + 100);
+        assert_eq!(
+            app.editor_for(&path).unwrap().scroll_offset(),
+            blurred_scroll
         );
         let _ = std::fs::remove_dir_all(dir);
     }
