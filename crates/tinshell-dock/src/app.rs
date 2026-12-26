@@ -64,16 +64,35 @@ impl MenuKind {
 }
 
 /// Centred menu shell state.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MenuState {
     pub open: Option<MenuKind>,
     pub panel_rect: Option<Rect>,
     pub hovered_row: Option<usize>,
     pub hovered_eye_row: Option<usize>,
     pub scroll: f64,
+    pub scrollbar: tinshell_ui::scroll::Scrollbar,
     pub capture_video: bool,
     pub edit: Option<crate::menu::MenuEdit>,
     pub text_drag: Option<crate::menu::MenuTextDrag>,
+}
+
+impl Default for MenuState {
+    fn default() -> Self {
+        Self {
+            open: None,
+            panel_rect: None,
+            hovered_row: None,
+            hovered_eye_row: None,
+            scroll: 0.0,
+            scrollbar: tinshell_ui::scroll::Scrollbar::new(
+                tinshell_ui::scroll::ScrollbarSpec::dock_menu(),
+            ),
+            capture_video: false,
+            edit: None,
+            text_drag: None,
+        }
+    }
 }
 
 impl MenuState {
@@ -93,6 +112,8 @@ impl MenuState {
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.scroll = 0.0;
+        self.scrollbar =
+            tinshell_ui::scroll::Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
         self.capture_video = false;
         self.edit = None;
         self.text_drag = None;
@@ -105,6 +126,8 @@ impl MenuState {
         self.hovered_row = None;
         self.hovered_eye_row = None;
         self.scroll = 0.0;
+        self.scrollbar =
+            tinshell_ui::scroll::Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
         self.capture_video = false;
         self.edit = None;
         self.text_drag = None;
@@ -1193,6 +1216,8 @@ impl DockApp {
         self.config_generation.hash(&mut hasher);
         if kind != MenuKind::ScreengrabCapture {
             hash_f64(&mut hasher, self.menus.scroll);
+            hash_f64(&mut hasher, self.menus.scrollbar.factor());
+            hash_f64(&mut hasher, self.menus.scrollbar.opacity());
             if let Some(model) = self.live_menu_model() {
                 model.painted_fingerprint().hash(&mut hasher);
             }
@@ -2771,7 +2796,7 @@ impl ConfigApp for DockApp {
     }
 }
 
-const MENU_CLOSED_FINGERPRINT: u64 = 0x6d65_6e75_2d63_6c6f;
+pub(crate) const MENU_CLOSED_FINGERPRINT: u64 = 0x6d65_6e75_2d63_6c6f;
 const CORNER_FINGERPRINT: u64 = 0x636f_726e_6572_0001;
 
 fn hash_f64<H: Hasher>(hasher: &mut H, value: f64) {

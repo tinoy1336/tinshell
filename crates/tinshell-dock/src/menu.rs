@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use cairo::{FontSlant, FontWeight};
 use tinshell_draw::{Canvas, Paint, Rect, TextStyle};
+use tinshell_ui::scroll::{ScrollState, Scrollbar};
 use tinshell_ui::{HeadlessSurface, RenderTarget, TextBuffer, UiError};
 
 use crate::config::{ConfigColour, DockConfig};
@@ -1147,6 +1148,19 @@ pub(crate) fn shell_menu_panel(config: &DockConfig, rows: &[Row]) -> Result<Rect
     ))
 }
 
+pub(crate) fn menu_scroll_state(rows: &[Row], panel: Rect, scroll: f64) -> ScrollState {
+    let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
+    let content = rows.len() as f64 * ROW_HEIGHT;
+    let mut state = ScrollState::new(content, inner_h);
+    state.scroll_to(scroll);
+    state
+}
+
+pub(crate) fn menu_scrollbar_overflows(rows: &[Row], panel: Rect) -> bool {
+    let inner_h = (panel.height - 2.0 * MENU_PAD).max(0.0);
+    rows.len() as f64 * ROW_HEIGHT > inner_h
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_shell_menu_content_rotated(
     canvas: &Canvas,
@@ -1156,6 +1170,7 @@ pub(crate) fn draw_shell_menu_content_rotated(
     scroll: f64,
     clip_runs: bool,
     spinner_angle: f64,
+    scrollbar: &Scrollbar,
 ) {
     let menu = &config.appearance.menu;
     fill_rounded(
@@ -1180,6 +1195,7 @@ pub(crate) fn draw_shell_menu_content_rotated(
         draw_row(canvas, config, row_rect, row, clip_runs, spinner_angle);
     }
     let _ = cr.restore();
+    scrollbar.paint(canvas, panel, &menu_scroll_state(rows, panel, scroll));
 }
 
 fn draw_capture_overlay_oriented(canvas: &Canvas, config: &DockConfig, width: f64, height: f64) {
@@ -2230,10 +2246,20 @@ pub(crate) fn render_menu_surface_in(
     scroll: f64,
     scale: f64,
     spinner_angle: f64,
+    scrollbar: &Scrollbar,
 ) -> Result<cairo::ImageSurface, UiError> {
     let target = RenderTarget::new(SHELL_WIDTH, SHELL_HEIGHT, scale);
     HeadlessSurface::render(target, |canvas| {
-        draw_shell_menu_content_rotated(canvas, config, rows, panel, scroll, false, spinner_angle);
+        draw_shell_menu_content_rotated(
+            canvas,
+            config,
+            rows,
+            panel,
+            scroll,
+            false,
+            spinner_angle,
+            scrollbar,
+        );
     })
 }
 
@@ -2247,7 +2273,16 @@ pub(crate) fn render_menu_surface_rotated(
     spinner_angle: f64,
 ) -> Result<cairo::ImageSurface, UiError> {
     let panel = shell_menu_panel(config, rows)?;
-    render_menu_surface_in(config, rows, panel, scroll, scale, spinner_angle)
+    let scrollbar = Scrollbar::new(tinshell_ui::scroll::ScrollbarSpec::dock_menu());
+    render_menu_surface_in(
+        config,
+        rows,
+        panel,
+        scroll,
+        scale,
+        spinner_angle,
+        &scrollbar,
+    )
 }
 
 #[cfg(test)]
@@ -2433,7 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_dock_menus_paint_no_scrollbar_thumb_and_keep_scrolling() {
+    fn overflowing_dock_menus_paint_shared_scrollbar_thumb_and_keep_scrolling() {
         let config = DockConfig::default();
         let cases = [
             (
@@ -2456,7 +2491,7 @@ mod tests {
             );
             let panel = shell_menu_panel(&config, &rows).unwrap();
             let clip_top = panel.y + MENU_PAD;
-            let gutter_x = panel.x + panel.width - MENU_PAD - 1.0;
+            let gutter_x = panel.x + panel.width - 8.0 - 1.0;
             let top = render_menu_surface_rotated(&config, &rows, 0.0, 2.0, 0.0).unwrap();
             let scrolled = render_menu_surface_rotated(&config, &rows, 40.0, 2.0, 0.0).unwrap();
             let (width, height, top_pixels) = surface_rgba(&top);
@@ -2482,12 +2517,91 @@ mod tests {
                 ]
             };
             let thumb_location = sample(&top_pixels, gutter_x, clip_top + 70.0);
-            let below_thumb = sample(&top_pixels, gutter_x, clip_top + 200.0);
-            assert_eq!(
+            let below_thumb = sample(&top_pixels, gutter_x, clip_top + 235.0);
+            assert_ne!(
                 thumb_location, below_thumb,
-                "{name} gutter keeps the panel background with no painted thumb"
+                "{name} painted a scrollbar thumb in the gutter"
+            );
+            let scrolled_thumb_top = sample(&scrolled_pixels, gutter_x, clip_top + 10.0);
+            assert_ne!(
+                scrolled_thumb_top, thumb_location,
+                "{name} scrollbar thumb moves with scroll"
             );
         }
+    }
+
+    #[test]
+    fn dock_menu_scrollbar_hides_when_fitting_and_thumb_tracks_scroll() {
+        let config = DockConfig::default();
+        let fitting = wifi_menu_model(
+            &config,
+            &WifiMenuView {
+                enabled: true,
+                networks: vec![WifiNet {
+                    ssid: "Home".into(),
+                    signal: 70,
+                    security: "wpa".into(),
+                    in_use: true,
+                }],
+                scanned: true,
+                ..WifiMenuView::default()
+            },
+            None,
+        )
+        .rows;
+        let fitting_panel = shell_menu_panel(&config, &fitting).unwrap();
+        let fitting_state = menu_scroll_state(&fitting, fitting_panel, 0.0);
+        let spec = tinshell_ui::scroll::ScrollbarSpec::dock_menu();
+        assert_eq!(
+            spec.visibility,
+            tinshell_ui::scroll::ScrollbarVisibility::OverflowOnly
+        );
+        assert!(!spec.retractible);
+        assert!(!spec.interactive);
+        let scrollbar = Scrollbar::new(spec);
+        assert!(scrollbar.next_deadline_ms(0.0, 60.0).is_none());
+        assert!(
+            scrollbar.layout(fitting_panel, &fitting_state).is_none(),
+            "scrollbar hidden when menu content fits"
+        );
+        assert!(!menu_scrollbar_overflows(&fitting, fitting_panel));
+        let fitting_frame = render_menu_surface_rotated(&config, &fitting, 0.0, 2.0, 0.0).unwrap();
+        let (width, _, pixels) = surface_rgba(&fitting_frame);
+        let gutter_x = ((fitting_panel.x + fitting_panel.width - 8.0 - 1.0) * 2.0).round() as usize;
+        let clip_top = ((fitting_panel.y + MENU_PAD) * 2.0).round() as usize;
+        let sample = |pixels: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let index = (y * width as usize + x) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        let top = sample(&pixels, gutter_x, clip_top + 10);
+        let bottom = sample(&pixels, gutter_x, clip_top + 40);
+        assert_eq!(top, bottom, "fitting menu paints no scrollbar thumb");
+
+        let rows = long_wifi_view();
+        let rows = wifi_menu_model(&config, &rows, None).rows;
+        let panel = shell_menu_panel(&config, &rows).unwrap();
+        assert!(menu_scrollbar_overflows(&rows, panel));
+        let top_state = menu_scroll_state(&rows, panel, 0.0);
+        let mid_state = menu_scroll_state(&rows, panel, top_state.max_offset() / 2.0);
+        let max_state = menu_scroll_state(&rows, panel, top_state.max_offset());
+        let top_layout = scrollbar
+            .layout(panel, &top_state)
+            .expect("overflow scrollbar visible");
+        let mid_layout = scrollbar.layout(panel, &mid_state).unwrap();
+        let max_layout = scrollbar.layout(panel, &max_state).unwrap();
+        assert_eq!(top_layout.thumb.y, panel.y + MENU_PAD);
+        assert!(mid_layout.thumb.y > top_layout.thumb.y);
+        assert!(max_layout.thumb.y > mid_layout.thumb.y);
+        assert!((max_layout.thumb.bottom() - (panel.bottom() - MENU_PAD)).abs() <= 0.001);
+        assert_eq!(top_layout.thumb.height, mid_layout.thumb.height);
+        assert_eq!(top_layout.thumb.height, max_layout.thumb.height);
+        assert!(top_layout.thumb.x >= panel.x + MENU_PAD);
+        assert!(top_layout.thumb.right() <= panel.right() - 8.0 + 0.001);
     }
 
     #[test]

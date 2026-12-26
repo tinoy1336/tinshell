@@ -1333,9 +1333,12 @@ Dock and applets:
   menu closes; hover routing still updates the hovered applet and closing the
   menu clears the stale hover target and pointer sample so the next motion
   opens it without a leave and re-enter.
-- Dock menus scroll with the wheel without painting a scrollbar track or thumb,
-  and their right-hand values align on one logical advance edge across status
-  labels and inline entries. The menu layer stays a fixed centred
+- Dock menus scroll with the wheel and paint the shared
+  `ScrollbarSpec::dock_menu` overflow-only proximity thumb in the gutter without
+  a track or overlay cue; the spec is non-interactive so clicks and wheel
+  routing stay on row hit geometry and fitting or closed menus stay idle. Their
+  right-hand values align on one logical advance edge across status labels and
+  inline entries. The menu layer stays a fixed centred
   `MenuShellGeometry` shell; open menus paint their measured panel inside it
   and sync the panel input region, and closed or empty menus clear the input
   region. Panel sync updates the input region and `window_content_generation`

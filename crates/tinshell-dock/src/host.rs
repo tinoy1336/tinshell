@@ -228,6 +228,7 @@ impl WindowApplication for DockApp {
                     self.menus.scroll,
                     scale,
                     model.spinner_angle,
+                    &self.menus.scrollbar,
                 )
                 .map_err(|error| error.to_string());
             }
@@ -1095,6 +1096,43 @@ impl DockApp {
         crate::menu::menu_row_width(&self.typed_config, rows_len, panel)
     }
 
+    fn update_menu_scrollbar_pointer(
+        &mut self,
+        rows: &[crate::menu::Row],
+        panel: tinshell_draw::Rect,
+        x: f64,
+        y: f64,
+        pointer: bool,
+        now: f64,
+    ) {
+        let overflow = crate::menu::menu_scrollbar_overflows(rows, panel);
+        let hover = self.menus.scrollbar.hover_rect(panel);
+        let near = pointer
+            && overflow
+            && x >= hover.x
+            && x <= hover.right()
+            && y >= hover.y
+            && y <= hover.bottom();
+        self.menus.scrollbar.set_pointer(near, near, now);
+    }
+
+    fn menu_scrollbar_enabled(&self) -> bool {
+        self.menus.open.is_some_and(|kind| {
+            kind != crate::app::MenuKind::ScreengrabCapture && self.menus.panel_rect.is_some()
+        })
+    }
+
+    fn tick_menu_scrollbar(&mut self, now: f64) -> bool {
+        if !self.menu_scrollbar_enabled() {
+            return false;
+        }
+        let factor = self.menus.scrollbar.factor();
+        let opacity = self.menus.scrollbar.opacity();
+        self.menus.scrollbar.tick(now);
+        (self.menus.scrollbar.factor() - factor).abs() > f64::EPSILON
+            || (self.menus.scrollbar.opacity() - opacity).abs() > f64::EPSILON
+    }
+
     /// Resolve the hovered row and eye hover for a menu point.
     fn update_menu_hover(
         &mut self,
@@ -1375,6 +1413,7 @@ impl DockApp {
         let pointer = matches!(source, InputSource::Pointer);
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
+                self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 if let Some(drag) = self.menus.text_drag {
                     self.drag_menu_text_row(drag, &rows, panel, x);
@@ -1385,16 +1424,20 @@ impl DockApp {
                 self.menus.hovered_row = None;
                 self.menus.hovered_eye_row = None;
                 self.menus.text_drag = None;
+                self.menus.scrollbar.set_pointer(false, false, now);
                 self.refresh_live_samples();
             }
             PointerKind::Axis { dy, .. } => {
                 let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
                 let max_scroll = (content - inner_h).max(0.0);
                 self.menus.scroll = (self.menus.scroll + dy).clamp(0.0, max_scroll);
+                self.menus.scrollbar.note_activity(now);
+                self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 self.refresh_live_samples();
             }
             PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                self.update_menu_scrollbar_pointer(&rows, panel, x, y, pointer, now);
                 let row_at = self.update_menu_hover(&rows, panel, x, y, pointer, now);
                 let mut handled = false;
                 if let Some(index) = row_at {
@@ -1446,7 +1489,14 @@ impl DockApp {
             crate::menu::shell_menu_panel(&self.typed_config, &model.rows).ok()
         };
         if self.menus.panel_rect != panel {
+            let overflowing =
+                panel.is_some_and(|rect| crate::menu::menu_scrollbar_overflows(&model.rows, rect));
             self.menus.panel_rect = panel;
+            if !overflowing {
+                self.menus.scrollbar = tinshell_ui::scroll::Scrollbar::new(
+                    tinshell_ui::scroll::ScrollbarSpec::dock_menu(),
+                );
+            }
             self.scene_dirty = true;
             self.bindings_revision = self.bindings_revision.wrapping_add(1);
         }
@@ -2176,6 +2226,14 @@ impl DockApp {
         {
             push(deadline.ceil().max(0.0) as u64);
         }
+        if self.menu_scrollbar_enabled()
+            && let Some(deadline) = self
+                .menus
+                .scrollbar
+                .next_deadline_ms(now, self.typed_config.timing.framerate)
+        {
+            push(deadline.ceil().max(0.0) as u64);
+        }
         earliest
     }
 
@@ -2238,6 +2296,7 @@ impl DockApp {
         let recording_before = self.models.screengrab.recording;
         let backend_changed = self.poll_backend(now_ms);
         let menu_changed = self.poll_open_menu(now_ms);
+        let menu_scrollbar_changed = self.tick_menu_scrollbar(now);
         let live_tick = {
             let config = &self.typed_config;
             self.live.tick(now, config)
@@ -2327,6 +2386,7 @@ impl DockApp {
             || self.scene_dirty
             || backend_changed
             || menu_changed
+            || menu_scrollbar_changed
             || capture_changed
             || live_commits_changed
             || actions_changed
@@ -8408,7 +8468,7 @@ mod tests {
     }
 
     #[test]
-    fn overflowing_menus_scroll_by_wheel_without_painted_or_hover_scrollbar() {
+    fn overflowing_menus_scroll_by_wheel_and_paint_animated_scrollbar() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut wifi = long_wifi_menu_app("menu-wheel-wifi");
         let mut bluetooth = app("menu-wheel-bluetooth");
@@ -8435,6 +8495,10 @@ mod tests {
         settings.register_window(WindowId(9), DockWindowRole::Menu);
 
         for app in [&mut wifi, &mut bluetooth, &mut settings] {
+            app.backend_poll_deadlines
+                .insert("wifiMenu".to_string(), u64::MAX / 2);
+            app.backend_poll_deadlines
+                .insert("bluetoothMenu".to_string(), u64::MAX / 2);
             app.refresh_live_samples();
             let model = app.live_menu_model().expect("menu model");
             assert!(model.rows.len() > app.typed_config.appearance.menu.max_rows);
@@ -8446,12 +8510,46 @@ mod tests {
             menu_motion(app, right - 1.0, clip_top + 20.0, 1_000);
             assert_eq!(
                 app.menu_fingerprint, fingerprint,
-                "gutter hover repaints nothing"
+                "proximity starts the 160 ms transition before the first frame"
+            );
+            let deadline = app
+                .menus
+                .scrollbar
+                .next_deadline_ms(1_000.0, app.typed_config.timing.framerate)
+                .expect("scrollbar frame deadline");
+            assert!(
+                deadline > 1_000.0 && deadline <= 1_032.0,
+                "deadline {deadline}"
+            );
+            let host_deadline = app.next_deadline_ms().expect("host deadline");
+            assert!(host_deadline <= deadline.ceil() as u64);
+            app.tick(deadline.ceil() as u64);
+            assert!(app.menus.scrollbar.factor() > 0.0);
+            let widened = render_menu_frame(app, 2.0);
+            assert_ne!(widened, before, "proximity widens the painted scrollbar");
+            app.tick(1_200);
+            assert!(app.menus.scrollbar.factor() >= 0.999);
+            assert!(
+                app.menus
+                    .scrollbar
+                    .next_deadline_ms(1_200.0, app.typed_config.timing.framerate)
+                    .is_none(),
+                "settled scrollbar schedules no idle frames"
+            );
+            let state = crate::menu::menu_scroll_state(&model.rows, panel, app.menus.scroll);
+            let layout = app
+                .menus
+                .scrollbar
+                .layout(panel, &state)
+                .expect("overflow scrollbar visible");
+            let thumb_mid = tinshell_draw::Point::new(
+                layout.thumb.x + layout.thumb.width / 2.0,
+                layout.thumb.y + layout.thumb.height / 2.0,
             );
             assert_eq!(
-                render_menu_frame(app, 2.0),
-                before,
-                "gutter hover paints no scrollbar"
+                app.menus.scrollbar.hit_test(panel, &state, thumb_mid),
+                None,
+                "shared dock menu scrollbar stays visual-only"
             );
             app.handle_window_event(
                 &WindowEvent::Pointer {
@@ -8461,15 +8559,90 @@ mod tests {
                     x: panel.x + crate::menu::MENU_PAD + 40.0,
                     y: clip_top + 20.0,
                 },
-                1_100,
+                1_300,
             );
             assert!(app.menus.scroll > 0.0, "wheel scrolls the overflowing menu");
+            app.tick(1_500);
+            assert!(app.menus.scrollbar.factor() <= 0.001);
+            assert!(
+                app.menus
+                    .scrollbar
+                    .next_deadline_ms(1_500.0, app.typed_config.timing.framerate)
+                    .is_none(),
+                "idle open menu schedules no scrollbar frames"
+            );
             assert_ne!(
                 render_menu_frame(app, 2.0),
-                before,
-                "wheel scroll changes the painted rows"
+                widened,
+                "wheel scroll changes the painted rows and thumb"
             );
+            menu_leave(app, 1_500);
+            app.tick(1_660);
+            assert!(app.menus.scrollbar.factor() <= 0.001);
         }
+    }
+
+    #[test]
+    fn dock_menu_scrollbar_never_intercepts_item_clicks_and_closed_menu_stays_idle() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = app("menu-scrollbar-hit");
+        app.backend = fake_menu_backend(&calls);
+        app.menus.open = Some(MenuKind::ScreengrabSettings);
+        app.sync_open_menu_panel();
+        app.register_window(WindowId(9), DockWindowRole::Menu);
+        app.refresh_live_samples();
+        let model = app.live_menu_model().expect("settings model");
+        let panel = crate::menu::shell_menu_panel(&app.typed_config, &model.rows).unwrap();
+        let mut target = None;
+        for (index, binding) in model.bindings.iter().enumerate().take(3) {
+            if binding.body.is_some() || binding.trailing.is_some() {
+                target = Some(index);
+                break;
+            }
+        }
+        let index = target.expect("clickable row near the top");
+        let (_row_x, y) = menu_row_point(&app, index);
+        let click_x = panel.right() - 12.0;
+        menu_motion(&mut app, click_x, y, 1_000);
+        app.tick(1_200);
+        assert!(app.menus.scrollbar.factor() >= 0.999);
+        let state = crate::menu::menu_scroll_state(&model.rows, panel, app.menus.scroll);
+        let layout = app
+            .menus
+            .scrollbar
+            .layout(panel, &state)
+            .expect("overflow scrollbar visible");
+        let click_point = tinshell_draw::Point::new(click_x, y);
+        assert!(
+            click_point.x >= layout.thumb.x
+                && click_point.x <= layout.thumb.right()
+                && click_point.y >= layout.thumb.y
+                && click_point.y <= layout.thumb.bottom(),
+            "click point overlaps the wide thumb: {click_point:?} {layout:?}"
+        );
+        assert!(
+            app.menus
+                .scrollbar
+                .hit_test(panel, &state, click_point)
+                .is_none()
+        );
+        menu_press(&mut app, click_x, y, 1_220);
+        assert_eq!(app.menus.hovered_row, Some(index));
+        assert!(
+            app.menus.edit.is_some(),
+            "row click behind the visual scrollbar still reaches the item"
+        );
+        app.menus.close();
+        app.refresh_live_samples();
+        let closed_fp = app.menu_fingerprint;
+        assert_eq!(closed_fp, crate::app::MENU_CLOSED_FINGERPRINT);
+        assert!(!app.menus.scrollbar.is_animating());
+        assert_eq!(app.menus.scrollbar.factor(), 0.0);
+        assert!(!app.menu_scrollbar_enabled());
+        app.tick(1_400);
+        app.tick(1_416);
+        assert_eq!(app.menu_fingerprint, closed_fp);
+        assert_eq!(app.menus.scrollbar.factor(), 0.0);
     }
 
     #[test]
