@@ -1,6 +1,7 @@
 //! Pointer and scroll routing for prompt dialog frames.
 
 use tinshell_draw::{Paint, Point, Rect};
+use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{HitMap, TextEditMenu, TextEditMenuTheme, UiStyle};
 use tinshell_window::{InputRegion, RectI};
 
@@ -189,6 +190,7 @@ impl DialogState {
 
     /// Route a click at a logical point.
     pub fn click(&mut self, point: Point, now_ms: u64) -> StateStep {
+        self.choice_flick.cancel();
         if !self.visible || self.validating || self.locked {
             return StateStep::None;
         }
@@ -262,11 +264,100 @@ impl DialogState {
         {
             return false;
         }
+        self.scroll_list_by(dy).abs() > f64::EPSILON
+    }
+
+    fn scroll_list_by(&mut self, dy: f64) -> f64 {
+        if !self.visible || self.validating || self.locked {
+            return 0.0;
+        }
+        let layout = self.layout();
+        let Some(list) = layout.list else {
+            return 0.0;
+        };
         let max_scroll = (layout.list_content - list.height).max(0.0);
         let next = (self.choice_scroll + dy).clamp(0.0, max_scroll);
-        let changed = (next - self.choice_scroll).abs() > f64::EPSILON;
+        let applied = next - self.choice_scroll;
         self.choice_scroll = next;
-        changed
+        applied
+    }
+
+    /// Feed one axis input to the command or choice list. Wheel notches stay
+    /// stepwise while touchpad gestures build velocity for a kinetic glide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flick_scroll(
+        &mut self,
+        point: Point,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+    ) -> bool {
+        if !self.visible || self.validating || self.locked {
+            self.choice_flick.cancel();
+            return false;
+        }
+        let layout = self.layout();
+        let Some(list) = layout.list else {
+            self.choice_flick.cancel();
+            return false;
+        };
+        if point.x < list.x
+            || point.x >= list.right()
+            || point.y < list.y
+            || point.y >= list.bottom()
+        {
+            self.choice_flick.cancel();
+            return false;
+        }
+        self.choice_flick.input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            let _ = self.scroll_list_by(dy);
+        }
+        true
+    }
+
+    /// Advance one kinetic frame on the command or choice list.
+    pub fn advance_choice_flick(&mut self, now_ms: u64) -> bool {
+        if !self.choice_flick.is_active() {
+            return false;
+        }
+        if !self.visible || self.validating || self.locked {
+            self.choice_flick.cancel();
+            return false;
+        }
+        let layout = self.layout();
+        let Some(list) = layout.list else {
+            self.choice_flick.cancel();
+            return false;
+        };
+        let max_scroll = (layout.list_content - list.height).max(0.0);
+        let mut offset = self.choice_scroll.clamp(0.0, max_scroll);
+        let before = offset;
+        let _ = self.choice_flick.advance(now_ms as f64, |_dx, dy| {
+            let next = (offset + dy).clamp(0.0, max_scroll);
+            let applied = next - offset;
+            offset = next;
+            (0.0, applied)
+        });
+        if (offset - before).abs() <= f64::EPSILON {
+            return false;
+        }
+        self.choice_scroll = offset;
+        true
+    }
+
+    /// Next kinetic frame or gesture-release deadline.
+    pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.choice_flick
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
+    }
+
+    /// Cancel an active kinetic glide on the command or choice list.
+    pub fn cancel_choice_flick(&mut self) {
+        self.choice_flick.cancel();
     }
 }
 

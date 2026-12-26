@@ -8,10 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cairo::{ImageSurface, LinearGradient};
-use tinshell_app::PointerKind;
+use tinshell_app::{AxisSource, PointerKind};
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Canvas, CornerRadii, Paint, Rect, TextStyle, TextStyleWeight};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::scroll::{FlickScroll, ScrollSource};
 use tinshell_ui::{
     HeadlessSurface, Key, Modifiers, RenderTarget, TextAlign, TextInput, UiError, UiStyle,
     draw_text,
@@ -371,6 +372,8 @@ pub struct SaveAsDialog {
     pub selected: Option<usize>,
     pub list_focus: bool,
     pub scroll: usize,
+    flick: FlickScroll,
+    flick_px: f64,
     pub error: Option<String>,
     width: f64,
     height: f64,
@@ -422,6 +425,8 @@ impl SaveAsDialog {
             selected: None,
             list_focus: false,
             scroll: 0,
+            flick: FlickScroll::new(),
+            flick_px: 0.0,
             error: None,
             width: SAVE_AS_WIDTH,
             height: SAVE_AS_HEIGHT,
@@ -463,6 +468,83 @@ impl SaveAsDialog {
         self.entries = read_entries(&self.directory);
         self.selected = None;
         self.scroll = 0;
+        self.cancel_flick();
+    }
+
+    fn visible_rows(&self) -> usize {
+        let layout = save_layout(self.width, self.height);
+        (layout.list.height / ROW_HEIGHT).floor().max(1.0) as usize
+    }
+
+    /// Largest row offset the list viewport allows.
+    pub fn max_scroll(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_sub(self.visible_rows().max(1))
+    }
+
+    fn apply_wheel_step(&mut self, dy: f64) {
+        let visible = self.visible_rows();
+        let step = tinshell_ui::scroll::wheel_rows(dy, ROW_HEIGHT) as isize;
+        let next = self.scroll as isize + step;
+        self.scroll = next.max(0) as usize;
+        self.clamp_scroll(visible);
+    }
+
+    fn apply_flick_rows(&mut self) -> bool {
+        let steps = (self.flick_px / ROW_HEIGHT).trunc() as isize;
+        if steps == 0 {
+            return false;
+        }
+        self.flick_px -= steps as f64 * ROW_HEIGHT;
+        let visible = self.visible_rows();
+        let next = self.scroll as isize + steps;
+        self.scroll = next.max(0) as usize;
+        self.clamp_scroll(visible);
+        true
+    }
+
+    fn touchpad_scroll(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+    ) -> bool {
+        self.flick.input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            self.flick_px += dy;
+            return self.apply_flick_rows();
+        }
+        false
+    }
+
+    /// Advance one kinetic frame over the dialog row list.
+    pub fn advance_flick(&mut self, now_ms: u64) -> bool {
+        if !self.flick.is_active() {
+            return false;
+        }
+        let mut residual = self.flick_px;
+        let _ = self.flick.advance(now_ms as f64, |_dx, dy| {
+            residual += dy;
+            (0.0, dy)
+        });
+        self.flick_px = residual;
+        self.apply_flick_rows()
+    }
+
+    /// Cancel an active kinetic glide and drop any partial row travel.
+    pub fn cancel_flick(&mut self) {
+        self.flick.cancel();
+        self.flick_px = 0.0;
+    }
+
+    /// Next kinetic frame or gesture-release deadline for the row list.
+    pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.flick
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
     }
 
     fn go_up(&mut self) {
@@ -526,6 +608,7 @@ impl SaveAsDialog {
     }
 
     pub fn handle_key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> SaveAsAction {
+        self.cancel_flick();
         self.last_click = None;
         let _ = now_ms;
         match key {
@@ -669,6 +752,9 @@ impl SaveAsDialog {
         y: f64,
         now_ms: u64,
     ) -> SaveAsAction {
+        if matches!(kind, PointerKind::Press(_)) {
+            self.cancel_flick();
+        }
         match kind {
             PointerKind::Press(button) if button == PRIMARY_BUTTON => {
                 self.pressed = self.hit(x, y);
@@ -746,12 +832,26 @@ impl SaveAsDialog {
                 }
             }
             PointerKind::Axis { dy, .. } if dy != 0.0 => {
-                let layout = save_layout(self.width, self.height);
-                let visible = (layout.list.height / ROW_HEIGHT).floor().max(1.0) as usize;
-                let step = tinshell_ui::scroll::wheel_rows(dy, ROW_HEIGHT) as isize;
-                let next = self.scroll as isize + step;
-                self.scroll = next.max(0) as usize;
-                self.clamp_scroll(visible);
+                self.cancel_flick();
+                self.apply_wheel_step(dy);
+                SaveAsAction::None
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                let source = map_axis_source(source);
+                if source.is_touchpad() {
+                    let _ = self.touchpad_scroll(dx, dy, source, stop, timestamp_ms);
+                } else {
+                    self.cancel_flick();
+                    if dy != 0.0 {
+                        self.apply_wheel_step(dy);
+                    }
+                }
                 SaveAsAction::None
             }
             _ => SaveAsAction::None,
@@ -1235,6 +1335,15 @@ fn draw_save_dialog(canvas: &Canvas, dialog: &SaveAsDialog, layout: &SaveLayout,
         let mut error_style = TextStyle::new(12.0, Paint::new(0.90, 0.33, 0.33, 1.0));
         error_style.family = font.to_string();
         let _ = draw_text(canvas, layout.error, error, &error_style, TextAlign::Left);
+    }
+}
+
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
     }
 }
 

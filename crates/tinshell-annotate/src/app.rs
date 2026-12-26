@@ -12,13 +12,14 @@ use tinshell_app::session::{
     WindowGeometry, WindowRecord, WindowSession, path_exists, run_bounded,
 };
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, LazyAppSpec, OutputEvent, OutputInfo,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, LazyAppSpec, OutputEvent, OutputInfo,
     PointerKind, Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding,
     WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_log::{Logger, Sink};
 use tinshell_paths::{Deployment, Paths};
+use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::WindowAppId;
 
@@ -41,6 +42,15 @@ const SESSION_POLL_MS: u64 = 2000;
 struct PendingPlacement {
     editor_id: u64,
     slot: usize,
+}
+
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
+    }
 }
 
 fn parse_workspaces(raw: &str) -> Vec<PlacementWorkspace> {
@@ -263,6 +273,16 @@ impl AnnotateApp {
         {
             next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
         }
+        for editor in &self.editors {
+            if let Some(deadline) = editor.flick_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+            }
+        }
+        for dialog in &self.save_dialogs {
+            if let Some(deadline) = dialog.flick_deadline_ms(self.now_ms) {
+                next = Some(next.map_or(deadline, |current: u64| current.min(deadline)));
+            }
+        }
         next
     }
 
@@ -456,6 +476,13 @@ impl AnnotateApp {
     /// Drive debounced snapshots and compositor geometry polling.
     pub fn tick(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        for editor in &mut self.editors {
+            let (width, _) = editor.mapped_size(&self.config);
+            editor.advance_flick(now_ms, width);
+        }
+        for dialog in &mut self.save_dialogs {
+            dialog.advance_flick(now_ms);
+        }
         self.placement
             .set_config(PlacementConfig::new(self.app_id(), "annotate-restore"));
         let tick = self.placement.tick(
@@ -968,6 +995,20 @@ impl AnnotateApp {
         else {
             return;
         };
+        if matches!(
+            event,
+            WindowEvent::Key { pressed: true, .. }
+                | WindowEvent::Pointer {
+                    kind: PointerKind::Press(_),
+                    ..
+                }
+                | WindowEvent::Touch {
+                    phase: tinshell_app::TouchPhase::Down,
+                    ..
+                }
+        ) {
+            self.save_dialogs[index].cancel_flick();
+        }
         let action = match event {
             WindowEvent::Configure { width, height, .. } => {
                 self.save_dialogs[index].configure(*width, *height);
@@ -1254,6 +1295,20 @@ impl WindowApplication for AnnotateApp {
             return;
         };
         self.mark_session_dirty();
+        if matches!(
+            event,
+            WindowEvent::Key { pressed: true, .. }
+                | WindowEvent::Pointer {
+                    kind: PointerKind::Press(_),
+                    ..
+                }
+                | WindowEvent::Touch {
+                    phase: tinshell_app::TouchPhase::Down,
+                    ..
+                }
+        ) {
+            self.editors[index].cancel_flick();
+        }
         match event {
             WindowEvent::Configure { width, height, .. } => {
                 self.editors[index].configure(*width, *height);
@@ -1378,8 +1433,25 @@ impl WindowApplication for AnnotateApp {
                             self.apply_editor_action(id, action);
                         }
                     }
-                    PointerKind::Axis { dy, .. } | PointerKind::ScrollAxis { dy, .. } => {
+                    PointerKind::Axis { dy, .. } => {
+                        self.editors[index].cancel_flick();
                         self.editors[index].scroll_tools(*dy, width);
+                    }
+                    PointerKind::ScrollAxis {
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    } => {
+                        self.editors[index].flick_scroll_tools(
+                            *dx,
+                            *dy,
+                            map_axis_source(*source),
+                            *stop,
+                            *timestamp_ms,
+                            width,
+                        );
                     }
                     PointerKind::Press(_) | PointerKind::Release(_) => {}
                 }
@@ -2247,6 +2319,155 @@ mod tests {
         assert_eq!(app.save_dialogs[0].scroll, 4);
         app.window_event(&key, &wheel(-15.0));
         assert_eq!(app.save_dialogs[0].scroll, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn flick_pointer(dy: f64, stop: bool, timestamp_ms: u64, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: tinshell_app::AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: tinshell_app::InputSource::Pointer,
+            x,
+            y,
+        }
+    }
+
+    fn start_flick(app: &mut AnnotateApp, key: &str, base: u64, x: f64, y: f64, dy: f64) {
+        app.window_event(key, &flick_pointer(dy, false, base, x, y));
+        app.window_event(key, &flick_pointer(dy, false, base + 16, x, y));
+        app.window_event(key, &flick_pointer(0.0, true, base + 32, x, y));
+    }
+
+    #[test]
+    fn touchpad_flick_glides_annotate_tools_and_wheel_press_key_cancel() {
+        let dir = scratch("tools-flick");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let id = app.open_empty();
+        let key = format!("annotate-{id}");
+        app.window_event(
+            &key,
+            &WindowEvent::Configure {
+                window: tinshell_app::WindowId(1),
+                width: 520,
+                height: 450,
+            },
+        );
+        assert_eq!(crate::layout::clamp_tools_scroll(0.0, 520.0), (0.0, 19.0));
+        start_flick(&mut app, &key, 100, 10.0, 60.0, 3.0);
+        let immediate = app.editor(id).unwrap().tools_scroll;
+        assert!(immediate > 0.0 && immediate < 19.0);
+        assert!(app.next_deadline_ms().is_some());
+        app.tick(149);
+        let glided = app.editor(id).unwrap().tools_scroll;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        let mut now = 149;
+        for _ in 0..200 {
+            now += 16;
+            app.tick(now);
+        }
+        let settled = app.editor(id).unwrap().tools_scroll;
+        assert!(settled <= 19.0 + 1e-6);
+
+        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 10.0, 60.0),
+        );
+        assert_eq!(app.editor(id).unwrap().tools_scroll, 15.0);
+
+        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        start_flick(&mut app, &key, 300, 10.0, 60.0, 3.0);
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 10.0, 60.0),
+        );
+        let wheeled = app.editor(id).unwrap().tools_scroll;
+        app.tick(500);
+        assert_eq!(app.editor(id).unwrap().tools_scroll, wheeled);
+
+        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        start_flick(&mut app, &key, 700, 10.0, 60.0, 3.0);
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), 10.0, 60.0));
+        let pressed = app.editor(id).unwrap().tools_scroll;
+        app.tick(900);
+        assert_eq!(app.editor(id).unwrap().tools_scroll, pressed);
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), 10.0, 60.0));
+
+        app.editor_mut(id).unwrap().tools_scroll = 0.0;
+        start_flick(&mut app, &key, 1_100, 10.0, 60.0, 3.0);
+        app.window_event(&key, &key_event("", Some(0xfe63)));
+        let keyed = app.editor(id).unwrap().tools_scroll;
+        app.tick(1_300);
+        assert_eq!(app.editor(id).unwrap().tools_scroll, keyed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_flick_glides_save_as_rows_and_wheel_press_key_cancel() {
+        let dir = scratch("save-flick");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let images = dir.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        for index in 0..40 {
+            std::fs::write(images.join(format!("row-{index:02}.txt")), b"x").unwrap();
+        }
+        let image = fixture(&images, "shot.png");
+        let id = app.open_resolved(&image);
+        assert!(app.open_save_as_dialog(id));
+        let key = format!("annotate-save-{id}");
+        start_flick(&mut app, &key, 100, 300.0, 200.0, 20.0);
+        let immediate = app.save_dialogs[0].scroll;
+        assert!(immediate > 0);
+        assert!(app.next_deadline_ms().is_some());
+        app.tick(149);
+        let glided = app.save_dialogs[0].scroll;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        for step in 1..200 {
+            app.tick(149 + step * 16);
+        }
+        let max = app.save_dialogs[0].max_scroll();
+        assert!(app.save_dialogs[0].scroll <= max);
+
+        app.save_dialogs[0].scroll = 0;
+        app.window_event(
+            &key,
+            &pointer(PointerKind::Axis { dx: 0.0, dy: 15.0 }, 300.0, 200.0),
+        );
+        assert_eq!(app.save_dialogs[0].scroll, 1);
+
+        app.save_dialogs[0].scroll = 0;
+        start_flick(&mut app, &key, 300, 300.0, 200.0, 20.0);
+        let row = app.save_dialogs[0]
+            .row_point(app.save_dialogs[0].scroll)
+            .unwrap();
+        app.window_event(&key, &pointer(PointerKind::Press(0x110), row.0, row.1));
+        let pressed = app.save_dialogs[0].scroll;
+        app.tick(500);
+        assert_eq!(app.save_dialogs[0].scroll, pressed);
+        app.window_event(&key, &pointer(PointerKind::Release(0x110), row.0, row.1));
+
+        app.save_dialogs[0].scroll = 0;
+        start_flick(&mut app, &key, 700, 300.0, 200.0, 20.0);
+        app.window_event(
+            &key,
+            &WindowEvent::Key {
+                window: tinshell_app::WindowId(1),
+                keycode: 0,
+                keysym: Some(0xffe1),
+                utf8: None,
+                pressed: true,
+                modifiers: tinshell_app::KeyModifiers::default(),
+            },
+        );
+        let keyed = app.save_dialogs[0].scroll;
+        app.tick(900);
+        assert_eq!(app.save_dialogs[0].scroll, keyed);
         let _ = std::fs::remove_dir_all(dir);
     }
 

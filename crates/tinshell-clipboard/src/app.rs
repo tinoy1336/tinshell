@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cairo::ImageSurface;
 use serde_json::{Value, json};
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service, ServiceHooks,
-    WindowApplication, WindowBinding, WindowEvent, register_config_commands,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, KeyModifiers, PointerKind, Service,
+    ServiceHooks, WindowApplication, WindowBinding, WindowEvent, register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::Deployment;
+use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{Key, Modifiers};
 use tinshell_window::{
     Anchors, KeyboardInteractivity, Layer, LayerNamespace, LayerSurfaceSpec, SurfaceDimension,
@@ -351,7 +352,17 @@ impl ClipboardApp {
             let deadline = monotonic_now_ms.saturating_add(remaining);
             due = Some(due.map_or(deadline, |current| current.min(deadline)));
         }
+        if self.picker.visible
+            && let Some(flick_due) = self.picker.flick_deadline_ms(monotonic_now_ms, 60.0)
+        {
+            due = Some(due.map_or(flick_due, |current| current.min(flick_due)));
+        }
         due
+    }
+
+    /// Advance one kinetic frame of the picker list.
+    pub fn advance_flick(&mut self, monotonic_now_ms: u64, wall_now_ms: i64) -> bool {
+        self.picker.advance_flick(monotonic_now_ms, wall_now_ms)
     }
 
     fn poll_hook(&mut self, clock: CaptureClock) {
@@ -414,8 +425,9 @@ impl ClipboardApp {
             .with_deadline(move |app| {
                 app.next_deadline_ms(deadline_state.get(), crate::time::now_ms())
             })
-            .with_tick(move |_, now_ms| {
+            .with_tick(move |app: &mut ClipboardApp, now_ms| {
                 last_tick_ms.set(now_ms);
+                app.advance_flick(now_ms, crate::time::now_ms());
             })
     }
 
@@ -522,6 +534,7 @@ impl ClipboardApp {
                 if !self.picker.visible {
                     return false;
                 }
+                self.picker.cancel_flick();
                 let Some(key) = key_from_event(*keysym, utf8.as_deref()) else {
                     return false;
                 };
@@ -547,6 +560,9 @@ impl ClipboardApp {
     ) -> bool {
         if !self.picker.visible {
             return false;
+        }
+        if matches!(kind, PointerKind::Press(_)) {
+            self.picker.cancel_flick();
         }
         let layout = self.picker_layout(now_ms);
         self.picker
@@ -675,8 +691,20 @@ impl ClipboardApp {
                 self.query_dragging = false;
                 false
             }
-            PointerKind::Axis { dy, .. } => self.picker.scroll_by_at(dy, now_ms),
-            PointerKind::ScrollAxis { dy, .. } => self.picker.scroll_by_at(dy, now_ms),
+            PointerKind::Axis { dy, .. } => {
+                self.picker
+                    .flick_input(0.0, dy, ScrollSource::Wheel, false, 0, now_ms)
+            }
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                self.picker
+                    .flick_input(dx, dy, map_axis_source(source), stop, timestamp_ms, now_ms)
+            }
         }
     }
 
@@ -828,6 +856,15 @@ impl ConfigApp for ClipboardApp {
 
     fn config_store_mut(&mut self) -> &mut ConfigStore {
         &mut self.config
+    }
+}
+
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
     }
 }
 
@@ -2841,6 +2878,198 @@ esac
             ),
             tinshell_ui::CursorRole::Default
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_fractional_drag_tracks_raw_deltas_and_coasts_monotonically() {
+        let (dir, mut app) = scrollable_picker_app("picker-flick-timeline", 40);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let layout = app.picker_layout(1_000);
+        assert!(layout.scroll.max_offset() > 100.0);
+        let x = layout.rows_viewport.x + 20.0;
+        let y = layout.rows_viewport.y + 20.0;
+        let frame_delta = 2.5;
+        let mut raw = 0.0;
+        let mut timestamp = 1_000u64;
+        for _ in 0..10 {
+            assert!(app.handle_picker_pointer(
+                PointerKind::ScrollAxis {
+                    dx: 0.0,
+                    dy: frame_delta,
+                    source: AxisSource::Finger,
+                    stop: false,
+                    timestamp_ms: timestamp,
+                },
+                x,
+                y,
+                &mut writer,
+                &mut preview,
+                1_000 + timestamp as i64,
+            ));
+            raw += frame_delta;
+            assert!(
+                (app.picker.scroll.offset - raw).abs() < 1e-9,
+                "picker drag {} != raw {raw}",
+                app.picker.scroll.offset
+            );
+            timestamp += 16;
+        }
+        let release = timestamp + 8;
+        let _ = app.handle_picker_pointer(
+            PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy: 0.0,
+                source: AxisSource::Finger,
+                stop: true,
+                timestamp_ms: release,
+            },
+            x,
+            y,
+            &mut writer,
+            &mut preview,
+            1_000 + release as i64,
+        );
+        let at_lift = app.picker.scroll.offset;
+        assert!((at_lift - raw).abs() < 1e-9, "stop frame moved picker");
+        let mut steps = Vec::new();
+        let mut now = release;
+        let mut previous = at_lift;
+        while app.picker.flick.is_active() && steps.len() <= 300 {
+            let Some(deadline) = app.picker.flick_deadline_ms(now, 60.0) else {
+                break;
+            };
+            if deadline <= now {
+                break;
+            }
+            now = deadline;
+            app.advance_flick(now, 1_000_000 + now as i64);
+            let offset = app.picker.scroll.offset;
+            steps.push(offset - previous);
+            previous = offset;
+        }
+        assert!(steps.len() > 4, "picker coast too fast: {steps:?}");
+        let per_frame = (frame_delta / 16.0) * (1000.0 / 60.0);
+        assert!(steps[0] > 0.0 && steps[0] <= per_frame + 1e-6);
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-9,
+                "picker coast accelerated: {pair:?}"
+            );
+        }
+        assert!(!app.picker.flick.is_active());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_flick_glides_picker_and_wheel_press_and_key_cancel() {
+        let (dir, mut app) = scrollable_picker_app("picker-flick", 40);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let layout = app.picker_layout(1_000);
+        let max_offset = layout.scroll.max_offset();
+        assert!(max_offset > 100.0);
+        let x = layout.rows_viewport.x + 20.0;
+        let y = layout.rows_viewport.y + 20.0;
+        let start_glide = |app: &mut ClipboardApp,
+                           writer: &mut StubWriter,
+                           preview: &mut StubPreviewHost,
+                           base: u64| {
+            for (offset, stop) in [(0, false), (16, false), (32, true)] {
+                app.handle_picker_pointer(
+                    PointerKind::ScrollAxis {
+                        dx: 0.0,
+                        dy: if stop { 0.0 } else { 50.0 },
+                        source: AxisSource::Finger,
+                        stop,
+                        timestamp_ms: base + offset,
+                    },
+                    x,
+                    y,
+                    writer,
+                    preview,
+                    1_000 + base as i64,
+                );
+            }
+        };
+        start_glide(&mut app, &mut writer, &mut preview, 100);
+        let immediate = app.picker.scroll.offset;
+        assert!(immediate > 0.0, "immediate offset {immediate}");
+        assert!(app.next_deadline_ms(132, 1_000_132).is_some());
+        assert!(app.advance_flick(149, 1_000_149));
+        let mut now = 149;
+        let mut frames = 0;
+        while app.picker.flick.is_active() && frames < 300 {
+            let Some(due) = app.picker.flick_deadline_ms(now, 60.0) else {
+                break;
+            };
+            if due <= now {
+                break;
+            }
+            now = due;
+            app.advance_flick(now, 1_000_000 + now as i64);
+            frames += 1;
+        }
+        assert!(!app.picker.flick.is_active());
+        let glided = app.picker.scroll.offset;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        assert!(glided <= max_offset + 1e-6);
+        assert_eq!(app.picker.flick_deadline_ms(now, 60.0), None);
+
+        app.picker.scroll.scroll_to(0.0);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Axis { dx: 0.0, dy: 15.0 },
+            x,
+            y,
+            &mut writer,
+            &mut preview,
+            2_000
+        ));
+        assert_eq!(app.picker.scroll.offset, 15.0);
+        assert!(!app.picker.flick.is_active());
+        app.advance_flick(now + 100, 2_100);
+        assert_eq!(app.picker.scroll.offset, 15.0);
+
+        app.picker.scroll.scroll_to(0.0);
+        start_glide(&mut app, &mut writer, &mut preview, 300);
+        assert!(app.picker.flick.is_active());
+        let layout = app.picker_layout(2_400);
+        let entry = layout.entry_rect;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            entry.x + entry.width / 2.0,
+            entry.y + entry.height / 2.0,
+            &mut writer,
+            &mut preview,
+            2_400
+        ));
+        let pressed = app.picker.scroll.offset;
+        app.advance_flick(2_500, 2_500);
+        assert_eq!(app.picker.scroll.offset, pressed);
+        let _ = app.handle_picker_pointer(
+            PointerKind::Release(BTN_LEFT),
+            entry.x + entry.width / 2.0,
+            entry.y + entry.height / 2.0,
+            &mut writer,
+            &mut preview,
+            2_510,
+        );
+
+        start_glide(&mut app, &mut writer, &mut preview, 400);
+        assert!(app.picker.flick.is_active());
+        let key = WindowEvent::Key {
+            window: tinshell_app::WindowId(1),
+            keycode: 0,
+            keysym: Some(0xff54),
+            utf8: None,
+            pressed: true,
+            modifiers: KeyModifiers::default(),
+        };
+        assert!(app.handle_window_event(&key, &mut writer, &mut preview, 3_000));
+        let keyed = app.picker.scroll.offset;
+        app.advance_flick(3_100, 3_100);
+        assert_eq!(app.picker.scroll.offset, keyed);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -10,7 +10,9 @@ use tinshell_draw::{
 };
 use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
-use tinshell_ui::scroll::{ScrollState, Scrollbar, ScrollbarHit, ScrollbarLayout, ScrollbarSpec};
+use tinshell_ui::scroll::{
+    FlickScroll, ScrollSource, ScrollState, Scrollbar, ScrollbarHit, ScrollbarLayout, ScrollbarSpec,
+};
 use tinshell_ui::{HeadlessSurface, RenderTarget, SystemTextClipboard, TextInput, UiError};
 
 use crate::capture::{CaptureBackend, LiveBackend};
@@ -223,6 +225,7 @@ pub struct PickerState {
     pub selected: Option<usize>,
     pub selected_id: Option<String>,
     pub scroll: ScrollState,
+    pub flick: FlickScroll,
     pub scrollbar: Scrollbar,
     pub hovered_row: Option<usize>,
     pub hovered_control: Option<(usize, RowControl)>,
@@ -240,6 +243,7 @@ impl Default for PickerState {
             selected: None,
             selected_id: None,
             scroll: ScrollState::default(),
+            flick: FlickScroll::new(),
             scrollbar: Scrollbar::new(picker_scrollbar_spec()),
             hovered_row: None,
             hovered_control: None,
@@ -334,6 +338,53 @@ impl PickerState {
             self.note_scrollbar_activity(now_ms);
         }
         changed
+    }
+
+    /// Record one axis input and apply its immediate delta. Wheel input stays
+    /// stepwise; touchpad input samples velocity for a kinetic glide.
+    pub fn flick_input(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+        wall_now_ms: i64,
+    ) -> bool {
+        self.flick.input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            self.scroll_by_at(dy, wall_now_ms)
+        } else {
+            false
+        }
+    }
+
+    /// Advance one kinetic frame against the rows viewport bounds.
+    pub fn advance_flick(&mut self, now_ms: u64, wall_now_ms: i64) -> bool {
+        if !self.flick.is_active() {
+            return false;
+        }
+        let before = self.scroll.offset;
+        let _ = self
+            .flick
+            .advance_scroll_state(&mut self.scroll, now_ms as f64);
+        let changed = (self.scroll.offset - before).abs() > f64::EPSILON;
+        if changed {
+            self.note_scrollbar_activity(wall_now_ms);
+        }
+        changed
+    }
+
+    /// Cancel an active kinetic glide.
+    pub fn cancel_flick(&mut self) {
+        self.flick.cancel();
+    }
+
+    /// Next kinetic frame or gesture-release deadline.
+    pub fn flick_deadline_ms(&self, now_ms: u64, framerate: f64) -> Option<u64> {
+        self.flick
+            .next_deadline_ms(now_ms as f64, framerate)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
     }
 
     /// Sync content and viewport bounds from a freshly computed layout.
@@ -434,6 +485,7 @@ impl PickerState {
         self.hovered_row = None;
         self.hovered_control = None;
         self.scrollbar = Scrollbar::new(picker_scrollbar_spec());
+        self.flick.cancel();
         self.focused_control = None;
         self.refresh_rows(store, Some(0));
         self.visible = true;
@@ -446,6 +498,7 @@ impl PickerState {
         self.hovered_control = None;
         self.focused_control = None;
         self.scrollbar = Scrollbar::new(picker_scrollbar_spec());
+        self.flick.cancel();
     }
 
     pub fn toggle(&mut self, store: &ClipboardStore) {

@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
-use tinshell_app::{KeyModifiers, PointerKind, WindowEvent};
+use tinshell_app::{AxisSource, KeyModifiers, PointerKind, WindowEvent};
 use tinshell_draw::Point;
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::scroll::ScrollSource;
 
 use crate::dialog::{
     ApprovePayload, ApproveResult, ChoicePayload, ConfirmPayload, FormPayload, PromptRequest,
@@ -143,6 +144,15 @@ pub fn map_modifiers(modifiers: &KeyModifiers) -> Modifiers {
         ctrl: modifiers.ctrl,
         alt: modifiers.alt,
         super_key: modifiers.super_key,
+    }
+}
+
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
     }
 }
 
@@ -322,6 +332,7 @@ impl PromptBackend for LivePromptBackend {
                 if !*pressed {
                     return false;
                 }
+                self.controller.state_mut().cancel_choice_flick();
                 let mapped = map_modifiers(modifiers);
                 let plain = !mapped.ctrl && !mapped.alt && !mapped.super_key;
                 if plain
@@ -352,11 +363,13 @@ impl PromptBackend for LivePromptBackend {
                         true
                     }
                     PointerKind::Press(button) if *button == PRIMARY_POINTER_BUTTON => {
+                        self.controller.state_mut().cancel_choice_flick();
                         self.controller.state_mut().pointer_move(point);
                         let result = self.controller.click(point, now_ms);
                         self.record(result)
                     }
                     PointerKind::Press(button) if *button == 0x111 || *button == 3 => {
+                        self.controller.state_mut().cancel_choice_flick();
                         self.controller.state_mut().pointer_move(point);
                         self.controller.state_mut().secondary_click(point)
                     }
@@ -366,8 +379,32 @@ impl PromptBackend for LivePromptBackend {
                     }
                     PointerKind::Axis { dy, .. } if *dy != 0.0 => {
                         self.controller.state_mut().pointer_move(point);
-                        let _ = self.controller.scroll(point, *dy);
+                        let _ = self.controller.state_mut().flick_scroll(
+                            point,
+                            0.0,
+                            *dy,
+                            ScrollSource::Wheel,
+                            false,
+                            now_ms,
+                        );
                         true
+                    }
+                    PointerKind::ScrollAxis {
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    } => {
+                        self.controller.state_mut().pointer_move(point);
+                        self.controller.state_mut().flick_scroll(
+                            point,
+                            *dx,
+                            *dy,
+                            map_axis_source(*source),
+                            *stop,
+                            *timestamp_ms,
+                        )
                     }
                     _ => false,
                 }
@@ -377,6 +414,7 @@ impl PromptBackend for LivePromptBackend {
                 let point = Point::new(*x, *y);
                 match phase {
                     TouchPhase::Down => {
+                        self.controller.state_mut().cancel_choice_flick();
                         self.controller.state_mut().pointer_move(point);
                         true
                     }
@@ -1012,6 +1050,154 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn open_scrolling_choice(backend: &mut LivePromptBackend) -> (Point, f64) {
+        let options = (0..40).map(|index| format!("option {index}")).collect();
+        assert_eq!(
+            backend
+                .choice(ChoicePayload {
+                    title: "Pick".into(),
+                    body: None,
+                    options,
+                })
+                .unwrap(),
+            BackendStep::Pending
+        );
+        let state = backend.window_state().unwrap();
+        let layout = state.layout();
+        let list = layout.list.expect("choice list");
+        (
+            Point::new(list.x + 5.0, list.y + 5.0),
+            (layout.list_content - list.height).max(0.0),
+        )
+    }
+
+    fn scroll_choice_event(point: Point, kind: PointerKind) -> WindowEvent {
+        WindowEvent::Pointer {
+            window: WindowId(1),
+            kind,
+            source: tinshell_app::InputSource::Pointer,
+            x: point.x,
+            y: point.y,
+        }
+    }
+
+    #[test]
+    fn touchpad_flick_glides_choice_scroll_and_wheel_stays_discrete() {
+        let dir = temp_dir("choice-flick");
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(BackgroundDispatcher::new()),
+            dir.clone(),
+        );
+        let (point, max_scroll) = open_scrolling_choice(&mut backend);
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| {
+            scroll_choice_event(
+                point,
+                PointerKind::ScrollAxis {
+                    dx: 0.0,
+                    dy,
+                    source: AxisSource::Finger,
+                    stop,
+                    timestamp_ms,
+                },
+            )
+        };
+        assert!(backend.handle_window_event(&touchpad(50.0, false, 100), 100));
+        assert!(backend.handle_window_event(&touchpad(50.0, false, 116), 116));
+        let immediate = backend.window_state().unwrap().choice_scroll;
+        assert!(immediate > 0.0, "immediate offset {immediate}");
+        assert!(backend.handle_window_event(&touchpad(0.0, true, 132), 132));
+        backend.note_rendered();
+        assert!(backend.next_deadline_ms().is_some());
+        let mut now = 132;
+        for _ in 0..200 {
+            backend.note_rendered();
+            let Some(due) = backend.next_deadline_ms() else {
+                break;
+            };
+            now = due;
+            backend.tick(now).unwrap();
+        }
+        let glided = backend.window_state().unwrap().choice_scroll;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        assert!(glided <= max_scroll + 1e-6);
+
+        let before = glided;
+        assert!(backend.handle_window_event(
+            &scroll_choice_event(point, PointerKind::Axis { dx: 0.0, dy: 15.0 },),
+            now + 100,
+        ));
+        let stepped = backend.window_state().unwrap().choice_scroll;
+        assert!((stepped - before - 15.0).abs() < 1e-6);
+        backend.tick(now + 116).unwrap();
+        assert_eq!(backend.window_state().unwrap().choice_scroll, stepped);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn press_and_key_cancel_choice_flick_and_clamped_list_stops() {
+        let dir = temp_dir("choice-flick-cancel");
+        let mut backend = LivePromptBackend::with_dispatcher(
+            DialogState::with_home(dir.clone()),
+            Box::new(BackgroundDispatcher::new()),
+            dir.clone(),
+        );
+        let (point, _) = open_scrolling_choice(&mut backend);
+        let start_glide = |backend: &mut LivePromptBackend, base: u64| {
+            for (offset, stop) in [(0, false), (16, false), (32, true)] {
+                backend.handle_window_event(
+                    &scroll_choice_event(
+                        point,
+                        PointerKind::ScrollAxis {
+                            dx: 0.0,
+                            dy: if stop { 0.0 } else { 40.0 },
+                            source: AxisSource::Continuous,
+                            stop,
+                            timestamp_ms: base + offset,
+                        },
+                    ),
+                    base + offset,
+                );
+            }
+            backend.note_rendered();
+        };
+        start_glide(&mut backend, 100);
+        assert!(backend.next_deadline_ms().is_some());
+        backend.handle_window_event(&scroll_choice_event(point, PointerKind::Press(0x110)), 140);
+        let pressed = backend.window_state().unwrap().choice_scroll;
+        backend.tick(180).unwrap();
+        assert_eq!(backend.window_state().unwrap().choice_scroll, pressed);
+
+        start_glide(&mut backend, 300);
+        backend.handle_window_event(&key(Some(0xff54), None), 340);
+        let keyed = backend.window_state().unwrap().choice_scroll;
+        backend.tick(400).unwrap();
+        assert_eq!(backend.window_state().unwrap().choice_scroll, keyed);
+
+        // A fling into the clamped end stops instead of coasting forever.
+        start_glide(&mut backend, 500);
+        let max = backend.window_state().unwrap().layout().list_content
+            - backend
+                .window_state()
+                .unwrap()
+                .layout()
+                .list
+                .unwrap()
+                .height;
+        for _ in 0..400 {
+            backend.note_rendered();
+            let Some(due) = backend.next_deadline_ms() else {
+                break;
+            };
+            backend.tick(due).unwrap();
+        }
+        let clamped = backend.window_state().unwrap().choice_scroll;
+        assert!(clamped <= max + 1e-6);
+        backend.note_rendered();
+        assert_eq!(backend.next_deadline_ms(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

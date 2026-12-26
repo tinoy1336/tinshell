@@ -7,6 +7,7 @@ use serde_json::json;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::scroll::{FlickScroll, ScrollSource};
 use tinshell_ui::{Key, Modifiers, TextInput, WidgetId};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSpec};
 
@@ -123,6 +124,7 @@ pub struct EditorWindow {
     width_saved: i32,
     pub recent_chips: Vec<String>,
     pub tools_scroll: f64,
+    flick: FlickScroll,
     pub hovered: Option<WidgetId>,
     pub pressed: Option<WidgetId>,
     pub focused: Option<WidgetId>,
@@ -178,6 +180,7 @@ impl EditorWindow {
             width_saved: width_live,
             recent_chips: recent,
             tools_scroll: 0.0,
+            flick: FlickScroll::new(),
             hovered: None,
             pressed: None,
             focused: None,
@@ -624,6 +627,59 @@ impl EditorWindow {
     pub fn scroll_tools(&mut self, delta_y: f64, window_width: f64) {
         let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
         self.tools_scroll = (self.tools_scroll + delta_y).clamp(0.0, max);
+    }
+
+    /// Feed one axis input to the tool row. Wheel input stays stepwise while
+    /// touchpad input samples velocity for a kinetic glide.
+    pub fn flick_scroll_tools(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+        window_width: f64,
+    ) -> bool {
+        self.flick.input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            self.scroll_tools(dy, window_width);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel an active kinetic glide on the tool row.
+    pub fn cancel_flick(&mut self) {
+        self.flick.cancel();
+    }
+
+    /// Advance one kinetic frame against the tool row clamp.
+    pub fn advance_flick(&mut self, now_ms: u64, window_width: f64) -> bool {
+        if !self.flick.is_active() {
+            return false;
+        }
+        let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
+        let mut offset = self.tools_scroll.clamp(0.0, max);
+        let before = offset;
+        let _ = self.flick.advance(now_ms as f64, |_dx, dy| {
+            let next = (offset + dy).clamp(0.0, max);
+            let applied = next - offset;
+            offset = next;
+            (0.0, applied)
+        });
+        if (offset - before).abs() <= f64::EPSILON {
+            return false;
+        }
+        self.tools_scroll = offset;
+        true
+    }
+
+    /// Next kinetic frame or gesture-release deadline for the tool row.
+    pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.flick
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
     }
 
     /// Press at a window-local point.

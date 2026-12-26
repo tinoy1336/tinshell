@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use tinshell_ui::{
     Key, Modifiers, SystemTextClipboard, TextClipboard, TextEditCapabilities, TextEditCommand,
-    TextEditMenuState, TextInput,
+    TextEditMenuState, TextInput, scroll::FlickScroll,
 };
 
 use crate::render::DialogLayout;
@@ -326,6 +326,7 @@ pub struct DialogState {
     pub choice_options: Vec<String>,
     pub choice_selected: usize,
     pub choice_scroll: f64,
+    pub(crate) choice_flick: FlickScroll,
     pub form_fields: Vec<FormFieldState>,
     pub entry: TextInput,
     pub entry_visible: bool,
@@ -390,6 +391,7 @@ impl DialogState {
             choice_options: Vec::new(),
             choice_selected: 0,
             choice_scroll: 0.0,
+            choice_flick: FlickScroll::new(),
             form_fields: Vec::new(),
             entry: {
                 let mut entry = TextInput::new();
@@ -502,10 +504,8 @@ impl DialogState {
         let spinner = self
             .spinner
             .next_deadline_ms(now_ms, self.validating || self.spinner_visible);
-        match (timer, spinner) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let flick = self.flick_deadline_ms(now_ms);
+        [timer, spinner, flick].into_iter().flatten().min()
     }
 
     fn next_id(&mut self) -> u64 {
@@ -520,6 +520,7 @@ impl DialogState {
         self.choice_options.clear();
         self.choice_selected = 0;
         self.choice_scroll = 0.0;
+        self.choice_flick.cancel();
         self.form_fields.clear();
         self.entry.clear();
         self.entry.masked = false;
@@ -567,6 +568,7 @@ impl DialogState {
         self.commands.clear();
         self.choice_options.clear();
         self.choice_scroll = 0.0;
+        self.choice_flick.cancel();
         self.form_fields.clear();
         self.entry_red_error = false;
         self.path_autofill.reset();
@@ -663,6 +665,7 @@ impl DialogState {
         self.choice_options = payload.options;
         self.choice_selected = 0;
         self.choice_scroll = 0.0;
+        self.choice_flick.cancel();
         Ok(())
     }
 
@@ -1167,6 +1170,7 @@ impl DialogState {
 
     /// Route one key press through the dialog.
     pub fn key(&mut self, key: Key, modifiers: Modifiers, now_ms: u64) -> StateStep {
+        self.choice_flick.cancel();
         if self.pending.is_none() || !self.visible || self.finishing {
             return StateStep::None;
         }
@@ -1396,6 +1400,7 @@ impl DialogState {
 
     /// Advance time-based checks and timers.
     pub fn tick(&mut self, now_ms: u64) -> StateStep {
+        self.advance_choice_flick(now_ms);
         self.spinner
             .advance(self.validating || self.spinner_visible, now_ms);
         if let Some(id) = self.reservation
