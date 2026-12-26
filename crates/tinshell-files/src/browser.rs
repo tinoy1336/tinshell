@@ -7,6 +7,7 @@ use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::scroll::{Scrollbar, ScrollbarSpec};
 use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
@@ -226,6 +227,8 @@ pub struct BrowserWindow {
     pub pending_preview_item: Option<String>,
     pub path_bar: PathBarState,
     pub scroll: tinshell_ui::ScrollState,
+    pub listing_scrollbar: Scrollbar,
+    listing_scrollbar_hovered: bool,
     pub preview: PreviewView,
     pub preview_session: PreviewSession,
     pub preview_settings: PreviewSettings,
@@ -303,6 +306,8 @@ impl BrowserWindow {
             pending_preview_item: None,
             path_bar,
             scroll: tinshell_ui::ScrollState::default(),
+            listing_scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
+            listing_scrollbar_hovered: false,
             preview,
             preview_session,
             preview_settings: options.preview_settings,
@@ -423,6 +428,8 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
+        self.listing_scrollbar = Scrollbar::new(ScrollbarSpec::notes());
+        self.listing_scrollbar_hovered = false;
         self.monitor = DirectoryMonitor::new(path);
         self.free_space = free_space(path);
         self.frame.set_title(path);
@@ -568,6 +575,7 @@ impl BrowserWindow {
             return;
         }
         self.preview.tick_loading(now_ms);
+        self.listing_scrollbar.tick(now_ms as f64);
         self.update_tooltip();
         if self.monitor.changed(now_ms) {
             self.debounce.schedule(now_ms);
@@ -707,6 +715,51 @@ impl BrowserWindow {
 
     fn viewport_height(&self) -> f64 {
         (self.height - HEADER_HEIGHT - STATUS_HEIGHT - COLUMN_HEADER_HEIGHT).max(0.0)
+    }
+
+    /// Wake the auto-retractible listing scrollbar after scroll activity.
+    pub fn note_listing_scrollbar_activity(&mut self, now_ms: u64) {
+        self.listing_scrollbar.note_activity(now_ms as f64);
+    }
+
+    /// Update listing scrollbar hover/proximity state at `now_ms`.
+    pub fn set_listing_scrollbar_pointer(&mut self, near: bool, hovered: bool, now_ms: u64) {
+        self.listing_scrollbar_hovered = near || hovered;
+        self.listing_scrollbar
+            .set_pointer(near, hovered, now_ms as f64);
+    }
+
+    /// Test pointer proximity against the listing slim scrollbar strip.
+    pub(crate) fn update_listing_scrollbar_pointer(&mut self, x: f64, y: f64, now_ms: u64) {
+        let near = crate::render::compute_layout(self)
+            .list
+            .is_some_and(|list| {
+                let viewport = crate::render::listing_scrollbar_viewport(list);
+                let zone = self.listing_scrollbar.hover_rect(viewport);
+                x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom()
+            });
+        self.set_listing_scrollbar_pointer(near, near, now_ms);
+    }
+
+    pub fn listing_scrollbar_hovered(&self) -> bool {
+        self.listing_scrollbar_hovered
+    }
+
+    /// Next deadline that advances or hides the shared listing scrollbar.
+    pub fn listing_scrollbar_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.listing_scrollbar
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
+    }
+
+    /// Scroll the listing and show the shared scrollbar for the idle window.
+    pub(crate) fn scroll_listing_by(&mut self, dy: f64, now_ms: u64) -> bool {
+        let moved = self.scroll.scroll_by(dy);
+        if moved {
+            self.hover_row = None;
+            self.note_listing_scrollbar_activity(now_ms);
+        }
+        moved
     }
 
     fn update_scroll_bounds(&mut self) {

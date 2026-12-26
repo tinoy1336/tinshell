@@ -791,6 +791,12 @@ impl FilesApp {
                 ]
             })
             .flatten()
+            .chain(
+                self.registry
+                    .windows()
+                    .iter()
+                    .filter_map(|window| window.listing_scrollbar_deadline_ms(self.now)),
+            )
             .chain(self.session_deadlines())
             .chain(
                 (self.build_session() != self.last_session && self.snapshot_deadline.is_none())
@@ -882,6 +888,11 @@ impl FilesApp {
             window.policy.show_size.hash(&mut hasher);
             window.policy.show_modified.hash(&mut hasher);
             window.scroll.offset.to_bits().hash(&mut hasher);
+            window
+                .listing_scrollbar
+                .opacity()
+                .to_bits()
+                .hash(&mut hasher);
             window.preview.enabled.hash(&mut hasher);
             let preview_mode = match window.preview.mode {
                 PreviewMode::Pane => 0u8,
@@ -1146,11 +1157,16 @@ impl FilesApp {
                 } else if self.column_drag.is_some() {
                     self.update_column_drag(x);
                 }
+                let now = self.now;
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.update_listing_scrollbar_pointer(x, y, now);
+                }
                 true
             }
             PointerKind::Leave => {
                 self.status_rename_drag = None;
                 self.path_edit_drag = None;
+                let now = self.now;
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = None;
                     window.tooltip = None;
@@ -1163,6 +1179,7 @@ impl FilesApp {
                     window.hover_breadcrumb_menu_row = None;
                     window.hover_status_name = false;
                     window.header_state.hovered = None;
+                    window.set_listing_scrollbar_pointer(false, false, now);
                 }
                 true
             }
@@ -1293,8 +1310,13 @@ impl FilesApp {
                         let _ = self.activate_row(window_id, index);
                     } else {
                         self.last_row_press = Some((window_id, index, now));
+                        let now_ms = self.now;
                         if let Some(window) = self.registry.get_mut(window_id) {
+                            let before = window.scroll.offset;
                             window.click_row(index);
+                            if window.scroll.offset != before {
+                                window.note_listing_scrollbar_activity(now_ms);
+                            }
                         }
                     }
                     return true;
@@ -1475,11 +1497,9 @@ impl FilesApp {
                     return true;
                 }
                 if target == Some(WidgetId(HIT_LIST)) {
+                    let now = self.now;
                     if let Some(window) = self.registry.get_mut(window_id) {
-                        let moved = window.scroll.scroll_by(dy);
-                        if moved {
-                            window.hover_row = None;
-                        }
+                        window.scroll_listing_by(dy, now);
                     }
                     return true;
                 }
@@ -1641,6 +1661,10 @@ impl FilesApp {
         key: Key,
         modifiers: Modifiers,
     ) -> BrowserKeyOutcome {
+        let before_scroll = self
+            .registry
+            .get(window_id)
+            .map(|window| window.scroll.offset);
         let outcome = {
             let hub = &self.hub;
             match self.registry.get_mut(window_id) {
@@ -1648,6 +1672,12 @@ impl FilesApp {
                 None => return BrowserKeyOutcome::None,
             }
         };
+        let now_ms = self.now;
+        if let Some(window) = self.registry.get_mut(window_id)
+            && Some(window.scroll.offset) != before_scroll
+        {
+            window.note_listing_scrollbar_activity(now_ms);
+        }
         match &outcome {
             BrowserKeyOutcome::ToggleHidden => {
                 self.toggle_hidden();
@@ -5293,6 +5323,118 @@ mod tests {
             assert_eq!(window.order.key, key);
             assert_eq!(window.order.ascending, expected_ascending);
             assert_layout(window);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn listing_scrollbar_preserves_row_wheel_and_divider_input() {
+        let dir = scratch("listing-scrollbar-input");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..40 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.tick(100);
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 620.0;
+            window.height = 390.0;
+        }
+        let (list, zone_x) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let list = layout.list.unwrap();
+            assert!(window.scroll.max_offset() > 0.0);
+            assert_eq!(layout.listing_scrollbar, None);
+            (
+                list,
+                list.right() - tinshell_ui::scroll::SCROLLBAR_RIGHT_INSET - 1.0,
+            )
+        };
+        let zone_y = list.y
+            + crate::browser::COLUMN_HEADER_HEIGHT
+            + 2.0 * crate::browser::ROW_HEIGHT
+            + crate::browser::ROW_HEIGHT / 2.0;
+        assert!(app.handle_pointer(id, PointerKind::Motion, zone_x, zone_y));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.listing_scrollbar_hovered());
+            assert!(window.listing_scrollbar.opacity() > 0.99);
+            let layout = crate::render::compute_layout(window);
+            let thumb = layout
+                .listing_scrollbar
+                .expect("proximity shows listing strip");
+            assert_eq!(thumb.width, tinshell_ui::scroll::SCROLLBAR_THIN_WIDTH);
+            let hit = layout
+                .hit_map(window)
+                .hit(Point::new(zone_x, zone_y))
+                .expect("row hit under strip");
+            assert!(
+                hit.0 >= HIT_ROW_BASE,
+                "listing scrollbar adds no hit region over rows: {hit:?}"
+            );
+        }
+
+        let notch = tinshell_ui::scroll::WHEEL_NOTCH_PX;
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: notch }, zone_x, zone_y));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.scroll.offset, notch);
+            assert_eq!(window.hover_row, None);
+            assert!(window.listing_scrollbar.opacity() > 0.99);
+            assert!(
+                crate::render::compute_layout(window)
+                    .listing_scrollbar
+                    .is_some()
+            );
+        }
+
+        let click_y = crate::render::row_rect(list, 2, notch).y + crate::browser::ROW_HEIGHT / 2.0;
+        assert!(app.handle_pointer(id, PointerKind::Motion, zone_x, click_y));
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), zone_x, click_y));
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), zone_x, click_y));
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.selection, Some(2));
+            assert!(window.status_rename.is_none());
+            assert!(window.listing_scrollbar.opacity() > 0.99);
+        }
+
+        assert_eq!(
+            app.handle_control(id, BrowserControl::Preview),
+            ControlOutcome::Handled
+        );
+        let before = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            (
+                layout.divider_x.expect("divider visible"),
+                window.preview.width,
+                layout.listing_scrollbar,
+            )
+        };
+        assert!(
+            before.2.is_some(),
+            "listing strip remains on overflow with preview"
+        );
+        let divider = before.0;
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), divider, 150.0));
+        assert!(app.handle_pointer(id, PointerKind::Motion, divider - 40.0, 150.0));
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            divider - 40.0,
+            150.0
+        ));
+        {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            assert_ne!(layout.divider_x.unwrap(), divider);
+            assert_ne!(window.preview.width, before.1);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

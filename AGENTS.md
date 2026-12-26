@@ -1098,6 +1098,10 @@ Notes, files, annotate and media:
   paint one fixed reduced size in neutral ink beside centred titles and only
   the sorted column carries sort direction; the path edit box uses symmetric
   inner padding so text, caret and selection stay clear of the rounded border.
+  The listing overlays the shared thin-strip scrollbar at the right inset on
+  overflow using the notes auto-retractible proximity and scroll activity
+  behaviour, hidden when rows fit and without changing layout or hit regions;
+  preview details use the same shared component.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.

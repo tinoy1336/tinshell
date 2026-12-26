@@ -535,6 +535,7 @@ pub struct BrowserLayout {
     pub status_separator: Option<Rect>,
     pub status_counts: Option<Rect>,
     pub breadcrumb_menu: Option<BreadcrumbMenuLayout>,
+    pub listing_scrollbar: Option<Rect>,
 }
 
 impl BrowserLayout {
@@ -706,6 +707,19 @@ impl BrowserLayout {
             .max(start);
         start..end
     }
+}
+
+/// Viewport handed to the shared listing scrollbar. Translating the rows
+/// viewport by the notes spec inset keeps its 8 px margin at the row edges.
+pub fn listing_scrollbar_viewport(list: Rect) -> Rect {
+    let top = list.y + COLUMN_HEADER_HEIGHT;
+    let rows_height = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+    Rect::new(
+        list.x,
+        top - SCROLLBAR_RIGHT_INSET,
+        list.width,
+        rows_height + 2.0 * SCROLLBAR_RIGHT_INSET,
+    )
 }
 
 /// Row rectangle for one visible row index.
@@ -1379,6 +1393,13 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         let arrow = segments.get(menu.arrow_index)?.rect;
         Some(compute_breadcrumb_menu_layout(menu, arrow, surface, &style))
     });
+    let listing_scrollbar = list.and_then(|list| {
+        let viewport = listing_scrollbar_viewport(list);
+        window
+            .listing_scrollbar
+            .layout(viewport, &window.scroll)
+            .map(|layout| layout.thumb)
+    });
     BrowserLayout {
         surface,
         header,
@@ -1397,6 +1418,7 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         status_separator,
         status_counts,
         breadcrumb_menu,
+        listing_scrollbar,
     }
 }
 
@@ -2782,6 +2804,10 @@ fn draw_listing(canvas: &Canvas, window: &BrowserWindow, list: Rect, ui_style: &
     if window.scroll.offset > 0.0 {
         draw_undershoot_top(canvas, list);
     }
+    let viewport = listing_scrollbar_viewport(list);
+    let _ = window
+        .listing_scrollbar
+        .paint(canvas, viewport, &window.scroll);
 }
 
 fn draw_column_separators(canvas: &Canvas, columns: &ColumnLayout) {
@@ -5046,6 +5072,153 @@ mod tests {
     }
 
     #[test]
+    fn listing_scrollbar_hidden_when_rows_fit_and_shows_on_overflow() {
+        let mut fit = sample_window(false, 620.0, 390.0);
+        assert!(
+            compute_layout(&fit).listing_scrollbar.is_none(),
+            "listing scrollbar hidden when rows fit"
+        );
+        fit.note_listing_scrollbar_activity(1_000);
+        assert!(
+            compute_layout(&fit).listing_scrollbar.is_none(),
+            "activity does not paint a scrollbar when rows fit"
+        );
+
+        let mut window = generated_large_window(40);
+        window.selection = None;
+        window.hover_row = None;
+        window.policy.show_size = false;
+        window.policy.show_modified = false;
+        window.rerender();
+        let hidden_layout = compute_layout(&window);
+        assert_eq!(
+            hidden_layout.listing_scrollbar, None,
+            "notes-style auto scrollbar starts hidden on overflow"
+        );
+        let list = hidden_layout.list.unwrap();
+        let rows_top = list.y + COLUMN_HEADER_HEIGHT;
+        let rows_bottom = list.bottom();
+        let rows_height = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+        let viewport = listing_scrollbar_viewport(list);
+        let hover_zone = window.listing_scrollbar.hover_rect(viewport);
+        assert_eq!(
+            hover_zone.right(),
+            list.right() - SCROLLBAR_RIGHT_INSET,
+            "proximity zone sits at the right inset"
+        );
+        let hidden_image = render_rgba(&window, 1.0);
+
+        window.note_listing_scrollbar_activity(1_000);
+        assert_eq!(window.listing_scrollbar_deadline_ms(1_000), Some(2_000));
+        let shown_layout = compute_layout(&window);
+        let thumb = shown_layout.listing_scrollbar.unwrap();
+        assert_eq!(thumb.width, SCROLLBAR_THIN_WIDTH);
+        assert_eq!(
+            thumb.right(),
+            list.right() - SCROLLBAR_RIGHT_INSET,
+            "listing strip settles at the right inset"
+        );
+        assert!((thumb.y - rows_top).abs() <= 0.01);
+        let content = window.scroll.content;
+        let state_viewport = window.scroll.viewport;
+        let expected_height =
+            ((rows_height * (state_viewport / content)).max(12.0)).min(rows_height);
+        assert!((thumb.height - expected_height).abs() <= 0.01);
+        let shown_image = render_rgba(&window, 1.0);
+        let thumb_x = (thumb.x + thumb.width / 2.0).floor() as i32;
+        let thumb_y = (thumb.y + thumb.height / 2.0).floor() as i32;
+        let shown_pixel = pixel(&shown_image, thumb_x, thumb_y);
+        let hidden_pixel = pixel(&hidden_image, thumb_x, thumb_y);
+        assert!(
+            shown_pixel.3 > hidden_pixel.3.saturating_add(15),
+            "visible listing thumb overlays the thin strip: {shown_pixel:?} vs {hidden_pixel:?}"
+        );
+        let max_channel = shown_pixel.0.max(shown_pixel.1).max(shown_pixel.2);
+        let min_channel = shown_pixel.0.min(shown_pixel.1).min(shown_pixel.2);
+        assert!(
+            max_channel - min_channel <= 8,
+            "listing scrollbar thumb uses neutral white ink: {shown_pixel:?}"
+        );
+        let mut changed = 0usize;
+        let (_, _, stride, data) = &shown_image;
+        let (_, _, _, before_data) = &hidden_image;
+        for y in 0..shown_image.1 {
+            for x in 0..shown_image.0 {
+                let index = y as usize * *stride + x as usize * 4;
+                if before_data[index..index + 4] != data[index..index + 4] {
+                    changed += 1;
+                    let px = x as f64;
+                    let py = y as f64;
+                    assert!(
+                        px >= thumb.x.floor()
+                            && px < thumb.right().ceil()
+                            && py >= thumb.y.floor()
+                            && py < thumb.bottom().ceil(),
+                        "scrollbar paint stays inside the thin strip at ({px}, {py})"
+                    );
+                }
+            }
+        }
+        assert!(changed > 0);
+        assert_eq!(
+            pixel(&hidden_image, (thumb.right() + 1.0).floor() as i32, thumb_y),
+            pixel(&shown_image, (thumb.right() + 1.0).floor() as i32, thumb_y),
+            "no wider scrollbar rectangle or track paints right of the strip"
+        );
+        assert_eq!(
+            pixel(&hidden_image, (thumb.x - 1.0).floor() as i32, thumb_y),
+            pixel(&shown_image, (thumb.x - 1.0).floor() as i32, thumb_y),
+            "no wider scrollbar rectangle or track paints left of the strip"
+        );
+        assert!(thumb.bottom() <= rows_bottom + 0.01);
+
+        window.listing_scrollbar.set_pointer(false, false, 1_000.0);
+        assert_eq!(window.listing_scrollbar_deadline_ms(1_000), Some(2_000));
+        window.listing_scrollbar.tick(2_000.0);
+        window.listing_scrollbar.tick(2_160.0);
+        assert_eq!(
+            compute_layout(&window).listing_scrollbar,
+            None,
+            "auto-retractible listing scrollbar hides after the idle delay"
+        );
+    }
+
+    #[test]
+    fn listing_scrollbar_thumb_tracks_scroll_proportionally() {
+        let mut window = generated_large_window(40);
+        window.selection = None;
+        window.hover_row = None;
+        window.note_listing_scrollbar_activity(1_000);
+        let layout = compute_layout(&window);
+        let list = layout.list.unwrap();
+        let rows_top = list.y + COLUMN_HEADER_HEIGHT;
+        let rows_bottom = list.bottom();
+        let rows_height = (list.height - COLUMN_HEADER_HEIGHT).max(0.0);
+        let top = layout.listing_scrollbar.unwrap();
+        let max_offset = window.scroll.max_offset();
+        assert!(max_offset > 0.0);
+
+        window.scroll.offset = max_offset * 0.5;
+        window.note_listing_scrollbar_activity(1_010);
+        let middle = compute_layout(&window).listing_scrollbar.unwrap();
+        assert_eq!(middle.width, top.width);
+        assert!((middle.height - top.height).abs() <= 0.01);
+        assert_eq!(middle.right(), top.right());
+        let expected_middle_y = rows_top + (rows_height - top.height) * 0.5;
+        assert!((middle.y - expected_middle_y).abs() <= 0.01);
+        assert!(middle.y > top.y);
+
+        window.scroll.offset = max_offset;
+        window.note_listing_scrollbar_activity(1_020);
+        let bottom = compute_layout(&window).listing_scrollbar.unwrap();
+        assert_eq!(bottom.width, top.width);
+        assert!((bottom.height - top.height).abs() <= 0.01);
+        assert_eq!(bottom.right(), top.right());
+        assert!((bottom.bottom() - rows_bottom).abs() <= 0.01);
+        assert!(bottom.y > middle.y);
+    }
+
+    #[test]
     fn preview_details_scrollbar_paints_neutral_thumb_and_moves_with_scroll() {
         let mut window = sample_window(false, 620.0, 390.0);
         window.preview_session = PreviewSession { enabled: true };
@@ -5082,18 +5255,9 @@ mod tests {
             right_gutter, far_gutter,
             "no wider scrollbar rectangle or track paints outside the thin strip"
         );
-        let list = layout.list.unwrap();
-        let listing_y = (list.y + COLUMN_HEADER_HEIGHT + 3.5 * ROW_HEIGHT)
-            .max(list.y + 1.0)
-            .min(list.bottom() - 1.0);
-        let listing_pixel = pixel(
-            &top_image,
-            (list.right() - 2.0).floor() as i32,
-            listing_y.floor() as i32,
-        );
-        assert!(
-            listing_pixel.3 < 240,
-            "listing does not paint a scrollbar thumb: {listing_pixel:?}"
+        assert_eq!(
+            layout.listing_scrollbar, None,
+            "listing scrollbar stays hidden when the listing rows fit"
         );
 
         window.preview.details_scroll.offset = preview_layout.details_max_scroll();
