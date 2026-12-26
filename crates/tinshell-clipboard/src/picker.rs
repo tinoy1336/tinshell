@@ -5,10 +5,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tinshell_draw::{Canvas, CornerRadii, LayoutMetrics, Paint, Rect, TextStyle, TextStyleWeight};
+use tinshell_draw::{
+    Canvas, CornerRadii, LayoutMetrics, Paint, Point, Rect, TextStyle, TextStyleWeight,
+};
 use tinshell_paths::Deployment;
 use tinshell_ui::input::{Key, Modifiers};
-use tinshell_ui::scroll::ScrollState;
+use tinshell_ui::scroll::{ScrollState, Scrollbar, ScrollbarHit, ScrollbarLayout, ScrollbarSpec};
 use tinshell_ui::{HeadlessSurface, RenderTarget, SystemTextClipboard, TextInput, UiError};
 
 use crate::capture::{CaptureBackend, LiveBackend};
@@ -43,6 +45,17 @@ pub const TIMESTAMP_FONT_SIZE: f64 = 10.0;
 pub const PIN_FONT_SIZE: f64 = 11.0;
 pub const CONTROL_FONT_SIZE: f64 = 12.0;
 pub const MONO_ADVANCE_RATIO: f64 = 0.6;
+pub const PICKER_SCROLLBAR_HIT_WIDTH: f64 = 14.0;
+
+/// Interactive notes-style thin strip anchored to the rows viewport edge.
+pub fn picker_scrollbar_spec() -> ScrollbarSpec {
+    let mut spec = ScrollbarSpec::notes();
+    spec.inset = 0.0;
+    spec.margin = 0.0;
+    spec.interactive = true;
+    spec.hit_width = PICKER_SCROLLBAR_HIT_WIDTH;
+    spec
+}
 
 /// Row controls that can be hovered, focused or clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +223,7 @@ pub struct PickerState {
     pub selected: Option<usize>,
     pub selected_id: Option<String>,
     pub scroll: ScrollState,
+    pub scrollbar: Scrollbar,
     pub hovered_row: Option<usize>,
     pub hovered_control: Option<(usize, RowControl)>,
     pub focused_control: Option<(usize, RowControl)>,
@@ -226,6 +240,7 @@ impl Default for PickerState {
             selected: None,
             selected_id: None,
             scroll: ScrollState::default(),
+            scrollbar: Scrollbar::new(picker_scrollbar_spec()),
             hovered_row: None,
             hovered_control: None,
             focused_control: None,
@@ -312,12 +327,113 @@ impl PickerState {
         self.scroll.scroll_by(dy)
     }
 
+    /// Scroll from user input and wake the retractible scrollbar.
+    pub fn scroll_by_at(&mut self, dy: f64, now_ms: i64) -> bool {
+        let changed = self.scroll.scroll_by(dy);
+        if changed {
+            self.note_scrollbar_activity(now_ms);
+        }
+        changed
+    }
+
+    /// Sync content and viewport bounds from a freshly computed layout.
+    pub fn sync_scroll_metrics(&mut self, content: f64, viewport: f64) {
+        self.scroll.resize(content, viewport);
+    }
+
+    pub fn note_scrollbar_activity(&mut self, now_ms: i64) {
+        self.scrollbar.note_activity(now_ms as f64);
+        self.scrollbar.tick(now_ms as f64);
+    }
+
+    pub fn set_scrollbar_pointer(&mut self, near: bool, hover: bool, now_ms: i64) {
+        self.scrollbar.set_pointer(near, hover, now_ms as f64);
+        self.scrollbar.tick(now_ms as f64);
+    }
+
+    pub fn tick_scrollbar(&mut self, now_ms: i64) {
+        self.scrollbar.tick(now_ms as f64);
+    }
+
+    pub fn scrollbar_deadline_ms(&self, now_ms: i64, framerate: f64) -> Option<i64> {
+        self.scrollbar
+            .next_deadline_ms(now_ms as f64, framerate)
+            .map(|deadline| deadline.ceil() as i64)
+    }
+
+    pub fn scrollbar_hit(&self, layout: &PickerLayout, x: f64, y: f64) -> Option<ScrollbarHit> {
+        self.scrollbar
+            .hit_test(layout.rows_viewport, &layout.scroll, Point::new(x, y))
+    }
+
+    /// Begin a scrollbar press: track clicks jump first, then a thumb drag
+    /// tracks the pointer. Returns the thumb grab offset.
+    pub fn begin_scrollbar_press(
+        &mut self,
+        layout: &PickerLayout,
+        x: f64,
+        y: f64,
+        now_ms: i64,
+    ) -> Option<f64> {
+        self.scroll
+            .resize(layout.content_height, layout.rows_viewport.height);
+        self.scroll.scroll_to(layout.scroll.offset);
+        let point = Point::new(x, y);
+        let viewport = layout.rows_viewport;
+        let hit = self.scrollbar.hit_test(viewport, &layout.scroll, point)?;
+        if hit == ScrollbarHit::Track
+            && let Some(offset) = self
+                .scrollbar
+                .track_click_offset(viewport, &layout.scroll, point)
+        {
+            self.scroll.scroll_to(offset);
+        }
+        self.note_scrollbar_activity(now_ms);
+        let state = ScrollState {
+            offset: self.scroll.offset,
+            content: layout.content_height,
+            viewport: layout.rows_viewport.height,
+        };
+        let grab_offset = self
+            .scrollbar
+            .layout(viewport, &state)
+            .map(|scrollbar| point.y - scrollbar.thumb.y)
+            .unwrap_or(0.0);
+        Some(grab_offset)
+    }
+
+    /// Continue a thumb drag against the current layout bounds.
+    pub fn drag_scrollbar(
+        &mut self,
+        layout: &PickerLayout,
+        x: f64,
+        y: f64,
+        grab_offset: f64,
+        now_ms: i64,
+    ) -> bool {
+        self.scroll
+            .resize(layout.content_height, layout.rows_viewport.height);
+        self.scroll.scroll_to(layout.scroll.offset);
+        let state = ScrollState {
+            offset: self.scroll.offset,
+            content: layout.content_height,
+            viewport: layout.rows_viewport.height,
+        };
+        let changed = self
+            .scrollbar
+            .drag_offset(layout.rows_viewport, &state, Point::new(x, y), grab_offset)
+            .is_some_and(|offset| self.scroll.scroll_to(offset));
+        self.note_scrollbar_activity(now_ms);
+        changed
+    }
+
     pub fn show(&mut self, store: &ClipboardStore) {
         self.input.clear();
         self.selected = Some(0);
         self.selected_id = None;
         self.hovered_row = None;
         self.hovered_control = None;
+        self.scrollbar = Scrollbar::new(picker_scrollbar_spec());
         self.focused_control = None;
         self.refresh_rows(store, Some(0));
         self.visible = true;
@@ -329,6 +445,7 @@ impl PickerState {
         self.search_focused = false;
         self.hovered_control = None;
         self.focused_control = None;
+        self.scrollbar = Scrollbar::new(picker_scrollbar_spec());
     }
 
     pub fn toggle(&mut self, store: &ClipboardStore) {
@@ -600,6 +717,7 @@ pub struct PickerLayout {
     pub row_heights: Vec<f64>,
     pub content_height: f64,
     pub scroll: ScrollState,
+    pub scrollbar: Option<ScrollbarLayout>,
     pub timestamp_labels: Vec<String>,
     pub scale_x: f64,
     pub scale_y: f64,
@@ -625,6 +743,7 @@ pub struct PickerRenderState<'a> {
     pub tz_offset_seconds: i32,
     pub thumbs: Option<&'a mut ThumbnailStore>,
     pub gifs: Option<&'a GifPlayers>,
+    pub scrollbar: Option<&'a Scrollbar>,
 }
 
 /// Picker frame render error.
@@ -693,6 +812,9 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
     let mut scroll = ScrollState::new(content_height, viewport_natural_height);
     let clamped = state.scroll_offset.clamp(0.0, scroll.max_offset());
     scroll.offset = clamped;
+    let scrollbar = state
+        .scrollbar
+        .and_then(|scrollbar| scrollbar.layout(natural_viewport, &scroll));
     let scroll_natural = clamped / scale_y.max(f64::EPSILON);
 
     let mut layout_rows = Vec::with_capacity(rows.len());
@@ -790,6 +912,7 @@ pub fn compute_layout(state: &PickerRenderState<'_>) -> PickerLayout {
         row_heights,
         content_height,
         scroll,
+        scrollbar,
         timestamp_labels,
         scale_x,
         scale_y,
@@ -1345,18 +1468,12 @@ fn draw_picker(canvas: &Canvas, state: &mut PickerRenderState<'_>, layout: &Pick
     }
     let _ = cr.restore();
 
-    if layout.content_height > (layout.rows_viewport.height / sy)
-        && layout.rows_viewport.height > 0.0
-    {
-        let track = Rect::new(
-            card_natural.right() - CARD_PADDING - 2.0,
-            viewport_natural.y,
-            2.0,
-            viewport_natural.height,
-        );
-        if let Some(thumb) = layout.scroll.thumb_rect(track) {
-            canvas.fill_rounded_rect(thumb, CornerRadii::uniform(1.0), style.scrollbar);
-        }
+    if let Some(scrollbar) = state.scrollbar {
+        let _ = scrollbar.paint(canvas, viewport_natural, &layout.scroll);
+    } else {
+        let mut fallback = Scrollbar::new(picker_scrollbar_spec());
+        fallback.note_activity(state.now_ms as f64);
+        let _ = fallback.paint(canvas, viewport_natural, &layout.scroll);
     }
     let _ = cr.restore();
 }
@@ -1786,6 +1903,7 @@ mod tests {
             tz_offset_seconds: 0,
             thumbs: None,
             gifs: None,
+            scrollbar: None,
         }
     }
 

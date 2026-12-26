@@ -63,6 +63,7 @@ pub struct ClipboardApp {
     next_backfill_ms: i64,
     backfill_active: bool,
     query_dragging: bool,
+    picker_scrollbar_drag: Option<f64>,
     wake: WakeSlot,
 }
 
@@ -114,6 +115,7 @@ impl ClipboardApp {
             next_backfill_ms: 0,
             backfill_active: false,
             query_dragging: false,
+            picker_scrollbar_drag: None,
             wake: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -342,6 +344,13 @@ impl ClipboardApp {
             let deadline = monotonic_now_ms.saturating_add(remaining);
             due = Some(due.map_or(deadline, |current| current.min(deadline)));
         }
+        if self.picker.visible
+            && let Some(scrollbar_due) = self.picker.scrollbar_deadline_ms(wall_now_ms, 60.0)
+        {
+            let remaining = scrollbar_due.saturating_sub(wall_now_ms).max(0) as u64;
+            let deadline = monotonic_now_ms.saturating_add(remaining);
+            due = Some(due.map_or(deadline, |current| current.min(deadline)));
+        }
         due
     }
 
@@ -361,6 +370,7 @@ impl ClipboardApp {
             }
         }
         if self.picker.visible {
+            self.picker.tick_scrollbar(clock.epoch_ms);
             if let Some(due) = self.gifs.next_due_ms()
                 && clock.epoch_ms >= due
             {
@@ -432,6 +442,7 @@ impl ClipboardApp {
             tz_offset_seconds: local_offset_seconds(now_ms.div_euclid(1000)),
             thumbs: None,
             gifs: None,
+            scrollbar: Some(&self.picker.scrollbar),
         };
         compute_layout(&state)
     }
@@ -444,6 +455,10 @@ impl ClipboardApp {
     /// Render the picker frame at an explicit animation clock.
     pub fn render_picker_frame_at(&mut self, scale: f64, now: i64) -> Result<ImageSurface, String> {
         self.refresh_gifs(now);
+        self.picker.tick_scrollbar(now);
+        let metrics = self.picker_layout(now);
+        self.picker
+            .sync_scroll_metrics(metrics.content_height, metrics.rows_viewport.height);
         let style = ClipboardStyle::from_config(&self.config);
         let entries = self.store.preview_rows();
         let pinned = self.picker.pinned.clone();
@@ -466,6 +481,7 @@ impl ClipboardApp {
             tz_offset_seconds: local_offset_seconds(now.div_euclid(1000)),
             thumbs: Some(&mut self.thumbs),
             gifs: Some(&self.gifs),
+            scrollbar: Some(&self.picker.scrollbar),
         };
         render_picker_surface(&mut state, scale).map_err(|error| error.to_string())
     }
@@ -533,6 +549,27 @@ impl ClipboardApp {
             return false;
         }
         let layout = self.picker_layout(now_ms);
+        self.picker
+            .sync_scroll_metrics(layout.content_height, layout.rows_viewport.height);
+        let scrollbar_overflow = layout.scroll.max_offset() > 0.0;
+        if self.picker_scrollbar_drag.is_some() {
+            return match kind {
+                PointerKind::Motion | PointerKind::Enter => {
+                    let grab_offset = self.picker_scrollbar_drag.unwrap_or(0.0);
+                    let _ = self
+                        .picker
+                        .drag_scrollbar(&layout, x, y, grab_offset, now_ms);
+                    self.picker.set_hovered_row(None);
+                    self.picker.set_hovered_control(None);
+                    true
+                }
+                PointerKind::Release(_) => {
+                    self.picker_scrollbar_drag = None;
+                    true
+                }
+                _ => true,
+            };
+        }
         match kind {
             PointerKind::Motion | PointerKind::Enter => {
                 if self.query_dragging {
@@ -540,7 +577,19 @@ impl ClipboardApp {
                     entry_drag_to_x(&mut self.picker.input, &style, &layout, x);
                     return true;
                 }
-                let hit = hit_test(&layout, x, y);
+                let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
+                let near_scrollbar = scrollbar_overflow
+                    && x >= zone.x
+                    && x < zone.right()
+                    && y >= zone.y
+                    && y < zone.bottom();
+                self.picker
+                    .set_scrollbar_pointer(near_scrollbar, near_scrollbar, now_ms);
+                let hit = if near_scrollbar {
+                    None
+                } else {
+                    hit_test(&layout, x, y)
+                };
                 self.picker.set_hovered_row(hit.and_then(|value| value.row));
                 self.picker.set_hovered_control(hit.and_then(|value| {
                     value
@@ -548,12 +597,13 @@ impl ClipboardApp {
                         .zip(value.row)
                         .map(|(control, row)| (row, control))
                 }));
-                hit.is_some()
+                hit.is_some() || near_scrollbar
             }
             PointerKind::Leave => {
                 self.query_dragging = false;
                 self.picker.set_hovered_row(None);
                 self.picker.set_hovered_control(None);
+                self.picker.set_scrollbar_pointer(false, false, now_ms);
                 true
             }
             PointerKind::Press(button) => {
@@ -565,6 +615,35 @@ impl ClipboardApp {
                     entry_press_at_x(&mut self.picker.input, &style, &layout, x);
                     self.query_dragging = true;
                     return true;
+                }
+                let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
+                if scrollbar_overflow
+                    && x >= zone.x
+                    && x < zone.right()
+                    && y >= zone.y
+                    && y < zone.bottom()
+                {
+                    self.picker.set_scrollbar_pointer(true, true, now_ms);
+                    if self
+                        .picker
+                        .scrollbar
+                        .hit_test(
+                            layout.rows_viewport,
+                            &layout.scroll,
+                            tinshell_draw::Point::new(x, y),
+                        )
+                        .is_some()
+                    {
+                        if button == BTN_LEFT
+                            && let Some(grab_offset) =
+                                self.picker.begin_scrollbar_press(&layout, x, y, now_ms)
+                        {
+                            self.picker_scrollbar_drag = Some(grab_offset);
+                        }
+                        self.picker.set_hovered_row(None);
+                        self.picker.set_hovered_control(None);
+                        return true;
+                    }
                 }
                 let Some(hit) = hit_test(&layout, x, y) else {
                     return false;
@@ -596,7 +675,7 @@ impl ClipboardApp {
                 self.query_dragging = false;
                 false
             }
-            PointerKind::Axis { dy, .. } => self.picker.scroll_by(dy),
+            PointerKind::Axis { dy, .. } => self.picker.scroll_by_at(dy, now_ms),
         }
     }
 
@@ -690,7 +769,16 @@ impl WindowApplication for ClipboardApp {
         if key != "picker" || !self.picker.visible {
             return tinshell_ui::CursorRole::Default;
         }
+        if self.picker_scrollbar_drag.is_some() {
+            return tinshell_ui::CursorRole::Grabbing;
+        }
         let layout = self.picker_layout(crate::time::now_ms());
+        if layout.scroll.max_offset() > 0.0 {
+            let zone = self.picker.scrollbar.hover_rect(layout.rows_viewport);
+            if x >= zone.x && x < zone.right() && y >= zone.y && y < zone.bottom() {
+                return tinshell_ui::CursorRole::Grab;
+            }
+        }
         tinshell_ui::text_input_cursor_at(layout.entry_rect, x, y)
     }
 
@@ -2296,6 +2384,361 @@ esac
         assert_eq!(layout.card.height, 496.0);
         let rendered = app.render_picker_frame_at(1.0, 1_000).unwrap();
         assert_eq!((rendered.width(), rendered.height()), (512, 496));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn scrollable_picker_app(name: &str, rows: usize) -> (std::path::PathBuf, ClipboardApp) {
+        let dir = scratch(name);
+        let mut app = app_at(&dir);
+        app.capture_enabled = false;
+        for index in 0..rows {
+            let id = format!("t{index}");
+            assert!(
+                app.store
+                    .append(
+                        ClipboardEntry::text(&id, 100 + index as i64, format!("row {index}")),
+                        100
+                    )
+                    .ok
+            );
+        }
+        app.set_monitor_size(900.0, 180.0);
+        app.picker.show(&app.store);
+        app.render_picker_frame_at(1.0, 1_000).unwrap();
+        (dir, app)
+    }
+
+    fn scrollbar_zone_point(layout: &PickerLayout) -> (f64, f64) {
+        (
+            layout.rows_viewport.right() - 1.0,
+            layout.rows_viewport.y + layout.rows_viewport.height / 2.0,
+        )
+    }
+
+    #[test]
+    fn picker_scrollbar_thumb_drag_track_click_clamps_and_blocks_row_activation() {
+        let (dir, mut app) = scrollable_picker_app("scrollbar-drag", 20);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let now = 1_000;
+        let layout = app.picker_layout(now);
+        assert!(layout.scroll.max_offset() > 0.0);
+        assert!(layout.scrollbar.is_none());
+        let (hover_x, hover_y) = scrollbar_zone_point(&layout);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            hover_x,
+            hover_y,
+            &mut writer,
+            &mut preview,
+            now + 10
+        ));
+        assert!(app.picker.scrollbar.opacity() > 0.99);
+        assert_eq!(
+            app.pointer_cursor("picker", hover_x, hover_y),
+            tinshell_ui::CursorRole::Grab
+        );
+        let layout = app.picker_layout(now + 10);
+        let bar = layout.scrollbar.expect("hovered scrollbar is visible");
+        assert_eq!(bar.width, 2.0);
+        assert_eq!(bar.track.right(), layout.rows_viewport.right());
+        let thumb = bar.thumb;
+        let grab_x = thumb.x + thumb.width / 2.0;
+        let grab_y = thumb.y + thumb.height / 2.0;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            grab_x,
+            grab_y,
+            &mut writer,
+            &mut preview,
+            now + 20
+        ));
+        assert!(app.picker_scrollbar_drag.is_some());
+        assert!(writer.texts.is_empty());
+        assert!(app.picker.visible);
+        assert_eq!(
+            app.pointer_cursor("picker", grab_x, grab_y),
+            tinshell_ui::CursorRole::Grabbing
+        );
+
+        let target_y = grab_y + layout.rows_viewport.height * 0.5;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            grab_x,
+            target_y,
+            &mut writer,
+            &mut preview,
+            now + 30
+        ));
+        let mid = app.picker.scroll.offset;
+        assert!(mid > 0.0 && mid < layout.scroll.max_offset());
+        assert!(writer.texts.is_empty());
+
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            grab_x,
+            layout.rows_viewport.bottom() + 200.0,
+            &mut writer,
+            &mut preview,
+            now + 40
+        ));
+        assert_eq!(app.picker.scroll.offset, layout.scroll.max_offset());
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            grab_x,
+            -200.0,
+            &mut writer,
+            &mut preview,
+            now + 50
+        ));
+        assert_eq!(app.picker.scroll.offset, 0.0);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Release(BTN_LEFT),
+            grab_x,
+            0.0,
+            &mut writer,
+            &mut preview,
+            now + 60
+        ));
+        assert!(app.picker_scrollbar_drag.is_none());
+        assert!(writer.texts.is_empty());
+        assert!(app.picker.visible);
+
+        let layout = app.picker_layout(now + 70);
+        let bar = layout.scrollbar.expect("scrollbar remains active");
+        let track_x = bar.track.x + bar.track.width / 2.0;
+        let bottom_y = layout.rows_viewport.bottom() - 1.0;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            track_x,
+            bottom_y,
+            &mut writer,
+            &mut preview,
+            now + 70
+        ));
+        let after_bottom = app.picker.scroll.offset;
+        assert!(after_bottom > layout.scroll.max_offset() * 0.5);
+        assert!(after_bottom <= layout.scroll.max_offset());
+        assert!(writer.texts.is_empty());
+        assert!(app.handle_picker_pointer(
+            PointerKind::Release(BTN_LEFT),
+            track_x,
+            bottom_y,
+            &mut writer,
+            &mut preview,
+            now + 80
+        ));
+
+        let layout = app.picker_layout(now + 90);
+        let top_y = layout.rows_viewport.y + 1.0;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            track_x,
+            top_y,
+            &mut writer,
+            &mut preview,
+            now + 90
+        ));
+        assert_eq!(app.picker.scroll.offset, 0.0);
+        assert!(writer.texts.is_empty());
+        assert!(app.handle_picker_pointer(
+            PointerKind::Release(BTN_LEFT),
+            track_x,
+            top_y,
+            &mut writer,
+            &mut preview,
+            now + 100
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_row_clicks_and_wheel_remain_unchanged_while_scrollbar_is_visible() {
+        let (dir, mut app) = scrollable_picker_app("scrollbar-rows", 20);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let now = 1_000;
+        let layout = app.picker_layout(now);
+        let max_offset = layout.scroll.max_offset();
+        assert!(app.handle_picker_pointer(
+            PointerKind::Axis { dx: 0.0, dy: 60.0 },
+            layout.rows_viewport.x + 20.0,
+            layout.rows_viewport.y + 20.0,
+            &mut writer,
+            &mut preview,
+            now + 10
+        ));
+        assert!(app.picker.scroll.offset > 0.0);
+        assert!(app.picker.scrollbar.opacity() > 0.99);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Axis {
+                dx: 0.0,
+                dy: 5_000.0
+            },
+            layout.rows_viewport.x + 20.0,
+            layout.rows_viewport.y + 20.0,
+            &mut writer,
+            &mut preview,
+            now + 20
+        ));
+        assert_eq!(app.picker.scroll.offset, max_offset);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Axis {
+                dx: 0.0,
+                dy: -5_000.0
+            },
+            layout.rows_viewport.x + 20.0,
+            layout.rows_viewport.y + 20.0,
+            &mut writer,
+            &mut preview,
+            now + 30
+        ));
+        assert_eq!(app.picker.scroll.offset, 0.0);
+
+        let layout = app.picker_layout(now + 40);
+        let bar = layout.scrollbar.expect("wheel activity shows scrollbar");
+        let row = layout.rows.iter().find(|row| row.visible).unwrap();
+        let row_x = row.rect.x + row.rect.width * 0.4;
+        let row_y = row.rect.y + row.rect.height / 2.0;
+        assert!(row_x < bar.track.x - crate::picker::PICKER_SCROLLBAR_HIT_WIDTH);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Press(BTN_LEFT),
+            row_x,
+            row_y,
+            &mut writer,
+            &mut preview,
+            now + 40
+        ));
+        assert_eq!(writer.texts.len(), 1);
+        assert!(writer.texts[0].starts_with("row "));
+        assert!(!app.picker.visible);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_scrollbar_hover_retract_deadlines_and_fit_hidden_state() {
+        let (dir, mut app) = scrollable_picker_app("scrollbar-retract", 20);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let now = 1_000;
+        let layout = app.picker_layout(now);
+        let (hover_x, hover_y) = scrollbar_zone_point(&layout);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            hover_x,
+            hover_y,
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        assert!(app.picker.scrollbar.opacity() > 0.99);
+        assert!(app.picker_layout(now).scrollbar.is_some());
+
+        let row = layout.rows.iter().find(|row| row.visible).unwrap();
+        let row_x = row.rect.x + row.rect.width * 0.4;
+        let row_y = row.rect.y + row.rect.height / 2.0;
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            row_x,
+            row_y,
+            &mut writer,
+            &mut preview,
+            now + 100
+        ));
+        assert!(app.picker.scrollbar.retract_at_ms().is_some());
+        let deadline = app.picker.scrollbar_deadline_ms(now + 100, 60.0);
+        assert!(deadline.is_some());
+        assert!(app.next_deadline_ms(10_000, now + 100).is_some());
+        app.picker.tick_scrollbar(now + 1_100);
+        app.picker.tick_scrollbar(now + 1_500);
+        assert!(app.picker.scrollbar.opacity() <= 0.01);
+        assert!(app.picker_layout(now + 1_500).scrollbar.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+
+        let fit_dir = scratch("scrollbar-fit");
+        let mut fit = app_at(&fit_dir);
+        fit.capture_enabled = false;
+        assert!(
+            fit.store
+                .append(ClipboardEntry::text("a", 1, "one"), 100)
+                .ok
+        );
+        assert!(
+            fit.store
+                .append(ClipboardEntry::text("b", 2, "two"), 100)
+                .ok
+        );
+        fit.set_monitor_size(900.0, 600.0);
+        fit.picker.show(&fit.store);
+        fit.render_picker_frame_at(1.0, 1_000).unwrap();
+        let layout = fit.picker_layout(1_000);
+        assert_eq!(layout.scroll.max_offset(), 0.0);
+        assert!(layout.scrollbar.is_none());
+        let (x, y) = scrollbar_zone_point(&layout);
+        assert!(
+            fit.picker
+                .scrollbar
+                .hit_test(
+                    layout.rows_viewport,
+                    &layout.scroll,
+                    tinshell_draw::Point::new(x, y)
+                )
+                .is_none()
+        );
+        assert_eq!(
+            fit.pointer_cursor("picker", x, y),
+            tinshell_ui::CursorRole::Default
+        );
+        let _ = std::fs::remove_dir_all(fit_dir);
+    }
+
+    #[test]
+    fn picker_scrollbar_geometry_tracks_narrow_width_and_window_resize() {
+        let (dir, mut app) = scrollable_picker_app("scrollbar-resize", 30);
+        let mut writer = StubWriter::default();
+        let mut preview = StubPreviewHost::default();
+        let now = 1_000;
+        let layout = app.picker_layout(now);
+        let (hover_x, hover_y) = scrollbar_zone_point(&layout);
+        assert!(app.handle_picker_pointer(
+            PointerKind::Motion,
+            hover_x,
+            hover_y,
+            &mut writer,
+            &mut preview,
+            now
+        ));
+        let wide = app.picker_layout(now);
+        let wide_bar = wide.scrollbar.expect("wide scrollbar visible");
+        assert_eq!(wide.card.width, 462.0);
+        assert_eq!(wide_bar.track.x, wide.rows_viewport.right() - 2.0);
+        assert_eq!(wide_bar.track.right(), wide.rows_viewport.right());
+        assert_eq!(wide_bar.width, 2.0);
+
+        app.set_monitor_size(320.0, 180.0);
+        let narrow = app.picker_layout(now + 10);
+        let narrow_bar = narrow.scrollbar.expect("narrow scrollbar visible");
+        assert_eq!(narrow.card.width, 212.0);
+        assert!(narrow.card.width < wide.card.width);
+        assert_eq!(narrow_bar.track.x, narrow.rows_viewport.right() - 2.0);
+        assert_eq!(narrow_bar.track.right(), narrow.rows_viewport.right());
+        assert!(narrow_bar.track.x < wide_bar.track.x);
+        assert!(narrow_bar.thumb.x >= narrow.rows_viewport.x);
+        assert!(narrow_bar.thumb.right() <= narrow.rows_viewport.right());
+
+        let max_before = narrow.scroll.max_offset();
+        app.picker.scroll.scroll_to(max_before);
+        app.set_monitor_size(320.0, 600.0);
+        let tall = app.render_picker_frame_at(1.0, now + 20).unwrap();
+        let resized = app.picker_layout(now + 20);
+        let resized_max = resized.scroll.max_offset();
+        assert!(resized_max < max_before);
+        assert!(app.picker.scroll.offset <= resized_max);
+        assert_eq!(app.picker.scroll.offset, resized.scroll.offset);
+        assert_eq!(tall.width(), resized.card.width.round() as i32);
+        let resized_bar = resized.scrollbar.expect("resized scrollbar visible");
+        assert!(resized_bar.track.right() <= resized.rows_viewport.right());
+        assert!(resized_bar.thumb.bottom() <= resized.rows_viewport.bottom() + 0.001);
         let _ = std::fs::remove_dir_all(dir);
     }
 
