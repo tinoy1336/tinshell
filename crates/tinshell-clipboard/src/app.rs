@@ -173,7 +173,12 @@ impl ClipboardApp {
     pub fn refresh_picker(&mut self, preferred: Option<isize>) {
         let store = self.store.clone();
         self.picker.refresh_rows(&store, preferred);
-        let live_ids: Vec<String> = self.store.all().into_iter().map(|entry| entry.id).collect();
+        let live_ids: Vec<String> = self
+            .store
+            .preview_rows()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
         self.thumbs.prune_textures(&live_ids);
         self.refresh_gifs(crate::time::now_ms());
     }
@@ -181,7 +186,7 @@ impl ClipboardApp {
     /// Create players for GIF entries, run only the selected row and advance
     /// any frame whose delay elapsed.
     pub fn refresh_gifs(&mut self, now_ms: i64) -> bool {
-        let entries = self.store.all();
+        let entries = self.store.preview_rows();
         let live_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         self.gifs.prune(&live_ids);
         if !self.picker.visible {
@@ -407,7 +412,7 @@ impl ClipboardApp {
     /// Picker geometry for the current state and monitor size.
     pub fn picker_layout(&self, now_ms: i64) -> PickerLayout {
         let style = ClipboardStyle::from_config(&self.config);
-        let entries = self.store.all();
+        let entries = self.store.preview_rows();
         let state = PickerRenderState {
             style: &style,
             entries: &entries,
@@ -440,7 +445,7 @@ impl ClipboardApp {
     pub fn render_picker_frame_at(&mut self, scale: f64, now: i64) -> Result<ImageSurface, String> {
         self.refresh_gifs(now);
         let style = ClipboardStyle::from_config(&self.config);
-        let entries = self.store.all();
+        let entries = self.store.preview_rows();
         let pinned = self.picker.pinned.clone();
         let mut state = PickerRenderState {
             style: &style,
@@ -596,7 +601,12 @@ impl ClipboardApp {
     }
 
     fn prune_picker_textures(&mut self) {
-        let live_ids: Vec<String> = self.store.all().into_iter().map(|entry| entry.id).collect();
+        let live_ids: Vec<String> = self
+            .store
+            .preview_rows()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
         self.thumbs.prune_textures(&live_ids);
     }
 }
@@ -1993,6 +2003,95 @@ esac
         assert_eq!(std::fs::read(&history).unwrap(), history_before);
         assert_eq!(std::fs::read(&pinned).unwrap(), pinned_before);
         assert_eq!(app.store.all().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_open_selection_render_and_preview_bound_generated_giant_history() {
+        use crate::store::{TEXT_PREVIEW_MAX_CHARS, TEXT_PREVIEW_MAX_LINES};
+        use std::time::Instant;
+        let dir = scratch("picker-giant");
+        let clipboard_dir = dir.join("data/clipboard");
+        let img_dir = clipboard_dir.join("img");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let png = fixture_png(80, 40);
+        std::fs::write(img_dir.join("img1.png"), &png).unwrap();
+        let giant = format!(
+            "PICKER-GIANT-prefix\nsecond line\nthird line\nfourth line\nfifth line\n{}",
+            "P".repeat(12 * 1024 * 1024)
+        );
+        let entries = [
+            ClipboardEntry::text("giant", 300, &giant),
+            ClipboardEntry::text("small", 200, "small visible"),
+            ClipboardEntry::image(
+                "img1",
+                100,
+                ImageExt::Png,
+                Some(crate::store::content_hash(&png)),
+            ),
+        ];
+        let history = clipboard_dir.join("history.jsonl");
+        std::fs::write(&history, ClipboardStore::serialize_history(&entries)).unwrap();
+
+        let mut app = app_at(&dir);
+        app.capture_enabled = false;
+        let started = Instant::now();
+        app.picker.show(&app.store);
+        assert!(app.picker.visible);
+        assert_eq!(app.store.history_load_count(), 0);
+        assert!(!app.store.history_loaded());
+        assert_eq!(
+            app.picker
+                .rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["giant", "small", "img1"]
+        );
+        let giant_row = &app.picker.rows[0];
+        assert!(giant_row.text_truncated);
+        let preview = giant_row.text.as_deref().unwrap();
+        assert!(preview.starts_with("PICKER-GIANT-prefix"));
+        assert!(preview.chars().count() <= TEXT_PREVIEW_MAX_CHARS);
+        assert!(preview.lines().count() <= TEXT_PREVIEW_MAX_LINES);
+        assert_eq!(app.store.payload_size(giant_row), giant.len() as u64);
+        assert_eq!(app.picker.rows[1].text.as_deref(), Some("small visible"));
+        assert_eq!(
+            app.picker.rows[2].image_path.as_deref(),
+            Some("img/img1.png")
+        );
+
+        let mut writer = StubWriter::default();
+        let giant_row = giant_row.clone();
+        assert!(
+            !app.picker
+                .activate_entry(&giant_row, &app.store, &mut writer)
+        );
+        assert!(writer.texts.is_empty());
+        assert!(app.picker.visible);
+
+        app.picker.move_selection(1);
+        assert_eq!(app.picker.selected_id.as_deref(), Some("small"));
+        app.picker.move_selection(1);
+        assert_eq!(app.picker.selected_id.as_deref(), Some("img1"));
+
+        let layout = app.picker_layout(1_000);
+        assert_eq!(layout.rows.len(), 3);
+        let surface = app.render_picker_frame_at(1.0, 1_000).unwrap();
+        assert!(surface.width() > 0 && surface.height() > 0);
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+        assert_eq!(app.store.history_load_count(), 0);
+
+        let mut preview_host = StubPreviewHost::default();
+        app.picker.select_row(2);
+        let tokens = app
+            .picker
+            .preview_row(&app.store, 2, &mut preview_host)
+            .unwrap();
+        assert_eq!(tokens[0], "media");
+        assert!(tokens[2].ends_with("img/img1.png"));
+        assert_eq!(preview_host.hides, 1);
+        assert_eq!(app.store.history_load_count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

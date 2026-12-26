@@ -20,6 +20,10 @@ static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const SMALL_HISTORY_LINE_MAX: usize = 64 * 1024;
 /// Longest text history row restored into the active selection at startup.
 pub const RESTORE_TEXT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Bounded text preview limits used by picker rows and reveal output.
+pub const TEXT_PREVIEW_MAX_CHARS: usize = 240;
+pub const TEXT_PREVIEW_MAX_LINES: usize = 4;
+pub const TEXT_PREVIEW_MAX_BYTES: usize = 1024;
 
 /// Entry payload kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +81,10 @@ pub struct ClipboardEntry {
     pub image_ext: Option<ImageExt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    #[serde(skip)]
+    pub text_bytes: Option<u64>,
+    #[serde(skip)]
+    pub text_truncated: bool,
 }
 
 impl ClipboardEntry {
@@ -91,6 +99,8 @@ impl ClipboardEntry {
             image_path: None,
             image_ext: None,
             hash,
+            text_bytes: None,
+            text_truncated: false,
         }
     }
 
@@ -104,8 +114,44 @@ impl ClipboardEntry {
             image_path: Some(format!("img/{id}.{}", ext.as_str())),
             image_ext: Some(ext),
             hash,
+            text_bytes: None,
+            text_truncated: false,
         }
     }
+
+    /// Full stored text byte length, using metadata when available.
+    pub fn text_byte_len(&self) -> u64 {
+        self.text_bytes
+            .unwrap_or_else(|| self.text.as_deref().unwrap_or("").len() as u64)
+    }
+}
+
+/// Collapse a text payload before storing it in UI metadata. Bounded by
+/// characters, lines and bytes; `truncated` reports whether content was cut.
+pub fn preview_text(text: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut lines = 1usize;
+    let mut truncated = false;
+    for (chars, ch) in text.chars().enumerate() {
+        if chars >= TEXT_PREVIEW_MAX_CHARS
+            || out.len().saturating_add(ch.len_utf8()) > TEXT_PREVIEW_MAX_BYTES
+            || (ch == '\n' && lines >= TEXT_PREVIEW_MAX_LINES)
+        {
+            truncated = true;
+            break;
+        }
+        if ch == '\n' {
+            lines += 1;
+        }
+        out.push(ch);
+    }
+    if truncated {
+        if out.chars().count() >= TEXT_PREVIEW_MAX_CHARS {
+            out.pop();
+        }
+        out.push('…');
+    }
+    (out, truncated)
 }
 
 /// File identity used to detect history or pinned changes without parsing.
@@ -162,6 +208,7 @@ enum MetaParseState {
     StringValueEscape,
     SkipString,
     SkipStringEscape,
+    TextUnicode { remaining: u8, value: u32 },
     Number,
     SkipToken,
     AfterValue,
@@ -182,6 +229,8 @@ struct MetaRowParser {
     image_ext: Option<String>,
     hash: Option<String>,
     text_string: bool,
+    text_preview: Vec<u8>,
+    text_bytes: u64,
 }
 
 impl MetaRowParser {
@@ -199,6 +248,17 @@ impl MetaRowParser {
             image_ext: None,
             hash: None,
             text_string: false,
+            text_preview: Vec::new(),
+            text_bytes: 0,
+        }
+    }
+
+    fn push_text_decoded(&mut self, bytes: &[u8]) {
+        self.text_bytes = self.text_bytes.saturating_add(bytes.len() as u64);
+        let room = TEXT_PREVIEW_MAX_BYTES.saturating_sub(self.text_preview.len());
+        if room > 0 {
+            let take = room.min(bytes.len());
+            self.text_preview.extend_from_slice(&bytes[..take]);
         }
     }
 
@@ -283,6 +343,8 @@ impl MetaRowParser {
                         pos += 1;
                         if self.field == MetaField::Text {
                             self.text_string = true;
+                            self.text_preview.clear();
+                            self.text_bytes = 0;
                             self.state = MetaParseState::SkipString;
                         } else {
                             self.value.clear();
@@ -348,6 +410,10 @@ impl MetaRowParser {
                 MetaParseState::SkipString => {
                     let rest = &bytes[pos..];
                     if let Some(offset) = rest.iter().position(|&b| b == b'"' || b == b'\\') {
+                        if offset > 0 {
+                            let text = &rest[..offset];
+                            self.push_text_decoded(text);
+                        }
                         pos += offset;
                         let marker = bytes[pos];
                         pos += 1;
@@ -357,12 +423,73 @@ impl MetaRowParser {
                             self.state = MetaParseState::AfterValue;
                         }
                     } else {
+                        self.push_text_decoded(rest);
                         return;
                     }
                 }
                 MetaParseState::SkipStringEscape => {
                     pos += 1;
-                    self.state = MetaParseState::SkipString;
+                    match byte {
+                        b'u' => {
+                            self.state = MetaParseState::TextUnicode {
+                                remaining: 4,
+                                value: 0,
+                            };
+                        }
+                        b'"' => {
+                            self.push_text_decoded(b"\"");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'\\' => {
+                            self.push_text_decoded(b"\\");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'/' => {
+                            self.push_text_decoded(b"/");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'b' => {
+                            self.push_text_decoded(&[8]);
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'f' => {
+                            self.push_text_decoded(&[12]);
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'n' => {
+                            self.push_text_decoded(b"\n");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b'r' => {
+                            self.push_text_decoded(b"\r");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        b't' => {
+                            self.push_text_decoded(b"\t");
+                            self.state = MetaParseState::SkipString;
+                        }
+                        _ => self.state = MetaParseState::SkipString,
+                    }
+                }
+                MetaParseState::TextUnicode { remaining, value } => {
+                    let Some(digit) = (byte as char).to_digit(16) else {
+                        self.state = MetaParseState::Invalid;
+                        break;
+                    };
+                    pos += 1;
+                    let next = (value << 4) | digit;
+                    if remaining <= 1 {
+                        let ch = char::from_u32(next).unwrap_or('\u{FFFD}');
+                        let mut buffer = [0u8; 4];
+                        let encoded = ch.encode_utf8(&mut buffer);
+                        self.push_text_decoded(encoded.as_bytes());
+                        self.state = MetaParseState::SkipString;
+                    } else {
+                        self.state = MetaParseState::TextUnicode {
+                            remaining: remaining - 1,
+                            value: next,
+                        };
+                    }
                 }
                 MetaParseState::Number => {
                     if byte == b',' || byte == b'}' || byte.is_ascii_whitespace() {
@@ -425,6 +552,17 @@ impl MetaRowParser {
             _ => return None,
         };
         let hash_unknown = mime == EntryMime::Text && self.text_string && self.hash.is_none();
+        let (text_preview, text_bytes, text_truncated) =
+            if mime == EntryMime::Text && self.text_string {
+                let collected = String::from_utf8_lossy(&self.text_preview);
+                let (preview, mut truncated) = preview_text(&collected);
+                if self.text_bytes > self.text_preview.len() as u64 {
+                    truncated = true;
+                }
+                (Some(preview), Some(self.text_bytes), truncated)
+            } else {
+                (None, None, false)
+            };
         Some(HistoryMeta {
             id,
             ts: self.ts.unwrap_or(0),
@@ -433,6 +571,9 @@ impl MetaRowParser {
             image_ext: self.image_ext.as_deref().and_then(ImageExt::parse),
             hash: self.hash,
             hash_unknown,
+            text_preview,
+            text_bytes,
+            text_truncated,
             line_offset,
             line_len,
         })
@@ -517,12 +658,26 @@ struct HistoryMeta {
     image_ext: Option<ImageExt>,
     hash: Option<String>,
     hash_unknown: bool,
+    text_preview: Option<String>,
+    text_bytes: Option<u64>,
+    text_truncated: bool,
     line_offset: u64,
     line_len: u64,
 }
 
 impl HistoryMeta {
     fn from_entry(entry: &ClipboardEntry, line_offset: u64, line_len: u64) -> Self {
+        let (text_preview, text_bytes, text_truncated) = if entry.mime == EntryMime::Text {
+            match entry.text.as_deref() {
+                Some(text) => {
+                    let (preview, truncated) = preview_text(text);
+                    (Some(preview), Some(text.len() as u64), truncated)
+                }
+                None => (None, Some(0), false),
+            }
+        } else {
+            (None, None, false)
+        };
         Self {
             id: entry.id.clone(),
             ts: entry.ts,
@@ -531,8 +686,25 @@ impl HistoryMeta {
             image_ext: entry.image_ext,
             hash: entry_hash(entry),
             hash_unknown: false,
+            text_preview,
+            text_bytes,
+            text_truncated,
             line_offset,
             line_len,
+        }
+    }
+
+    fn to_preview_entry(&self) -> ClipboardEntry {
+        ClipboardEntry {
+            id: self.id.clone(),
+            ts: self.ts,
+            mime: self.mime,
+            text: self.text_preview.clone(),
+            image_path: self.image_path.clone(),
+            image_ext: self.image_ext,
+            hash: self.hash.clone(),
+            text_bytes: self.text_bytes,
+            text_truncated: self.text_truncated,
         }
     }
 }
@@ -1035,7 +1207,7 @@ impl ClipboardStore {
     /// zero when an image blob is missing.
     pub fn payload_size(&self, entry: &ClipboardEntry) -> u64 {
         match entry.mime {
-            EntryMime::Text => entry.text.as_deref().unwrap_or("").len() as u64,
+            EntryMime::Text => entry.text_byte_len(),
             EntryMime::Image => {
                 let ext = entry.image_ext.unwrap_or(ImageExt::Png);
                 fs::metadata(self.image_path_for(&entry.id, ext))
@@ -1063,16 +1235,24 @@ impl ClipboardStore {
     pub fn append(&self, entry: ClipboardEntry, max_entries: usize) -> AppendResult {
         let max = max_entries.max(1);
         let hash = entry_hash(&entry);
-        let loaded = self.cache.borrow().history_loaded;
-        if !loaded {
+        let loaded_small = {
+            let cache = self.cache.borrow();
+            cache.history_loaded
+                && !cache.entries.iter().any(|row| {
+                    row.mime == EntryMime::Text
+                        && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
+                })
+        };
+        if !loaded_small {
             self.ensure_meta_loaded();
             let rows = self.cache.borrow().meta.clone();
-            if let Some(hash) = hash.as_deref()
-                && !hash.is_empty()
-                && let Ok(Some(index)) = meta_duplicate(&rows, hash)
-            {
+            let meta_dup = match hash.as_deref() {
+                Some(hash) if !hash.is_empty() => meta_duplicate(&rows, hash),
+                _ => Ok(None),
+            };
+            if let Ok(Some(index)) = &meta_dup {
                 let pinned = self.read_pinned();
-                if let Some(front_id) = meta_append_noop(&rows, index, &pinned, max) {
+                if let Some(front_id) = meta_append_noop(&rows, *index, &pinned, max) {
                     if entry.mime == EntryMime::Image && entry.id != front_id {
                         self.delete_image(&entry.id);
                     }
@@ -1082,6 +1262,11 @@ impl ClipboardStore {
                         id: front_id,
                     };
                 }
+            }
+            if rows_need_streaming(&rows)
+                && let Ok(dup_index) = meta_dup
+            {
+                return self.append_streaming(entry, dup_index, max, &rows);
             }
         }
         let mut history = if self.cache.borrow().history_loaded {
@@ -1134,9 +1319,257 @@ impl ClipboardStore {
         }
     }
 
+    fn append_streaming(
+        &self,
+        entry: ClipboardEntry,
+        duplicate: Option<usize>,
+        max: usize,
+        rows: &[HistoryMeta],
+    ) -> AppendResult {
+        let deduped = duplicate.is_some();
+        let front_id = match duplicate {
+            Some(index) => rows[index].id.clone(),
+            None => entry.id.clone(),
+        };
+        if deduped && entry.mime == EntryMime::Image && entry.id != front_id {
+            self.delete_image(&entry.id);
+        }
+        let mut order = Vec::with_capacity(rows.len() + 1);
+        match duplicate {
+            Some(index) => {
+                order.push(HistoryPlanItem::Existing(index));
+                for candidate in 0..rows.len() {
+                    if candidate != index {
+                        order.push(HistoryPlanItem::Existing(candidate));
+                    }
+                }
+            }
+            None => {
+                order.push(HistoryPlanItem::New);
+                for candidate in 0..rows.len() {
+                    order.push(HistoryPlanItem::Existing(candidate));
+                }
+            }
+        }
+        let pinned = self.read_pinned();
+        let mut kept = Vec::with_capacity(order.len());
+        let mut unpinned = Vec::new();
+        for item in order {
+            let id = match item {
+                HistoryPlanItem::Existing(index) => rows[index].id.as_str(),
+                HistoryPlanItem::New => entry.id.as_str(),
+            };
+            if pinned.contains(id) {
+                kept.push(item);
+            } else {
+                unpinned.push(item);
+            }
+        }
+        for item in unpinned {
+            if kept.len() < max {
+                kept.push(item);
+            } else {
+                match item {
+                    HistoryPlanItem::Existing(index)
+                        if rows[index].mime == EntryMime::Image && !rows[index].id.is_empty() =>
+                    {
+                        self.delete_image(&rows[index].id);
+                    }
+                    HistoryPlanItem::New
+                        if entry.mime == EntryMime::Image && !entry.id.is_empty() =>
+                    {
+                        self.delete_image(&entry.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ok = self.write_history_plan(&kept, Some(&entry), rows);
+        AppendResult {
+            ok,
+            deduped,
+            id: front_id,
+        }
+    }
+
+    fn write_history_plan(
+        &self,
+        plan: &[HistoryPlanItem],
+        new_entry: Option<&ClipboardEntry>,
+        rows: &[HistoryMeta],
+    ) -> bool {
+        if plan.is_empty() {
+            if !Self::write_history_atomic(&self.history_path(), &[]) {
+                return false;
+            }
+            self.store_history_meta_cache(Vec::new());
+            return true;
+        }
+        if let Some(parent) = self.history_path().parent()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return false;
+        }
+        let mut source = if plan
+            .iter()
+            .any(|item| matches!(item, HistoryPlanItem::Existing(_)))
+        {
+            match File::open(self.history_path()) {
+                Ok(file) => Some(file),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = self.history_path();
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("store");
+        let temp =
+            path.with_file_name(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
+        let Ok(file) = File::create(&temp) else {
+            return false;
+        };
+        let mut writer = BufWriter::new(file);
+        let mut offset = 0u64;
+        let mut next_rows = Vec::with_capacity(plan.len());
+        let mut ok = true;
+        for item in plan {
+            let line_start = offset;
+            match item {
+                HistoryPlanItem::Existing(index) => {
+                    let Some(row) = rows.get(*index) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(source) = source.as_mut() else {
+                        ok = false;
+                        break;
+                    };
+                    if copy_line_range(source, &mut writer, row.line_offset, row.line_len).is_err()
+                        || writer.write_all(b"\n").is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let mut next = row.clone();
+                    next.line_offset = line_start;
+                    next_rows.push(next);
+                    offset += row.line_len + 1;
+                }
+                HistoryPlanItem::New => {
+                    let Some(entry) = new_entry else {
+                        ok = false;
+                        break;
+                    };
+                    let mut counter_writer = CountingWriter::new(&mut writer);
+                    let serialized = serde_json::to_writer(&mut counter_writer, entry);
+                    let bytes = counter_writer.bytes();
+                    if serialized.is_err() || writer.write_all(b"\n").is_err() {
+                        ok = false;
+                        break;
+                    }
+                    next_rows.push(HistoryMeta::from_entry(entry, line_start, bytes));
+                    offset += bytes + 1;
+                }
+            }
+        }
+        if ok && writer.flush().is_err() {
+            ok = false;
+        }
+        drop(writer);
+        if !ok {
+            let _ = fs::remove_file(&temp);
+            return false;
+        }
+        if fs::rename(&temp, &path).is_err() {
+            let _ = fs::remove_file(&temp);
+            return false;
+        }
+        self.store_history_meta_cache(next_rows);
+        true
+    }
+
+    fn store_history_meta_cache(&self, rows: Vec<HistoryMeta>) {
+        let sig = file_signature(&self.history_path());
+        let mut cache = self.cache.borrow_mut();
+        cache.history_revision = cache.history_revision.wrapping_add(1);
+        cache.entries.clear();
+        cache.history_loaded = false;
+        cache.history_sig = None;
+        cache.meta = rows;
+        cache.meta_sig = sig;
+        cache.meta_loaded = true;
+        cache.meta_revision = cache.meta_revision.wrapping_add(1);
+    }
+
     /// All entries, newest first.
     pub fn all(&self) -> Vec<ClipboardEntry> {
         self.read_history()
+    }
+
+    /// Bounded picker/UI rows without loading giant text payloads.
+    pub fn preview_rows(&self) -> Vec<ClipboardEntry> {
+        let loaded = self.cache.borrow().history_loaded;
+        if loaded {
+            let cache = self.cache.borrow();
+            return cache.entries.iter().map(preview_entry_from_full).collect();
+        }
+        self.ensure_meta_loaded();
+        let cache = self.cache.borrow();
+        cache
+            .meta
+            .iter()
+            .map(HistoryMeta::to_preview_entry)
+            .collect()
+    }
+
+    /// Number of history rows without loading text payloads.
+    pub fn entry_count(&self) -> usize {
+        if self.cache.borrow().history_loaded {
+            return self.cache.borrow().entries.len();
+        }
+        self.ensure_meta_loaded();
+        self.cache.borrow().meta.len()
+    }
+
+    /// Full text for a single entry when it fits the copy bound.
+    pub fn bounded_entry_text(&self, id: &str, max_bytes: u64) -> Option<String> {
+        if self.cache.borrow().history_loaded {
+            let cache = self.cache.borrow();
+            let entry = cache.entries.iter().find(|entry| entry.id == id)?;
+            if entry.mime != EntryMime::Text {
+                return None;
+            }
+            let bytes = entry.text_byte_len();
+            if bytes > max_bytes {
+                return None;
+            }
+            return entry.text.clone();
+        }
+        self.ensure_meta_loaded();
+        let row = self
+            .cache
+            .borrow()
+            .meta
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()?;
+        if row.mime != EntryMime::Text {
+            return None;
+        }
+        let bytes = row.text_bytes.unwrap_or(0);
+        if bytes > max_bytes || row.line_len > max_bytes.saturating_mul(6) {
+            return None;
+        }
+        let mut file = File::open(self.history_path()).ok()?;
+        file.seek(SeekFrom::Start(row.line_offset)).ok()?;
+        let mut line = vec![0u8; row.line_len as usize];
+        file.read_exact(&mut line).ok()?;
+        let text = String::from_utf8_lossy(&line);
+        parse_history_line(&text).and_then(|parsed| parsed.text)
     }
 
     pub fn pinned(&self) -> BTreeSet<String> {
@@ -1145,6 +1578,36 @@ impl ClipboardStore {
 
     /// Remove one entry, its blob, thumbnail and pin. Unknown ids do nothing.
     pub fn remove(&self, id: &str) -> bool {
+        let loaded_small = {
+            let cache = self.cache.borrow();
+            cache.history_loaded
+                && !cache.entries.iter().any(|row| {
+                    row.mime == EntryMime::Text
+                        && row.text_byte_len() > SMALL_HISTORY_LINE_MAX as u64
+                })
+        };
+        if !loaded_small {
+            self.ensure_meta_loaded();
+            let rows = self.cache.borrow().meta.clone();
+            if rows_need_streaming(&rows) {
+                if !rows.iter().any(|row| row.id == id) {
+                    return false;
+                }
+                let plan: Vec<HistoryPlanItem> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.id != id)
+                    .map(|(index, _)| HistoryPlanItem::Existing(index))
+                    .collect();
+                let _ = self.write_history_plan(&plan, None, &rows);
+                self.delete_image(id);
+                let current = self.read_pinned();
+                if let Some(remaining) = without_pin(&current, id) {
+                    self.write_pinned(&remaining);
+                }
+                return true;
+            }
+        }
         let Some(next) = without_entry(&self.read_history(), id) else {
             return false;
         };
@@ -1159,10 +1622,12 @@ impl ClipboardStore {
 
     /// Delete every entry and image; pinned ids stay in pinned.json.
     pub fn clear(&self) {
-        for entry in self.read_history() {
-            self.delete_image(&entry.id);
+        for id in self.history_ids() {
+            self.delete_image(&id);
         }
-        self.write_history(&[]);
+        if Self::write_history_atomic(&self.history_path(), &[]) {
+            self.store_history_cache(Vec::new());
+        }
     }
 
     /// Toggle one pin and return the new state.
@@ -1406,7 +1871,34 @@ fn parse_history_line(line: &str) -> Option<ClipboardEntry> {
         image_path,
         image_ext,
         hash,
+        text_bytes: None,
+        text_truncated: false,
     })
+}
+
+fn preview_entry_from_full(entry: &ClipboardEntry) -> ClipboardEntry {
+    let (text, text_bytes, text_truncated) = if entry.mime == EntryMime::Text {
+        match entry.text.as_deref() {
+            Some(full) => {
+                let (preview, truncated) = preview_text(full);
+                (Some(preview), Some(full.len() as u64), truncated)
+            }
+            None => (None, Some(0), false),
+        }
+    } else {
+        (None, None, false)
+    };
+    ClipboardEntry {
+        id: entry.id.clone(),
+        ts: entry.ts,
+        mime: entry.mime,
+        text,
+        image_path: entry.image_path.clone(),
+        image_ext: entry.image_ext,
+        hash: entry.hash.clone(),
+        text_bytes,
+        text_truncated,
+    }
 }
 
 fn meta_duplicate(rows: &[HistoryMeta], hash: &str) -> Result<Option<usize>, ()> {
@@ -1457,6 +1949,68 @@ fn meta_append_noop(
             .enumerate()
             .all(|(position, &index)| position == index);
     unchanged.then(|| rows[duplicate].id.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPlanItem {
+    Existing(usize),
+    New,
+}
+
+fn rows_need_streaming(rows: &[HistoryMeta]) -> bool {
+    rows.iter()
+        .any(|row| row.line_len > SMALL_HISTORY_LINE_MAX as u64)
+}
+
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    bytes: u64,
+}
+
+impl<'a, W: Write> CountingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn copy_line_range(
+    source: &mut File,
+    writer: &mut impl Write,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<()> {
+    source.seek(SeekFrom::Start(offset))?;
+    let mut remaining = len;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = source.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short history line",
+            ));
+        }
+        writer.write_all(&buffer[..read])?;
+        remaining -= read as u64;
+    }
+    Ok(())
 }
 
 fn parse_pinned_text(text: &str) -> BTreeSet<String> {
@@ -1803,9 +2357,11 @@ mod tests {
         let added = store.append(ClipboardEntry::text("added", 500, "added text"), 100);
         assert!(added.ok);
         assert!(!added.deduped);
-        assert_eq!(store.history_load_count(), 1);
+        assert_eq!(store.history_load_count(), 0);
+        assert!(!store.history_loaded());
         assert_ne!(file_inode(&path), before_inode);
         let rows = store.all();
+        assert_eq!(store.history_load_count(), 1);
         assert_eq!(
             rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
             vec!["old", "added", "new", "giant"]
@@ -1846,6 +2402,123 @@ mod tests {
         assert_eq!(store.meta_read_count(), 1);
         assert!(!store.history_loaded());
         assert_eq!(file_inode(&path), before_inode);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_text_bounds_chars_lines_and_bytes() {
+        let giant = "x".repeat(10 * 1024 * 1024);
+        let (preview, truncated) = preview_text(&giant);
+        assert!(truncated);
+        assert!(preview.chars().count() <= TEXT_PREVIEW_MAX_CHARS);
+        assert!(preview.len() <= TEXT_PREVIEW_MAX_BYTES);
+        assert!(preview.ends_with('…'));
+
+        let (multi, truncated) = preview_text("a\nb\nc\nd\ne\nf");
+        assert!(truncated);
+        assert!(multi.lines().count() <= TEXT_PREVIEW_MAX_LINES);
+        assert!(multi.ends_with('…'));
+
+        assert_eq!(preview_text("short"), ("short".to_string(), false));
+    }
+
+    #[test]
+    fn giant_history_preview_rows_and_remove_stream_without_full_load() {
+        let dir = scratch("giant-preview-stream");
+        let giant = format!(
+            "first line\nsecond line\nthird line\nfourth line\nfifth line\n{}",
+            "C".repeat(12 * 1024 * 1024)
+        );
+        let entries = [
+            ClipboardEntry::text("giant", 200, &giant),
+            ClipboardEntry::text("small", 100, "small visible"),
+        ];
+        let path = write_generated_history(&dir, &entries);
+        let store = ClipboardStore::new(&dir);
+        fs::write(store.pinned_path(), "[\"giant\"]").unwrap();
+
+        let rows = store.preview_rows();
+        assert_eq!(store.history_load_count(), 0);
+        assert_eq!(store.meta_read_count(), 1);
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["giant", "small"]
+        );
+        let giant_row = &rows[0];
+        assert!(giant_row.text_truncated);
+        let preview = giant_row.text.as_deref().unwrap();
+        assert!(preview.starts_with("first line"));
+        assert!(preview.chars().count() <= TEXT_PREVIEW_MAX_CHARS);
+        assert!(preview.lines().count() <= TEXT_PREVIEW_MAX_LINES);
+        assert_eq!(store.payload_size(giant_row), giant.len() as u64);
+        assert_eq!(giant_row.text_byte_len(), giant.len() as u64);
+        assert_eq!(rows[1].text.as_deref(), Some("small visible"));
+        assert!(!rows[1].text_truncated);
+
+        assert_eq!(
+            store.bounded_entry_text("giant", RESTORE_TEXT_MAX_BYTES),
+            None
+        );
+        assert_eq!(
+            store.bounded_entry_text("small", 1024),
+            Some("small visible".to_string())
+        );
+        assert_eq!(store.entry_count(), 2);
+        assert_eq!(store.history_load_count(), 0);
+
+        let before_inode = file_inode(&path);
+        assert!(store.remove("giant"));
+        assert_eq!(store.history_load_count(), 0);
+        assert_eq!(store.meta_read_count(), 1);
+        assert_ne!(file_inode(&path), before_inode);
+        assert!(!store.pinned().contains("giant"));
+        let rows = store.preview_rows();
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["small"]
+        );
+        let on_disk = ClipboardStore::parse_history(&fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            on_disk
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["small"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn streaming_append_preserves_pins_dedup_and_blob_cleanup() {
+        let dir = scratch("stream-append");
+        let giant = format!("{}tail", "D".repeat(128 * 1024));
+        let entries = [
+            ClipboardEntry::text("old", 300, "old pinned"),
+            ClipboardEntry::text("giant", 200, &giant),
+            ClipboardEntry::image("img1", 100, ImageExt::Png, Some(content_hash(b"pngbytes"))),
+        ];
+        let path = write_generated_history(&dir, &entries);
+        let store = ClipboardStore::new(&dir);
+        assert!(store.save_image("img1", b"pngbytes", ImageExt::Png));
+        fs::write(store.pinned_path(), "[\"old\"]").unwrap();
+
+        let duplicate = store.append(ClipboardEntry::text("incoming", 400, &giant), 2);
+        assert!(duplicate.ok);
+        assert!(duplicate.deduped);
+        assert_eq!(duplicate.id, "giant");
+        assert_eq!(store.history_load_count(), 0);
+        let rows = store.preview_rows();
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["old", "giant"]
+        );
+        assert!(!store.image_path("img1").exists());
+        assert!(store.pinned().contains("old"));
+
+        let loaded = store.all();
+        assert_eq!(loaded[1].text.as_deref(), Some(giant.as_str()));
+        let on_disk = ClipboardStore::parse_history(&fs::read_to_string(&path).unwrap());
+        assert_eq!(on_disk[1].text.as_deref(), Some(giant.as_str()));
         let _ = fs::remove_dir_all(dir);
     }
 }

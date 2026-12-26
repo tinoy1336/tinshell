@@ -1,7 +1,7 @@
 //! Resident clipboard capture loop: flavour ordering, echo filtering and store
 //! writes. Process access sits behind [`CaptureBackend`] so tests use stubs.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,8 @@ use crate::time::{format_iso, now_ms};
 pub const OWN_ECHO_WINDOW_US: i64 = 500_000;
 /// Watcher respawn delay after EOF.
 pub const WATCHER_RESPAWN_MS: i64 = 1000;
+/// New text captures above this UTF-8 byte size are skipped.
+pub const MAX_CAPTURE_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Notifier callback that wakes the host event loop.
 pub type WakeNotifier = Arc<dyn Fn() + Send + Sync>;
@@ -93,22 +95,37 @@ impl LiveBackend {
     }
 
     fn run_timeout_paste(&self, args: &[&str]) -> Option<Vec<u8>> {
+        self.run_timeout_paste_limited(args, usize::MAX)
+    }
+
+    fn run_timeout_paste_limited(&self, args: &[&str], max_bytes: usize) -> Option<Vec<u8>> {
         if !self.live_allowed() {
             return None;
         }
-        let output = Command::new("timeout")
+        let mut child = Command::new("timeout")
             .arg("1")
             .arg("wl-paste")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !output.status.success() || output.stdout.is_empty() {
+        let mut stdout = child.stdout.take()?;
+        let mut bytes = Vec::new();
+        let read = (&mut stdout)
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
             return None;
         }
-        Some(output.stdout)
+        let status = child.wait().ok()?;
+        if !status.success() || bytes.is_empty() {
+            return None;
+        }
+        Some(bytes)
     }
 
     fn wl_copy(&self, mime: Option<&str>, bytes: &[u8]) {
@@ -150,7 +167,7 @@ impl CaptureBackend for LiveBackend {
     }
 
     fn read_text(&mut self) -> Option<String> {
-        let bytes = self.run_timeout_paste(&[])?;
+        let bytes = self.run_timeout_paste_limited(&[], MAX_CAPTURE_TEXT_BYTES)?;
         let text = String::from_utf8(bytes).ok()?;
         let trimmed_end = text.strip_suffix('\n').unwrap_or(&text);
         if trimmed_end.trim().is_empty() {
@@ -238,6 +255,9 @@ pub enum CaptureOutcome {
         ok: bool,
     },
     SkippedPersistImages,
+    SkippedOversizeText {
+        bytes: usize,
+    },
 }
 
 /// Capture-loop state transitions. No process or file access beyond the store
@@ -432,6 +452,14 @@ impl CaptureMachine {
                     let Some(text) = backend.read_text() else {
                         continue;
                     };
+                    if text.len() > MAX_CAPTURE_TEXT_BYTES {
+                        self.last_event = Some(CaptureEvent {
+                            at_ms: clock.epoch_ms,
+                            kind: "skipped".to_string(),
+                            note: Some("maxTextBytes".to_string()),
+                        });
+                        return CaptureOutcome::SkippedOversizeText { bytes: text.len() };
+                    }
                     let hash = content_hash(text.as_bytes());
                     if let Some(note) = self.is_own_echo(&hash, clock, false) {
                         self.last_event = Some(CaptureEvent {
@@ -454,6 +482,8 @@ impl CaptureMachine {
                         image_path: None,
                         image_ext: None,
                         hash: Some(hash),
+                        text_bytes: None,
+                        text_truncated: false,
                     };
                     let stored = store.append(entry, settings.max_entries);
                     backend.claim_text(&text);
@@ -530,6 +560,8 @@ impl CaptureMachine {
                         image_path: Some(format!("img/{id}.{}", image_ext.as_str())),
                         image_ext: Some(image_ext),
                         hash: Some(hash),
+                        text_bytes: None,
+                        text_truncated: false,
                     };
                     let stored = store.append(entry, settings.max_entries);
                     if !stored.ok {
@@ -1408,6 +1440,40 @@ mod tests {
         assert!(backend.claimed_text.is_empty());
         assert!(backend.claimed_images.is_empty());
         assert_eq!(store.all().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_text_capture_is_skipped_without_store_write_or_claim() {
+        let dir = scratch("capture-cap");
+        let store = ClipboardStore::new(&dir);
+        let settings = CaptureSettings {
+            persist_images: true,
+            max_entries: 10,
+        };
+        let mut machine = CaptureMachine::new();
+        machine.start(&store, clock(1_000_000, 2_000));
+        let mut backend = StubBackend::new(&["text/plain"]);
+        let oversized = "Z".repeat(MAX_CAPTURE_TEXT_BYTES + 1);
+        backend.text = Some(oversized.clone());
+        let outcome = machine.handle_watch(
+            &mut backend,
+            &store,
+            settings,
+            clock(2_000_000, 2_000),
+            "oversize",
+        );
+        assert_eq!(
+            outcome,
+            CaptureOutcome::SkippedOversizeText {
+                bytes: oversized.len()
+            }
+        );
+        assert!(store.preview_rows().is_empty());
+        assert!(backend.claimed_text.is_empty());
+        let event = machine.last_event();
+        assert_eq!(event.unwrap().kind, "skipped");
+        assert_eq!(event.unwrap().note.as_deref(), Some("maxTextBytes"));
         let _ = fs::remove_dir_all(dir);
     }
 }

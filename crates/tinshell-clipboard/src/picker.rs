@@ -14,7 +14,7 @@ use tinshell_ui::{HeadlessSurface, RenderTarget, SystemTextClipboard, TextInput,
 use crate::capture::{CaptureBackend, LiveBackend};
 use crate::gif::GifPlayers;
 use crate::preview::{PreviewHost, preview_entry};
-use crate::store::{ClipboardEntry, ClipboardStore, ImageExt};
+use crate::store::{ClipboardEntry, ClipboardStore, ImageExt, RESTORE_TEXT_MAX_BYTES};
 use crate::style::ClipboardStyle;
 use crate::thumbs::ThumbnailStore;
 use crate::time::format_picker_ts_with_offset;
@@ -144,10 +144,49 @@ pub fn compute_rows(
     rows
 }
 
-/// Collapse whitespace and cap a snippet. Longer text ends with an ellipsis.
+/// Collapse whitespace and cap a snippet. Reading stops once the cap is
+/// exceeded so a giant payload cannot be cloned or joined.
 pub fn snippet(text: &str, max: usize) -> String {
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one.chars().count() > max {
+    let mut one = String::new();
+    let mut chars = 0usize;
+    let mut pending_space = false;
+    let mut inspected = 0usize;
+    let mut truncated = false;
+    let limit = max.saturating_add(1).saturating_mul(16).max(256);
+    for ch in text.chars() {
+        inspected += 1;
+        if inspected > limit {
+            if chars > 0 {
+                truncated = true;
+            }
+            break;
+        }
+        if ch.is_whitespace() {
+            if chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            pending_space = false;
+            if chars >= max.saturating_add(1) {
+                truncated = true;
+                break;
+            }
+            one.push(' ');
+            chars += 1;
+        }
+        if chars >= max.saturating_add(1) {
+            truncated = true;
+            break;
+        }
+        one.push(ch);
+        chars += 1;
+    }
+    if chars > max {
+        truncated = true;
+    }
+    if truncated {
         let prefix: String = one.chars().take(max.saturating_sub(1)).collect();
         format!("{prefix}…")
     } else {
@@ -234,7 +273,7 @@ impl PickerState {
     /// afterwards; without it the current selection position is kept and
     /// clamped to the new length.
     pub fn refresh_rows(&mut self, store: &ClipboardStore, preferred: Option<isize>) {
-        let all = store.all();
+        let all = store.preview_rows();
         let pinned = store.pinned();
         let next = compute_rows(self.input.text(), &all, &pinned);
         self.pinned = pinned;
@@ -374,10 +413,22 @@ impl PickerState {
     ) -> bool {
         match entry.mime {
             crate::store::EntryMime::Text => {
-                if let Some(text) = &entry.text
-                    && writer.copy_text(text).is_err()
-                {
-                    return false;
+                if entry.text.is_some() {
+                    let loaded;
+                    let text = if entry.text_truncated {
+                        let Some(full) =
+                            store.bounded_entry_text(&entry.id, RESTORE_TEXT_MAX_BYTES)
+                        else {
+                            return false;
+                        };
+                        loaded = full;
+                        loaded.as_str()
+                    } else {
+                        entry.text.as_deref().unwrap_or("")
+                    };
+                    if writer.copy_text(text).is_err() {
+                        return false;
+                    }
                 }
             }
             crate::store::EntryMime::Image => {
@@ -1496,6 +1547,10 @@ mod tests {
         assert_eq!(cut.chars().count(), 120);
         assert!(cut.ends_with('…'));
         assert_eq!(snippet(&"y".repeat(120), 120), "y".repeat(120));
+        let giant = "z".repeat(10 * 1024 * 1024);
+        let cut = snippet(&giant, 120);
+        assert_eq!(cut.chars().count(), 120);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]

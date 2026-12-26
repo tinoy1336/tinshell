@@ -131,7 +131,7 @@ fn history(app: &mut ClipboardApp, args: &[String]) -> Reply {
         20
     };
     let pinned = app.store.pinned();
-    let entries = app.store.all();
+    let entries = app.store.preview_rows();
     let lines: Vec<String> = entries
         .iter()
         .take(limit)
@@ -154,7 +154,12 @@ fn entry(app: &mut ClipboardApp, args: &[String]) -> Reply {
         return Reply::error(ErrorKind::Usage, usage);
     }
     let pinned = app.store.pinned();
-    let Some(found) = app.store.all().into_iter().find(|row| &row.id == id) else {
+    let Some(found) = app
+        .store
+        .preview_rows()
+        .into_iter()
+        .find(|row| &row.id == id)
+    else {
         return Reply::error(ErrorKind::UnknownPath, format!("no such entry: {id}"));
     };
     if flag == Some("--reveal") {
@@ -220,7 +225,7 @@ fn debug(app: &mut ClipboardApp, args: &[String]) -> Reply {
     let clock = CaptureClock::now();
     let mut state = app.capture_state_json(clock);
     if let Value::Object(map) = &mut state {
-        map.insert("entries".to_string(), json!(app.store.all().len()));
+        map.insert("entries".to_string(), json!(app.store.entry_count()));
         map.insert("pinned".to_string(), json!(app.store.pinned().len()));
         map.insert("gif".to_string(), app.gif_debug());
         map.insert("selection".to_string(), app.picker.selection_debug());
@@ -237,7 +242,7 @@ fn dump_heap(app: &mut ClipboardApp, args: &[String]) -> Reply {
     let clock = CaptureClock::now();
     let mut snapshot = Map::new();
     snapshot.insert("at".to_string(), json!(format_iso(now_ms())));
-    snapshot.insert("entries".to_string(), json!(app.store.all().len()));
+    snapshot.insert("entries".to_string(), json!(app.store.entry_count()));
     snapshot.insert("pinned".to_string(), json!(app.store.pinned().len()));
     snapshot.insert("capture".to_string(), app.capture_state_json(clock));
     let document = Value::Object(snapshot);
@@ -256,7 +261,7 @@ fn dump_heap(app: &mut ClipboardApp, args: &[String]) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ClipboardEntry, ImageExt, content_hash};
+    use crate::store::{ClipboardEntry, ClipboardStore, ImageExt, content_hash};
     use tinshell_paths::{Deployment, MapEnv, Paths};
     use tinshell_ui::input::Key;
 
@@ -470,6 +475,69 @@ mod tests {
             ),
             "error: no such entry: missing"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn giant_history_reveal_is_bounded_and_keeps_metadata_and_pins() {
+        use crate::store::TEXT_PREVIEW_MAX_CHARS;
+        let dir = scratch("giant-reveal");
+        let mut app = app_at(&dir);
+        let giant = format!("GIANT-ONLY-prefix-{}tail", "Q".repeat(12 * 1024 * 1024));
+        let entries = [
+            ClipboardEntry::text("giant", 1_700_000_001_000, &giant),
+            ClipboardEntry::text("small", 1_700_000_000_000, "small visible"),
+        ];
+        std::fs::create_dir_all(app.store.dir()).unwrap();
+        std::fs::write(
+            app.store.history_path(),
+            ClipboardStore::serialize_history(&entries),
+        )
+        .unwrap();
+        let registry = app.register_commands();
+
+        let history = reply(&mut app, &registry, &["clipboard", "history", "10"]);
+        assert!(!history.contains("GIANT-ONLY-prefix"));
+        let giant_line = history.lines().find(|line| line.contains("giant")).unwrap();
+        assert_eq!(
+            giant_line
+                .split(' ')
+                .nth(3)
+                .map(|value| value.parse::<u64>().ok()),
+            Some(Some(giant.len() as u64))
+        );
+        assert_eq!(app.store.history_load_count(), 0);
+
+        let meta = reply(&mut app, &registry, &["clipboard", "entry", "giant"]);
+        assert!(meta.contains("giant"));
+        assert!(meta.contains(&giant.len().to_string()));
+        assert!(!meta.contains("GIANT-ONLY-prefix"));
+
+        let revealed = reply(
+            &mut app,
+            &registry,
+            &["clipboard", "entry", "giant", "--reveal"],
+        );
+        assert!(revealed.starts_with("GIANT-ONLY-prefix"));
+        assert!(revealed.ends_with('…'));
+        assert!(revealed.chars().count() <= TEXT_PREVIEW_MAX_CHARS);
+        assert!(revealed.len() <= crate::store::TEXT_PREVIEW_MAX_BYTES);
+        assert_eq!(
+            reply(
+                &mut app,
+                &registry,
+                &["clipboard", "entry", "small", "--reveal"]
+            ),
+            "small visible"
+        );
+        assert_eq!(app.store.history_load_count(), 0);
+
+        assert_eq!(
+            reply(&mut app, &registry, &["clipboard", "pin", "giant"]),
+            "ok"
+        );
+        assert!(app.store.pinned().contains("giant"));
+        assert_eq!(app.store.history_load_count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
