@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cairo::ImageSurface;
+use serde::{Deserialize, Serialize};
 use tinshell_ui::card::CardKeys;
 use tinshell_ui::{CardKeyBinding, Key, Modifiers};
 use tinshell_window::{WindowAppId, WindowIdentity, WindowSizeRules, WindowSpec};
@@ -18,7 +19,8 @@ use crate::pipeline::{Frame, format_time, is_stream_url};
 use crate::zoom::{Zoom, ZoomAction, ZoomDirection, fit_scale, stepped_zoom, zoom_label};
 
 /// Mode a media window switches to from the loaded file's kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MediaWindowMode {
     Viewer,
     Transport,
@@ -237,6 +239,7 @@ pub struct MediaWindowState {
     pub empty: bool,
     pub path: String,
     pub ring: Vec<String>,
+    pub ring_path: Option<String>,
     pub ring_index: isize,
     pub zoom: Zoom,
     pub img_w: u32,
@@ -285,6 +288,7 @@ impl MediaWindowState {
             empty: true,
             path: String::new(),
             ring: Vec::new(),
+            ring_path: None,
             ring_index: -1,
             zoom: Zoom::Fit,
             img_w: 0,
@@ -442,6 +446,7 @@ impl MediaWindowState {
             MediaWindowMode::Transport
         };
         self.ring.clear();
+        self.ring_path = None;
         self.ring_index = -1;
         self.empty = false;
         self.enter_mode(mode);
@@ -466,6 +471,7 @@ impl MediaWindowState {
             return false;
         };
         self.ring = load.ring;
+        self.ring_path = (!target.is_empty()).then(|| target.to_string());
         self.ring_index = load.index as isize;
         self.empty = false;
         self.enter_mode(MediaWindowMode::Viewer);

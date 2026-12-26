@@ -1441,6 +1441,7 @@ dependencies = [
  "tinshell-ipc",
  "tinshell-paths",
  "tinshell-services",
+ "tinshell-state",
  "tinshell-ui",
  "tinshell-window",
 ]

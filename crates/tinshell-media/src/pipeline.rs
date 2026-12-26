@@ -138,6 +138,12 @@ pub enum MediaEvent {
 pub trait PlaybackBackend {
     /// Replace the stream and start a fresh pipeline on `uri`.
     fn load(&mut self, uri: &str) -> Result<(), String>;
+    /// Replace the stream without starting playback, for paused restore.
+    fn load_paused(&mut self, uri: &str) -> Result<(), String> {
+        self.load(uri)?;
+        self.set_playing(false);
+        Ok(())
+    }
     fn set_playing(&mut self, playing: bool);
     fn stop(&mut self);
     fn seek(&mut self, position_ns: u64, rate: f64);
@@ -152,6 +158,9 @@ pub trait PlaybackBackend {
 impl<T: PlaybackBackend + ?Sized> PlaybackBackend for Box<T> {
     fn load(&mut self, uri: &str) -> Result<(), String> {
         (**self).load(uri)
+    }
+    fn load_paused(&mut self, uri: &str) -> Result<(), String> {
+        (**self).load_paused(uri)
     }
     fn set_playing(&mut self, playing: bool) {
         (**self).set_playing(playing)
@@ -271,16 +280,25 @@ impl SimulatedBackend {
     }
 }
 
-impl PlaybackBackend for SimulatedBackend {
-    fn load(&mut self, uri: &str) -> Result<(), String> {
+impl SimulatedBackend {
+    fn load_inner(&mut self, uri: &str, playing: bool) -> Result<(), String> {
         self.uri = Some(uri.to_string());
         self.loads.push(uri.to_string());
         self.position_ns = 0;
-        self.playing = true;
+        self.playing = playing;
         self.events.push_back(BackendEvent::AsyncDone);
         self.events
-            .push_back(BackendEvent::StateChanged { playing: true });
+            .push_back(BackendEvent::StateChanged { playing });
         Ok(())
+    }
+}
+
+impl PlaybackBackend for SimulatedBackend {
+    fn load(&mut self, uri: &str) -> Result<(), String> {
+        self.load_inner(uri, true)
+    }
+    fn load_paused(&mut self, uri: &str) -> Result<(), String> {
+        self.load_inner(uri, false)
     }
     fn set_playing(&mut self, playing: bool) {
         self.playing = playing;
@@ -567,6 +585,119 @@ impl Pipeline {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn playlist_position(&self) -> isize {
+        self.playlist_pos
+    }
+
+    /// Restore a saved transport paused at its saved position and rate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        &mut self,
+        playlist: Vec<PlaylistEntry>,
+        playlist_pos: isize,
+        time_pos: Option<f64>,
+        volume: f64,
+        muted: bool,
+        rate: f64,
+    ) {
+        self.teardown();
+        self.has_pipeline = false;
+        self.playing = false;
+        self.ended = false;
+        self.title.clear();
+        self.artist.clear();
+        self.album.clear();
+        self.last_art = None;
+        self.frame = None;
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        self.muted = muted;
+        self.rate = if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            1.0
+        };
+        self.playlist = playlist;
+        if self.playlist.is_empty() {
+            self.playlist_pos = -1;
+            self.emit(MediaEvent::Playlist {
+                playlist: Vec::new(),
+                pos: -1,
+            });
+            self.emit(MediaEvent::Title(String::new()));
+            let event = MediaEvent::Volume {
+                volume: self.volume,
+                muted: self.muted,
+            };
+            self.emit(event);
+            self.emit(MediaEvent::Position {
+                time_pos: time_pos
+                    .filter(|value| value.is_finite())
+                    .map(|value| value.max(0.0)),
+                duration: None,
+            });
+            return;
+        }
+        let pos = playlist_pos.clamp(0, self.playlist.len() as isize - 1);
+        self.playlist_pos = pos;
+        let stamped = self.stamped_playlist();
+        self.emit(MediaEvent::Playlist {
+            playlist: stamped,
+            pos,
+        });
+        self.title = self.playlist[pos as usize]
+            .title
+            .clone()
+            .unwrap_or_default();
+        let title = self.title.clone();
+        self.emit(MediaEvent::Title(title));
+        let volume_event = MediaEvent::Volume {
+            volume: self.volume,
+            muted: self.muted,
+        };
+        self.emit(volume_event);
+        let target = self.playlist[pos as usize].filename.clone();
+        let uri = to_uri_with_home(&target, &self.home);
+        match self.backend.load_paused(&uri) {
+            Ok(()) => {
+                self.has_pipeline = true;
+                self.backend.set_volume(self.volume / 100.0);
+                self.backend.set_mute(self.muted);
+                let duration = self.duration_sec();
+                let wanted = time_pos
+                    .filter(|value| value.is_finite())
+                    .map(|value| value.max(0.0));
+                let clamped = match (wanted, duration) {
+                    (Some(value), Some(duration)) if duration > 0.0 => value.min(duration),
+                    (Some(value), _) => value,
+                    _ => 0.0,
+                };
+                if wanted.is_some() {
+                    let target_ns = (clamped * NS_PER_SEC).round() as u64;
+                    self.backend.seek(target_ns, self.rate);
+                }
+                self.emit(MediaEvent::Position {
+                    time_pos: wanted.map(|_| clamped),
+                    duration,
+                });
+            }
+            Err(message) => {
+                self.playing = false;
+                self.emit(MediaEvent::Error(message));
+                self.emit(MediaEvent::State { playing: false });
+                self.emit(MediaEvent::Position {
+                    time_pos: time_pos
+                        .filter(|value| value.is_finite())
+                        .map(|value| value.max(0.0)),
+                    duration: None,
+                });
+            }
+        }
     }
 
     pub fn is_ended(&self) -> bool {

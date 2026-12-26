@@ -23,6 +23,23 @@ impl ShortTempDir {
     }
 }
 
+/// Silent compositor bridge for headless tests.
+pub(crate) struct NoopHyprland;
+
+impl tinshell_app::HyprlandBridge for NoopHyprland {
+    fn eval(&mut self, _code: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clients(&mut self) -> Result<Vec<tinshell_app::HyprClient>, String> {
+        Ok(Vec::new())
+    }
+
+    fn dispatch(&mut self, _lua: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 impl Drop for ShortTempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);

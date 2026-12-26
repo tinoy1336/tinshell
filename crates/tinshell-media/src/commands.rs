@@ -169,6 +169,7 @@ fn play(app: &mut MediaApp, args: &[String]) -> Reply {
             pipeline.play_index(index as usize);
         }
         app.pump();
+        app.mark_state_changed();
         return Reply::text("ok");
     }
     if let Some(reply) = require_transport(app) {
@@ -205,6 +206,7 @@ fn seek(app: &mut MediaApp, args: &[String]) -> Reply {
             pipeline.seek_seconds(percent / 100.0 * duration);
         }
         app.pump();
+        app.mark_state_changed();
         return Reply::text("ok");
     }
     if starts_with_signed_digit(spec) {
@@ -219,6 +221,7 @@ fn seek(app: &mut MediaApp, args: &[String]) -> Reply {
             pipeline.seek_seconds(position + delta);
         }
         app.pump();
+        app.mark_state_changed();
         return Reply::text("ok");
     }
     let Some(seconds) = parse_float(spec) else {
@@ -228,6 +231,7 @@ fn seek(app: &mut MediaApp, args: &[String]) -> Reply {
         pipeline.seek_seconds(seconds);
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -259,6 +263,7 @@ fn mute(app: &mut MediaApp, _args: &[String]) -> Reply {
         pipeline.toggle_mute();
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -323,6 +328,7 @@ fn remove(app: &mut MediaApp, args: &[String]) -> Reply {
         pipeline.remove_index(index as usize);
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -334,6 +340,7 @@ fn clear(app: &mut MediaApp, _args: &[String]) -> Reply {
         pipeline.clear_playlist();
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -345,6 +352,7 @@ fn shuffle(app: &mut MediaApp, _args: &[String]) -> Reply {
         pipeline.shuffle();
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -360,6 +368,7 @@ fn speed(app: &mut MediaApp, args: &[String]) -> Reply {
         pipeline.set_speed(value);
     }
     app.pump();
+    app.mark_state_changed();
     Reply::text("ok")
 }
 
@@ -617,6 +626,7 @@ pub fn config_reload_with_refresh(app: &mut MediaApp, args: &[String]) -> Reply 
 mod tests {
     use super::*;
     use crate::pipeline::{SimulatedBackend, UnavailableBackend};
+    use crate::test_support::NoopHyprland;
     use serde_json::json;
     use std::path::PathBuf;
     use tinshell_app::{AppEnv, AppIdentity};
@@ -659,7 +669,7 @@ mod tests {
 
     fn app_with(dir: &std::path::Path) -> MediaApp {
         let _ = std::fs::create_dir_all(dir);
-        MediaApp::mount_with_factory(
+        let mut app = MediaApp::mount_with_factory(
             env(dir),
             &[],
             Box::new(|| {
@@ -668,13 +678,18 @@ mod tests {
                 Box::new(backend)
             }),
         )
-        .unwrap()
+        .unwrap();
+        app.set_hyprland(Box::new(NoopHyprland));
+        app
     }
 
     fn app(dir: &std::path::Path) -> MediaApp {
         let _ = std::fs::create_dir_all(dir);
-        MediaApp::mount_with_factory(env(dir), &[], Box::new(|| Box::new(UnavailableBackend)))
-            .unwrap()
+        let mut app =
+            MediaApp::mount_with_factory(env(dir), &[], Box::new(|| Box::new(UnavailableBackend)))
+                .unwrap();
+        app.set_hyprland(Box::new(NoopHyprland));
+        app
     }
 
     fn png(path: &std::path::Path) {

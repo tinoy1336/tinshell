@@ -14,6 +14,7 @@ pub mod path;
 pub mod picker;
 pub mod pipeline;
 pub mod render;
+pub mod state;
 pub mod style;
 pub mod types;
 pub mod window;
@@ -38,6 +39,10 @@ pub use pipeline::{
 pub use render::{
     MediaHover, MediaLayout, MediaRenderInput, WINDOW_RADIUS, compute_media_layout,
     draw_media_window, media_hit_map, render_media_png,
+};
+pub use state::{
+    MediaState, MediaWindowPayload, MediaZoomPayload, media_window_session_key, ring_target_exists,
+    target_is_restorable,
 };
 pub use style::MediaStyle;
 pub use tinshell_services::media_preview::{PreviewMode, PreviewSettings, PreviewStore};

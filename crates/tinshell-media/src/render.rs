@@ -227,23 +227,10 @@ pub fn edit_inner_rect(name_rect: Rect) -> Rect {
 fn edit_char_x(
     layout: &tinshell_ui::pango::Layout,
     text: &str,
-    metrics: &LayoutMetrics,
+    _metrics: &LayoutMetrics,
     index: usize,
 ) -> f64 {
-    let chars = text.chars().count();
-    if index == 0 {
-        return 0.0;
-    }
-    if index >= chars {
-        return metrics.logical_width;
-    }
-    let byte = text
-        .char_indices()
-        .nth(index)
-        .map(|(offset, _)| offset)
-        .unwrap_or(text.len());
-    let pos = layout.index_to_pos(byte as i32);
-    f64::from(pos.x()) / f64::from(tinshell_ui::pango::SCALE)
+    tinshell_ui::layout_caret_x(layout, text, index)
 }
 
 fn edit_scroll_offset(total_width: f64, inner_width: f64, cursor_x: f64) -> f64 {
@@ -280,17 +267,29 @@ pub fn media_edit_cursor_at_x(
     let cursor_x = edit_char_x(&layout_text, &state.edit_text, &metrics, cursor);
     let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
     let target = x - inner.x + scroll;
-    let mut best = 0usize;
-    let mut best_distance = f64::INFINITY;
-    for index in 0..=chars {
-        let boundary = edit_char_x(&layout_text, &state.edit_text, &metrics, index);
-        let distance = (boundary - target).abs();
-        if distance < best_distance {
-            best = index;
-            best_distance = distance;
-        }
-    }
-    best
+    tinshell_ui::layout_index_at_x(&layout_text, &state.edit_text, target)
+}
+
+/// Surface x of one character boundary in the filename entry.
+pub fn media_edit_caret_x(
+    state: &MediaWindowState,
+    style: &MediaStyle,
+    ui: &UiStyle,
+    layout: &MediaLayout,
+    index: usize,
+) -> Option<f64> {
+    let name_rect = layout.name?;
+    let inner = edit_inner_rect(name_rect);
+    let entry_style = style_text(ui, EDIT_FONT_SIZE, style.text, TextStyleWeight::Normal);
+    let (_surface, cr) = Canvas::new_surface(1, 1).ok()?;
+    let canvas = Canvas::new(&cr);
+    let layout_text = canvas.pango_layout_logical(&state.edit_text, &entry_style);
+    let metrics = canvas.layout_metrics(&layout_text);
+    let chars = state.edit_text.chars().count();
+    let cursor = state.edit_cursor.min(chars);
+    let cursor_x = edit_char_x(&layout_text, &state.edit_text, &metrics, cursor);
+    let scroll = edit_scroll_offset(metrics.logical_width, inner.width, cursor_x);
+    Some(inner.x + edit_char_x(&layout_text, &state.edit_text, &metrics, index.min(chars)) - scroll)
 }
 
 /// Gsk draws text shadows as a blurred logical-resolution glyph node.
@@ -603,26 +602,22 @@ fn draw_viewer(canvas: &Canvas, input: &MediaRenderInput<'_>, layout: &mut Media
                 .rectangle(inner.x, inner.y, inner.width, inner.height);
             canvas.context().clip();
             canvas.draw_layout(inner.x - scroll, y, &text_layout);
-            if let Some((start, end)) = state.edit_selection() {
-                let start = start.min(chars);
-                let end = end.min(chars);
-                let x0 =
-                    (edit_char_x(&text_layout, text, &metrics, start).round() - scroll).max(0.0);
-                let x1 = (edit_char_x(&text_layout, text, &metrics, end).round() - scroll)
-                    .min(inner.width);
-                if x1 > x0 {
-                    canvas.fill_rect(
-                        Rect::new(inner.x + x0, y, x1 - x0, line_height),
-                        EDIT_SELECTION,
-                    );
-                }
-            } else {
-                let caret = (cursor_x.round() - scroll).clamp(0.0, (inner.width - 1.0).max(0.0));
-                canvas.fill_rect(
-                    Rect::new(inner.x + caret, y, 1.0, line_height),
-                    entry_style.colour,
-                );
-            }
+            let _ = (chars, cursor_x, line_height, y);
+            tinshell_ui::draw_text_caret_and_selection(
+                canvas,
+                &tinshell_ui::TextCaretSpec {
+                    text,
+                    style: &entry_style,
+                    inner,
+                    cursor,
+                    selection: state.edit_selection(),
+                    scroll,
+                    focused: true,
+                    caret_visible: true,
+                    caret_colour: entry_style.colour,
+                    selection_colour: EDIT_SELECTION,
+                },
+            );
             let _ = canvas.context().restore();
         }
     } else {
@@ -1646,5 +1641,71 @@ mod tests {
             bytes
         };
         assert_eq!(paint(true), paint(false));
+    }
+
+    fn bright_column_pixels(surface: &ImageSurface, x: i32, rect: Rect) -> usize {
+        let mut count = 0usize;
+        for y in rect.y.ceil() as i32..rect.bottom().floor() as i32 {
+            let (r, g, b, a) = pixel(surface, x, y);
+            if a > 120 && r > 80 && g > 80 && b > 80 {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn filename_editor_paints_caret_selection_and_clipped_scroll_caret() {
+        let style = MediaStyle::default();
+        let ui = UiStyle::builtin();
+        let mut state = state_with_viewer();
+        state.path = String::new();
+        state.editing = true;
+        state.edit_text = String::new();
+        state.edit_cursor = 0;
+        state.edit_anchor = None;
+        let (layout, focused) = render(&state, MediaHover::default());
+        let name = layout.name.unwrap();
+        let inner = edit_inner_rect(name);
+        let caret_x = media_edit_caret_x(&state, &style, &ui, &layout, 0).unwrap();
+        let focused_bright = bright_column_pixels(&focused, caret_x.floor() as i32, inner);
+        state.editing = false;
+        let (layout, unfocused) = render(&state, MediaHover::default());
+        let name = layout.name.unwrap();
+        let inner = edit_inner_rect(name);
+        let unfocused_bright = bright_column_pixels(&unfocused, caret_x.floor() as i32, inner);
+        assert!(focused_bright > unfocused_bright);
+        assert!(focused_bright > 0);
+
+        state.editing = true;
+        state.edit_text = "hello".into();
+        state.edit_cursor = 4;
+        state.edit_anchor = None;
+        let (layout, plain) = render(&state, MediaHover::default());
+        state.edit_anchor = Some(0);
+        state.edit_cursor = 4;
+        let (_, selected) = render(&state, MediaHover::default());
+        let name = layout.name.unwrap();
+        let inner = edit_inner_rect(name);
+        let mut diff = 0usize;
+        for y in inner.y.ceil() as i32..inner.bottom().floor() as i32 {
+            for x in inner.x.ceil() as i32..inner.right().floor() as i32 {
+                if pixel(&plain, x, y) != pixel(&selected, x, y) {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(diff > 0, "selection paints over the filename entry");
+
+        let long = format!("/tmp/{}.png", "long-artwork-name-".repeat(8));
+        state.edit_text = long;
+        state.edit_cursor = state.edit_text.chars().count();
+        state.edit_anchor = None;
+        let (layout, scrolled) = render(&state, MediaHover::default());
+        let name = layout.name.unwrap();
+        let inner = edit_inner_rect(name);
+        let caret_x = media_edit_caret_x(&state, &style, &ui, &layout, state.edit_cursor).unwrap();
+        assert!(caret_x >= inner.x && caret_x <= inner.right());
+        assert!(bright_column_pixels(&scrolled, caret_x.floor() as i32, inner) > 0);
     }
 }

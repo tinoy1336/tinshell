@@ -462,6 +462,7 @@ mod sys {
         uri: &str,
         volume: f64,
         muted: bool,
+        playing: bool,
     ) -> Result<PipelineHandle, String> {
         let pipeline_factory = make_factory(PIPELINE_FACTORY)?;
         let pipe = make_element(&pipeline_factory, Some(c"tinshell-media-pipeline"))?;
@@ -536,9 +537,14 @@ mod sys {
         set_string(pipe.as_ptr().cast(), c"uri", &uri);
         set_double(pipe.as_ptr().cast(), c"volume", volume);
         set_bool(pipe.as_ptr().cast(), c"mute", muted);
-        let result = unsafe { gst_element_set_state(pipe.as_ptr(), GST_STATE_PLAYING) };
+        let state = if playing {
+            GST_STATE_PLAYING
+        } else {
+            GST_STATE_PAUSED
+        };
+        let result = unsafe { gst_element_set_state(pipe.as_ptr(), state) };
         if result == GST_STATE_CHANGE_FAILURE {
-            return Err("playbin3 failed to enter playing state".to_string());
+            return Err(format!("playbin3 failed to enter {state} state"));
         }
         Ok(handle)
     }
@@ -794,6 +800,20 @@ mod sys {
             self.playing
         }
 
+        fn load_inner(&mut self, uri: &str, playing: bool) -> Result<(), String> {
+            if self.shutdown {
+                return Err("GStreamer backend shut down".to_string());
+            }
+            self.pipeline = None;
+            self.pending.clear();
+            self.reported_playing = false;
+            self.playing = playing;
+            let pipeline = create_pipeline(&self.options, uri, self.volume, self.muted, playing)?;
+            self.pipeline = Some(pipeline);
+            self.uri = Some(uri.to_string());
+            Ok(())
+        }
+
         fn pull_video_frames(&self, events: &mut Vec<BackendEvent>) {
             let Some(sink) = self.pipeline.as_ref().and_then(|pipeline| pipeline.appsink) else {
                 return;
@@ -850,17 +870,11 @@ mod sys {
 
     impl PlaybackBackend for GStreamerBackend {
         fn load(&mut self, uri: &str) -> Result<(), String> {
-            if self.shutdown {
-                return Err("GStreamer backend shut down".to_string());
-            }
-            self.pipeline = None;
-            self.pending.clear();
-            self.reported_playing = false;
-            self.playing = true;
-            let pipeline = create_pipeline(&self.options, uri, self.volume, self.muted)?;
-            self.pipeline = Some(pipeline);
-            self.uri = Some(uri.to_string());
-            Ok(())
+            self.load_inner(uri, true)
+        }
+
+        fn load_paused(&mut self, uri: &str) -> Result<(), String> {
+            self.load_inner(uri, false)
         }
 
         fn set_playing(&mut self, playing: bool) {

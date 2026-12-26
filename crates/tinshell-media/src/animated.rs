@@ -569,6 +569,17 @@ impl AnimatedPlayer {
         self.current
     }
 
+    /// Jump to a saved frame index, ignoring an index past the frame count.
+    pub fn seek_index(&mut self, index: usize) -> bool {
+        if index >= self.frames.len() {
+            return false;
+        }
+        self.current = index;
+        self.elapsed_ms = 0;
+        self.pending_delay_ms = self.frames[index].delay_ms.max(MIN_DELAY_MS);
+        true
+    }
+
     /// Advance the clock by `elapsed_ms`. Returns the active frame when a new
     /// frame was painted during this step.
     pub fn tick(&mut self, elapsed_ms: u64) -> Option<&AnimationFrame> {
