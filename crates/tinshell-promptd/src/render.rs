@@ -370,7 +370,7 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
         width = width.max(form_natural_width(canvas, state));
     }
     if state.entry_visible {
-        width = width.max(ENTRY_MIN_WIDTH + 24.0);
+        width = width.max(ENTRY_MIN_WIDTH);
     } else if matches!(
         state.kind,
         Some(DialogKind::Approve | DialogKind::Confirm | DialogKind::Choice | DialogKind::Form)
@@ -605,32 +605,30 @@ fn compute_content_layout(canvas: &Canvas, state: &DialogState) -> ContentLayout
     }
 }
 
-fn to_output_rect(rect: Rect, width: f64, height: f64) -> Rect {
-    let sx = width / (width + CARD_PADDING * 2.0);
-    let sy = height / (height + CARD_PADDING * 2.0);
+fn to_output_rect(rect: Rect) -> Rect {
     Rect::new(
-        (rect.x + CARD_PADDING) * sx,
-        (rect.y + CARD_PADDING) * sy,
-        rect.width * sx,
-        rect.height * sy,
+        rect.x + CARD_PADDING,
+        rect.y + CARD_PADDING,
+        rect.width,
+        rect.height,
     )
 }
 
-fn to_content_rect(rect: Rect, width: f64, height: f64) -> Rect {
-    let sx = width / (width + CARD_PADDING * 2.0);
-    let sy = height / (height + CARD_PADDING * 2.0);
+fn to_content_rect(rect: Rect) -> Rect {
     Rect::new(
-        rect.x / sx - CARD_PADDING,
-        rect.y / sy - CARD_PADDING,
-        rect.width / sx,
-        rect.height / sy,
+        rect.x - CARD_PADDING,
+        rect.y - CARD_PADDING,
+        rect.width,
+        rect.height,
     )
 }
 
 fn map_layout(content: &ContentLayout, state: &DialogState) -> DialogLayout {
     let w = content.width;
     let h = content.height;
-    let map = |rect: Rect| to_output_rect(rect, w, h);
+    let map = to_output_rect;
+    let full_width = w + CARD_PADDING * 2.0;
+    let full_height = h + CARD_PADDING * 2.0;
     let list = content.list.map(map);
     let commands = content
         .commands
@@ -665,20 +663,18 @@ fn map_layout(content: &ContentLayout, state: &DialogState) -> DialogLayout {
         .iter()
         .map(|(rect, text)| (map(*rect), text.clone()))
         .collect();
-    let sy = h / (h + CARD_PADDING * 2.0);
-    let mapped_content = content.list_content * sy;
     let view_height = list.map(|rect| rect.height).unwrap_or(0.0);
-    let max_scroll = (mapped_content - view_height).max(0.0);
+    let max_scroll = (content.list_content - view_height).max(0.0);
     DialogLayout {
-        width: w,
-        height: h,
-        card: Rect::new(0.0, 0.0, w, h),
+        width: full_width,
+        height: full_height,
+        card: Rect::new(0.0, 0.0, full_width, full_height),
         title: map(content.title),
         body: content.body.map(map),
         approve_error: content.approve_error.map(map),
         note: content.note.map(map),
         list,
-        list_content: mapped_content,
+        list_content: content.list_content,
         list_scroll: state.choice_scroll.clamp(0.0, max_scroll),
         commands,
         choice_rows,
@@ -812,13 +808,12 @@ pub fn dialog_layout(state: &DialogState) -> DialogLayout {
     layout
 }
 
-fn content_pointer_x(layout: &DialogLayout, x: f64) -> f64 {
-    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
-    x / sx - CARD_PADDING
+fn content_pointer_x(x: f64) -> f64 {
+    x - CARD_PADDING
 }
 
-fn dialog_content_rect(layout: &DialogLayout, rect: Rect) -> Rect {
-    to_content_rect(rect, layout.width, layout.height)
+fn dialog_content_rect(rect: Rect) -> Rect {
+    to_content_rect(rect)
 }
 
 fn entry_viewport_rect(entry_rect: Rect) -> Rect {
@@ -835,13 +830,13 @@ fn entry_level_style(size: f64) -> TextStyle {
 }
 
 fn entry_content_inner(layout: &DialogLayout) -> Option<Rect> {
-    let rect = dialog_content_rect(layout, layout.entry?);
+    let rect = dialog_content_rect(layout.entry?);
     Some(entry_viewport_rect(rect))
 }
 
 fn form_field_content_inner(layout: &DialogLayout, index: usize) -> Option<Rect> {
     let row = layout.form_rows.get(index)?;
-    let field = dialog_content_rect(layout, row.field);
+    let field = dialog_content_rect(row.field);
     let entry = Rect::new(
         field.x + FORM_FIELD_PAD_X,
         field.y + FORM_FIELD_PAD_Y,
@@ -855,7 +850,7 @@ fn form_field_content_inner(layout: &DialogLayout, index: usize) -> Option<Rect>
 pub fn entry_index_at_x(state: &DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
     let inner = entry_content_inner(layout)?;
     let style = entry_level_style(ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     measure_canvas(|canvas| Some(state.entry.index_at_x(canvas, inner, &style, px)))
 }
 
@@ -863,7 +858,7 @@ pub fn entry_index_at_x(state: &DialogState, layout: &DialogLayout, x: f64) -> O
 pub fn entry_press_at_x(state: &mut DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
     let inner = entry_content_inner(layout)?;
     let style = entry_level_style(ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     measure_canvas(|canvas| Some(state.entry.pointer_press_x(canvas, inner, &style, px)))
 }
 
@@ -871,7 +866,7 @@ pub fn entry_press_at_x(state: &mut DialogState, layout: &DialogLayout, x: f64) 
 pub fn entry_drag_to_x(state: &mut DialogState, layout: &DialogLayout, x: f64) -> Option<usize> {
     let inner = entry_content_inner(layout)?;
     let style = entry_level_style(ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     measure_canvas(|canvas| Some(state.entry.pointer_drag_x(canvas, inner, &style, px)))
 }
 
@@ -880,8 +875,7 @@ pub fn entry_caret_x(state: &DialogState, layout: &DialogLayout, index: usize) -
     let inner = entry_content_inner(layout)?;
     let style = entry_level_style(ENTRY_SIZE);
     let content_x = measure_canvas(|canvas| state.entry.char_x(canvas, inner, &style, index));
-    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
-    Some((content_x + CARD_PADDING) * sx)
+    Some(content_x + CARD_PADDING)
 }
 
 /// Character boundary under pointer x in one form field.
@@ -894,7 +888,7 @@ pub fn form_field_index_at_x(
     let field = state.form_fields.get(index)?;
     let inner = form_field_content_inner(layout, index)?;
     let style = entry_level_style(FORM_ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     measure_canvas(|canvas| Some(field.input.index_at_x(canvas, inner, &style, px)))
 }
 
@@ -907,7 +901,7 @@ pub fn form_field_press_at_x(
 ) -> Option<usize> {
     let inner = form_field_content_inner(layout, index)?;
     let style = entry_level_style(FORM_ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     let field = state.form_fields.get_mut(index)?;
     measure_canvas(|canvas| Some(field.input.pointer_press_x(canvas, inner, &style, px)))
 }
@@ -921,7 +915,7 @@ pub fn form_field_drag_to_x(
 ) -> Option<usize> {
     let inner = form_field_content_inner(layout, index)?;
     let style = entry_level_style(FORM_ENTRY_SIZE);
-    let px = content_pointer_x(layout, x);
+    let px = content_pointer_x(x);
     let field = state.form_fields.get_mut(index)?;
     measure_canvas(|canvas| Some(field.input.pointer_drag_x(canvas, inner, &style, px)))
 }
@@ -937,8 +931,7 @@ pub fn form_field_caret_x(
     let inner = form_field_content_inner(layout, index)?;
     let style = entry_level_style(FORM_ENTRY_SIZE);
     let content_x = measure_canvas(|canvas| field.input.char_x(canvas, inner, &style, caret));
-    let sx = layout.width / (layout.width + CARD_PADDING * 2.0);
-    Some((content_x + CARD_PADDING) * sx)
+    Some(content_x + CARD_PADDING)
 }
 
 pub(crate) fn surface_from_frame(frame: &RenderedFrame) -> Result<cairo::ImageSurface, String> {
@@ -1155,20 +1148,12 @@ fn draw_hover_glyph(
 
 /// Draw the dialog into a canvas.
 pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) {
-    let w = layout.width;
-    let h = layout.height;
-    let sx = w / (w + CARD_PADDING * 2.0);
-    let sy = h / (h + CARD_PADDING * 2.0);
-    let tx = CARD_PADDING * sx;
-    let ty = CARD_PADDING * sy;
-    let content = |rect: Rect| to_content_rect(rect, w, h);
+    let content = to_content_rect;
     let cr = canvas.context();
     canvas.mark_backdrop_filter();
     let _ = cr.save();
-    cr.translate(tx, ty);
-    cr.scale(sx, sy);
 
-    let card_rect = content(layout.card);
+    let card_rect = layout.card;
     for shadow in [
         GskShadow {
             offset_x: 0.0,
@@ -1195,6 +1180,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         canvas.fill_gsk_outset_shadow(card_rect, CornerRadii::uniform(CARD_RADIUS), &shadow);
     }
     canvas.fill_rounded_rect_masked(card_rect, CornerRadii::uniform(CARD_RADIUS), panel_paint());
+    cr.translate(CARD_PADDING, CARD_PADDING);
 
     let title_rect = content(layout.title);
     draw_label(
@@ -1258,7 +1244,7 @@ pub fn draw_dialog(canvas: &Canvas, layout: &DialogLayout, state: &DialogState) 
         let _ = cr.save();
         cr.rectangle(list_rect.x, list_rect.y, list_rect.width, list_rect.height);
         cr.clip();
-        cr.translate(0.0, -layout.list_scroll / sy);
+        cr.translate(0.0, -layout.list_scroll);
         if state.kind == Some(DialogKind::Approve) {
             for (index, row) in layout.commands.iter().enumerate() {
                 let Some(command) = state.commands.get(index) else {
@@ -1808,9 +1794,9 @@ mod tests {
         assert_eq!(layout.card.x, 0.0);
         assert_eq!(layout.card.y, 0.0);
         assert_eq!(layout.card.width, DIALOG_WIDTH);
-        assert!(layout.title.x < CARD_PADDING);
-        assert!(layout.title.y < CARD_PADDING);
-        assert!(layout.title.width < DIALOG_WIDTH);
+        assert_eq!(layout.title.x, CARD_PADDING);
+        assert_eq!(layout.title.y, CARD_PADDING);
+        assert_eq!(layout.title.width, DIALOG_WIDTH - CARD_PADDING * 2.0);
         let row = layout.entry_row.unwrap();
         assert!(row.width >= ENTRY_MIN_WIDTH * 0.9);
         assert!(row.height > 34.0);
@@ -1884,8 +1870,8 @@ mod tests {
         let with_error = approve_error_state("Previous approval failed");
         let layout = dialog_layout(&with_error);
         let rect = layout.approve_error.expect("error line has a layout rect");
-        assert!(rect.x < CARD_PADDING);
-        assert!(rect.width < DIALOG_WIDTH);
+        assert_eq!(rect.x, CARD_PADDING);
+        assert_eq!(rect.width, DIALOG_WIDTH - CARD_PADDING * 2.0);
         assert!(rect.height > 0.0);
         let mut without_error = approve_error_state("Previous approval failed");
         without_error.approve_error = None;
@@ -2147,9 +2133,9 @@ mod tests {
         state.entry.set_text("fixture-password");
         let layout = dialog_layout(&state);
         assert_eq!(layout.width, DIALOG_WIDTH);
-        assert_eq!(layout.height, 377.0);
+        assert_eq!(layout.height, 401.0);
         let (width, height) = crate::ui::dialog_surface_size(&state);
-        assert_eq!((width, height), (364.0, 377.0));
+        assert_eq!((width, height), (364.0, 401.0));
         let png = render_dialog_png(&state, 2.0).unwrap();
         assert_eq!(png, render_dialog_png(&state, 2.0).unwrap());
     }
@@ -2184,6 +2170,89 @@ mod tests {
         hovered.hovered = Some(TextEditCommand::Cut);
         state.context_menu = Some(hovered);
         assert_ne!(png, render_dialog_png(&state, 2.0).unwrap());
+    }
+
+    fn bright_ink_bbox(
+        data: &[u8],
+        stride: i32,
+        region: (i32, i32, i32, i32),
+    ) -> Option<(i32, i32, i32, i32)> {
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for y in region.1.max(0)..region.3 {
+            for x in region.0.max(0)..region.2 {
+                let offset = (y * stride + x * 4) as usize;
+                let b = data[offset];
+                let g = data[offset + 1];
+                let r = data[offset + 2];
+                let a = data[offset + 3];
+                if a > 200 && r > 230 && g > 230 && b > 230 {
+                    bounds = Some(match bounds {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+
+    #[test]
+    fn dialog_text_and_surface_scale_uniformly_at_1x_and_2x() {
+        let state = approve_state(Some(false));
+        let layout = dialog_layout(&state);
+        assert_eq!(layout.title.x, CARD_PADDING);
+        assert_eq!(layout.title.y, CARD_PADDING);
+        for scale in [1.0_f64, 2.0] {
+            let frame = render_dialog_frame(&state, scale).unwrap();
+            assert_eq!(frame.width, (layout.width * scale).round() as i32);
+            assert_eq!(frame.height, (layout.height * scale).round() as i32);
+            let region = (
+                (layout.title.x * scale).floor() as i32,
+                (layout.title.y * scale).floor() as i32,
+                (layout.title.right() * scale).ceil() as i32,
+                (layout.title.bottom() * scale).ceil() as i32,
+            );
+            let (x0, y0, x1, y1) =
+                bright_ink_bbox(&frame.data, frame.stride, region).expect("title ink");
+            let dialog_bbox = (x1 - x0 + 1, y1 - y0 + 1);
+
+            let reference =
+                HeadlessSurface::render(RenderTarget::new(200.0, 60.0, scale), |canvas| {
+                    draw_label(
+                        canvas,
+                        Rect::new(0.0, 0.0, 200.0, 60.0),
+                        &state.title,
+                        TITLE_SIZE,
+                        ink_emphasis_paint(),
+                        None,
+                        false,
+                    );
+                })
+                .unwrap();
+            let mut reference_data = Vec::new();
+            reference
+                .with_data(|bytes| reference_data.extend_from_slice(bytes))
+                .unwrap();
+            let (rx0, ry0, rx1, ry1) = bright_ink_bbox(
+                &reference_data,
+                reference.stride(),
+                (0, 0, reference.width(), reference.height()),
+            )
+            .expect("reference title ink");
+            let reference_bbox = (rx1 - rx0 + 1, ry1 - ry0 + 1);
+            assert!(
+                (dialog_bbox.0 - reference_bbox.0).abs() <= 1,
+                "scale {scale}: title ink width {} differs from reference {}",
+                dialog_bbox.0,
+                reference_bbox.0
+            );
+            assert!(
+                (dialog_bbox.1 - reference_bbox.1).abs() <= 1,
+                "scale {scale}: title ink height {} differs from reference {}",
+                dialog_bbox.1,
+                reference_bbox.1
+            );
+        }
     }
 
     #[test]

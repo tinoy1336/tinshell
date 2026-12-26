@@ -169,6 +169,7 @@ mod tests {
     };
     use tinshell_ipc::{Call, Reply};
     use tinshell_paths::{MapEnv, Paths};
+    use tinshell_window::{SurfaceDimension, WindowKind};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -789,6 +790,52 @@ mod tests {
             .pointer_move(confirm);
         let _ = app.render_window("dialog", 0, 0, 1.0).unwrap();
         assert_eq!(app.render_builds(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_bindings_and_rendered_surface_match_logical_extent_at_2x() {
+        let (dir, env) = promptd_home();
+        let home = env.paths.home.clone();
+        let password_dir = dir.join("pw");
+        std::fs::create_dir_all(&password_dir).unwrap();
+        let mut app = PromptdApp::mount(env, &[]).unwrap();
+        app.set_backend(LivePromptBackend::with_dispatcher(
+            DialogState::with_home(home),
+            Box::new(crate::worker::BackgroundDispatcher::new()),
+            password_dir,
+        ));
+        let payload = ApprovePayload {
+            title: Some("Run command?".into()),
+            commands: vec![crate::dialog::ApproveCommand {
+                command: "systemctl status tinshell-shell.service".into(),
+                justification: Some("Dummy prompt for screenshot reference".into()),
+            }],
+            justification: Some("Dummy sudo approval dialog for visual reference.".into()),
+            error: None,
+            cache_valid: Some(false),
+        };
+        assert_eq!(app.backend.approve(payload).unwrap(), BackendStep::Pending);
+        let state = app.backend.window_state().unwrap();
+        let layout = crate::render::dialog_layout(state);
+        let (width, height) = crate::ui::dialog_surface_size(state);
+        assert_eq!((width, height), (layout.width, layout.height));
+        let bindings = app.window_bindings();
+        assert_eq!(bindings.len(), 1);
+        let WindowKind::Layer(layer) = &bindings[0].spec.kind else {
+            panic!("promptd dialog is a layer surface");
+        };
+        assert_eq!(layer.width, SurfaceDimension::Px(width.round() as u32));
+        assert_eq!(layer.height, SurfaceDimension::Px(height.round() as u32));
+
+        let one_x = app.render_window("dialog", 0, 0, 1.0).unwrap();
+        assert_eq!(one_x.width(), width.round() as i32);
+        assert_eq!(one_x.height(), height.round() as i32);
+        let two_x = app.render_window("dialog", 0, 0, 2.0).unwrap();
+        assert_eq!(two_x.width(), (width * 2.0).round() as i32);
+        assert_eq!(two_x.height(), (height * 2.0).round() as i32);
+        assert_eq!(two_x.width(), one_x.width() * 2);
+        assert_eq!(two_x.height(), one_x.height() * 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
