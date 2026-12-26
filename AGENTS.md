@@ -1081,6 +1081,13 @@ Notes, files, annotate and media:
   and unique XDG titles, clamps missing outputs and workspaces, prunes missing
   paths and restores active registry focus without compositor focus theft.
   Explicit user close removes the record; lazy unmount and restart preserve it.
+  Large directories cache column widths and visible row layouts in bounded
+  caches keyed by row identity, and timezone parsing is cached by file
+  identity, so scroll frames lay out only newly visible rows while
+  `window_bindings_revision` stays stable across scroll. Column sort carets
+  paint one fixed reduced size in neutral ink beside centred titles and only
+  the sorted column carries sort direction; the path edit box uses symmetric
+  inner padding so text, caret and selection stay clear of the rounded border.
 - Shared media preview state syncs across processes and windows through the
   store watcher: external file writes update open Files, Media and Portal
   windows, and divider drags in one window update sibling windows.

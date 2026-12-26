@@ -1,7 +1,10 @@
 //! Deterministic Cairo/Pango drawing for the file browser.
 
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use tinshell_draw::{
@@ -39,6 +42,7 @@ const PATH_FONT_SIZE: f64 = 13.0;
 const PATH_PAD_X: f64 = 8.0;
 const PATH_PAD_Y: f64 = 3.0;
 const PATH_CONTENT_HEIGHT: f64 = 28.0;
+const PATH_EDIT_PAD: f64 = 4.0;
 const SEPARATOR_FONT_SIZE: f64 = 11.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
@@ -50,6 +54,8 @@ const COLUMN_TITLE_PAD_X: f64 = 6.0;
 const COLUMN_INDICATOR_WIDTH: f64 = 12.0;
 const COLUMN_INDICATOR_GAP: f64 = 3.0;
 const FILES_CARET_INK: Paint = Paint::new(166.0 / 255.0, 166.0 / 255.0, 166.0 / 255.0, 1.0);
+const SORT_CARET_HALF_WIDTH: f64 = 4.0;
+const SORT_CARET_HALF_HEIGHT: f64 = 2.5;
 const HEADER_BUTTON_EXTRA: f64 = 35.0;
 const META_CELL_EXTRA: f64 = 13.0;
 const CELL_PAD_X: f64 = 6.0;
@@ -157,6 +163,222 @@ pub(crate) struct MenuFrostCache {
     top: i32,
 }
 
+const TEXT_LAYOUT_CACHE_CAP: usize = 4096;
+const ROW_TEXT_CACHE_CAP: usize = 512;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextLayoutKey {
+    text: String,
+    family: String,
+    size_bits: u64,
+    weight: u8,
+    colour: [u64; 4],
+    wrap_bits: Option<u64>,
+    ellipsize: bool,
+}
+
+struct CachedTextLayout {
+    layout: Layout,
+    metrics: LayoutMetrics,
+}
+
+struct TextLayoutCache {
+    entries: HashMap<TextLayoutKey, Rc<CachedTextLayout>>,
+    order: VecDeque<TextLayoutKey>,
+}
+
+impl TextLayoutCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &TextLayoutKey) -> Option<Rc<CachedTextLayout>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: TextLayoutKey, value: Rc<CachedTextLayout>) {
+        if self.entries.len() >= TEXT_LAYOUT_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+thread_local! {
+    static TEXT_LAYOUT_CACHE: RefCell<TextLayoutCache> =
+        RefCell::new(TextLayoutCache::new());
+    static TEXT_LAYOUT_STATS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn weight_bits(weight: TextStyleWeight) -> u8 {
+    match weight {
+        TextStyleWeight::Normal => 0,
+        TextStyleWeight::SemiBold => 1,
+        TextStyleWeight::Bold => 2,
+    }
+}
+
+fn paint_bits(paint: Paint) -> [u64; 4] {
+    [
+        paint.r.to_bits(),
+        paint.g.to_bits(),
+        paint.b.to_bits(),
+        paint.a.to_bits(),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_text_layout(
+    family: &str,
+    text: &str,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    wrap_width: Option<f64>,
+    ellipsize: bool,
+    build: impl FnOnce() -> (Layout, LayoutMetrics),
+) -> Rc<CachedTextLayout> {
+    let key = TextLayoutKey {
+        text: text.to_string(),
+        family: family.to_string(),
+        size_bits: size.to_bits(),
+        weight: weight_bits(weight),
+        colour: paint_bits(colour),
+        wrap_bits: wrap_width.map(f64::to_bits),
+        ellipsize,
+    };
+    if let Some(hit) = TEXT_LAYOUT_CACHE.with(|cache| cache.borrow().get(&key)) {
+        TEXT_LAYOUT_STATS.with(|stats| {
+            let (hits, misses) = stats.get();
+            stats.set((hits + 1, misses));
+        });
+        return hit;
+    }
+    let (layout, metrics) = build();
+    let cached = Rc::new(CachedTextLayout { layout, metrics });
+    TEXT_LAYOUT_CACHE.with(|cache| cache.borrow_mut().insert(key, Rc::clone(&cached)));
+    TEXT_LAYOUT_STATS.with(|stats| {
+        let (hits, misses) = stats.get();
+        stats.set((hits, misses + 1));
+    });
+    cached
+}
+
+#[cfg(test)]
+pub(crate) fn reset_text_layout_cache_stats() {
+    TEXT_LAYOUT_STATS.with(|stats| stats.set((0, 0)));
+}
+
+#[cfg(test)]
+pub(crate) fn text_layout_cache_stats() -> (u64, u64) {
+    TEXT_LAYOUT_STATS.with(|stats| stats.get())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RowTextIdentity {
+    display_name: String,
+    kind: u8,
+    is_dir: bool,
+    is_symlink: bool,
+    is_executable: bool,
+    hidden: bool,
+    size: u64,
+    modified_ms: u64,
+}
+
+struct RowTextEntry {
+    identity: RowTextIdentity,
+    size_text: String,
+    modified_text: String,
+    last_used: u64,
+}
+
+struct MetaWidthsCache {
+    rows_revision: u64,
+    meta_size_bits: u64,
+    show_size: bool,
+    show_modified: bool,
+    widths: (f64, f64, f64),
+}
+
+/// Per-window caches for row metadata and measured column widths. Scroll
+/// frames reuse the same entries while only newly visible rows render.
+#[derive(Default)]
+pub(crate) struct BrowserRenderCache {
+    meta: Option<MetaWidthsCache>,
+    row_texts: HashMap<String, RowTextEntry>,
+    row_clock: u64,
+    #[cfg(test)]
+    pub(crate) meta_builds: u64,
+    #[cfg(test)]
+    pub(crate) row_text_builds: u64,
+}
+
+impl BrowserRenderCache {
+    fn row_texts_mut(&mut self, entry: &DirEntry) -> &RowTextEntry {
+        let kind = match entry.kind {
+            crate::fs::EntryKind::File => 0u8,
+            crate::fs::EntryKind::Directory => 1,
+            crate::fs::EntryKind::Symlink => 2,
+            crate::fs::EntryKind::Other => 3,
+        };
+        let identity = RowTextIdentity {
+            display_name: entry.display_name.clone(),
+            kind,
+            is_dir: entry.is_dir,
+            is_symlink: entry.is_symlink,
+            is_executable: entry.is_executable,
+            hidden: entry.hidden,
+            size: entry.size,
+            modified_ms: entry.modified_ms,
+        };
+        self.row_clock = self.row_clock.wrapping_add(1);
+        let clock = self.row_clock;
+        let fresh = self
+            .row_texts
+            .get(entry.path.as_str())
+            .is_some_and(|value| value.identity == identity);
+        if !fresh {
+            if !self.row_texts.contains_key(entry.path.as_str())
+                && self.row_texts.len() >= ROW_TEXT_CACHE_CAP
+                && let Some(oldest) = self
+                    .row_texts
+                    .iter()
+                    .min_by_key(|(_, value)| value.last_used)
+                    .map(|(key, _)| key.clone())
+            {
+                self.row_texts.remove(&oldest);
+            }
+            let size_text = listing_size_text(entry);
+            let modified_text = listing_modified_text(entry);
+            #[cfg(test)]
+            {
+                self.row_text_builds += 1;
+            }
+            self.row_texts.insert(
+                entry.path.clone(),
+                RowTextEntry {
+                    identity,
+                    size_text,
+                    modified_text,
+                    last_used: clock,
+                },
+            );
+        } else if let Some(value) = self.row_texts.get_mut(entry.path.as_str()) {
+            value.last_used = clock;
+        }
+        self.row_texts
+            .get(entry.path.as_str())
+            .expect("row text entry inserted")
+    }
+}
+
 /// Visible sibling-directory row in a breadcrumb popup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BreadcrumbMenuRowLayout {
@@ -206,7 +428,7 @@ fn column_indicator_rect(cell: Rect, first: bool, title_width: f64) -> Rect {
     )
 }
 
-fn column_header_title_width(title: &str) -> f64 {
+pub(crate) fn column_header_title_width(title: &str) -> f64 {
     static WIDTHS: OnceLock<(f64, f64, f64)> = OnceLock::new();
     let widths = WIDTHS.get_or_init(|| {
         let style = UiStyle::builtin();
@@ -238,7 +460,7 @@ fn column_header_title_width(title: &str) -> f64 {
     }
 }
 
-fn column_title_x(cell: Rect, first: bool, text_width: f64) -> f64 {
+pub(crate) fn column_title_x(cell: Rect, first: bool, text_width: f64) -> f64 {
     let border = if first { 0.0 } else { CELL_BORDER_LEFT };
     let min_x = cell.x + border + COLUMN_TITLE_PAD_X;
     let max_x = (cell.right() - COLUMN_TITLE_PAD_X - text_width).max(min_x);
@@ -475,7 +697,7 @@ impl BrowserLayout {
         map
     }
 
-    fn visible_row_range(&self, window: &BrowserWindow) -> std::ops::Range<usize> {
+    pub(crate) fn visible_row_range(&self, window: &BrowserWindow) -> std::ops::Range<usize> {
         let Some(list) = self.list else {
             return 0..0;
         };
@@ -525,12 +747,24 @@ fn text_layout(
     weight: TextStyleWeight,
     text: &str,
 ) -> (Layout, LayoutMetrics) {
-    let mut text_style = TextStyle::new(size, colour);
-    text_style.family = style.font_family.clone();
-    text_style.weight = weight;
-    let layout = canvas.pango_layout_logical(text, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    (layout, metrics)
+    let cached = cached_text_layout(
+        &style.font_family,
+        text,
+        size,
+        colour,
+        weight,
+        None,
+        false,
+        || {
+            let mut text_style = TextStyle::new(size, colour);
+            text_style.family = style.font_family.clone();
+            text_style.weight = weight;
+            let layout = canvas.pango_layout_logical(text, &text_style);
+            let metrics = canvas.layout_metrics(&layout);
+            (layout, metrics)
+        },
+    );
+    (cached.layout.clone(), cached.metrics)
 }
 
 fn styled_layout(
@@ -539,14 +773,26 @@ fn styled_layout(
     text: &str,
     spec: LayoutSpec,
 ) -> (Layout, LayoutMetrics) {
-    let mut text_style = TextStyle::new(spec.size, spec.colour);
-    text_style.family = style.font_family.clone();
-    text_style.weight = spec.weight;
-    text_style.wrap_width = spec.wrap_width;
-    text_style.ellipsize = spec.ellipsize;
-    let layout = canvas.pango_layout_logical(text, &text_style);
-    let metrics = canvas.layout_metrics(&layout);
-    (layout, metrics)
+    let cached = cached_text_layout(
+        &style.font_family,
+        text,
+        spec.size,
+        spec.colour,
+        spec.weight,
+        spec.wrap_width,
+        spec.ellipsize,
+        || {
+            let mut text_style = TextStyle::new(spec.size, spec.colour);
+            text_style.family = style.font_family.clone();
+            text_style.weight = spec.weight;
+            text_style.wrap_width = spec.wrap_width;
+            text_style.ellipsize = spec.ellipsize;
+            let layout = canvas.pango_layout_logical(text, &text_style);
+            let metrics = canvas.layout_metrics(&layout);
+            (layout, metrics)
+        },
+    );
+    (cached.layout.clone(), cached.metrics)
 }
 
 #[derive(Clone, Copy)]
@@ -759,18 +1005,57 @@ fn blur_argb32(buffer: &mut [u8], width: usize, height: usize, radius: usize, it
     }
 }
 
+fn text_metrics(
+    style: &UiStyle,
+    size: f64,
+    colour: Paint,
+    weight: TextStyleWeight,
+    text: &str,
+) -> LayoutMetrics {
+    let cached = cached_text_layout(
+        &style.font_family,
+        text,
+        size,
+        colour,
+        weight,
+        None,
+        false,
+        || {
+            measure_canvas(|canvas| {
+                let mut text_style = TextStyle::new(size, colour);
+                text_style.family = style.font_family.clone();
+                text_style.weight = weight;
+                let layout = canvas.pango_layout_logical(text, &text_style);
+                let metrics = canvas.layout_metrics(&layout);
+                (layout, metrics)
+            })
+        },
+    );
+    cached.metrics
+}
+
 fn text_width(style: &UiStyle, size: f64, text: &str, weight: TextStyleWeight) -> f64 {
-    measure_canvas(|canvas| {
-        let (_, metrics) = text_layout(
-            canvas,
-            style,
-            size,
-            Paint::new(1.0, 1.0, 1.0, 1.0),
-            weight,
-            text,
-        );
-        natural_width(&metrics)
-    })
+    let colour = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let cached = cached_text_layout(
+        &style.font_family,
+        text,
+        size,
+        colour,
+        weight,
+        None,
+        false,
+        || {
+            measure_canvas(|canvas| {
+                let mut text_style = TextStyle::new(size, colour);
+                text_style.family = style.font_family.clone();
+                text_style.weight = weight;
+                let layout = canvas.pango_layout_logical(text, &text_style);
+                let metrics = canvas.layout_metrics(&layout);
+                (layout, metrics)
+            })
+        },
+    );
+    natural_width(&cached.metrics)
 }
 
 /// Live window width clamped to the card minimum. The configured extent is
@@ -814,14 +1099,23 @@ pub(crate) fn column_title_widths(window: &BrowserWindow) -> (f64, f64, f64) {
 }
 
 fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
+    let meta_size_bits = window.style.meta_size.to_bits();
+    let show_size = window.policy.show_size && !window.rows.is_empty();
+    let show_modified = window.policy.show_modified && !window.rows.is_empty();
+    {
+        let cache = window.render_cache.borrow();
+        if let Some(meta) = &cache.meta
+            && meta.rows_revision == window.rows_revision
+            && meta.meta_size_bits == meta_size_bits
+            && meta.show_size == show_size
+            && meta.show_modified == show_modified
+        {
+            return meta.widths;
+        }
+    }
     let style = UiStyle::builtin();
-    let visible = if window.rows.is_empty() {
-        Vec::new()
-    } else {
-        window.policy.visible_columns()
-    };
     let (name, size_header, modified_header) = column_title_widths(window);
-    let size = if visible.contains(&SortKey::Size) {
+    let size = if show_size {
         let cells = window
             .rows
             .iter()
@@ -840,7 +1134,7 @@ fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
     } else {
         0.0
     };
-    let modified = if visible.contains(&SortKey::Modified) {
+    let modified = if show_modified {
         let cells = window
             .rows
             .iter()
@@ -859,7 +1153,20 @@ fn meta_column_widths(window: &BrowserWindow) -> (f64, f64, f64) {
     } else {
         0.0
     };
-    (name, size, modified)
+    let widths = (name, size, modified);
+    let mut cache = window.render_cache.borrow_mut();
+    cache.meta = Some(MetaWidthsCache {
+        rows_revision: window.rows_revision,
+        meta_size_bits,
+        show_size,
+        show_modified,
+        widths,
+    });
+    #[cfg(test)]
+    {
+        cache.meta_builds += 1;
+    }
+    widths
 }
 
 fn resolved_column_widths(listing_width: f64, window: &BrowserWindow) -> (f64, f64, f64) {
@@ -1297,39 +1604,20 @@ fn placeholder_layout_metrics(
     glyph: &str,
     note: &str,
 ) -> (LayoutMetrics, LayoutMetrics) {
-    measure_canvas(|canvas| {
-        let white = Paint::new(1.0, 1.0, 1.0, 1.0);
-        let (_, glyph_metrics) = text_layout(
-            canvas,
-            style,
-            glyph_size,
-            white,
-            TextStyleWeight::Normal,
-            glyph,
-        );
-        let (_, note_metrics) = text_layout(
-            canvas,
-            style,
-            note_size,
-            white,
-            TextStyleWeight::Normal,
-            note,
-        );
-        (glyph_metrics, note_metrics)
-    })
+    let white = Paint::new(1.0, 1.0, 1.0, 1.0);
+    let glyph_metrics = text_metrics(style, glyph_size, white, TextStyleWeight::Normal, glyph);
+    let note_metrics = text_metrics(style, note_size, white, TextStyleWeight::Normal, note);
+    (glyph_metrics, note_metrics)
 }
 
 fn loading_placeholder_geometry(style: &UiStyle, note_size: f64, view: Rect, note: &str) -> Rect {
-    let (_, note_metrics) = measure_canvas(|canvas| {
-        text_layout(
-            canvas,
-            style,
-            note_size,
-            Paint::new(1.0, 1.0, 1.0, 1.0),
-            TextStyleWeight::Normal,
-            note,
-        )
-    });
+    let note_metrics = text_metrics(
+        style,
+        note_size,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        TextStyleWeight::Normal,
+        note,
+    );
     let width = note_metrics.ink_width.max(1.0);
     let height = note_metrics.ink_height.max(1.0);
     Rect::new(
@@ -1376,16 +1664,13 @@ fn compute_preview_layout(
     icon_size: f64,
 ) -> PreviewLayout {
     let note_size = (font_size - 3.0).max(10.0);
-    let (_, note_metrics) = measure_canvas(|canvas| {
-        text_layout(
-            canvas,
-            style,
-            note_size,
-            Paint::new(1.0, 1.0, 1.0, 1.0),
-            TextStyleWeight::Normal,
-            "Ag",
-        )
-    });
+    let note_metrics = text_metrics(
+        style,
+        note_size,
+        Paint::new(1.0, 1.0, 1.0, 1.0),
+        TextStyleWeight::Normal,
+        "Ag",
+    );
     let row_height = natural_height(&note_metrics);
     let natural_details_height = if preview.details.is_empty() {
         0.0
@@ -1394,16 +1679,13 @@ fn compute_preview_layout(
         rows * row_height + (rows - 1.0) * PANE_DETAILS_ROW_SPACING
     };
     let (button_width, button_height) = if preview.openable && preview.current.is_some() {
-        let (_, label_metrics) = measure_canvas(|canvas| {
-            text_layout(
-                canvas,
-                style,
-                ACTION_FONT_SIZE,
-                PRIMARY_INK,
-                TextStyleWeight::SemiBold,
-                "open",
-            )
-        });
+        let label_metrics = text_metrics(
+            style,
+            ACTION_FONT_SIZE,
+            PRIMARY_INK,
+            TextStyleWeight::SemiBold,
+            "open",
+        );
         (
             natural_width(&label_metrics) + 2.0 * PANE_BUTTON_PAD_X,
             (natural_height(&label_metrics) + 2.0 * PANE_BUTTON_PAD_Y).max(PANE_BUTTON_MIN_HEIGHT),
@@ -2081,21 +2363,18 @@ fn tooltip_anchor_text(
 /// Bounds of the visible header or home-path tooltip, if any.
 pub fn header_tooltip_bounds(window: &BrowserWindow, layout: &BrowserLayout) -> Option<Rect> {
     let (anchor, text) = tooltip_anchor_text(window, layout)?;
-    let (width, height) = measure_canvas(|canvas| {
-        let ui_style = UiStyle::builtin();
-        let (_, metrics) = text_layout(
-            canvas,
-            &ui_style,
-            TOOLTIP_FONT_SIZE,
-            window.style.ink,
-            TextStyleWeight::Normal,
-            text,
-        );
-        (
-            natural_width(&metrics) + 2.0 * TOOLTIP_PAD_X,
-            natural_height(&metrics) + 2.0 * TOOLTIP_PAD_Y,
-        )
-    });
+    let ui_style = UiStyle::builtin();
+    let metrics = text_metrics(
+        &ui_style,
+        TOOLTIP_FONT_SIZE,
+        window.style.ink,
+        TextStyleWeight::Normal,
+        text,
+    );
+    let (width, height) = (
+        natural_width(&metrics) + 2.0 * TOOLTIP_PAD_X,
+        natural_height(&metrics) + 2.0 * TOOLTIP_PAD_Y,
+    );
     Some(place_tooltip(anchor, layout.surface, width, height))
 }
 
@@ -2371,13 +2650,14 @@ fn draw_path_entry(
     layout: &BrowserLayout,
     ui_style: &UiStyle,
 ) {
-    let content = path_edit_text_rect(layout);
+    let outline = path_edit_box_rect(layout);
     canvas.stroke_rounded_rect(
-        content,
+        outline,
         CornerRadii::uniform(6.0),
         window.style.accent.with_alpha(0.55),
         1.0,
     );
+    let content = path_edit_text_rect(layout);
     let text = window.path_bar.input().text();
     let (entry_layout, metrics) = text_layout(
         canvas,
@@ -2545,83 +2825,85 @@ fn draw_column_titles(
         columns.header.height,
     );
     header_cr.clip();
-    let draw_title = |cell: Rect, title: &str, first: bool, sorted: bool, key: SortKey| {
-        let border = if first { 0.0 } else { CELL_BORDER_LEFT };
-        let label = Rect::new(
-            cell.x + border + COLUMN_TITLE_PAD_X,
-            cell.y + COLUMN_TITLE_PAD_Y,
-            (cell.width - border - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
-            (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
-        );
-        let cr = canvas.context();
-        let _ = cr.save();
-        cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
-        cr.clip();
-        let hovered = window.hover_column == Some(key);
-        let colour = if hovered {
-            window.style.ink
-        } else {
-            HEADER_INK
-        };
-        let (layout, metrics) = text_layout(
-            canvas,
-            ui_style,
-            HEADER_TITLE_FONT_SIZE,
-            colour,
-            TextStyleWeight::Bold,
-            title,
-        );
-        let y = label.y + ((label.height - natural_height(&metrics)) * 0.5).floor()
-            - HEADER_BASELINE_NUDGE;
-        let title_width = natural_width(&metrics);
-        let title_x = column_title_x(cell, first, title_width);
-        if hovered {
-            let (glow_layout, glow_metrics) = text_layout(
+    let draw_title =
+        |cell: Rect, indicator: Rect, title: &str, first: bool, sorted: bool, key: SortKey| {
+            let border = if first { 0.0 } else { CELL_BORDER_LEFT };
+            let label = Rect::new(
+                cell.x + border + COLUMN_TITLE_PAD_X,
+                cell.y + COLUMN_TITLE_PAD_Y,
+                (cell.width - border - 2.0 * COLUMN_TITLE_PAD_X).max(0.0),
+                (COLUMN_TITLE_HEIGHT - 2.0 * COLUMN_TITLE_PAD_Y).max(0.0),
+            );
+            let cr = canvas.context();
+            let _ = cr.save();
+            cr.rectangle(cell.x, cell.y, cell.width.max(0.0), cell.height.max(0.0));
+            cr.clip();
+            let hovered = window.hover_column == Some(key);
+            let colour = if hovered {
+                window.style.ink
+            } else {
+                HEADER_INK
+            };
+            let (layout, metrics) = text_layout(
                 canvas,
                 ui_style,
                 HEADER_TITLE_FONT_SIZE,
-                HOVER_GLOW_COLOUR,
+                colour,
                 TextStyleWeight::Bold,
                 title,
             );
-            draw_text_shadow(
-                canvas,
-                &glow_layout,
-                title_x,
-                y,
-                &glow_metrics,
-                HOVER_GLOW_COLOUR,
-                HOVER_GLOW_BLUR,
-            );
-        }
-        draw_layout_hclip(canvas, title_x, y, &layout);
-        draw_sort_indicator(
-            canvas,
-            column_indicator_rect(cell, first, title_width),
-            sorted,
-            window.order.ascending,
-        );
-        let _ = cr.restore();
-    };
+            let y = label.y + ((label.height - natural_height(&metrics)) * 0.5).floor()
+                - HEADER_BASELINE_NUDGE;
+            let title_width = column_header_title_width(title);
+            let title_x = column_title_x(cell, first, title_width);
+            if hovered {
+                let (glow_layout, glow_metrics) = text_layout(
+                    canvas,
+                    ui_style,
+                    HEADER_TITLE_FONT_SIZE,
+                    HOVER_GLOW_COLOUR,
+                    TextStyleWeight::Bold,
+                    title,
+                );
+                draw_text_shadow(
+                    canvas,
+                    &glow_layout,
+                    title_x,
+                    y,
+                    &glow_metrics,
+                    HOVER_GLOW_COLOUR,
+                    HOVER_GLOW_BLUR,
+                );
+            }
+            draw_layout_hclip(canvas, title_x, y, &layout);
+            // Inactive columns keep a fixed direction so sorting one column never
+            // flips the caret glyphs of the other columns.
+            let ascending = if sorted { window.order.ascending } else { true };
+            draw_sort_indicator(canvas, indicator, sorted, ascending);
+            let _ = cr.restore();
+        };
     draw_title(
         columns.name_header,
+        columns.name_indicator,
         "name",
         true,
         window.order.key == SortKey::Name,
         SortKey::Name,
     );
-    if let Some(rect) = columns.size_header {
+    if let (Some(rect), Some(indicator)) = (columns.size_header, columns.size_indicator) {
         draw_title(
             rect,
+            indicator,
             "size",
             false,
             window.order.key == SortKey::Size,
             SortKey::Size,
         );
     }
-    if let Some(rect) = columns.modified_header {
+    if let (Some(rect), Some(indicator)) = (columns.modified_header, columns.modified_indicator) {
         draw_title(
             rect,
+            indicator,
             "modified",
             false,
             window.order.key == SortKey::Modified,
@@ -2631,10 +2913,10 @@ fn draw_column_titles(
     let _ = header_cr.restore();
 }
 
-fn draw_sort_indicator(canvas: &Canvas, rect: Rect, sorted: bool, ascending: bool) {
+fn draw_sort_indicator(canvas: &Canvas, rect: Rect, _sorted: bool, ascending: bool) {
     let cx = rect.x + rect.width / 2.0;
     let cy = rect.y + rect.height / 2.0 - 0.5;
-    let (half_width, half_height) = if sorted { (4.5, 2.8) } else { (3.4, 2.1) };
+    let (half_width, half_height) = (SORT_CARET_HALF_WIDTH, SORT_CARET_HALF_HEIGHT);
     let cr = canvas.context();
     let _ = cr.save();
     cr.new_path();
@@ -2686,13 +2968,18 @@ fn draw_row_content(
     let content_height = ROW_HEIGHT - 2.0 * CELL_PAD_Y;
     let first_x = row.x + CELL_PAD_X;
     let opacity = if entry.hidden { 0.5 } else { 1.0 };
+    let icon_glyph = glyph_for(entry);
+    let mut render_cache = window.render_cache.borrow_mut();
+    let row_texts = render_cache.row_texts_mut(entry);
+    let size_text = row_texts.size_text.as_str();
+    let modified_text = row_texts.modified_text.as_str();
     let (icon_layout, icon_metrics) = text_layout(
         canvas,
         ui_style,
         window.style.icon_size,
         window.style.icon,
         TextStyleWeight::Normal,
-        glyph_for(entry),
+        icon_glyph,
     );
     let icon_rect = Rect::new(
         first_x,
@@ -2746,56 +3033,53 @@ fn draw_row_content(
         draw_aligned(canvas, name_box, &name_layout, &name_metrics, 0.0, 0.5);
     }
     let _ = cr.restore();
-    if let Some(size_col) = columns.size_column {
-        let size_text = listing_size_text(entry);
-        if !size_text.is_empty() {
-            let (layout, metrics) = text_layout(
-                canvas,
-                ui_style,
-                window.style.meta_size,
-                window.style.text,
-                TextStyleWeight::Normal,
-                &size_text,
-            );
-            let w = natural_width(&metrics);
-            let cell_x = row.x + (size_col.x - columns.name_column.x);
-            let label =
-                right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
-            let cr = canvas.context();
-            let _ = cr.save();
-            cr.rectangle(cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
-            cr.clip();
-            draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
-            let _ = cr.restore();
-        }
+    if let Some(size_col) = columns.size_column
+        && !size_text.is_empty()
+    {
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            window.style.meta_size,
+            window.style.text,
+            TextStyleWeight::Normal,
+            size_text,
+        );
+        let w = natural_width(&metrics);
+        let cell_x = row.x + (size_col.x - columns.name_column.x);
+        let label = right_aligned_meta_label(cell_x, size_col.width, content_y, content_height, w);
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(cell_x, row.y, size_col.width.max(0.0), row.height.max(0.0));
+        cr.clip();
+        draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+        let _ = cr.restore();
     }
-    if let Some(modified_col) = columns.modified_column {
-        let modified_text = listing_modified_text(entry);
-        if !modified_text.is_empty() {
-            let (layout, metrics) = text_layout(
-                canvas,
-                ui_style,
-                window.style.meta_size,
-                window.style.text,
-                TextStyleWeight::Normal,
-                &modified_text,
-            );
-            let w = natural_width(&metrics);
-            let cell_x = row.x + (modified_col.x - columns.name_column.x);
-            let label =
-                right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
-            let cr = canvas.context();
-            let _ = cr.save();
-            cr.rectangle(
-                cell_x,
-                row.y,
-                modified_col.width.max(0.0),
-                row.height.max(0.0),
-            );
-            cr.clip();
-            draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
-            let _ = cr.restore();
-        }
+    if let Some(modified_col) = columns.modified_column
+        && !modified_text.is_empty()
+    {
+        let (layout, metrics) = text_layout(
+            canvas,
+            ui_style,
+            window.style.meta_size,
+            window.style.text,
+            TextStyleWeight::Normal,
+            modified_text,
+        );
+        let w = natural_width(&metrics);
+        let cell_x = row.x + (modified_col.x - columns.name_column.x);
+        let label =
+            right_aligned_meta_label(cell_x, modified_col.width, content_y, content_height, w);
+        let cr = canvas.context();
+        let _ = cr.save();
+        cr.rectangle(
+            cell_x,
+            row.y,
+            modified_col.width.max(0.0),
+            row.height.max(0.0),
+        );
+        cr.clip();
+        draw_aligned(canvas, label, &layout, &metrics, 1.0, 0.5);
+        let _ = cr.restore();
     }
 }
 
@@ -3271,12 +3555,24 @@ pub fn status_rename_caret_x(
 }
 
 /// Painted text box of the header path editor.
-pub fn path_edit_text_rect(layout: &BrowserLayout) -> Rect {
+pub fn path_edit_box_rect(layout: &BrowserLayout) -> Rect {
     Rect::new(
         layout.path_area.x + ENTRY_PAD_X,
         layout.path_area.y + ENTRY_PAD_Y,
         (layout.path_area.width - 2.0 * ENTRY_PAD_X).max(0.0),
         PATH_CONTENT_HEIGHT,
+    )
+}
+
+/// Inner painted text rect of the header path editor. The rounded box keeps
+/// equal top, bottom, left and right padding around this rect.
+pub fn path_edit_text_rect(layout: &BrowserLayout) -> Rect {
+    let outline = path_edit_box_rect(layout);
+    Rect::new(
+        outline.x + PATH_EDIT_PAD,
+        outline.y + PATH_EDIT_PAD,
+        (outline.width - 2.0 * PATH_EDIT_PAD).max(0.0),
+        (outline.height - 2.0 * PATH_EDIT_PAD).max(0.0),
     )
 }
 
@@ -5473,6 +5769,43 @@ mod tests {
         );
     }
 
+    fn assert_reduced_sort_caret(bounds: (i32, i32, i32, i32)) {
+        let width = bounds.2 - bounds.0 + 1;
+        let height = bounds.3 - bounds.1 + 1;
+        assert_eq!(SORT_CARET_HALF_WIDTH, 4.0);
+        assert_eq!(SORT_CARET_HALF_HEIGHT, 2.5);
+        assert!(
+            (width as f64 - 2.0 * SORT_CARET_HALF_WIDTH).abs() <= 1.0,
+            "sort caret painted width {width} matches reduced size {bounds:?}"
+        );
+        assert!(
+            (height as f64 - 2.0 * SORT_CARET_HALF_HEIGHT).abs() <= 1.0,
+            "sort caret painted height {height} matches reduced size {bounds:?}"
+        );
+        assert!(
+            width <= 8 && height <= 5,
+            "sort caret is reduced: {bounds:?}"
+        );
+    }
+
+    fn caret_ink_rows(image: &(i32, i32, usize, Vec<u8>), rect: Rect) -> Vec<usize> {
+        let bg_alpha = pixel(image, rect.x.floor() as i32, rect.y.floor() as i32).3;
+        let mut rows = Vec::new();
+        for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+            let count = (rect.x.floor() as i32..=rect.right().ceil() as i32)
+                .filter(|x| pixel(image, *x, y).3 > bg_alpha.saturating_add(3))
+                .count();
+            rows.push(count);
+        }
+        while rows.first() == Some(&0) {
+            rows.remove(0);
+        }
+        while rows.last() == Some(&0) {
+            rows.pop();
+        }
+        rows
+    }
+
     fn caret_ink_bounds(
         image: &(i32, i32, usize, Vec<u8>),
         rect: Rect,
@@ -5550,20 +5883,28 @@ mod tests {
         let size_image = render_rgba(&window, 1.0);
         let name_active = caret_ink_bounds(&name_image, base.name_indicator).unwrap();
         let name_inactive = caret_ink_bounds(&size_image, base.name_indicator).unwrap();
-        assert!(
-            name_active.2 - name_active.0 > name_inactive.2 - name_inactive.0,
-            "active Name caret is larger than inactive Name caret"
+        assert_eq!(
+            name_active, name_inactive,
+            "active and inactive Name carets have equal painted bounds"
         );
         let size_indicator = base.size_indicator.unwrap();
         let size_active = caret_ink_bounds(&size_image, size_indicator).unwrap();
         let size_inactive = caret_ink_bounds(&name_image, size_indicator).unwrap();
-        assert!(
-            size_active.2 - size_active.0 > size_inactive.2 - size_inactive.0,
-            "active Size caret is larger than inactive Size caret"
+        assert_eq!(
+            size_active, size_inactive,
+            "active and inactive Size carets have equal painted bounds"
         );
         window.order.ascending = false;
         let size_desc = render_rgba(&window, 1.0);
         assert_ne!(size_image.3, size_desc.3);
+        let size_desc_bounds = caret_ink_bounds(&size_desc, size_indicator).unwrap();
+        assert_eq!(
+            size_desc_bounds, size_active,
+            "ascending and descending Size carets have equal painted bounds"
+        );
+        for bounds in [name_active, size_active, size_desc_bounds] {
+            assert_reduced_sort_caret(bounds);
+        }
     }
 
     #[test]
@@ -5584,7 +5925,35 @@ mod tests {
             (SortKey::Modified, true),
             (SortKey::Modified, false),
         ];
+        let neutral = (
+            (FILES_CARET_INK.r * 255.0).round() as u8,
+            (FILES_CARET_INK.g * 255.0).round() as u8,
+            (FILES_CARET_INK.b * 255.0).round() as u8,
+            255,
+        );
+        let caret_core_shape = |image: &(i32, i32, usize, Vec<u8>), rect: Rect| {
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let mut count = 0usize;
+            for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+                for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                    if pixel(image, x, y) == neutral {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 0, "caret paints opaque neutral core pixels");
+            ((max_x - min_x, max_y - min_y), count)
+        };
         let mut first_centers: Option<[f64; 3]> = None;
+        let mut first_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
+        let mut first_shapes: [Option<((i32, i32), usize)>; 3] = [None; 3];
         for (key, ascending) in states {
             window.order.key = key;
             window.order.ascending = ascending;
@@ -5595,12 +5964,31 @@ mod tests {
                 let bounds = caret_ink_bounds(&image, *slot).unwrap_or_else(|| {
                     panic!("column {index} caret painted for {key:?} ascending={ascending}")
                 });
+                if let Some(reference) = first_bounds[index] {
+                    assert_eq!(
+                        bounds, reference,
+                        "column {index} caret painted size stays equal for {key:?} ascending={ascending}"
+                    );
+                }
                 let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
                 let slot_center = slot.x + slot.width / 2.0;
                 assert!(
                     (center_x - slot_center).abs() <= 1.5,
                     "column {index} caret center {center_x} near slot {slot_center}"
                 );
+                let shape = caret_core_shape(&image, *slot);
+                if let Some(reference) = first_shapes[index] {
+                    assert_eq!(
+                        shape, reference,
+                        "column {index} caret painted shape stays equal for {key:?} ascending={ascending}"
+                    );
+                } else {
+                    first_shapes[index] = Some(shape);
+                }
+                if first_bounds[index].is_none() {
+                    assert_reduced_sort_caret(bounds);
+                    first_bounds[index] = Some(bounds);
+                }
                 centers[index] = center_x;
             }
             match first_centers {
@@ -5631,16 +6019,13 @@ mod tests {
             assert_eq!(columns.modified_indicator.unwrap(), slots[2]);
             let image = render_rgba(&window, 1.0);
             for (index, slot) in slots.iter().enumerate() {
-                if Some(index)
-                    == hover.map(|key| match key {
-                        SortKey::Name => 0,
-                        SortKey::Size => 1,
-                        SortKey::Modified => 2,
-                    })
-                {
-                    continue;
-                }
                 let bounds = caret_ink_bounds(&image, *slot).unwrap();
+                let shape = caret_core_shape(&image, *slot);
+                assert_eq!(
+                    shape,
+                    first_shapes[index].unwrap(),
+                    "column {index} caret keeps the same painted size when hovering {hover:?}"
+                );
                 let center_x = (bounds.0 + bounds.2) as f64 / 2.0;
                 assert!(
                     (center_x - base_centers[index]).abs() <= 1.0,
@@ -5648,6 +6033,162 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sort_clicks_keep_all_caret_rects_fixed() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let base = compute_layout(&window).columns.unwrap();
+        let slots = [
+            base.name_indicator,
+            base.size_indicator.unwrap(),
+            base.modified_indicator.unwrap(),
+        ];
+        let assert_titles_centered = |columns: &ColumnLayout| {
+            let cases = [
+                (columns.name_header, columns.name_indicator, "name", true),
+                (
+                    columns.size_header.unwrap(),
+                    columns.size_indicator.unwrap(),
+                    "size",
+                    false,
+                ),
+                (
+                    columns.modified_header.unwrap(),
+                    columns.modified_indicator.unwrap(),
+                    "modified",
+                    false,
+                ),
+            ];
+            for (cell, indicator, title, first) in cases {
+                let title_width = column_header_title_width(title);
+                let title_x = column_title_x(cell, first, title_width);
+                assert!(
+                    (title_x + title_width / 2.0 - (cell.x + cell.width / 2.0)).abs() <= 1.0,
+                    "{title} title stays centered"
+                );
+                assert!(
+                    (indicator.x - (title_x + title_width + COLUMN_INDICATOR_GAP)).abs() <= 0.01,
+                    "{title} caret slot stays fixed relative to its centered title"
+                );
+            }
+        };
+        assert_titles_centered(&base);
+        let clicks = [
+            SortKey::Size,
+            SortKey::Size,
+            SortKey::Modified,
+            SortKey::Modified,
+            SortKey::Name,
+            SortKey::Name,
+        ];
+        let neutral = (
+            (FILES_CARET_INK.r * 255.0).round() as u8,
+            (FILES_CARET_INK.g * 255.0).round() as u8,
+            (FILES_CARET_INK.b * 255.0).round() as u8,
+            255,
+        );
+        let caret_core_bounds = |image: &(i32, i32, usize, Vec<u8>), rect: Rect| {
+            let mut bounds: Option<(i32, i32, i32, i32)> = None;
+            for y in rect.y.floor() as i32..=rect.bottom().ceil() as i32 {
+                for x in rect.x.floor() as i32..=rect.right().ceil() as i32 {
+                    if pixel(image, x, y) == neutral {
+                        bounds = Some(match bounds {
+                            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                            None => (x, y, x, y),
+                        });
+                    }
+                }
+            }
+            bounds.expect("caret core painted")
+        };
+        let initial_image = render_rgba(&window, 1.0);
+        let up_bounds = [
+            caret_core_bounds(&initial_image, slots[0]),
+            caret_core_bounds(&initial_image, slots[1]),
+            caret_core_bounds(&initial_image, slots[2]),
+        ];
+        let mut down_bounds: [Option<(i32, i32, i32, i32)>; 3] = [None; 3];
+        for (click_index, key) in clicks.into_iter().enumerate() {
+            window.hover_column = Some(key);
+            window.sort_by_column(key);
+            let columns = compute_layout(&window).columns.unwrap();
+            assert_titles_centered(&columns);
+            assert_eq!(
+                columns.name_indicator, slots[0],
+                "Name caret rect fixed after click {click_index} {key:?}"
+            );
+            assert_eq!(
+                columns.size_indicator.unwrap(),
+                slots[1],
+                "Size caret rect fixed after click {click_index} {key:?}"
+            );
+            assert_eq!(
+                columns.modified_indicator.unwrap(),
+                slots[2],
+                "Modified caret rect fixed after click {click_index} {key:?}"
+            );
+            let active = match key {
+                SortKey::Name => 0,
+                SortKey::Size => 1,
+                SortKey::Modified => 2,
+            };
+            let image = render_rgba(&window, 1.0);
+            for (index, slot) in slots.iter().enumerate() {
+                let bounds = caret_core_bounds(&image, *slot);
+                if index == active {
+                    if window.order.ascending {
+                        assert_eq!(
+                            bounds, up_bounds[index],
+                            "active {key:?} ascending caret after click {click_index}"
+                        );
+                    } else {
+                        let expected = *down_bounds[index].get_or_insert(bounds);
+                        assert_eq!(
+                            bounds, expected,
+                            "active {key:?} descending caret after click {click_index}"
+                        );
+                        assert_ne!(
+                            bounds, up_bounds[index],
+                            "active {key:?} direction changes the caret glyph"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        bounds, up_bounds[index],
+                        "inactive slot {index} caret stays fixed after click {click_index} {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_sort_carets_keep_direction_legible() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        let slot = compute_layout(&window).columns.unwrap().name_indicator;
+        window.order.key = SortKey::Name;
+        window.order.ascending = true;
+        let ascending = render_rgba(&window, 1.0);
+        let ascending_bounds = caret_ink_bounds(&ascending, slot).unwrap();
+        assert_reduced_sort_caret(ascending_bounds);
+        let ascending_rows = caret_ink_rows(&ascending, slot);
+        assert!(ascending_rows.len() >= 4);
+        assert!(
+            ascending_rows.first() < ascending_rows.last(),
+            "ascending triangle widens downward: {ascending_rows:?}"
+        );
+        window.order.ascending = false;
+        let descending = render_rgba(&window, 1.0);
+        let descending_bounds = caret_ink_bounds(&descending, slot).unwrap();
+        assert_eq!(ascending_bounds, descending_bounds);
+        let descending_rows = caret_ink_rows(&descending, slot);
+        assert_eq!(ascending_rows.len(), descending_rows.len());
+        assert!(
+            descending_rows.first() > descending_rows.last(),
+            "descending triangle narrows downward: {descending_rows:?}"
+        );
+        assert_ne!(ascending.3, descending.3);
     }
 
     #[test]
@@ -5847,7 +6388,33 @@ mod tests {
         window.path_bar.begin_edit();
         window.path_bar.input_mut().set_cursor(4);
         let layout = compute_layout(&window);
+        let outline = path_edit_box_rect(&layout);
         let content = path_edit_text_rect(&layout);
+        let top = content.y - outline.y;
+        let bottom = outline.bottom() - content.bottom();
+        let left = content.x - outline.x;
+        let right = outline.right() - content.right();
+        assert!(top > 0.0);
+        assert_eq!(top, bottom, "path input top and bottom padding match");
+        assert_eq!(top, left, "path input left padding matches top padding");
+        assert_eq!(left, right, "path input right padding matches left padding");
+        let metrics = measure_canvas(|canvas| {
+            text_layout(
+                canvas,
+                &UiStyle::builtin(),
+                PATH_FONT_SIZE,
+                window.style.ink,
+                TextStyleWeight::Normal,
+                window.path_bar.input().text(),
+            )
+            .1
+        });
+        let text_y = content.y + ((content.height - metrics.logical_height.ceil()) * 0.5).floor();
+        let centered_y = content.y + (content.height - metrics.logical_height.ceil()) / 2.0;
+        assert!(
+            (text_y - centered_y).abs() <= 1.0,
+            "path input text is vertically centered in its inner rect"
+        );
         let caret_x = path_edit_caret_x(&window, &layout, 4).unwrap();
         let image = render_rgba(&window, 1.0);
         let y = (content.y + content.height / 2.0) as i32;
@@ -5888,6 +6455,56 @@ mod tests {
     }
 
     #[test]
+    fn path_edit_box_has_symmetric_padding_and_centered_text() {
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/home/tinoy".into();
+        window.path_bar.set_path("/home/tinoy");
+        window.path_bar.begin_edit();
+        let layout = compute_layout(&window);
+        let outline = path_edit_box_rect(&layout);
+        let inner = path_edit_text_rect(&layout);
+        let top = inner.y - outline.y;
+        let bottom = outline.bottom() - inner.bottom();
+        let left = inner.x - outline.x;
+        let right = outline.right() - inner.right();
+        assert!(top > 0.0);
+        assert_eq!(top, bottom, "top and bottom padding match");
+        assert_eq!(top, left, "left padding matches vertical padding");
+        assert_eq!(left, right, "right padding matches left padding");
+        let metrics = measure_canvas(|canvas| {
+            text_layout(
+                canvas,
+                &UiStyle::builtin(),
+                PATH_FONT_SIZE,
+                window.style.ink,
+                TextStyleWeight::Normal,
+                window.path_bar.input().text(),
+            )
+            .1
+        });
+        let pixel_height = metrics.logical_height.ceil();
+        let text_y = inner.y + ((inner.height - pixel_height) * 0.5).floor();
+        let inner_center = inner.y + inner.height / 2.0;
+        let text_center = text_y + pixel_height / 2.0;
+        assert!(
+            (inner_center - text_center).abs() <= 1.0,
+            "text baseline is vertically centered in the inner rect"
+        );
+        let caret_x = path_edit_caret_x(&window, &layout, 0).unwrap();
+        assert!(
+            (caret_x - inner.x).abs() <= 0.01,
+            "caret starts at the padded inner left edge"
+        );
+        assert_eq!(
+            layout
+                .hit_map(&window)
+                .hit(point(outline.x + 1.0, outline.y + 1.0)),
+            Some(WidgetId(9)),
+            "padding stays inside the path input hit region"
+        );
+    }
+
+    #[test]
     fn status_rename_caret_uses_constant_neutral_ink() {
         let expected = (
             (FILES_CARET_INK.r * 255.0).round() as u8,
@@ -5925,6 +6542,158 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn generated_large_entries(count: usize) -> Vec<DirEntry> {
+        (0..count)
+            .map(|index| {
+                let is_dir = index % 17 == 0;
+                let name = format!(
+                    "{}entry-{index:05}-{}.{}",
+                    if index % 23 == 0 { "dir_" } else { "file_" },
+                    ["alpha", "beta", "gamma", "delta", "epsilon"][index % 5],
+                    ["txt", "rs", "png", "json", "md"][index % 5]
+                );
+                DirEntry {
+                    display_name: name.clone(),
+                    hidden: index % 31 == 0,
+                    path: format!("/tmp/generated-fixture/{name}"),
+                    name,
+                    kind: if is_dir {
+                        crate::fs::EntryKind::Directory
+                    } else {
+                        crate::fs::EntryKind::File
+                    },
+                    is_dir,
+                    is_symlink: false,
+                    is_executable: index % 13 == 0,
+                    size: if is_dir {
+                        0
+                    } else {
+                        (index as u64 * 7919) % 9_000_000
+                    },
+                    modified_ms: 1_700_000_000_000 + index as u64 * 37_000,
+                }
+            })
+            .collect()
+    }
+
+    fn generated_large_window(count: usize) -> BrowserWindow {
+        let mut options = sample_options();
+        options.width = 900.0;
+        options.height = 720.0;
+        options.show_hidden = true;
+        let mut window = BrowserWindow::new(1, "/tmp/generated-fixture", options);
+        window.items = generated_large_entries(count);
+        window.rerender();
+        window
+    }
+
+    #[test]
+    fn scroll_frames_reuse_meta_widths_and_row_layouts_with_bounded_work() {
+        let mut window = generated_large_window(3000);
+        let layout = compute_layout(&window);
+        let visible = layout.visible_row_range(&window).count();
+        assert!(visible > 0 && visible < 40);
+        assert_eq!(window.render_cache.borrow().meta_builds, 1);
+        reset_text_layout_cache_stats();
+        let map = layout.hit_map(&window);
+        let row_regions = map
+            .regions()
+            .iter()
+            .filter(|region| region.id.0 >= 1000 && region.id.0 < BREADCRUMB_ROW_HIT_BASE)
+            .count();
+        assert_eq!(row_regions, visible);
+
+        let initial_bytes = render_rgba(&window, 1.0);
+        assert_eq!(window.render_cache.borrow().meta_builds, 1);
+        assert_eq!(window.render_cache.borrow().row_text_builds, visible as u64);
+        let (_, first_misses) = text_layout_cache_stats();
+        assert!(first_misses <= visible as u64 * 5 + 80);
+
+        for _ in 0..20 {
+            window.scroll.offset = 1500.0;
+            let _ = compute_layout(&window);
+        }
+        assert_eq!(
+            window.render_cache.borrow().meta_builds,
+            1,
+            "scroll layout reuses measured column widths"
+        );
+
+        window.scroll.offset = 0.0;
+        let _ = render_rgba(&window, 1.0);
+        window.scroll.offset = 4.0 * ROW_HEIGHT;
+        let before = window.render_cache.borrow().row_text_builds;
+        reset_text_layout_cache_stats();
+        let _ = render_rgba(&window, 1.0);
+        let after = window.render_cache.borrow().row_text_builds;
+        assert_eq!(
+            after - before,
+            4,
+            "scroll by four rows formats only new rows"
+        );
+        let (_, scroll_misses) = text_layout_cache_stats();
+        assert!(
+            scroll_misses <= 20,
+            "scroll frame lays out only newly exposed rows: {scroll_misses}"
+        );
+        assert!(scroll_misses < visible as u64 * 4);
+
+        window.scroll.offset = 200.0 * ROW_HEIGHT;
+        let before = window.render_cache.borrow().row_text_builds;
+        reset_text_layout_cache_stats();
+        let _ = render_rgba(&window, 1.0);
+        let after = window.render_cache.borrow().row_text_builds;
+        assert_eq!(after - before, visible as u64);
+        let (_, far_misses) = text_layout_cache_stats();
+        assert!(
+            far_misses <= visible as u64 * 4 + 20,
+            "far scroll lays out visible rows only: {far_misses}"
+        );
+
+        window.scroll.offset = 0.0;
+        let before = window.render_cache.borrow().row_text_builds;
+        reset_text_layout_cache_stats();
+        let back_bytes = render_rgba(&window, 1.0);
+        let after = window.render_cache.borrow().row_text_builds;
+        assert_eq!(after, before, "return scroll reuses cached row metadata");
+        let (_, back_misses) = text_layout_cache_stats();
+        assert_eq!(back_misses, 0, "return scroll reuses cached layouts");
+        assert_eq!(
+            initial_bytes.3, back_bytes.3,
+            "cached scroll frame pixels stay stable"
+        );
+        assert!(window.render_cache.borrow().meta_builds == 1);
+    }
+
+    #[test]
+    fn row_metadata_cache_stays_bounded_and_invalidates_by_identity() {
+        let window = generated_large_window(3000);
+        let rows = window.rows.clone();
+        {
+            let mut cache = window.render_cache.borrow_mut();
+            for entry in &rows {
+                let _ = cache.row_texts_mut(entry);
+            }
+            assert_eq!(cache.row_texts.len(), ROW_TEXT_CACHE_CAP);
+        }
+        let entry = rows[0].clone();
+        {
+            let mut cache = window.render_cache.borrow_mut();
+            let _ = cache.row_texts_mut(&entry);
+        }
+        let before = window.render_cache.borrow().row_text_builds;
+        {
+            let mut cache = window.render_cache.borrow_mut();
+            let changed = DirEntry {
+                size: entry.size + 1,
+                ..entry.clone()
+            };
+            let texts = cache.row_texts_mut(&changed);
+            assert_eq!(texts.size_text, listing_size_text(&changed));
+        }
+        assert_eq!(window.render_cache.borrow().row_text_builds, before + 1);
     }
 
     #[test]

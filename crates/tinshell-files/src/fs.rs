@@ -2,12 +2,14 @@
 //! operations for the file browser.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -426,16 +428,19 @@ fn parse_tzif_block(bytes: &[u8], start: usize, wide: bool) -> Option<(TzifBlock
     ))
 }
 
-fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
+fn parse_tzif(bytes: &[u8]) -> Option<TzifBlock> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
     }
-    let block = if matches!(bytes[4], b'2' | b'3') {
+    if matches!(bytes[4], b'2' | b'3') {
         let (_, after_v1) = parse_tzif_block(bytes, 0, false)?;
-        parse_tzif_block(bytes, after_v1, true)?.0
+        Some(parse_tzif_block(bytes, after_v1, true)?.0)
     } else {
-        parse_tzif_block(bytes, 0, false)?.0
-    };
+        Some(parse_tzif_block(bytes, 0, false)?.0)
+    }
+}
+
+fn block_offset(block: &TzifBlock, epoch_secs: i64) -> Option<i32> {
     if block.offsets.is_empty() {
         return None;
     }
@@ -452,6 +457,45 @@ fn tzif_offset(bytes: &[u8], epoch_secs: i64) -> Option<i32> {
     block.offsets.get(chosen).copied()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TzFileStamp {
+    modified_s: i64,
+    modified_ns: i64,
+    len: u64,
+}
+
+struct CachedTzif {
+    stamp: TzFileStamp,
+    block: Arc<TzifBlock>,
+}
+
+fn cached_tzif(path: &str) -> Option<Arc<TzifBlock>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedTzif>>> = OnceLock::new();
+    let meta = fs::metadata(path).ok()?;
+    let stamp = TzFileStamp {
+        modified_s: meta.mtime(),
+        modified_ns: meta.mtime_nsec(),
+        len: meta.len(),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().ok()?;
+    if let Some(hit) = guard.get(path)
+        && hit.stamp == stamp
+    {
+        return Some(Arc::clone(&hit.block));
+    }
+    let bytes = fs::read(path).ok()?;
+    let block = Arc::new(parse_tzif(&bytes)?);
+    guard.insert(
+        path.to_string(),
+        CachedTzif {
+            stamp,
+            block: Arc::clone(&block),
+        },
+    );
+    Some(block)
+}
+
 /// Local timezone offset in seconds at `epoch_secs`, read from the TZif file.
 pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
     let path = match env::var("TZ") {
@@ -465,9 +509,8 @@ pub fn local_offset_seconds(epoch_secs: i64) -> i32 {
         }
         _ => "/etc/localtime".to_string(),
     };
-    fs::read(&path)
-        .ok()
-        .and_then(|bytes| tzif_offset(&bytes, epoch_secs))
+    cached_tzif(&path)
+        .and_then(|block| block_offset(&block, epoch_secs))
         .unwrap_or_default()
 }
 

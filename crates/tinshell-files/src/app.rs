@@ -1436,8 +1436,14 @@ impl FilesApp {
                 true
             }
             PointerKind::Axis { dx, dy } => {
+                let Some(window) = self.registry.get(window_id) else {
+                    return false;
+                };
+                let layout = crate::render::compute_layout(window);
+                let map = layout.hit_map(window);
+                let point = Point::new(x, y);
                 if matches!(
-                    self.pointer_hit(window_id, x, y),
+                    map.hit(point),
                     Some(id) if id.0 == HIT_STATUS
                         || id.0 == HIT_STATUS_NAME
                         || id.0 == HIT_HEADER_ABSORB
@@ -1448,18 +1454,15 @@ impl FilesApp {
                 ) {
                     return true;
                 }
-                let target = self.registry.get(window_id).and_then(|window| {
-                    let layout = crate::render::compute_layout(window);
-                    layout.hit_map(window).scroll_target(Point::new(x, y))
-                });
+                let target = map.scroll_target(point);
                 if target == Some(WidgetId(HIT_BREADCRUMB_MENU)) {
+                    let Some(menu_layout) = layout.breadcrumb_menu else {
+                        return false;
+                    };
                     let Some(window) = self.registry.get_mut(window_id) else {
                         return false;
                     };
-                    let layout = crate::render::compute_layout(window);
-                    if let Some(menu_layout) = layout.breadcrumb_menu
-                        && let Some(menu) = window.breadcrumb_menu.as_mut()
-                    {
+                    if let Some(menu) = window.breadcrumb_menu.as_mut() {
                         if dx != 0.0 && menu_layout.max_horizontal_scroll > 0.0 {
                             menu.horizontal_scroll_offset = (menu.horizontal_scroll_offset + dx)
                                 .clamp(0.0, menu_layout.max_horizontal_scroll);
@@ -1481,18 +1484,18 @@ impl FilesApp {
                     return true;
                 }
                 if target == Some(WidgetId(HIT_PREVIEW_DETAILS)) {
+                    let Some(preview) = layout.preview else {
+                        return false;
+                    };
                     let Some(window) = self.registry.get_mut(window_id) else {
                         return false;
                     };
-                    let layout = crate::render::compute_layout(window);
-                    if let Some(preview) = layout.preview {
-                        let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
-                        window
-                            .preview
-                            .details_scroll
-                            .resize(preview.details_content_height, viewport);
-                        window.preview.details_scroll.scroll_by(dy);
-                    }
+                    let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
+                    window
+                        .preview
+                        .details_scroll
+                        .resize(preview.details_content_height, viewport);
+                    window.preview.details_scroll.scroll_by(dy);
                     return true;
                 }
                 false
@@ -1893,6 +1896,26 @@ impl FilesApp {
 }
 
 impl WindowApplication for FilesApp {
+    fn window_bindings_revision(&self) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        let mut count = 0u64;
+        for window in self.registry.windows() {
+            if window.destroyed {
+                continue;
+            }
+            count += 1;
+            window.key.hash(&mut hasher);
+            window.title.hash(&mut hasher);
+            let spec = window.frame.spec();
+            spec.default_width.to_bits().hash(&mut hasher);
+            spec.default_height.to_bits().hash(&mut hasher);
+            spec.min_width.to_bits().hash(&mut hasher);
+            spec.min_height.to_bits().hash(&mut hasher);
+        }
+        count.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
     fn window_bindings(&self) -> Vec<WindowBinding> {
         let identity = self.env.identity.window_identity();
         self.registry
@@ -5106,6 +5129,171 @@ mod tests {
         let (next_x, next_y) = center(next_row);
         assert!(app.handle_pointer(id, PointerKind::Motion, next_x, next_y));
         assert_ne!(app.render_fingerprint(), hovered);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_fingerprint_and_binding_revision_stay_cheap_for_large_listing() {
+        use crate::fs::{DirEntry, EntryKind};
+        let dir = scratch("large-fingerprint");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let rows: Vec<DirEntry> = (0..3000usize)
+            .map(|index| {
+                let is_dir = index % 17 == 0;
+                let name = format!("file_{index:05}_{}.txt", index % 7);
+                DirEntry {
+                    display_name: name.clone(),
+                    hidden: index % 31 == 0,
+                    path: format!("{}/{name}", work.to_string_lossy()),
+                    name,
+                    kind: if is_dir {
+                        EntryKind::Directory
+                    } else {
+                        EntryKind::File
+                    },
+                    is_dir,
+                    is_symlink: false,
+                    is_executable: index % 13 == 0,
+                    size: if is_dir { 0 } else { index as u64 * 7919 },
+                    modified_ms: 1_700_000_000_000 + index as u64 * 37_000,
+                }
+            })
+            .collect();
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.items = rows;
+            window.loading = false;
+            window.rerender();
+            let layout = crate::render::compute_layout(window);
+            assert!(layout.visible_row_range(window).count() < 40);
+            assert_eq!(window.render_cache.borrow().meta_builds, 1);
+        }
+        crate::render::reset_text_layout_cache_stats();
+        let stable = app.render_fingerprint();
+        for _ in 0..100 {
+            assert_eq!(app.render_fingerprint(), stable);
+        }
+        {
+            let cache = app.registry.get(id).unwrap().render_cache.borrow();
+            assert_eq!(cache.meta_builds, 1);
+            assert_eq!(cache.row_text_builds, 0);
+        }
+        let (_, misses) = crate::render::text_layout_cache_stats();
+        assert_eq!(
+            misses, 0,
+            "fingerprint does no row layout or formatting work"
+        );
+        let revision = app.window_bindings_revision().unwrap();
+        let window = app.registry.get_mut(id).unwrap();
+        window.scroll.offset = 120.0;
+        assert_eq!(app.window_bindings_revision(), Some(revision));
+        assert_ne!(app.render_fingerprint(), stable);
+        let second = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        assert_ne!(app.window_bindings_revision(), Some(revision));
+        app.close_window(second);
+        assert_eq!(app.window_bindings_revision(), Some(revision));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn header_sort_clicks_keep_all_carets_fixed_and_titles_centered() {
+        let dir = scratch("sort-carets");
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("folder")).unwrap();
+        for (index, name) in ["alpha.txt", "beta-long-name.txt", "gamma.rs", "tiny"]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(work.join(name), vec![b'x'; index * 257 + 1]).unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let work_text = work.to_string_lossy().into_owned();
+        let id = app.create_window(&work_text);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let base = {
+            let window = app.registry.get(id).unwrap();
+            crate::render::compute_layout(window).columns.unwrap()
+        };
+        let slots = [
+            base.name_indicator,
+            base.size_indicator.unwrap(),
+            base.modified_indicator.unwrap(),
+        ];
+        let assert_layout = |window: &BrowserWindow| {
+            let columns = crate::render::compute_layout(window).columns.unwrap();
+            assert_eq!(columns.name_indicator, slots[0], "Name caret rect moved");
+            assert_eq!(
+                columns.size_indicator.unwrap(),
+                slots[1],
+                "Size caret rect moved"
+            );
+            assert_eq!(
+                columns.modified_indicator.unwrap(),
+                slots[2],
+                "Modified caret rect moved"
+            );
+            let cases = [
+                (columns.name_header, columns.name_indicator, "name", true),
+                (
+                    columns.size_header.unwrap(),
+                    columns.size_indicator.unwrap(),
+                    "size",
+                    false,
+                ),
+                (
+                    columns.modified_header.unwrap(),
+                    columns.modified_indicator.unwrap(),
+                    "modified",
+                    false,
+                ),
+            ];
+            for (cell, indicator, title, first) in cases {
+                let title_width = crate::render::column_header_title_width(title);
+                let title_x = crate::render::column_title_x(cell, first, title_width);
+                assert!(
+                    (title_x + title_width / 2.0 - (cell.x + cell.width / 2.0)).abs() <= 1.0,
+                    "{title} title stays centered after sort click"
+                );
+                assert!(
+                    indicator.x >= title_x + title_width && indicator.right() <= cell.right(),
+                    "{title} caret slot stays beside its centered title"
+                );
+            }
+        };
+        assert_layout(app.registry.get(id).unwrap());
+
+        let clicks = [
+            (SortKey::Size, true),
+            (SortKey::Size, false),
+            (SortKey::Modified, true),
+            (SortKey::Modified, false),
+            (SortKey::Name, true),
+            (SortKey::Name, false),
+        ];
+        for (key, expected_ascending) in clicks {
+            let (x, y) = {
+                let window = app.registry.get(id).unwrap();
+                let columns = crate::render::compute_layout(window).columns.unwrap();
+                let cell = match key {
+                    SortKey::Name => columns.name_header,
+                    SortKey::Size => columns.size_header.unwrap(),
+                    SortKey::Modified => columns.modified_header.unwrap(),
+                };
+                center(cell)
+            };
+            assert!(app.handle_pointer(id, PointerKind::Motion, x, y));
+            assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+            assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), x, y));
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.order.key, key);
+            assert_eq!(window.order.ascending, expected_ascending);
+            assert_layout(window);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

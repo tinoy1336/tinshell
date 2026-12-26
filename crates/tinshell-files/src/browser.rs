@@ -237,6 +237,8 @@ pub struct BrowserWindow {
     pub path_tooltip: Option<usize>,
     pub path_tooltip_since: Option<Instant>,
     pub(crate) menu_frost_cache: std::cell::RefCell<Option<crate::render::MenuFrostCache>>,
+    pub(crate) render_cache: std::cell::RefCell<crate::render::BrowserRenderCache>,
+    pub(crate) rows_revision: u64,
     pub status: CardStatusBar,
     pub monitor: DirectoryMonitor,
     pub debounce: ReloadDebounce,
@@ -312,6 +314,8 @@ impl BrowserWindow {
             path_tooltip: None,
             path_tooltip_since: None,
             menu_frost_cache: std::cell::RefCell::new(None),
+            render_cache: std::cell::RefCell::new(crate::render::BrowserRenderCache::default()),
+            rows_revision: 0,
             status: CardStatusBar::new(),
             monitor,
             debounce: ReloadDebounce::new(options.reload_debounce_ms),
@@ -653,6 +657,7 @@ impl BrowserWindow {
         let policy = self.policy;
         self.rows
             .sort_by(|left, right| policy.compare(left, right, order));
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         self.sync_preview_layout();
         let mut next = None;
         if let Some(target) = self.pending_reveal.take() {
@@ -1229,6 +1234,8 @@ impl BrowserWindow {
         self.monitor.cancel();
         self.debounce.cancel();
         self.menu_frost_cache.borrow_mut().take();
+        *self.render_cache.borrow_mut() = crate::render::BrowserRenderCache::default();
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         self.preview.clear();
         self.items.clear();
         self.rows.clear();
