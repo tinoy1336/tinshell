@@ -62,7 +62,6 @@ const META_CELL_EXTRA: f64 = 13.0;
 const CELL_PAD_X: f64 = 6.0;
 const CELL_PAD_Y: f64 = 8.0;
 const CELL_BORDER_LEFT: f64 = 1.0;
-const CELL_SPACING: f64 = 10.0;
 const GRAB_RESERVE: f64 = 8.0;
 const PANED_HANDLE_STRIP: f64 = 9.0;
 const DIVIDER_HIT_WIDTH: f64 = 12.0;
@@ -3140,6 +3139,95 @@ fn right_aligned_meta_label(
     Rect::new(right - text_width, content_y, text_width, content_height)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IconInkBounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn icon_ink_bounds(layout: &Layout) -> IconInkBounds {
+    let (ink, _) = layout.extents();
+    let scale = f64::from(tinshell_ui::pango::SCALE);
+    IconInkBounds {
+        x: f64::from(ink.x()) / scale,
+        y: f64::from(ink.y()) / scale,
+        width: f64::from(ink.width()) / scale,
+        height: f64::from(ink.height()) / scale,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowIconPlacement {
+    x: f64,
+    y: f64,
+    ink_left: f64,
+    ink_right: f64,
+    visual_pad: f64,
+}
+
+fn row_icon_placement(row: Rect, ink: IconInkBounds) -> RowIconPlacement {
+    let visual_pad = ((row.height - ink.height) / 2.0).max(0.0);
+    let ink_left = row.x + visual_pad;
+    let ink_right = ink_left + ink.width;
+    RowIconPlacement {
+        x: ink_left - ink.x,
+        y: row.y + visual_pad - ink.y,
+        ink_left,
+        ink_right,
+        visual_pad,
+    }
+}
+
+fn row_name_layout(
+    canvas: &Canvas,
+    ui_style: &UiStyle,
+    window: &BrowserWindow,
+    entry: &DirEntry,
+    icon: &RowIconPlacement,
+    name_column_right: f64,
+) -> (f64, f64, Layout, LayoutMetrics) {
+    let target_ink_left = icon.ink_right + icon.visual_pad;
+    let mut label_ink_x = 0.0;
+    let mut name_x = target_ink_left;
+    let mut name_width = 0.0;
+    let mut layout = None;
+    let mut metrics = None;
+    for _ in 0..4 {
+        name_x = target_ink_left - label_ink_x;
+        name_width = (name_column_right - name_x - CELL_PAD_X).max(0.0);
+        let (next_layout, next_metrics) = styled_layout(
+            canvas,
+            ui_style,
+            &entry.display_name,
+            LayoutSpec {
+                size: window.style.font_size,
+                colour: window.style.ink,
+                weight: TextStyleWeight::Normal,
+                // Gtk gives the label a whole-pixel allocation; the half pixel
+                // keeps ellipsis fitting on the same glyph it chooses.
+                wrap_width: Some(name_width + 0.5),
+                ellipsize: true,
+            },
+        );
+        let settled = (next_metrics.ink_x - label_ink_x).abs() < 1e-6;
+        label_ink_x = next_metrics.ink_x;
+        layout = Some(next_layout);
+        metrics = Some(next_metrics);
+        if settled {
+            break;
+        }
+    }
+    let metrics = metrics.expect("name metrics");
+    let wanted_x = target_ink_left - metrics.ink_x;
+    if (wanted_x - name_x).abs() > 1e-6 {
+        name_x = wanted_x;
+        name_width = (name_column_right - name_x - CELL_PAD_X).max(0.0);
+    }
+    (name_x, name_width, layout.expect("name layout"), metrics)
+}
+
 fn draw_row_content(
     canvas: &Canvas,
     window: &BrowserWindow,
@@ -3150,14 +3238,13 @@ fn draw_row_content(
 ) {
     let content_y = row.y + CELL_PAD_Y;
     let content_height = ROW_HEIGHT - 2.0 * CELL_PAD_Y;
-    let first_x = row.x + CELL_PAD_X;
     let opacity = if entry.hidden { 0.5 } else { 1.0 };
     let icon_glyph = glyph_for(entry);
     let mut render_cache = window.render_cache.borrow_mut();
     let row_texts = render_cache.row_texts_mut(entry);
     let size_text = row_texts.size_text.as_str();
     let modified_text = row_texts.modified_text.as_str();
-    let (icon_layout, icon_metrics) = text_layout(
+    let (icon_layout, _) = text_layout(
         canvas,
         ui_style,
         window.style.icon_size,
@@ -3165,12 +3252,8 @@ fn draw_row_content(
         TextStyleWeight::Normal,
         icon_glyph,
     );
-    let icon_rect = Rect::new(
-        first_x,
-        content_y,
-        natural_width(&icon_metrics),
-        content_height,
-    );
+    let icon_ink = icon_ink_bounds(&icon_layout);
+    let icon = row_icon_placement(row, icon_ink);
     let cr = canvas.context();
     let _ = cr.save();
     cr.rectangle(
@@ -3182,26 +3265,18 @@ fn draw_row_content(
     cr.clip();
     if opacity < 1.0 {
         canvas.paint_group(opacity, |group| {
-            draw_aligned(group, icon_rect, &icon_layout, &icon_metrics, 0.0, 0.5);
+            draw_layout_at(group, icon.x, icon.y, &icon_layout);
         });
     } else {
-        draw_aligned(canvas, icon_rect, &icon_layout, &icon_metrics, 0.0, 0.5);
+        draw_layout_at(canvas, icon.x, icon.y, &icon_layout);
     }
-    let name_x = first_x + natural_width(&icon_metrics) + CELL_SPACING;
-    let name_width = (columns.name_column.right() - name_x - CELL_PAD_X).max(0.0);
-    let (name_layout, name_metrics) = styled_layout(
+    let (name_x, name_width, name_layout, name_metrics) = row_name_layout(
         canvas,
         ui_style,
-        &entry.display_name,
-        LayoutSpec {
-            size: window.style.font_size,
-            colour: window.style.ink,
-            weight: TextStyleWeight::Normal,
-            // Gtk gives the label a whole-pixel allocation; the half pixel
-            // keeps ellipsis fitting on the same glyph it chooses.
-            wrap_width: Some(name_width + 0.5),
-            ellipsize: true,
-        },
+        window,
+        entry,
+        &icon,
+        columns.name_column.right(),
     );
     let name_draw_width = if name_width < natural_width(&name_metrics) {
         name_width
@@ -4192,6 +4267,323 @@ mod tests {
         assert_ne!(selected, pixel(&image, 300, 200));
         let status = pixel(&image, 12, 370);
         assert!(status.3 > 0);
+    }
+
+    fn window_with_code_entry(show_hidden: bool, width: f64, height: f64) -> BrowserWindow {
+        let mut window = sample_window(show_hidden, width, height);
+        let mut code = window
+            .rows
+            .iter()
+            .find(|entry| !entry.is_dir && !entry.hidden)
+            .expect("file row")
+            .clone();
+        code.name = "app.rs".into();
+        code.display_name = "app.rs".into();
+        code.path = "/tmp/demo/app.rs".into();
+        window.items.push(code);
+        window.rerender();
+        window
+    }
+
+    fn test_row_indices(window: &BrowserWindow) -> [(&'static str, usize); 4] {
+        let rows = &window.rows;
+        let folder = rows
+            .iter()
+            .position(|entry| entry.is_dir)
+            .expect("folder row");
+        let file = rows
+            .iter()
+            .position(|entry| entry.name == "notes.txt")
+            .expect("file row");
+        let code = rows
+            .iter()
+            .position(|entry| entry.name == "app.rs")
+            .expect("code row");
+        let hidden = rows
+            .iter()
+            .position(|entry| entry.hidden)
+            .expect("hidden file row");
+        [
+            ("folder", folder),
+            ("file", file),
+            ("code", code),
+            ("hidden", hidden),
+        ]
+    }
+
+    fn icon_layout_for(
+        ui_style: &UiStyle,
+        window: &BrowserWindow,
+        entry: &DirEntry,
+    ) -> (Layout, LayoutMetrics) {
+        measure_canvas(|canvas| {
+            text_layout(
+                canvas,
+                ui_style,
+                window.style.icon_size,
+                window.style.icon,
+                TextStyleWeight::Normal,
+                glyph_for(entry),
+            )
+        })
+    }
+
+    #[test]
+    fn row_icon_visual_padding_is_square_for_file_and_folder_rows() {
+        let ui_style = UiStyle::builtin();
+        let window = window_with_code_entry(true, 620.0, 390.0);
+        let rows = window.rows.clone();
+        for (label, index) in test_row_indices(&window) {
+            let entry = &rows[index];
+            let (icon_layout, _) = icon_layout_for(&ui_style, &window, entry);
+            let ink = icon_ink_bounds(&icon_layout);
+            for (state, selection, hover) in [
+                ("normal", None, None),
+                ("hover", None, Some(index)),
+                ("selected", Some(index), None),
+                ("selected-hover", Some(index), Some(index)),
+            ] {
+                for width in [620.0, 900.0] {
+                    let mut state_window = window_with_code_entry(true, width, 390.0);
+                    state_window.selection = selection;
+                    state_window.hover_row = hover;
+                    let layout = compute_layout(&state_window);
+                    let list = layout.list.unwrap();
+                    let columns = layout.columns.unwrap();
+                    let row = row_rect(list, index, state_window.scroll.offset);
+                    let placement = row_icon_placement(row, ink);
+                    let state_entry = &state_window.rows[index];
+                    let (name_x, name_width, _, name_metrics) = measure_canvas(|canvas| {
+                        row_name_layout(
+                            canvas,
+                            &ui_style,
+                            &state_window,
+                            state_entry,
+                            &placement,
+                            columns.name_column.right(),
+                        )
+                    });
+                    let ink_left = placement.x + ink.x;
+                    let ink_top = placement.y + ink.y;
+                    let ink_bottom = ink_top + ink.height;
+                    let left_gap = ink_left - row.x;
+                    let top_gap = ink_top - row.y;
+                    let bottom_gap = row.bottom() - ink_bottom;
+                    assert!(
+                        (left_gap - top_gap).abs() < 1e-9,
+                        "{label} {state} {width} left/top"
+                    );
+                    assert!(
+                        (top_gap - bottom_gap).abs() < 1e-9,
+                        "{label} {state} {width} top/bottom"
+                    );
+                    assert_eq!(left_gap, placement.visual_pad);
+                    assert_eq!(ink_left, placement.ink_left);
+                    assert_eq!(ink_left + ink.width, placement.ink_right);
+                    assert!(
+                        left_gap > CELL_PAD_Y,
+                        "{label} {state} {width} visual pad {left_gap}"
+                    );
+                    let name_ink_left = name_x + name_metrics.ink_x;
+                    let icon_name_gap = name_ink_left - placement.ink_right;
+                    assert!(
+                        (icon_name_gap - left_gap).abs() < 1e-6,
+                        "{label} {state} {width} icon-name gap {icon_name_gap} vs left {left_gap}"
+                    );
+                    assert!(name_ink_left >= placement.ink_right);
+                    assert!(name_width >= 0.0);
+                    assert!(
+                        name_x + name_width + CELL_PAD_X <= columns.name_column.right() + 1e-6,
+                        "{label} {state} {width} name width stays inside name column"
+                    );
+                }
+            }
+        }
+    }
+
+    fn rendered_row_ink_gaps(
+        image: &(i32, i32, usize, Vec<u8>),
+        row: Rect,
+        scale: f64,
+        split_x: f64,
+        search_right: f64,
+    ) -> (f64, f64, f64, f64, f64) {
+        let (w, h, stride, data) = image;
+        let y0 = (row.y * scale).floor() as i32;
+        let y1 = (row.bottom() * scale).ceil() as i32;
+        let mut icon_min_x = i32::MAX;
+        let mut icon_max_x = i32::MIN;
+        let mut icon_min_y = i32::MAX;
+        let mut icon_max_y = i32::MIN;
+        let icon_x0 = ((row.x + 1.0) * scale).floor() as i32;
+        let icon_x1 = (split_x * scale).floor() as i32;
+        for y in y0..y1.min(*h) {
+            for x in icon_x0..icon_x1.min(*w) {
+                let offset = y as usize * *stride + x as usize * 4;
+                let (b, g, r) = (data[offset], data[offset + 1], data[offset + 2]);
+                if r > 150 && g > 150 && b > 150 {
+                    icon_min_x = icon_min_x.min(x);
+                    icon_max_x = icon_max_x.max(x);
+                    icon_min_y = icon_min_y.min(y);
+                    icon_max_y = icon_max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            icon_min_x <= icon_max_x,
+            "rendered icon ink pixels were not found"
+        );
+        let name_x0 = (split_x * scale).ceil() as i32;
+        let name_x1 = (search_right * scale).floor() as i32;
+        let mut name_min_x = i32::MAX;
+        for y in y0..y1.min(*h) {
+            for x in name_x0.max(0)..name_x1.min(*w) {
+                let offset = y as usize * *stride + x as usize * 4;
+                let (b, g, r) = (data[offset], data[offset + 1], data[offset + 2]);
+                if r > 150 && g > 150 && b > 150 {
+                    name_min_x = name_min_x.min(x);
+                }
+            }
+        }
+        assert!(
+            name_min_x != i32::MAX,
+            "rendered name ink pixels were not found"
+        );
+        (
+            icon_min_x as f64 / scale - row.x,
+            icon_min_y as f64 / scale - row.y,
+            row.bottom() - (icon_max_y + 1) as f64 / scale,
+            (icon_max_x + 1) as f64 / scale,
+            name_min_x as f64 / scale,
+        )
+    }
+
+    #[test]
+    fn row_icon_painted_ink_gaps_are_square_for_file_and_folder_rows() {
+        let ui_style = UiStyle::builtin();
+        let template = window_with_code_entry(true, 620.0, 390.0);
+        let rows = template.rows.clone();
+        for (label, index) in test_row_indices(&template) {
+            if label == "hidden" {
+                continue;
+            }
+            let entry = &rows[index];
+            let (icon_layout, _) = icon_layout_for(&ui_style, &template, entry);
+            let ink = icon_ink_bounds(&icon_layout);
+            for (state, selection, hover) in [
+                ("normal", None, None),
+                ("hover", None, Some(index)),
+                ("selected", Some(index), None),
+                ("selected-hover", Some(index), Some(index)),
+            ] {
+                let mut window = window_with_code_entry(true, 620.0, 390.0);
+                window.selection = selection;
+                window.hover_row = hover;
+                let layout = compute_layout(&window);
+                let list = layout.list.unwrap();
+                let columns = layout.columns.unwrap();
+                let row = row_rect(list, index, window.scroll.offset);
+                let placement = row_icon_placement(row, ink);
+                let split_x = placement.ink_right + placement.visual_pad / 2.0;
+                let search_right = columns.name_column.right();
+                for scale in [1.0, 2.0] {
+                    let image = render_rgba(&window, scale);
+                    let (left, top, bottom, icon_right, name_left) =
+                        rendered_row_ink_gaps(&image, row, scale, split_x, search_right);
+                    let painted_gap = name_left - icon_right;
+                    assert!(
+                        (left - top).abs() <= 1.0,
+                        "{label} {state} {scale}x left={left} top={top}"
+                    );
+                    assert!(
+                        (left - bottom).abs() <= 1.0,
+                        "{label} {state} {scale}x left={left} bottom={bottom}"
+                    );
+                    assert!(
+                        (left - placement.visual_pad).abs() <= 1.0,
+                        "{label} {state} {scale}x left={left} pad={}",
+                        placement.visual_pad
+                    );
+                    assert!(
+                        (painted_gap - left).abs() <= 1.0,
+                        "{label} {state} {scale}x painted gap {painted_gap} vs left {left}"
+                    );
+                    assert!(
+                        left > CELL_PAD_Y + 2.0,
+                        "{label} {state} {scale}x icon ink left gap {left} did not move past layout inset"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_row_name_ellipsizes_inside_name_column_and_keeps_meta_columns() {
+        let ui_style = UiStyle::builtin();
+        let mut window = window_with_code_entry(true, 620.0, 390.0);
+        let base_columns = compute_layout(&window).columns.unwrap();
+        let index = test_row_indices(&window)[0].1;
+        let long =
+            "a-very-long-folder-name-that-must-truncate-with-ellipsis-inside-the-name-column";
+        window.rows[index].display_name = long.into();
+        let layout = compute_layout(&window);
+        let columns = layout.columns.unwrap();
+        assert_eq!(columns.name_column.width, base_columns.name_column.width);
+        assert_eq!(
+            columns.size_column.unwrap().x,
+            base_columns.size_column.unwrap().x
+        );
+        assert_eq!(
+            columns.modified_column.unwrap().x,
+            base_columns.modified_column.unwrap().x
+        );
+        let list = layout.list.unwrap();
+        let row = row_rect(list, index, window.scroll.offset);
+        let entry = &window.rows[index];
+        let (icon_layout, _) = icon_layout_for(&ui_style, &window, entry);
+        let ink = icon_ink_bounds(&icon_layout);
+        let placement = row_icon_placement(row, ink);
+        let (name_x, name_width, _, name_metrics) = measure_canvas(|canvas| {
+            row_name_layout(
+                canvas,
+                &ui_style,
+                &window,
+                entry,
+                &placement,
+                columns.name_column.right(),
+            )
+        });
+        let natural = text_width(
+            &ui_style,
+            window.style.font_size,
+            long,
+            TextStyleWeight::Normal,
+        );
+        assert!(
+            name_width < natural,
+            "long name shrinks available width name_width={name_width} natural={natural}"
+        );
+        assert!(
+            (name_x + name_metrics.ink_x - (placement.ink_right + placement.visual_pad)).abs()
+                < 1e-6
+        );
+        assert!(name_metrics.logical_width <= name_width + 1.0);
+        assert!((name_x + name_width + CELL_PAD_X - columns.name_column.right()).abs() < 1e-6);
+        let image = render_rgba(&window, 1.0);
+        let split_x = placement.ink_right + placement.visual_pad / 2.0;
+        let mut max_ink = i32::MIN;
+        for y in row.y as i32..row.bottom() as i32 {
+            for x in (split_x.ceil() as i32)..(columns.size_column.unwrap().x as i32) {
+                let px = pixel(&image, x, y);
+                if px.0 > 150 && px.1 > 150 && px.2 > 150 {
+                    max_ink = max_ink.max(x);
+                }
+            }
+        }
+        assert!(
+            max_ink as f64 <= columns.name_column.right() - CELL_PAD_X + 1.0,
+            "ellipsized name stays inside name column max_ink={max_ink}"
+        );
     }
 
     #[test]
