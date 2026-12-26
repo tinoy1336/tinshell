@@ -1561,6 +1561,35 @@ mod tests {
     }
 
     #[test]
+    fn save_as_dialog_wheel_steps_rows_from_raw_logical_delta() {
+        let dir = scratch("save-as-wheel");
+        let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();
+        let images = dir.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        for index in 0..40 {
+            std::fs::write(images.join(format!("row-{index:02}.txt")), b"x").unwrap();
+        }
+        let image = fixture(&images, "shot.png");
+        let id = app.open_resolved(&image);
+        assert!(app.open_save_as_dialog(id));
+        let key = format!("annotate-save-{id}");
+        let wheel = |dy: f64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind: PointerKind::Axis { dx: 0.0, dy },
+            source: tinshell_app::InputSource::Pointer,
+            x: 300.0,
+            y: 200.0,
+        };
+        app.window_event(&key, &wheel(15.0));
+        assert_eq!(app.save_dialogs[0].scroll, 1);
+        app.window_event(&key, &wheel(90.0));
+        assert_eq!(app.save_dialogs[0].scroll, 4);
+        app.window_event(&key, &wheel(-15.0));
+        assert_eq!(app.save_dialogs[0].scroll, 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn colour_dialog_validates_hex_applies_pick_and_cancels() {
         let dir = scratch("colour-dialog");
         let mut app = AnnotateApp::mount(env(&dir), &[]).unwrap();

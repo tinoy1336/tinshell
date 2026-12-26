@@ -2872,6 +2872,9 @@ mod tests {
         ] {
             std::fs::create_dir_all(home.join(name)).unwrap();
         }
+        for index in 0..20 {
+            std::fs::write(home.join(format!("entry-{index:02}.txt")), b"row").unwrap();
+        }
         let mut window = window_for(&paths, &home);
         window.settings.window.default_height = 360.0;
         assert!(
@@ -2904,6 +2907,16 @@ mod tests {
         );
 
         let mut pointer = PortalPointerState::default();
+        let step = max_scroll.min(10.0);
+        let event = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Axis { dx: 0.0, dy: step },
+            source: InputSource::Pointer,
+            x: 40.0,
+            y: layout.places.y + 40.0,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &event));
+        assert_eq!(window.places_scroll, step);
         let event = WindowEvent::Pointer {
             window: WindowId(0),
             kind: PointerKind::Axis { dx: 0.0, dy: 100.0 },
@@ -2913,6 +2926,15 @@ mod tests {
         };
         assert!(handle_pointer(&mut window, &mut pointer, &event));
         assert_eq!(window.places_scroll, max_scroll);
+        let event = WindowEvent::Pointer {
+            window: WindowId(0),
+            kind: PointerKind::Axis { dx: 0.0, dy: 10.0 },
+            source: InputSource::Pointer,
+            x: layout.listing.x + 20.0,
+            y: layout.listing.y + 40.0,
+        };
+        assert!(handle_pointer(&mut window, &mut pointer, &event));
+        assert_eq!(window.scroll_offset, 10.0);
         let scrolled = render_pixels(&window, &ChooserHover::default(), 630.0, 360.0);
         assert_ne!(top.1, scrolled.1);
         let last = window.places.len() - 1;

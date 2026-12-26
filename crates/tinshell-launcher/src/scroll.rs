@@ -29,7 +29,7 @@ pub const ROW_PITCH_FALLBACK_PX: f64 = 44.0;
 
 pub fn wheel_steps(dy: f64, unit: ScrollUnit) -> i32 {
     if unit == ScrollUnit::Wheel {
-        dy.trunc() as i32
+        tinshell_ui::scroll::wheel_rows(dy, ROW_PITCH_FALLBACK_PX)
     } else {
         0
     }
@@ -106,9 +106,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wheel_steps_truncate_and_surface_is_not_a_step() {
+    fn wheel_steps_scale_from_raw_pixels_and_surface_is_not_a_step() {
         assert_eq!(wheel_steps(1.9, ScrollUnit::Wheel), 1);
         assert_eq!(wheel_steps(-1.9, ScrollUnit::Wheel), -1);
+        assert_eq!(wheel_steps(15.0, ScrollUnit::Wheel), 1);
+        assert_eq!(wheel_steps(-15.0, ScrollUnit::Wheel), -1);
+        assert_eq!(wheel_steps(90.0, ScrollUnit::Wheel), 2);
         assert_eq!(wheel_steps(20.0, ScrollUnit::Surface), 0);
         assert_eq!(
             scroll_decision(ScrollUnit::Surface, 20.0, false),

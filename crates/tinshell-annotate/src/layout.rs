@@ -85,8 +85,6 @@ pub const WELL_SWATCH: f64 = 18.0;
 /// Height of the custom colour card button inside the popover.
 pub const CUSTOM_BUTTON_HEIGHT: f64 = 34.0;
 
-/// Tool row scroll step for one wheel notch.
-pub const WHEEL_PAN_PX: f64 = 64.0;
 /// Number of controls in the leading tool group.
 pub const LEADING_COUNT: usize = 11;
 /// Colour history chip count cap.

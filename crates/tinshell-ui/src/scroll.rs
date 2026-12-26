@@ -4,6 +4,20 @@ use tinshell_draw::{Canvas, CornerRadii, Paint, Rect};
 
 use crate::style::UiStyle;
 
+/// Surface logical pixels for one standard wheel notch (v120 / 8).
+pub const WHEEL_NOTCH_PX: f64 = 15.0;
+
+/// Whole rows travelled by a raw surface wheel delta at `row_pitch` logical
+/// pixels per row. Any nonzero delta moves at least one row so one mouse notch
+/// advances a row list, while larger deltas scale with the logical delta.
+pub fn wheel_rows(dy: f64, row_pitch: f64) -> i32 {
+    if dy == 0.0 || !dy.is_finite() || row_pitch <= 0.0 || !row_pitch.is_finite() {
+        return 0;
+    }
+    let rows = (dy.abs() / row_pitch).round().max(1.0) as i32;
+    if dy > 0.0 { rows } else { -rows }
+}
+
 /// Scroll position for a clipped list.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScrollState {
@@ -179,6 +193,22 @@ mod tests {
         assert_eq!(state.visible_range(20.0), (3, 5));
         state.resize(30.0, 40.0);
         assert_eq!(state.offset, 0.0);
+    }
+
+    #[test]
+    fn raw_wheel_delta_same_step_across_scroll_states_and_row_pitches() {
+        let mut list = ScrollState::new(400.0, 100.0);
+        let mut details = ScrollState::new(400.0, 120.0);
+        assert!(list.scroll_by(15.0));
+        assert!(details.scroll_by(15.0));
+        assert_eq!(list.offset, 15.0);
+        assert_eq!(details.offset, 15.0);
+        assert_eq!(wheel_rows(15.0, 44.0), 1);
+        assert_eq!(wheel_rows(15.0, 46.0), 1);
+        assert_eq!(wheel_rows(15.0, 26.0), 1);
+        assert_eq!(wheel_rows(-15.0, 44.0), -1);
+        assert_eq!(wheel_rows(90.0, 44.0), 2);
+        assert_eq!(wheel_rows(0.0, 44.0), 0);
     }
 
     #[test]

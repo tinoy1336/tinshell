@@ -273,10 +273,10 @@ pub fn handle_pointer(
         PointerKind::Axis { dy, .. } if *dy != 0.0 => {
             let layout = ChooserLayout::compute(window);
             if inside(layout.places, *x, *y) {
-                return window.scroll_places_by(*dy * 3.0);
+                return window.scroll_places_by(*dy);
             }
             if inside(layout.listing, *x, *y) {
-                return window.scroll_by(*dy * 3.0);
+                return window.scroll_by(*dy);
             }
             false
         }

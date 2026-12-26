@@ -437,11 +437,10 @@ impl EditorWindow {
         self.hovered = None;
     }
 
-    /// Pan the leading tool row by one wheel notch delta.
+    /// Pan the leading tool row by a raw wheel delta in logical pixels.
     pub fn scroll_tools(&mut self, delta_y: f64, window_width: f64) {
         let (_, max) = crate::layout::clamp_tools_scroll(self.tools_scroll, window_width);
-        self.tools_scroll =
-            (self.tools_scroll + delta_y * crate::layout::WHEEL_PAN_PX).clamp(0.0, max);
+        self.tools_scroll = (self.tools_scroll + delta_y).clamp(0.0, max);
     }
 
     /// Press at a window-local point.
@@ -1472,13 +1471,13 @@ mod tests {
         let (dir, _paths, config, mut state) = set_up("scroll-flash-fail");
         let image = fixture_png(&dir, "shot.png", 30.0, 20.0);
         let mut editor = EditorWindow::new(1, &config, &mut state);
-        editor.scroll_tools(1.0, 520.0);
+        editor.scroll_tools(15.0, 520.0);
+        assert_eq!(editor.tools_scroll, 15.0);
+        editor.scroll_tools(15.0, 520.0);
         assert_eq!(editor.tools_scroll, 19.0);
-        editor.scroll_tools(1.0, 520.0);
-        assert_eq!(editor.tools_scroll, 19.0);
-        editor.scroll_tools(-2.0, 520.0);
+        editor.scroll_tools(-30.0, 520.0);
         assert_eq!(editor.tools_scroll, 0.0);
-        editor.scroll_tools(1.0, 630.0);
+        editor.scroll_tools(15.0, 630.0);
         assert_eq!(editor.tools_scroll, 0.0);
 
         editor.load(Some(&image));

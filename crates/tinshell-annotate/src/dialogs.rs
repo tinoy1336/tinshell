@@ -675,7 +675,7 @@ impl SaveAsDialog {
             PointerKind::Axis { dy, .. } if dy != 0.0 => {
                 let layout = save_layout(self.width, self.height);
                 let visible = (layout.list.height / ROW_HEIGHT).floor().max(1.0) as usize;
-                let step = if dy > 0.0 { 3 } else { -3 };
+                let step = tinshell_ui::scroll::wheel_rows(dy, ROW_HEIGHT) as isize;
                 let next = self.scroll as isize + step;
                 self.scroll = next.max(0) as usize;
                 self.clamp_scroll(visible);

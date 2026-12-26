@@ -37,7 +37,7 @@ impl MediaWindowMode {
 pub const MEDIA_TITLE_STEM: &str = "media";
 
 /// Accumulated scroll delta that advances one zoom step.
-pub const SCROLL_WHEEL_STEP: f64 = 1.0;
+pub const SCROLL_WHEEL_STEP: f64 = tinshell_ui::scroll::WHEEL_NOTCH_PX;
 /// Touchpad smooth scroll step.
 pub const SCROLL_SURFACE_STEP: f64 = 0.15;
 /// Slowest scrub rate.
@@ -1376,9 +1376,10 @@ mod tests {
         state.configure(4.0, 2.0, 1.0);
         state.load(&dir.join("photo.png").to_string_lossy());
         assert_eq!(state.zoom_label(), "fit 100%");
-        assert!(state.apply_scroll(-1.0, false));
+        assert!(!state.apply_scroll(-10.0, false));
+        assert!(state.apply_scroll(-5.0, false));
         assert_eq!(state.zoom_label(), "125%");
-        assert!(state.apply_scroll(1.0, false));
+        assert!(state.apply_scroll(15.0, false));
         assert_eq!(state.zoom_label(), "100%");
         assert!(!state.apply_scroll(-0.05, true));
         assert!(state.apply_scroll(-0.15, true));
