@@ -245,6 +245,7 @@ pub fn band_capture_shape(
     axes: CaptureAxes,
     grow_dir: i8,
     grow_dim: f64,
+    row_offset: f64,
     band_len: f64,
     thickness: f64,
 ) -> CaptureShape {
@@ -254,8 +255,8 @@ pub fn band_capture_shape(
         0.0
     };
     let (x, y) = match axes.grow {
-        Axis::Y => (0.0, flush),
-        Axis::X => (flush, 0.0),
+        Axis::Y => (row_offset, flush),
+        Axis::X => (flush, row_offset),
     };
     CaptureShape::Stadium {
         axis: StadiumAxis::Row,
@@ -331,7 +332,7 @@ mod tests {
 
     #[test]
     fn horizontal_band_stadium_absorbs_the_row_and_clips_corners() {
-        let shape = band_capture_shape(axes(true), -1, 140.0, 114.0, 34.0);
+        let shape = band_capture_shape(axes(true), -1, 140.0, 0.0, 114.0, 34.0);
         let region = compile_capture_region(&[shape], axes(true));
         assert!(region.contains(57.0, 123.0));
         assert!(!region.contains(0.0, 106.0));
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn vertical_band_and_grow_panel_orient_to_the_axes() {
-        let band = band_capture_shape(axes(false), 1, 140.0, 200.0, 34.0);
+        let band = band_capture_shape(axes(false), 1, 140.0, 0.0, 200.0, 34.0);
         let region = compile_capture_region(&[band], axes(false));
         assert!(region.contains(17.0, 100.0));
         assert!(!region.contains(0.5, 0.5));

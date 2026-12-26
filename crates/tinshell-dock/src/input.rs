@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use tinshell_ui::InputSource;
-use tinshell_window::{InputRegion, RectI};
+use tinshell_window::InputRegion;
 
 use crate::config::DockConfig;
 use crate::layout::Axis;
 pub use crate::region::CaptureAxes;
-use crate::region::{CaptureRegion, CaptureShape, compile_capture_region, panel_capture_shape};
+use crate::region::{
+    CaptureRegion, CaptureShape, band_capture_shape, compile_capture_region, panel_capture_shape,
+};
 use crate::row::DockRow;
 
 /// What opened the currently open panel.
@@ -426,45 +428,47 @@ impl SurfaceRouter {
         compile_capture_region(&self.capture_shapes(row, config), self.axes)
     }
 
-    /// Input region for the pill: capture shapes plus the inter-applet gaps so
-    /// gaps swallow pointer and touch events without producing applet hits.
+    /// Painted pill strip span in surface-local row coordinates, matching the
+    /// backdrop renderer so the input band follows the visible capsule.
+    fn strip_span(&self, row: &DockRow, config: &DockConfig) -> (f64, f64) {
+        let icon_size = config.layout.icon_size;
+        let mut start = f64::INFINITY;
+        let mut end = f64::NEG_INFINITY;
+        for entry in row.entries() {
+            if entry.hidden {
+                continue;
+            }
+            let local = entry.slot - self.band_start;
+            start = start.min(local);
+            end = end.max(local + icon_size);
+        }
+        if !start.is_finite() {
+            return (0.0, self.band_len);
+        }
+        let a = start.clamp(0.0, self.band_len);
+        let b = end.clamp(a, self.band_len);
+        (a, b - a)
+    }
+
+    /// Input region for the pill: applet capture shapes plus the full painted
+    /// band, so gaps, disc corners and rounded caps swallow pointer and touch
+    /// events without producing applet hits.
     pub fn input_region(&self, row: &DockRow, config: &DockConfig) -> InputRegion {
         let mut region = self.capture_region(row, config).input_region();
         if self.ghosted {
             return region;
         }
-        let size = config.layout.icon_size;
-        let thickness = size.round() as i32;
-        let height = config.layout.pill_height;
-        let flush = if row.geometry().grow_dir < 0 {
-            (height - size).round() as i32
-        } else {
-            0
-        };
-        let mut spans: Vec<(i32, i32)> = row
-            .entries()
-            .iter()
-            .filter(|entry| Self::entry_visible(entry))
-            .map(|entry| {
-                let start = (entry.slot - self.band_start).round() as i32;
-                (start, start + thickness)
-            })
-            .collect();
-        spans.sort_unstable();
-        for pair in spans.windows(2) {
-            let gap_start = pair[0].1;
-            let gap_end = pair[1].0;
-            if gap_end <= gap_start {
-                continue;
-            }
-            match row.geometry().grow_axis {
-                Axis::Y => {
-                    region.add(RectI::new(gap_start, flush, gap_end - gap_start, thickness));
-                }
-                Axis::X => {
-                    region.add(RectI::new(flush, gap_start, thickness, gap_end - gap_start));
-                }
-            }
+        let (start, len) = self.strip_span(row, config);
+        if len > 0.0 {
+            let shape = band_capture_shape(
+                self.axes,
+                row.geometry().grow_dir,
+                config.layout.pill_height,
+                start,
+                len,
+                config.layout.icon_size,
+            );
+            compile_capture_region(&[shape], self.axes).union_into(&mut region);
         }
         region
     }
@@ -1033,6 +1037,49 @@ mod tests {
         (config, row, router)
     }
 
+    fn oriented_row(position: &str) -> (DockConfig, DockRow, SurfaceRouter) {
+        let config = DockConfig::default();
+        let mut row = DockRow::with_applets(
+            config.clone(),
+            vec!["volume".into(), "wifi".into(), "workspaces".into()],
+            position,
+            OverflowMode::Show,
+            1440.0,
+            900.0,
+        );
+        row.initial_layout();
+        let axes = CaptureAxes::from_geometry(row.geometry());
+        let mut router = SurfaceRouter::new(axes);
+        router.attach(&row, &config, 0.0);
+        (config, row, router)
+    }
+
+    fn row_grow_point(row: &DockRow, row_coord: f64, grow_coord: f64) -> (f64, f64) {
+        match row.geometry().row_axis {
+            Axis::X => (row_coord, grow_coord),
+            Axis::Y => (grow_coord, row_coord),
+        }
+    }
+
+    fn visible_slots(row: &DockRow, router: &SurfaceRouter) -> Vec<(String, f64)> {
+        let mut slots: Vec<(String, f64)> = row
+            .entries()
+            .iter()
+            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+            .map(|entry| (entry.name.clone(), entry.slot - router.band_start))
+            .collect();
+        slots.sort_by(|a, b| a.1.total_cmp(&b.1));
+        slots
+    }
+
+    fn flush_for(row: &DockRow, config: &DockConfig) -> f64 {
+        if row.geometry().grow_dir < 0 {
+            config.layout.pill_height - config.layout.icon_size
+        } else {
+            0.0
+        }
+    }
+
     #[test]
     fn panel_hub_is_single_open_and_reports_origin() {
         let mut hub = PanelHub::new();
@@ -1111,63 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn surface_input_region_absorbs_inter_applet_gaps_without_hits() {
-        let (config, row, router) = row_fixture();
-        let icon_size = config.layout.icon_size;
-        let slot = row.entry("volume").unwrap().slot - router.band_start;
-        let min_slot = row
-            .entries()
-            .iter()
-            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
-            .map(|entry| entry.slot - router.band_start)
-            .fold(f64::INFINITY, f64::min);
-        let gap_x = min_slot + icon_size + config.layout.spacing / 2.0;
-        let cy = config.layout.pill_height - icon_size / 2.0;
-        let (captured_gap, hit_gap) = router.capture_at(&row, &config, gap_x, cy);
-        assert!(!captured_gap);
-        assert_eq!(hit_gap, None);
-        assert!(!router.capture_region(&row, &config).contains(gap_x, cy));
-
-        let input = router.input_region(&row, &config);
-        let gap_ix = gap_x.floor() as i32;
-        let cy_i = cy.floor() as i32;
-        assert!(input.contains(gap_ix, cy_i));
-        assert!(input.contains(gap_ix, (cy - icon_size / 2.0 + 1.0) as i32));
-        assert!(input.contains(gap_ix, (cy + icon_size / 2.0 - 1.0) as i32));
-        assert!(!input.contains(gap_ix, 10));
-        let corner = ((slot + 2.0) as i32, (cy - icon_size / 2.0 + 2.0) as i32);
-        assert!(!input.contains(corner.0, corner.1));
-        assert!(input.contains((slot + icon_size / 2.0) as i32, cy_i));
-
-        let vertical = DockRow::with_applets(
-            config.clone(),
-            vec!["volume".into(), "wifi".into()],
-            "left-middle",
-            OverflowMode::Show,
-            1440.0,
-            900.0,
-        );
-        let mut vertical = vertical;
-        vertical.initial_layout();
-        let axes = CaptureAxes::from_geometry(vertical.geometry());
-        let mut vrouter = SurfaceRouter::new(axes);
-        vrouter.attach(&vertical, &config, 0.0);
-        let v_min = vertical
-            .entries()
-            .iter()
-            .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
-            .map(|entry| entry.slot - vrouter.band_start)
-            .fold(f64::INFINITY, f64::min);
-        let v_gap_y = v_min + icon_size + config.layout.spacing / 2.0;
-        let v_cx = icon_size / 2.0;
-        let (v_captured, v_hit) = vrouter.capture_at(&vertical, &config, v_cx, v_gap_y);
-        assert!(!v_captured);
-        assert_eq!(v_hit, None);
-        let v_input = vrouter.input_region(&vertical, &config);
-        assert!(v_input.contains(v_cx.floor() as i32, v_gap_y.floor() as i32));
-    }
-
-    #[test]
     fn circular_applet_hit_rejects_square_corners_and_gaps() {
         let (config, row, router) = row_fixture();
         let icon_size = config.layout.icon_size;
@@ -1192,6 +1182,340 @@ mod tests {
         assert!(!region.contains(corner.0, corner.1));
         assert!(!input.contains(corner.0.floor() as i32, corner.1.floor() as i32));
         assert!(input.contains(cx.floor() as i32, cy.floor() as i32));
+    }
+
+    #[test]
+    fn pill_input_region_absorbs_gap_corners_across_orientations() {
+        for position in ["bottom-middle", "top-middle", "left-middle", "right-middle"] {
+            let (config, row, router) = oriented_row(position);
+            let icon = config.layout.icon_size;
+            let pill = config.layout.pill_height;
+            let radius = icon / 2.0;
+            let flush = flush_for(&row, &config);
+            let input = router.input_region(&row, &config);
+            let total = router.band_len;
+            let mid_lo = radius.ceil() as i32;
+            let mid_hi = (total - radius).floor() as i32;
+            for row_i in mid_lo..mid_hi {
+                for grow_i in (flush.round() as i32)..((flush + icon).round() as i32) {
+                    let (x, y) = row_grow_point(&row, row_i as f64, grow_i as f64);
+                    assert!(
+                        input.contains(x as i32, y as i32),
+                        "{position}: strip pixel {x},{y} outside input region"
+                    );
+                }
+            }
+            let cy = flush + radius;
+            for row_coord in [1.0, 3.0, radius, total - radius, total - 3.0, total - 1.0] {
+                let (x, y) = row_grow_point(&row, row_coord, cy);
+                assert!(
+                    input.contains(x as i32, y as i32),
+                    "{position}: cap pixel {x},{y} outside input region"
+                );
+            }
+            for offset in [-4.0, 4.0] {
+                let (x, y) = row_grow_point(&row, 3.0, cy + offset);
+                assert!(
+                    input.contains(x as i32, y as i32),
+                    "{position}: cap interior {x},{y} outside input region"
+                );
+            }
+            let (x, y) = row_grow_point(&row, 2.0, flush + 2.0);
+            assert!(
+                !input.contains(x as i32, y as i32),
+                "{position}: square cap corner {x},{y} must stay click-through"
+            );
+            let (x, y) = row_grow_point(
+                &row,
+                total / 2.0,
+                if row.geometry().grow_dir < 0 {
+                    4.0
+                } else {
+                    pill - 4.0
+                },
+            );
+            assert!(
+                !input.contains(x as i32, y as i32),
+                "{position}: backdrop outside strip {x},{y} must stay click-through"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_and_touch_cross_gap_corners_as_no_ops() {
+        for position in ["bottom-middle", "top-middle", "left-middle", "right-middle"] {
+            let (config, row, mut router) = oriented_row(position);
+            let icon = config.layout.icon_size;
+            let radius = icon / 2.0;
+            let flush = flush_for(&row, &config);
+            let slots = visible_slots(&row, &router);
+            let input = router.input_region(&row, &config);
+            let mut now = 10.0;
+            for pair in slots.windows(2) {
+                let gap_start = (pair[0].1 + icon).ceil() as i32;
+                let gap_end = pair[1].1.floor() as i32;
+                assert!(
+                    gap_end > gap_start,
+                    "{position}: missing gap between {pair:?}"
+                );
+                for grow_coord in [
+                    flush,
+                    flush + 1.0,
+                    flush + radius,
+                    flush + icon - 2.0,
+                    flush + icon - 1.0,
+                ] {
+                    for row_i in gap_start..gap_end {
+                        let (x, y) = row_grow_point(&row, row_i as f64, grow_coord);
+                        let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+                        assert!(
+                            input.contains(xi, yi),
+                            "{position}: gap pixel {x},{y} outside input region"
+                        );
+                        assert_eq!(router.hit(&row, &config, x, y), None);
+                        assert_eq!(router.capture_at(&row, &config, x, y), (false, None));
+                        assert!(
+                            router
+                                .route_enter(&row, &config, x, y, InputSource::Pointer, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                        assert!(router.hover_target.is_none());
+                        assert!(
+                            router
+                                .route_press(&row, &config, x, y, InputSource::Pointer, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                        assert!(
+                            router
+                                .route_press(&row, &config, x, y, InputSource::Touch, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                        for source in [InputSource::Pointer, InputSource::Touch] {
+                            let events = router.route_motion(&row, &config, x, y, source, now);
+                            assert!(
+                                events.iter().all(|event| matches!(
+                                    event,
+                                    RouteEvent::Leave(_) | RouteEvent::HoverLeave(_)
+                                )),
+                                "{position}: gap motion at {x},{y} emitted {events:?}"
+                            );
+                            now += 1.0;
+                        }
+                    }
+                }
+            }
+            let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+            for (dr, dg) in [
+                (2.0, 2.0),
+                (icon - 2.0, 2.0),
+                (2.0, icon - 2.0),
+                (icon - 2.0, icon - 2.0),
+            ] {
+                let (x, y) = row_grow_point(&row, wifi_slot + dr, flush + dg);
+                assert!(input.contains(x as i32, y as i32));
+                assert_eq!(router.hit(&row, &config, x, y), None);
+                assert!(
+                    router
+                        .route_enter(&row, &config, x, y, InputSource::Pointer, now)
+                        .is_empty()
+                );
+                now += 1.0;
+                assert!(
+                    router
+                        .route_press(&row, &config, x, y, InputSource::Pointer, now)
+                        .is_empty()
+                );
+                now += 1.0;
+                assert!(
+                    router
+                        .route_press(&row, &config, x, y, InputSource::Touch, now)
+                        .is_empty()
+                );
+                now += 1.0;
+                let events = router.route_motion(&row, &config, x, y, InputSource::Touch, now);
+                assert!(
+                    events.iter().all(|event| matches!(
+                        event,
+                        RouteEvent::Leave(_) | RouteEvent::HoverLeave(_)
+                    )),
+                    "{position}: disc corner motion at {x},{y} emitted {events:?}"
+                );
+                now += 1.0;
+            }
+            let mid_lo = radius.ceil() as i32;
+            let mid_hi = (router.band_len - radius).floor() as i32;
+            for row_i in mid_lo..mid_hi {
+                for grow_coord in [flush + 1.0, flush + icon - 1.0] {
+                    let (x, y) = row_grow_point(&row, row_i as f64, grow_coord);
+                    let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+                    assert!(
+                        input.contains(xi, yi),
+                        "{position}: edge path pixel {x},{y} outside input region"
+                    );
+                    if router.hit(&row, &config, x, y).is_none() {
+                        assert!(
+                            router
+                                .route_enter(&row, &config, x, y, InputSource::Pointer, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                        assert!(
+                            router
+                                .route_press(&row, &config, x, y, InputSource::Pointer, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                        assert!(
+                            router
+                                .route_press(&row, &config, x, y, InputSource::Touch, now)
+                                .is_empty()
+                        );
+                        now += 1.0;
+                    }
+                }
+            }
+            for row_i in 0..(router.band_len.floor() as i32) {
+                let (x, y) = row_grow_point(&row, row_i as f64, flush + radius);
+                assert!(
+                    input.contains(x.floor() as i32, y.floor() as i32),
+                    "{position}: centreline pixel {x},{y} outside input region"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_panel_stadium_and_neighbor_gap_absorb_without_hits() {
+        for position in ["bottom-middle", "left-middle"] {
+            let (config, mut row, mut router) = oriented_row(position);
+            let icon = config.layout.icon_size;
+            let pill = config.layout.pill_height;
+            let radius = icon / 2.0;
+            let flush = flush_for(&row, &config);
+            let slots = visible_slots(&row, &router);
+            let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+            row.set_panel_open("wifi", true);
+            row.set_panel_oh("wifi", pill);
+            router.recompute_band(&row, &config, 100.0);
+            let input = router.input_region(&row, &config);
+            let (x, y) = row_grow_point(&row, wifi_slot + radius, pill / 2.0);
+            assert!(input.contains(x as i32, y as i32));
+            assert_eq!(router.hit(&row, &config, x, y).as_deref(), Some("wifi"));
+            let next_slot = slots
+                .iter()
+                .find(|(name, _)| name == "workspaces")
+                .unwrap()
+                .1;
+            let gap_row = (wifi_slot + icon + next_slot) / 2.0;
+            let (gx, gy) = row_grow_point(&row, gap_row, pill / 2.0);
+            assert!(
+                !input.contains(gx.floor() as i32, gy.floor() as i32),
+                "{position}: panel backdrop outside the strip must stay click-through"
+            );
+            for grow_coord in [flush, flush + radius, flush + icon - 1.0] {
+                let (gx, gy) = row_grow_point(&row, gap_row, grow_coord);
+                assert!(input.contains(gx.floor() as i32, gy.floor() as i32));
+                assert_eq!(router.hit(&row, &config, gx, gy), None);
+                assert!(
+                    router
+                        .route_enter(&row, &config, gx, gy, InputSource::Pointer, 190.0)
+                        .is_empty()
+                );
+                assert!(router.hover_target.is_none());
+                assert!(
+                    router
+                        .route_press(&row, &config, gx, gy, InputSource::Pointer, 200.0)
+                        .is_empty()
+                );
+                assert!(
+                    router
+                        .route_press(&row, &config, gx, gy, InputSource::Touch, 210.0)
+                        .is_empty()
+                );
+                for source in [InputSource::Pointer, InputSource::Touch] {
+                    let events = router.route_motion(&row, &config, gx, gy, source, 220.0);
+                    assert!(events.iter().all(|event| matches!(
+                        event,
+                        RouteEvent::Leave(_) | RouteEvent::HoverLeave(_)
+                    )));
+                }
+            }
+            let (cx, cy) = row_grow_point(&row, next_slot + 2.0, flush + 2.0);
+            assert!(input.contains(cx as i32, cy as i32));
+            assert_eq!(router.hit(&row, &config, cx, cy), None);
+            let far_grow = if row.geometry().grow_dir < 0 {
+                2.0
+            } else {
+                pill - 2.0
+            };
+            let (px, py) = row_grow_point(&row, wifi_slot + 2.0, far_grow);
+            assert!(!input.contains(px as i32, py as i32));
+            assert_eq!(router.hit(&row, &config, px, py), None);
+        }
+    }
+
+    #[test]
+    fn suppressed_and_hidden_slots_are_absorbed_no_ops() {
+        let (config, mut row, mut router) = oriented_row("bottom-middle");
+        let icon = config.layout.icon_size;
+        let radius = icon / 2.0;
+        let flush = flush_for(&row, &config);
+        let slots = visible_slots(&row, &router);
+        let wifi_slot = slots.iter().find(|(name, _)| name == "wifi").unwrap().1;
+        row.entry_mut("wifi").unwrap().suppressed = true;
+        row.entry_mut("wifi").unwrap().appear = 0.5;
+        let input = router.input_region(&row, &config);
+        for (dr, dg) in [
+            (radius, radius),
+            (2.0, 2.0),
+            (icon - 2.0, 2.0),
+            (2.0, icon - 2.0),
+            (icon - 2.0, icon - 2.0),
+        ] {
+            let (x, y) = row_grow_point(&row, wifi_slot + dr, flush + dg);
+            assert!(input.contains(x as i32, y as i32));
+            assert_eq!(router.hit(&row, &config, x, y), None);
+            assert_eq!(router.capture_at(&row, &config, x, y), (false, None));
+            assert!(
+                router
+                    .route_enter(&row, &config, x, y, InputSource::Pointer, 10.0)
+                    .is_empty()
+            );
+            assert!(
+                router
+                    .route_press(&row, &config, x, y, InputSource::Pointer, 20.0)
+                    .is_empty()
+            );
+            assert!(
+                router
+                    .route_press(&row, &config, x, y, InputSource::Touch, 30.0)
+                    .is_empty()
+            );
+        }
+        let workspaces_slot = slots
+            .iter()
+            .find(|(name, _)| name == "workspaces")
+            .unwrap()
+            .1;
+        row.entry_mut("workspaces").unwrap().hidden = true;
+        row.entry_mut("workspaces").unwrap().appear = 0.0;
+        let input = router.input_region(&row, &config);
+        let (x, y) = row_grow_point(&row, workspaces_slot + radius, flush + radius);
+        assert!(input.contains(x as i32, y as i32));
+        assert_eq!(router.hit(&row, &config, x, y), None);
+        assert!(
+            router
+                .route_press(&row, &config, x, y, InputSource::Pointer, 40.0)
+                .is_empty()
+        );
+        assert!(
+            router
+                .route_press(&row, &config, x, y, InputSource::Touch, 50.0)
+                .is_empty()
+        );
     }
 
     #[test]

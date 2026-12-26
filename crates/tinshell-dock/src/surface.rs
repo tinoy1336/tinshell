@@ -353,11 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn input_region_wraps_capture_region_and_absorbs_gaps() {
+    fn input_region_wraps_capture_region() {
         let config = DockConfig::default();
         let mut row = DockRow::with_applets(
             config.clone(),
-            vec!["volume".into(), "wifi".into()],
+            vec!["volume".into()],
             "bottom-middle",
             OverflowMode::Show,
             1440.0,
@@ -372,16 +372,70 @@ mod tests {
         let cx = slot + config.layout.icon_size / 2.0;
         let cy = config.layout.pill_height - config.layout.icon_size / 2.0;
         assert!(region.contains(cx.round() as i32, cy.round() as i32));
-        let gap_x = row
-            .entries()
-            .iter()
-            .map(|entry| entry.slot - router.band_start)
-            .fold(f64::INFINITY, f64::min)
-            + config.layout.icon_size
-            + config.layout.spacing / 2.0;
-        assert!(region.contains(gap_x.floor() as i32, cy.floor() as i32));
         let corner_x = (cx - config.layout.icon_size / 2.0 + 2.0).round() as i32;
         let corner_y = (cy - config.layout.icon_size / 2.0 + 2.0).round() as i32;
         assert!(!region.contains(corner_x, corner_y));
+    }
+
+    #[test]
+    fn surface_input_region_absorbs_gap_corners_for_horizontal_and_vertical_docks() {
+        for position in ["bottom-middle", "left-middle"] {
+            let config = DockConfig::default();
+            let mut row = DockRow::with_applets(
+                config.clone(),
+                vec!["volume".into(), "wifi".into(), "workspaces".into()],
+                position,
+                OverflowMode::Show,
+                1440.0,
+                900.0,
+            );
+            row.initial_layout();
+            let mut router = SurfaceRouter::new(CaptureAxes::from_geometry(row.geometry()));
+            router.attach(&row, &config, 0.0);
+            let icon = config.layout.icon_size;
+            let flush = if row.geometry().grow_dir < 0 {
+                config.layout.pill_height - icon
+            } else {
+                0.0
+            };
+            let mut slots: Vec<f64> = row
+                .entries()
+                .iter()
+                .filter(|entry| !entry.hidden && !entry.suppressed && entry.appear > 0.001)
+                .map(|entry| entry.slot - router.band_start)
+                .collect();
+            slots.sort_by(|a, b| a.total_cmp(b));
+            let gap_row = (slots[0] + icon + slots[1]) / 2.0;
+            let corner_row = slots[1] + 2.0;
+            let point = |row_coord: f64, grow_coord: f64| match row.geometry().row_axis {
+                crate::layout::Axis::X => (row_coord, grow_coord),
+                crate::layout::Axis::Y => (grow_coord, row_coord),
+            };
+            let region = surface_input_region(&router, &row, &config);
+            for (row_coord, grow_coord) in [
+                (gap_row, flush),
+                (gap_row, flush + icon / 2.0),
+                (gap_row, flush + icon - 1.0),
+                (corner_row, flush + 2.0),
+            ] {
+                let (x, y) = point(row_coord, grow_coord);
+                assert!(
+                    region.contains(x.floor() as i32, y.floor() as i32),
+                    "{position}: {x},{y} outside surface input region"
+                );
+                assert_eq!(router.hit(&row, &config, x, y), None);
+            }
+            let (x, y) = point(2.0, flush + 2.0);
+            assert!(!region.contains(x.floor() as i32, y.floor() as i32));
+            let (x, y) = point(
+                router.band_len / 2.0,
+                if row.geometry().grow_dir < 0 {
+                    4.0
+                } else {
+                    config.layout.pill_height - 4.0
+                },
+            );
+            assert!(!region.contains(x.floor() as i32, y.floor() as i32));
+        }
     }
 }

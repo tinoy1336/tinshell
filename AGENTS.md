@@ -1111,12 +1111,13 @@ Dock and applets:
   opens; touch auto-close restarts on touch and selection. The pill layer
   geometry follows the settled visible band so its configured size and
   committed buffer agree. Closed menu and corner layers carry explicit empty
-  input regions. The pill input region is the union of the closed applet discs
-  and open panel stadiums for painted entries plus rectangles spanning the
-  inter-applet gaps; gaps absorb pointer and touch events as no-ops while
-  square corners, invisible reveal entries and backdrop outside the row remain
-  click-through, and pointer, hover, press/release, touch, panel-drag and
-  move-mode drag hit tests use only the circle and stadium geometry. `dock debug
+  input regions. The pill input region is the union of the painted pill strip
+  band with its rounded caps and the open panel stadiums; gaps, disc corners
+  and band caps inside the painted strip absorb pointer and touch events as
+  no-ops while square corners outside the painted strip, invisible reveal
+  entries and backdrop outside the pill remain click-through, and pointer,
+  hover, press/release, touch, panel-drag and move-mode drag hit tests use only
+  the circle and stadium geometry. `dock debug
   focus` reports live mapped, focus and keymode state. Closed menu and corner layers are skipped by per-window dirty tracking;
   fingerprints cover only painted fields of the pill, menu and corner. Opening a
   second panel retires the first with its close animation and re-entry reopens
