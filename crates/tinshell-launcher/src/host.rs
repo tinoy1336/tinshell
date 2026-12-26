@@ -1,8 +1,11 @@
 //! Window input routing for the launcher.
 
-use tinshell_app::{InputSource, KeyModifiers, PointerKind, RuntimeEvent, TouchPhase, WindowEvent};
+use tinshell_app::{
+    AxisSource, InputSource, KeyModifiers, PointerKind, RuntimeEvent, TouchPhase, WindowEvent,
+};
 use tinshell_draw::Point;
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::scroll::ScrollSource;
 
 use crate::app::LauncherApp;
 use crate::scroll::ScrollUnit;
@@ -42,6 +45,15 @@ pub fn map_window_key(keysym: Option<u32>, utf8: Option<&str>) -> Option<Key> {
     }
 }
 
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
+    }
+}
+
 /// Map runtime key modifiers to the UI input modifiers.
 pub fn map_modifiers(modifiers: &KeyModifiers) -> Modifiers {
     Modifiers {
@@ -65,6 +77,20 @@ impl LauncherApp {
 
     /// Route one window event into the launcher window model.
     pub fn handle_window_event(&mut self, event: &WindowEvent) -> bool {
+        if matches!(
+            event,
+            WindowEvent::Key { pressed: true, .. }
+                | WindowEvent::Pointer {
+                    kind: PointerKind::Press(_),
+                    ..
+                }
+                | WindowEvent::Touch {
+                    phase: TouchPhase::Down,
+                    ..
+                }
+        ) {
+            self.window.cancel_flicks();
+        }
         match event {
             WindowEvent::Configure {
                 window,
@@ -192,6 +218,7 @@ impl LauncherApp {
                         if !self.window.visible || *dy == 0.0 {
                             return false;
                         }
+                        self.window.cancel_flicks();
                         let size = self.surface_size;
                         self.window_context(|window, ctx| {
                             window.handle_scroll(
@@ -203,6 +230,32 @@ impl LauncherApp {
                                 ctx.config,
                             )
                         });
+                        true
+                    }
+                    PointerKind::ScrollAxis {
+                        dx,
+                        dy,
+                        source,
+                        stop,
+                        timestamp_ms,
+                    } => {
+                        if !self.window.visible {
+                            return false;
+                        }
+                        let source = map_axis_source(*source);
+                        let size = self.surface_size;
+                        self.window.anim_clock_ms = *timestamp_ms;
+                        self.window.touchpad_scroll(
+                            point,
+                            *dx,
+                            *dy,
+                            source,
+                            *stop,
+                            *timestamp_ms,
+                            size.0,
+                            size.1,
+                            &self.config,
+                        );
                         true
                     }
                     _ => false,
@@ -604,6 +657,137 @@ mod integration_tests {
         });
         assert_eq!(app.window.selected, 2);
         assert!(app.window.input.text().is_empty());
+    }
+
+    #[test]
+    fn touchpad_flick_advances_launcher_rows_and_wheel_cancels_glide() {
+        let fixture = Fixture::new("flick-scroll");
+        let (mut app, _) = fixture.app("flick-scroll");
+        app.show();
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 620,
+            height: 420,
+        });
+        app.window.results = (0..20)
+            .map(|index| {
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Copy(format!("copy {index}")))
+            })
+            .collect();
+        app.window.selected = 0;
+        let list = app.window.layout(620.0, 420.0, &app.config).list;
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: InputSource::Pointer,
+            x: list.x + 5.0,
+            y: list.y + 5.0,
+        };
+        app.handle_window_event(&touchpad(50.0, false, 100));
+        app.handle_window_event(&touchpad(50.0, false, 116));
+        let immediate = app.window.selected;
+        assert!(immediate >= 2, "immediate {immediate}");
+        app.handle_window_event(&touchpad(0.0, true, 132));
+        app.tick(148);
+        let glided = app.window.selected;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        let held = glided;
+        app.handle_window_event(&WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::Axis { dx: 0.0, dy: 15.0 },
+            source: InputSource::Pointer,
+            x: list.x + 5.0,
+            y: list.y + 5.0,
+        });
+        let stepped = app.window.selected;
+        assert_ne!(stepped, held);
+        app.tick(164);
+        assert_eq!(app.window.selected, stepped);
+    }
+
+    #[test]
+    fn touchpad_fractional_drag_tracks_during_gesture_and_coasts_smoothly() {
+        let fixture = Fixture::new("flick-timeline");
+        let (mut app, _) = fixture.app("flick-timeline");
+        app.show();
+        app.handle_window_event(&WindowEvent::Configure {
+            window: WindowId(1),
+            width: 620,
+            height: 420,
+        });
+        app.window.results = (0..30)
+            .map(|index| {
+                LauncherRow::new(
+                    format!("row:{index}"),
+                    format!("Row {index}"),
+                    RowCategory::App,
+                )
+                .action(RowAction::Copy(format!("copy {index}")))
+            })
+            .collect();
+        app.window.selected = 0;
+        let list = app.window.layout(620.0, 420.0, &app.config).list;
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: WindowId(1),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: InputSource::Pointer,
+            x: list.x + 5.0,
+            y: list.y + 5.0,
+        };
+        let frame_delta = 2.5;
+        app.handle_window_event(&touchpad(frame_delta, false, 1_000));
+        assert_eq!(app.window.flick_list_px, frame_delta);
+        assert_eq!(app.window.selected, 0);
+        let mut timestamp = 1_016u64;
+        for _ in 1..24 {
+            app.handle_window_event(&touchpad(frame_delta, false, timestamp));
+            timestamp += 16;
+        }
+        let during_gesture = app.window.selected;
+        assert!(
+            during_gesture > 0,
+            "launcher did not step rows during the drag"
+        );
+        let residual = app.window.flick_list_px;
+        assert!(residual > 0.0 && residual < 100.0);
+        let release = timestamp + 8;
+        app.handle_window_event(&touchpad(0.0, true, release));
+        assert_eq!(app.window.selected, during_gesture);
+        assert_eq!(app.window.flick_list_px, residual);
+        app.tick(release);
+        let mut now = release;
+        for _ in 0..300 {
+            let Some(deadline) = app.next_deadline_ms() else {
+                break;
+            };
+            if deadline > now + 5_000 {
+                break;
+            }
+            now = deadline.max(now + 1);
+            app.tick(now);
+        }
+        assert!(
+            app.window.selected > during_gesture,
+            "launcher did not coast from release velocity"
+        );
+        assert!(!app.window.flick_list.is_active());
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub struct NotificationsApp {
     pub persistence: Box<dyn NotificationPersistence>,
     pub centre_visible: bool,
     pub centre: CentreState,
+    pub centre_flick: tinshell_ui::scroll::FlickScroll,
+    pub flick_clock_ms: u64,
     pub popups: PopupSurfaceState,
     pub popup_surface_width: f64,
     pub popup_surface_height: f64,
@@ -239,6 +241,8 @@ impl NotificationsApp {
             persistence,
             centre_visible: false,
             centre,
+            centre_flick: tinshell_ui::scroll::FlickScroll::new(),
+            flick_clock_ms: 0,
             popups: PopupSurfaceState::new(),
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
@@ -268,6 +272,8 @@ impl NotificationsApp {
             persistence,
             centre_visible: false,
             centre: CentreState::new(style.grouping_enabled),
+            centre_flick: tinshell_ui::scroll::FlickScroll::new(),
+            flick_clock_ms: 0,
             popups: PopupSurfaceState::new(),
             popup_surface_width: 1280.0,
             popup_surface_height: 800.0,
@@ -368,9 +374,18 @@ impl NotificationsApp {
 
     /// Earliest app deadline in runtime monotonic milliseconds for host wakeups.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        let offset = self.wall_offset_ms?;
-        self.next_deadline_wall_ms()
-            .map(|deadline| wall_deadline_to_monotonic(deadline, offset))
+        let wall = self.wall_offset_ms.and_then(|offset| {
+            self.next_deadline_wall_ms()
+                .map(|deadline| wall_deadline_to_monotonic(deadline, offset))
+        });
+        let flick = self
+            .centre_flick
+            .next_deadline_ms(self.flick_clock_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(self.flick_clock_ms as f64) as u64);
+        match (wall, flick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Run one service tick at an explicit runtime monotonic and wall clock.
@@ -379,6 +394,9 @@ impl NotificationsApp {
     pub fn service_tick_at(&mut self, runtime_now_ms: u64, wall_now_ms: i64) {
         let runtime_ms = i64::try_from(runtime_now_ms).unwrap_or(i64::MAX);
         self.wall_offset_ms = Some(wall_now_ms.saturating_sub(runtime_ms));
+        self.flick_clock_ms = runtime_now_ms;
+        self.centre
+            .advance_flick(&mut self.centre_flick, runtime_now_ms as f64);
         let _ = self.expire_due(wall_now_ms);
     }
 
@@ -526,6 +544,7 @@ impl NotificationsApp {
         self.centre_visible = true;
         self.centre.visible = true;
         self.centre_touch = None;
+        self.centre_flick.cancel();
         self.sync_centre(now_ms());
         self.sync_popups(now_ms());
     }
@@ -535,6 +554,7 @@ impl NotificationsApp {
         self.centre.visible = false;
         self.centre.clear_retained_height();
         self.centre_touch = None;
+        self.centre_flick.cancel();
     }
 
     /// Refresh centre groups, geometry and scroll bounds from the history.
@@ -758,6 +778,15 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn map_axis_source(source: tinshell_app::AxisSource) -> tinshell_ui::scroll::ScrollSource {
+    match source {
+        tinshell_app::AxisSource::Wheel => tinshell_ui::scroll::ScrollSource::Wheel,
+        tinshell_app::AxisSource::Finger => tinshell_ui::scroll::ScrollSource::Finger,
+        tinshell_app::AxisSource::Continuous => tinshell_ui::scroll::ScrollSource::Continuous,
+        tinshell_app::AxisSource::Unknown => tinshell_ui::scroll::ScrollSource::Unknown,
+    }
+}
+
 fn wall_deadline_to_monotonic(deadline_ms: u64, wall_offset_ms: i64) -> u64 {
     let mapped = i128::from(deadline_ms) - i128::from(wall_offset_ms);
     mapped.clamp(0, i128::from(u64::MAX)) as u64
@@ -961,6 +990,20 @@ impl WindowApplication for NotificationsApp {
 
 impl NotificationsApp {
     fn handle_centre_window_event(&mut self, event: &WindowEvent) {
+        if matches!(
+            event,
+            WindowEvent::Key { pressed: true, .. }
+                | WindowEvent::Pointer {
+                    kind: PointerKind::Press(_),
+                    ..
+                }
+                | WindowEvent::Touch {
+                    phase: tinshell_app::TouchPhase::Down,
+                    ..
+                }
+        ) {
+            self.centre_flick.cancel();
+        }
         match event {
             WindowEvent::Configure { .. } => {}
             WindowEvent::Close(_) => self.hide_centre(),
@@ -988,7 +1031,29 @@ impl NotificationsApp {
                     self.apply_centre_action(action);
                 }
                 PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+                    self.centre_flick.input(
+                        0.0,
+                        *dy,
+                        tinshell_ui::scroll::ScrollSource::Wheel,
+                        false,
+                        self.flick_clock_ms,
+                    );
                     let _ = self.centre.scroll_frame_by(*dy);
+                }
+                PointerKind::ScrollAxis {
+                    dx,
+                    dy,
+                    source,
+                    stop,
+                    timestamp_ms,
+                } => {
+                    self.flick_clock_ms = *timestamp_ms;
+                    let source = map_axis_source(*source);
+                    self.centre_flick
+                        .input(*dx, *dy, source, *stop, *timestamp_ms);
+                    if *dy != 0.0 {
+                        let _ = self.centre.scroll_frame_by(*dy);
+                    }
                 }
                 PointerKind::Release(_) | PointerKind::Press(_) | PointerKind::Axis { .. } => {}
             },
@@ -1042,7 +1107,9 @@ impl NotificationsApp {
                 PointerKind::Release(button) if *button == 0x110 => {
                     self.popup_pointer_release(*x, *y);
                 }
-                PointerKind::Release(_) | PointerKind::Axis { .. } => {}
+                PointerKind::Release(_)
+                | PointerKind::Axis { .. }
+                | PointerKind::ScrollAxis { .. } => {}
             },
             WindowEvent::Touch { phase, x, y, .. } => match phase {
                 tinshell_app::TouchPhase::Down => self.popup_pointer_press(0x110, *x, *y),

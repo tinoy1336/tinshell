@@ -7,6 +7,334 @@ use crate::style::UiStyle;
 /// Surface logical pixels for one standard wheel notch (v120 / 8).
 pub const WHEEL_NOTCH_PX: f64 = 15.0;
 
+/// Device source for a scroll axis event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScrollSource {
+    #[default]
+    Unknown,
+    Wheel,
+    Finger,
+    Continuous,
+}
+
+impl ScrollSource {
+    /// Finger and continuous sources carry touchpad-style pixel deltas that
+    /// can build kinetic velocity. Wheel and unknown sources stay stepwise.
+    pub fn is_touchpad(self) -> bool {
+        matches!(self, Self::Finger | Self::Continuous)
+    }
+}
+
+/// Kinetic velocity time constant in milliseconds. GTK kinetic scrolling uses
+/// `DECELERATION_FRICTION` 4 per second (`dv/dt = -4 v`), so tau is 250 ms.
+pub const FLICK_DECAY_TAU_MS: f64 = 250.0;
+/// Velocity magnitude at which a coasting flick settles and stops.
+pub const FLICK_STOP_VELOCITY: f64 = 0.02;
+/// Minimum release velocity that starts a kinetic glide.
+pub const FLICK_START_VELOCITY: f64 = 0.04;
+/// Upper velocity cap in logical pixels per millisecond.
+pub const FLICK_MAX_VELOCITY: f64 = 6.0;
+/// Recent sample window used for the least-squares velocity fit, matching the
+/// Android VelocityTracker horizon.
+pub const FLICK_SAMPLE_HORIZON_MS: f64 = 100.0;
+/// Pause before release that discards stale velocity, matching the Android
+/// VelocityTracker stopped-pointer assumption.
+pub const FLICK_RELEASE_STOPPED_MS: f64 = 40.0;
+/// Silence after the last touchpad sample before release when no axis-stop
+/// event arrives, matching the stopped-pointer assumption.
+pub const FLICK_GESTURE_IDLE_MS: f64 = FLICK_RELEASE_STOPPED_MS;
+/// Nominal frame interval used when a gesture has only one timed sample.
+pub const FLICK_NOMINAL_FRAME_MS: f64 = 16.0;
+/// Maximum retained samples in the velocity window.
+pub const FLICK_MAX_SAMPLES: usize = 24;
+/// Default frame cadence used when a caller passes no valid framerate.
+pub const FLICK_DEFAULT_FRAMERATE: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct FlickSample {
+    t: f64,
+    x: f64,
+    y: f64,
+}
+
+/// Touchpad velocity tracker and kinetic glide state for one scroll surface.
+///
+/// Wheel events cancel any glide and never build velocity, keeping discrete
+/// notches stepwise. Touchpad samples accumulate positions over a short recent
+/// window and fit velocity by least squares, so frame batching jitter does not
+/// inflate release speed. On release the glide starts from that fitted
+/// velocity with exponential friction `dv/dt = -4 v` (GTK) and runs to the
+/// stop threshold on frame deadlines.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlickScroll {
+    samples: Vec<FlickSample>,
+    velocity_x: f64,
+    velocity_y: f64,
+    sampling: bool,
+    last_sample_ms: Option<f64>,
+    last_input_ms: f64,
+    coasting: bool,
+    last_tick_ms: f64,
+}
+
+impl FlickScroll {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn velocity(&self) -> (f64, f64) {
+        (self.velocity_x, self.velocity_y)
+    }
+
+    pub fn is_coasting(&self) -> bool {
+        self.coasting
+    }
+
+    pub fn is_sampling(&self) -> bool {
+        self.sampling
+    }
+
+    /// True while a gesture may produce motion or a glide is still active.
+    pub fn is_active(&self) -> bool {
+        self.coasting
+            || (self.sampling && (self.velocity_x.hypot(self.velocity_y) >= FLICK_START_VELOCITY))
+    }
+
+    /// Drop all velocity sampling and glide state.
+    pub fn cancel(&mut self) {
+        self.samples.clear();
+        self.velocity_x = 0.0;
+        self.velocity_y = 0.0;
+        self.sampling = false;
+        self.last_sample_ms = None;
+        self.last_input_ms = 0.0;
+        self.coasting = false;
+        self.last_tick_ms = 0.0;
+    }
+
+    /// Record one axis event. Non-touchpad sources cancel the glide and leave
+    /// the raw delta to the caller as a discrete step. Touchpad deltas update
+    /// the fitted velocity, and a stop event or idle deadline releases the
+    /// glide from the current velocity without an extra step.
+    pub fn input(&mut self, dx: f64, dy: f64, source: ScrollSource, stop: bool, timestamp_ms: u64) {
+        let now = timestamp_ms as f64;
+        if !source.is_touchpad() {
+            self.cancel();
+            return;
+        }
+        if stop {
+            if !self.sampling && dx == 0.0 && dy == 0.0 {
+                self.cancel();
+                return;
+            }
+            if self.coasting {
+                self.coasting = false;
+                self.velocity_x = 0.0;
+                self.velocity_y = 0.0;
+            }
+            if dx != 0.0 || dy != 0.0 {
+                self.sample(dx, dy, now);
+            }
+            self.finish_gesture(now, true);
+            return;
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        if self.coasting {
+            self.coasting = false;
+            self.velocity_x = 0.0;
+            self.velocity_y = 0.0;
+            self.sampling = false;
+            self.samples.clear();
+        }
+        self.sample(dx, dy, now);
+    }
+
+    fn sample(&mut self, dx: f64, dy: f64, now_ms: f64) {
+        let continuing = self.sampling
+            && self
+                .last_sample_ms
+                .is_some_and(|last| now_ms >= last && now_ms - last <= FLICK_SAMPLE_HORIZON_MS)
+            && (now_ms - self.last_input_ms) <= FLICK_SAMPLE_HORIZON_MS;
+        if !continuing {
+            self.samples.clear();
+        }
+        match self.samples.last_mut() {
+            Some(last) if now_ms <= last.t => {
+                last.x += dx;
+                last.y += dy;
+            }
+            _ => {
+                let (px, py) = self
+                    .samples
+                    .last()
+                    .map_or((0.0, 0.0), |last| (last.x, last.y));
+                self.samples.push(FlickSample {
+                    t: now_ms,
+                    x: px + dx,
+                    y: py + dy,
+                });
+            }
+        }
+        while self.samples.len() > FLICK_MAX_SAMPLES {
+            self.samples.remove(0);
+        }
+        let newest = self.samples.last().map_or(now_ms, |last| last.t);
+        while self.samples.len() > 2 && newest - self.samples[0].t > FLICK_SAMPLE_HORIZON_MS {
+            self.samples.remove(0);
+        }
+        let (velocity_x, velocity_y) = self.fit_velocity();
+        self.velocity_x = velocity_x;
+        self.velocity_y = velocity_y;
+        self.clamp_velocity();
+        self.sampling = true;
+        self.last_sample_ms = Some(now_ms);
+        self.last_input_ms = now_ms;
+    }
+
+    fn fit_velocity(&self) -> (f64, f64) {
+        match self.samples.as_slice() {
+            [] => (0.0, 0.0),
+            [only] => (
+                only.x / FLICK_NOMINAL_FRAME_MS,
+                only.y / FLICK_NOMINAL_FRAME_MS,
+            ),
+            samples => {
+                let count = samples.len() as f64;
+                let mean_t = samples.iter().map(|sample| sample.t).sum::<f64>() / count;
+                let mean_x = samples.iter().map(|sample| sample.x).sum::<f64>() / count;
+                let mean_y = samples.iter().map(|sample| sample.y).sum::<f64>() / count;
+                let mut numerator_x = 0.0;
+                let mut numerator_y = 0.0;
+                let mut denominator = 0.0;
+                for sample in samples {
+                    let dt = sample.t - mean_t;
+                    denominator += dt * dt;
+                    numerator_x += dt * (sample.x - mean_x);
+                    numerator_y += dt * (sample.y - mean_y);
+                }
+                if denominator <= f64::EPSILON {
+                    (0.0, 0.0)
+                } else {
+                    (numerator_x / denominator, numerator_y / denominator)
+                }
+            }
+        }
+    }
+
+    fn clamp_velocity(&mut self) {
+        let speed = self.velocity_x.hypot(self.velocity_y);
+        if speed > FLICK_MAX_VELOCITY {
+            let scale = FLICK_MAX_VELOCITY / speed;
+            self.velocity_x *= scale;
+            self.velocity_y *= scale;
+        }
+    }
+
+    fn finish_gesture(&mut self, now_ms: f64, require_fresh: bool) {
+        self.sampling = false;
+        self.last_sample_ms = None;
+        let stale = require_fresh
+            && self
+                .samples
+                .last()
+                .is_none_or(|last| now_ms - last.t >= FLICK_RELEASE_STOPPED_MS);
+        if stale {
+            self.velocity_x = 0.0;
+            self.velocity_y = 0.0;
+        }
+        self.samples.clear();
+        let speed = self.velocity_x.hypot(self.velocity_y);
+        if speed >= FLICK_START_VELOCITY {
+            self.clamp_velocity();
+            self.coasting = true;
+            self.last_tick_ms = now_ms;
+        } else {
+            self.velocity_x = 0.0;
+            self.velocity_y = 0.0;
+            self.coasting = false;
+        }
+    }
+
+    /// Next deadline for a pending gesture release or coasting frame.
+    pub fn next_deadline_ms(&self, now_ms: f64, framerate: f64) -> Option<f64> {
+        let mut next: Option<f64> = None;
+        let mut consider = |candidate: f64| {
+            if candidate.is_finite() {
+                next = Some(match next {
+                    Some(current) => current.min(candidate),
+                    None => candidate,
+                });
+            }
+        };
+        if self.sampling && self.velocity_x.hypot(self.velocity_y) >= FLICK_START_VELOCITY {
+            consider(self.last_input_ms + FLICK_GESTURE_IDLE_MS);
+        }
+        if self.coasting {
+            let interval = if framerate.is_finite() && framerate > 0.0 {
+                1000.0 / framerate
+            } else {
+                1000.0 / FLICK_DEFAULT_FRAMERATE
+            };
+            let elapsed = (now_ms - self.last_tick_ms).max(0.0);
+            let frames = (elapsed / interval).floor() + 1.0;
+            consider(self.last_tick_ms + frames * interval);
+        }
+        next
+    }
+
+    /// Advance a coasting glide to `now_ms` and hand requested deltas to
+    /// `apply`, which returns the deltas actually applied after clamping.
+    /// A clipped axis stops so a fling never sticks at a boundary.
+    pub fn advance(&mut self, now_ms: f64, mut apply: impl FnMut(f64, f64) -> (f64, f64)) -> bool {
+        if self.sampling && now_ms >= self.last_input_ms + FLICK_GESTURE_IDLE_MS {
+            let released = self.last_input_ms + FLICK_GESTURE_IDLE_MS;
+            self.finish_gesture(released, false);
+            self.last_tick_ms = released;
+        }
+        if !self.coasting {
+            return false;
+        }
+        let dt = (now_ms - self.last_tick_ms).max(0.0);
+        if dt <= 0.0 {
+            return false;
+        }
+        let decay = (-dt / FLICK_DECAY_TAU_MS).exp();
+        let dx = self.velocity_x * FLICK_DECAY_TAU_MS * (1.0 - decay);
+        let dy = self.velocity_y * FLICK_DECAY_TAU_MS * (1.0 - decay);
+        let (applied_x, applied_y) = apply(dx, dy);
+        let stopped_x =
+            dx != 0.0 && (applied_x.signum() != dx.signum() || applied_x.abs() + 1e-6 < dx.abs());
+        let stopped_y =
+            dy != 0.0 && (applied_y.signum() != dy.signum() || applied_y.abs() + 1e-6 < dy.abs());
+        if stopped_x {
+            self.velocity_x = 0.0;
+        }
+        if stopped_y {
+            self.velocity_y = 0.0;
+        }
+        self.velocity_x *= decay;
+        self.velocity_y *= decay;
+        if self.velocity_x.hypot(self.velocity_y) < FLICK_STOP_VELOCITY {
+            self.velocity_x = 0.0;
+            self.velocity_y = 0.0;
+            self.coasting = false;
+        }
+        self.last_tick_ms = now_ms;
+        applied_x != 0.0 || applied_y != 0.0
+    }
+
+    /// Apply one coasting frame to a vertical [`ScrollState`].
+    pub fn advance_scroll_state(&mut self, state: &mut ScrollState, now_ms: f64) -> bool {
+        self.advance(now_ms, |_dx, dy| {
+            let before = state.offset;
+            state.scroll_by(dy);
+            (0.0, state.offset - before)
+        })
+    }
+}
+
 /// Whole rows travelled by a raw surface wheel delta at `row_pitch` logical
 /// pixels per row. Any nonzero delta moves at least one row so one mouse notch
 /// advances a row list, while larger deltas scale with the logical delta.
@@ -1211,6 +1539,273 @@ mod tests {
             assert_eq!(left.3, 0, "no wider rectangle or wash left of strip");
             assert_eq!(right.3, 0, "no wider rectangle or track right of strip");
         }
+    }
+
+    #[test]
+    fn flick_velocity_samples_decays_and_settles() {
+        let mut flick = FlickScroll::new();
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 100);
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 116);
+        let (vx, vy) = flick.velocity();
+        assert_eq!(vx, 0.0);
+        assert!(vy > 0.5 && vy <= 1.2, "vy {vy}");
+        assert!(!flick.is_coasting());
+        assert_eq!(flick.next_deadline_ms(120.0, 60.0), Some(156.0));
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, 124);
+        assert!(flick.is_coasting());
+        let first = flick.next_deadline_ms(124.0, 60.0).unwrap();
+        assert!(first > 124.0 && first <= 142.0);
+        let mut now = 124.0;
+        let mut total = 0.0;
+        let mut frames = 0;
+        while flick.is_coasting() && frames < 500 {
+            now = flick.next_deadline_ms(now, 60.0).unwrap_or(now + 16.0);
+            let moved = flick.advance(now, |_dx, dy| {
+                total += dy;
+                (0.0, dy)
+            });
+            if moved {
+                frames += 1;
+            }
+        }
+        assert!(!flick.is_coasting());
+        assert!(frames > 2 && frames < 200, "frames {frames}");
+        assert!(total > 20.0 && total < 1000.0, "total {total}");
+        assert_eq!(flick.next_deadline_ms(now, 60.0), None);
+    }
+
+    #[test]
+    fn flick_wheel_stays_stepwise_and_cancels_touchpad_glide() {
+        let mut flick = FlickScroll::new();
+        flick.input(0.0, 20.0, ScrollSource::Wheel, false, 100);
+        assert!(!flick.is_active());
+        assert_eq!(flick.velocity(), (0.0, 0.0));
+        assert_eq!(flick.next_deadline_ms(100.0, 60.0), None);
+
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 200);
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, 216);
+        assert!(flick.is_coasting());
+        flick.input(0.0, 15.0, ScrollSource::Wheel, false, 220);
+        assert!(!flick.is_active());
+        assert_eq!(flick.next_deadline_ms(220.0, 60.0), None);
+
+        flick.input(0.0, 16.0, ScrollSource::Continuous, false, 300);
+        flick.input(0.0, 0.0, ScrollSource::Continuous, true, 316);
+        assert!(flick.is_coasting());
+        flick.input(0.0, 8.0, ScrollSource::Finger, false, 324);
+        assert!(!flick.is_coasting());
+        assert!(flick.is_sampling());
+    }
+
+    #[test]
+    fn flick_clamps_stops_axis_and_cancel_clears_state() {
+        let mut flick = FlickScroll::new();
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 0);
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, 16);
+        assert!(flick.is_coasting());
+        let moved = flick.advance(32.0, |_dx, _dy| (0.0, 0.0));
+        assert!(!moved);
+        assert!(!flick.is_coasting(), "clipped axis stops the glide");
+
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 100);
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, 116);
+        assert!(flick.is_coasting());
+        flick.cancel();
+        assert!(!flick.is_active());
+        assert_eq!(flick.velocity(), (0.0, 0.0));
+        assert_eq!(flick.next_deadline_ms(132.0, 60.0), None);
+    }
+
+    #[test]
+    fn flick_idle_release_and_scroll_state_advance_clamp() {
+        let mut flick = FlickScroll::new();
+        flick.input(0.0, 16.0, ScrollSource::Finger, false, 0);
+        assert!(flick.is_sampling());
+        assert_eq!(flick.next_deadline_ms(10.0, 60.0), Some(40.0));
+        let mut state = ScrollState::new(100.0, 50.0);
+        let before = state.offset;
+        assert!(!flick.advance_scroll_state(&mut state, 40.0));
+        assert!(flick.is_coasting(), "idle deadline releases the gesture");
+        let mut now = 40.0;
+        while flick.is_coasting() && now < 4000.0 {
+            now = flick.next_deadline_ms(now, 60.0).unwrap_or(now + 16.0);
+            flick.advance_scroll_state(&mut state, now);
+        }
+        assert!(state.offset > before);
+        assert!(state.offset <= state.max_offset());
+    }
+
+    fn apply_direct(offset: &mut f64, dy: f64) -> f64 {
+        *offset += dy;
+        dy
+    }
+
+    /// Feed a 60 Hz touchpad drag through the engine while the caller applies
+    /// each raw delta directly.
+    fn drag_gesture(flick: &mut FlickScroll, frame_dy: f64, frames: usize) -> (f64, Vec<f64>, u64) {
+        let mut offset = 0.0;
+        let mut direct = Vec::with_capacity(frames);
+        let mut timestamp = 1_000u64;
+        for _ in 0..frames {
+            flick.input(0.0, frame_dy, ScrollSource::Finger, false, timestamp);
+            assert!(!flick.is_coasting(), "drag must not coast before release");
+            direct.push(apply_direct(&mut offset, frame_dy));
+            timestamp += 16;
+        }
+        let release = timestamp + 8;
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, release);
+        (offset, direct, release)
+    }
+
+    fn coast_frames(
+        flick: &mut FlickScroll,
+        offset: &mut f64,
+        release_ms: u64,
+        limit: usize,
+    ) -> Vec<f64> {
+        let mut now = release_ms as f64;
+        let mut steps = Vec::new();
+        while flick.is_coasting() && steps.len() < limit {
+            now = flick.next_deadline_ms(now, 60.0).unwrap_or(now + 16.0);
+            let before = *offset;
+            flick.advance(now, |_dx, dy| {
+                let applied = apply_direct(offset, dy);
+                (0.0, applied)
+            });
+            steps.push(*offset - before);
+        }
+        steps
+    }
+
+    #[test]
+    fn flick_drag_follows_raw_deltas_and_release_continuity_decays_monotonically() {
+        let mut flick = FlickScroll::new();
+        let (mut offset, direct, release) = drag_gesture(&mut flick, 8.0, 12);
+        assert_eq!(direct, vec![8.0; 12]);
+        assert!((offset - 96.0).abs() < 1e-9);
+        let (vx, vy) = flick.velocity();
+        assert_eq!(vx, 0.0);
+        assert!((vy - 0.5).abs() < 0.08, "release velocity {vy}");
+        assert!(!flick.advance(release as f64, |_dx, dy| (0.0, dy)));
+        let steps = coast_frames(&mut flick, &mut offset, release, 400);
+        assert!(steps.len() > 10, "coast settled too fast: {steps:?}");
+        let last_finger_velocity = *direct.last().unwrap() / 16.0;
+        let per_frame = last_finger_velocity * (1000.0 / FLICK_DEFAULT_FRAMERATE);
+        assert!(
+            steps[0] > 0.0 && steps[0] <= per_frame + 1e-6,
+            "first post-lift step {} exceeds finger velocity {per_frame} per frame",
+            steps[0]
+        );
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-9,
+                "coast accelerated after lift: {pair:?}"
+            );
+        }
+        assert!(steps.last().copied().unwrap_or(0.0) > 0.0);
+        assert!(!flick.is_coasting());
+        assert!(!flick.is_active());
+        let travel = offset - 96.0;
+        assert!(travel > 50.0 && travel < 300.0, "coast travel {travel}");
+    }
+
+    #[test]
+    fn flick_fast_fling_travels_farther_and_longer_than_slow_drag() {
+        let mut fast = FlickScroll::new();
+        let (mut fast_offset, _, fast_release) = drag_gesture(&mut fast, 12.0, 10);
+        let fast_steps = coast_frames(&mut fast, &mut fast_offset, fast_release, 400);
+        let mut slow = FlickScroll::new();
+        let (mut slow_offset, _, slow_release) = drag_gesture(&mut slow, 1.5, 10);
+        let slow_steps = coast_frames(&mut slow, &mut slow_offset, slow_release, 400);
+        let fast_travel = fast_offset - 120.0;
+        let slow_travel = slow_offset - 15.0;
+        assert!(
+            fast_travel > slow_travel * 3.0,
+            "fast {fast_travel} slow {slow_travel}"
+        );
+        assert!(
+            fast_steps.len() > slow_steps.len() + 5,
+            "fast frames {} slow frames {}",
+            fast_steps.len(),
+            slow_steps.len()
+        );
+
+        let mut crawl = FlickScroll::new();
+        let (mut crawl_offset, _, crawl_release) = drag_gesture(&mut crawl, 0.4, 8);
+        let crawl_steps = coast_frames(&mut crawl, &mut crawl_offset, crawl_release, 100);
+        assert!(crawl_steps.is_empty(), "slow drag coasted: {crawl_steps:?}");
+        assert!((crawl_offset - 3.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flick_new_touch_reversal_cancels_glide_and_stale_release_does_not_fling() {
+        let mut flick = FlickScroll::new();
+        let (mut offset, _, release) = drag_gesture(&mut flick, 8.0, 8);
+        assert!(flick.is_coasting());
+        let now = release as f64;
+        flick.advance(now + 16.0, |_dx, dy| {
+            offset += dy;
+            (0.0, dy)
+        });
+        let before = offset;
+        flick.input(0.0, -6.0, ScrollSource::Finger, false, release + 24);
+        assert!(!flick.is_coasting(), "new touch cancels the prior glide");
+        assert!(flick.is_sampling());
+        offset += -6.0;
+        assert!(flick.velocity().1 < 0.0, "reversal flips velocity");
+        assert!(!flick.advance(now + 40.0, |_dx, dy| (0.0, dy)));
+        assert!((offset - (before - 6.0)).abs() < 1e-9);
+
+        let mut held = FlickScroll::new();
+        held.input(0.0, 8.0, ScrollSource::Finger, false, 100);
+        held.input(0.0, 8.0, ScrollSource::Finger, false, 116);
+        assert!(held.velocity().1 >= FLICK_START_VELOCITY);
+        held.input(0.0, 0.0, ScrollSource::Finger, true, 156);
+        assert!(
+            !held.is_coasting() && !held.is_active(),
+            "holding still before lift must not fling"
+        );
+        assert_eq!(held.velocity(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn flick_batched_same_timestamp_samples_do_not_inflate_release_velocity() {
+        let mut flick = FlickScroll::new();
+        for _ in 0..4 {
+            flick.input(0.0, 4.0, ScrollSource::Finger, false, 100);
+        }
+        let (_, vy) = flick.velocity();
+        assert!(vy <= 1.1, "batched frame inflated velocity to {vy}");
+        flick.input(0.0, 0.0, ScrollSource::Finger, true, 116);
+        assert!(flick.is_coasting());
+        let mut offset = 16.0;
+        let steps = coast_frames(&mut flick, &mut offset, 116, 400);
+        assert!(
+            steps[0] <= 20.0,
+            "batched release jumped by {} px on first frame",
+            steps[0]
+        );
+        let travel = offset - 16.0;
+        assert!(travel < 400.0, "batched travel {travel}");
+    }
+
+    #[test]
+    fn flick_stop_with_final_delta_keeps_position_continuity() {
+        let mut flick = FlickScroll::new();
+        flick.input(0.0, 8.0, ScrollSource::Finger, false, 0);
+        flick.input(0.0, 8.0, ScrollSource::Finger, false, 16);
+        flick.input(0.0, 8.0, ScrollSource::Finger, true, 32);
+        assert!(flick.is_coasting());
+        assert!(!flick.advance(32.0, |_dx, dy| (0.0, dy)));
+        let mut offset = 24.0;
+        let steps = coast_frames(&mut flick, &mut offset, 32, 400);
+        let per_frame = 0.5 * (1000.0 / FLICK_DEFAULT_FRAMERATE);
+        assert!(
+            steps[0] > 0.0 && steps[0] <= per_frame + 1e-6,
+            "first coast step {} exceeds finger velocity per frame {per_frame}",
+            steps[0]
+        );
+        assert!(steps.windows(2).all(|pair| pair[1] <= pair[0] + 1e-9));
     }
 
     #[test]

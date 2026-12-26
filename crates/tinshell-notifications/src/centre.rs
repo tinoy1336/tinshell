@@ -515,6 +515,33 @@ impl CentreState {
         self.scroll_by(dy / self.scale_y)
     }
 
+    /// Advance one kinetic frame and apply its surface-space delta through
+    /// the centre's vertical scale while clamping to the scroll bounds.
+    pub fn advance_flick(
+        &mut self,
+        flick: &mut tinshell_ui::scroll::FlickScroll,
+        now_ms: f64,
+    ) -> bool {
+        if !flick.is_active() {
+            return false;
+        }
+        let scale = if self.scale_y > 0.0 {
+            self.scale_y
+        } else {
+            1.0
+        };
+        let mut state = self.scroll;
+        let moved = flick.advance(now_ms, |_dx, dy| {
+            let before = state.offset;
+            state.scroll_by(dy / scale);
+            (0.0, (state.offset - before) * scale)
+        });
+        if (state.offset - self.scroll.offset).abs() > f64::EPSILON {
+            self.scroll.offset = state.offset;
+        }
+        moved
+    }
+
     /// Map a key press to a centre action.
     pub fn handle_key(&self, key: Key, modifiers: Modifiers) -> CentreKeyAction {
         let selected = self.selected_id;

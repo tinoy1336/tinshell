@@ -676,6 +676,7 @@ impl ClipboardApp {
                 false
             }
             PointerKind::Axis { dy, .. } => self.picker.scroll_by_at(dy, now_ms),
+            PointerKind::ScrollAxis { dy, .. } => self.picker.scroll_by_at(dy, now_ms),
         }
     }
 

@@ -1378,7 +1378,7 @@ impl WindowApplication for AnnotateApp {
                             self.apply_editor_action(id, action);
                         }
                     }
-                    PointerKind::Axis { dy, .. } => {
+                    PointerKind::Axis { dy, .. } | PointerKind::ScrollAxis { dy, .. } => {
                         self.editors[index].scroll_tools(*dy, width);
                     }
                     PointerKind::Press(_) | PointerKind::Release(_) => {}

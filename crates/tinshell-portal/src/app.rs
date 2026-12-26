@@ -193,7 +193,20 @@ impl PortalApp {
 
     /// Next loop deadline in monotonic milliseconds.
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        self.next_deadline_ms
+        let flick = self
+            .backend
+            .active_handles()
+            .into_iter()
+            .filter_map(|handle| {
+                self.backend
+                    .window(&handle)
+                    .and_then(|window| window.flick_deadline_ms(self.clock_ms))
+            })
+            .min();
+        match (self.next_deadline_ms, flick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Preview-store revision for every active chooser handle.
@@ -221,6 +234,10 @@ impl PortalApp {
             for (handle, revision) in self.preview_revisions() {
                 handle.hash(&mut hasher);
                 revision.hash(&mut hasher);
+                if let Some(window) = self.backend.window(&handle) {
+                    window.scroll_offset.to_bits().hash(&mut hasher);
+                    window.places_scroll.to_bits().hash(&mut hasher);
+                }
             }
         }
         hasher.finish()
@@ -256,6 +273,11 @@ impl PortalApp {
 
     fn tick_service(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
+        for handle in self.backend.active_handles() {
+            if let Some(window) = self.backend.window_mut(&handle) {
+                window.advance_flicks(now_ms);
+            }
+        }
         if self.dbus.is_some() {
             self.next_deadline_ms = None;
         } else if self.next_deadline_ms.is_none_or(|at| now_ms >= at) {
@@ -359,6 +381,7 @@ impl WindowApplication for PortalApp {
                 let Some(window) = self.backend.window_mut(&handle) else {
                     return;
                 };
+                window.cancel_flicks();
                 if !modifiers.ctrl
                     && !modifiers.alt
                     && !modifiers.super_key

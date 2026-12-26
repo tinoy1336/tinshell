@@ -95,6 +95,8 @@ pub struct ChooserWindow {
     pub preview: PortalPreview,
     pub scroll_offset: f64,
     pub places_scroll: f64,
+    pub flick_listing: tinshell_ui::scroll::FlickScroll,
+    pub flick_places: tinshell_ui::scroll::FlickScroll,
     configured_size: Option<(f64, f64)>,
     back_stack: Vec<String>,
     fwd_stack: Vec<String>,
@@ -203,6 +205,8 @@ impl ChooserWindow {
             preview: PortalPreview::new(),
             scroll_offset: 0.0,
             places_scroll: 0.0,
+            flick_listing: tinshell_ui::scroll::FlickScroll::new(),
+            flick_places: tinshell_ui::scroll::FlickScroll::new(),
             configured_size: None,
             back_stack: Vec::new(),
             fwd_stack: Vec::new(),
@@ -763,6 +767,64 @@ impl ChooserWindow {
     pub fn destroy(&mut self) {
         self.respond(2, Vec::new());
         self.destroyed = true;
+    }
+
+    /// Cancel kinetic scrolling on the listing and places rail.
+    pub fn cancel_flicks(&mut self) {
+        self.flick_listing.cancel();
+        self.flick_places.cancel();
+    }
+
+    /// Advance kinetic glides for the listing and places rail.
+    pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        if self.flick_listing.is_active() {
+            let layout = crate::render::ChooserLayout::compute(self);
+            let viewport = (layout.listing.height - crate::render::COLUMN_HEADER_HEIGHT).max(0.0);
+            let content = self.visible_entries().len() as f64 * crate::render::ROW_HEIGHT;
+            let mut state = tinshell_ui::ScrollState {
+                offset: self.scroll_offset,
+                content,
+                viewport,
+            };
+            let before = state.offset;
+            let _ = self
+                .flick_listing
+                .advance_scroll_state(&mut state, now_ms as f64);
+            if (state.offset - before).abs() > f64::EPSILON {
+                self.scroll_offset = state.offset;
+                changed = true;
+            }
+        }
+        if self.flick_places.is_active() {
+            let layout = crate::render::ChooserLayout::compute(self);
+            let max = crate::render::places_max_scroll(self.places.len(), layout.places.height);
+            let mut offset = self.places_scroll.clamp(0.0, max);
+            let before = offset;
+            let _ = self.flick_places.advance(now_ms as f64, |_dx, dy| {
+                let next = (offset + dy).clamp(0.0, max);
+                let applied = next - offset;
+                offset = next;
+                (0.0, applied)
+            });
+            if (offset - before).abs() > f64::EPSILON {
+                self.places_scroll = offset;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Next kinetic frame or gesture-release deadline.
+    pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        [
+            self.flick_listing.next_deadline_ms(now_ms as f64, 60.0),
+            self.flick_places.next_deadline_ms(now_ms as f64, 60.0),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
+        .min()
     }
 
     /// Scroll the listing by `dy` pixels, clamped to the visible rows.

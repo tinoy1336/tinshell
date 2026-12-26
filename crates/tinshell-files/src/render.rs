@@ -536,7 +536,7 @@ impl PreviewLayout {
             return None;
         }
         let step = self.details_row_height + PANE_DETAILS_ROW_SPACING;
-        let y = (content.y - self.details_scroll_offset).round() + index as f64 * step;
+        let y = content.y - self.details_scroll_offset + index as f64 * step;
         let label = Rect::new(
             content.x,
             y,

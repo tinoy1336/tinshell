@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use tinshell_app::{PointerKind, TouchPhase, WindowEvent};
+use tinshell_app::{AxisSource, PointerKind, TouchPhase, WindowEvent};
 use tinshell_draw::Rect;
+use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{CursorRole, Modifiers};
 
 use crate::fs::SortKey;
@@ -238,6 +239,15 @@ pub fn cursor_role(
     }
 }
 
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
+    }
+}
+
 /// Apply one pointer event to a chooser window. Returns true when the event
 /// changed app state.
 pub fn handle_pointer(
@@ -283,6 +293,7 @@ pub fn handle_pointer(
             true
         }
         PointerKind::Press(button) if *button == 0x110 => {
+            window.cancel_flicks();
             let hit = hit_test(window, state.filter_open, *x, *y);
             begin_press(window, state, hit, now, *x)
         }
@@ -292,12 +303,42 @@ pub fn handle_pointer(
             false
         }
         PointerKind::Axis { dy, .. } if *dy != 0.0 => {
+            window.cancel_flicks();
             let layout = ChooserLayout::compute(window);
             if inside(layout.places, *x, *y) {
                 return window.scroll_places_by(*dy);
             }
             if inside(layout.listing, *x, *y) {
                 return window.scroll_by(*dy);
+            }
+            false
+        }
+        PointerKind::ScrollAxis {
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+        } => {
+            let source = map_axis_source(*source);
+            let layout = ChooserLayout::compute(window);
+            if inside(layout.places, *x, *y) {
+                window
+                    .flick_places
+                    .input(*dx, *dy, source, *stop, *timestamp_ms);
+                if *dy != 0.0 {
+                    return window.scroll_places_by(*dy);
+                }
+                return true;
+            }
+            if inside(layout.listing, *x, *y) {
+                window
+                    .flick_listing
+                    .input(*dx, *dy, source, *stop, *timestamp_ms);
+                if *dy != 0.0 {
+                    return window.scroll_by(*dy);
+                }
+                return true;
             }
             false
         }
@@ -318,6 +359,7 @@ pub fn handle_touch(
     let now = Instant::now();
     match phase {
         TouchPhase::Down => {
+            window.cancel_flicks();
             let hit = hit_test(window, state.filter_open, *x, *y);
             begin_press(window, state, hit, now, *x)
         }

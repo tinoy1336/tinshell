@@ -9,7 +9,7 @@ use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar
 use tinshell_ui::confirm_popup::{ConfirmAction, ConfirmPopup};
 use tinshell_ui::input::{Key, Modifiers};
 use tinshell_ui::path_autofill::{AutofillResult, PathAutofill};
-use tinshell_ui::scroll::Scrollbar;
+use tinshell_ui::scroll::{FlickScroll, Scrollbar};
 use tinshell_ui::text_input::TextInput;
 
 use crate::actions::{PromptRequest, RowAction, row_action};
@@ -210,6 +210,37 @@ pub struct PendingConfirmation {
     pub kind: PendingConfirmationKind,
 }
 
+/// Kinetic scroll state for each scrollable browser surface.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FilesFlicks {
+    pub path: FlickScroll,
+    pub breadcrumb: FlickScroll,
+    pub listing: FlickScroll,
+    pub details: FlickScroll,
+}
+
+impl FilesFlicks {
+    pub fn cancel_all(&mut self) {
+        self.path.cancel();
+        self.breadcrumb.cancel();
+        self.listing.cancel();
+        self.details.cancel();
+    }
+
+    pub fn next_deadline_ms(&self, now_ms: u64, framerate: f64) -> Option<u64> {
+        [
+            self.path.next_deadline_ms(now_ms as f64, framerate),
+            self.breadcrumb.next_deadline_ms(now_ms as f64, framerate),
+            self.listing.next_deadline_ms(now_ms as f64, framerate),
+            self.details.next_deadline_ms(now_ms as f64, framerate),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
+        .min()
+    }
+}
+
 /// One browser window.
 pub struct BrowserWindow {
     pub id: u64,
@@ -255,6 +286,7 @@ pub struct BrowserWindow {
     pub(crate) path_autofill: PathAutofill,
     pub(crate) rename_autofill: PathAutofill,
     pub scroll: tinshell_ui::ScrollState,
+    pub flicks: FilesFlicks,
     pub listing_scrollbar: Scrollbar,
     listing_scrollbar_hovered: bool,
     pub preview: PreviewView,
@@ -343,6 +375,7 @@ impl BrowserWindow {
             path_autofill,
             rename_autofill,
             scroll: tinshell_ui::ScrollState::default(),
+            flicks: FilesFlicks::default(),
             listing_scrollbar: Scrollbar::new(crate::render::listing_scrollbar_spec()),
             listing_scrollbar_hovered: false,
             preview,
@@ -611,11 +644,119 @@ impl BrowserWindow {
         }
     }
 
+    /// Cancel every kinetic glide for this window.
+    pub fn cancel_flicks(&mut self) {
+        self.flicks.cancel_all();
+    }
+
+    /// Advance kinetic glides and return true when a scroll offset moved.
+    pub fn advance_flicks(&mut self, now_ms: u64) -> bool {
+        if self.destroyed {
+            return false;
+        }
+        let layout = crate::render::compute_layout(self);
+        let now = now_ms as f64;
+        let mut moved = false;
+        let path_max = layout.path_scroll.max_offset;
+        if self.flicks.path.is_active() {
+            let mut offset = self
+                .path_scroll
+                .unwrap_or(layout.path_scroll.offset)
+                .clamp(0.0, path_max);
+            let before = offset;
+            self.flicks.path.advance(now, |dx, dy| {
+                let delta = if dx != 0.0 { dx } else { dy };
+                let next = (offset + delta).clamp(0.0, path_max);
+                let applied = next - offset;
+                offset = next;
+                (
+                    if dx != 0.0 { applied } else { 0.0 },
+                    if dy != 0.0 { applied } else { 0.0 },
+                )
+            });
+            if (offset - before).abs() > f64::EPSILON {
+                self.path_scroll = Some(offset);
+                self.hover_segment = None;
+                self.path_tooltip = None;
+                self.close_breadcrumb_menu();
+                moved = true;
+            }
+        }
+        if let Some(menu_layout) = layout.breadcrumb_menu.clone()
+            && let Some(menu) = self.breadcrumb_menu.as_mut()
+        {
+            let mut vertical = menu.scroll_offset;
+            let mut horizontal = menu.horizontal_scroll_offset;
+            let (max_v, max_h) = (menu_layout.max_scroll, menu_layout.max_horizontal_scroll);
+            let before = (vertical, horizontal);
+            let _ = self.flicks.breadcrumb.advance(now, |dx, dy| {
+                let mut applied_x = 0.0;
+                let mut applied_y = 0.0;
+                if dx != 0.0 && max_h > 0.0 {
+                    let next = (horizontal + dx).clamp(0.0, max_h);
+                    applied_x = next - horizontal;
+                    horizontal = next;
+                }
+                if dy != 0.0 {
+                    let next = (vertical + dy).clamp(0.0, max_v);
+                    applied_y = next - vertical;
+                    vertical = next;
+                }
+                (applied_x, applied_y)
+            });
+            if (vertical - before.0).abs() > f64::EPSILON
+                || (horizontal - before.1).abs() > f64::EPSILON
+            {
+                menu.scroll_offset = vertical;
+                menu.horizontal_scroll_offset = horizontal;
+                moved = true;
+            }
+        }
+        if self.flicks.listing.is_active() {
+            let before = self.scroll.offset;
+            let _ = self
+                .flicks
+                .listing
+                .advance_scroll_state(&mut self.scroll, now);
+            if (self.scroll.offset - before).abs() > f64::EPSILON {
+                self.hover_row = None;
+                self.note_listing_scrollbar_activity(now_ms);
+                moved = true;
+            }
+        }
+        if self.flicks.details.is_active()
+            && let Some(preview_layout) = layout.preview.as_ref()
+        {
+            let viewport = preview_layout
+                .details
+                .map(|rect| rect.height)
+                .unwrap_or(0.0);
+            self.preview
+                .details_scroll
+                .resize(preview_layout.details_content_height, viewport);
+            let before = self.preview.details_scroll.offset;
+            let _ = self
+                .flicks
+                .details
+                .advance_scroll_state(&mut self.preview.details_scroll, now);
+            if (self.preview.details_scroll.offset - before).abs() > f64::EPSILON {
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Next kinetic frame or gesture-release deadline for this window.
+    pub fn flick_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.flicks.next_deadline_ms(now_ms, 60.0)
+    }
+
     /// Advance the directory monitor, debounce timer and loading ellipsis.
     pub fn tick(&mut self, now_ms: u64, hub: &ListingHub) {
         if self.destroyed {
             return;
         }
+        self.advance_flicks(now_ms);
         self.preview.tick_loading(now_ms);
         self.listing_scrollbar.tick(now_ms as f64);
         self.update_tooltip();
@@ -1294,6 +1435,7 @@ impl BrowserWindow {
         modifiers: Modifiers,
         hub: &ListingHub,
     ) -> BrowserKeyOutcome {
+        self.cancel_flicks();
         if self.pending_confirmation.is_some() {
             match key {
                 Key::Escape => {

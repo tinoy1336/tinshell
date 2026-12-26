@@ -1184,7 +1184,10 @@ impl WindowApplication for GreeterApp {
                             let _ = self.handle_click_event_for(key, point);
                         }
                     }
-                    PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {}
+                    PointerKind::Press(_)
+                    | PointerKind::Release(_)
+                    | PointerKind::Axis { .. }
+                    | PointerKind::ScrollAxis { .. } => {}
                 }
             }
             WindowEvent::Touch { phase, x, y, .. } => {

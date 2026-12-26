@@ -42,6 +42,24 @@ pub struct KeyModifiers {
     pub num_lock: bool,
 }
 
+/// Device source of a pointer scroll axis event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisSource {
+    #[default]
+    Unknown,
+    Wheel,
+    Finger,
+    Continuous,
+}
+
+impl AxisSource {
+    /// True for touchpad and continuous axis sources that carry pixel deltas
+    /// suitable for kinetic scrolling.
+    pub fn is_touchpad(self) -> bool {
+        matches!(self, Self::Finger | Self::Continuous)
+    }
+}
+
 /// Pointer input kind delivered with surface-local coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PointerKind {
@@ -50,7 +68,21 @@ pub enum PointerKind {
     Leave,
     Press(u32),
     Release(u32),
-    Axis { dx: f64, dy: f64 },
+    /// Raw wheel or legacy axis delta. Discrete notches stay stepwise and
+    /// carry the unchanged logical delta.
+    Axis {
+        dx: f64,
+        dy: f64,
+    },
+    /// Frame-batched smooth axis input with its Wayland source, gesture stop
+    /// flag and monotonic runtime timestamp in milliseconds.
+    ScrollAxis {
+        dx: f64,
+        dy: f64,
+        source: AxisSource,
+        stop: bool,
+        timestamp_ms: u64,
+    },
 }
 
 /// Output rotation and reflection.

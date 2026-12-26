@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
-use tinshell_ui::scroll::{Scrollbar, ScrollbarSpec};
+use tinshell_ui::scroll::{FlickScroll, ScrollSource, Scrollbar, ScrollbarSpec};
 use tinshell_ui::{Key, Modifiers, TextBuffer, TextEditMenu, TextEditMenuState};
 
 use crate::config;
@@ -249,6 +249,7 @@ pub struct NoteEditor {
     debounce_ms: u64,
     named_path: Option<String>,
     scroll_offset: f64,
+    flick: FlickScroll,
     scrollbar: Scrollbar,
     scrollbar_hovered: bool,
     saving_token: Option<u64>,
@@ -328,6 +329,7 @@ impl NoteEditor {
             debounce_ms: config::save_debounce_ms(store),
             named_path,
             scroll_offset: initial_scroll,
+            flick: FlickScroll::new(),
             scrollbar: Scrollbar::new(ScrollbarSpec::notes()),
             scrollbar_hovered: false,
             saving_token: None,
@@ -691,6 +693,70 @@ impl NoteEditor {
         let max = (content_height - viewport_height).max(0.0);
         let current = self.scroll_offset.clamp(0.0, max);
         self.scroll_offset = (current + delta).clamp(0.0, max);
+    }
+
+    /// Record one axis input and apply its immediate delta. Wheel input cancels
+    /// any glide and stays stepwise; touchpad input samples velocity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flick_input(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+        content_height: f64,
+        viewport_height: f64,
+        now_ms: u64,
+    ) -> bool {
+        self.flick.input(dx, dy, source, stop, timestamp_ms);
+        if dy != 0.0 {
+            self.scroll_by_at(dy, content_height, viewport_height, now_ms)
+        } else {
+            false
+        }
+    }
+
+    /// Cancel an active kinetic glide.
+    pub fn cancel_flick(&mut self) {
+        self.flick.cancel();
+    }
+
+    /// Advance one kinetic frame and apply its clamped delta.
+    pub fn advance_flick(
+        &mut self,
+        now_ms: u64,
+        style: &crate::style::NotesStyle,
+        width: f64,
+        height: f64,
+    ) -> bool {
+        if !self.flick.is_active() || self.torn {
+            return false;
+        }
+        let (content_height, viewport_height) =
+            crate::render::editor_scroll_extent(self, style, width, height);
+        let max = (content_height - viewport_height).max(0.0);
+        let mut offset = self.scroll_offset.clamp(0.0, max);
+        let before = offset;
+        let _ = self.flick.advance(now_ms as f64, |_dx, dy| {
+            let next = (offset + dy).clamp(0.0, max);
+            let applied = next - offset;
+            offset = next;
+            (0.0, applied)
+        });
+        if (offset - before).abs() <= f64::EPSILON {
+            return false;
+        }
+        self.scroll_offset = offset;
+        self.mark_scroll_activity(now_ms);
+        true
+    }
+
+    /// Next kinetic frame or gesture-release deadline.
+    pub fn flick_deadline(&self, now_ms: u64) -> Option<u64> {
+        self.flick
+            .next_deadline_ms(now_ms as f64, 60.0)
+            .map(|deadline| deadline.ceil().max(now_ms as f64) as u64)
     }
 
     /// Scroll and show the overlay scrollbar for the GTK hide window.

@@ -5,13 +5,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cairo::ImageSurface;
 use tinshell_app::session::PlacementContext;
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind, Service,
-    ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind,
+    Service, ServiceError, ServiceHooks, WindowApplication, WindowBinding, WindowEvent,
     register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_paths::{Deployment, Paths};
 use tinshell_ui::card::{CardFrame, CardFrameSpec};
+use tinshell_ui::scroll::ScrollSource;
 use tinshell_ui::{
     Key, Modifiers, RenderTarget, TextClipboard, TextEditCommand, is_secondary_button,
 };
@@ -226,6 +227,9 @@ impl NotesApp {
             if let Some(deadline) = window.editor.scroll_indicator_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
+            if let Some(deadline) = window.editor.flick_deadline(self.now) {
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            }
             if let Some(deadline) = window.editor.reveal_deadline(self.now) {
                 next = Some(next.map_or(deadline, |current| current.min(deadline)));
             }
@@ -261,7 +265,11 @@ impl NotesApp {
             self.open_blank_note(now_ms);
         }
         let mut title_updates: Vec<(String, String)> = Vec::new();
+        let style = crate::style::NotesStyle::from_store(&self.config);
         for window in &mut self.windows {
+            let _ = window
+                .editor
+                .advance_flick(now_ms, &style, window.width, window.height);
             let _ = window.editor.tick(now_ms, &mut self.state, &self.config);
             if window.frame.title() != window.editor.title() {
                 let title = window.editor.title().to_string();
@@ -960,6 +968,47 @@ impl NotesApp {
     }
 }
 
+fn map_axis_source(source: AxisSource) -> ScrollSource {
+    match source {
+        AxisSource::Wheel => ScrollSource::Wheel,
+        AxisSource::Finger => ScrollSource::Finger,
+        AxisSource::Continuous => ScrollSource::Continuous,
+        AxisSource::Unknown => ScrollSource::Unknown,
+    }
+}
+
+impl NotesApp {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_note_axis(
+        &mut self,
+        path: &str,
+        width: f64,
+        height: f64,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+    ) {
+        let style = crate::style::NotesStyle::from_store(&self.config);
+        let Some(index) = self.window_index(path) else {
+            return;
+        };
+        let (content_height, viewport_height) =
+            crate::render::editor_scroll_extent(&self.windows[index].editor, &style, width, height);
+        self.windows[index].editor.flick_input(
+            dx,
+            dy,
+            source,
+            stop,
+            timestamp_ms,
+            content_height,
+            viewport_height,
+            self.now,
+        );
+    }
+}
+
 impl WindowApplication for NotesApp {
     fn window_bindings(&self) -> Vec<WindowBinding> {
         self.windows
@@ -972,6 +1021,22 @@ impl WindowApplication for NotesApp {
     }
 
     fn window_event(&mut self, path: &str, event: &WindowEvent) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.path == path)
+            && matches!(
+                event,
+                WindowEvent::Key { pressed: true, .. }
+                    | WindowEvent::Touch {
+                        phase: tinshell_app::TouchPhase::Down,
+                        ..
+                    }
+                    | WindowEvent::Pointer {
+                        kind: PointerKind::Press(_),
+                        ..
+                    }
+            )
+        {
+            window.editor.cancel_flick();
+        }
         match event {
             WindowEvent::Configure { width, height, .. } => {
                 if let Some(window) = self.windows.iter_mut().find(|window| window.path == path)
@@ -1087,23 +1152,36 @@ impl WindowApplication for NotesApp {
                             }
                             return;
                         }
-                        PointerKind::Axis { dy, .. } if *dy != 0.0 => {
-                            let style = crate::style::NotesStyle::from_store(&self.config);
-                            let Some(index) = self.window_index(path) else {
-                                return;
-                            };
-                            let (content_height, viewport_height) =
-                                crate::render::editor_scroll_extent(
-                                    &self.windows[index].editor,
-                                    &style,
-                                    width,
-                                    height,
-                                );
-                            self.windows[index].editor.scroll_by_at(
+                        PointerKind::Axis { dx, dy } => {
+                            self.handle_note_axis(
+                                path,
+                                width,
+                                height,
+                                *dx,
                                 *dy,
-                                content_height,
-                                viewport_height,
+                                ScrollSource::Wheel,
+                                false,
                                 self.now,
+                            );
+                            return;
+                        }
+                        PointerKind::ScrollAxis {
+                            dx,
+                            dy,
+                            source,
+                            stop,
+                            timestamp_ms,
+                        } => {
+                            let source = map_axis_source(*source);
+                            self.handle_note_axis(
+                                path,
+                                width,
+                                height,
+                                *dx,
+                                *dy,
+                                source,
+                                *stop,
+                                *timestamp_ms,
                             );
                             return;
                         }
@@ -1151,20 +1229,35 @@ impl WindowApplication for NotesApp {
                         PointerKind::Release(button) if *button == 0x110 => {
                             self.windows[index].editor.end_drag_select();
                         }
-                        PointerKind::Axis { dy, .. } => {
-                            let style = crate::style::NotesStyle::from_store(&self.config);
-                            let (content_height, viewport_height) =
-                                crate::render::editor_scroll_extent(
-                                    &self.windows[index].editor,
-                                    &style,
-                                    width,
-                                    height,
-                                );
-                            self.windows[index].editor.scroll_by_at(
+                        PointerKind::Axis { dx, dy } => {
+                            self.handle_note_axis(
+                                path,
+                                width,
+                                height,
+                                *dx,
                                 *dy,
-                                content_height,
-                                viewport_height,
+                                ScrollSource::Wheel,
+                                false,
                                 self.now,
+                            );
+                        }
+                        PointerKind::ScrollAxis {
+                            dx,
+                            dy,
+                            source,
+                            stop,
+                            timestamp_ms,
+                        } => {
+                            let source = map_axis_source(*source);
+                            self.handle_note_axis(
+                                path,
+                                width,
+                                height,
+                                *dx,
+                                *dy,
+                                source,
+                                *stop,
+                                *timestamp_ms,
                             );
                         }
                         _ => {}
@@ -1880,6 +1973,159 @@ mod tests {
             ),
         );
         assert_eq!(app.editor_for(&path).unwrap().scroll_offset(), 15.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_flick_glides_note_scroll_and_cancels_on_press_and_wheel() {
+        let dir = scratch("flick-scroll");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let long = (0..120)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &long, 0);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        let (width, height) = config::window_size(&app.config);
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: tinshell_app::InputSource::Pointer,
+            x: width / 2.0,
+            y: height / 2.0,
+        };
+        app.window_event(&path, &touchpad(16.0, false, 100));
+        app.window_event(&path, &touchpad(16.0, false, 116));
+        let immediate = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(immediate >= 31.0, "immediate {immediate}");
+        app.window_event(&path, &touchpad(0.0, true, 132));
+        app.tick(148);
+        let glided = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        let held = glided;
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), width / 2.0, height / 2.0),
+        );
+        app.tick(164);
+        assert!((app.editor_for(&path).unwrap().scroll_offset() - held).abs() < 1e-6);
+
+        app.window_event(&path, &touchpad(20.0, false, 200));
+        app.window_event(&path, &touchpad(0.0, true, 216));
+        let before_wheel = app.editor_for(&path).unwrap().scroll_offset();
+        app.window_event(
+            &path,
+            &pointer_event(
+                PointerKind::Axis { dx: 0.0, dy: 15.0 },
+                width / 2.0,
+                height / 2.0,
+            ),
+        );
+        let stepped = app.editor_for(&path).unwrap().scroll_offset();
+        assert!(stepped > before_wheel);
+        app.tick(232);
+        assert!((app.editor_for(&path).unwrap().scroll_offset() - stepped).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_drag_timeline_follows_raw_deltas_and_coasts_monotonically() {
+        let dir = scratch("flick-timeline");
+        let mut app = NotesApp::mount(env(&dir), &[]).unwrap();
+        app.open_fresh_note(0);
+        let path = app.windows[0].path.clone();
+        let long = (0..160)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.type_note_text(&path, &long, 0);
+        app.editor_for_mut(&path).unwrap().set_scroll_offset(0.0);
+        let (width, height) = config::window_size(&app.config);
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| WindowEvent::Pointer {
+            window: tinshell_app::WindowId(1),
+            kind: PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: AxisSource::Finger,
+                stop,
+                timestamp_ms,
+            },
+            source: tinshell_app::InputSource::Pointer,
+            x: width / 2.0,
+            y: height / 2.0,
+        };
+        let mut raw = 0.0;
+        let mut timestamp = 1_000u64;
+        let frame_delta = 7.25;
+        for _ in 0..12 {
+            app.window_event(&path, &touchpad(frame_delta, false, timestamp));
+            raw += frame_delta;
+            let offset = app.editor_for(&path).unwrap().scroll_offset();
+            assert!(
+                (offset - raw).abs() < 1e-6,
+                "drag offset {offset} diverged from raw {raw}"
+            );
+            timestamp += 16;
+        }
+        let release = timestamp + 8;
+        app.window_event(&path, &touchpad(0.0, true, release));
+        let at_lift = app.editor_for(&path).unwrap().scroll_offset();
+        assert!((at_lift - raw).abs() < 1e-6, "stop frame moved offset");
+        app.tick(release);
+        assert!((app.editor_for(&path).unwrap().scroll_offset() - at_lift).abs() < 1e-6);
+        let mut steps = Vec::new();
+        let mut now = release;
+        let mut previous = at_lift;
+        while let Some(deadline) = app.editor_for(&path).unwrap().flick_deadline(now) {
+            if deadline > now + 5_000 || steps.len() > 300 {
+                break;
+            }
+            now = deadline;
+            app.tick(now);
+            let offset = app.editor_for(&path).unwrap().scroll_offset();
+            steps.push(offset - previous);
+            previous = offset;
+        }
+        assert!(steps.len() > 8, "coast settled too fast: {steps:?}");
+        let per_frame = (frame_delta / 16.0) * (1000.0 / 60.0);
+        assert!(
+            steps[0] > 0.0 && steps[0] <= per_frame + 1e-6,
+            "first post-lift step {} exceeds {per_frame} per frame",
+            steps[0]
+        );
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-9,
+                "notes coast accelerated after lift: {pair:?}"
+            );
+        }
+        assert!(app.editor_for(&path).unwrap().flick_deadline(now).is_none());
+
+        let before_reversal = app.editor_for(&path).unwrap().scroll_offset();
+        let reverse_ts = now + 100;
+        app.window_event(&path, &touchpad(-6.0, false, reverse_ts));
+        assert_eq!(
+            app.editor_for(&path).unwrap().scroll_offset(),
+            before_reversal - 6.0
+        );
+        app.window_event(
+            &path,
+            &pointer_event(PointerKind::Press(0x110), width / 2.0, height / 2.0),
+        );
+        app.tick(reverse_ts + 80);
+        assert_eq!(
+            app.editor_for(&path).unwrap().scroll_offset(),
+            before_reversal - 6.0,
+            "press did not cancel the new touch gesture"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

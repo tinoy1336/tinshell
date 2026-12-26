@@ -515,9 +515,10 @@ impl DockApp {
                     PointerKind::Release(button) if *button == PRIMARY_POINTER_BUTTON => self
                         .router
                         .route_release(&self.row, &self.typed_config, *x, *y, source, now),
-                    PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {
-                        Vec::new()
-                    }
+                    PointerKind::Press(_)
+                    | PointerKind::Release(_)
+                    | PointerKind::Axis { .. }
+                    | PointerKind::ScrollAxis { .. } => Vec::new(),
                 };
                 self.apply_route_events(events, now)
             }
@@ -1532,7 +1533,7 @@ impl DockApp {
                 self.menus.scrollbar.set_pointer(false, false, now);
                 self.refresh_live_samples();
             }
-            PointerKind::Axis { dy, .. } => {
+            PointerKind::Axis { dy, .. } | PointerKind::ScrollAxis { dy, .. } => {
                 let content = rows.len() as f64 * crate::menu::ROW_HEIGHT;
                 let max_scroll = (content - inner_h).max(0.0);
                 self.menus.scroll = (self.menus.scroll + dy).clamp(0.0, max_scroll);

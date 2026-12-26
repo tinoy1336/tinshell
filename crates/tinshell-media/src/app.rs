@@ -1330,6 +1330,16 @@ impl MediaApp {
                 }
                 false
             }
+            PointerKind::ScrollAxis { dy, .. } => {
+                if let Some(window) = self.window_mut(id) {
+                    let handled = window.state.apply_scroll(dy, false);
+                    if handled {
+                        self.mark_state_changed();
+                    }
+                    return handled;
+                }
+                false
+            }
             PointerKind::Press(_) | PointerKind::Release(_) => true,
         }
     }

@@ -252,6 +252,10 @@ pub struct LauncherWindow {
     pub scroll_offset: f64,
     pub scroll_target: Option<f64>,
     pub scroll_anim: Option<ScrollAnimation>,
+    pub flick_list: tinshell_ui::scroll::FlickScroll,
+    pub flick_list_px: f64,
+    pub flick_emoji: tinshell_ui::scroll::FlickScroll,
+    pub flick_emoji_px: f64,
     pub height: f64,
     pub height_initialized: bool,
     pub height_anim: Option<HeightAnimation>,
@@ -303,6 +307,10 @@ impl LauncherWindow {
             scroll_offset: 0.0,
             scroll_target: None,
             scroll_anim: None,
+            flick_list: tinshell_ui::scroll::FlickScroll::new(),
+            flick_list_px: 0.0,
+            flick_emoji: tinshell_ui::scroll::FlickScroll::new(),
+            flick_emoji_px: 0.0,
             height: 0.0,
             height_initialized: false,
             height_anim: None,
@@ -767,6 +775,16 @@ impl LauncherWindow {
                 anim.started_ms.saturating_add(anim.duration_ms),
             )
         }));
+        merge(
+            self.flick_list
+                .next_deadline_ms(now_ms as f64, 60.0)
+                .map(|deadline| deadline.ceil().max(now_ms as f64) as u64),
+        );
+        merge(
+            self.flick_emoji
+                .next_deadline_ms(now_ms as f64, 60.0)
+                .map(|deadline| deadline.ceil().max(now_ms as f64) as u64),
+        );
         merge(self.spinner.next_deadline_ms(now_ms, self.busy));
         if self.focused && self.show_cursor && self.entry_selection().is_none() {
             let deadline = if now_ms < self.cursor_blink_origin_ms {
@@ -2042,6 +2060,105 @@ impl LauncherWindow {
             return self.apply_list_scroll(unit, dy, store);
         }
         false
+    }
+
+    /// Cancel kinetic scrolling on both launcher surfaces.
+    pub fn cancel_flicks(&mut self) {
+        self.flick_list.cancel();
+        self.flick_list_px = 0.0;
+        self.flick_emoji.cancel();
+        self.flick_emoji_px = 0.0;
+    }
+
+    /// Feed one touchpad sample into the list or emoji grid under `point`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn touchpad_scroll(
+        &mut self,
+        point: tinshell_draw::Point,
+        dx: f64,
+        dy: f64,
+        source: tinshell_ui::scroll::ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+        width: f64,
+        height: f64,
+        store: &ConfigStore,
+    ) -> bool {
+        let layout = self.layout(width, height, store);
+        let on_emoji = layout
+            .rows
+            .iter()
+            .any(|slot| slot.grid_rect.is_some_and(|grid| point_in(grid, point)));
+        if on_emoji {
+            self.flick_emoji.input(dx, dy, source, stop, timestamp_ms);
+            if dy != 0.0 || dx != 0.0 {
+                self.flick_emoji_px += dy;
+                self.apply_emoji_pixel_scroll(store);
+            }
+            return true;
+        }
+        if point_in(layout.list, point) {
+            self.flick_list.input(dx, dy, source, stop, timestamp_ms);
+            if dy != 0.0 || dx != 0.0 {
+                self.flick_list_px += dy;
+                self.apply_list_pixel_scroll(store);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn apply_list_pixel_scroll(&mut self, store: &ConfigStore) -> bool {
+        let pitch = self.list_pitch(store).max(1.0);
+        let steps = (self.flick_list_px / pitch).trunc() as i32;
+        if steps == 0 || self.results.is_empty() {
+            return false;
+        }
+        self.flick_list_px -= steps as f64 * pitch;
+        self.selected = step_selection(self.selected, steps, self.results.len());
+        self.follow_selection_animated(store);
+        true
+    }
+
+    fn apply_emoji_pixel_scroll(&mut self, store: &ConfigStore) -> bool {
+        let pitch = EMOJI_ROW_PITCH.max(1.0);
+        let steps = (self.flick_emoji_px / pitch).trunc() as i32;
+        if steps == 0 {
+            return false;
+        }
+        self.flick_emoji_px -= steps as f64 * pitch;
+        let rows = self.emoji_grid_rows_for(store);
+        let visible = config::emoji_visible_rows(store);
+        let next = clamp_offset(self.emoji_scroll_row as f64 + steps as f64, rows, visible);
+        if next as usize == self.emoji_scroll_row {
+            return false;
+        }
+        self.emoji_scroll_row = next as usize;
+        true
+    }
+
+    /// Advance kinetic glides on both launcher surfaces.
+    pub fn advance_flicks(&mut self, now_ms: u64, store: &ConfigStore) -> bool {
+        let mut changed = false;
+        if self.flick_list.is_active() {
+            let mut residual = self.flick_list_px;
+            let _ = self.flick_list.advance(now_ms as f64, |_dx, dy| {
+                residual += dy;
+                (0.0, dy)
+            });
+            self.flick_list_px = residual;
+            changed |= self.apply_list_pixel_scroll(store);
+        }
+        if self.flick_emoji.is_active() {
+            let mut residual = self.flick_emoji_px;
+            let _ = self.flick_emoji.advance(now_ms as f64, |_dx, dy| {
+                residual += dy;
+                (0.0, dy)
+            });
+            self.flick_emoji_px = residual;
+            changed |= self.apply_emoji_pixel_scroll(store);
+        }
+        changed
     }
 
     /// JSON for `launcher debug entry`.

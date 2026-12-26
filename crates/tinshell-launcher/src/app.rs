@@ -480,6 +480,7 @@ impl LauncherApp {
     pub fn tick(&mut self, now_ms: u64) {
         let _ = self.poll_async(now_ms);
         if self.window.visible {
+            self.window.advance_flicks(now_ms, &self.config);
             self.sync_content_height();
             self.update_content_generation();
         }

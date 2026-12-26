@@ -33,8 +33,9 @@ pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn}
 pub use config_commands::{ConfigApp, register_config_commands};
 pub use detach::{scoped_spawn_argv, spawn_detached};
 pub use event::{
-    CommandResponder, InputSource, IpcRequest, KeyModifiers, OutputEvent, OutputId, OutputInfo,
-    OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase, WindowEvent, WindowId,
+    AxisSource, CommandResponder, InputSource, IpcRequest, KeyModifiers, OutputEvent, OutputId,
+    OutputInfo, OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase, WindowEvent,
+    WindowId,
 };
 pub use hooks::ServiceHooks;
 pub use host::HostError;

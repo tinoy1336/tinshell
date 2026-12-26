@@ -775,7 +775,7 @@ impl KeyboardApp {
                         source,
                     },
                     PointerKind::Leave => InputEvent::PointerLeave { source },
-                    PointerKind::Axis { .. } => return false,
+                    PointerKind::Axis { .. } | PointerKind::ScrollAxis { .. } => return false,
                 };
                 self.handle_input_event(&event, &frame);
                 true

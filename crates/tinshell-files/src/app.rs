@@ -16,14 +16,14 @@ use tinshell_app::session::{
     WindowSession, resolve_placement,
 };
 use tinshell_app::{
-    AppEnv, AppError, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind, Service,
-    ServiceError, ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
+    AppEnv, AppError, AxisSource, CommandRegistry, ConfigApp, OutputEvent, OutputInfo, PointerKind,
+    Service, ServiceError, ServiceHooks, TouchPhase, WindowApplication, WindowBinding, WindowEvent,
     register_config_commands,
 };
 use tinshell_config::ConfigStore;
 use tinshell_draw::{Point, Rect};
 use tinshell_ui::input::{Key, Modifiers};
-use tinshell_ui::scroll::{ScrollState, Scrollbar, ScrollbarHit};
+use tinshell_ui::scroll::{ScrollSource, ScrollState, Scrollbar, ScrollbarHit};
 use tinshell_ui::{CursorRole, WidgetId};
 use tinshell_window::{WindowAppId, WindowSpec};
 
@@ -821,6 +821,7 @@ impl FilesApp {
                     window.debounce.deadline(),
                     window.monitor.next_deadline_ms(),
                     window.preview_deadline_ms(),
+                    window.flick_deadline_ms(self.now),
                 ]
             })
             .flatten()
@@ -948,6 +949,12 @@ impl FilesApp {
             window.policy.show_size.hash(&mut hasher);
             window.policy.show_modified.hash(&mut hasher);
             window.scroll.offset.to_bits().hash(&mut hasher);
+            window
+                .preview
+                .details_scroll
+                .offset
+                .to_bits()
+                .hash(&mut hasher);
             window
                 .listing_scrollbar
                 .opacity()
@@ -1393,6 +1400,11 @@ impl FilesApp {
         if self.registry.get(window_id).is_none() {
             return false;
         }
+        if matches!(kind, PointerKind::Press(_))
+            && let Some(window) = self.registry.get_mut(window_id)
+        {
+            window.cancel_flicks();
+        }
         if self
             .registry
             .get(window_id)
@@ -1451,7 +1463,10 @@ impl FilesApp {
                     }
                     return true;
                 }
-                PointerKind::Press(_) | PointerKind::Release(_) | PointerKind::Axis { .. } => {
+                PointerKind::Press(_)
+                | PointerKind::Release(_)
+                | PointerKind::Axis { .. }
+                | PointerKind::ScrollAxis { .. } => {
                     return true;
                 }
             }
@@ -1988,111 +2003,176 @@ impl FilesApp {
                 }
                 true
             }
-            PointerKind::Axis { dx, dy } => {
-                let active_input = self.registry.get(window_id).is_some_and(|window| {
-                    window.path_bar.is_editing() || window.status_rename.is_some()
-                });
-                if active_input {
-                    self.path_edit_drag = None;
-                    self.status_rename_drag = None;
-                    if let Some(window) = self.registry.get_mut(window_id) {
-                        window.blur_text_inputs();
-                    }
-                    self.registry.focus(window_id);
-                }
-                let Some(window) = self.registry.get(window_id) else {
-                    return false;
+            PointerKind::Axis { dx, dy } => self.handle_scroll_input(
+                window_id,
+                x,
+                y,
+                dx,
+                dy,
+                ScrollSource::Wheel,
+                false,
+                self.now,
+            ),
+            PointerKind::ScrollAxis {
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => {
+                let source = match source {
+                    AxisSource::Wheel => ScrollSource::Wheel,
+                    AxisSource::Finger => ScrollSource::Finger,
+                    AxisSource::Continuous => ScrollSource::Continuous,
+                    AxisSource::Unknown => ScrollSource::Unknown,
                 };
-                let layout = crate::render::compute_layout(window);
-                let point = Point::new(x, y);
-                let path_scrollable = !window.path_bar.is_editing()
-                    && layout.path_scroll.max_offset > 0.0
-                    && point.x >= layout.path_area.x
-                    && point.x < layout.path_area.right()
-                    && point.y >= layout.path_area.y
-                    && point.y < layout.path_area.bottom();
-                if path_scrollable {
-                    let delta = if dx != 0.0 { dx } else { dy };
-                    if delta != 0.0 {
-                        let offset = (layout.path_scroll.offset + delta)
-                            .clamp(0.0, layout.path_scroll.max_offset);
-                        if let Some(window) = self.registry.get_mut(window_id) {
-                            window.path_scroll = Some(offset);
-                            window.hover_segment = None;
-                            window.path_tooltip = None;
-                            window.close_breadcrumb_menu();
-                        }
-                    }
-                    return true;
-                }
-                let map = layout.hit_map(window);
-                if matches!(
-                    map.hit(point),
-                    Some(id) if id.0 == HIT_STATUS
-                        || id.0 == HIT_STATUS_NAME
-                        || id.0 == HIT_HEADER_ABSORB
-                        || id.0 == HIT_COLUMN_HEADER
-                        || matches!(id.0, 500..=502)
-                        || (1..=9).contains(&id.0)
-                        || (HIT_SEGMENT_BASE..=199).contains(&id.0)
-                ) {
-                    return true;
-                }
-                let target = match self.scrollbar_target_at(window_id, x, y) {
-                    Some(ScrollbarTarget::Listing) => Some(WidgetId(HIT_LIST)),
-                    Some(ScrollbarTarget::PreviewDetails) => Some(WidgetId(HIT_PREVIEW_DETAILS)),
-                    Some(ScrollbarTarget::BreadcrumbHorizontal) | None => map.scroll_target(point),
-                };
-                if target == Some(WidgetId(HIT_BREADCRUMB_MENU)) {
-                    let Some(menu_layout) = layout.breadcrumb_menu else {
-                        return false;
-                    };
-                    let Some(window) = self.registry.get_mut(window_id) else {
-                        return false;
-                    };
-                    if let Some(menu) = window.breadcrumb_menu.as_mut() {
-                        if dx != 0.0 && menu_layout.max_horizontal_scroll > 0.0 {
-                            menu.horizontal_scroll_offset = (menu.horizontal_scroll_offset + dx)
-                                .clamp(0.0, menu_layout.max_horizontal_scroll);
-                        }
-                        if dy != 0.0 {
-                            menu.scroll_offset =
-                                (menu.scroll_offset + dy).clamp(0.0, menu_layout.max_scroll);
-                        }
-                    }
-                    return true;
-                }
-                if target == Some(WidgetId(HIT_LIST)) {
-                    let now = self.now;
-                    if let Some(window) = self.registry.get_mut(window_id) {
-                        window.scroll_listing_by(dy, now);
-                    }
-                    return true;
-                }
-                if target == Some(WidgetId(HIT_PREVIEW_DETAILS)) {
-                    let Some(preview) = layout.preview else {
-                        return false;
-                    };
-                    let Some(window) = self.registry.get_mut(window_id) else {
-                        return false;
-                    };
-                    let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
-                    window
-                        .preview
-                        .details_scroll
-                        .resize(preview.details_content_height, viewport);
-                    window.preview.details_scroll.scroll_by(dy);
-                    return true;
-                }
-                false
+                self.handle_scroll_input(window_id, x, y, dx, dy, source, stop, timestamp_ms)
             }
             PointerKind::Press(_) | PointerKind::Release(_) => false,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_scroll_input(
+        &mut self,
+        window_id: u64,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
+    ) -> bool {
+        let active_input = self
+            .registry
+            .get(window_id)
+            .is_some_and(|window| window.path_bar.is_editing() || window.status_rename.is_some());
+        if active_input {
+            self.path_edit_drag = None;
+            self.status_rename_drag = None;
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window.blur_text_inputs();
+            }
+            self.registry.focus(window_id);
+        }
+        let Some(window) = self.registry.get(window_id) else {
+            return false;
+        };
+        let layout = crate::render::compute_layout(window);
+        let point = Point::new(x, y);
+        let path_scrollable = !window.path_bar.is_editing()
+            && layout.path_scroll.max_offset > 0.0
+            && point.x >= layout.path_area.x
+            && point.x < layout.path_area.right()
+            && point.y >= layout.path_area.y
+            && point.y < layout.path_area.bottom();
+        if path_scrollable {
+            let max = layout.path_scroll.max_offset;
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window.flicks.path.input(dx, dy, source, stop, timestamp_ms);
+                let delta = if dx != 0.0 { dx } else { dy };
+                if delta != 0.0 {
+                    let current = window
+                        .path_scroll
+                        .unwrap_or(layout.path_scroll.offset)
+                        .clamp(0.0, max);
+                    let next = (current + delta).clamp(0.0, max);
+                    if (next - current).abs() > f64::EPSILON || window.path_scroll.is_none() {
+                        window.path_scroll = Some(next);
+                    }
+                    window.hover_segment = None;
+                    window.path_tooltip = None;
+                    window.close_breadcrumb_menu();
+                }
+            }
+            return true;
+        }
+        let map = layout.hit_map(window);
+        if matches!(
+            map.hit(point),
+            Some(id) if id.0 == HIT_STATUS
+                || id.0 == HIT_STATUS_NAME
+                || id.0 == HIT_HEADER_ABSORB
+                || id.0 == HIT_COLUMN_HEADER
+                || matches!(id.0, 500..=502)
+                || (1..=9).contains(&id.0)
+                || (HIT_SEGMENT_BASE..=199).contains(&id.0)
+        ) {
+            return true;
+        }
+        let target = match self.scrollbar_target_at(window_id, x, y) {
+            Some(ScrollbarTarget::Listing) => Some(WidgetId(HIT_LIST)),
+            Some(ScrollbarTarget::PreviewDetails) => Some(WidgetId(HIT_PREVIEW_DETAILS)),
+            Some(ScrollbarTarget::BreadcrumbHorizontal) | None => map.scroll_target(point),
+        };
+        if target == Some(WidgetId(HIT_BREADCRUMB_MENU)) {
+            let Some(menu_layout) = layout.breadcrumb_menu.as_ref() else {
+                return false;
+            };
+            let (max_scroll, max_horizontal) =
+                (menu_layout.max_scroll, menu_layout.max_horizontal_scroll);
+            let Some(window) = self.registry.get_mut(window_id) else {
+                return false;
+            };
+            window
+                .flicks
+                .breadcrumb
+                .input(dx, dy, source, stop, timestamp_ms);
+            if let Some(menu) = window.breadcrumb_menu.as_mut() {
+                if dx != 0.0 && max_horizontal > 0.0 {
+                    menu.horizontal_scroll_offset =
+                        (menu.horizontal_scroll_offset + dx).clamp(0.0, max_horizontal);
+                }
+                if dy != 0.0 {
+                    menu.scroll_offset = (menu.scroll_offset + dy).clamp(0.0, max_scroll);
+                }
+            }
+            return true;
+        }
+        if target == Some(WidgetId(HIT_LIST)) {
+            let now = self.now;
+            if let Some(window) = self.registry.get_mut(window_id) {
+                window
+                    .flicks
+                    .listing
+                    .input(dx, dy, source, stop, timestamp_ms);
+                if dy != 0.0 {
+                    window.scroll_listing_by(dy, now);
+                }
+            }
+            return true;
+        }
+        if target == Some(WidgetId(HIT_PREVIEW_DETAILS)) {
+            let Some(preview) = layout.preview.as_ref() else {
+                return false;
+            };
+            let Some(window) = self.registry.get_mut(window_id) else {
+                return false;
+            };
+            let viewport = preview.details.map(|rect| rect.height).unwrap_or(0.0);
+            window
+                .preview
+                .details_scroll
+                .resize(preview.details_content_height, viewport);
+            window
+                .flicks
+                .details
+                .input(dx, dy, source, stop, timestamp_ms);
+            if dy != 0.0 {
+                window.preview.details_scroll.scroll_by(dy);
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_touch(&mut self, window_id: u64, phase: TouchPhase, x: f64, y: f64) -> bool {
         match phase {
             TouchPhase::Down => {
+                if let Some(window) = self.registry.get_mut(window_id) {
+                    window.cancel_flicks();
+                }
                 let active_input = self.registry.get(window_id).is_some_and(|window| {
                     window.path_bar.is_editing() || window.status_rename.is_some()
                 });
@@ -2646,6 +2726,9 @@ impl WindowApplication for FilesApp {
                 modifiers,
                 ..
             } => {
+                if let Some(window) = self.registry.get_mut(id) {
+                    window.cancel_flicks();
+                }
                 if !modifiers.ctrl
                     && !modifiers.alt
                     && !modifiers.super_key
@@ -3640,6 +3723,151 @@ mod tests {
             y
         ));
         assert_eq!(app.registry.get(id).unwrap().scroll.offset, 0.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_flick_glides_listing_and_stops_on_press_or_wheel() {
+        let dir = scratch("flick-scroll");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..80 {
+            std::fs::write(work.join(format!("entry-{index:02}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let (x, y) = {
+            let window = app.registry.get(id).unwrap();
+            let layout = crate::render::compute_layout(window);
+            let list = layout.list.expect("listing visible");
+            let row = crate::render::row_rect(list, 5, 0.0);
+            center(row)
+        };
+        let touchpad = |dx: f64, dy: f64, stop: bool, timestamp_ms: u64| PointerKind::ScrollAxis {
+            dx,
+            dy,
+            source: AxisSource::Finger,
+            stop,
+            timestamp_ms,
+        };
+        assert!(app.handle_pointer(id, touchpad(0.0, 16.0, false, 100), x, y));
+        assert!(app.handle_pointer(id, touchpad(0.0, 16.0, false, 116), x, y));
+        let immediate = app.registry.get(id).unwrap().scroll.offset;
+        assert!(immediate >= 31.0, "immediate {immediate}");
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 132), x, y));
+        app.tick(148);
+        let glided = app.registry.get(id).unwrap().scroll.offset;
+        assert!(glided > immediate, "flick glided {glided} from {immediate}");
+        assert!(glided <= app.registry.get(id).unwrap().scroll.max_offset());
+        let held = glided;
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+        app.tick(164);
+        assert!((app.registry.get(id).unwrap().scroll.offset - held).abs() < 1e-6);
+
+        let before_wheel = app.registry.get(id).unwrap().scroll.offset;
+        assert!(app.handle_pointer(id, touchpad(0.0, 20.0, false, 200), x, y));
+        assert!(app.handle_pointer(id, touchpad(0.0, 0.0, true, 216), x, y));
+        let wheel_before = app.registry.get(id).unwrap().scroll.offset;
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: 15.0 }, x, y));
+        let stepped = app.registry.get(id).unwrap().scroll.offset;
+        assert!(stepped > wheel_before && stepped != wheel_before);
+        app.tick(232);
+        assert!((app.registry.get(id).unwrap().scroll.offset - stepped).abs() < 1e-6);
+        let _ = before_wheel;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn touchpad_drag_timeline_follows_raw_deltas_and_coasts_monotonically() {
+        let dir = scratch("flick-timeline");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for index in 0..200 {
+            std::fs::write(work.join(format!("entry-{index:03}.txt")), b"x").unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        let window = app.registry.get(id).unwrap();
+        assert!(window.scroll.max_offset() > 200.0);
+        let layout = crate::render::compute_layout(window);
+        let list = layout.list.expect("listing visible");
+        let (x, y) = center(crate::render::row_rect(list, 2, window.scroll.offset));
+        let touchpad = |dy: f64, stop: bool, timestamp_ms: u64| PointerKind::ScrollAxis {
+            dx: 0.0,
+            dy,
+            source: AxisSource::Finger,
+            stop,
+            timestamp_ms,
+        };
+        let mut raw = 0.0;
+        let mut timestamp = 1_000u64;
+        let frame_delta = 7.25;
+        for _ in 0..12 {
+            assert!(app.handle_pointer(id, touchpad(frame_delta, false, timestamp), x, y));
+            raw += frame_delta;
+            let offset = app.registry.get(id).unwrap().scroll.offset;
+            assert!(
+                (offset - raw).abs() < 1e-6,
+                "drag offset {offset} diverged from raw {raw}"
+            );
+            timestamp += 16;
+        }
+        let release = timestamp + 8;
+        assert!(app.handle_pointer(id, touchpad(0.0, true, release), x, y));
+        let at_lift = app.registry.get(id).unwrap().scroll.offset;
+        assert!((at_lift - raw).abs() < 1e-6, "stop frame moved offset");
+        app.tick(release);
+        assert!((app.registry.get(id).unwrap().scroll.offset - at_lift).abs() < 1e-6);
+        let mut steps = Vec::new();
+        let mut now = release;
+        let mut previous = at_lift;
+        while let Some(deadline) = app.registry.get(id).unwrap().flick_deadline_ms(now) {
+            if deadline > now + 5_000 || steps.len() > 300 {
+                break;
+            }
+            now = deadline;
+            app.tick(now);
+            let offset = app.registry.get(id).unwrap().scroll.offset;
+            steps.push(offset - previous);
+            previous = offset;
+        }
+        assert!(steps.len() > 8, "coast settled too fast: {steps:?}");
+        let per_frame = (frame_delta / 16.0) * (1000.0 / 60.0);
+        assert!(
+            steps[0] > 0.0 && steps[0] <= per_frame + 1e-6,
+            "first post-lift step {} exceeds {per_frame} per frame",
+            steps[0]
+        );
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1] <= pair[0] + 1e-9,
+                "files coast accelerated after lift: {pair:?}"
+            );
+        }
+        assert!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .flick_deadline_ms(now)
+                .is_none()
+        );
+
+        let before_reversal = app.registry.get(id).unwrap().scroll.offset;
+        let reverse_ts = now + 100;
+        assert!(app.handle_pointer(id, touchpad(-6.0, false, reverse_ts), x, y));
+        assert_eq!(
+            app.registry.get(id).unwrap().scroll.offset,
+            before_reversal - 6.0
+        );
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), x, y));
+        app.tick(reverse_ts + 80);
+        assert_eq!(
+            app.registry.get(id).unwrap().scroll.offset,
+            before_reversal - 6.0,
+            "press did not cancel the new touch gesture"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

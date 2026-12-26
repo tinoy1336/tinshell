@@ -37,8 +37,8 @@ use xkbcommon::xkb::{
 };
 
 use crate::event::{
-    InputSource, KeyModifiers, OutputChange, OutputEvent, OutputId, OutputInfo, OutputTransform,
-    PointerKind, RuntimeEvent, TouchPhase, WindowEvent, WindowId,
+    AxisSource, InputSource, KeyModifiers, OutputChange, OutputEvent, OutputId, OutputInfo,
+    OutputTransform, PointerKind, RuntimeEvent, TouchPhase, WindowEvent, WindowId,
 };
 use crate::runtime::LoopData;
 
@@ -446,6 +446,15 @@ pub(crate) struct HostShared {
     touch: Option<wl_touch::WlTouch>,
     pointer_focus: Option<WindowId>,
     pointer_position: (f64, f64),
+    axis_source: AxisSource,
+    axis_pending_x: f64,
+    axis_pending_y: f64,
+    axis_stop_pending: bool,
+    axis_discrete: bool,
+    axis_has_pending: bool,
+    axis_time_ms: Option<u32>,
+    axis_clock_anchor: Option<(u32, u64)>,
+    axis_last_mapped_ms: Option<u64>,
     keyboard_focus: Option<WindowId>,
     touches: HashMap<i32, (WindowId, f64, f64)>,
     xkb_context: Option<XkbContext>,
@@ -462,6 +471,99 @@ pub(crate) struct HostShared {
     next_output_id: u32,
     windows: HashMap<WindowId, HostWindow>,
     next_id: u32,
+}
+
+impl HostShared {
+    fn reset_axis_frame(&mut self) {
+        self.axis_pending_x = 0.0;
+        self.axis_pending_y = 0.0;
+        self.axis_stop_pending = false;
+        self.axis_discrete = false;
+        self.axis_has_pending = false;
+        self.axis_time_ms = None;
+        self.axis_clock_anchor = None;
+        self.axis_last_mapped_ms = None;
+        self.axis_source = AxisSource::Unknown;
+    }
+
+    /// Map a Wayland axis timestamp onto the runtime millisecond clock while
+    /// preserving protocol spacing across batched frame dispatch.
+    fn map_axis_timestamp(&mut self, wl_time: u32, now_ms: u64) -> u64 {
+        let anchor = match self.axis_clock_anchor {
+            Some(anchor) if wl_time.wrapping_sub(anchor.0) <= 5_000 => anchor,
+            _ => {
+                let anchor = (wl_time, now_ms);
+                self.axis_clock_anchor = Some(anchor);
+                anchor
+            }
+        };
+        let elapsed = wl_time.wrapping_sub(anchor.0) as u64;
+        let candidate = anchor.1.saturating_add(elapsed);
+        let previous = self.axis_last_mapped_ms.unwrap_or(0);
+        let mapped = if candidate <= previous && now_ms > previous {
+            now_ms
+        } else {
+            candidate.max(previous)
+        };
+        self.axis_last_mapped_ms = Some(mapped);
+        mapped
+    }
+
+    /// Drain one pending pointer axis frame into up to two pointer events: a
+    /// motion event carrying any delta and a separate stop event.
+    fn take_axis_frame(&mut self, now_ms: u64) -> (Option<PointerKind>, Option<PointerKind>) {
+        let dx = std::mem::take(&mut self.axis_pending_x);
+        let dy = std::mem::take(&mut self.axis_pending_y);
+        let stop = std::mem::take(&mut self.axis_stop_pending);
+        let pending = std::mem::take(&mut self.axis_has_pending);
+        let discrete = std::mem::take(&mut self.axis_discrete);
+        let axis_time = self.axis_time_ms.take();
+        let mut source = self.axis_source;
+        if discrete {
+            source = AxisSource::Wheel;
+        } else if source == AxisSource::Unknown && (dx.fract() != 0.0 || dy.fract() != 0.0) {
+            source = AxisSource::Finger;
+        }
+        let mut first = None;
+        let mut second = None;
+        if source.is_touchpad() && (pending || stop) {
+            let mapped = axis_time
+                .map(|time| self.map_axis_timestamp(time, now_ms))
+                .unwrap_or_else(|| now_ms.max(self.axis_last_mapped_ms.unwrap_or(now_ms)));
+            if stop {
+                if dx != 0.0 || dy != 0.0 {
+                    first = Some(PointerKind::ScrollAxis {
+                        dx,
+                        dy,
+                        source,
+                        stop: false,
+                        timestamp_ms: mapped,
+                    });
+                }
+                second = Some(PointerKind::ScrollAxis {
+                    dx: 0.0,
+                    dy: 0.0,
+                    source,
+                    stop: true,
+                    timestamp_ms: mapped.max(now_ms),
+                });
+                self.axis_clock_anchor = None;
+                self.axis_last_mapped_ms = None;
+                self.axis_source = AxisSource::Unknown;
+            } else {
+                first = Some(PointerKind::ScrollAxis {
+                    dx,
+                    dy,
+                    source,
+                    stop: false,
+                    timestamp_ms: mapped,
+                });
+            }
+        } else if !source.is_touchpad() && (dx != 0.0 || dy != 0.0) {
+            first = Some(PointerKind::Axis { dx, dy });
+        }
+        (first, second)
+    }
 }
 
 impl Drop for HostShared {
@@ -548,6 +650,15 @@ pub(crate) fn bind_globals(
         touch: None,
         pointer_focus: None,
         pointer_position: (0.0, 0.0),
+        axis_source: AxisSource::Unknown,
+        axis_pending_x: 0.0,
+        axis_pending_y: 0.0,
+        axis_stop_pending: false,
+        axis_discrete: false,
+        axis_has_pending: false,
+        axis_time_ms: None,
+        axis_clock_anchor: None,
+        axis_last_mapped_ms: None,
         keyboard_focus: None,
         touches: HashMap::new(),
         xkb_context: None,
@@ -2098,6 +2209,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     let focused =
                         surface_window(&host, &surface).or_else(|| host.pointer_focus.take());
                     host.pointer_focus = None;
+                    host.reset_axis_frame();
                     (focused, host.pointer_position)
                 };
                 if let Some(window) = focused {
@@ -2140,28 +2252,63 @@ impl Dispatch<wl_pointer::WlPointer, ()> for LoopData {
                     emit_pointer(state, window, kind, focused.1.0, focused.1.1);
                 }
             }
-            wl_pointer::Event::Axis { axis, value, .. } => {
-                let focused = {
-                    let host = state.host.borrow();
-                    (host.pointer_focus, host.pointer_position)
+            wl_pointer::Event::Axis {
+                time, axis, value, ..
+            } => {
+                let mut host = state.host.borrow_mut();
+                host.axis_time_ms = Some(time);
+                match axis {
+                    wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        host.axis_pending_y += value;
+                        host.axis_has_pending = true;
+                    }
+                    wayland_client::WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        host.axis_pending_x += value;
+                        host.axis_has_pending = true;
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::AxisSource { axis_source } => {
+                let mut host = state.host.borrow_mut();
+                host.axis_source = match axis_source {
+                    wayland_client::WEnum::Value(wl_pointer::AxisSource::Wheel) => {
+                        AxisSource::Wheel
+                    }
+                    wayland_client::WEnum::Value(wl_pointer::AxisSource::Finger) => {
+                        AxisSource::Finger
+                    }
+                    wayland_client::WEnum::Value(wl_pointer::AxisSource::Continuous) => {
+                        AxisSource::Continuous
+                    }
+                    _ => AxisSource::Unknown,
                 };
-                if let Some(window) = focused.0 {
-                    let (dx, dy) = match axis {
-                        wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
-                            (0.0, value)
-                        }
-                        wayland_client::WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
-                            (value, 0.0)
-                        }
-                        _ => return,
-                    };
-                    emit_pointer(
-                        state,
-                        window,
-                        PointerKind::Axis { dx, dy },
-                        focused.1.0,
-                        focused.1.1,
-                    );
+            }
+            wl_pointer::Event::AxisDiscrete { .. } => {
+                state.host.borrow_mut().axis_discrete = true;
+            }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                let mut host = state.host.borrow_mut();
+                host.axis_time_ms = Some(time);
+                host.axis_stop_pending = true;
+                host.axis_has_pending = true;
+            }
+            wl_pointer::Event::Frame => {
+                let now_ms = state.now_ms();
+                let (focused, first, second) = {
+                    let mut host = state.host.borrow_mut();
+                    let focused = (host.pointer_focus, host.pointer_position);
+                    let (first, second) = host.take_axis_frame(now_ms);
+                    (focused, first, second)
+                };
+                let Some(window) = focused.0 else {
+                    return;
+                };
+                if let Some(kind) = first {
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
+                }
+                if let Some(kind) = second {
+                    emit_pointer(state, window, kind, focused.1.0, focused.1.1);
                 }
             }
             _ => {}
@@ -2615,6 +2762,83 @@ mod tests {
     fn host_error_display_names_missing_window() {
         let error = HostError::UnknownWindow(WindowId(7));
         assert!(error.to_string().contains("7"));
+    }
+
+    #[test]
+    fn batched_axis_frames_preserve_protocol_spacing_and_reset_on_gaps() {
+        let mut host = HostShared::default();
+        assert_eq!(host.map_axis_timestamp(10_000, 5_000), 5_000);
+        assert_eq!(host.map_axis_timestamp(10_008, 5_000), 5_008);
+        assert_eq!(host.map_axis_timestamp(10_016, 5_000), 5_016);
+        assert_eq!(
+            host.map_axis_timestamp(10_016, 5_100),
+            5_100,
+            "frozen protocol time falls back to the runtime clock"
+        );
+        host.axis_clock_anchor = None;
+        host.axis_last_mapped_ms = None;
+        assert_eq!(host.map_axis_timestamp(20_000, 9_000), 9_000);
+        assert_eq!(host.map_axis_timestamp(30_000, 12_000), 12_000);
+        host.reset_axis_frame();
+        assert_eq!(host.axis_source, AxisSource::Unknown);
+        assert!(host.axis_clock_anchor.is_none());
+        assert!(host.axis_last_mapped_ms.is_none());
+    }
+
+    #[test]
+    fn axis_frames_emit_incremental_touchpad_deltas_then_split_stop() {
+        let mut host = HostShared::default();
+        host.axis_source = AxisSource::Finger;
+        for index in 0..5u64 {
+            host.axis_time_ms = Some(1_000 + index as u32 * 16);
+            host.axis_pending_y = 2.5;
+            host.axis_has_pending = true;
+            let (first, second) = host.take_axis_frame(5_000);
+            assert!(second.is_none());
+            match first {
+                Some(PointerKind::ScrollAxis {
+                    dx,
+                    dy,
+                    source,
+                    stop,
+                    timestamp_ms,
+                }) => {
+                    assert_eq!(
+                        (dx, dy, source, stop),
+                        (0.0, 2.5, AxisSource::Finger, false)
+                    );
+                    assert_eq!(timestamp_ms, 5_000 + index * 16);
+                }
+                other => panic!("expected touchpad motion, got {other:?}"),
+            }
+        }
+        host.axis_time_ms = Some(1_080);
+        host.axis_pending_y = 1.25;
+        host.axis_has_pending = true;
+        host.axis_stop_pending = true;
+        let (motion, stop) = host.take_axis_frame(5_000);
+        assert!(matches!(
+            motion,
+            Some(PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy,
+                source: AxisSource::Finger,
+                stop: false,
+                timestamp_ms: 5_080,
+            }) if (dy - 1.25).abs() < 1e-9
+        ));
+        assert!(matches!(
+            stop,
+            Some(PointerKind::ScrollAxis {
+                dx: 0.0,
+                dy: 0.0,
+                source: AxisSource::Finger,
+                stop: true,
+                timestamp_ms: 5_080,
+            })
+        ));
+        assert_eq!(host.axis_source, AxisSource::Unknown);
+        assert!(host.take_axis_frame(5_010) == (None, None));
     }
 
     #[test]

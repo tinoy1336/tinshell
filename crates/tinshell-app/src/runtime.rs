@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cairo::ImageSurface;
@@ -39,12 +39,32 @@ pub enum RuntimeError {
     Io(#[from] std::io::Error),
 }
 
+/// Process-wide monotonic start instant. Host Wayland event timestamps and
+/// each app service loop must use one clock so deadlines compare directly.
+fn process_start() -> Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
+fn process_now_ms() -> u64 {
+    process_start()
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
 /// The event loop's shared data. Wayland dispatch, timers and channels push
 /// high-level events into `events`; apps read them from [`Runtime::poll`].
 pub(crate) struct LoopData {
     pub(crate) events: Rc<RefCell<Vec<RuntimeEvent>>>,
     pub(crate) host: Rc<RefCell<HostShared>>,
     pub(crate) sender: Sender<RuntimeEvent>,
+}
+
+impl LoopData {
+    pub(crate) fn now_ms(&self) -> u64 {
+        process_now_ms()
+    }
 }
 
 /// Cloneable handle for posting events into a running runtime.
@@ -153,7 +173,6 @@ pub struct Runtime {
     shm_dir: PathBuf,
     socket_path: Option<PathBuf>,
     timers: Rc<RefCell<HashMap<u64, RegistrationToken>>>,
-    started: Instant,
     running: bool,
 }
 
@@ -207,7 +226,6 @@ impl Runtime {
             shm_dir,
             socket_path: None,
             timers: Rc::new(RefCell::new(HashMap::new())),
-            started: Instant::now(),
             running: true,
         })
     }
@@ -244,9 +262,9 @@ impl Runtime {
         post_event(&self.sender, &self.pending_posts, event)
     }
 
-    /// Monotonic milliseconds since the runtime was created.
+    /// Monotonic milliseconds shared by every runtime in this process.
     pub fn now_ms(&self) -> u64 {
-        self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        process_now_ms()
     }
 
     /// Schedule a one-shot timer event after `delay`. A timer already pending
@@ -689,6 +707,31 @@ mod tests {
         let first = runtime.now_ms();
         std::thread::sleep(Duration::from_millis(5));
         assert!(runtime.now_ms() >= first);
+    }
+
+    #[test]
+    fn separate_runtimes_share_one_process_monotonic_clock() {
+        let first = Runtime::new().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let second = Runtime::new().unwrap();
+        let first_now = first.now_ms();
+        let second_now = second.now_ms();
+        assert!(
+            second_now >= first_now && second_now - first_now < 5,
+            "runtime clocks diverged: first={first_now} second={second_now}"
+        );
+        let loop_now = second.loop_data.now_ms();
+        assert!(
+            loop_now >= second_now && loop_now - second_now < 5,
+            "host loop clock diverged: second={second_now} loop={loop_now}"
+        );
+        let host_event_ts = loop_now;
+        let flick_deadline = host_event_ts + 16;
+        let wait = flick_deadline.saturating_sub(first.now_ms());
+        assert!(
+            wait <= 25,
+            "late-mounted app runtime delayed flick deadline by {wait}ms"
+        );
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

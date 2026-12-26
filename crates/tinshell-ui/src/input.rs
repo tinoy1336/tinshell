@@ -3,6 +3,7 @@
 use tinshell_draw::Point;
 
 use crate::hit::{HitMap, WidgetId};
+use crate::scroll::ScrollSource;
 
 /// Keyboard modifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,7 +108,11 @@ pub enum InputEvent {
     },
     Scroll {
         point: Point,
+        dx: f64,
         dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
     },
     Key {
         key: Key,
@@ -125,7 +130,11 @@ pub enum InputEffect {
     Click(WidgetId),
     Scroll {
         target: WidgetId,
+        dx: f64,
         dy: f64,
+        source: ScrollSource,
+        stop: bool,
+        timestamp_ms: u64,
     },
     Key {
         target: Option<WidgetId>,
@@ -288,8 +297,22 @@ impl UiInput {
                     _ => InputEffect::None,
                 }
             }
-            InputEvent::Scroll { point, dy } => match hits.scroll_target(*point) {
-                Some(target) => InputEffect::Scroll { target, dy: *dy },
+            InputEvent::Scroll {
+                point,
+                dx,
+                dy,
+                source,
+                stop,
+                timestamp_ms,
+            } => match hits.scroll_target(*point) {
+                Some(target) => InputEffect::Scroll {
+                    target,
+                    dx: *dx,
+                    dy: *dy,
+                    source: *source,
+                    stop: *stop,
+                    timestamp_ms: *timestamp_ms,
+                },
                 None => InputEffect::None,
             },
             InputEvent::Key {
@@ -429,7 +452,11 @@ mod tests {
         let scroll = input.dispatch(
             &InputEvent::Scroll {
                 point: Point::new(12.0, 12.0),
+                dx: 0.0,
                 dy: 3.0,
+                source: ScrollSource::Wheel,
+                stop: false,
+                timestamp_ms: 0,
             },
             &hits,
         );
@@ -437,7 +464,11 @@ mod tests {
             scroll,
             InputEffect::Scroll {
                 target: WidgetId(1),
-                dy: 3.0
+                dx: 0.0,
+                dy: 3.0,
+                source: ScrollSource::Wheel,
+                stop: false,
+                timestamp_ms: 0,
             }
         );
     }
