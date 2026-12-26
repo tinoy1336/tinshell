@@ -19,7 +19,7 @@ The project does not depend on GTK or AGS.
 
 The workspace builds the CLI and service binaries under `crates/tinshell-cli`,
 the shared crates, every app crate and the greeter. The workspace test suite
-passes 2083 tests across 60 suites.
+passes 2087 tests across 60 suites.
 
 Known gaps:
 
@@ -268,6 +268,14 @@ paths, names or machine state.
   unmount, idle-unload and restore; `LoadedMemory` and `RestoreClaim` own the
   per-owner loaded-set files and exclusive restore claims.
   `ServiceHooks::with_loaded_apps` feeds `Call::LazyStatus`.
+- `tinshell_app::detach::spawn_detached` runs external app spawns through
+  `systemd-run --user --scope --collect --quiet --slice=app.slice --expand-environment=no --`
+  so launched applications start in a transient user scope outside the shell
+  unit cgroup and survive a shell restart. It falls back to a direct spawn when
+  `systemd-run` cannot be started. Launcher `open`/`spawn`, dock `xdg-open`
+  and files default opens use it; launcher desktop entries still dispatch
+  through `hyprctl dispatch hl.dsp.exec_cmd` under Hyprland's
+  `session-4.scope`.
 
 ### Shared UI framework
 
@@ -586,8 +594,10 @@ Service names:
 Systemd units and installed files:
 
 - `systemd/tinshell-shell.service` runs `scripts/tinshell-boot boot` with
-  `Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=3`,
-  `StartLimitIntervalSec=60` and `OnFailure=tinshell-islands-fallback.service`.
+  explicit `KillMode=control-group` (helper children are reaped on stop while
+  launched apps detach into transient user scopes), `Restart=on-failure`,
+  `RestartSec=5`, `StartLimitBurst=3`, `StartLimitIntervalSec=60` and
+  `OnFailure=tinshell-islands-fallback.service`.
 - `systemd/tinshell-warm.service` is a oneshot running
   `scripts/build-all.sh --quiet`. `systemd/tinshell-islands-fallback.service`
   runs `scripts/tinshell-boot fleet`.
@@ -772,6 +782,13 @@ Host and boot:
   boot spawns one universal host.
 - Crash log tee applies to foreground and transient unit spawns; a bare
   development run and the greeter are exempt.
+- External applications launched by the launcher (`Open`, `Spawn`, bang
+  commands), dock (`xdg-open`) or files (default open) run in a transient user
+  scope under `app.slice`, outside `tinshell-shell.service`; a shell restart
+  leaves them and their early Electron/Chromium GPU and zygote children alive.
+  Electron moves only its main PID into `app-<id>-<pid>.scope`, so child
+  processes inherit the caller's cgroup and must be detached by the
+  launcher.
 - `<instance> debug frames [seconds] [window-label-prefix]` measures one
   configured window without blocking the host loop: duration defaults to 5 s
   and caps at 60 s, invalid or non-positive durations answer the usage error,

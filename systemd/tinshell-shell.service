@@ -11,6 +11,9 @@ OnFailure=tinshell-islands-fallback.service
 [Service]
 Type=simple
 ExecStart=__TREE__/scripts/tinshell-boot boot
+# Shell helpers stay in the unit cgroup and are reaped on stop; launched apps
+# spawn in transient user scopes and survive a shell restart.
+KillMode=control-group
 Restart=on-failure
 RestartSec=5
 

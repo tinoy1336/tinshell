@@ -106,17 +106,10 @@ impl ProcessRunner for SystemRunner {
     }
 
     fn spawn_detached(&mut self, argv: &[String]) -> Result<(), String> {
-        let Some((program, args)) = argv.split_first() else {
+        if argv.is_empty() {
             return Err("empty command".to_string());
-        };
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| friendly_error_for(&error))
+        }
+        tinshell_app::spawn_detached(argv)
     }
 }
 

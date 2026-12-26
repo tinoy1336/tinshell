@@ -22,8 +22,22 @@ pub trait ExternalRunner: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemRunner;
 
+/// File openers launch applications and must leave the shell unit cgroup.
+fn is_detached_opener(program: &Path) -> bool {
+    program.file_name().and_then(|name| name.to_str()) == Some("xdg-open")
+}
+
 impl ExternalRunner for SystemRunner {
     fn run(&self, program: &Path, args: &[String]) -> Option<CommandOutput> {
+        if is_detached_opener(program) {
+            let mut argv = vec![program.to_string_lossy().into_owned()];
+            argv.extend(args.iter().cloned());
+            tinshell_app::spawn_detached(&argv).ok()?;
+            return Some(CommandOutput {
+                success: true,
+                stdout: Vec::new(),
+            });
+        }
         let output = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -133,6 +147,13 @@ pub(crate) mod tests {
             text.pop();
         }
         assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn xdg_open_uses_detached_opener() {
+        assert!(is_detached_opener(Path::new("xdg-open")));
+        assert!(is_detached_opener(Path::new("/usr/bin/xdg-open")));
+        assert!(!is_detached_opener(Path::new("notify-send")));
     }
 
     #[test]

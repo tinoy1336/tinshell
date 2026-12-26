@@ -9,6 +9,7 @@
 pub mod bridge;
 pub mod commands;
 pub mod config_commands;
+pub mod detach;
 pub mod event;
 pub mod frame_log;
 pub mod hooks;
@@ -29,6 +30,7 @@ pub use bridge::{
 };
 pub use commands::{CommandFn, CommandRegistry, CommandResult, DeferredCommandFn};
 pub use config_commands::{ConfigApp, register_config_commands};
+pub use detach::{scoped_spawn_argv, spawn_detached};
 pub use event::{
     CommandResponder, InputSource, IpcRequest, KeyModifiers, OutputEvent, OutputId, OutputInfo,
     OutputTransform, PointerKind, RuntimeEvent, ServiceEvent, TouchPhase, WindowEvent, WindowId,

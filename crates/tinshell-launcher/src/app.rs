@@ -227,7 +227,7 @@ impl LauncherExecutor for SystemExecutor {
     }
 
     fn open(&mut self, target: &str) -> Result<(), String> {
-        detached(&["xdg-open".into(), target.to_string()])
+        tinshell_app::spawn_detached(&["xdg-open".into(), target.to_string()])
     }
 
     fn launch(
@@ -247,7 +247,7 @@ impl LauncherExecutor for SystemExecutor {
     }
 
     fn spawn(&mut self, argv: &[String]) -> Result<(), String> {
-        detached(argv)
+        tinshell_app::spawn_detached(argv)
     }
 
     fn create_open(&mut self, path: &str, directory: bool) -> Result<(), String> {
