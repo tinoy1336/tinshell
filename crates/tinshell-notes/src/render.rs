@@ -933,7 +933,7 @@ fn notes_scrollbar_track(style: &NotesStyle, width: f64, height: f64) -> Rect {
         ))
 }
 
-/// Right-edge strip where the overlay scrollbar reacts to pointer hover.
+/// Right-edge strip where the thin shared scrollbar reacts to pointer hover.
 pub fn scrollbar_hit_rect(style: &NotesStyle, width: f64, height: f64) -> Rect {
     let viewport = notes_scrollbar_viewport(style, width, height);
     Scrollbar::new(ScrollbarSpec::notes()).hover_rect(viewport)
@@ -2404,24 +2404,26 @@ mod tests {
     }
 
     #[test]
-    fn overlay_scrollbar_is_hidden_at_rest_and_shows_with_gtk_wash_geometry() {
+    fn overlay_scrollbar_is_hidden_at_rest_and_shows_thin_strip() {
         let style = style();
         let long = "line\n".repeat(80);
         let mut frame = input(&long);
         let rest = note_geometry(&style, &frame, 250.0, 250.0);
         assert!(rest.max_scroll > 0.0);
         assert!(!rest.scrollbar_visible);
-        let plain = render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
+        let target = RenderTarget::new(250.0, 250.0, 1.0);
+        let plain = render_note_surface(&style, &frame, target).unwrap();
 
         frame.scroll_indicator_visible = true;
         let shown = note_geometry(&style, &frame, 250.0, 250.0);
         assert!(shown.scrollbar_visible);
-        let scrolled =
-            render_note_png(&style, &frame, RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
-        assert_ne!(plain, scrolled);
+        let scrolled = render_note_surface(&style, &frame, target).unwrap();
 
         let viewport = notes_scrollbar_viewport(&style, 250.0, 250.0);
-        let mut shared = Scrollbar::new(ScrollbarSpec::notes());
+        let spec = ScrollbarSpec::notes();
+        assert_eq!(spec.thin_width, SCROLLBAR_WIDTH);
+        assert_eq!(spec.metrics(0.0), spec.metrics(1.0));
+        let mut shared = Scrollbar::new(spec);
         shared.note_activity(0.0);
         let state = ScrollState {
             offset: shown.scroll,
@@ -2432,19 +2434,57 @@ mod tests {
         assert_eq!(shown.scrollbar_track, layout.track);
         assert_eq!(shown.scrollbar_visible, shared.is_visible(viewport, &state));
         let thumb = layout.thumb;
-        let wash = Rect::new(
-            thumb.x - 3.0,
-            thumb.y + 5.0,
-            8.0,
-            (thumb.height - 10.0).max(0.0),
-        );
         assert_eq!(thumb.x, 240.0);
         assert_eq!(thumb.width, 2.0);
-        assert_eq!(wash.x, thumb.x - 3.0);
-        assert_eq!(wash.width, 8.0);
-        assert_eq!(wash.y, thumb.y + 5.0);
-        assert_eq!(wash.height, thumb.height - 10.0);
         assert!(thumb.height >= 12.0);
+
+        let mut hovered = shared.clone();
+        hovered.set_pointer(true, true, 0.0);
+        hovered.tick(160.0);
+        let hover_layout = hovered
+            .layout(
+                viewport,
+                &ScrollState {
+                    offset: shown.scroll,
+                    content: shown.content_height,
+                    viewport: shown.viewport.height,
+                },
+            )
+            .unwrap();
+        assert_eq!(hover_layout.width, thumb.width);
+        assert_eq!(hover_layout.thumb, thumb);
+
+        let pixel = |surface: &ImageSurface, x: usize, y: usize| {
+            let stride = surface.stride() as usize;
+            let mut bytes = [0u8; 4];
+            surface
+                .with_data(|data| {
+                    let offset = y * stride + x * 4;
+                    bytes.copy_from_slice(&data[offset..offset + 4]);
+                })
+                .unwrap();
+            bytes
+        };
+        let sample_y = (thumb.y + thumb.height / 2.0).floor() as usize;
+        for x in 237..240 {
+            assert_eq!(
+                pixel(&scrolled, x, sample_y),
+                pixel(&plain, x, sample_y),
+                "wider cue/wash painted at x={x}"
+            );
+        }
+        for x in 242..246 {
+            assert_eq!(
+                pixel(&scrolled, x, sample_y),
+                pixel(&plain, x, sample_y),
+                "wider cue/wash painted at x={x}"
+            );
+        }
+        assert_ne!(
+            pixel(&scrolled, 240, sample_y),
+            pixel(&plain, 240, sample_y),
+            "thin strip thumb missing"
+        );
 
         let mut padded = style.clone();
         padded.padding = 16.0;
@@ -2455,8 +2495,10 @@ mod tests {
             padded_geometry.scrollbar_track,
             Rect::new(232.0, 16.0, 2.0, 218.0)
         );
+        let plain_again =
+            render_note_png(&style, &input(&long), RenderTarget::new(250.0, 250.0, 2.0)).unwrap();
         assert_eq!(
-            plain,
+            plain_again,
             render_note_png(&style, &input(&long), RenderTarget::new(250.0, 250.0, 2.0)).unwrap()
         );
     }

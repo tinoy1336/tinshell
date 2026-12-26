@@ -102,20 +102,15 @@ const PREVIEW_DETAILS_SCROLLBAR_SPEC: ScrollbarSpec = ScrollbarSpec {
     retractible: false,
     interactive: false,
     thin_width: SCROLLBAR_THIN_WIDTH,
-    wide_width: SCROLLBAR_THIN_WIDTH,
     rest_radius: 1.0,
-    wide_radius: 1.0,
     inset: SCROLLBAR_RIGHT_INSET,
     margin: 0.0,
     min_thumb_length: SCROLLBAR_MIN_THUMB,
     colour: Paint::new(1.0, 1.0, 1.0, 1.0),
     thin_alpha: SCROLLBAR_THIN_ALPHA,
-    wide_alpha: SCROLLBAR_THIN_ALPHA,
-    track: None,
     transition_ms: 0.0,
     proximity_px: 0.0,
     retract_delay_ms: 0.0,
-    overlay_cue: false,
 };
 const PANE_DETAILS_COLUMN_SPACING: f64 = 10.0;
 const PANE_DETAILS_ROW_SPACING: f64 = 2.0;
@@ -5079,6 +5074,13 @@ mod tests {
         assert!(
             max_channel - min_channel <= 8,
             "scrollbar thumb uses neutral white ink: {top_pixel:?}"
+        );
+        assert_eq!(thumb.width, SCROLLBAR_THIN_WIDTH);
+        let right_gutter = pixel(&top_image, (thumb.right() + 2.0).floor() as i32, thumb_y);
+        let far_gutter = pixel(&top_image, (details.right() - 2.0).floor() as i32, thumb_y);
+        assert_eq!(
+            right_gutter, far_gutter,
+            "no wider scrollbar rectangle or track paints outside the thin strip"
         );
         let list = layout.list.unwrap();
         let listing_y = (list.y + COLUMN_HEADER_HEIGHT + 3.5 * ROW_HEIGHT)

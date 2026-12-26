@@ -169,9 +169,7 @@ pub fn draw_scrollbar(canvas: &Canvas, style: &UiStyle, track: Rect, state: &Scr
 /// Former dock menu scrollbar defaults and the notes overlay hover strip.
 pub const SCROLLBAR_NEAR_PX: f64 = 24.0;
 pub const SCROLLBAR_THIN_WIDTH: f64 = 2.0;
-pub const SCROLLBAR_WIDE_WIDTH: f64 = 7.0;
 pub const SCROLLBAR_THIN_ALPHA: f64 = 0.22;
-pub const SCROLLBAR_WIDE_ALPHA: f64 = 0.3;
 pub const SCROLLBAR_TRANSITION_MS: f64 = 160.0;
 pub const SCROLLBAR_RIGHT_INSET: f64 = 8.0;
 pub const SCROLLBAR_MIN_THUMB: f64 = 12.0;
@@ -233,14 +231,7 @@ pub enum ScrollbarVisibility {
     Auto,
 }
 
-/// Optional pill track painted behind the thumb.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScrollbarTrack {
-    pub width: f64,
-    pub colour: Paint,
-}
-
-/// One resolved shape for a scrollbar at a given proximity factor.
+/// One resolved thin-strip shape for a scrollbar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollbarMetrics {
     pub width: f64,
@@ -248,7 +239,11 @@ pub struct ScrollbarMetrics {
     pub radius: f64,
 }
 
-/// Site configuration for the shared rounded-pill scrollbar.
+/// Site configuration for the shared thin-strip scrollbar.
+///
+/// The painted surface is only the rounded neutral thumb strip at
+/// `thin_width`/`thin_alpha`/`rest_radius`; proximity factor is retained for
+/// callers that schedule hover redraws but never widens or adds a track.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollbarSpec {
     pub orientation: ScrollbarOrientation,
@@ -256,20 +251,15 @@ pub struct ScrollbarSpec {
     pub retractible: bool,
     pub interactive: bool,
     pub thin_width: f64,
-    pub wide_width: f64,
     pub rest_radius: f64,
-    pub wide_radius: f64,
     pub inset: f64,
     pub margin: f64,
     pub min_thumb_length: f64,
     pub colour: Paint,
     pub thin_alpha: f64,
-    pub wide_alpha: f64,
-    pub track: Option<ScrollbarTrack>,
     pub transition_ms: f64,
     pub proximity_px: f64,
     pub retract_delay_ms: f64,
-    pub overlay_cue: bool,
 }
 
 impl Default for ScrollbarSpec {
@@ -279,9 +269,9 @@ impl Default for ScrollbarSpec {
 }
 
 impl ScrollbarSpec {
-    /// Notes overlay scrollbar: thin neutral pill, overlay cue, hover/scroll
-    /// visibility with a one second idle window. Pass the whole card rect as
-    /// the viewport so the 8 px inset and margin reproduce notes' track.
+    /// Notes strip scrollbar: thin neutral pill, hover/scroll visibility with
+    /// a one second idle window. Pass the whole card rect as the viewport so
+    /// the 8 px inset and margin reproduce notes' rail position.
     pub fn notes() -> Self {
         Self {
             orientation: ScrollbarOrientation::Vertical,
@@ -289,25 +279,20 @@ impl ScrollbarSpec {
             retractible: true,
             interactive: false,
             thin_width: SCROLLBAR_THIN_WIDTH,
-            wide_width: SCROLLBAR_THIN_WIDTH,
             rest_radius: 1.0,
-            wide_radius: 1.0,
             inset: SCROLLBAR_RIGHT_INSET,
             margin: SCROLLBAR_RIGHT_INSET,
             min_thumb_length: SCROLLBAR_MIN_THUMB,
             colour: Paint::new(1.0, 1.0, 1.0, 1.0),
             thin_alpha: SCROLLBAR_THIN_ALPHA,
-            wide_alpha: SCROLLBAR_THIN_ALPHA,
-            track: None,
             transition_ms: SCROLLBAR_TRANSITION_MS,
             proximity_px: SCROLLBAR_NOTES_HOVER_PX,
             retract_delay_ms: SCROLLBAR_HIDE_DELAY_MS,
-            overlay_cue: true,
         }
     }
 
-    /// Former dock menu scrollbar: always visible on overflow, proximity/wide
-    /// expansion over 160 ms, 24 px hover zone and plain neutral thumb.
+    /// Dock menu strip scrollbar: always visible on overflow with a 24 px
+    /// proximity zone, thin neutral thumb only and no track or expansion.
     pub fn dock_menu() -> Self {
         Self {
             orientation: ScrollbarOrientation::Vertical,
@@ -315,30 +300,25 @@ impl ScrollbarSpec {
             retractible: false,
             interactive: false,
             thin_width: SCROLLBAR_THIN_WIDTH,
-            wide_width: SCROLLBAR_WIDE_WIDTH,
             rest_radius: 1.0,
-            wide_radius: 3.0,
             inset: SCROLLBAR_RIGHT_INSET,
             margin: SCROLLBAR_RIGHT_INSET,
             min_thumb_length: SCROLLBAR_MIN_THUMB,
             colour: Paint::new(1.0, 1.0, 1.0, 1.0),
             thin_alpha: SCROLLBAR_THIN_ALPHA,
-            wide_alpha: SCROLLBAR_WIDE_ALPHA,
-            track: None,
             transition_ms: SCROLLBAR_TRANSITION_MS,
             proximity_px: SCROLLBAR_NEAR_PX,
             retract_delay_ms: 0.0,
-            overlay_cue: false,
         }
     }
 
-    /// Interpolate width, opacity and radius over the proximity factor.
-    pub fn metrics(&self, factor: f64) -> ScrollbarMetrics {
-        let factor = factor.clamp(0.0, 1.0);
+    /// Resolved single thin-strip metrics. `factor` is accepted for callers
+    /// tracking proximity but never changes the strip shape.
+    pub fn metrics(&self, _factor: f64) -> ScrollbarMetrics {
         ScrollbarMetrics {
-            width: self.thin_width + (self.wide_width - self.thin_width) * factor,
-            alpha: self.thin_alpha + (self.wide_alpha - self.thin_alpha) * factor,
-            radius: self.rest_radius + (self.wide_radius - self.rest_radius) * factor,
+            width: self.thin_width,
+            alpha: self.thin_alpha,
+            radius: self.rest_radius,
         }
     }
 }
@@ -353,7 +333,7 @@ pub enum ScrollbarHit {
 /// Painted geometry and resolved colours for one scrollbar frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollbarLayout {
-    /// Rail rectangle used for track hits and pointer math.
+    /// Thin rail rectangle used for track hits and pointer math.
     pub track: Rect,
     pub thumb: Rect,
     pub width: f64,
@@ -410,8 +390,11 @@ fn frame_deadline_ms(start_ms: f64, duration_ms: f64, now_ms: f64, framerate: f6
     let interval = 1000.0 / framerate;
     let elapsed = (now_ms - start_ms).max(0.0);
     let frames = (elapsed / interval).floor() + 1.0;
-    let next = start_ms + frames * interval;
-    Some(next.min(end).max(now_ms))
+    let mut next = start_ms + frames * interval;
+    if next <= now_ms {
+        next = (now_ms + interval).min(end);
+    }
+    Some(next.clamp(now_ms, end))
 }
 
 /// Shared rounded-pill scrollbar with animation, layout, hit and paint logic.
@@ -483,11 +466,6 @@ impl Scrollbar {
         self.factor_from = self.factor;
         self.factor_to = target;
         self.factor_start_ms = now_ms;
-        if self.spec.metrics(0.0) == self.spec.metrics(1.0) {
-            self.factor = target;
-            self.factor_animating = false;
-            return;
-        }
         if self.spec.transition_ms <= 0.0 || (target - self.factor).abs() <= f64::EPSILON {
             self.factor = target;
             self.factor_animating = false;
@@ -657,15 +635,15 @@ impl Scrollbar {
         }
         let cross_end = orientation.cross_end(viewport) - self.spec.inset;
         let metrics = self.spec.metrics(self.factor);
-        let track_width = self
-            .spec
-            .track
-            .map(|track| track.width.max(metrics.width))
-            .unwrap_or_else(|| self.spec.wide_width.max(metrics.width));
-        if track_width <= 0.0 {
+        if metrics.width <= 0.0 {
             return None;
         }
-        let track = orientation.rect(axis_start, axis_len, cross_end - track_width, track_width);
+        let track = orientation.rect(
+            axis_start,
+            axis_len,
+            cross_end - metrics.width,
+            metrics.width,
+        );
         let ratio = if state.content > state.viewport && state.content > 0.0 {
             (state.viewport / state.content).clamp(0.0, 1.0)
         } else {
@@ -794,7 +772,7 @@ impl Scrollbar {
         self.axis_offset_for_pointer(viewport, state, pointer, thumb_len / 2.0)
     }
 
-    /// Paint the scrollbar; returns the resolved geometry when visible.
+    /// Paint the thin neutral scrollbar strip; returns resolved geometry.
     pub fn paint(
         &self,
         canvas: &Canvas,
@@ -802,82 +780,11 @@ impl Scrollbar {
         state: &ScrollState,
     ) -> Option<ScrollbarLayout> {
         let layout = self.layout(viewport, state)?;
-        if let Some(track) = self.spec.track {
-            let orientation = self.spec.orientation;
-            let track_rect = orientation.rect(
-                orientation.axis_start(layout.track),
-                orientation.axis_len(layout.track),
-                orientation.cross_end(layout.track) - track.width,
-                track.width,
-            );
-            canvas.fill_rounded_rect_masked(
-                track_rect,
-                CornerRadii::uniform((track.width / 2.0).max(0.0)),
-                Paint::new(
-                    track.colour.r,
-                    track.colour.g,
-                    track.colour.b,
-                    track.colour.a.clamp(0.0, 1.0) * layout.opacity,
-                ),
-            );
-        }
         canvas.fill_rounded_rect_masked(
             layout.thumb,
             CornerRadii::uniform(layout.radius.max(0.0)),
             layout.colour,
         );
-        if self.spec.overlay_cue {
-            let (wash, overlap) = match self.spec.orientation {
-                ScrollbarOrientation::Vertical => (
-                    Rect::new(
-                        layout.thumb.x - 3.0,
-                        layout.thumb.y + 5.0,
-                        8.0,
-                        (layout.thumb.height - 10.0).max(0.0),
-                    ),
-                    Rect::new(
-                        layout.thumb.x,
-                        layout.thumb.y + 5.0,
-                        layout.thumb.width,
-                        (layout.thumb.height - 10.0).max(0.0),
-                    ),
-                ),
-                ScrollbarOrientation::Horizontal => (
-                    Rect::new(
-                        layout.thumb.x + 5.0,
-                        layout.thumb.y - 3.0,
-                        (layout.thumb.width - 10.0).max(0.0),
-                        8.0,
-                    ),
-                    Rect::new(
-                        layout.thumb.x + 5.0,
-                        layout.thumb.y,
-                        (layout.thumb.width - 10.0).max(0.0),
-                        layout.thumb.height,
-                    ),
-                ),
-            };
-            if wash.width > 0.0 && wash.height > 0.0 {
-                canvas.fill_rect(
-                    wash,
-                    Paint::new(0.0, 0.0, 0.0, 44.0 / 255.0 * layout.opacity),
-                );
-            }
-            if overlap.width > 0.0 && overlap.height > 0.0 {
-                let cr = canvas.context();
-                let _ = cr.save();
-                cr.set_operator(cairo::Operator::Source);
-                cr.set_source_rgba(
-                    74.0 / 255.0,
-                    74.0 / 255.0,
-                    75.0 / 255.0,
-                    173.0 / 255.0 * layout.opacity,
-                );
-                cr.rectangle(overlap.x, overlap.y, overlap.width, overlap.height);
-                let _ = cr.fill();
-                let _ = cr.restore();
-            }
-        }
         Some(layout)
     }
 }
@@ -960,7 +867,6 @@ mod tests {
         assert_eq!(notes.metrics(1.0).width, 2.0);
         assert_eq!(notes.metrics(0.0).alpha, 0.22);
         assert_eq!(notes.metrics(0.0).radius, 1.0);
-        assert!(notes.overlay_cue);
         assert_eq!(notes.visibility, ScrollbarVisibility::Auto);
         assert!(notes.retractible);
         assert!(!notes.interactive);
@@ -974,31 +880,20 @@ mod tests {
                 radius: 1.0
             }
         );
-        assert_eq!(
-            dock.metrics(1.0),
-            ScrollbarMetrics {
-                width: 7.0,
-                alpha: 0.3,
-                radius: 3.0
-            }
-        );
-        assert!(!dock.overlay_cue);
+        assert_eq!(dock.metrics(1.0), dock.metrics(0.0));
         assert_eq!(dock.proximity_px, 24.0);
         let layout = Scrollbar::new(dock)
             .layout(viewport(), &overflow_state())
             .unwrap();
         assert_eq!(layout.thumb.width, 2.0);
         assert_eq!(layout.thumb.x, 200.0 - 8.0 - 2.0);
-        assert_eq!(layout.track.width, 7.0);
+        assert_eq!(layout.track.width, 2.0);
         assert_eq!(layout.track.right(), 200.0 - 8.0);
 
         let custom = ScrollbarSpec {
             thin_width: 4.0,
-            wide_width: 10.0,
             rest_radius: 2.0,
-            wide_radius: 5.0,
             thin_alpha: 0.1,
-            wide_alpha: 0.5,
             transition_ms: 0.0,
             ..dock
         };
@@ -1008,12 +903,14 @@ mod tests {
         assert_eq!(thin.width, 4.0);
         assert_eq!(thin.radius, 2.0);
         assert!((thin.alpha - 0.1).abs() < 1e-9);
-        let mut wide = Scrollbar::new(custom);
-        wide.set_pointer(true, false, 0.0);
-        let layout = wide.layout(viewport(), &overflow_state()).unwrap();
-        assert_eq!(layout.width, 10.0);
-        assert_eq!(layout.radius, 5.0);
-        assert!((layout.alpha - 0.5).abs() < 1e-9);
+        let mut hovered = Scrollbar::new(custom);
+        hovered.set_pointer(true, false, 0.0);
+        assert_eq!(hovered.factor(), 1.0);
+        let layout = hovered.layout(viewport(), &overflow_state()).unwrap();
+        assert_eq!(layout.width, 4.0);
+        assert_eq!(layout.radius, 2.0);
+        assert!((layout.alpha - 0.1).abs() < 1e-9);
+        assert_eq!(layout.thumb.width, 4.0);
     }
 
     #[test]
@@ -1055,9 +952,17 @@ mod tests {
         hovered.tick(5000.0);
         assert!(hovered.is_visible(viewport(), &overflow_state()));
         hovered.set_pointer(false, false, 5000.0);
-        assert_eq!(hovered.next_deadline_ms(5000.0, 60.0), Some(6000.0));
-        hovered.tick(6000.0);
-        hovered.tick(6160.0);
+        let first = hovered.next_deadline_ms(5000.0, 60.0).unwrap();
+        assert!(first <= 6000.0);
+        let mut now = 5000.0;
+        for _ in 0..1000 {
+            let Some(deadline) = hovered.next_deadline_ms(now, 60.0) else {
+                break;
+            };
+            now = deadline.max(now);
+            hovered.tick(now);
+        }
+        assert!(now >= 6000.0);
         assert!(!hovered.is_visible(viewport(), &overflow_state()));
     }
 
@@ -1208,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn neutral_colours_track_presence_and_paint_opacity() {
+    fn neutral_thin_strip_paint_has_no_wider_rectangle() {
         let sb = Scrollbar::new(ScrollbarSpec::dock_menu());
         let layout = sb.layout(viewport(), &overflow_state()).unwrap();
         assert_eq!(layout.colour.r, layout.colour.g);
@@ -1225,23 +1130,18 @@ mod tests {
         assert!((layout.alpha - 0.22 * layout.opacity).abs() < 1e-9);
         assert!((layout.colour.a - layout.alpha).abs() < 1e-9);
 
-        let with_track = ScrollbarSpec {
-            track: Some(ScrollbarTrack {
-                width: 8.0,
-                colour: Paint::new(1.0, 1.0, 1.0, 0.1),
-            }),
-            ..ScrollbarSpec::dock_menu()
-        };
-        for (spec, expect_track) in [(with_track, true), (ScrollbarSpec::dock_menu(), false)] {
-            let sb = Scrollbar::new(spec);
+        for mut spec in [ScrollbarSpec::dock_menu(), ScrollbarSpec::notes()] {
+            spec.transition_ms = 0.0;
+            let mut sb = Scrollbar::new(spec);
+            sb.set_pointer(true, true, 0.0);
+            sb.note_activity(0.0);
+            sb.tick(0.0);
             let (surface, cr) = Canvas::new_surface(200, 200).unwrap();
             let canvas = Canvas::new(&cr);
             canvas.clear(Paint::new(0.0, 0.0, 0.0, 0.0));
             let layout = sb.paint(&canvas, viewport(), &overflow_state()).unwrap();
             drop(cr);
             surface.flush();
-            let track_pixel = pixel(&surface, layout.track.x as i32, 120);
-            assert_eq!(track_pixel.3 > 0, expect_track);
             let thumb_pixel = pixel(
                 &surface,
                 (layout.thumb.x + layout.thumb.width / 2.0) as i32,
@@ -1250,6 +1150,18 @@ mod tests {
             assert!(thumb_pixel.3 > 0);
             assert_eq!(thumb_pixel.0, thumb_pixel.1);
             assert_eq!(thumb_pixel.1, thumb_pixel.2);
+            let left = pixel(
+                &surface,
+                (layout.thumb.x - 2.0) as i32,
+                (layout.thumb.y + layout.thumb.height / 2.0) as i32,
+            );
+            let right = pixel(
+                &surface,
+                (layout.thumb.right() + 1.0) as i32,
+                (layout.thumb.y + layout.thumb.height / 2.0) as i32,
+            );
+            assert_eq!(left.3, 0, "no wider rectangle or wash left of strip");
+            assert_eq!(right.3, 0, "no wider rectangle or track right of strip");
         }
     }
 

@@ -711,7 +711,7 @@ impl NoteEditor {
         changed
     }
 
-    /// Keep the shared overlay scrollbar visible until the hide delay elapses.
+    /// Keep the shared thin scrollbar strip visible until the hide delay elapses.
     pub fn mark_scroll_activity(&mut self, now_ms: u64) {
         self.scrollbar.note_activity(now_ms as f64);
     }
@@ -722,8 +722,12 @@ impl NoteEditor {
 
     /// Update shared scrollbar hover/proximity state at `now_ms`.
     pub fn set_scrollbar_pointer(&mut self, hovered: bool, now_ms: u64) {
+        let was_hovered = self.scrollbar_hovered;
         self.scrollbar_hovered = hovered;
         self.scrollbar.set_pointer(hovered, hovered, now_ms as f64);
+        if was_hovered && !hovered {
+            self.scrollbar.note_activity(now_ms as f64);
+        }
     }
 
     /// Test and update hover/proximity against the shared notes scrollbar strip.
@@ -751,7 +755,7 @@ impl NoteEditor {
         &self.scrollbar
     }
 
-    /// True while the shared overlay scrollbar has visible opacity.
+    /// True while the shared thin scrollbar strip has visible opacity.
     pub fn scroll_indicator_visible(&self, _now_ms: u64) -> bool {
         self.scrollbar_hovered || self.scrollbar.opacity() > 0.001
     }

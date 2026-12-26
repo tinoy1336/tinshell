@@ -1690,7 +1690,19 @@ mod tests {
             app.editor_for(&path)
                 .unwrap()
                 .scroll_indicator_deadline(1160),
+            Some(1177)
+        );
+        app.tick(1320);
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_deadline(1320),
             None
+        );
+        assert!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_visible(1320)
         );
         app.window_event(
             &path,
@@ -1700,8 +1712,15 @@ mod tests {
         assert_eq!(
             app.editor_for(&path)
                 .unwrap()
-                .scroll_indicator_deadline(1160),
-            Some(2160)
+                .scroll_indicator_deadline(1320),
+            Some(1337)
+        );
+        app.tick(1480);
+        assert_eq!(
+            app.editor_for(&path)
+                .unwrap()
+                .scroll_indicator_deadline(1480),
+            Some(2320)
         );
         app.window_event(
             &path,
