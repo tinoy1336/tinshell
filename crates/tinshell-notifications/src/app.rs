@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use cairo::ImageSurface;
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use tinshell_window::{
     SurfaceDimension, WindowSpec,
 };
 
+use crate::actions::{ActionSpawner, ShellActionSpawner, install_screenshot_action_handlers};
 use crate::card::card_action_buttons;
 use crate::centre::{CentreAction, CentreKeyAction, CentreState};
 use crate::commands;
@@ -216,6 +218,16 @@ impl NotificationsApp {
         persistence: Box<dyn NotificationPersistence>,
         now_ms: i64,
     ) -> Result<Self, AppError> {
+        Self::mount_with_spawner(env, args, persistence, now_ms, Arc::new(ShellActionSpawner))
+    }
+
+    pub(crate) fn mount_with_spawner(
+        env: AppEnv,
+        args: &[String],
+        persistence: Box<dyn NotificationPersistence>,
+        now_ms: i64,
+        spawner: Arc<dyn ActionSpawner>,
+    ) -> Result<Self, AppError> {
         if !args.is_empty() {
             return Err(AppError::Config(format!(
                 "notifications accepts no startup arguments: {}",
@@ -232,6 +244,7 @@ impl NotificationsApp {
         if !restored.is_empty() {
             store.seed(restored, now_ms, &style);
         }
+        install_screenshot_action_handlers(&mut store, &env.paths.home, spawner);
         let centre = CentreState::new(style.grouping_enabled);
         Ok(Self {
             env,
@@ -264,11 +277,17 @@ impl NotificationsApp {
         persistence: Box<dyn NotificationPersistence>,
     ) -> Self {
         let style = NotificationStyle::from_config(&config);
+        let mut store = NotificationStore::new();
+        install_screenshot_action_handlers(
+            &mut store,
+            &env.paths.home,
+            Arc::new(ShellActionSpawner),
+        );
         Self {
             env,
             config,
             state,
-            store: NotificationStore::new(),
+            store,
             persistence,
             centre_visible: false,
             centre: CentreState::new(style.grouping_enabled),
@@ -1630,6 +1649,101 @@ mod tests {
         assert_eq!(app.store.history().len(), 2);
         app.close_all();
         assert!(app.store.history().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Default)]
+    struct RecordingSpawner {
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl crate::actions::ActionSpawner for RecordingSpawner {
+        fn spawn_detached(&self, argv: &[String]) -> Result<(), String> {
+            self.calls.lock().unwrap().push(argv.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn screenshot_actions_route_preview_and_annotate_detached() {
+        use tinshell_services::NotificationAction;
+        let (env, dir) = test_env("screenshot-actions");
+        let router = dir.join("home/.local/bin/tinshell-route");
+        std::fs::create_dir_all(router.parent().unwrap()).unwrap();
+        std::fs::write(&router, "#!/bin/sh\n").unwrap();
+        let router = router.to_string_lossy().into_owned();
+        let spawner = Arc::new(RecordingSpawner::default());
+        let calls = spawner.calls.clone();
+        let mut app = NotificationsApp::mount_with_spawner(
+            env,
+            &[],
+            Box::new(MemoryPersistence::default()),
+            1_000,
+            spawner,
+        )
+        .unwrap();
+        let image = dir.join("shot.png");
+        let path = image.to_string_lossy().into_owned();
+        for (action, expected) in [
+            (
+                "annotate",
+                vec![
+                    router.clone(),
+                    "annotate".to_string(),
+                    "open".to_string(),
+                    path.clone(),
+                ],
+            ),
+            (
+                "preview",
+                vec![
+                    router.clone(),
+                    "media".to_string(),
+                    "new".to_string(),
+                    path.clone(),
+                ],
+            ),
+        ] {
+            let mut input = NotificationInput::new("ScreenGrab", "Screenshot saved", &path);
+            input.actions.push(NotificationAction {
+                id: "annotate".into(),
+                label: "Annotate".into(),
+            });
+            input.actions.push(NotificationAction {
+                id: "preview".into(),
+                label: "Preview".into(),
+            });
+            let accepted = app.accept_notification(input, 1_000);
+            let entry = app.store.live_entry(accepted.id).unwrap();
+            assert_eq!(entry.actions.len(), 2);
+            let buttons = crate::card::card_action_buttons(entry, true, &app.style());
+            assert_eq!(
+                buttons
+                    .iter()
+                    .map(|button| button.label.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["Annotate", "Preview"]
+            );
+            let _ = app.store.take_signals();
+            assert_eq!(
+                app.invoke(accepted.id, Some(action)),
+                InvokeOutcome::HandledInProcess
+            );
+            assert_eq!(calls.lock().unwrap().last().unwrap(), &expected);
+            assert!(app.store.live_entry(accepted.id).is_none());
+            let signals = app.store.take_signals();
+            assert!(signals.iter().any(|signal| matches!(
+                signal,
+                crate::notifd::DaemonSignal::NotificationClosed { id, .. } if *id == accepted.id
+            )));
+            assert!(
+                !signals.iter().any(|signal| matches!(
+                    signal,
+                    crate::notifd::DaemonSignal::ActionInvoked { .. }
+                ))
+            );
+        }
+        assert_eq!(calls.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

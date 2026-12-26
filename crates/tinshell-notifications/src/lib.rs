@@ -3,6 +3,7 @@
 
 #[macro_use]
 mod paint;
+mod actions;
 
 pub mod app;
 pub mod card;
