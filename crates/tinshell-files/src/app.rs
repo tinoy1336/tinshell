@@ -2142,6 +2142,7 @@ impl FilesApp {
             && x < layout.surface.width
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_swipe_axis(
         &mut self,
         window_id: u64,

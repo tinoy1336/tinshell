@@ -1360,10 +1360,7 @@ mod tests {
         }
         let disabled = surface(&BluetoothApplet::new());
         let (r, g, b, _) = pixel_at(&disabled, 34, 3);
-        assert!(
-            !(r > g && r > b) && !(g > r + 40),
-            "disabled paints no ring"
-        );
+        assert!(!(r > g && r > b) && g <= r + 40, "disabled paints no ring");
     }
 
     #[test]
