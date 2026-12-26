@@ -5963,7 +5963,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_notch_eases_battery_charge_and_volume_swap_shows_level_without_glide() {
+    fn clock_notch_eases_battery_charge_and_volume_swap_arms_device_colour() {
         let mut battery_app = app("clock-battery-ease");
         battery_app.apply_overflow_mode(OverflowMode::Hide);
         battery_app.models.battery.percentage = 100.0;
@@ -5998,7 +5998,23 @@ mod tests {
         );
         swap.update_clock_readouts(2_000);
         assert_eq!(swap.clock.readout.as_deref(), Some("30"));
-        assert!(swap.clock_lanes.transient.is_none());
+        let transient = swap
+            .clock_lanes
+            .transient
+            .as_ref()
+            .expect("device swap transient");
+        let headset = swap
+            .typed_config
+            .appearance
+            .ring_colours
+            .volume_by_type
+            .get("headset")
+            .copied()
+            .unwrap();
+        assert_eq!(transient.colour, headset);
+        let (_, bands) = swap.clock.notch.clone().expect("device swap notch");
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].colour, headset);
     }
 
     #[test]
