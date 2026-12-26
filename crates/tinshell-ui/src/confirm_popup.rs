@@ -1,7 +1,7 @@
 //! Shared confirmation popup: content-sized text card with glyph-only actions.
 
 use tinshell_draw::{
-    Canvas, CornerRadii, LayoutMetrics, Paint, Point, Rect, TextStyle, TextStyleWeight,
+    Canvas, CornerRadii, GskShadow, LayoutMetrics, Paint, Point, Rect, TextStyle, TextStyleWeight,
 };
 
 /// Confirmation action chosen by pointer or keyboard.
@@ -21,21 +21,19 @@ impl ConfirmAction {
 }
 
 /// Popup padding around title, body and glyph actions.
-pub const CONFIRM_PADDING: f64 = 16.0;
+pub const CONFIRM_PADDING: f64 = 12.0;
 /// Minimum outer margin kept from the window edge.
 pub const CONFIRM_MARGIN: f64 = 12.0;
 const TITLE_SIZE: f64 = 16.0;
 const BODY_SIZE: f64 = 13.0;
 const GLYPH_SIZE: f64 = 14.0;
-const GLYPH_BOX: f64 = 28.0;
-const GLYPH_GAP: f64 = 10.0;
-const TITLE_BODY_GAP: f64 = 6.0;
-const BODY_ACTIONS_GAP: f64 = 14.0;
+const GLYPH_BOX: f64 = 24.0;
+const GLYPH_GAP: f64 = 8.0;
+const TITLE_BODY_GAP: f64 = 4.0;
+const BODY_ACTIONS_GAP: f64 = 8.0;
 const PANEL_RADIUS: f64 = 14.0;
 const CANCEL_GLYPH: &str = "\u{f00d}";
 const CONFIRM_GLYPH: &str = "\u{f00c}";
-const PANEL_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0, 0.94);
-const PANEL_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 const TITLE_INK: Paint = Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 1.0);
 const BODY_INK: Paint = Paint::new(201.0 / 255.0, 201.0 / 255.0, 201.0 / 255.0, 0.9);
 const GLYPH_REST: Paint = Paint::new(230.0 / 255.0, 230.0 / 255.0, 230.0 / 255.0, 0.85);
@@ -151,17 +149,34 @@ impl ConfirmPopup {
 
     /// Paint the content card, text and glowing glyph actions.
     pub fn paint(&self, canvas: &Canvas, layout: &ConfirmPopupLayout) {
-        canvas.fill_rounded_rect_masked(
-            layout.panel,
-            CornerRadii::uniform(PANEL_RADIUS),
-            PANEL_FILL,
-        );
-        canvas.stroke_rounded_rect(
-            layout.panel,
-            CornerRadii::uniform(PANEL_RADIUS),
-            PANEL_BORDER,
-            1.0,
-        );
+        canvas.mark_backdrop_filter();
+        let radii = CornerRadii::uniform(PANEL_RADIUS);
+        for shadow in [
+            GskShadow {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                spread: 1.0,
+                blur_radius: 0.0,
+                colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+            },
+            GskShadow {
+                offset_x: 0.0,
+                offset_y: 1.0,
+                spread: 1.0,
+                blur_radius: 3.0,
+                colour: Paint::new(0.0, 0.0, 0.0, 0.07),
+            },
+            GskShadow {
+                offset_x: 0.0,
+                offset_y: 2.0,
+                spread: 2.0,
+                blur_radius: 6.0,
+                colour: Paint::new(0.0, 0.0, 0.0, 0.03),
+            },
+        ] {
+            canvas.fill_gsk_outset_shadow(layout.panel, radii, &shadow);
+        }
+        canvas.fill_rounded_rect_masked(layout.panel, radii, panel_paint());
         let title_layout = text_layout(
             canvas,
             &self.title,
@@ -256,6 +271,10 @@ impl ConfirmPopupLayout {
             None
         }
     }
+}
+
+fn panel_paint() -> Paint {
+    crate::UiStyle::builtin().panel
 }
 
 fn tinshell_ui_style_family() -> String {
@@ -408,6 +427,99 @@ mod tests {
         assert!(wrapped.panel.x >= narrow.x);
         assert!(wrapped.panel.right() <= narrow.right() + 0.01);
         assert!(wrapped.panel.bottom() <= narrow.bottom() + 0.01);
+    }
+
+    #[test]
+    fn popup_fill_matches_shared_promptd_glass_token() {
+        let style = crate::UiStyle::builtin();
+        let fill = panel_paint();
+        assert_eq!(fill, style.panel);
+        assert_eq!(fill, Paint::from_rgb8(10, 12, 17, 0.5));
+        assert!((fill.a - 0.5).abs() < 1e-6);
+        assert!(fill.a < 0.9, "popup glass stays translucent");
+
+        let bounds = Rect::new(0.0, 0.0, 620.0, 390.0);
+        let popup = ConfirmPopup::new("Move to trash?", Some("asset.bin".into()));
+        let layout = popup.layout(bounds);
+        let surface = HeadlessSurface::render(RenderTarget::new(620.0, 390.0, 1.0), |canvas| {
+            popup.paint(canvas, &layout)
+        })
+        .unwrap();
+        let point = (
+            (layout.panel.x + 3.0) as usize,
+            (layout.panel.y + layout.panel.height / 2.0) as usize,
+        );
+        let mut pixel = [0u8; 4];
+        surface
+            .with_data(|data| {
+                let index = point.1 * surface.stride() as usize + point.0 * 4;
+                pixel.copy_from_slice(&data[index..index + 4]);
+            })
+            .unwrap();
+        assert_eq!(pixel[3], (fill.a * 255.0).round() as u8);
+        let expected = [
+            (fill.b * fill.a * 255.0) as u8,
+            (fill.g * fill.a * 255.0) as u8,
+            (fill.r * fill.a * 255.0) as u8,
+        ];
+        assert_eq!(&pixel[..3], &expected);
+    }
+
+    #[test]
+    fn popup_height_tracks_content_and_bottom_padding_has_no_dead_space() {
+        let bounds = Rect::new(0.0, 0.0, 620.0, 390.0);
+        let popup = ConfirmPopup::new(
+            "Move to trash?",
+            Some("Colourful Propeller Hat Rubber Duck.png".into()),
+        );
+        let layout = popup.layout(bounds);
+        let body = layout.body.unwrap();
+        assert_eq!(layout.title.y - layout.panel.y, CONFIRM_PADDING);
+        assert_eq!(body.y - layout.title.bottom(), TITLE_BODY_GAP);
+        assert_eq!(layout.cancel.y - body.bottom(), BODY_ACTIONS_GAP);
+        assert_eq!(layout.confirm.y, layout.cancel.y);
+        assert_eq!(layout.cancel.bottom(), layout.content.bottom());
+        assert_eq!(
+            layout.panel.bottom() - layout.cancel.bottom(),
+            CONFIRM_PADDING
+        );
+        assert_eq!(
+            layout.panel.right() - layout.confirm.right(),
+            CONFIRM_PADDING
+        );
+        assert!(layout.cancel.height <= 24.0);
+        assert!(layout.confirm.height <= 24.0);
+        let expected = CONFIRM_PADDING * 2.0
+            + layout.title.height
+            + TITLE_BODY_GAP
+            + body.height
+            + BODY_ACTIONS_GAP
+            + layout.cancel.height;
+        assert!((layout.panel.height - expected).abs() < 1e-9);
+
+        let surface = HeadlessSurface::render(RenderTarget::new(620.0, 390.0, 1.0), |canvas| {
+            popup.paint(canvas, &layout)
+        })
+        .unwrap();
+        let mut max_y = i32::MIN;
+        surface
+            .with_data(|data| {
+                let stride = surface.stride() as usize;
+                for y in layout.cancel.y as usize..layout.panel.bottom() as usize {
+                    for x in layout.cancel.x as usize..layout.confirm.right() as usize {
+                        if data[y * stride + x * 4 + 3] > 200 {
+                            max_y = max_y.max(y as i32);
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        assert!(max_y > i32::MIN, "glyph actions paint ink");
+        let glyph_bottom_gap = layout.panel.bottom() - (max_y + 1) as f64;
+        assert!(
+            glyph_bottom_gap <= CONFIRM_PADDING + 8.0,
+            "bottom glyph gap {glyph_bottom_gap} keeps compact padding"
+        );
     }
 
     #[test]
