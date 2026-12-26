@@ -90,6 +90,14 @@ struct ScrollbarDrag {
     grab_offset: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PathScrollDrag {
+    window_id: u64,
+    start_x: f64,
+    start_offset: f64,
+    moved: bool,
+}
+
 /// One promptd request waiting for its completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPrompt {
@@ -121,7 +129,10 @@ pub struct FilesApp {
     divider_snapped: bool,
     column_drag: Option<ColumnDrag>,
     scrollbar_drag: Option<ScrollbarDrag>,
+    path_drag: Option<PathScrollDrag>,
+    pressed_path_caret: Option<(u64, usize)>,
     preview_touch: Option<(u64, f64, f64)>,
+    path_touch: Option<(u64, f64, f64)>,
     status_rename_drag: Option<(u64, usize)>,
     path_edit_drag: Option<(u64, usize)>,
     last_row_press: Option<(u64, usize, Instant)>,
@@ -160,6 +171,8 @@ impl tinshell_app::HyprlandBridge for UnavailableHyprland {
 
 const POINTER_PRIMARY: u32 = 0x110;
 const HIT_PATH_ENTRY: u64 = 9;
+const HIT_PATH_EDGE_LEFT: u64 = crate::render::PATH_EDGE_LEFT_HIT_ID;
+const HIT_PATH_EDGE_RIGHT: u64 = crate::render::PATH_EDGE_RIGHT_HIT_ID;
 const HIT_LIST: u64 = 10;
 const HIT_STATUS: u64 = 11;
 const HIT_STATUS_NAME: u64 = 12;
@@ -173,6 +186,7 @@ const HIT_BREADCRUMB_MENU: u64 = crate::render::BREADCRUMB_MENU_HIT_ID;
 const HIT_BREADCRUMB_ROW_BASE: u64 = crate::render::BREADCRUMB_ROW_HIT_BASE;
 const HIT_ROW_BASE: u64 = 1000;
 const DOUBLE_CLICK_MS: u64 = 400;
+const PATH_DRAG_THRESHOLD: f64 = 4.0;
 const PANED_STRIP: f64 = 9.0;
 
 impl FilesApp {
@@ -211,7 +225,10 @@ impl FilesApp {
             divider_snapped: false,
             column_drag: None,
             scrollbar_drag: None,
+            path_drag: None,
+            pressed_path_caret: None,
             preview_touch: None,
+            path_touch: None,
             status_rename_drag: None,
             path_edit_drag: None,
             last_row_press: None,
@@ -404,6 +421,9 @@ impl FilesApp {
         self.registry.close_all();
         self.pending_prompts.clear();
         self.prompt_inflight = None;
+        self.path_drag = None;
+        self.pressed_path_caret = None;
+        self.path_touch = None;
         self.preview_touch = None;
         self.column_drag = None;
         self.divider_dragging = false;
@@ -960,6 +980,7 @@ impl FilesApp {
             window.tooltip.map(BrowserControl::id).hash(&mut hasher);
             window.path_tooltip.hash(&mut hasher);
             window.path_bar.is_editing().hash(&mut hasher);
+            window.path_scroll.map(f64::to_bits).hash(&mut hasher);
             window.path_bar.input().text().hash(&mut hasher);
             window.path_bar.input().cursor().hash(&mut hasher);
             window.header_state.hovered.map(|id| id.0).hash(&mut hasher);
@@ -1475,6 +1496,30 @@ impl FilesApp {
                     }
                     return true;
                 }
+                if let Some(drag) = self.path_drag
+                    && drag.window_id == window_id
+                {
+                    let dx = x - drag.start_x;
+                    if drag.moved || dx.abs() > PATH_DRAG_THRESHOLD {
+                        let layout = self
+                            .registry
+                            .get(window_id)
+                            .map(crate::render::compute_layout);
+                        if let (Some(window), Some(layout)) =
+                            (self.registry.get_mut(window_id), layout)
+                        {
+                            let offset =
+                                (drag.start_offset - dx).clamp(0.0, layout.path_scroll.max_offset);
+                            window.path_scroll = Some(offset);
+                            window.hover_segment = None;
+                            window.path_tooltip = None;
+                        }
+                        if let Some(active) = self.path_drag.as_mut() {
+                            active.moved = true;
+                        }
+                        return true;
+                    }
+                }
                 let hit = self.pointer_hit(window_id, x, y);
                 let control = hit.and_then(|id| {
                     self.registry
@@ -1536,6 +1581,9 @@ impl FilesApp {
             PointerKind::Leave => {
                 self.status_rename_drag = None;
                 self.path_edit_drag = None;
+                self.path_drag = None;
+                self.pressed_path_caret = None;
+                self.path_touch = None;
                 let now = self.now;
                 if let Some(window) = self.registry.get_mut(window_id) {
                     window.hover_control = None;
@@ -1600,6 +1648,22 @@ impl FilesApp {
                     .get(window_id)
                     .is_some_and(|window| window.breadcrumb_menu.is_some())
                 {
+                    let caret_press = self.registry.get(window_id).and_then(|window| {
+                        let id = hit?;
+                        if !(HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                            return None;
+                        }
+                        let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+                        crate::render::compute_layout(window)
+                            .segments
+                            .get(index)
+                            .filter(|segment| segment.target.is_empty())
+                            .map(|_| index)
+                    });
+                    if let Some(index) = caret_press {
+                        self.pressed_path_caret = Some((window_id, index));
+                        return true;
+                    }
                     let target = hit
                         .and_then(|id| {
                             (id.0 >= HIT_BREADCRUMB_ROW_BASE)
@@ -1669,6 +1733,10 @@ impl FilesApp {
                 let Some(id) = hit else {
                     return self.in_listing_scrollbar_gutter(window_id, x, y);
                 };
+                if id.0 == HIT_PATH_EDGE_LEFT || id.0 == HIT_PATH_EDGE_RIGHT {
+                    self.scroll_path_indicator(window_id, id.0 == HIT_PATH_EDGE_LEFT);
+                    return true;
+                }
                 if id.0 == HIT_STATUS_NAME {
                     if let Some(window) = self.registry.get_mut(window_id) {
                         window.begin_status_rename();
@@ -1742,6 +1810,24 @@ impl FilesApp {
                     }
                     return true;
                 }
+                if (id.0 == HIT_PATH_ENTRY || (HIT_SEGMENT_BASE..=199).contains(&id.0))
+                    && !self
+                        .registry
+                        .get(window_id)
+                        .is_some_and(|window| window.path_bar.is_editing())
+                    && let Some(start_offset) = self.registry.get(window_id).and_then(|window| {
+                        let layout = crate::render::compute_layout(window);
+                        (layout.path_scroll.max_offset > 0.0).then_some(layout.path_scroll.offset)
+                    })
+                {
+                    self.path_drag = Some(PathScrollDrag {
+                        window_id,
+                        start_x: x,
+                        start_offset,
+                        moved: false,
+                    });
+                    return true;
+                }
                 if id.0 == HIT_PATH_ENTRY {
                     let editing = self
                         .registry
@@ -1779,6 +1865,60 @@ impl FilesApp {
                 id.0 == HIT_LIST || (HIT_SEGMENT_BASE..=199).contains(&id.0)
             }
             PointerKind::Release(button) if button == POINTER_PRIMARY => {
+                if let Some((press_window, press_index)) = self.pressed_path_caret.take()
+                    && press_window == window_id
+                {
+                    {
+                        let release_caret = self.pointer_hit(window_id, x, y).and_then(|id| {
+                            if !(HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                                return None;
+                            }
+                            let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+                            self.registry.get(window_id).and_then(|window| {
+                                crate::render::compute_layout(window)
+                                    .segments
+                                    .get(index)
+                                    .filter(|segment| segment.target.is_empty())
+                                    .map(|_| index)
+                            })
+                        });
+                        if release_caret == Some(press_index) {
+                            let already_open = self
+                                .registry
+                                .get(window_id)
+                                .and_then(|window| window.breadcrumb_menu.as_ref())
+                                .is_some_and(|menu| menu.arrow_index == press_index);
+                            if already_open {
+                                if let Some(window) = self.registry.get_mut(window_id) {
+                                    window.close_breadcrumb_menu();
+                                }
+                            } else {
+                                self.open_breadcrumb_menu(window_id, press_index);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if let Some(drag) = self.path_drag
+                    && drag.window_id == window_id
+                {
+                    self.path_drag = None;
+                    if !drag.moved {
+                        let hit = self.pointer_hit(window_id, x, y);
+                        if let Some(id) = hit {
+                            if id.0 == HIT_PATH_ENTRY {
+                                if let Some(window) = self.registry.get_mut(window_id) {
+                                    window.click_path_tail();
+                                    window.hover_segment = None;
+                                }
+                            } else if (HIT_SEGMENT_BASE..=199).contains(&id.0) {
+                                let index = (id.0 - HIT_SEGMENT_BASE) as usize;
+                                self.activate_segment_hit(window_id, index);
+                            }
+                        }
+                    }
+                    return true;
+                }
                 if self.scrollbar_drag.is_some() {
                     self.scrollbar_drag = None;
                     return true;
@@ -1843,19 +1983,7 @@ impl FilesApp {
                 }
                 if (HIT_SEGMENT_BASE..=199).contains(&id.0) {
                     let index = (id.0 - HIT_SEGMENT_BASE) as usize;
-                    let target = self.registry.get(window_id).and_then(|window| {
-                        crate::render::compute_layout(window)
-                            .segments
-                            .get(index)
-                            .map(|segment| segment.target.clone())
-                    });
-                    match target {
-                        Some(target) if !target.is_empty() => {
-                            self.click_segment(window_id, &target);
-                        }
-                        Some(_) => self.open_breadcrumb_menu(window_id, index),
-                        None => {}
-                    }
+                    self.activate_segment_hit(window_id, index);
                     return true;
                 }
                 true
@@ -1876,8 +2004,28 @@ impl FilesApp {
                     return false;
                 };
                 let layout = crate::render::compute_layout(window);
-                let map = layout.hit_map(window);
                 let point = Point::new(x, y);
+                let path_scrollable = !window.path_bar.is_editing()
+                    && layout.path_scroll.max_offset > 0.0
+                    && point.x >= layout.path_area.x
+                    && point.x < layout.path_area.right()
+                    && point.y >= layout.path_area.y
+                    && point.y < layout.path_area.bottom();
+                if path_scrollable {
+                    let delta = if dx != 0.0 { dx } else { dy };
+                    if delta != 0.0 {
+                        let offset = (layout.path_scroll.offset + delta)
+                            .clamp(0.0, layout.path_scroll.max_offset);
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            window.path_scroll = Some(offset);
+                            window.hover_segment = None;
+                            window.path_tooltip = None;
+                            window.close_breadcrumb_menu();
+                        }
+                    }
+                    return true;
+                }
+                let map = layout.hit_map(window);
                 if matches!(
                     map.hit(point),
                     Some(id) if id.0 == HIT_STATUS
@@ -1960,6 +2108,17 @@ impl FilesApp {
                     return false;
                 };
                 let layout = crate::render::compute_layout(window);
+                if !window.path_bar.is_editing()
+                    && layout.path_scroll.max_offset > 0.0
+                    && x >= layout.path_area.x
+                    && x < layout.path_area.right()
+                    && y >= layout.path_area.y
+                    && y < layout.path_area.bottom()
+                {
+                    let start_offset = layout.path_scroll.offset;
+                    self.path_touch = Some((window_id, x, start_offset));
+                    return true;
+                }
                 let Some(preview) = layout.preview else {
                     return false;
                 };
@@ -1978,6 +2137,24 @@ impl FilesApp {
                 true
             }
             TouchPhase::Motion => {
+                if let Some((owner, start_x, start_offset)) = self.path_touch {
+                    if owner != window_id {
+                        return false;
+                    }
+                    let layout = self
+                        .registry
+                        .get(window_id)
+                        .map(crate::render::compute_layout);
+                    if let (Some(window), Some(layout)) = (self.registry.get_mut(window_id), layout)
+                    {
+                        let offset = (start_offset + (start_x - x))
+                            .clamp(0.0, layout.path_scroll.max_offset);
+                        window.path_scroll = Some(offset);
+                        window.hover_segment = None;
+                        window.path_tooltip = None;
+                    }
+                    return true;
+                }
                 let Some((owner, start_y, start_offset)) = self.preview_touch else {
                     return false;
                 };
@@ -2002,10 +2179,17 @@ impl FilesApp {
                     .scroll_to(start_offset + start_y - y);
                 true
             }
-            TouchPhase::Up | TouchPhase::Cancel => self
-                .preview_touch
-                .take()
-                .is_some_and(|(owner, _, _)| owner == window_id),
+            TouchPhase::Up | TouchPhase::Cancel => {
+                let preview = self
+                    .preview_touch
+                    .take()
+                    .is_some_and(|(owner, _, _)| owner == window_id);
+                let path = self
+                    .path_touch
+                    .take()
+                    .is_some_and(|(owner, _, _)| owner == window_id);
+                preview || path
+            }
         }
     }
 
@@ -2057,6 +2241,42 @@ impl FilesApp {
                 offset
             };
             menu.scroll_offset = desired.clamp(0.0, menu_layout.max_scroll);
+        }
+    }
+
+    fn scroll_path_indicator(&mut self, window_id: u64, left: bool) {
+        let Some(window) = self.registry.get(window_id) else {
+            return;
+        };
+        let layout = crate::render::compute_layout(window);
+        let scroll = layout.path_scroll;
+        if scroll.max_offset <= 0.0 {
+            return;
+        }
+        let step = (scroll.viewport_width * 0.5).max(80.0);
+        let target = if left {
+            scroll.offset - step
+        } else {
+            scroll.offset + step
+        };
+        if let Some(window) = self.registry.get_mut(window_id) {
+            window.path_scroll = Some(target.clamp(0.0, scroll.max_offset));
+            window.hover_segment = None;
+            window.path_tooltip = None;
+        }
+    }
+
+    fn activate_segment_hit(&mut self, window_id: u64, index: usize) {
+        let target = self.registry.get(window_id).and_then(|window| {
+            crate::render::compute_layout(window)
+                .segments
+                .get(index)
+                .map(|segment| segment.target.clone())
+        });
+        match target {
+            Some(target) if !target.is_empty() => self.click_segment(window_id, &target),
+            Some(_) => self.open_breadcrumb_menu(window_id, index),
+            None => {}
         }
     }
 
@@ -2998,6 +3218,173 @@ mod tests {
         let window = app.registry.get(id).unwrap();
         assert!(window.path_bar.is_editing());
         assert_eq!(window.path_bar.input().text(), window.path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn breadcrumb_path_scroll_axis_drag_touch_indicators_and_segment_hits() {
+        let dir = scratch("path-scroll");
+        let mut deep = dir.clone();
+        for name in [
+            "alpha-long-segment-one",
+            "beta-long-segment-two",
+            "gamma-long-segment-three",
+            "current-directory",
+        ] {
+            deep = deep.join(name);
+            std::fs::create_dir_all(&deep).unwrap();
+        }
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&deep.to_string_lossy());
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().width = 520.0;
+        let layout = app
+            .registry
+            .get(id)
+            .map(crate::render::compute_layout)
+            .unwrap();
+        let scroll = layout.path_scroll;
+        assert!(scroll.max_offset > 120.0, "deep path overflows the header");
+        assert_eq!(scroll.offset, scroll.max_offset);
+        assert!(scroll.left_indicator.is_some());
+        assert!(scroll.right_indicator.is_none());
+        let last = layout.segments.last().unwrap();
+        assert!(last.current);
+        assert!((last.rect.right() - layout.path_area.right()).abs() < 1e-6);
+        let (path_x, path_y) = center(layout.path_area);
+
+        let (index, segment_rect) = layout
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| {
+                let cx = segment.rect.x + segment.rect.width / 2.0;
+                cx > layout.path_area.x + 22.0
+                    && cx < layout.path_area.right() - 22.0
+                    && !segment.label.is_empty()
+            })
+            .map(|(index, segment)| (index, segment.rect))
+            .next_back()
+            .unwrap();
+        let (sx, sy) = center(segment_rect);
+        app.handle_pointer(id, PointerKind::Motion, sx, sy);
+        assert_eq!(app.registry.get(id).unwrap().hover_segment, Some(index));
+
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: -80.0, dy: 0.0 }, path_x, path_y));
+        let after_left = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert!(after_left.path_scroll.offset < scroll.max_offset);
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some(after_left.path_scroll.offset)
+        );
+        assert!(after_left.path_scroll.right_indicator.is_some());
+
+        let before_dy = after_left.path_scroll.offset;
+        assert!(app.handle_pointer(id, PointerKind::Axis { dx: 0.0, dy: 40.0 }, path_x, path_y));
+        let after_dy = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert_eq!(
+            after_dy.path_scroll.offset,
+            (before_dy + 40.0).min(scroll.max_offset)
+        );
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis {
+                dx: 100_000.0,
+                dy: 0.0
+            },
+            path_x,
+            path_y
+        ));
+        assert_eq!(
+            crate::render::compute_layout(app.registry.get(id).unwrap())
+                .path_scroll
+                .offset,
+            scroll.max_offset
+        );
+        assert!(app.handle_pointer(
+            id,
+            PointerKind::Axis {
+                dx: -100_000.0,
+                dy: 0.0
+            },
+            path_x,
+            path_y
+        ));
+        assert_eq!(app.registry.get(id).unwrap().path_scroll, Some(0.0));
+        let left = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert!(left.path_scroll.left_indicator.is_none());
+        let right_indicator = left.path_scroll.right_indicator.unwrap();
+        let (rx, ry) = center(right_indicator);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), rx, ry);
+        let after_click = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert!(after_click.path_scroll.offset > 0.0);
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some(after_click.path_scroll.offset)
+        );
+        let left_indicator = after_click.path_scroll.left_indicator.unwrap();
+        let (lx, ly) = center(left_indicator);
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), lx, ly);
+        let after_left_click = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert!(after_left_click.path_scroll.offset < after_click.path_scroll.offset);
+
+        let drag_start = after_left_click.path_scroll.offset;
+        let path_before = app.registry.get(id).unwrap().path.clone();
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), path_x, path_y);
+        assert!(app.path_drag.is_some());
+        app.handle_pointer(id, PointerKind::Motion, path_x - 50.0, path_y);
+        let dragged = crate::render::compute_layout(app.registry.get(id).unwrap());
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some((drag_start + 50.0).min(scroll.max_offset))
+        );
+        assert!(dragged.path_scroll.offset >= drag_start);
+        app.handle_pointer(
+            id,
+            PointerKind::Release(POINTER_PRIMARY),
+            path_x - 50.0,
+            path_y,
+        );
+        assert_eq!(app.registry.get(id).unwrap().path, path_before);
+
+        let touch_start = crate::render::compute_layout(app.registry.get(id).unwrap())
+            .path_scroll
+            .offset;
+        assert!(app.handle_touch(id, TouchPhase::Down, path_x, path_y));
+        assert!(app.handle_touch(id, TouchPhase::Motion, path_x - 35.0, path_y));
+        assert_eq!(
+            app.registry.get(id).unwrap().path_scroll,
+            Some((touch_start + 35.0).min(scroll.max_offset))
+        );
+        assert!(app.handle_touch(id, TouchPhase::Up, path_x - 35.0, path_y));
+        assert!(app.path_touch.is_none());
+
+        app.registry.get_mut(id).unwrap().path_scroll = Some(0.0);
+        let left = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let (target_index, target_rect, target_path) = left
+            .segments
+            .iter()
+            .enumerate()
+            .find_map(|(index, segment)| {
+                let cx = segment.rect.x + segment.rect.width / 2.0;
+                (!segment.target.is_empty()
+                    && !segment.current
+                    && cx > left.path_area.x + 22.0
+                    && cx < left.path_area.right() - 22.0
+                    && Path::new(&segment.target).is_dir())
+                .then(|| (index, segment.rect, segment.target.clone()))
+            })
+            .unwrap();
+        let hits = left.hit_map(app.registry.get(id).unwrap());
+        let (tx, ty) = center(target_rect);
+        assert_eq!(
+            hits.hit(Point::new(tx, ty)),
+            Some(WidgetId(HIT_SEGMENT_BASE + target_index as u64))
+        );
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), tx, ty);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), tx, ty);
+        assert_eq!(app.registry.get(id).unwrap().path, target_path);
+        assert_eq!(app.registry.get(id).unwrap().path_scroll, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4398,6 +4785,115 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_caret_opens_on_release_toggles_same_and_switches_carets() {
+        let dir = scratch("caret-click");
+        let root = dir.join("root");
+        let alpha = root.join("alpha");
+        let deep = alpha.join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        for name in ["beta", "gamma"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["sibling-a", "sibling-b"] {
+            std::fs::create_dir_all(alpha.join(name)).unwrap();
+        }
+        let work_text = deep.to_string_lossy().into_owned();
+        let alpha_text = alpha.to_string_lossy().into_owned();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work_text);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        app.registry.get_mut(id).unwrap().width = 2400.0;
+        let layout = crate::render::compute_layout(app.registry.get(id).unwrap());
+        let caret_for = |target: &str| {
+            let next = layout
+                .segments
+                .iter()
+                .position(|segment| segment.target == target)
+                .unwrap();
+            (next - 1, layout.segments[next - 1].rect)
+        };
+        let (caret_a, rect_a) = caret_for(&alpha_text);
+        let (caret_b, rect_b) = caret_for(&work_text);
+        assert!(layout.segments[caret_a].target.is_empty());
+        assert!(layout.segments[caret_b].target.is_empty());
+        let (ax, ay) = center(rect_a);
+        let (bx, by) = center(rect_b);
+
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), ax, ay));
+        assert!(
+            app.registry.get(id).unwrap().breadcrumb_menu.is_none(),
+            "press alone does not open the popup"
+        );
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            caret_a
+        );
+
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), ax, ay));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            caret_a,
+            "pressing the open caret keeps the popup until release"
+        );
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay));
+        assert!(
+            app.registry.get(id).unwrap().breadcrumb_menu.is_none(),
+            "releasing the same caret closes its popup"
+        );
+
+        app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), ax, ay);
+        app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), ax, ay);
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            caret_a
+        );
+        assert!(app.handle_pointer(id, PointerKind::Press(POINTER_PRIMARY), bx, by));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            caret_a,
+            "pressing another caret keeps the old popup open"
+        );
+        assert!(app.handle_pointer(id, PointerKind::Release(POINTER_PRIMARY), bx, by));
+        assert_eq!(
+            app.registry
+                .get(id)
+                .unwrap()
+                .breadcrumb_menu
+                .as_ref()
+                .unwrap()
+                .arrow_index,
+            caret_b,
+            "releasing another caret switches the popup without closing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn breadcrumb_arrow_opens_scrollable_sibling_popup_and_dismisses() {
         let dir = scratch("breadcrumb-menu");
         let root = dir.join("root");
@@ -4670,6 +5166,7 @@ mod tests {
         {
             let window = app.registry.get_mut(id).unwrap();
             window.width = 620.0;
+            window.path_scroll = Some(0.0);
             window.select(Some(5));
             window.scroll.offset = 20.0;
             assert!(
@@ -4907,7 +5404,11 @@ mod tests {
         let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
         let id = app.create_window(&work.to_string_lossy());
         assert!(app.wait_for_listings(Duration::from_secs(2)));
-        app.registry.get_mut(id).unwrap().width = 1200.0;
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.width = 1200.0;
+            window.path_scroll = Some(0.0);
+        }
         let (home_index, home_point) = {
             let window = app.registry.get(id).unwrap();
             let layout = crate::render::compute_layout(window);

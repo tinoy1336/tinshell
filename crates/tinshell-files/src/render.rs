@@ -44,7 +44,8 @@ const PATH_PAD_X: f64 = 8.0;
 const PATH_PAD_Y: f64 = 3.0;
 const PATH_CONTENT_HEIGHT: f64 = 28.0;
 const PATH_EDIT_PAD: f64 = 4.0;
-const SEPARATOR_FONT_SIZE: f64 = 11.0;
+const PATH_INDICATOR_WIDTH: f64 = 22.0;
+const SEPARATOR_FONT_SIZE: f64 = 13.0;
 const ENTRY_PAD_X: f64 = 8.0;
 const ENTRY_PAD_Y: f64 = 3.0;
 const HEADER_TITLE_FONT_SIZE: f64 = LIVE_INHERITED_FONT_SIZE * 0.9;
@@ -84,13 +85,15 @@ const TOOLTIP_FILL: Paint = Paint::new(10.0 / 255.0, 12.0 / 255.0, 17.0 / 255.0,
 const TOOLTIP_BORDER: Paint = Paint::new(1.0, 1.0, 1.0, 0.14);
 pub const BREADCRUMB_MENU_ROW_HEIGHT: f64 = 24.0;
 const BREADCRUMB_MENU_FONT_SIZE: f64 = 12.0;
-const BREADCRUMB_MENU_PAD_X: f64 = 8.0;
+const BREADCRUMB_MENU_PAD_X: f64 = HOVER_GLOW_BLUR + 8.0;
 const BREADCRUMB_MENU_OUTER_PAD: f64 = 2.0;
 const BREADCRUMB_MENU_GAP: f64 = 4.0;
 const BREADCRUMB_MENU_MIN_WIDTH: f64 = 96.0;
 pub(crate) const BREADCRUMB_MENU_MAX_WIDTH: f64 = 260.0;
 const BREADCRUMB_MENU_MAX_HEIGHT: f64 = 240.0;
 pub const HEADER_ABSORB_HIT_ID: u64 = 15;
+pub const PATH_EDGE_LEFT_HIT_ID: u64 = 16;
+pub const PATH_EDGE_RIGHT_HIT_ID: u64 = 17;
 pub const BREADCRUMB_MENU_HIT_ID: u64 = 14;
 pub const BREADCRUMB_ROW_HIT_BASE: u64 = 10_000;
 const BREADCRUMB_MENU_BLUR_RADIUS: f64 = 20.0;
@@ -549,6 +552,30 @@ impl PreviewLayout {
     }
 }
 
+/// Horizontal scrolling geometry for the breadcrumb path strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathScrollLayout {
+    pub offset: f64,
+    pub max_offset: f64,
+    pub content_width: f64,
+    pub viewport_width: f64,
+    pub left_indicator: Option<Rect>,
+    pub right_indicator: Option<Rect>,
+}
+
+impl PathScrollLayout {
+    fn none(path_area: Rect) -> Self {
+        Self {
+            offset: 0.0,
+            max_offset: 0.0,
+            content_width: 0.0,
+            viewport_width: path_area.width.max(0.0),
+            left_indicator: None,
+            right_indicator: None,
+        }
+    }
+}
+
 /// Geometry of one rendered browser frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserLayout {
@@ -557,6 +584,7 @@ pub struct BrowserLayout {
     pub header_content: Rect,
     pub controls: Vec<ControlPlacement>,
     pub path_area: Rect,
+    pub path_scroll: PathScrollLayout,
     pub segments: Vec<SegmentPlacement>,
     pub body: Rect,
     pub list: Option<Rect>,
@@ -677,6 +705,12 @@ impl BrowserLayout {
                     );
                     map.push(HitRegion::new(WidgetId(100 + index as u64), clipped).focusable());
                 }
+            }
+            if let Some(indicator) = self.path_scroll.left_indicator {
+                map.push(HitRegion::new(WidgetId(PATH_EDGE_LEFT_HIT_ID), indicator).focusable());
+            }
+            if let Some(indicator) = self.path_scroll.right_indicator {
+                map.push(HitRegion::new(WidgetId(PATH_EDGE_RIGHT_HIT_ID), indicator).focusable());
             }
         } else {
             map.push(
@@ -929,6 +963,15 @@ fn draw_layout_hclip(canvas: &Canvas, x: f64, y: f64, layout: &Layout) {
     let _ = cr.restore();
 }
 
+fn aligned_text_xy(rect: Rect, metrics: &LayoutMetrics, xalign: f64, yalign: f64) -> (f64, f64) {
+    let pixel_width = metrics.logical_width.ceil();
+    let pixel_height = metrics.logical_height.ceil();
+    (
+        rect.x + ((rect.width - pixel_width) * xalign).floor(),
+        rect.y + ((rect.height - pixel_height) * yalign).floor(),
+    )
+}
+
 fn draw_aligned(
     canvas: &Canvas,
     rect: Rect,
@@ -949,10 +992,7 @@ fn draw_aligned_with_glow(
     yalign: f64,
     glow: Option<(&Layout, &LayoutMetrics)>,
 ) {
-    let pixel_width = metrics.logical_width.ceil();
-    let pixel_height = metrics.logical_height.ceil();
-    let x = rect.x + ((rect.width - pixel_width) * xalign).floor();
-    let y = rect.y + ((rect.height - pixel_height) * yalign).floor();
+    let (x, y) = aligned_text_xy(rect, metrics, xalign, yalign);
     if let Some((glow_layout, glow_metrics)) = glow {
         draw_text_shadow(
             canvas,
@@ -1367,8 +1407,8 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
     );
     controls.extend(trailing_placements);
 
-    let segments = if window.path_bar.is_editing() {
-        Vec::new()
+    let (segments, path_scroll) = if window.path_bar.is_editing() {
+        (Vec::new(), PathScrollLayout::none(path_area))
     } else {
         compute_segments(window, path_area, &style)
     };
@@ -1500,6 +1540,7 @@ pub fn compute_layout(window: &BrowserWindow) -> BrowserLayout {
         header_content,
         controls,
         path_area,
+        path_scroll,
         segments,
         body,
         list,
@@ -1551,7 +1592,7 @@ fn compute_breadcrumb_menu_layout(
             BREADCRUMB_MENU_ROW_HEIGHT
         });
     let inner_width = (width - 2.0 * BREADCRUMB_MENU_OUTER_PAD).max(0.0);
-    let label_viewport_width = (inner_width - 12.0).max(0.0);
+    let label_viewport_width = (inner_width - 2.0 * BREADCRUMB_MENU_PAD_X).max(0.0);
     let content_width = max_label_width.max(0.0);
     let max_horizontal_scroll = (content_width - label_viewport_width).max(0.0);
     let horizontal_scrollbar_band = if max_horizontal_scroll > 0.0 {
@@ -1627,7 +1668,11 @@ fn compute_breadcrumb_menu_layout(
     }
 }
 
-fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<SegmentPlacement> {
+fn compute_segments(
+    window: &BrowserWindow,
+    area: Rect,
+    style: &UiStyle,
+) -> (Vec<SegmentPlacement>, PathScrollLayout) {
     let items = window.path_bar.items();
     let mut entries: Vec<(String, String, bool, f64)> = Vec::new();
     for item in items {
@@ -1658,7 +1703,18 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
             }
         }
     }
-    let mut x = area.x;
+    let content_width = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (_, _, _, width))| width + if index > 0 { 2.0 } else { 0.0 })
+        .sum::<f64>();
+    let viewport_width = area.width.max(0.0);
+    let max_offset = (content_width - viewport_width).max(0.0);
+    let offset = window
+        .path_scroll
+        .unwrap_or(max_offset)
+        .clamp(0.0, max_offset);
+    let mut x = area.x - offset;
     let mut placements = Vec::new();
     for (index, (label, target, current, width)) in entries.into_iter().enumerate() {
         if index > 0 {
@@ -1673,7 +1729,28 @@ fn compute_segments(window: &BrowserWindow, area: Rect, style: &UiStyle) -> Vec<
         });
         x += width;
     }
-    placements
+    let indicator_width = PATH_INDICATOR_WIDTH.min(viewport_width);
+    let left_indicator = (offset > 0.0 && indicator_width > 0.0)
+        .then(|| Rect::new(area.x, area.y, indicator_width, area.height));
+    let right_indicator = (offset < max_offset && indicator_width > 0.0).then(|| {
+        Rect::new(
+            area.right() - indicator_width,
+            area.y,
+            indicator_width,
+            area.height,
+        )
+    });
+    (
+        placements,
+        PathScrollLayout {
+            offset,
+            max_offset,
+            content_width,
+            viewport_width,
+            left_indicator,
+            right_indicator,
+        },
+    )
 }
 
 fn compute_columns(listing: Rect, window: &BrowserWindow) -> ColumnLayout {
@@ -2126,6 +2203,7 @@ fn breadcrumb_menu_cache_key(
     window.width.to_bits().hash(&mut hasher);
     window.height.to_bits().hash(&mut hasher);
     window.path.hash(&mut hasher);
+    window.path_scroll.map(f64::to_bits).hash(&mut hasher);
     window.generation.hash(&mut hasher);
     window.loading.hash(&mut hasher);
     window.error.hash(&mut hasher);
@@ -2200,6 +2278,7 @@ fn breadcrumb_menu_cache_key(
         .map(|space| (space.free, space.total))
         .hash(&mut hasher);
     window.path_bar.is_editing().hash(&mut hasher);
+    window.path_scroll.map(f64::to_bits).hash(&mut hasher);
     window.path_bar.input().text().hash(&mut hasher);
     window.path_bar.input().cursor().hash(&mut hasher);
     window.path_bar.input().selection().hash(&mut hasher);
@@ -2474,34 +2553,48 @@ fn draw_breadcrumb_menu(
                 ellipsize: !horizontal_overflow,
             },
         );
-        let clip_rect = Rect::new(row.rect.x + 6.0, row.rect.y, label_width, row.rect.height);
-        let label = Rect::new(
-            clip_rect.x - menu_layout.horizontal_scroll_offset,
+        let viewport = Rect::new(
+            row.rect.x + BREADCRUMB_MENU_PAD_X,
             row.rect.y,
             label_width,
             row.rect.height,
         );
+        let label = Rect::new(
+            viewport.x - menu_layout.horizontal_scroll_offset,
+            row.rect.y,
+            label_width,
+            row.rect.height,
+        );
+        if glow {
+            let (x, y) = aligned_text_xy(label, &metrics, 0.0, 0.5);
+            let _ = cr.save();
+            cr.rectangle(
+                row.rect.x,
+                row.rect.y,
+                row.rect.width.max(0.0),
+                row.rect.height.max(0.0),
+            );
+            cr.clip();
+            draw_text_shadow(
+                canvas,
+                &label_layout,
+                x,
+                y,
+                &metrics,
+                HOVER_GLOW_COLOUR,
+                HOVER_GLOW_BLUR,
+            );
+            let _ = cr.restore();
+        }
         let _ = cr.save();
         cr.rectangle(
-            clip_rect.x,
-            clip_rect.y,
-            clip_rect.width.max(0.0),
-            clip_rect.height.max(0.0),
+            viewport.x,
+            viewport.y,
+            viewport.width.max(0.0),
+            viewport.height.max(0.0),
         );
         cr.clip();
-        if glow {
-            draw_aligned_with_glow(
-                canvas,
-                label,
-                &label_layout,
-                &metrics,
-                0.0,
-                0.5,
-                Some((&label_layout, &metrics)),
-            );
-        } else {
-            draw_aligned(canvas, label, &label_layout, &metrics, 0.0, 0.5);
-        }
+        draw_aligned(canvas, label, &label_layout, &metrics, 0.0, 0.5);
         let _ = cr.restore();
     }
     let _ = cr.restore();
@@ -2738,10 +2831,18 @@ fn draw_path_segments(
 ) {
     let cr = canvas.context();
     let _ = cr.save();
+    let mut clip_left = layout.path_area.x;
+    let mut clip_right = layout.path_area.right();
+    if layout.path_scroll.left_indicator.is_some() {
+        clip_left += PATH_INDICATOR_WIDTH.min(layout.path_area.width);
+    }
+    if layout.path_scroll.right_indicator.is_some() {
+        clip_right = (clip_right - PATH_INDICATOR_WIDTH).max(clip_left);
+    }
     cr.rectangle(
-        layout.path_area.x,
+        clip_left,
         layout.path_area.y,
-        layout.path_area.width.max(0.0),
+        (clip_right - clip_left).max(0.0),
         layout.path_area.height,
     );
     cr.clip();
@@ -2822,6 +2923,44 @@ fn draw_path_segments(
         }
     }
     let _ = cr.restore();
+    draw_path_edge_indicators(canvas, window, layout, ui_style);
+}
+
+fn draw_path_edge_indicators(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    layout: &BrowserLayout,
+    ui_style: &UiStyle,
+) {
+    if let Some(rect) = layout.path_scroll.left_indicator {
+        draw_path_edge_indicator(canvas, window, ui_style, rect, true);
+    }
+    if let Some(rect) = layout.path_scroll.right_indicator {
+        draw_path_edge_indicator(canvas, window, ui_style, rect, false);
+    }
+}
+
+fn draw_path_edge_indicator(
+    canvas: &Canvas,
+    window: &BrowserWindow,
+    ui_style: &UiStyle,
+    rect: Rect,
+    left: bool,
+) {
+    let glyph = if left {
+        PREVIEW_GLYPH_BACK
+    } else {
+        PREVIEW_GLYPH_FWD
+    };
+    let (layout, metrics) = text_layout(
+        canvas,
+        ui_style,
+        PATH_FONT_SIZE,
+        window.style.ink,
+        TextStyleWeight::Bold,
+        glyph,
+    );
+    draw_aligned(canvas, rect, &layout, &metrics, 0.5, 0.5);
 }
 
 fn draw_path_entry(
@@ -4888,8 +5027,11 @@ mod tests {
         window.path = "/tmp/demo/a-very-long-folder-name-that-overflows-the-slot".into();
         window.path_bar.set_path(window.path.clone());
         let deep = compute_layout(&window);
-        assert_eq!(deep.segments[0].rect.x, deep.path_area.x);
-        assert!(deep.segments.last().unwrap().rect.right() > deep.path_area.right());
+        assert!(deep.segments[0].rect.x < deep.path_area.x);
+        assert!((deep.segments.last().unwrap().rect.right() - deep.path_area.right()).abs() < 1e-6);
+        assert!(deep.path_scroll.max_offset > 0.0);
+        assert!(deep.path_scroll.left_indicator.is_some());
+        assert!(deep.path_scroll.right_indicator.is_none());
         let deep_hits = deep.hit_map(&window);
         assert_ne!(
             deep_hits.hit(point(deep.path_area.right() - 2.0, deep.path_area.y + 4.0)),
@@ -5078,10 +5220,83 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_path_bar_auto_scrolls_to_end_and_indicators_track_offset() {
+        let path = "/tmp/tinshell-fixture/dev/tinshell-rs/crates/tinshell-annotate";
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = path.into();
+        window.path_bar.set_path(path);
+        let auto = compute_layout(&window);
+        let scroll = auto.path_scroll;
+        assert!(scroll.max_offset > 0.0);
+        assert_eq!(scroll.offset, scroll.max_offset);
+        assert!(scroll.left_indicator.is_some());
+        assert!(scroll.right_indicator.is_none());
+        let last = auto.segments.last().unwrap();
+        assert!(last.current);
+        assert!((last.rect.right() - auto.path_area.right()).abs() < 1e-6);
+        assert!(auto.segments[0].rect.x < auto.path_area.x);
+        let hits = auto.hit_map(&window);
+        let mut checked_visible = 0;
+        for (index, segment) in auto.segments.iter().enumerate() {
+            let x = segment.rect.x + segment.rect.width / 2.0;
+            if x > auto.path_area.x + PATH_INDICATOR_WIDTH
+                && x < auto.path_area.right() - PATH_INDICATOR_WIDTH
+            {
+                assert_eq!(
+                    hits.hit(point(x, auto.path_area.y + auto.path_area.height / 2.0)),
+                    Some(WidgetId(100 + index as u64))
+                );
+                checked_visible += 1;
+            }
+        }
+        assert!(checked_visible > 0, "auto right end keeps visible segments");
+
+        window.path_scroll = Some(0.0);
+        let left = compute_layout(&window);
+        assert_eq!(left.path_scroll.offset, 0.0);
+        assert_eq!(left.segments[0].rect.x, left.path_area.x);
+        assert!(left.segments.last().unwrap().rect.right() > left.path_area.right());
+        assert!(left.path_scroll.left_indicator.is_none());
+        assert!(left.path_scroll.right_indicator.is_some());
+
+        window.path_scroll = Some(left.path_scroll.max_offset / 2.0);
+        let middle = compute_layout(&window);
+        assert!(middle.path_scroll.offset > 0.0);
+        assert!(middle.path_scroll.offset < middle.path_scroll.max_offset);
+        assert!(middle.path_scroll.left_indicator.is_some());
+        assert!(middle.path_scroll.right_indicator.is_some());
+
+        window.path_scroll = Some(1_000_000.0);
+        assert_eq!(
+            compute_layout(&window).path_scroll.offset,
+            scroll.max_offset
+        );
+        window.path_scroll = Some(-50.0);
+        assert_eq!(compute_layout(&window).path_scroll.offset, 0.0);
+
+        window.path_scroll = Some(scroll.max_offset / 2.0);
+        window.width = 520.0;
+        let narrowed = compute_layout(&window);
+        assert!(narrowed.path_scroll.max_offset > scroll.max_offset);
+        assert!(narrowed.path_scroll.offset < narrowed.path_scroll.max_offset);
+        assert!(narrowed.path_scroll.left_indicator.is_some());
+        assert!(narrowed.path_scroll.right_indicator.is_some());
+
+        window.path_scroll = None;
+        window.width = 1200.0;
+        let fitted = compute_layout(&window);
+        assert_eq!(fitted.path_scroll.max_offset, 0.0);
+        assert_eq!(fitted.path_scroll.offset, 0.0);
+        assert!(fitted.path_scroll.left_indicator.is_none());
+        assert!(fitted.path_scroll.right_indicator.is_none());
+    }
+
+    #[test]
     fn overflowing_path_bar_keeps_leading_crumbs_and_paints_no_scrollbar() {
         let mut window = sample_window(false, 620.0, 390.0);
         window.path = "/tmp/a-very-long-folder-name-that-overflows-the-header-path-slot".into();
         window.path_bar.set_path(window.path.clone());
+        window.path_scroll = Some(0.0);
         let layout = compute_layout(&window);
         assert_eq!(layout.segments[0].rect.x, layout.path_area.x);
         assert!(layout.segments.last().unwrap().rect.right() > layout.path_area.right());
@@ -6242,6 +6457,47 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_caret_glyph_is_larger_and_keeps_hit_and_alignment() {
+        let ui_style = UiStyle::builtin();
+        let mut window = sample_window(false, 620.0, 390.0);
+        window.path = "/tmp/demo".into();
+        window.path_bar.set_path("/tmp/demo");
+        let layout = compute_layout(&window);
+        let arrow_index = layout
+            .segments
+            .iter()
+            .position(|segment| segment.target.is_empty())
+            .unwrap();
+        let arrow = layout.segments[arrow_index].rect;
+        assert_eq!(arrow.height, HEADER_CONTENT_HEIGHT);
+        assert_eq!(arrow.y, layout.path_area.y);
+        let expected_width = text_width(
+            &ui_style,
+            SEPARATOR_FONT_SIZE,
+            PREVIEW_GLYPH_CHEVRON,
+            TextStyleWeight::Normal,
+        );
+        let previous_width = text_width(
+            &ui_style,
+            11.0,
+            PREVIEW_GLYPH_CHEVRON,
+            TextStyleWeight::Normal,
+        );
+        assert!((arrow.width - expected_width).abs() < 1e-9);
+        assert!(expected_width > previous_width);
+        let hits = layout.hit_map(&window);
+        let center = point(arrow.x + arrow.width / 2.0, arrow.y + arrow.height / 2.0);
+        assert_eq!(hits.hit(center), Some(WidgetId(100 + arrow_index as u64)));
+        let label = layout
+            .segments
+            .iter()
+            .find(|segment| segment.current)
+            .unwrap();
+        assert_eq!(label.rect.y, arrow.y);
+        assert_eq!(label.rect.height, arrow.height);
+    }
+
+    #[test]
     fn breadcrumb_menu_padding_is_equal_and_frosted() {
         let mut window = sample_window(false, 620.0, 390.0);
         let layout = compute_layout(&window);
@@ -6439,6 +6695,142 @@ mod tests {
             }
         }
         assert!(hover_max > 10, "hovered row text glows: {hover_max}");
+    }
+
+    #[test]
+    fn breadcrumb_menu_glow_padding_fits_first_widest_and_last_entries() {
+        let ui_style = UiStyle::builtin();
+        let labels = ["dev", ".vscode-oss-shared", "zeta"];
+        let arrow_for = |window: &BrowserWindow| {
+            compute_layout(window)
+                .segments
+                .iter()
+                .position(|segment| segment.target.is_empty())
+                .unwrap()
+        };
+        let make_window = |active: Option<usize>, hover: Option<usize>| {
+            let mut window = sample_window(false, 620.0, 390.0);
+            let arrow_index = arrow_for(&window);
+            window.breadcrumb_menu = Some(BreadcrumbMenu {
+                arrow_index,
+                parent: "/".into(),
+                entries: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(index, label)| crate::browser::BreadcrumbEntry {
+                        label: (*label).into(),
+                        path: format!("/{label}"),
+                        current: active == Some(index),
+                    })
+                    .collect(),
+                scroll_offset: 0.0,
+                horizontal_scroll_offset: 0.0,
+            });
+            window.hover_breadcrumb_menu_row = hover;
+            window
+        };
+        let plain = make_window(None, None);
+        let plain_image = render_rgba(&plain, 1.0);
+        let clip_radius = (0.5 * HOVER_GLOW_BLUR * GAUSSIAN_SCALE * 1.5 + 0.5).floor();
+        for (case, index) in [("first", 0usize), ("widest", 1usize), ("last", 2usize)] {
+            for hovered in [false, true] {
+                let window = if hovered {
+                    make_window(None, Some(index))
+                } else {
+                    make_window(Some(index), None)
+                };
+                let layout = compute_layout(&window);
+                let menu = layout.breadcrumb_menu.as_ref().unwrap();
+                let row = menu.rows[index];
+                let colour = if hovered {
+                    ui_style.ink
+                } else {
+                    ui_style.accent
+                };
+                let (_, metrics) = measure_canvas(|canvas| {
+                    styled_layout(
+                        canvas,
+                        &ui_style,
+                        labels[index],
+                        LayoutSpec {
+                            size: BREADCRUMB_MENU_FONT_SIZE,
+                            colour,
+                            weight: TextStyleWeight::Normal,
+                            wrap_width: None,
+                            ellipsize: false,
+                        },
+                    )
+                });
+                let label_rect = Rect::new(
+                    row.rect.x + BREADCRUMB_MENU_PAD_X,
+                    row.rect.y,
+                    menu.label_viewport_width,
+                    row.rect.height,
+                );
+                let (x, _) = aligned_text_xy(label_rect, &metrics, 0.0, 0.5);
+                let ink_left = x + metrics.ink_x;
+                let ink_right = ink_left + metrics.ink_width;
+                assert!(
+                    ink_left - clip_radius >= menu.inner.x - 0.001,
+                    "{case} hover={hovered} glow left {} clips inner {}",
+                    ink_left - clip_radius,
+                    menu.inner.x
+                );
+                assert!(
+                    ink_right + clip_radius <= menu.inner.right() + 0.001,
+                    "{case} hover={hovered} glow right {} clips inner {}",
+                    ink_right + clip_radius,
+                    menu.inner.right()
+                );
+                let active_image = render_rgba(&window, 1.0);
+                let mut left_glow = 0u32;
+                let mut right_glow = 0u32;
+                for y in row.rect.y as i32..row.rect.bottom() as i32 {
+                    for x in menu.rect.x as i32..ink_left.floor() as i32 {
+                        let before = pixel(&plain_image, x, y);
+                        let after = pixel(&active_image, x, y);
+                        for channel in 0..3 {
+                            let before = match channel {
+                                0 => before.0,
+                                1 => before.1,
+                                _ => before.2,
+                            };
+                            let after = match channel {
+                                0 => after.0,
+                                1 => after.1,
+                                _ => after.2,
+                            };
+                            left_glow = left_glow.max(u32::from(after.abs_diff(before)));
+                        }
+                    }
+                    for x in ink_right.ceil() as i32..menu.rect.right() as i32 {
+                        let before = pixel(&plain_image, x, y);
+                        let after = pixel(&active_image, x, y);
+                        for channel in 0..3 {
+                            let before = match channel {
+                                0 => before.0,
+                                1 => before.1,
+                                _ => before.2,
+                            };
+                            let after = match channel {
+                                0 => after.0,
+                                1 => after.1,
+                                _ => after.2,
+                            };
+                            right_glow = right_glow.max(u32::from(after.abs_diff(before)));
+                        }
+                    }
+                }
+                assert!(
+                    left_glow > 0,
+                    "{case} hover={hovered} paints glow in the left padding"
+                );
+                assert!(
+                    right_glow > 0,
+                    "{case} hover={hovered} paints glow in the right padding"
+                );
+            }
+        }
     }
 
     #[test]

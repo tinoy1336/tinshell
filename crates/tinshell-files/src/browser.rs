@@ -251,6 +251,7 @@ pub struct BrowserWindow {
     pub pending_scroll_offset: Option<f64>,
     pub pending_preview_item: Option<String>,
     pub path_bar: PathBarState,
+    pub path_scroll: Option<f64>,
     pub(crate) path_autofill: PathAutofill,
     pub(crate) rename_autofill: PathAutofill,
     pub scroll: tinshell_ui::ScrollState,
@@ -338,6 +339,7 @@ impl BrowserWindow {
             pending_scroll_offset: None,
             pending_preview_item: None,
             path_bar,
+            path_scroll: None,
             path_autofill,
             rename_autofill,
             scroll: tinshell_ui::ScrollState::default(),
@@ -473,6 +475,7 @@ impl BrowserWindow {
         self.free_space = free_space(path);
         self.frame.set_title(path);
         self.path_bar.set_path(path);
+        self.path_scroll = None;
         self.start_worker(hub);
     }
 
