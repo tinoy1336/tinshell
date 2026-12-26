@@ -934,7 +934,10 @@ Clipboard:
   deployments skip the restore and run no `wl-copy`. Clipboard picker layout
   consumes `OutputEvent` logical output dimensions (mode or physical divided by
   scale) for monitor width and max height, replacing the 1280x800 fallback
-  defaults. The picker listing uses the shared thin-strip `Scrollbar` with
+  defaults. An empty filtered result list reserves `ROW_PADDING_V` in the rows
+  viewport so the search-only card keeps the same bottom spacing as a result
+  row's padding plus `CARD_PADDING`. The picker listing uses the shared
+  thin-strip `Scrollbar` with
   interactive thumb drags and track clicks clamped above row hit regions;
   hover and scroll wake its fade deadlines, touchpad flick glides rows and
   wheel stays discrete.
@@ -1356,6 +1359,13 @@ Dock and applets:
   arm no easing deadlines (their safety polls clamp to 1 Hz after the first
   poll). Panel-open applets remain visible for animation. Clock transient holds
   expire on their own deadline instead of driving 60 fps after smoothing settles.
+- Closed Bluetooth applet paints overlapping up/down rings like Wi-Fi: a full
+  down arc while a device is connected and a full up arc while adapter
+  discovery runs, using the `wifiRate` down/up colours and the same ring
+  geometry and `RingSmoother` glide over `BLUETOOTH_RING_SMOOTH_MS`; hidden
+  Bluetooth stops both smoothers. A changed available volume device class arms
+  the overflow clock transient with the new `volumeByType` colour so the notch
+  ring cross-fades and clears with the hold alongside the readout glyph.
 - Overflow panels route clicks and drags to applet steps; volume and brightness
   panels commit clicks and drags through their applet set commands. Pointer
   motion updates volume and brightness display and targets immediately while
