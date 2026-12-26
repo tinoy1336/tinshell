@@ -316,7 +316,7 @@ impl LauncherWindow {
             busy: false,
             shift_held: false,
             ctrl_held: false,
-            autofill: PathAutofill::new(),
+            autofill: PathAutofill::new(std::path::PathBuf::from("/")),
             selection_start: None,
             selection_end: None,
             hovered_row: None,
@@ -1787,9 +1787,10 @@ impl LauncherWindow {
     }
 
     fn handle_tab(&mut self, shift: bool, ctx: &SourceContext<'_>) -> bool {
-        if let Some(result) =
-            self.autofill
-                .on_tab(self.input.text(), shift, &ctx.home, &path_extract)
+        self.autofill.set_home(std::path::PathBuf::from(&ctx.home));
+        if let Some(result) = self
+            .autofill
+            .on_tab_with(self.input.text(), shift, &path_extract)
         {
             self.input.set_text(&result.text);
             self.selection_start = Some(result.committed_len);
@@ -1919,7 +1920,10 @@ impl LauncherWindow {
                     self.move_emoji_selection(1, ctx.config);
                     KeyOutcome::Handled
                 } else {
-                    if let Some(result) = self.autofill.on_accept(self.input.text(), &path_extract)
+                    self.autofill.set_home(std::path::PathBuf::from(&ctx.home));
+                    if let Some(result) = self
+                        .autofill
+                        .on_accept_with(self.input.text(), &path_extract)
                     {
                         self.input.set_text(&result.text);
                         self.selection_start = None;

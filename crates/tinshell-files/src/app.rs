@@ -1287,6 +1287,9 @@ impl FilesApp {
                                 crate::render::status_rename_press_at(window, layout, x)
                             })
                             .unwrap_or(target);
+                        if let Some(window) = self.registry.get_mut(window_id) {
+                            window.reset_rename_autofill();
+                        }
                         self.status_rename_drag = Some((window_id, index));
                         self.registry.focus(window_id);
                         return true;
@@ -1396,6 +1399,9 @@ impl FilesApp {
                                 crate::render::path_edit_press_at(window, layout, x)
                             });
                         if let Some(index) = index {
+                            if let Some(window) = self.registry.get_mut(window_id) {
+                                window.reset_path_autofill();
+                            }
                             self.path_edit_drag = Some((window_id, index));
                             self.registry.focus(window_id);
                             return true;
@@ -6154,6 +6160,152 @@ mod tests {
                     "path window focus loss"
                 },
             );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn path_and_rename_autofill_complete_accept_and_navigate() {
+        let dir = scratch("files-autofill");
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("alpha_dir")).unwrap();
+        std::fs::create_dir_all(work.join("alpine_dir")).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"a").unwrap();
+        std::fs::write(work.join("beta.txt"), b"b").unwrap();
+        std::fs::write(work.join("alpine.txt"), b"c").unwrap();
+        let work_text = work.to_string_lossy().into_owned();
+        let mut app = FilesApp::mount(env_for(&dir), &[]).unwrap();
+        let id = app.create_window(&work_text);
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.click_path_tail();
+            window
+                .path_bar
+                .input_mut()
+                .set_text(format!("{}/al", work.display()));
+            window.path_bar.input_mut().set_cursor(100);
+        }
+        let typed_len = format!("{}/al", work.display()).chars().count();
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            let text = window.path_bar.input().text().to_string();
+            assert!(text.ends_with("alpha_dir/"), "first path completion {text}");
+            assert_eq!(
+                window.path_bar.input().selection(),
+                Some((typed_len, text.chars().count()))
+            );
+        }
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.path_bar.input().text().ends_with("alpine_dir/"));
+        }
+        let _ = app.handle_key(
+            id,
+            Key::Tab,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.path_bar.input().text().ends_with("alpha_dir/"));
+        }
+        let _ = app.handle_key(id, Key::Right, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(window.path_bar.is_editing());
+            assert_eq!(window.path_bar.input().selection(), None);
+            assert!(window.path_bar.input().text().ends_with("alpha_dir/"));
+        }
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.path_bar.end_edit();
+            window.path_autofill.reset();
+            window.click_path_tail();
+            window
+                .path_bar
+                .input_mut()
+                .set_text(format!("{}/al", work.display()));
+        }
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        let _ = app.handle_key(id, Key::Enter, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert!(!window.path_bar.is_editing());
+            assert_eq!(window.path, work.join("alpha_dir").to_string_lossy());
+        }
+
+        // Inline rename completes sibling basenames and resets on edits.
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            window.click_path_tail();
+            window.path_bar.end_edit();
+            window.set_path(&work_text, &app.hub);
+        }
+        assert!(app.wait_for_listings(Duration::from_secs(2)));
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            let beta = window
+                .rows
+                .iter()
+                .position(|row| row.name == "beta.txt")
+                .unwrap();
+            window.select(Some(beta));
+            assert!(window.begin_status_rename());
+            window.status_rename.as_mut().unwrap().input.set_text("al");
+        }
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            let rename = window.status_rename.as_ref().unwrap();
+            assert_eq!(rename.input.text(), "alpha_dir");
+            assert_eq!(rename.input.selection(), Some((2, 9)));
+        }
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            let rename = window.status_rename.as_ref().unwrap();
+            assert_eq!(rename.input.text(), "alpine_dir");
+            assert_eq!(rename.input.selection(), Some((2, 10)));
+        }
+        let _ = app.handle_key(id, Key::Right, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            let rename = window.status_rename.as_ref().unwrap();
+            assert_eq!(rename.input.text(), "alpine_dir");
+            assert_eq!(rename.input.selection(), None);
+        }
+        let _ = app.handle_key(id, Key::Escape, Modifiers::default());
+        assert!(app.registry.get(id).unwrap().status_rename.is_none());
+
+        // A real edit after Tab replaces the ghost and resets the cycle.
+        {
+            let window = app.registry.get_mut(id).unwrap();
+            let beta = window
+                .rows
+                .iter()
+                .position(|row| row.name == "beta.txt")
+                .unwrap();
+            window.select(Some(beta));
+            assert!(window.begin_status_rename());
+            window.status_rename.as_mut().unwrap().input.set_text("al");
+        }
+        let _ = app.handle_key(id, Key::Tab, Modifiers::default());
+        let _ = app.handle_key(id, Key::Character('x'), Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            let rename = window.status_rename.as_ref().unwrap();
+            assert_eq!(rename.input.text(), "alx");
+            assert_eq!(rename.input.selection(), None);
+        }
+        let _ = app.handle_key(id, Key::Right, Modifiers::default());
+        {
+            let window = app.registry.get(id).unwrap();
+            assert_eq!(window.status_rename.as_ref().unwrap().input.text(), "alx");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

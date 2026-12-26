@@ -11,7 +11,7 @@ use crate::bang_token::{
 };
 use crate::combiner::SourceContext;
 use crate::config;
-use crate::path_util::{expand_path, glob_path, is_glob_query};
+use crate::path_util::{expand_path_in, glob_path_in, is_glob_query};
 use crate::text_tools::{
     base64_decode, base64_encode, decode_jwt, describe_cron, format_instant, format_relative,
     json_size, language_name, parse_colour, parse_epoch_input, parse_json, parse_port,
@@ -309,7 +309,13 @@ fn path_targets(
         return Ok(vec![typed.to_string()]);
     }
     if is_glob_query(typed) {
-        let result = glob_path(typed, &ctx.home, &ctx.cwd, 50, false);
+        let result = glob_path_in(
+            typed,
+            std::path::Path::new(&ctx.home),
+            std::path::Path::new(&ctx.cwd),
+            50,
+            false,
+        );
         let matches: Vec<String> = result
             .suggestions
             .into_iter()
@@ -322,7 +328,11 @@ fn path_targets(
         }
         return Ok(matches);
     }
-    let path = expand_path(typed, &ctx.home, &ctx.cwd);
+    let path = expand_path_in(
+        typed,
+        std::path::Path::new(&ctx.home),
+        std::path::Path::new(&ctx.cwd),
+    );
     match file_type_at(&path, true) {
         None => Err(format!("no such file or directory: {path}")),
         Some(FileKind::Directory) => Err(format!("is a directory: {path}")),
@@ -805,7 +815,11 @@ fn produced_bang(entry: &BangEntry, arg: &str, ctx: &SourceContext<'_>) -> Optio
             if trimmed.is_empty() {
                 return None;
             }
-            let path = expand_path(arg, &ctx.home, &ctx.cwd);
+            let path = expand_path_in(
+                arg,
+                std::path::Path::new(&ctx.home),
+                std::path::Path::new(&ctx.cwd),
+            );
             Some(
                 LauncherRow::new(
                     format!("bang:code:{trimmed}"),

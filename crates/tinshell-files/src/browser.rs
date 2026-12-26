@@ -7,6 +7,7 @@ use serde_json::Value;
 use tinshell_config::ConfigStore;
 use tinshell_ui::card::{CardFrame, CardFrameSpec, CardHeaderState, CardStatusBar, PathBarState};
 use tinshell_ui::input::{Key, Modifiers};
+use tinshell_ui::path_autofill::{AutofillResult, PathAutofill};
 use tinshell_ui::scroll::Scrollbar;
 use tinshell_ui::text_input::TextInput;
 
@@ -226,6 +227,8 @@ pub struct BrowserWindow {
     pub pending_scroll_offset: Option<f64>,
     pub pending_preview_item: Option<String>,
     pub path_bar: PathBarState,
+    pub(crate) path_autofill: PathAutofill,
+    pub(crate) rename_autofill: PathAutofill,
     pub scroll: tinshell_ui::ScrollState,
     pub listing_scrollbar: Scrollbar,
     listing_scrollbar_hovered: bool,
@@ -265,6 +268,11 @@ impl BrowserWindow {
         let mut preview = PreviewView::new();
         preview.sync_layout(preview_session, options.preview_settings);
         let monitor = DirectoryMonitor::new(&path);
+        let path_autofill = PathAutofill::new(std::path::PathBuf::from(&options.home));
+        let rename_autofill = PathAutofill::for_directory(
+            std::path::PathBuf::from(&options.home),
+            std::path::PathBuf::from(&path),
+        );
         let key = format!("files-{id}");
         let mut window = Self {
             id,
@@ -305,6 +313,8 @@ impl BrowserWindow {
             pending_scroll_offset: None,
             pending_preview_item: None,
             path_bar,
+            path_autofill,
+            rename_autofill,
             scroll: tinshell_ui::ScrollState::default(),
             listing_scrollbar: Scrollbar::new(crate::render::listing_scrollbar_spec()),
             listing_scrollbar_hovered: false,
@@ -428,6 +438,9 @@ impl BrowserWindow {
         self.generation += 1;
         self.debounce.cancel();
         self.path = path.to_string();
+        self.path_autofill.reset();
+        self.rename_autofill
+            .set_base_dir(Some(std::path::PathBuf::from(path)));
         self.listing_scrollbar = Scrollbar::new(crate::render::listing_scrollbar_spec());
         self.listing_scrollbar_hovered = false;
         self.monitor = DirectoryMonitor::new(path);
@@ -907,6 +920,9 @@ impl BrowserWindow {
         };
         let mut input = TextInput::with_text(entry.display_name);
         input.select_all();
+        self.rename_autofill
+            .set_base_dir(Some(std::path::PathBuf::from(&self.path)));
+        self.rename_autofill.reset();
         self.status_rename = Some(StatusRename {
             target_path: entry.path,
             input,
@@ -916,6 +932,7 @@ impl BrowserWindow {
 
     pub fn cancel_status_rename(&mut self) {
         self.status_rename = None;
+        self.rename_autofill.reset();
     }
 
     /// Leave path-edit mode and restore breadcrumbs.
@@ -923,6 +940,15 @@ impl BrowserWindow {
         if self.path_bar.is_editing() {
             self.path_bar.end_edit();
         }
+        self.path_autofill.reset();
+    }
+
+    pub fn reset_path_autofill(&mut self) {
+        self.path_autofill.reset();
+    }
+
+    pub fn reset_rename_autofill(&mut self) {
+        self.rename_autofill.reset();
     }
 
     /// Cancel inline status rename on blur.
@@ -944,6 +970,7 @@ impl BrowserWindow {
         let Some(rename) = self.status_rename.take() else {
             return false;
         };
+        self.rename_autofill.reset();
         if self.selected().map(|entry| entry.path.as_str()) != Some(rename.target_path.as_str()) {
             return false;
         }
@@ -978,6 +1005,34 @@ impl BrowserWindow {
         {
             return BrowserKeyOutcome::None;
         }
+        if key == Key::Tab && !modifiers.ctrl {
+            let text = self
+                .status_rename
+                .as_ref()
+                .map(|rename| rename.input.text().to_string())
+                .unwrap_or_default();
+            if let Some(result) = self.rename_autofill.on_tab(&text, modifiers.shift) {
+                if let Some(rename) = self.status_rename.as_mut() {
+                    Self::apply_autofill(&mut rename.input, result);
+                }
+                return BrowserKeyOutcome::Handled;
+            }
+            return BrowserKeyOutcome::None;
+        }
+        if key == Key::Right && !modifiers.ctrl && !modifiers.shift {
+            let text = self
+                .status_rename
+                .as_ref()
+                .map(|rename| rename.input.text().to_string())
+                .unwrap_or_default();
+            if let Some(result) = self.rename_autofill.on_accept(&text) {
+                if let Some(rename) = self.status_rename.as_mut() {
+                    Self::apply_autofill(&mut rename.input, result);
+                }
+                return BrowserKeyOutcome::Handled;
+            }
+            self.rename_autofill.reset();
+        }
         match key {
             Key::Enter => {
                 self.commit_status_rename(hub);
@@ -989,10 +1044,24 @@ impl BrowserWindow {
             }
             other => {
                 let mut clipboard = tinshell_ui::SystemTextClipboard;
+                let mut handled = false;
                 if let Some(rename) = self.status_rename.as_mut() {
-                    rename
-                        .input
-                        .handle_key_with_clipboard(&other, &modifiers, &mut clipboard);
+                    handled =
+                        rename
+                            .input
+                            .handle_key_with_clipboard(&other, &modifiers, &mut clipboard);
+                }
+                if handled {
+                    let text = self
+                        .status_rename
+                        .as_ref()
+                        .map(|rename| rename.input.text().to_string())
+                        .unwrap_or_default();
+                    if matches!(other, Key::Left | Key::Right | Key::Home | Key::End) {
+                        self.rename_autofill.reset();
+                    } else {
+                        self.rename_autofill.on_input(&text);
+                    }
                 }
                 BrowserKeyOutcome::Handled
             }
@@ -1159,6 +1228,10 @@ impl BrowserWindow {
         }
         if modifiers.ctrl && key == Key::Character('l') {
             self.status_rename = None;
+            self.rename_autofill.reset();
+            self.path_autofill
+                .set_home(std::path::PathBuf::from(&self.home));
+            self.path_autofill.reset();
             self.path_bar.begin_edit();
             return BrowserKeyOutcome::Handled;
         }
@@ -1222,6 +1295,18 @@ impl BrowserWindow {
         }
     }
 
+    fn apply_autofill(input: &mut TextInput, result: AutofillResult) {
+        let len = result.text.chars().count();
+        let committed = result.committed_len.min(len);
+        input.set_text(result.text);
+        if committed < len {
+            input.set_selection(committed, len);
+        } else {
+            input.clear_selection();
+            input.set_cursor(len);
+        }
+    }
+
     fn handle_path_edit_key(
         &mut self,
         key: Key,
@@ -1243,25 +1328,51 @@ impl BrowserWindow {
         {
             return BrowserKeyOutcome::None;
         }
+        if key == Key::Tab && !modifiers.ctrl {
+            let text = self.path_bar.input().text().to_string();
+            if let Some(result) = self.path_autofill.on_tab(&text, modifiers.shift) {
+                Self::apply_autofill(self.path_bar.input_mut(), result);
+                return BrowserKeyOutcome::Handled;
+            }
+            return BrowserKeyOutcome::None;
+        }
+        if key == Key::Right && !modifiers.ctrl && !modifiers.shift {
+            let text = self.path_bar.input().text().to_string();
+            if let Some(result) = self.path_autofill.on_accept(&text) {
+                Self::apply_autofill(self.path_bar.input_mut(), result);
+                return BrowserKeyOutcome::Handled;
+            }
+            self.path_autofill.reset();
+        }
         match key {
             Key::Enter => {
                 let text = self.path_bar.input().text().to_string();
                 if self.commit_typed_path(&text, hub) {
                     self.path_bar.end_edit();
+                    self.path_autofill.reset();
                 }
                 BrowserKeyOutcome::Handled
             }
             Key::Escape => {
                 self.path_bar.end_edit();
+                self.path_autofill.reset();
                 BrowserKeyOutcome::Handled
             }
             other => {
                 let mut clipboard = tinshell_ui::SystemTextClipboard;
-                self.path_bar.input_mut().handle_key_with_clipboard(
+                let handled = self.path_bar.input_mut().handle_key_with_clipboard(
                     &other,
                     &modifiers,
                     &mut clipboard,
                 );
+                if handled {
+                    let text = self.path_bar.input().text().to_string();
+                    if matches!(other, Key::Left | Key::Right | Key::Home | Key::End) {
+                        self.path_autofill.reset();
+                    } else {
+                        self.path_autofill.on_input(&text);
+                    }
+                }
                 BrowserKeyOutcome::Handled
             }
         }
@@ -1271,6 +1382,10 @@ impl BrowserWindow {
     pub fn click_path_tail(&mut self) {
         self.hover_segment = None;
         self.status_rename = None;
+        self.rename_autofill.reset();
+        self.path_autofill
+            .set_home(std::path::PathBuf::from(&self.home));
+        self.path_autofill.reset();
         self.path_bar.begin_edit();
     }
 

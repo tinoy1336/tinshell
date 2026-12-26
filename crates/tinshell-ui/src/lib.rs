@@ -18,6 +18,7 @@ pub mod image;
 pub mod input;
 pub mod layout;
 pub mod menu;
+pub mod path_autofill;
 pub mod popup;
 pub mod row;
 pub mod scroll;

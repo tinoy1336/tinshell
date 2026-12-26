@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::combiner::SourceContext;
-use crate::path_util::{expand_path, is_glob_query, is_path_shaped};
+use crate::path_util::{expand_path_in, is_glob_query, is_path_shaped};
 use crate::types::{LauncherRow, LauncherSource, RowAction, RowCategory};
 
 use super::applications::{AppIndex, file_rows};
@@ -164,7 +164,11 @@ pub fn path_rows(input: &str, ctx: &SourceContext<'_>) -> Vec<LauncherRow> {
     if !is_path_shaped(q) {
         return Vec::new();
     }
-    let path = expand_path(q, &ctx.home, &ctx.cwd);
+    let path = expand_path_in(
+        q,
+        std::path::Path::new(&ctx.home),
+        std::path::Path::new(&ctx.cwd),
+    );
     let Some(kind) = file_type_at(&path, false) else {
         return create_rows(q, &path);
     };
