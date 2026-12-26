@@ -219,6 +219,55 @@ fn contains(rect: Rect, x: f64, y: f64) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
+fn input_inner_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x + 8.0,
+        rect.y,
+        (rect.width - 16.0).max(0.0),
+        rect.height,
+    )
+}
+
+fn input_text_style() -> TextStyle {
+    let mut style = TextStyle::new(13.0, text_paint());
+    style.family = UiStyle::builtin().font_family;
+    style.weight = TextStyleWeight::Normal;
+    style
+}
+
+fn measure_input<R>(draw: impl FnOnce(&Canvas) -> R) -> R {
+    let (surface, cr) = Canvas::new_surface(1, 1).expect("one pixel surface");
+    let canvas = Canvas::new(&cr);
+    let out = draw(&canvas);
+    drop(cr);
+    drop(surface);
+    out
+}
+
+fn input_index_at_x(input: &TextInput, rect: Rect, x: f64) -> usize {
+    let style = input_text_style();
+    let inner = input_inner_rect(rect);
+    measure_input(|canvas| input.index_at_x(canvas, inner, &style, x))
+}
+
+fn input_press_at_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
+    let style = input_text_style();
+    let inner = input_inner_rect(rect);
+    measure_input(|canvas| input.pointer_press_x(canvas, inner, &style, x))
+}
+
+fn input_drag_to_x(input: &mut TextInput, rect: Rect, x: f64) -> usize {
+    let style = input_text_style();
+    let inner = input_inner_rect(rect);
+    measure_input(|canvas| input.pointer_drag_x(canvas, inner, &style, x))
+}
+
+fn input_caret_x(input: &TextInput, rect: Rect, index: usize) -> f64 {
+    let style = input_text_style();
+    let inner = input_inner_rect(rect);
+    measure_input(|canvas| input.char_x(canvas, inner, &style, index))
+}
+
 fn read_entries(directory: &Path) -> Vec<SaveEntry> {
     let Ok(read) = fs::read_dir(directory) else {
         return Vec::new();
@@ -326,6 +375,7 @@ pub struct SaveAsDialog {
     width: f64,
     height: f64,
     pressed: SaveHit,
+    name_dragging: bool,
     last_click: Option<(u64, usize)>,
 }
 
@@ -376,6 +426,7 @@ impl SaveAsDialog {
             width: SAVE_AS_WIDTH,
             height: SAVE_AS_HEIGHT,
             pressed: SaveHit::None,
+            name_dragging: false,
             last_click: None,
         };
         dialog.frame.present();
@@ -632,6 +683,9 @@ impl SaveAsDialog {
                     SaveHit::Name => {
                         self.list_focus = false;
                         self.last_click = None;
+                        let layout = save_layout(self.width, self.height);
+                        input_press_at_x(&mut self.name, layout.name, x);
+                        self.name_dragging = true;
                     }
                     SaveHit::Place(index) => {
                         let list = places(&self.home);
@@ -655,7 +709,21 @@ impl SaveAsDialog {
                 }
                 SaveAsAction::None
             }
+            PointerKind::Motion if self.name_dragging => {
+                let layout = save_layout(self.width, self.height);
+                input_drag_to_x(&mut self.name, layout.name, x);
+                SaveAsAction::None
+            }
+            PointerKind::Leave => {
+                self.name_dragging = false;
+                SaveAsAction::None
+            }
             PointerKind::Release(button) if button == PRIMARY_BUTTON => {
+                if self.name_dragging {
+                    self.name_dragging = false;
+                    self.pressed = SaveHit::None;
+                    return SaveAsAction::None;
+                }
                 let hit = self.hit(x, y);
                 let pressed = self.pressed;
                 self.pressed = SaveHit::None;
@@ -739,6 +807,21 @@ impl SaveAsDialog {
             layout.name.x + layout.name.width / 2.0,
             layout.name.y + layout.name.height / 2.0,
         )
+    }
+
+    pub fn name_index_at(&self, x: f64) -> usize {
+        let layout = save_layout(self.width, self.height);
+        input_index_at_x(&self.name, layout.name, x)
+    }
+
+    pub fn name_press_at(&mut self, x: f64) -> usize {
+        let layout = save_layout(self.width, self.height);
+        input_press_at_x(&mut self.name, layout.name, x)
+    }
+
+    pub fn name_caret_x(&self, index: usize) -> f64 {
+        let layout = save_layout(self.width, self.height);
+        input_caret_x(&self.name, layout.name, index)
     }
 
     pub fn render(&self, scale: f64, config: &ConfigStore) -> Result<ImageSurface, UiError> {
@@ -852,18 +935,16 @@ fn draw_input(
         style.family = font.to_string();
         let _ = draw_text(canvas, inner, placeholder, &style, TextAlign::Left);
     }
-    if focused {
-        let width = prefix_width - scroll;
-        canvas.fill_rect(
-            Rect::new(
-                inner.x + width.clamp(0.0, inner.width - 2.0),
-                rect.y + (rect.height - 16.0) / 2.0,
-                1.5,
-                16.0,
-            ),
-            accent_paint(),
-        );
-    }
+    let _ = (prefix_width, scroll);
+    input.draw_caret_and_selection(
+        canvas,
+        inner,
+        &text_style,
+        focused,
+        true,
+        accent_paint(),
+        Paint::new(53.0 / 255.0, 132.0 / 255.0, 228.0 / 255.0, 0.3),
+    );
 }
 
 fn draw_folder(canvas: &Canvas, x: f64, cy: f64, muted: bool) {
@@ -1264,6 +1345,7 @@ pub struct ColourDialog {
     height: f64,
     pressed: ColourHit,
     drag: ColourDrag,
+    input_dragging: bool,
     hue: f64,
     sat: f64,
     val: f64,
@@ -1292,6 +1374,7 @@ impl ColourDialog {
             height: COLOUR_HEIGHT,
             pressed: ColourHit::None,
             drag: ColourDrag::None,
+            input_dragging: false,
             hue,
             sat,
             val,
@@ -1479,11 +1562,22 @@ impl ColourDialog {
                             self.sync_hsv_from_input();
                         }
                     }
+                    ColourHit::Input => {
+                        let layout = colour_layout(self.width, self.height);
+                        input_press_at_x(&mut self.input, layout.hex, x);
+                        self.input_dragging = true;
+                    }
                     _ => {}
                 }
                 ColourAction::None
             }
             PointerKind::Motion => {
+                if self.input_dragging {
+                    let layout = colour_layout(self.width, self.height);
+                    input_drag_to_x(&mut self.input, layout.hex, x);
+                    self.sync_hsv_from_input();
+                    return ColourAction::None;
+                }
                 match self.drag {
                     ColourDrag::Plane => self.update_plane(x, y),
                     ColourDrag::Hue => self.update_hue(y),
@@ -1492,6 +1586,11 @@ impl ColourDialog {
                 ColourAction::None
             }
             PointerKind::Release(button) if button == PRIMARY_BUTTON => {
+                if self.input_dragging {
+                    self.input_dragging = false;
+                    self.pressed = ColourHit::None;
+                    return ColourAction::None;
+                }
                 let hit = self.hit(x, y);
                 let pressed = self.pressed;
                 let dragging = self.drag != ColourDrag::None;
@@ -1510,10 +1609,26 @@ impl ColourDialog {
                 if self.drag != ColourDrag::None {
                     self.drag = ColourDrag::None;
                 }
+                self.input_dragging = false;
                 ColourAction::None
             }
             _ => ColourAction::None,
         }
+    }
+
+    pub fn input_index_at(&self, x: f64) -> usize {
+        let layout = colour_layout(self.width, self.height);
+        input_index_at_x(&self.input, layout.hex, x)
+    }
+
+    pub fn input_press_at(&mut self, x: f64) -> usize {
+        let layout = colour_layout(self.width, self.height);
+        input_press_at_x(&mut self.input, layout.hex, x)
+    }
+
+    pub fn input_caret_x(&self, index: usize) -> f64 {
+        let layout = colour_layout(self.width, self.height);
+        input_caret_x(&self.input, layout.hex, index)
     }
 
     pub fn render(&self, scale: f64, config: &ConfigStore) -> Result<ImageSurface, UiError> {

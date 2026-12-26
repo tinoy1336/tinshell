@@ -15,10 +15,10 @@ use crate::config::AnnotateConfig;
 use crate::effects::SideEffects;
 use crate::export::{export_path, load_image, render_composite, write_png};
 use crate::layout::{
-    CARD_MIN_HEIGHT, CARD_MIN_WIDTH, PopoverLayout, hit_map, layout as compute_layout,
-    layout_popovers, slider_x_for_width, width_from_slider_x,
+    CARD_MIN_HEIGHT, CARD_MIN_WIDTH, POPOVER_BORDER, POPOVER_PAD, PopoverLayout, hit_map,
+    layout as compute_layout, layout_popovers, slider_x_for_width, width_from_slider_x,
 };
-use crate::state::AnnotateState;
+use crate::state::{AnnotateState, AnnotateWindowPayload};
 use crate::tools::{Stroke, ToolMode};
 
 /// How long a transient status flash stays visible.
@@ -107,6 +107,7 @@ pub struct EditorWindow {
     pub dirty: bool,
     pub working_path: Option<PathBuf>,
     pub source_path: Option<PathBuf>,
+    title_base: String,
     pub error: Option<String>,
     pub flash: Option<String>,
     flash_until: Option<Instant>,
@@ -162,6 +163,7 @@ impl EditorWindow {
             dirty: false,
             working_path: None,
             source_path: None,
+            title_base: "annotate".to_string(),
             error: None,
             flash: None,
             flash_until: None,
@@ -216,6 +218,69 @@ impl EditorWindow {
         self.frame.title()
     }
 
+    /// Base title before duplicate disambiguation.
+    pub fn base_title(&self) -> &str {
+        &self.title_base
+    }
+
+    pub fn set_title_base(&mut self, base: impl Into<String>) {
+        self.title_base = base.into();
+    }
+
+    pub fn set_display_title(&mut self, title: impl Into<String>) {
+        self.frame.set_title(title);
+    }
+
+    /// Snapshot the editor's persisted fields for the window session.
+    pub fn snapshot_payload(&self, config: &ConfigStore) -> AnnotateWindowPayload {
+        let (width, height) = self.mapped_size(config);
+        let image_path = self.image.as_ref().map(|image| image.path.clone());
+        let source_path = self.source_path.clone().or_else(|| image_path.clone());
+        AnnotateWindowPayload {
+            source_path: source_path.map(|path| path.to_string_lossy().into_owned()),
+            image_path: image_path.map(|path| path.to_string_lossy().into_owned()),
+            working_path: self
+                .working_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            strokes: self.strokes.clone(),
+            redo_stack: self.redo_stack.clone(),
+            mode: self.mode.as_str().to_string(),
+            colour: self.colour.clone(),
+            line_width: f64::from(self.width_live),
+            dirty: self.dirty,
+            tools_scroll: self.tools_scroll,
+            width: Some(width),
+            height: Some(height),
+            title_base: Some(self.title_base.clone()),
+        }
+    }
+
+    /// Apply a persisted payload after the source image has loaded.
+    pub fn restore_snapshot(&mut self, payload: &AnnotateWindowPayload, width: f64) {
+        self.mode = ToolMode::parse(&payload.mode).unwrap_or(ToolMode::Freehand);
+        if !payload.colour.is_empty() {
+            self.colour = payload.colour.clone();
+        }
+        let line_width = payload.line_width.round().clamp(1.0, 24.0) as i32;
+        self.width_live = line_width;
+        self.width_saved = line_width;
+        self.strokes = payload.strokes.clone();
+        self.redo_stack = payload.redo_stack.clone();
+        self.working_path = payload.working_path.as_ref().map(PathBuf::from);
+        let (_, max_scroll) = crate::layout::clamp_tools_scroll(0.0, width);
+        self.tools_scroll = if payload.tools_scroll.is_finite() {
+            payload.tools_scroll.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        if let Some(base) = &payload.title_base {
+            self.title_base = base.clone();
+        }
+        self.dirty = payload.dirty || (!self.strokes.is_empty() && self.working_path.is_none());
+        self.sync_status();
+    }
+
     pub fn is_presented(&self) -> bool {
         self.frame.is_presented()
     }
@@ -252,6 +317,7 @@ impl EditorWindow {
         let Some(path) = path else {
             self.image = None;
             self.source_path = None;
+            self.title_base = "annotate".to_string();
             self.reset_history();
             self.dirty = false;
             self.frame.set_title("annotate");
@@ -278,6 +344,7 @@ impl EditorWindow {
                     surface,
                 });
                 self.source_path = Some(path.to_path_buf());
+                self.title_base = name.clone();
                 self.frame.set_title(name);
                 self.reset_history();
                 self.dirty = false;
@@ -429,8 +496,124 @@ impl EditorWindow {
 
     /// Update hover state from a pointer position.
     pub fn pointer_move(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if self.pressed == Some(crate::layout::ids::TEXT_ENTRY) {
+            self.text_pointer_drag(x, width, height);
+        }
         let map = self.hit_map(width, height);
         self.hovered = map.hit(tinshell_draw::Point::new(x, y));
+    }
+
+    fn text_popover_inner(&self, width: f64, height: f64) -> Option<tinshell_draw::Rect> {
+        let popover = self.text_popover.as_ref()?;
+        let popovers = self.popover_layout(width, height);
+        let _ = popover;
+        let text = popovers.text?;
+        Some(tinshell_draw::Rect::new(
+            text.rect.x + POPOVER_BORDER + POPOVER_PAD,
+            text.rect.y + POPOVER_BORDER + POPOVER_PAD,
+            180.0,
+            24.0,
+        ))
+    }
+
+    fn text_popover_index_at(&self, x: f64, width: f64, height: f64) -> Option<usize> {
+        let popover = self.text_popover.as_ref()?;
+        let inner = self.text_popover_inner(width, height)?;
+        let raw = popover.input.text();
+        if raw.is_empty() {
+            return Some(0);
+        }
+        let mut style =
+            tinshell_draw::TextStyle::new(13.0, tinshell_draw::Paint::new(1.0, 1.0, 1.0, 1.0));
+        style.family = tinshell_ui::UiStyle::builtin().font_family;
+        style.weight = tinshell_draw::TextStyleWeight::Normal;
+        let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).ok()?;
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let layout = canvas.pango_layout_logical(raw, &style);
+        let metrics = canvas.layout_metrics(&layout);
+        let text_width = metrics.logical_width;
+        let measure_prefix = |count: usize| -> f64 {
+            if count == 0 {
+                0.0
+            } else {
+                let prefix: String = raw.chars().take(count).collect();
+                let prefix_layout = canvas.pango_layout_logical(&prefix, &style);
+                canvas.layout_metrics(&prefix_layout).logical_width
+            }
+        };
+        let cursor = popover.input.cursor().min(raw.chars().count());
+        let caret_offset = measure_prefix(cursor);
+        let max_scroll = (text_width + 2.0 - inner.width).max(0.0);
+        let scroll = (caret_offset + 2.0 - inner.width).clamp(0.0, max_scroll);
+        let target = x - inner.x + scroll;
+        let index = tinshell_ui::layout_index_at_x(&layout, raw, target);
+        drop(cr);
+        drop(surface);
+        Some(index)
+    }
+
+    /// Place the text popover caret under a pointer press and anchor a drag.
+    pub fn text_pointer_press(&mut self, x: f64, width: f64, height: f64) -> bool {
+        let Some(index) = self.text_popover_index_at(x, width, height) else {
+            return false;
+        };
+        if let Some(popover) = self.text_popover.as_mut() {
+            popover.input.begin_pointer_selection(index);
+        }
+        true
+    }
+
+    /// Extend the text popover selection drag to pointer x.
+    pub fn text_pointer_drag(&mut self, x: f64, width: f64, height: f64) -> bool {
+        let Some(index) = self.text_popover_index_at(x, width, height) else {
+            return false;
+        };
+        if let Some(popover) = self.text_popover.as_mut() {
+            popover.input.extend_pointer_selection(index);
+        }
+        true
+    }
+
+    /// Character boundary under pointer x in the text popover entry.
+    pub fn text_popover_index_at_x(&self, x: f64, width: f64, height: f64) -> Option<usize> {
+        self.text_popover_index_at(x, width, height)
+    }
+
+    /// Surface x of one character boundary in the text popover entry.
+    pub fn text_popover_caret_x(&self, width: f64, height: f64, index: usize) -> Option<f64> {
+        let popover = self.text_popover.as_ref()?;
+        let inner = self.text_popover_inner(width, height)?;
+        let raw = popover.input.text();
+        if raw.is_empty() {
+            return Some(inner.x);
+        }
+        let mut style =
+            tinshell_draw::TextStyle::new(13.0, tinshell_draw::Paint::new(1.0, 1.0, 1.0, 1.0));
+        style.family = tinshell_ui::UiStyle::builtin().font_family;
+        style.weight = tinshell_draw::TextStyleWeight::Normal;
+        let (surface, cr) = tinshell_draw::Canvas::new_surface(1, 1).ok()?;
+        let canvas = tinshell_draw::Canvas::new(&cr);
+        let layout = canvas.pango_layout_logical(raw, &style);
+        let metrics = canvas.layout_metrics(&layout);
+        let text_width = metrics.logical_width;
+        let measure_prefix = |count: usize| -> f64 {
+            if count == 0 {
+                0.0
+            } else {
+                let prefix: String = raw.chars().take(count).collect();
+                canvas
+                    .layout_metrics(&canvas.pango_layout_logical(&prefix, &style))
+                    .logical_width
+            }
+        };
+        let cursor = popover.input.cursor().min(raw.chars().count());
+        let caret_offset = measure_prefix(cursor);
+        let max_scroll = (text_width + 2.0 - inner.width).max(0.0);
+        let scroll = (caret_offset + 2.0 - inner.width).clamp(0.0, max_scroll);
+        let result = inner.x - scroll + measure_prefix(index.min(raw.chars().count()));
+        drop(cr);
+        drop(surface);
+        Some(result)
     }
 
     pub fn pointer_leave(&mut self) {
@@ -450,6 +633,9 @@ impl EditorWindow {
         let target = map.hit(point);
         self.pressed = target;
         self.focused = map.resolve_focus(target);
+        if target == Some(crate::layout::ids::TEXT_ENTRY) {
+            self.text_pointer_press(x, width, height);
+        }
         target
     }
 
@@ -979,6 +1165,7 @@ impl EditorWindow {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            self.title_base = title.clone();
             self.frame.set_title(title);
         }
         result
@@ -1513,6 +1700,47 @@ mod tests {
         let copy = editor.copy_image(&paths, &effects);
         assert!(!copy.ok);
         assert_eq!(copy.error.as_deref(), Some("no image loaded"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_popover_clicks_place_caret_and_drag_selects() {
+        let (dir, _paths, mut config, mut state) = set_up("text-click");
+        let image = fixture_png(&dir, "shot.png", 40.0, 20.0);
+        let mut editor = EditorWindow::new(1, &config, &mut state);
+        editor.load(Some(&image));
+        editor.set_mode(ToolMode::Text);
+        editor.click_released(300.0, 200.0, 630.0, 450.0, &mut config);
+        let popover = editor.text_popover.as_mut().unwrap();
+        popover.input.set_text("hello world");
+        let len = popover.input.char_count();
+        for target in [0usize, 4, len] {
+            editor
+                .text_popover
+                .as_mut()
+                .unwrap()
+                .input
+                .set_cursor(target);
+            let caret = editor.text_popover_caret_x(630.0, 450.0, target).unwrap();
+            let x = if target == 0 {
+                caret + 0.5
+            } else if target == len {
+                caret - 0.5
+            } else {
+                caret + 0.5
+            };
+            assert!(editor.text_pointer_press(x, 630.0, 450.0));
+            assert_eq!(editor.text_popover.as_ref().unwrap().input.cursor(), target);
+        }
+        editor.text_popover.as_mut().unwrap().input.set_cursor(0);
+        let start = editor.text_popover_caret_x(630.0, 450.0, 1).unwrap() + 0.5;
+        let end = editor.text_popover_caret_x(630.0, 450.0, 5).unwrap() + 0.5;
+        editor.text_pointer_press(start, 630.0, 450.0);
+        editor.text_pointer_drag(end, 630.0, 450.0);
+        assert_eq!(
+            editor.text_popover.as_ref().unwrap().input.selection(),
+            Some((1, 5))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

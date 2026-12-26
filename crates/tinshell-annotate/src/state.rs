@@ -1,28 +1,258 @@
-//! Annotation colour history state.
+//! Annotation colour history and window-session state.
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tinshell_app::session::{WindowRecord, WindowSession, path_exists};
 use tinshell_config::ConfigStore;
 use tinshell_paths::Paths;
 use tinshell_state::{StateKey, StateStore};
 
+use crate::tools::{Stroke, ToolMode};
+
 pub const STATE_APP: &str = "annotate";
 /// Number of one-click colour chips in the picker row.
 pub const RECENT_COLOURS_MAX: usize = 6;
+/// Default colour when a payload omits one.
+pub const DEFAULT_COLOUR: &str = "#8ab5f7";
+/// Default line width when a payload omits one.
+pub const DEFAULT_LINE_WIDTH: f64 = 9.0;
 
-/// Versioned state store wrapper for the colour history.
+fn default_mode() -> String {
+    "freehand".to_string()
+}
+
+fn default_colour() -> String {
+    DEFAULT_COLOUR.to_string()
+}
+
+fn default_line_width() -> f64 {
+    DEFAULT_LINE_WIDTH
+}
+
+/// Per-editor payload stored in one `windows` session record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotateWindowPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_stack: Vec<Stroke>,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default = "default_colour")]
+    pub colour: String,
+    #[serde(default = "default_line_width")]
+    pub line_width: f64,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub tools_scroll: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_base: Option<String>,
+}
+
+impl Default for AnnotateWindowPayload {
+    fn default() -> Self {
+        Self {
+            source_path: None,
+            image_path: None,
+            working_path: None,
+            strokes: Vec::new(),
+            redo_stack: Vec::new(),
+            mode: default_mode(),
+            colour: default_colour(),
+            line_width: default_line_width(),
+            dirty: false,
+            tools_scroll: 0.0,
+            width: None,
+            height: None,
+            title_base: None,
+        }
+    }
+}
+
+fn valid_string(text: &str, max_len: usize) -> bool {
+    !text.is_empty() && text.len() <= max_len && !text.chars().any(char::is_control)
+}
+
+fn valid_path_string(path: &str) -> bool {
+    valid_string(path, 4096)
+}
+
+fn valid_optional_path(path: &Option<String>) -> bool {
+    path.as_deref().is_none_or(valid_path_string)
+}
+
+fn valid_optional_dimension(value: Option<f64>) -> bool {
+    value.is_none_or(|value| value.is_finite() && value > 0.0 && value <= 1_000_000.0)
+}
+
+fn valid_colour(colour: &str) -> bool {
+    valid_string(colour, 64)
+}
+
+fn valid_stroke(stroke: &Stroke) -> bool {
+    let valid_point = |point: &[f64; 2]| point.iter().all(|value| value.is_finite());
+    match stroke {
+        Stroke::Freehand {
+            colour,
+            width,
+            points,
+            ..
+        } => {
+            valid_colour(colour)
+                && width.is_finite()
+                && *width > 0.0
+                && *width <= 1024.0
+                && points.iter().all(valid_point)
+        }
+        Stroke::Arrow {
+            colour,
+            width,
+            from,
+            to,
+        }
+        | Stroke::Rect {
+            colour,
+            width,
+            from,
+            to,
+            ..
+        } => {
+            valid_colour(colour)
+                && width.is_finite()
+                && *width > 0.0
+                && *width <= 1024.0
+                && valid_point(from)
+                && valid_point(to)
+        }
+        Stroke::Text {
+            colour,
+            width,
+            pos,
+            text,
+            font_size,
+        } => {
+            valid_colour(colour)
+                && width.is_finite()
+                && *width > 0.0
+                && *width <= 1024.0
+                && valid_point(pos)
+                && text.len() <= 1_000_000
+                && font_size.is_finite()
+                && *font_size > 0.0
+                && *font_size <= 1024.0
+        }
+    }
+}
+
+impl AnnotateWindowPayload {
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, path) in [
+            ("source path", &self.source_path),
+            ("image path", &self.image_path),
+            ("working path", &self.working_path),
+        ] {
+            if !valid_optional_path(path) {
+                return Err(format!("annotate {name} is invalid"));
+            }
+        }
+        if ToolMode::parse(&self.mode).is_none() {
+            return Err("annotate tool mode is invalid".to_string());
+        }
+        if !valid_colour(&self.colour) {
+            return Err("annotate colour is invalid".to_string());
+        }
+        if !self.line_width.is_finite() || self.line_width <= 0.0 || self.line_width > 1024.0 {
+            return Err("annotate line width is invalid".to_string());
+        }
+        if !self.tools_scroll.is_finite()
+            || self.tools_scroll < 0.0
+            || self.tools_scroll > 1_000_000.0
+        {
+            return Err("annotate tool scroll is invalid".to_string());
+        }
+        if !valid_optional_dimension(self.width) || !valid_optional_dimension(self.height) {
+            return Err("annotate window size is invalid".to_string());
+        }
+        if let Some(title) = &self.title_base
+            && (title.len() > 512 || title.chars().any(char::is_control))
+        {
+            return Err("annotate title base is invalid".to_string());
+        }
+        if !self.strokes.iter().all(valid_stroke) {
+            return Err("annotate strokes are invalid".to_string());
+        }
+        if !self.redo_stack.iter().all(valid_stroke) {
+            return Err("annotate redo stack is invalid".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+
+    pub fn from_record(record: &WindowRecord) -> Option<Self> {
+        let payload: Self = serde_json::from_value(record.state.clone()).ok()?;
+        payload.is_valid().then_some(payload)
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// True when the source, loaded image or working target still exists.
+    pub fn has_existing_image(&self) -> bool {
+        self.source_path.as_deref().is_some_and(path_exists)
+            || self.image_path.as_deref().is_some_and(path_exists)
+            || self.working_path.as_deref().is_some_and(path_exists)
+    }
+}
+
+/// Validate a `windows` state value including each editor payload.
+pub fn valid_annotate_windows_value(value: &Value) -> bool {
+    let Some(session) = WindowSession::from_value(value) else {
+        return false;
+    };
+    session.windows.iter().all(|record| {
+        serde_json::from_value::<AnnotateWindowPayload>(record.state.clone())
+            .is_ok_and(|payload| payload.is_valid())
+    })
+}
+
+/// StateStore key for the annotate window session.
+pub fn windows_state_key() -> StateKey {
+    StateKey::new("windows", valid_annotate_windows_value)
+}
+
+/// Versioned state store wrapper for colour history and open windows.
 pub struct AnnotateState {
     store: StateStore,
 }
 
 impl AnnotateState {
     pub fn for_paths(paths: &Paths) -> Self {
-        let keys = vec![StateKey::new("colours", |value| {
-            value
-                .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        })];
+        let keys = vec![
+            StateKey::new("colours", |value| {
+                value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string))
+            }),
+            windows_state_key(),
+        ];
         Self {
             store: StateStore::for_app(paths, STATE_APP, "state.json", 1, keys),
         }
@@ -76,6 +306,43 @@ impl AnnotateState {
         }
     }
 
+    pub fn windows(&self) -> WindowSession {
+        self.store
+            .get("windows")
+            .and_then(WindowSession::from_value)
+            .unwrap_or_default()
+    }
+
+    /// Persist the window session when its value changed.
+    pub fn set_windows(&mut self, session: &WindowSession) -> bool {
+        let value = session.to_value();
+        if self.store.get("windows") == Some(&value) {
+            return true;
+        }
+        self.store.set("windows", value)
+    }
+
+    /// True when durable state records an editor whose image still exists.
+    /// Reads the state file directly so the lazy restore predicate sees it
+    /// before the app mounts.
+    pub fn restore_signal(&self) -> bool {
+        let Ok(raw) = std::fs::read_to_string(self.store.path()) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        parsed
+            .get("windows")
+            .and_then(WindowSession::from_value)
+            .is_some_and(|session| {
+                session.windows.iter().any(|record| {
+                    AnnotateWindowPayload::from_record(record)
+                        .is_some_and(|payload| payload.has_existing_image())
+                })
+            })
+    }
+
     /// Record a used colour. Reusing the current first colour writes nothing.
     pub fn remember_colour(&mut self, config: &ConfigStore, colour: &str) {
         let list = self.recent_colours(config);
@@ -111,6 +378,7 @@ pub fn dedupe(colours: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::config;
+    use tinshell_app::session::WindowGeometry;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -174,6 +442,153 @@ mod tests {
             state.stored_colours().first().map(String::as_str),
             Some("#ef5350")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn sample_payload(source: &str) -> AnnotateWindowPayload {
+        AnnotateWindowPayload {
+            source_path: Some(source.to_string()),
+            image_path: Some(source.to_string()),
+            working_path: None,
+            strokes: vec![Stroke::Arrow {
+                colour: "#ffffff".into(),
+                width: 4.0,
+                from: [1.0, 2.0],
+                to: [3.0, 4.0],
+            }],
+            redo_stack: vec![Stroke::Freehand {
+                colour: "#ffffff".into(),
+                width: 4.0,
+                points: vec![[1.0, 1.0], [2.0, 2.0]],
+                highlighter: false,
+            }],
+            mode: "arrow".into(),
+            colour: "#abcdef".into(),
+            line_width: 12.0,
+            dirty: true,
+            tools_scroll: 15.0,
+            width: Some(820.0),
+            height: Some(560.0),
+            title_base: Some("shot.png".into()),
+        }
+    }
+
+    #[test]
+    fn windows_key_validates_records_and_payloads() {
+        let dir = scratch("windows-valid");
+        let paths = paths_at(&dir);
+        let mut state = AnnotateState::for_paths(&paths);
+        let image = dir.join("shot.png");
+        std::fs::write(&image, b"fixture").unwrap();
+        let payload = sample_payload(&image.to_string_lossy());
+        let record = WindowRecord::new(
+            "annotate-1",
+            "shot.png",
+            WindowGeometry::new(10.0, 20.0, 630.0, 450.0),
+        )
+        .with_state(payload.to_value());
+        let session = WindowSession {
+            windows: vec![record.clone()],
+            active: Some("annotate-1".into()),
+        };
+        assert!(state.set_windows(&session));
+        assert!(state.path().exists());
+        assert_eq!(state.windows(), session);
+
+        let mut bad_payload = payload.clone();
+        bad_payload.mode = "laser".into();
+        let bad = WindowSession {
+            windows: vec![record.clone().with_state(bad_payload.to_value())],
+            active: None,
+        };
+        assert!(!state.set_windows(&bad));
+        assert_eq!(state.windows(), session);
+
+        let missing_payload = WindowSession {
+            windows: vec![WindowRecord::new(
+                "annotate-1",
+                "shot.png",
+                WindowGeometry::new(10.0, 20.0, 630.0, 450.0),
+            )],
+            active: None,
+        };
+        assert!(!state.set_windows(&missing_payload));
+
+        let duplicate = WindowSession {
+            windows: vec![record.clone(), record.clone()],
+            active: None,
+        };
+        assert!(!state.set_windows(&duplicate));
+
+        let invalid_geometry = WindowSession {
+            windows: vec![
+                WindowRecord::new(
+                    "annotate-1",
+                    "shot.png",
+                    WindowGeometry::new(0.0, 0.0, 0.0, 450.0),
+                )
+                .with_state(payload.to_value()),
+            ],
+            active: None,
+        };
+        assert!(!state.set_windows(&invalid_geometry));
+
+        let mut bad_stroke = payload;
+        bad_stroke.strokes[0] = Stroke::Arrow {
+            colour: "#ffffff".into(),
+            width: -1.0,
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+        };
+        let bad_stroke_session = WindowSession {
+            windows: vec![record.with_state(bad_stroke.to_value())],
+            active: None,
+        };
+        assert!(!state.set_windows(&bad_stroke_session));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_signal_requires_existing_source_or_working_image() {
+        let dir = scratch("windows-signal");
+        let paths = paths_at(&dir);
+        let mut state = AnnotateState::for_paths(&paths);
+        let image = dir.join("shot.png");
+        let payload = sample_payload(&image.to_string_lossy());
+        let record = WindowRecord::new(
+            "annotate-1",
+            "shot.png",
+            WindowGeometry::new(10.0, 20.0, 630.0, 450.0),
+        )
+        .with_state(payload.to_value());
+        let session = WindowSession {
+            windows: vec![record],
+            active: None,
+        };
+        assert!(state.set_windows(&session));
+        assert!(!state.restore_signal());
+        std::fs::write(&image, b"fixture").unwrap();
+        assert!(state.restore_signal());
+        let _ = std::fs::remove_file(&image);
+        assert!(!state.restore_signal());
+
+        let work = dir.join("shot-annotated.png");
+        std::fs::write(&work, b"fixture").unwrap();
+        let mut working = sample_payload("");
+        working.source_path = None;
+        working.image_path = None;
+        working.working_path = Some(work.to_string_lossy().into_owned());
+        let working_record = WindowRecord::new(
+            "annotate-1",
+            "shot.png",
+            WindowGeometry::new(10.0, 20.0, 630.0, 450.0),
+        )
+        .with_state(working.to_value());
+        assert!(state.set_windows(&WindowSession {
+            windows: vec![working_record],
+            active: None,
+        }));
+        assert!(state.restore_signal());
         let _ = std::fs::remove_dir_all(dir);
     }
 

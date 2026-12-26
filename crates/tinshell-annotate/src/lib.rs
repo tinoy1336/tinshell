@@ -27,7 +27,10 @@ pub use editor::{EditorAction, EditorWindow, KeyCommand, SaveResult};
 pub use effects::{SideEffects, SystemEffects};
 pub use export::{export_path, render_composite, write_composite, write_png};
 pub use layout::{EditorLayout, HeaderLayout, layout as editor_layout, layout_header};
-pub use state::{AnnotateState, RECENT_COLOURS_MAX, STATE_APP};
+pub use state::{
+    AnnotateState, AnnotateWindowPayload, RECENT_COLOURS_MAX, STATE_APP,
+    valid_annotate_windows_value, windows_state_key,
+};
 pub use style::AnnotateStyle;
 pub use tools::{Stroke, ToolMode, ToolState, render_stroke};
 pub use window::{AnnotateWindowSpec, expand_path, resolve_target};

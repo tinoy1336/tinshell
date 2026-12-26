@@ -48,6 +48,7 @@ fn save(app: &mut AnnotateApp, _args: &[String]) -> Reply {
         return Reply::error(ErrorKind::InvalidValue, "no editor window");
     };
     let result = editor.save(&app.config, &*app.effects);
+    app.mark_session_changed();
     save_reply(result)
 }
 

@@ -500,25 +500,28 @@ fn draw_text_popover(
             group.draw_layout(inner.x, y, &layout);
         });
     } else {
-        if let Some((start, end)) = popover.input.selection() {
-            let start_w = measure_prefix(start);
-            let end_w = measure_prefix(end);
-            canvas.fill_rect(
-                Rect::new(
-                    inner.x - scroll + start_w,
-                    y,
-                    (end_w - start_w).max(0.0),
-                    line_height,
-                ),
-                palette.selection,
-            );
-        }
         canvas.draw_layout(inner.x - scroll, y, &layout);
-        canvas.fill_rect(
-            Rect::new(inner.x - scroll + caret_offset, y, 2.0, line_height),
-            palette.accent,
-        );
     }
+    let _ = (line_height, caret_offset, measure_prefix);
+    tinshell_ui::draw_text_caret_and_selection(
+        canvas,
+        &tinshell_ui::TextCaretSpec {
+            text: if placeholder { "" } else { raw },
+            style: &style,
+            inner,
+            cursor: if placeholder { 0 } else { cursor },
+            selection: if placeholder {
+                None
+            } else {
+                popover.input.selection()
+            },
+            scroll,
+            focused: true,
+            caret_visible: true,
+            caret_colour: palette.accent,
+            selection_colour: palette.selection,
+        },
+    );
     let _ = cr.restore();
 }
 
@@ -729,7 +732,7 @@ mod tests {
         let popovers = editor.popover_layout(630.0, 450.0);
         let text_box = popovers.text.unwrap();
         let inner_y = text_box.rect.y + POPOVER_BORDER + POPOVER_PAD;
-        let right_x = (text_box.rect.x + POPOVER_BORDER + POPOVER_PAD + 180.0 - 1.0) as i32;
+        let right_x = (text_box.rect.x + POPOVER_BORDER + POPOVER_PAD + 180.0 - 2.0) as i32;
         let surface = editor.render(630.0, 450.0, 1.0, &config).unwrap();
         let mut caret_pixels = 0;
         for y in inner_y as i32 + 2..inner_y as i32 + 20 {
