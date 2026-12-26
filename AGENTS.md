@@ -1046,6 +1046,13 @@ Launcher:
 - Query sources are apps, path, URL, time, units, calculator, bangs and emoji,
   with about 60 bangs. Pending async work is cancelled before early returns;
   debounce reads the current query when it fires.
+- Debounced python, calculator and bang preview work runs on a worker thread
+  and wakes the host loop through the runtime wake handle when finished.
+  Dropping a job cancels its token between requests, stale sequences are
+  discarded before merge, and a worker failure or panic clears the busy state
+  without blocking redraw or input. `launcher debug query` is deferred until
+  its background result merges, and an open launcher or cancelled debug query
+  replies with an error instead of hanging.
 - Insertion tries copy first; an uncertain target check keeps synthetic
   keystrokes off; missing `wtype` and `ydotool` degrades to copy only; terminal
   paste uses Ctrl+Shift+V. Calc answer rules drop echoed and decomposed results.
